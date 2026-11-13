@@ -146,3 +146,43 @@ class AssigneeSerializer(serializers.ModelSerializer):
 
     def get_name(self, obj) -> str:
         return _name(obj)
+
+
+class AttachmentSerializer(serializers.ModelSerializer):
+    filename = serializers.CharField(source="original_name", read_only=True)
+    uploaded_by_name = serializers.SerializerMethodField()
+    download_url = serializers.SerializerMethodField()
+
+    class Meta:
+        from apps.attachments.models import Attachment
+
+        model = Attachment
+        fields = [
+            "id", "task", "comment", "filename", "content_type", "size", "is_image",
+            "uploaded_by", "uploaded_by_name", "created_at", "download_url",
+        ]
+        read_only_fields = fields
+
+    def get_uploaded_by_name(self, obj):
+        user = obj.uploaded_by
+        return (user.display_name or user.username) if user else None
+
+    def get_download_url(self, obj):
+        """vTodo's download endpoint: it checks access, then redirects to a
+        link that works for 5 minutes. Send the same auth header."""
+        from django.urls import reverse
+
+        path = reverse("attachment-download", args=[obj.pk])
+        request = self.context.get("request")
+        return request.build_absolute_uri(path) if request else path
+
+
+class AttachmentStartSerializer(serializers.Serializer):
+    filename = serializers.CharField(max_length=255)
+    content_type = serializers.CharField(max_length=127, required=False, allow_blank=True, default="")
+    size = serializers.IntegerField(min_value=0)
+
+
+class AttachmentFinishSerializer(serializers.Serializer):
+    file_id = serializers.UUIDField()
+    comment = serializers.IntegerField(required=False, allow_null=True)

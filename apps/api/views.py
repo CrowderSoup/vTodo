@@ -41,12 +41,17 @@ from apps.tasks.selectors import (
     move_task,
     visible_tasks_qs,
 )
+from apps.attachments import services as attachment_services
+from apps.attachments.models import Attachment
 from apps.workspaces.access import can_delete_comment, memberships_for
 
 from .models import DeviceToken
 from .permissions import OAuthTokenHasTasksScope, WorkspaceRolePermission
 from .serializers import (
     AssigneeSerializer,
+    AttachmentFinishSerializer,
+    AttachmentSerializer,
+    AttachmentStartSerializer,
     TaskActivitySerializer,
     TaskCommentSerializer,
     TaskSerializer,
@@ -380,14 +385,108 @@ class TaskViewSet(viewsets.ModelViewSet):
         task = self.get_object()
         if request.method == "GET":
             return Response(TaskCommentSerializer(task.comments.all(), many=True).data)
-        serializer = TaskCommentSerializer(data={**request.data, "task": task.pk})
+        # Files ride along as multipart `files`, or as `file_ids` from
+        # attachments/start (already PUT to the bucket). A comment may be only files.
+        files = request.FILES.getlist("files")
+        file_ids = _list_param(request.data, "file_ids")
+        if files or file_ids:
+            _require_attachments()
+        if len(files) + len(file_ids) > 10:
+            raise ValidationError({"files": ["Up to 10 files per comment."]})
+        body = request.data.get("body", "")
+        if not (body or "").strip() and not (files or file_ids):
+            raise ValidationError({"body": ["Write something or attach a file."]})
+        serializer = TaskCommentSerializer(data={"body": body or "", "task": task.pk})
+        if not (body or "").strip():
+            serializer.fields["body"].allow_blank = True
         serializer.is_valid(raise_exception=True)
+        source = source_for_request(request)
         with transaction.atomic():
             comment = serializer.save(author=request.user)
-            activity.record_comment(
-                comment, TaskActivity.COMMENTED, actor=request.user, source=source_for_request(request)
+            activity.record_comment(comment, TaskActivity.COMMENTED, actor=request.user, source=source)
+        try:
+            for f in files:
+                attachment_services.upload_bytes(
+                    task=task, filename=f.name, content_type=f.content_type or "",
+                    data=f.read(), actor=request.user, source=source, comment=comment,
+                )
+            for file_id in file_ids:
+                attachment_services.finish_upload(
+                    task=task, file_id=file_id, actor=request.user, source=source, comment=comment
+                )
+        except attachment_services.AttachmentError as err:
+            if not comment.body and not comment.attachments.exists():
+                comment.delete()
+            return _attachment_error(err)
+        data = dict(serializer.data)
+        data["attachments"] = AttachmentSerializer(
+            comment.attachments.all(), many=True, context={"request": request}
+        ).data
+        return Response(data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(responses={200: AttachmentSerializer(many=True), 201: AttachmentSerializer})
+    @action(detail=True, methods=["get", "post"], url_path="attachments", url_name="attachments")
+    def attachments(self, request, pk=None):
+        """GET: every file on the task, its comments' included (`comment` says which).
+        POST: multipart upload of one `file` (optional `comment`). Bytes are
+        relayed to vUpload; for big files, prefer attachments/start + finish."""
+        task = self.get_object()
+        if request.method == "GET":
+            qs = task.attachments.select_related("uploaded_by")
+            return Response(AttachmentSerializer(qs, many=True, context={"request": request}).data)
+        _require_attachments()
+        upload = request.FILES.get("file")
+        if upload is None:
+            raise ValidationError({"file": ["Send the file as multipart field `file`."]})
+        comment = _comment_on(task, request.data.get("comment"))
+        try:
+            attachment = attachment_services.upload_bytes(
+                task=task, filename=upload.name, content_type=upload.content_type or "",
+                data=upload.read(), actor=request.user, source=source_for_request(request), comment=comment,
             )
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        except attachment_services.AttachmentError as err:
+            return _attachment_error(err)
+        return Response(
+            AttachmentSerializer(attachment, context={"request": request}).data, status=status.HTTP_201_CREATED
+        )
+
+    @extend_schema(request=AttachmentStartSerializer)
+    @action(detail=True, methods=["post"], url_path="attachments/start", url_name="attachments-start")
+    def attachments_start(self, request, pk=None):
+        """Step 1 of a direct upload: returns `upload_url`, `upload_method` (PUT)
+        and `upload_headers`. PUT exactly `size` bytes there with those headers
+        (`curl -T file -H "Content-Type: …" "$upload_url"`) within 15 minutes,
+        then call attachments/finish with `file_id`."""
+        task = self.get_object()
+        _require_attachments()
+        serializer = AttachmentStartSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            upload = attachment_services.start_upload(task=task, **serializer.validated_data)
+        except attachment_services.AttachmentError as err:
+            return _attachment_error(err)
+        return Response(upload, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=AttachmentFinishSerializer, responses={201: AttachmentSerializer})
+    @action(detail=True, methods=["post"], url_path="attachments/finish", url_name="attachments-finish")
+    def attachments_finish(self, request, pk=None):
+        """Step 2: vUpload checks the uploaded bytes and the file is attached.
+        Optional `comment` attaches it to one of the task's comments."""
+        task = self.get_object()
+        _require_attachments()
+        serializer = AttachmentFinishSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        comment = _comment_on(task, serializer.validated_data.get("comment"))
+        try:
+            attachment = attachment_services.finish_upload(
+                task=task, file_id=serializer.validated_data["file_id"], actor=request.user,
+                source=source_for_request(request), comment=comment,
+            )
+        except attachment_services.AttachmentError as err:
+            return _attachment_error(err)
+        return Response(
+            AttachmentSerializer(attachment, context={"request": request}).data, status=status.HTTP_201_CREATED
+        )
 
     @extend_schema(responses={200: TaskActivitySerializer(many=True)})
     @action(detail=True, methods=["get"], url_path="activity", url_name="activity")
@@ -405,6 +504,80 @@ class TaskViewSet(viewsets.ModelViewSet):
         if not rows.exists() and not visible_tasks_qs(request.user).filter(pk=task_pk).exists():
             raise NotFound()
         return Response(TaskActivitySerializer(rows, many=True).data)
+
+
+def _require_attachments():
+    if not attachment_services.enabled():
+        raise ValidationError({"detail": "Attachments aren't available on this server."})
+
+
+def _attachment_error(err):
+    return Response({"detail": err.message}, status=err.status)
+
+
+def _list_param(data, name):
+    """A list from JSON (["a","b"]), repeated form fields, or "a,b"."""
+    getlist = getattr(data, "getlist", None)
+    raw = getlist(name) if getlist else data.get(name) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return [v for item in raw for v in str(item).split(",") if v.strip()]
+
+
+def _comment_on(task, comment_id):
+    if comment_id in (None, ""):
+        return None
+    try:
+        return task.comments.get(pk=int(comment_id))
+    except (TaskComment.DoesNotExist, ValueError, TypeError):
+        raise ValidationError({"comment": ["That comment isn't on this task."]})
+
+
+class AttachmentViewSet(viewsets.GenericViewSet, mixins.RetrieveModelMixin, mixins.DestroyModelMixin):
+    serializer_class = AttachmentSerializer
+    permission_classes = WORKSPACE_PERMISSIONS
+
+    def get_queryset(self):
+        return Attachment.objects.filter(task__in=visible_tasks_qs(self.request.user)).select_related(
+            "uploaded_by", "task"
+        )
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("inline", bool, description="Show an image in the browser instead of downloading."),
+            OpenApiParameter("redirect", bool, description="false returns {url} instead of a 302."),
+        ],
+        responses={302: None, 200: None},
+    )
+    @action(detail=True, methods=["get"], url_path="download", url_name="download")
+    def download(self, request, pk=None):
+        """Redirects to a link that works for 5 minutes. Only raster images are
+        ever shown inline."""
+        from django.http import HttpResponseRedirect
+
+        attachment = self.get_object()
+        try:
+            url = attachment_services.download_url(
+                attachment, inline=request.query_params.get("inline") in ("1", "true")
+            )
+        except attachment_services.AttachmentError as err:
+            return _attachment_error(err)
+        if request.query_params.get("redirect") in ("0", "false"):
+            return Response({"url": url})
+        response = HttpResponseRedirect(url)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    def perform_destroy(self, instance):
+        from apps.workspaces.access import bind_request_workspace
+
+        bind_request_workspace(self.request)
+        membership = getattr(self.request, "workspace_membership", None)
+        if not attachment_services.can_delete(membership, instance, self.request.user):
+            raise PermissionDenied("Only its uploader or an owner can delete this file.")
+        attachment_services.delete_attachment(
+            instance, actor=self.request.user, source=source_for_request(self.request)
+        )
 
 
 class TaskCommentViewSet(viewsets.GenericViewSet, mixins.DestroyModelMixin):
