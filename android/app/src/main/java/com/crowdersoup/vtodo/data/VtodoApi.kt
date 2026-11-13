@@ -72,6 +72,22 @@ data class WorkspaceDto(
     val isPersonal: Boolean get() = kind == "personal"
 }
 
+/** A file on a task or one of its comments (read-only on the phone). */
+@Serializable
+data class AttachmentDto(
+    val id: Long,
+    val filename: String,
+    @SerialName("content_type") val contentType: String = "",
+    val size: Long = 0,
+    @SerialName("is_image") val isImage: Boolean = false,
+    val comment: Long? = null,
+    @SerialName("uploaded_by_name") val uploadedByName: String? = null,
+    @SerialName("created_at") val createdAt: String = "",
+)
+
+@Serializable
+private data class LinkResponse(val url: String = "")
+
 @Serializable
 private data class MoveRequest(@SerialName("new_status") val newStatus: String)
 
@@ -115,6 +131,26 @@ class VtodoApi(
 
     suspend fun fetchStatuses(session: Session, workspaceId: Long? = null): List<StatusDto> =
         fetchList(session, "/api/v1/statuses/", workspaceId)
+
+    /** The task's files, its comments' included. Empty when attachments are off. */
+    suspend fun fetchAttachments(session: Session, taskId: Long, workspaceId: Long?): List<AttachmentDto> =
+        fetchList(session, "/api/v1/tasks/$taskId/attachments/", workspaceId)
+
+    /**
+     * A link to the file's bytes that works for 5 minutes. It points at the
+     * storage bucket, not this server, and carries no token, so it's safe to
+     * hand to the browser or another app.
+     */
+    suspend fun attachmentLink(session: Session, attachmentId: Long, workspaceId: Long?): String {
+        val body = call(
+            request(session, "/api/v1/attachments/$attachmentId/download/?redirect=false", workspaceId).get().build(),
+        )
+        val url = decode<LinkResponse>(body).url
+        if (!url.startsWith("https://")) {
+            throw VtodoApiException(null, "The server sent a link the app didn't understand.")
+        }
+        return url
+    }
 
     /**
      * Reads a list endpoint whether the server returns a plain array (today)

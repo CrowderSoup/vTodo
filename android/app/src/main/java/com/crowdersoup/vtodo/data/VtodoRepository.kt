@@ -301,6 +301,15 @@ class VtodoRepository(
         )
     }
 
+    /** Files are read from the server each time; the phone doesn't keep them. */
+    suspend fun attachments(taskId: Long): Result<List<AttachmentDto>> = attempt {
+        withSession { session -> api.fetchAttachments(session, taskId, workspaceOf(taskId)) }
+    }
+
+    suspend fun attachmentLink(taskId: Long, attachmentId: Long): Result<String> = attempt {
+        withSession { session -> api.attachmentLink(session, attachmentId, workspaceOf(taskId)) }
+    }
+
     private suspend fun workspaceOf(taskId: Long): Long? =
         workspaceHeader(database.taskDao().get(taskId)?.workspaceId ?: 0)
 
