@@ -183,6 +183,53 @@ class VtodoClient:
     def delete_comment(self, comment_id: int) -> None:
         self._request("DELETE", f"/comments/{comment_id}/")
 
+    # ── Attachments ────────────────────────────────────────────────────────
+
+    def list_attachments(self, task_id: int) -> list[dict]:
+        return self._request("GET", f"/tasks/{task_id}/attachments/").json()
+
+    def get_attachment(self, attachment_id: int) -> dict:
+        return self._request("GET", f"/attachments/{attachment_id}/").json()
+
+    def attachment_link(self, attachment_id: int) -> str:
+        """A signed link to the bytes that works for 5 minutes."""
+        return self._request(
+            "GET", f"/attachments/{attachment_id}/download/", params={"redirect": "false"}
+        ).json()["url"]
+
+    def fetch_attachment(self, attachment_id: int, max_bytes: int) -> bytes:
+        """The bytes, straight from the bucket (no vTodo auth on that request)."""
+        url = self.attachment_link(attachment_id)
+        r = requests.get(url, timeout=30, stream=True)
+        self._raise(r)
+        data = r.raw.read(max_bytes + 1, decode_content=True)
+        if len(data) > max_bytes:
+            raise VtodoAPIError(413, f"The file is over {max_bytes} bytes.")
+        return data
+
+    def start_attachment_upload(self, task_id: int, filename: str, content_type: str, size: int) -> dict:
+        return self._request(
+            "POST",
+            f"/tasks/{task_id}/attachments/start/",
+            json={"filename": filename, "content_type": content_type, "size": size},
+        ).json()
+
+    def finish_attachment_upload(self, task_id: int, file_id: str, comment_id: int | None = None) -> dict:
+        body: dict[str, Any] = {"file_id": file_id}
+        if comment_id is not None:
+            body["comment"] = comment_id
+        return self._request("POST", f"/tasks/{task_id}/attachments/finish/", json=body).json()
+
+    def upload_attachment(
+        self, task_id: int, filename: str, data: bytes, content_type: str, comment_id: int | None = None
+    ) -> dict:
+        form = {"comment": str(comment_id)} if comment_id is not None else {}
+        files = {"file": (filename, data, content_type or "application/octet-stream")}
+        return self._request("POST", f"/tasks/{task_id}/attachments/", data=form, files=files).json()
+
+    def delete_attachment(self, attachment_id: int) -> None:
+        self._request("DELETE", f"/attachments/{attachment_id}/")
+
     # ── Activity ───────────────────────────────────────────────────────────
 
     def list_activity(self, task_id: int) -> list[dict]:

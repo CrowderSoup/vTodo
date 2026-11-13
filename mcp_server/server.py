@@ -550,6 +550,150 @@ def delete_comment(comment_id: int, workspace: int | str | None = None) -> str:
         return _err(e)
 
 
+# ── Attachment tools ───────────────────────────────────────────────────────────
+#
+# Same shape as vPages: a file already on disk goes create_attachment_upload →
+# `curl -T` → attach. Small files you're composing can go inline with
+# add_attachment (base64, up to 1 MB).
+
+MAX_INLINE_UPLOAD = 1024 * 1024
+MAX_TEXT_READ = 256 * 1024
+_TEXT_TYPES = {"text/plain", "text/markdown", "text/csv"}
+
+
+@mcp.tool()
+def list_attachments(task_id: int, workspace: int | str | None = None) -> str:
+    """List the files on a task, including those on its comments (`comment`
+    is the comment id, or null for the task itself).
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        return _ok(_client(workspace).list_attachments(task_id))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@mcp.tool()
+def get_attachment(id: int, workspace: int | str | None = None) -> str:
+    """Get one attachment. A text, Markdown or CSV file up to 256 KB comes
+    back with its `text`. Anything else comes back with `link`, a URL to the
+    bytes that works for 5 minutes (download it with curl if you need it).
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        client = _client(workspace)
+        info = client.get_attachment(id)
+        info.pop("download_url", None)
+        if info["content_type"] in _TEXT_TYPES and info["size"] <= MAX_TEXT_READ:
+            info["text"] = client.fetch_attachment(id, MAX_TEXT_READ).decode("utf-8", errors="replace")
+        else:
+            info["link"] = client.attachment_link(id)
+        return _ok(info)
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@mcp.tool()
+def create_attachment_upload(
+    task_id: int,
+    filename: str,
+    size: int,
+    content_type: str = "",
+    workspace: int | str | None = None,
+) -> str:
+    """Step 1 of attaching a file that's on disk (up to 25 MB).
+
+    Returns `upload_id`, `upload_url` and a `curl` command. Run the command
+    (it PUTs the file straight to storage; the size and Content-Type must
+    match exactly), then call attach with the upload_id within 15 minutes.
+    `size` is the file's size in bytes (`wc -c < file`). content_type is
+    guessed from the filename when left empty.
+
+    Allowed: images (jpeg, png, webp, gif, heic), PDF, txt/md/csv,
+    docx/xlsx/pptx, odt/ods/odp. No zip, no macro-enabled Office files.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        up = _client(workspace).start_attachment_upload(task_id, filename, content_type, size)
+    except VtodoAPIError as e:
+        return _err(e)
+    ctype = up["upload_headers"].get("Content-Type", "")
+    return _ok({
+        "upload_id": up["file_id"],
+        "upload_url": up["upload_url"],
+        "upload_headers": up["upload_headers"],
+        "expires_at": up["expires_at"],
+        "curl": f"curl -sS --fail -T <path-to-{filename}> -H 'Content-Type: {ctype}' '{up['upload_url']}'",
+        "next": f"attach(task_id={task_id}, upload_id=\"{up['file_id']}\")",
+    })
+
+
+@mcp.tool()
+def attach(
+    task_id: int,
+    upload_id: str,
+    comment_id: int | None = None,
+    workspace: int | str | None = None,
+) -> str:
+    """Step 2: attach an uploaded file (from create_attachment_upload) to the
+    task, or to one of its comments with comment_id. The file's bytes are
+    checked; a file that isn't what its name says is refused and deleted.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        return _ok(_client(workspace).finish_attachment_upload(task_id, upload_id, comment_id))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@mcp.tool()
+def add_attachment(
+    task_id: int,
+    filename: str,
+    content_base64: str,
+    content_type: str = "",
+    comment_id: int | None = None,
+    workspace: int | str | None = None,
+) -> str:
+    """Attach a small file (up to 1 MB) sent inline as base64, for when you
+    can't run curl. For a file on disk, use create_attachment_upload instead.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    import base64
+    import binascii
+
+    if len(content_base64) > (MAX_INLINE_UPLOAD * 4) // 3 + 8:
+        return "Error 413: Inline files are limited to 1 MB. Use create_attachment_upload."
+    try:
+        data = base64.b64decode(content_base64, validate=True)
+    except (binascii.Error, ValueError):
+        return "Error 400: content_base64 isn't valid base64."
+    if len(data) > MAX_INLINE_UPLOAD:
+        return "Error 413: Inline files are limited to 1 MB. Use create_attachment_upload."
+    try:
+        return _ok(_client(workspace).upload_attachment(task_id, filename, data, content_type, comment_id))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@mcp.tool()
+def delete_attachment(id: int, workspace: int | str | None = None) -> str:
+    """Delete an attachment. Its uploader or a workspace owner can.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        _client(workspace).delete_attachment(id)
+        return f"Attachment {id} deleted."
+    except VtodoAPIError as e:
+        return _err(e)
+
+
 @mcp.tool()
 def list_activity(task_id: int, workspace: int | str | None = None) -> str:
     """List a task's change history, oldest first: who (actor), where from

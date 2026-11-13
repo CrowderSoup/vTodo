@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AssigneeViewSet,
+    AttachmentViewSet,
     GoogleSignInView,
     SignOutView,
     TaskCommentViewSet,
@@ -18,6 +19,7 @@ router.register("statuses", TaskStatusViewSet, basename="taskstatus")
 router.register("comments", TaskCommentViewSet, basename="taskcomment")
 router.register("workspaces", WorkspaceViewSet, basename="workspace")
 router.register("assignees", AssigneeViewSet, basename="assignee")
+router.register("attachments", AttachmentViewSet, basename="attachment")
 
 urlpatterns = [
     path("auth/google/", GoogleSignInView.as_view(), name="google-sign-in"),
