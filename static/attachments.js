@@ -82,6 +82,14 @@
     if (!next) return;
     current.replaceWith(next);
     if (window.htmx) window.htmx.process(next);
+    // The response also carries the activity list (out of band); htmx
+    // would swap it, but this fetch isn't htmx, so do it here.
+    var activity = tmp.querySelector("#task-activity-section");
+    var currentActivity = document.getElementById("task-activity-section");
+    if (activity && currentActivity) {
+      activity.removeAttribute("hx-swap-oob");
+      currentActivity.replaceWith(activity);
+    }
   }
 
   function showError(text) {

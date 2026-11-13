@@ -216,3 +216,54 @@ def test_accept_list_has_no_zip_or_svg():
     assert "zip" not in services.ACCEPT and "svg" not in services.ACCEPT
     assert ".docx" in services.ACCEPT and ".md" in services.ACCEPT
     assert Board  # imported for the board fixture path
+
+
+def _oob_activity(resp):
+    """The activity list a section response carries out of band, or None."""
+    html = resp.content.decode()
+    marker = 'id="task-activity-section"'
+    if marker not in html:
+        return None
+    tag, rest = html.split(marker, 1)[1].split(">", 1)
+    assert 'hx-swap-oob="true"' in tag
+    return rest.split("</section>", 1)[0]
+
+
+def test_file_and_comment_responses_refresh_the_activity(fake_vupload, owner):
+    task = Task.objects.create(user=owner, title="T")
+    c = client_for(owner)
+
+    # Attaching a file: the new entry rides along with the files section.
+    _, resp = upload(c, fake_vupload, task)
+    activity = _oob_activity(resp)
+    assert activity is not None and "attached" in activity and "cat.png" in activity
+
+    # Deleting it: the delete shows without reopening the panel.
+    a = Attachment.objects.get()
+    resp = c.post(reverse("attachments:delete", args=[task.pk, a.pk]))
+    activity = _oob_activity(resp)
+    assert activity is not None and "deleted the file" in activity
+
+    # Comments, which swap only the comment list, carry it too.
+    resp = c.post(reverse("boards:task-comment-create", args=[task.pk]), {"body": "hi"})
+    activity = _oob_activity(resp)
+    assert activity is not None and "commented" in activity
+    comment = TaskComment.objects.get()
+    resp = c.post(reverse("boards:task-comment-delete", args=[task.pk, comment.pk]))
+    activity = _oob_activity(resp)
+    assert activity is not None and "deleted a comment" in activity
+
+
+def test_panel_always_has_an_activity_section(fake_vupload, owner):
+    # A task with no activity yet (made outside the web UI) still gets the
+    # section, hidden, so the first file or comment has somewhere to land.
+    task = Task.objects.create(user=owner, title="T")
+    c = client_for(owner)
+    panel = c.get(reverse("boards:task-panel", args=[task.pk])).content.decode()
+    tag = panel.split('id="task-activity-section"', 1)[1].split(">", 1)[0]
+    assert "hidden" in tag and "hx-swap-oob" not in tag
+
+    upload(c, fake_vupload, task)
+    panel = c.get(reverse("boards:task-panel", args=[task.pk])).content.decode()
+    tag = panel.split('id="task-activity-section"', 1)[1].split(">", 1)[0]
+    assert "hidden" not in tag and "hx-swap-oob" not in tag

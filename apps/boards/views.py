@@ -9,6 +9,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import timezone
 from django.views import View
@@ -1046,15 +1047,29 @@ def _render_comments(task):
     ]
 
 
+def activity_oob(task):
+    """The panel's activity list as an htmx out-of-band swap.
+
+    Appended to responses that swap only one section of the panel (comments,
+    files), so the activity those actions record shows without reopening it.
+    """
+    return render_to_string(
+        "partials/task_activity_section.html",
+        {"activity": _render_activity(task), "activity_oob": True},
+    )
+
+
 def comments_response(request, task, error=""):
     from apps.attachments import services as attachment_services
 
-    return render(request, "partials/task_comments.html", {
+    response = render(request, "partials/task_comments.html", {
         "task": task,
         "comments": _render_comments(task),
         "comment_error": error,
         "attachments_enabled": attachment_services.enabled(),
     })
+    response.write(activity_oob(task))
+    return response
 
 
 class TaskCommentCreateView(LoginRequiredMixin, View):

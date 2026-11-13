@@ -85,3 +85,22 @@ def test_comment_with_a_file(board, tmp_path):
     expect(page.locator(".comment-card .attachment-name a")).to_have_text("notes.txt")
     comment = TaskComment.objects.get(task=task)
     assert comment.attachments.get().content_type == "text/plain"
+
+
+def test_activity_follows_uploads_and_deletes(board, tmp_path):
+    # The board's task was made without history, so the Activity section
+    # starts hidden and the first upload has to bring it in.
+    page, _, _ = board
+    activity = page.locator("#task-activity-section")
+    expect(activity).to_be_hidden()
+    path = tmp_path / "cat.png"
+    path.write_bytes(PNG)
+
+    page.locator("[data-attachment-input]").set_input_files(str(path))
+    expect(activity).to_be_visible()
+    expect(activity.locator(".activity-item").first).to_contain_text("attached cat.png")
+
+    page.locator("#task-attachments").get_by_role("button", name="Delete").click()
+    page.locator("#confirm-modal-confirm").click()
+    expect(page.locator("#task-attachments .attachment-name")).to_have_count(0)
+    expect(activity.locator(".activity-item").first).to_contain_text("deleted the file cat.png")
