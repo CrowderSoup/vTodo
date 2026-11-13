@@ -25,6 +25,7 @@ from apps.workspaces.access import (
     require_write_on,
 )
 from apps.workspaces.models import Membership
+from apps.attachments.selectors import set_attachment_counts
 from apps.tasks.selectors import (
     InvalidStatusError,
     board_tasks_qs,
@@ -279,6 +280,9 @@ def _posted_assignee(request, workspace):
 
 
 def _task_render_context(user, task):
+    from apps.attachments.selectors import set_attachment_counts
+
+    set_attachment_counts([task])
     statuses, done_slug, active_slug = _status_context_for(user)
     return {
         "task": task,
@@ -291,8 +295,14 @@ def _task_render_context(user, task):
 
 
 def _task_panel_context(user, task):
+    from apps.attachments import services as attachment_services
+    from apps.attachments.selectors import task_attachments
+
     context = _task_render_context(user, task)
     context.update({
+        "attachments": task_attachments(task),
+        "attachments_enabled": attachment_services.enabled(),
+        "attachment_accept": attachment_services.ACCEPT,
         "notes_html": _render_markdown(task.notes) if task.notes else "",
         "comments": _render_comments(task),
         "activity": _render_activity(task),
@@ -372,7 +382,7 @@ def _build_board_context(user, board, session=None):
     task_filter = board_filter_for(board, session)
     hidden_lane_keys = set(task_filter.hidden_lanes)
 
-    all_tasks = list(board_tasks_qs(board).filter(is_archived=False).order_by("order", "created_at"))
+    all_tasks = set_attachment_counts(board_tasks_qs(board).filter(is_archived=False).order_by("order", "created_at"))
     tasks = task_filter.apply(all_tasks, today)
 
     statuses, done_slug, active_slug = _status_context_for(user)
@@ -1027,10 +1037,24 @@ def _render_activity(task):
 
 
 def _render_comments(task):
+    from apps.attachments.selectors import comment_attachments
+
+    files = comment_attachments(task)
     return [
-        {"comment": c, "body_html": _render_markdown(c.body)}
+        {"comment": c, "body_html": _render_markdown(c.body) if c.body else "", "attachments": files.get(c.pk, [])}
         for c in task.comments.select_related("author")
     ]
+
+
+def comments_response(request, task, error=""):
+    from apps.attachments import services as attachment_services
+
+    return render(request, "partials/task_comments.html", {
+        "task": task,
+        "comments": _render_comments(task),
+        "comment_error": error,
+        "attachments_enabled": attachment_services.enabled(),
+    })
 
 
 class TaskCommentCreateView(LoginRequiredMixin, View):
@@ -1038,16 +1062,34 @@ class TaskCommentCreateView(LoginRequiredMixin, View):
         ensure_can_write(request)
         task = get_task_or_404(request.user, pk)
         body = request.POST.get("body", "").strip()
-        if body:
+        # Files the browser already PUT to vUpload (static/attachments.js).
+        file_ids = [f for v in request.POST.getlist("file_ids") for f in v.split(",") if f][:10]
+        error = ""
+        if body or file_ids:
             with transaction.atomic():
                 comment = TaskComment.objects.create(task=task, body=body, author=request.user)
                 activity.record_comment(
                     comment, TaskActivity.COMMENTED, actor=request.user, source=TaskActivity.SOURCE_WEB
                 )
-        return render(request, "partials/task_comments.html", {
-            "task": task,
-            "comments": _render_comments(task),
-        })
+            error = _finish_comment_files(request, task, comment, file_ids)
+        return comments_response(request, task, error)
+
+
+def _finish_comment_files(request, task, comment, file_ids):
+    from apps.attachments import services as attachment_services
+
+    errors = []
+    for file_id in file_ids:
+        try:
+            attachment_services.finish_upload(
+                task=task, file_id=file_id, actor=request.user,
+                source=TaskActivity.SOURCE_WEB, comment=comment,
+            )
+        except attachment_services.AttachmentError as err:
+            errors.append(err.message)
+    if errors and not comment.body and not comment.attachments.exists():
+        comment.delete()  # nothing left to say
+    return " ".join(dict.fromkeys(errors))
 
 
 class TaskCommentDeleteView(LoginRequiredMixin, View):
@@ -1062,10 +1104,7 @@ class TaskCommentDeleteView(LoginRequiredMixin, View):
                 comment, TaskActivity.COMMENT_DELETED, actor=request.user, source=TaskActivity.SOURCE_WEB
             )
             comment.delete()
-        return render(request, "partials/task_comments.html", {
-            "task": task,
-            "comments": _render_comments(task),
-        })
+        return comments_response(request, task)
 
 
 class SavedFilterLoadView(LoginRequiredMixin, View):

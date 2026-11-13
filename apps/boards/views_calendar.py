@@ -7,6 +7,7 @@ from django.shortcuts import render
 from django.utils import timezone
 from django.views import View
 
+from apps.attachments.selectors import set_attachment_counts
 from apps.tasks.selectors import board_tasks_qs, get_task_or_404, reschedule_task
 from apps.workspaces.access import ensure_can_write
 
@@ -49,7 +50,7 @@ def _build_calendar_context(user, board, year, month, session=None):
     weeks = cal.monthdatescalendar(year, month)
     grid_start, grid_end = weeks[0][0], weeks[-1][-1]
 
-    all_tasks = task_filter.apply(board_tasks_qs(board).filter(is_archived=False), today)
+    all_tasks = task_filter.apply(set_attachment_counts(board_tasks_qs(board).filter(is_archived=False)), today)
     if hidden_lane_matchers:
         all_tasks = [t for t in all_tasks if not any(matches(t) for matches in hidden_lane_matchers)]
 
