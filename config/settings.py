@@ -369,6 +369,11 @@ ACCOUNT_USER_MODEL_EMAIL_FIELD = None
 # to show people — prefer the human-entered display name in allauth's messages/templates.
 ACCOUNT_USER_DISPLAY = lambda user: user.display_name or user.username  # noqa: E731
 
+# Where presigned attachment URLs point (see VUPLOAD_URL).
+VUPLOAD_UPLOAD_ORIGIN = env(
+    "VUPLOAD_UPLOAD_ORIGIN", default="https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
+)
+
 # Content Security Policy (Django 6.0 built-in)
 # See: https://docs.djangoproject.com/en/6.0/ref/middleware/#content-security-policy
 CONTENT_SECURITY_POLICY = {
@@ -377,7 +382,8 @@ CONTENT_SECURITY_POLICY = {
         "script-src": ["'self'", "https://unpkg.com", "'unsafe-inline'"],
         "style-src": ["'self'", "https://unpkg.com", "'unsafe-inline'"],
         "img-src": ["'self'", "data:", "https:"],
-        "connect-src": ["'self'"],
+        # The browser PUTs attachments straight to vUpload's bucket.
+        "connect-src": ["'self'", VUPLOAD_UPLOAD_ORIGIN],
         "font-src": ["'self'", "https://unpkg.com"],
     }
 }

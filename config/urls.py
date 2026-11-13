@@ -14,6 +14,7 @@ urlpatterns = [
     path("home/", HomeView.as_view(), name="home"),
     path("accounts/", include("allauth.urls")),
     path("board/", include("apps.boards.urls", namespace="boards")),
+    path("", include("apps.attachments.urls", namespace="attachments")),
     path("list/", include("apps.boards.urls_list", namespace="list")),
     path("calendar/", include("apps.boards.urls_calendar", namespace="calendar")),
     path("settings/", include("apps.users.urls", namespace="users")),

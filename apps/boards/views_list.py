@@ -13,6 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views import View
 
+from apps.attachments.selectors import set_attachment_counts
 from apps.tasks.selectors import board_tasks_qs
 
 from .filtering import LIST_IGNORES, SORT_DESC, board_filter_for, save_board_filter
@@ -50,7 +51,7 @@ def build_list_context(user, board, session=None):
     today = timezone.localdate()
     task_filter = board_filter_for(board, session)
 
-    all_tasks = list(board_tasks_qs(board).filter(is_archived=False))
+    all_tasks = set_attachment_counts(board_tasks_qs(board).filter(is_archived=False))
     tasks = task_filter.apply(all_tasks, today)
     if not task_filter.show_done:
         tasks = [t for t in tasks if not t.completed_at]
