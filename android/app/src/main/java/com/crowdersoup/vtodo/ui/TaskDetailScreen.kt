@@ -21,10 +21,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
 import com.crowdersoup.vtodo.today.dueChipLabel
+import com.crowdersoup.vtodo.today.fileSizeLabel
 import com.crowdersoup.vtodo.today.recurrenceLabel
 import java.time.LocalDate
 import java.util.Locale
@@ -33,6 +35,7 @@ import java.util.Locale
 @Composable
 fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
     val draft = state.draft
+    val uriHandler = LocalUriHandler.current
     Scaffold(
         topBar = {
             TopAppBar(
@@ -120,6 +123,7 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
             } else {
                 NotesView(draft.notes)
             }
+            FilesSection(state.files, onOpen = { id -> viewModel.openFile(id) { uriHandler.openUri(it) } })
             RemoveTaskControl(
                 enabled = draft.id !in state.busy && !state.saving,
                 onRemove = viewModel::deleteTask,
@@ -162,6 +166,42 @@ internal fun RemoveTaskControl(enabled: Boolean, onRemove: () -> Unit) {
                 }
             },
         )
+    }
+}
+
+/** Read-only: files are added on the website or through the API. */
+@Composable
+private fun FilesSection(files: FilesUi, onOpen: (Long) -> Unit) {
+    if (!files.loading && files.error == null && files.items.isEmpty()) return
+    SectionLabel(stringResource(R.string.files))
+    when {
+        files.loading -> Text(
+            text = stringResource(R.string.files_loading),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        files.error != null -> Text(
+            text = files.error,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
+        else -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val inComment = stringResource(R.string.file_in_comment)
+            files.items.forEach { file ->
+                TextButton(onClick = { onOpen(file.id) }) {
+                    Text(
+                        text = buildString {
+                            append(if (file.isImage) "🖼 " else "📄 ")
+                            append(file.filename)
+                            append(" · ")
+                            append(fileSizeLabel(file.size))
+                            if (file.comment != null) append(" · ").append(inComment)
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            }
+        }
     }
 }
 

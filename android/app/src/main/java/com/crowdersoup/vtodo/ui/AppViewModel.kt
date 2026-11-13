@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.crowdersoup.vtodo.MainActivity
 import com.crowdersoup.vtodo.VtodoApp
+import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
 import com.crowdersoup.vtodo.today.OpenTask
@@ -65,6 +66,13 @@ data class NewTaskDraft(
     val recurrenceFrom: String = RECURRENCE_FROM_COMPLETION,
 )
 
+/** The open task's files, loaded from the server when the task opens. */
+data class FilesUi(
+    val loading: Boolean = false,
+    val items: List<AttachmentDto> = emptyList(),
+    val error: String? = null,
+)
+
 data class AppUiState(
     val signedIn: Boolean = false,
     val section: Section = Section.Today,
@@ -80,6 +88,7 @@ data class AppUiState(
     val busy: Set<Long> = emptySet(),
     // Why the server signed this phone out, for the sign-in screen.
     val signedOutReason: String? = null,
+    val files: FilesUi = FilesUi(),
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -92,6 +101,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val saving = MutableStateFlow(false)
     private val message = MutableStateFlow<String?>(null)
     private val busy = MutableStateFlow<Set<Long>>(emptySet())
+    private val files = MutableStateFlow(FilesUi())
 
     // Survives rotation with this ViewModel, and is gone after process death.
     private var launchIntentConsumed = false
@@ -107,7 +117,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         combine(refreshing, saving, message, busy) { refreshing, saving, message, busy ->
             Activity(refreshing, saving, message, busy)
         },
-    ) { (session, signedOutReason), lists, chrome, activity ->
+        files,
+    ) { (session, signedOutReason), lists, chrome, activity, files ->
         AppUiState(
             signedIn = session != null,
             signedOutReason = signedOutReason,
@@ -122,6 +133,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             saving = activity.saving,
             message = activity.message,
             busy = activity.busy,
+            files = files,
         )
     }.stateIn(
         viewModelScope,
@@ -200,6 +212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         screen.value = Screen.List
         draft.value = null
         message.value = null
+        files.value = FilesUi()
     }
 
     fun startNewTask() {
@@ -274,6 +287,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             draft.value = task.toDraft()
             message.value = null
             screen.value = Screen.Task
+            loadFiles(id)
+        }
+    }
+
+    private fun loadFiles(taskId: Long) {
+        files.value = FilesUi(loading = true)
+        viewModelScope.launch {
+            val result = graph.repository.attachments(taskId)
+            if (draft.value?.id != taskId) return@launch // another task opened meanwhile
+            files.value = result.fold(
+                onSuccess = { FilesUi(items = it) },
+                onFailure = { FilesUi(error = "Files couldn't load. ${it.message.orEmpty()}".trim()) },
+            )
+        }
+    }
+
+    /** Gets a short-lived link to the file and hands it to [open] (the browser). */
+    fun openFile(attachmentId: Long, open: (String) -> Unit) {
+        val taskId = draft.value?.id ?: return
+        viewModelScope.launch {
+            graph.repository.attachmentLink(taskId, attachmentId).fold(
+                onSuccess = open,
+                onFailure = { message.value = it.message ?: "That file couldn't be opened." },
+            )
         }
     }
 
