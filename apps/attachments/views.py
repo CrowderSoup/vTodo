@@ -39,9 +39,13 @@ def attachments_context(request, task):
 
 
 def _render_list(request, task, error=""):
+    from apps.boards.views import activity_oob
+
     context = attachments_context(request, task)
     context["attachment_error"] = error
-    return render(request, "partials/task_attachments.html", context)
+    response = render(request, "partials/task_attachments.html", context)
+    response.write(activity_oob(task))
+    return response
 
 
 class AttachmentStartView(LoginRequiredMixin, View):

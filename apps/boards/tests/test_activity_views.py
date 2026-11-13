@@ -183,4 +183,7 @@ def test_task_panel_hides_activity_section_without_history(logged_in):
     client, user = logged_in
     task = Task.objects.create(user=user, title="T")
     html = client.get(reverse("boards:task-panel", args=[task.pk])).content.decode()
-    assert 'id="task-activity"' not in html
+    # Present but hidden, so a file or comment can swap it in out of band.
+    tag = html.split('id="task-activity-section"', 1)[1].split(">", 1)[0]
+    assert "hidden" in tag
+    assert '<li class="activity-item">' not in html
