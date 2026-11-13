@@ -1,0 +1,99 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: docker
+    timeout-minutes: 30
+    env:
+      KAMAL_VERSION: 2.12.0
+      DOCKER_VERSION: 27.5.1
+      BUILDX_VERSION: 0.20.1
+      DROPLET: 64.23.247.60
+      # The job container has no Docker daemon, so the CLI uses the droplet's.
+      # Kamal builds there anyway (builder.remote in config/deploy.yml).
+      DOCKER_HOST: ssh://deploy@64.23.247.60
+      # Read by .kamal/secrets (written below), which Kamal interpolates.
+      KAMAL_REGISTRY_PASSWORD: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      CELERY_BROKER_URL: ${{ secrets.CELERY_BROKER_URL }}
+      EMAIL_HOST_PASSWORD: ${{ secrets.EMAIL_HOST_PASSWORD }}
+      GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      OIDC_CLIENT_ID: ${{ secrets.OIDC_CLIENT_ID }}
+      OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
+      INTEGRATIONS_ENCRYPTION_KEY: ${{ secrets.INTEGRATIONS_ENCRYPTION_KEY }}
+      REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the secrets are set
+        run: |
+          missing=
+          for name in KAMAL_REGISTRY_PASSWORD SECRET_KEY DATABASE_URL CELERY_BROKER_URL \
+            EMAIL_HOST_PASSWORD GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET OIDC_CLIENT_ID \
+            OIDC_CLIENT_SECRET INTEGRATIONS_ENCRYPTION_KEY REDIS_PASSWORD; do
+            [ -n "$(printenv "$name")" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "Missing repository secrets:$missing"
+            exit 1
+          fi
+      - name: Install Kamal and the Docker CLI
+        run: |
+          case "$(uname -m)" in
+            x86_64) docker_arch=x86_64 buildx_arch=amd64 ;;
+            aarch64) docker_arch=aarch64 buildx_arch=arm64 ;;
+          esac
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ruby-full openssh-client
+          gem install --no-document kamal -v "$KAMAL_VERSION"
+          curl -fsSL "https://download.docker.com/linux/static/stable/$docker_arch/docker-$DOCKER_VERSION.tgz" \
+            | tar xz -C /usr/local/bin --strip-components=1 docker/docker
+          mkdir -p ~/.docker/cli-plugins
+          curl -fsSL -o ~/.docker/cli-plugins/docker-buildx \
+            "https://github.com/docker/buildx/releases/download/v$BUILDX_VERSION/buildx-v$BUILDX_VERSION.linux-$buildx_arch"
+          chmod +x ~/.docker/cli-plugins/docker-buildx
+      - name: Set up SSH to the droplet
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.CROWDER_CLOUD_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          # Kamal reads ~/.ssh/crowder-cloud (config/deploy.yml). Plain ssh,
+          # which the Docker CLI uses, finds the same key at its default path.
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/crowder-cloud
+          chmod 600 ~/.ssh/crowder-cloud
+          cp ~/.ssh/crowder-cloud ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # The droplet's host keys, pinned rather than trusted on first use.
+          cat > ~/.ssh/known_hosts <<KEYS
+          $DROPLET ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHWr1ZGPQoOy4esry+LW+nkrpcLEp3F9epnzVmBeqYwl
+          $DROPLET ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIdEvUZJW2WKjua8lY6SFDgg8ePsbxYl2qlodWW6tR4BE75KXLMBfBFKVGRy5+vnuCbFCDpzlyu/wYXkkW9jqMY=
+          KEYS
+          chmod 644 ~/.ssh/known_hosts
+      - name: Write Kamal secrets
+        run: |
+          cat > .kamal/secrets <<'SECRETS'
+          KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD
+          SECRET_KEY=$SECRET_KEY
+          DATABASE_URL=$DATABASE_URL
+          CELERY_BROKER_URL=$CELERY_BROKER_URL
+          EMAIL_HOST_PASSWORD=$EMAIL_HOST_PASSWORD
+          GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID
+          GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET
+          OIDC_CLIENT_ID=$OIDC_CLIENT_ID
+          OIDC_CLIENT_SECRET=$OIDC_CLIENT_SECRET
+          INTEGRATIONS_ENCRYPTION_KEY=$INTEGRATIONS_ENCRYPTION_KEY
+          REDIS_PASSWORD=$REDIS_PASSWORD
+          SECRETS
+      - name: Deploy
+        run: kamal deploy

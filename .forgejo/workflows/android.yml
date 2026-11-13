@@ -1,0 +1,77 @@
+name: android
+
+# Unit tests and a debug build on every change under android/. With the
+# VTODO_RELEASE_* secrets set (see README, Android), also a signed release
+# APK, attached to the run as `vtodo-apk`.
+on:
+  push:
+    paths:
+      - "android/**"
+      - ".forgejo/workflows/android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    # The NUC only: Google ships the Android build tools for x86 Linux only.
+    runs-on: docker-amd64
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      CMDLINE_TOOLS: commandlinetools-linux-11076708_latest.zip
+      CMDLINE_TOOLS_SHA256: 2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
+      JDK_URL: https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the JDK
+        run: |
+          mkdir -p /opt/jdk
+          curl -fsSL "$JDK_URL" | tar xz -C /opt/jdk --strip-components=1
+          echo "JAVA_HOME=/opt/jdk" >> "$GITHUB_ENV"
+          echo "/opt/jdk/bin" >> "$GITHUB_PATH"
+      - name: Install the Android SDK
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends unzip
+          curl -fsSLo /tmp/tools.zip "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
+          echo "$CMDLINE_TOOLS_SHA256  /tmp/tools.zip" | sha256sum -c -
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          unzip -q /tmp/tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-37.0" "build-tools;35.0.0" "build-tools;36.0.0" > /dev/null
+      - name: Test and build
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      # The debug APK is signed with the public key in android/app/debug.keystore,
+      # so it is only a build check and is not uploaded.
+      - name: Build signed release APK
+        id: release
+        working-directory: android
+        env:
+          VTODO_RELEASE_KEYSTORE_BASE64: ${{ secrets.VTODO_RELEASE_KEYSTORE_BASE64 }}
+          VTODO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.VTODO_RELEASE_KEYSTORE_PASSWORD }}
+          VTODO_RELEASE_KEY_ALIAS: ${{ secrets.VTODO_RELEASE_KEY_ALIAS }}
+          VTODO_RELEASE_KEY_PASSWORD: ${{ secrets.VTODO_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$VTODO_RELEASE_KEYSTORE_BASE64" ]; then
+            echo "No VTODO_RELEASE_KEYSTORE_BASE64 secret: skipping the release build."
+            exit 0
+          fi
+          echo "$VTODO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
+          VTODO_RELEASE_KEYSTORE=/tmp/release.jks ./gradlew --no-daemon :app:assembleRelease
+          rm -f /tmp/release.jks
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk ../dist/vtodo.apk
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v3
+        if: steps.release.outputs.built == 'true'
+        with:
+          name: vtodo-apk
+          path: dist/vtodo.apk

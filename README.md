@@ -22,7 +22,7 @@ The board runs on the SQLite file Django creates locally. PostgreSQL, Redis, and
 
 ```bash
 # 1. Clone and enter the repo
-git clone https://github.com/CrowderSoup/vtodo.git
+git clone https://git.crowdersoup.com/CrowderSoup/vTodo.git
 cd vtodo
 
 # 2. Install uv (if not already installed)
