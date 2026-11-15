@@ -209,16 +209,7 @@ def test_column_create_creates_on_personal_board(logged_in_client):
     assert column.filter_config["due"] == "overdue"
 
 
-@pytest.mark.django_db
-def test_status_create_creates_for_user(logged_in_client):
-    from apps.tasks.models import TaskStatus
 
-    client, user = logged_in_client
-
-    response = client.post(reverse("users:status-create"), {"name": "Review"})
-
-    assert response.status_code == 200
-    assert TaskStatus.objects.filter(user=user, slug="review").exists()
 
 
 @pytest.mark.django_db

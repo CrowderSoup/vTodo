@@ -302,6 +302,23 @@ class VtodoRepository(
     }
 
     /** Files are read from the server each time; the phone doesn't keep them. */
+    /** The workspaces this user can add tasks to: where a task can move. Needs the network. */
+    suspend fun moveTargets(): Result<List<WorkspaceDto>> = attempt {
+        withSession { session -> api.fetchWorkspaces(session).filter { it.canWrite } }
+    }
+
+    /**
+     * Moves a task to another workspace. It keeps its status, notes, comments
+     * and files. In a shared workspace the phone only keeps tasks assigned to
+     * you, so a moved task may leave the phone's list.
+     */
+    suspend fun moveToWorkspace(taskId: Long, workspaceId: Long): Result<Unit> = attempt {
+        withSession { session ->
+            api.moveToWorkspace(session, listOf(taskId), workspaceId, workspaceOf(taskId))
+            refreshAfterWrite(session)
+        }
+    }
+
     suspend fun attachments(taskId: Long): Result<List<AttachmentDto>> = attempt {
         withSession { session -> api.fetchAttachments(session, taskId, workspaceOf(taskId)) }
     }

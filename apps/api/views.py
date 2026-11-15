@@ -89,49 +89,24 @@ class AssigneeViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
         return assignable_users(self.request.active_workspace)
 
 
-class TaskStatusViewSet(viewsets.ModelViewSet):
+class TaskStatusViewSet(
+    viewsets.GenericViewSet,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
+):
+    """The workspace's four statuses (Backlog, To Do, In Progress, Done).
+    They can't be added, removed, renamed or reordered; PATCH changes a
+    status's color."""
+
     serializer_class = TaskStatusSerializer
     lookup_field = "slug"
     permission_classes = WORKSPACE_PERMISSIONS
     workspace_admin = True
+    http_method_names = ["get", "patch", "head", "options"]
 
     def get_queryset(self):
         return TaskStatus.objects.filter(workspace=self.request.active_workspace)
-
-    def perform_create(self, serializer):
-        workspace = self.request.active_workspace
-        order = TaskStatus.objects.filter(workspace=workspace).count()
-        serializer.save(user=self.request.user, workspace=workspace, order=order)
-
-    def perform_update(self, serializer):
-        was_done = serializer.instance.is_done
-        with transaction.atomic():
-            status_row = serializer.save()
-            if status_row.is_done != was_done:
-                lifecycle.status_redefined(status_row)
-
-    @extend_schema(
-        request={"application/json": {"type": "object", "properties": {"order": {"type": "array", "items": {"type": "integer"}}}}},
-        responses={204: None},
-    )
-    @action(detail=False, methods=["post"])
-    def reorder(self, request):
-        order = request.data.get("order")
-        if not isinstance(order, list):
-            return Response({"detail": "order must be a list of status IDs."}, status=status.HTTP_400_BAD_REQUEST)
-
-        statuses = {s.pk: s for s in TaskStatus.objects.filter(pk__in=order)}
-        if statuses:
-            workspace_id = request.active_workspace.pk
-            if any(s.workspace_id != workspace_id for s in statuses.values()):
-                return Response(status=status.HTTP_403_FORBIDDEN)
-
-        for i, pk in enumerate(order):
-            if pk in statuses:
-                statuses[pk].order = i
-                statuses[pk].save(update_fields=["order"])
-
-        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @extend_schema_view(
@@ -225,6 +200,50 @@ class TaskViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             activity.record_deleted(instance, actor=self.request.user, source=source_for_request(self.request))
             instance.delete()
+
+    @extend_schema(
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "ids": {"type": "array", "items": {"type": "integer"}},
+                    "workspace": {"type": "integer"},
+                },
+                "required": ["ids", "workspace"],
+            }
+        },
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "moved": {"type": "array", "items": {"type": "integer"}},
+                    "workspace": {"type": "integer"},
+                },
+            }
+        },
+        description=(
+            "Move tasks from this workspace to another one you can add tasks to. "
+            "Their status, notes, tags, comments, files and history come along. "
+            "An assignee who isn't in the other workspace is cleared, and claims are released."
+        ),
+    )
+    @action(detail=False, methods=["post"], url_path="move-workspace")
+    def move_workspace(self, request):
+        from apps.tasks.moving import MoveError, move_to_workspace, target_workspace
+
+        ids = request.data.get("ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
+            raise ValidationError({"ids": ["A list of task ids."]})
+        tasks = list(self.get_queryset().filter(pk__in=ids).select_related("workspace", "assignee"))
+        missing = sorted(set(ids) - {t.pk for t in tasks})
+        if missing:
+            raise NotFound(f"No such task in this workspace: {', '.join(map(str, missing))}.")
+        try:
+            target = target_workspace(request.user, request.data.get("workspace"))
+            moved = move_to_workspace(request.user, tasks, target, source=source_for_request(request))
+        except MoveError as err:
+            return Response({"detail": err.message}, status=err.status)
+        return Response({"moved": [t.pk for t in moved], "workspace": target.pk})
 
     @extend_schema(
         request={"application/json": {"type": "object", "properties": {"order": {"type": "array", "items": {"type": "integer"}}}}},

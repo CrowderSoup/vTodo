@@ -44,7 +44,7 @@ def calls(monkeypatch):
         recorded.append({"method": method, "url": url, "headers": headers or {}, **kwargs})
         if url.endswith("/workspaces/"):
             return FakeResponse(payload=WORKSPACES)
-        if method == "POST" and url.endswith("/statuses/"):
+        if method == "PATCH" and "/statuses/" in url:
             return FakeResponse(403, {"detail": "You can't change this workspace."})
         return FakeResponse(payload={"id": 1} if method != "GET" else [])
 
@@ -107,7 +107,7 @@ def test_ambiguous_workspace_name_asks_for_the_id(calls):
 
 
 def test_role_errors_from_the_api_are_passed_back(calls):
-    result = server.create_status("Blocked", workspace=7)
+    result = server.update_status("todo", "#ff0000", workspace=7)
 
     assert result == "Error 403: You can't change this workspace."
     assert calls[-1]["headers"] == {"X-Workspace-Id": "7"}
@@ -129,10 +129,18 @@ def test_every_task_and_status_tool_takes_a_workspace():
     names = [
         "list_tasks", "get_task", "create_task", "update_task", "delete_task",
         "move_task", "reorder_tasks", "list_comments", "add_comment",
-        "delete_comment", "list_activity", "list_statuses", "create_status",
-        "update_status", "delete_status", "reorder_statuses",
+        "delete_comment", "list_activity", "list_statuses", "update_status",
         "list_assignees", "claim_task", "release_task", "claim_next_task",
     ]
     for name in names:
         params = inspect.signature(getattr(server, name)).parameters
         assert params["workspace"].default is None, name
+
+
+def test_move_to_workspace_names_the_target(calls):
+    result = json.loads(server.move_to_workspace([3, 4], "Aaron & Avery"))
+
+    assert result == {"id": 1}
+    move = _task_calls(calls)[-1]
+    assert move["method"] == "POST" and move["url"].endswith("/tasks/move-workspace/")
+    assert move["json"] == {"ids": [3, 4], "workspace": 7}

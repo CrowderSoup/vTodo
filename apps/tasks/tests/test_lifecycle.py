@@ -109,33 +109,17 @@ def test_create_into_open_status_starts_open():
 
 
 @pytest.mark.django_db
-def test_flipping_a_status_to_done_completes_its_tasks():
+def test_a_status_cannot_be_flipped_to_done():
     user = User.objects.create_user()
-    task = Task.objects.create(user=user, title="Waiting", status="in_progress", claimed_by=user,
-                               claim_expires_at=timezone.now() + timedelta(minutes=5))
-    other = Task.objects.create(user=user, title="Elsewhere", status="todo")
+    task = Task.objects.create(user=user, title="Waiting", status="in_progress")
 
     _api(user).patch(reverse("taskstatus-detail", args=["in_progress"]), {"is_done": True}, format="json")
 
     task.refresh_from_db()
-    other.refresh_from_db()
-    assert task.state == TaskState.DONE
-    assert task.claimed_by is None
-    assert other.state == TaskState.OPEN
-
-
-@pytest.mark.django_db
-def test_flipping_a_status_from_done_reopens_its_tasks():
-    user = User.objects.create_user()
-    task = Task.objects.create(user=user, title="Finished")
-    move_task(user, task, "done")
-
-    _api(user).patch(reverse("taskstatus-detail", args=["done"]), {"is_done": False}, format="json")
-
-    task.refresh_from_db()
     assert task.state == TaskState.OPEN
-    assert task.previous_status == ""
-    assert not Task.objects.exclude(pk=task.pk).exists()  # no recurrence or copies
+
+
+
 
 
 @pytest.mark.django_db

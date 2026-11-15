@@ -11,6 +11,13 @@ def workspace_nav(request):
     membership = getattr(request, "workspace_membership", None)
     if workspace is None or membership is None:
         return {}
+    found = []
+
+    def places():
+        if not found:
+            found.append(_writable(user))
+        return found[0]
+
     return {
         "active_workspace": workspace,
         "workspace_membership": membership,
@@ -18,4 +25,14 @@ def workspace_nav(request):
         "can_write_workspace": membership.can_write(),
         "can_admin_workspace": membership.can_admin(),
         "workspace_role_choices": Membership.ROLE_CHOICES,
+        # Where tasks can be moved to. Callables, so pages that don't offer a
+        # move don't pay for the query (and those that do pay once).
+        "writable_workspaces": places,
+        "can_move_tasks": lambda: len(places()) > 1,
     }
+
+
+def _writable(user):
+    from apps.tasks.moving import writable_workspaces
+
+    return writable_workspaces(user)

@@ -173,6 +173,7 @@ def finish_upload(*, task, file_id, actor, source, comment=None):
             file_id=file_id,
             defaults={
                 "workspace_id": task.workspace_id,
+                "vupload_owner": info["owner"],
                 "task": task,
                 "comment": comment,
                 "uploaded_by": actor if getattr(actor, "pk", None) else None,

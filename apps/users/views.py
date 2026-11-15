@@ -346,45 +346,6 @@ def _status_list_context(request):
     }
 
 
-class TaskStatusCreateView(LoginRequiredMixin, View):
-    def post(self, request):
-        from django.http import HttpResponse
-        from django.utils.text import slugify
-
-        from apps.tasks.models import TaskStatus
-        from apps.workspaces.access import active_workspace, ensure_can_admin
-
-        ensure_can_admin(request)
-        name = request.POST.get("name", "").strip()
-        is_done = request.POST.get("is_done") == "on"
-        if not name:
-            return HttpResponse(status=422)
-
-        workspace = active_workspace(request)
-        slug = slugify(name)
-        order = TaskStatus.objects.filter(workspace=workspace).count()
-        TaskStatus.objects.get_or_create(
-            workspace=workspace,
-            slug=slug,
-            defaults={"user": request.user, "name": name, "is_done": is_done, "order": order},
-        )
-
-        return render(request, "users/_status_list.html", _status_list_context(request))
-
-
-class TaskStatusDeleteView(LoginRequiredMixin, View):
-    def post(self, request, pk):
-        from apps.tasks.models import TaskStatus
-        from apps.workspaces.access import active_workspace, ensure_can_admin
-
-        ensure_can_admin(request)
-        status = get_object_or_404(TaskStatus, workspace=active_workspace(request), pk=pk)
-
-        status.delete()
-        request.user.refresh_from_db(fields=["default_status"])
-        return render(request, "users/_status_list.html", _status_list_context(request))
-
-
 class TaskStatusColorUpdateView(LoginRequiredMixin, View):
     def post(self, request, pk):
         import re

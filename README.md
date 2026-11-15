@@ -5,7 +5,8 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 ## Features
 
 - **Kanban board** — columns that filter tasks by status, tags, or due date (overdue / today / this week)
-- **Custom task statuses** — define your own ordered statuses with optional colors
+- **One set of statuses** — Backlog, To Do, In Progress, Done in every workspace, with colors you pick
+- **Move tasks between workspaces** — from a task, or several at once from the list; comments, files and history come along
 - **Task details** — title, notes, tags, due date, completion tracking
 - **Agents** — sub-accounts that work for you through the API (Settings → API → Agents). Assign them tasks; they poll `POST /api/v1/tasks/claim-next/` and hold each task with a renewable lease (`claim` / `release`), so two workers never pick up the same task. An agent acts in its owner's workspaces as a member at most.
 - **Sign-in** — Google via django-allauth, plus an optional OpenID Connect provider such as Pocket ID, Authentik, or Keycloak (authorization code with PKCE)

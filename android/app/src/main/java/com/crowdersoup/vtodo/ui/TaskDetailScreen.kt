@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -39,6 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.data.WorkspaceDto
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.dueChipLabel
 import com.crowdersoup.vtodo.today.fileSizeLabel
@@ -87,19 +90,22 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
                     style = MaterialTheme.typography.labelLarge,
                     color = Vtodo.colors.inkSubtle,
                 )
-                if (draft.workspaceName.isNotBlank()) {
-                    Pill(
-                        text = draft.workspaceName,
-                        small = true,
-                        icon = VIcons.Folder,
-                        onClick = { viewModel.filterList(ChipFilter.Workspace(draft.workspaceId, draft.workspaceName)) },
-                    )
-                }
             }
             Text(text = draft.title, style = MaterialTheme.typography.headlineMedium)
         }
 
         RowCard {
+            PropertyRow(VIcons.Folder, stringResource(R.string.workspace)) {
+                WorkspacePicker(
+                    current = draft.workspaceName.ifBlank { stringResource(R.string.personal) },
+                    currentId = draft.workspaceId,
+                    targets = state.moveTargets,
+                    enabled = draft.id !in state.busy,
+                    onOpen = viewModel::loadMoveTargets,
+                    onPick = viewModel::moveToWorkspace,
+                )
+            }
+            RowDivider()
             PropertyRow(VIcons.Clock, stringResource(R.string.due_date)) {
                 if (due != null) {
                     Pill(
@@ -170,6 +176,53 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
             enabled = draft.id !in state.busy && !state.saving,
             onRemove = viewModel::deleteTask,
         )
+    }
+}
+
+/** The task's workspace; tap to move it to another one. */
+@Composable
+private fun WorkspacePicker(
+    current: String,
+    currentId: Long,
+    targets: List<WorkspaceDto>,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onPick: (WorkspaceDto) -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Box {
+        Pill(
+            text = current,
+            small = true,
+            onClick = if (enabled) ({
+                open = true
+                onOpen()
+            }) else null,
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            Text(
+                text = stringResource(R.string.move_to).uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            val others = targets.filter { it.id != currentId && !(currentId == 0L && it.isPersonal) }
+            if (targets.isEmpty()) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.loading)) }, onClick = {}, enabled = false)
+            } else if (others.isEmpty()) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.no_other_workspaces)) }, onClick = {}, enabled = false)
+            }
+            others.forEach { workspace ->
+                DropdownMenuItem(
+                    text = { Text(workspace.name) },
+                    leadingIcon = { Icon(VIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        open = false
+                        onPick(workspace)
+                    },
+                )
+            }
+        }
     }
 }
 

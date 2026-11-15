@@ -18,7 +18,8 @@ class TaskStatusSerializer(serializers.ModelSerializer):
     class Meta:
         model = TaskStatus
         fields = ["id", "name", "slug", "order", "color", "is_done"]
-        read_only_fields = ["slug"]
+        # Every workspace has the same four statuses; only the color changes.
+        read_only_fields = ["id", "name", "slug", "order", "is_done"]
 
 
 class TaskCommentSerializer(serializers.ModelSerializer):

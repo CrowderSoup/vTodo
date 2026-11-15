@@ -10,6 +10,7 @@ import com.crowdersoup.vtodo.VtodoApp
 import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
+import com.crowdersoup.vtodo.data.WorkspaceDto
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.OpenTask
@@ -87,10 +88,14 @@ data class AppUiState(
     val refreshing: Boolean = false,
     val saving: Boolean = false,
     val message: String? = null,
+    // Something that worked and is worth saying, like "Moved to Chores."
+    val notice: String? = null,
     val busy: Set<Long> = emptySet(),
     // Why the server signed this phone out, for the sign-in screen.
     val signedOutReason: String? = null,
     val files: FilesUi = FilesUi(),
+    // Workspaces the open task can move to, fetched when asked for.
+    val moveTargets: List<WorkspaceDto> = emptyList(),
     // Search text and chip filters for the list. Kept while a task is open,
     // so coming back lands on the same narrowed list.
     val query: ListQuery = ListQuery(),
@@ -105,9 +110,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val refreshing = MutableStateFlow(false)
     private val saving = MutableStateFlow(false)
     private val message = MutableStateFlow<String?>(null)
+    private val notice = MutableStateFlow<String?>(null)
     private val busy = MutableStateFlow<Set<Long>>(emptySet())
     private val files = MutableStateFlow(FilesUi())
     private val query = MutableStateFlow(ListQuery())
+    private val moveTargets = MutableStateFlow<List<WorkspaceDto>>(emptyList())
 
     // Survives rotation with this ViewModel, and is gone after process death.
     private var launchIntentConsumed = false
@@ -120,11 +127,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         combine(section, screen, draft, newTask) { section, screen, draft, newTask ->
             Chrome(section, screen, draft, newTask)
         },
-        combine(refreshing, saving, message, busy) { refreshing, saving, message, busy ->
-            Activity(refreshing, saving, message, busy)
+        combine(refreshing, saving, message, busy, notice) { refreshing, saving, message, busy, notice ->
+            Activity(refreshing, saving, message, busy, notice)
         },
-        combine(files, query) { files, query -> files to query },
-    ) { (session, signedOutReason), lists, chrome, activity, (files, query) ->
+        combine(files, query, moveTargets) { files, query, targets -> Triple(files, query, targets) },
+    ) { (session, signedOutReason), lists, chrome, activity, (files, query, targets) ->
         AppUiState(
             signedIn = session != null,
             signedOutReason = signedOutReason,
@@ -138,9 +145,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             refreshing = activity.refreshing,
             saving = activity.saving,
             message = activity.message,
+            notice = activity.notice,
             busy = activity.busy,
             files = files,
             query = query,
+            moveTargets = targets,
         )
     }.stateIn(
         viewModelScope,
@@ -211,6 +220,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             refreshTodayWidget(getApplication())
             refreshing.value = false
         }
+    }
+
+    fun dismissNotice() {
+        notice.value = null
     }
 
     fun showSection(next: Section) {
@@ -445,6 +458,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Loads where the open task can move to, for the workspace picker. */
+    fun loadMoveTargets() {
+        viewModelScope.launch {
+            graph.repository.moveTargets()
+                .onSuccess { moveTargets.value = it }
+                .onFailure { message.value = it.message ?: "Couldn't load your workspaces." }
+        }
+    }
+
+    fun moveToWorkspace(target: WorkspaceDto) {
+        val current = draft.value ?: return
+        if (target.id == current.workspaceId || current.id in busy.value) return
+        viewModelScope.launch {
+            busy.value = busy.value + current.id
+            message.value = null
+            val result = graph.repository.moveToWorkspace(current.id, target.id)
+            refreshTodayWidget(getApplication())
+            result.onSuccess {
+                showList()
+                notice.value = "Moved to ${target.name}."
+            }.onFailure { message.value = it.message ?: "Couldn't move that task." }
+            busy.value = busy.value - current.id
+        }
+    }
+
     fun complete(taskId: Long) {
         if (taskId in busy.value) return
         viewModelScope.launch {
@@ -501,6 +539,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val saving: Boolean,
         val message: String?,
         val busy: Set<Long>,
+        val notice: String?,
     )
 }
 

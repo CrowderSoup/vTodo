@@ -500,6 +500,26 @@ def move_task(id: int, new_status: str, workspace: int | str | None = None) -> s
 
 
 @_tool()
+def move_to_workspace(ids: list[int], to: int | str, workspace: int | str | None = None) -> str:
+    """Move tasks to another workspace.
+
+    ids are task ids in `workspace` (the one they're in now; leave it out for
+    Personal). `to` is the workspace to move them to, by id or name from
+    list_workspaces. Every workspace has the same statuses, so each task
+    keeps its status, notes, tags, comments, files and history. An assignee
+    who isn't in the other workspace is cleared, and claims are released.
+    """
+    try:
+        client = _client(workspace)
+        target = _resolve_workspace(client, to)
+        if target is None:
+            target = next(w["id"] for w in client.list_workspaces() if w["kind"] == "personal")
+        return _ok(client.move_to_workspace(ids, target))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@_tool()
 def reorder_tasks(ids: list[int], workspace: int | str | None = None) -> str:
     """Set the display order of a set of tasks.
 
@@ -822,7 +842,8 @@ def list_activity(task_id: int, workspace: int | str | None = None) -> str:
 
 @_tool()
 def list_statuses(workspace: int | str | None = None) -> str:
-    """List your task statuses.
+    """List the workspace's statuses: Backlog, To Do, In Progress and Done,
+    the same four in every workspace.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
     """
@@ -833,72 +854,16 @@ def list_statuses(workspace: int | str | None = None) -> str:
 
 
 @_tool()
-def create_status(
-    name: str,
-    color: str | None = None,
-    is_done: bool | None = None,
-    workspace: int | str | None = None,
-) -> str:
-    """Create a new status. color is a hex string e.g. #ff0000.
+def update_status(slug: str, color: str, workspace: int | str | None = None) -> str:
+    """Change a status's color (a hex string like #ff0000, or "" for the default).
+
+    Every workspace has the same four statuses (backlog, todo, in_progress,
+    done); they can't be added, removed, renamed or reordered.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
     """
     try:
-        return _ok(_client(workspace).create_status(name, color=color, is_done=is_done))
-    except VtodoAPIError as e:
-        return _err(e)
-
-
-@_tool()
-def update_status(
-    slug: str,
-    name: str | None = None,
-    color: str | None = None,
-    is_done: bool | None = None,
-    workspace: int | str | None = None,
-) -> str:
-    """Update one or more fields on an existing status (identified by slug).
-
-    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
-    """
-    fields: dict[str, Any] = {}
-    if name is not None:
-        fields["name"] = name
-    if color is not None:
-        fields["color"] = color
-    if is_done is not None:
-        fields["is_done"] = is_done
-    try:
-        return _ok(_client(workspace).update_status(slug, **fields))
-    except VtodoAPIError as e:
-        return _err(e)
-
-
-@_tool()
-def delete_status(slug: str, workspace: int | str | None = None) -> str:
-    """Delete a status column by its slug.
-
-    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
-    """
-    try:
-        _client(workspace).delete_status(slug)
-        return f"Status '{slug}' deleted."
-    except VtodoAPIError as e:
-        return _err(e)
-
-
-@_tool()
-def reorder_statuses(ids: list[int], workspace: int | str | None = None) -> str:
-    """Set the display order of a set of status columns.
-
-    Pass status IDs in the order you want them to appear. Reordering statuses
-    you don't own is rejected.
-
-    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
-    """
-    try:
-        _client(workspace).reorder_statuses(ids)
-        return f"Reordered {len(ids)} status(es)."
+        return _ok(_client(workspace).update_status(slug, color=color))
     except VtodoAPIError as e:
         return _err(e)
 
