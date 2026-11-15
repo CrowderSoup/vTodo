@@ -624,7 +624,7 @@
   }
 
   function closeOpenDisclosures(exception) {
-    document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .nav-collapsible-menu.open, .user-menu-popover.open").forEach(function (menu) {
+    document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .user-menu-popover.open").forEach(function (menu) {
       if (menu !== exception && !(exception && menu.contains(exception))) {
         menu.classList.remove("open");
       }
@@ -701,7 +701,20 @@
     }
   });
 
+  // The sidebar is a drawer below 900px (see .sidebar in app.css).
+  function setSidebarOpen(open) {
+    document.documentElement.classList.toggle("sidebar-open", open);
+  }
+
   document.addEventListener("click", function (event) {
+    if (event.target.closest("[data-sidebar-toggle]")) {
+      setSidebarOpen(!document.documentElement.classList.contains("sidebar-open"));
+      return;
+    }
+    if (event.target.closest("[data-sidebar-close]")) {
+      setSidebarOpen(false);
+    }
+
     var disclosureToggle = event.target.closest("[data-disclosure-toggle]");
     if (disclosureToggle) {
       event.preventDefault();
@@ -746,7 +759,6 @@
 
     if (
       !event.target.closest(".filter-bar-trigger-container") &&
-      !event.target.closest(".nav-collapsible-wrap") &&
       !event.target.closest(".user-menu")
     ) {
       closeOpenDisclosures(null);
@@ -760,6 +772,7 @@
       }
       closeTaskPanel();
       closeOpenDisclosures(null);
+      setSidebarOpen(false);
     }
   });
 

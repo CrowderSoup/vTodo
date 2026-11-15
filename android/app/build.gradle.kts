@@ -113,13 +113,29 @@ abstract class SyncBrandTask : DefaultTask() {
         }
         val light = block(":root")
         val dark = block("[data-theme=\"dark\"]")
+        // The palette tokens (vJournal's names), not the aliases built on them.
         val pairs = listOf(
-            "bg" to "--bg",
-            "bg_elevated" to "--bg-elevated",
-            "text" to "--text",
-            "text_soft" to "--text-soft",
-            "accent" to "--accent",
+            "bg" to "--paper",
+            "bg_elevated" to "--paper-2",
+            "card" to "--card",
+            "text" to "--ink",
+            "text_soft" to "--ink-soft",
+            "text_subtle" to "--ink-subtle",
+            "line" to "--line",
+            "line_soft" to "--line-soft",
+            "box_line" to "--box-line",
+            "accent" to "--teal",
+            "accent_strong" to "--teal-strong",
+            "accent_soft" to "--teal-soft",
+            "on_accent" to "--on-teal",
+            "copper" to "--copper",
+            "marigold" to "--marigold",
+            "marigold_soft" to "--marigold-soft",
+            "marigold_ink" to "--marigold-ink",
+            "success" to "--success",
+            "success_soft" to "--success-soft",
             "danger" to "--danger",
+            "danger_soft" to "--danger-soft",
         )
         val colors = pairs.map { (key, variable) -> key to hex(light, variable) } +
             pairs.map { (key, variable) -> "dark_$key" to hex(dark, variable) }

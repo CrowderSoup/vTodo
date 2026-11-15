@@ -556,12 +556,12 @@ def test_board_columns_have_no_per_lane_add_task_or_actions_menu(logged_in_clien
 
 
 @pytest.mark.django_db
-def test_board_renders_fab_for_task_creation(logged_in_client):
+def test_board_header_has_a_new_task_button(logged_in_client):
     client, _ = logged_in_client
     response = client.get(reverse("boards:board"))
     content = response.content.decode()
     assert response.status_code == 200
-    assert 'class="board-fab"' in content
+    assert 'class="btn-primary new-task-btn"' in content
     assert f'hx-get="{reverse("boards:task-panel-create")}"' in content
 
 

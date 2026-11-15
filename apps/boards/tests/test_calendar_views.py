@@ -477,7 +477,7 @@ def test_task_panel_update_from_board_oob_uses_full_card(logged_in_client):
 
 
 def _calendar_nav_link_html(content):
-    match = re.search(r'<a class="nav-link[^"]*" href="/calendar/">Calendar</a>', content)
+    match = re.search(r'<a class="nav-link[^"]*" href="/calendar/"[^>]*>.*?Calendar</span></a>', content)
     assert match, "calendar nav link not found"
     return match.group(0)
 
