@@ -195,9 +195,9 @@ def test_cards_and_rows_show_a_file_count(fake_vupload, owner):
     upload(c, fake_vupload, task)
     upload(c, fake_vupload, task)
     board_html = c.get(reverse("boards:board")).content.decode()
-    assert "📎 2" in board_html and board_html.count("📎") == 1
+    assert 'title="2 files"' in board_html and board_html.count("files\"><svg") == 1
     list_html = c.get(reverse("list:list")).content.decode()
-    assert "📎 2" in list_html
+    assert 'title="2 files"' in list_html
 
 
 def test_files_section_hidden_when_attachments_are_off(db, owner, settings):

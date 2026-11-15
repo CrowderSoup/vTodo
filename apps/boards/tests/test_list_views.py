@@ -90,7 +90,7 @@ def test_hiding_done_tasks_from_the_list(logged_in, user, board):
     assert logged_in.session["board_filter"][str(board.pk)]["show_done"] is False
     assert response.context["active_filter_count"] == 1
     html = response.content.decode()
-    assert 'id="board-filter" class="nav-filter-slot" hx-swap-oob="true"' in html
+    assert 'id="board-filter" class="page-tools" hx-swap-oob="true"' in html
     assert "1 of 2 hidden" in html
 
     response = logged_in.post(

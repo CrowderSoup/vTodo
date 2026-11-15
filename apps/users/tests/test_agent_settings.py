@@ -110,7 +110,7 @@ def test_assign_from_the_task_panel(client):
     assert task.assignee == agent
 
     panel = client.get(reverse("boards:task-panel", args=[task.pk]))
-    assert b"Assigned to Coder" in panel.content
+    assert b'title="Assigned to Coder"' in panel.content
 
     bad = client.post(reverse("boards:task-panel-update", args=[task.pk]), {**data, "assignee": stranger.pk})
     assert bad.status_code == 422
@@ -195,4 +195,4 @@ def test_board_cards_show_the_assignee(client):
 
     board = client.get(reverse("boards:board"))
 
-    assert b"@Coder" in board.content
+    assert b'title="Assigned to Coder"' in board.content

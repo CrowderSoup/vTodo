@@ -25,26 +25,25 @@ def test_mobile_two_column_form_grid_stacks_fields():
     ) in css
 
 
-def test_mobile_nav_filter_bar_wraps_to_its_own_row():
-    """On narrow screens the board's Archive/Filters bar must drop to a row of its
-    own below the brand/hamburger/avatar row -- sharing one non-wrapping row with
-    them overflowed and visually overlapped the brand (nav items don't shrink
-    below their content's min-content width by default)."""
+def test_sidebar_becomes_a_drawer_on_narrow_screens():
+    """Below 900px the sidebar slides in over the page (toggled from the
+    mobile bar) instead of taking a column of a phone's width."""
     css = CSS_PATH.read_text()
 
-    assert "@media (max-width: 820px)" in css
-    assert "flex-wrap: wrap;\n    border-radius: 16px;" in css
-    assert "flex-basis: 100%;" in css
+    assert "@media (max-width: 900px)" in css
+    assert "html.sidebar-open .sidebar {\n    transform: none;" in css
+    assert ".mobile-bar,\n.sidebar-scrim {\n  display: none;\n}" in css
 
 
-def test_nav_filter_slot_spaces_its_buttons():
-    """Filters and Archive done cards sit side by side in the header; without a
-    gap they butt right up against each other."""
+def test_page_tools_space_their_buttons():
+    """Search, Filters and Archive done cards sit side by side in the page
+    header; without a gap they butt right up against each other."""
     css = CSS_PATH.read_text()
 
     assert (
-        ".nav-filter-slot {\n"
+        ".page-tools {\n"
         "  display: flex;\n"
+        "  flex-wrap: wrap;\n"
         "  align-items: center;\n"
         "  gap: 0.5rem;\n"
     ) in css

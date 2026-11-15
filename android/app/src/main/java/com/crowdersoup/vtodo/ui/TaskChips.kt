@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -20,21 +19,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.today.statusColorArgb
 
+/** A status: its colour as a dot. Selected fills it; active (filtering by it) rings it. */
 @Composable
 fun StatusChip(
     name: String,
     colorHex: String,
     selected: Boolean,
     onClick: (() -> Unit)? = null,
-    // Outlined in the status colour: the list is filtered to this status.
     active: Boolean = false,
 ) {
+    val colors = Vtodo.colors
     val tint = statusColorArgb(colorHex)?.let(::Color) ?: MaterialTheme.colorScheme.primary
-    val background = if (selected) tint.copy(alpha = if (active) 0.32f else 0.16f) else Color.Transparent
+    val background = when {
+        active -> colors.tealSoft
+        selected -> colors.lineSoft
+        else -> Color.Transparent
+    }
     val border = when {
-        active -> tint
-        selected -> tint.copy(alpha = 0.0f)
-        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+        active -> MaterialTheme.colorScheme.primary
+        selected -> Color.Transparent
+        else -> colors.line
     }
     Row(
         modifier = Modifier
@@ -42,9 +46,9 @@ fun StatusChip(
             .background(background)
             .border(1.dp, border, CircleShape)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Box(
             modifier = Modifier
@@ -55,29 +59,14 @@ fun StatusChip(
         Text(
             text = name,
             style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = if (selected || active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
 
 @Composable
 fun TagChip(text: String, onClick: (() -> Unit)? = null, active: Boolean = false) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(
-                if (active) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                },
-            )
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-    )
+    Pill(text = text, tone = if (active) ChipTone.Teal else ChipTone.Plain, onClick = onClick)
 }
 
 @Composable
@@ -87,25 +76,10 @@ fun MetaChip(
     onClick: (() -> Unit)? = null,
     active: Boolean = false,
 ) {
-    val color = when {
-        danger -> MaterialTheme.colorScheme.error
-        active -> MaterialTheme.colorScheme.onPrimaryContainer
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    val tone = when {
+        danger -> ChipTone.Danger
+        active -> ChipTone.Teal
+        else -> ChipTone.Plain
     }
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelLarge,
-        color = color,
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(
-                when {
-                    danger -> MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
-                    active -> MaterialTheme.colorScheme.primaryContainer
-                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                },
-            )
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-    )
+    Pill(text = text, tone = tone, onClick = onClick)
 }
