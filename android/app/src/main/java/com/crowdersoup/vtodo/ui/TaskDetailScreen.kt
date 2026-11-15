@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.dueChipLabel
 import com.crowdersoup.vtodo.today.fileSizeLabel
 import com.crowdersoup.vtodo.today.recurrenceLabel
@@ -39,7 +40,9 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.task)) },
+                title = {
+                    Text(draft?.let { stringResource(R.string.task_number, it.id) } ?: stringResource(R.string.task))
+                },
                 navigationIcon = {
                     TextButton(onClick = viewModel::showList) {
                         Text(stringResource(R.string.back))
@@ -83,7 +86,10 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (draft.workspaceName.isNotBlank()) {
-                        MetaChip(text = draft.workspaceName)
+                        MetaChip(
+                            text = draft.workspaceName,
+                            onClick = { viewModel.filterList(ChipFilter.Workspace(draft.workspaceId, draft.workspaceName)) },
+                        )
                     }
                     if (due != null) {
                         MetaChip(
@@ -110,7 +116,9 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
             if (draft.tags.isNotEmpty()) {
                 SectionLabel(stringResource(R.string.tags))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    draft.tags.forEach { tag -> TagChip(tag) }
+                    draft.tags.forEach { tag ->
+                        TagChip(tag, onClick = { viewModel.filterList(ChipFilter.Tag(tag)) })
+                    }
                 }
             }
             SectionLabel(stringResource(R.string.notes))
