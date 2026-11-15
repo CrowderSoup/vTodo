@@ -3,6 +3,7 @@ package com.crowdersoup.vtodo
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.OpenTask
+import com.crowdersoup.vtodo.today.ProjectScope
 import com.crowdersoup.vtodo.today.TodayTask
 import com.crowdersoup.vtodo.today.matching
 import com.crowdersoup.vtodo.today.taskNumber
@@ -22,6 +23,8 @@ class TaskFiltersTest {
         tags: List<String> = emptyList(),
         workspaceId: Long = 1,
         workspaceName: String = "",
+        projectId: Long? = null,
+        projectName: String = "",
     ) = OpenTask(
         id = id,
         title = title,
@@ -34,10 +37,12 @@ class TaskFiltersTest {
         tags = tags,
         workspaceId = workspaceId,
         workspaceName = workspaceName,
+        projectId = projectId,
+        projectName = projectName,
     )
 
     private val tasks = listOf(
-        task(12, "Pay rent", tags = listOf("Home", "money")),
+        task(12, "Pay rent", tags = listOf("Home", "money"), projectId = 40, projectName = "Bills"),
         task(120, "Call plumber", notes = "Kitchen sink leaks", tags = listOf("home")),
         task(7, "Ship release 12", status = "Doing", workspaceId = 2, workspaceName = "Aaron & Avery"),
     )
@@ -90,8 +95,29 @@ class TaskFiltersTest {
     }
 
     @Test
-    fun workspaceFilterMatchesById() {
-        assertEquals(listOf(7L), ids(ListQuery(filters = listOf(ChipFilter.Workspace(2, "Aaron & Avery")))))
+    fun aProjectScopeShowsItsTasks() {
+        assertEquals(listOf(12L), ids(ListQuery(scope = ProjectScope.Project(40))))
+    }
+
+    @Test
+    fun anInboxScopeShowsThatWorkspacesUnfiledTasks() {
+        assertEquals(listOf(120L), ids(ListQuery(scope = ProjectScope.Inbox(1))))
+        assertEquals(listOf(7L), ids(ListQuery(scope = ProjectScope.Inbox(2))))
+    }
+
+    @Test
+    fun theScopeIsntASearch() {
+        val query = ListQuery(scope = ProjectScope.Project(40))
+        assertFalse(query.isActive)
+        val searching = query.copy(text = "rent")
+        assertEquals(listOf(12L), ids(searching))
+        assertEquals(ProjectScope.Project(40), searching.cleared().scope)
+        assertFalse(searching.cleared().isActive)
+    }
+
+    @Test
+    fun searchMatchesTheProjectName() {
+        assertEquals(listOf(12L), ids(ListQuery(text = "bills")))
     }
 
     @Test

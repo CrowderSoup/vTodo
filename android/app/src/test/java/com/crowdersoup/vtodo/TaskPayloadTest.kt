@@ -29,6 +29,19 @@ class TaskPayloadTest {
     }
 
     @Test
+    fun aNewTaskNamesItsProject() {
+        val json = taskPayload(base.copy(project = 7), null)
+        assertEquals(JsonPrimitive(7L), json["project"])
+    }
+
+    @Test
+    fun editsLeaveTheProjectAlone() {
+        // Refiling goes through move-workspace, not a PATCH.
+        val json = taskPayload(base.copy(project = 7, title = "New"), base.copy(project = 7))
+        assertEquals(setOf("title"), json.keys)
+    }
+
+    @Test
     fun sendsOnlyTheChangedTitle() {
         val json = taskPayload(base.copy(title = "Water the plants"), base)
         assertEquals(setOf("title"), json.keys)

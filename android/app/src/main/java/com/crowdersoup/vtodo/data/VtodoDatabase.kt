@@ -8,9 +8,11 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import com.crowdersoup.vtodo.today.ProjectRecord
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.StatusRecord
 import com.crowdersoup.vtodo.today.TaskRecord
+import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.builtins.ListSerializer
@@ -36,6 +38,29 @@ data class TaskEntity(
     val workspaceId: Long = 0,
     // Blank for the personal workspace.
     val workspaceName: String = "",
+    // Null: the workspace's Inbox.
+    val projectId: Long? = null,
+)
+
+/** Every workspace this user is in, so the project picker can list them. */
+@Entity(tableName = "workspaces")
+data class WorkspaceEntity(
+    @PrimaryKey val id: Long,
+    val name: String,
+    val kind: String,
+    val canWrite: Boolean,
+    // The server's order: personal first, then by name.
+    val position: Int,
+)
+
+/** A workspace's projects, archived ones too: their tasks still name them. */
+@Entity(tableName = "projects")
+data class ProjectEntity(
+    @PrimaryKey val id: Long,
+    val workspaceId: Long,
+    val name: String,
+    val color: String,
+    val isArchived: Boolean,
 )
 
 @Entity(tableName = "statuses", primaryKeys = ["workspaceId", "slug"])
@@ -67,9 +92,51 @@ fun TaskDto.toEntity(workspace: WorkspaceDto) = TaskEntity(
     recurrenceFrom = recurrenceFrom.ifBlank { RECURRENCE_FROM_COMPLETION },
     workspaceId = workspace.id,
     workspaceName = if (workspace.isPersonal) "" else workspace.name,
+    projectId = project,
 )
 
-fun TaskEntity.toRecord() = TaskRecord(
+fun WorkspaceDto.toEntity(position: Int) = WorkspaceEntity(
+    id = id,
+    name = name,
+    kind = kind,
+    canWrite = canWrite,
+    position = position,
+)
+
+fun ProjectDto.toEntity(workspaceId: Long) = ProjectEntity(
+    id = id,
+    workspaceId = workspaceId,
+    name = name,
+    color = color,
+    isArchived = isArchived,
+)
+
+fun ProjectEntity.toRecord() = ProjectRecord(
+    id = id,
+    workspaceId = workspaceId,
+    name = name,
+    color = color,
+    isArchived = isArchived,
+)
+
+/** Workspaces in order, each with its projects that aren't archived, by name. */
+fun workspaceRecords(workspaces: List<WorkspaceEntity>, projects: List<ProjectEntity>): List<WorkspaceRecord> {
+    val byWorkspace = projects.filter { !it.isArchived }.groupBy { it.workspaceId }
+    return workspaces.sortedBy { it.position }.map { ws ->
+        WorkspaceRecord(
+            id = ws.id,
+            name = ws.name,
+            personal = ws.kind == "personal",
+            canWrite = ws.canWrite,
+            projects = byWorkspace[ws.id].orEmpty()
+                .sortedBy { it.name.lowercase() }
+                .map { it.toRecord() },
+        )
+    }
+}
+
+/** [projects] by id, to name each task's project. */
+fun TaskEntity.toRecord(projects: Map<Long, ProjectEntity> = emptyMap()) = TaskRecord(
     id = id,
     title = title,
     status = status,
@@ -84,6 +151,9 @@ fun TaskEntity.toRecord() = TaskRecord(
     recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom.orEmpty()),
     workspaceId = workspaceId,
     workspaceName = workspaceName,
+    projectId = projectId,
+    projectName = projectId?.let { projects[it]?.name }.orEmpty(),
+    projectColor = projectId?.let { projects[it]?.color }.orEmpty(),
 )
 
 fun StatusDto.toEntity(workspaceId: Long) = StatusEntity(
@@ -144,6 +214,36 @@ interface StatusDao {
     suspend fun insertAll(statuses: List<StatusEntity>)
 }
 
+@Dao
+interface WorkspaceDao {
+    @Query("SELECT * FROM workspaces")
+    fun observe(): Flow<List<WorkspaceEntity>>
+
+    @Query("SELECT * FROM workspaces")
+    suspend fun all(): List<WorkspaceEntity>
+
+    @Query("DELETE FROM workspaces")
+    suspend fun clear()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(workspaces: List<WorkspaceEntity>)
+}
+
+@Dao
+interface ProjectDao {
+    @Query("SELECT * FROM projects")
+    fun observe(): Flow<List<ProjectEntity>>
+
+    @Query("SELECT * FROM projects")
+    suspend fun all(): List<ProjectEntity>
+
+    @Query("DELETE FROM projects")
+    suspend fun clear()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(projects: List<ProjectEntity>)
+}
+
 private val tagJson = Json { ignoreUnknownKeys = true }
 private val tagListSerializer = ListSerializer(String.serializer())
 
@@ -154,11 +254,13 @@ internal fun tagsFromJson(raw: String): List<String> {
 }
 
 @Database(
-    entities = [TaskEntity::class, StatusEntity::class],
-    version = 5,
+    entities = [TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class],
+    version = 6,
     exportSchema = false,
 )
 abstract class VtodoDatabase : RoomDatabase() {
     abstract fun taskDao(): TaskDao
     abstract fun statusDao(): StatusDao
+    abstract fun workspaceDao(): WorkspaceDao
+    abstract fun projectDao(): ProjectDao
 }

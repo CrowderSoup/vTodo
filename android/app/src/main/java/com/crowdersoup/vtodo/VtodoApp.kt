@@ -59,13 +59,30 @@ private val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+private val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        // Null is the Inbox. The next sync fills in projects and workspaces.
+        db.execSQL("ALTER TABLE tasks ADD COLUMN projectId INTEGER")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS workspaces (" +
+                "id INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, " +
+                "canWrite INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(id))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS projects (" +
+                "id INTEGER NOT NULL, workspaceId INTEGER NOT NULL, name TEXT NOT NULL, " +
+                "color TEXT NOT NULL, isArchived INTEGER NOT NULL, PRIMARY KEY(id))",
+        )
+    }
+}
+
 class AppGraph(context: Application) {
     val sessionStore = SessionStore(context)
     val database: VtodoDatabase = Room.databaseBuilder(
         context,
         VtodoDatabase::class.java,
         "vtodo.db",
-    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
     val repository = VtodoRepository(
         database,
         VtodoApi(),
