@@ -37,34 +37,36 @@ data class StatusRecord(
 )
 
 data class OpenTask(
-    val id: Long,
-    val title: String,
+    override val id: Long,
+    override val title: String,
     val statusSlug: String,
-    val statusName: String,
+    override val statusName: String,
     val dueDate: LocalDate?,
     val dueTime: LocalTime?,
-    val notes: String,
+    override val notes: String,
     val sortOrder: Int,
     val statusColor: String = "",
-    val tags: List<String> = emptyList(),
+    override val tags: List<String> = emptyList(),
     val recurrenceDays: Int? = null,
     val recurrenceFrom: String = RECURRENCE_FROM_COMPLETION,
-    val workspaceId: Long = 0,
-    val workspaceName: String = "",
-)
+    override val workspaceId: Long = 0,
+    override val workspaceName: String = "",
+) : ListedTask
 
 data class TodayTask(
-    val id: Long,
-    val title: String,
+    override val id: Long,
+    override val title: String,
     val dueDate: LocalDate,
     val dueTime: LocalTime?,
     val sortOrder: Int,
-    val statusName: String = "",
+    override val statusName: String = "",
     val statusColor: String = "",
-    val tags: List<String> = emptyList(),
+    override val tags: List<String> = emptyList(),
     val recurrenceDays: Int? = null,
-    val workspaceName: String = "",
-)
+    override val workspaceName: String = "",
+    override val notes: String = "",
+    override val workspaceId: Long = 0,
+) : ListedTask
 
 /** The task's status in its own workspace, if this phone has it. */
 fun statusOf(task: TaskRecord, statuses: List<StatusRecord>): StatusRecord? =
@@ -108,6 +110,8 @@ object TodayTasks {
             tags = task.tags,
             recurrenceDays = task.recurrenceDays?.takeIf { it >= 1 },
             workspaceName = task.workspaceName,
+            notes = task.notes,
+            workspaceId = task.workspaceId,
         )
     }
 }

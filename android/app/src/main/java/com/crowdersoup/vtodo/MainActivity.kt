@@ -3,6 +3,7 @@ package com.crowdersoup.vtodo
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -33,6 +34,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             VtodoTheme {
                 val state by viewModel.state.collectAsStateWithLifecycle()
+                // Back steps out of a task or editor instead of closing the app.
+                BackHandler(enabled = state.signedIn && state.screen != Screen.List) {
+                    if (state.screen == Screen.Task) viewModel.showList() else viewModel.backFromEditor()
+                }
                 Surface(modifier = Modifier.fillMaxSize()) {
                     when {
                         !state.signedIn -> SignInScreen(state, viewModel)

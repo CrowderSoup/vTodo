@@ -10,6 +10,8 @@ import com.crowdersoup.vtodo.VtodoApp
 import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
+import com.crowdersoup.vtodo.today.ChipFilter
+import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.OpenTask
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.StatusRecord
@@ -89,6 +91,9 @@ data class AppUiState(
     // Why the server signed this phone out, for the sign-in screen.
     val signedOutReason: String? = null,
     val files: FilesUi = FilesUi(),
+    // Search text and chip filters for the list. Kept while a task is open,
+    // so coming back lands on the same narrowed list.
+    val query: ListQuery = ListQuery(),
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -102,6 +107,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val message = MutableStateFlow<String?>(null)
     private val busy = MutableStateFlow<Set<Long>>(emptySet())
     private val files = MutableStateFlow(FilesUi())
+    private val query = MutableStateFlow(ListQuery())
 
     // Survives rotation with this ViewModel, and is gone after process death.
     private var launchIntentConsumed = false
@@ -117,8 +123,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         combine(refreshing, saving, message, busy) { refreshing, saving, message, busy ->
             Activity(refreshing, saving, message, busy)
         },
-        files,
-    ) { (session, signedOutReason), lists, chrome, activity, files ->
+        combine(files, query) { files, query -> files to query },
+    ) { (session, signedOutReason), lists, chrome, activity, (files, query) ->
         AppUiState(
             signedIn = session != null,
             signedOutReason = signedOutReason,
@@ -134,6 +140,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message = activity.message,
             busy = activity.busy,
             files = files,
+            query = query,
         )
     }.stateIn(
         viewModelScope,
@@ -149,6 +156,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (session == null) {
                     screen.value = Screen.List
                     draft.value = null
+                    // Filters can name the old account's workspaces.
+                    query.value = ListQuery()
                 }
             }
         }
@@ -206,6 +215,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showSection(next: Section) {
         section.value = next
+    }
+
+    fun search(text: String) {
+        query.value = query.value.copy(text = text)
+    }
+
+    /** Tapping a chip on a task narrows the list to tasks that share it; tapping again undoes it. */
+    fun toggleFilter(filter: ChipFilter) {
+        query.value = query.value.toggle(filter)
+    }
+
+    /** From a task's detail page: show the list narrowed to that chip. */
+    fun filterList(filter: ChipFilter) {
+        if (!query.value.has(filter)) query.value = query.value.toggle(filter)
+        showList()
+    }
+
+    fun clearQuery() {
+        query.value = ListQuery()
     }
 
     fun showList() {
