@@ -660,8 +660,28 @@
     syncThemeLabel();
   }
 
+  // ?task=12 opens that task's panel: how My work links to a task in its
+  // workspace. The parameter is dropped so a reload doesn't reopen it.
+  function openTaskFromUrl() {
+    var params = new URLSearchParams(window.location.search);
+    var taskId = params.get("task");
+    if (!taskId || !/^\d+$/.test(taskId) || !window.htmx || !document.getElementById("task-panel-content")) {
+      return;
+    }
+    params.delete("task");
+    var rest = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : ""));
+    window.htmx.ajax("GET", "/board/tasks/" + taskId + "/panel/", {
+      target: "#task-panel-content",
+      swap: "innerHTML",
+    }).then(function () {
+      openTaskPanel();
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     syncThemeLabel();
+    openTaskFromUrl();
     initAssigneePickers(document);
 
     var confirmElements = getConfirmModalElements();

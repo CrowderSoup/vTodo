@@ -477,7 +477,7 @@ def test_task_panel_update_from_board_oob_uses_full_card(logged_in_client):
 
 
 def _calendar_nav_link_html(content):
-    match = re.search(r'<a class="nav-link[^"]*" href="/calendar/"[^>]*>.*?Calendar</span></a>', content)
+    match = re.search(r'<a (?:class="[^"]*" )?href="/calendar/"[^>]*>.*?Calendar</a>', content)
     assert match, "calendar nav link not found"
     return match.group(0)
 
@@ -486,7 +486,7 @@ def _calendar_nav_link_html(content):
 def test_calendar_nav_link_active_on_calendar_page(logged_in_client):
     client, _ = logged_in_client
     response = client.get(reverse("calendar:calendar"))
-    assert "is-active" in _calendar_nav_link_html(response.content.decode())
+    assert "is-active" in _calendar_nav_link_html(response.content.decode())  # the Calendar tab
 
 
 @pytest.mark.django_db

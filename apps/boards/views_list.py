@@ -102,6 +102,9 @@ def render_list_body(request, board):
 
 class ListView(LoginRequiredMixin, View):
     def get(self, request):
+        from apps.workspaces.views import remember_view
+
+        remember_view(request, "list")
         board = resolve_board(request.user)
         context = build_list_context(request.user, board, request.session)
         return render(request, "boards/list/list.html", context)

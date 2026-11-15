@@ -13,11 +13,10 @@ def _available_timezones():
 
 
 class HomeView(LoginRequiredMixin, View):
-    """Where sign-in and the logo land: the person's chosen default view."""
+    """Where sign-in and the logo land: My work, from every workspace."""
 
     def get(self, request):
-        user = request.user
-        return redirect(user.VIEW_URL_NAMES.get(user.default_view, "list:list"))
+        return redirect("my_work:home")
 
 
 class SettingsGeneralView(LoginRequiredMixin, View):
@@ -27,7 +26,6 @@ class SettingsGeneralView(LoginRequiredMixin, View):
 
         context = {
             "timezones": _available_timezones(),
-            "view_choices": request.user.VIEW_CHOICES,
             "signed_in_email": primary_email(request.user),
             "active_tab": "general",
         }
@@ -50,10 +48,6 @@ class SettingsGeneralView(LoginRequiredMixin, View):
 
         update_fields = ["display_name"]
         user.display_name = display_name
-        default_view = request.POST.get("default_view", "")
-        if default_view in user.VIEW_URL_NAMES:
-            user.default_view = default_view
-            update_fields.append("default_view")
         if tzname:
             user.timezone = tzname
             update_fields.append("timezone")

@@ -410,6 +410,9 @@ def _build_board_context(user, board, session=None):
 
 class BoardView(LoginRequiredMixin, View):
     def get(self, request):
+        from apps.workspaces.views import remember_view
+
+        remember_view(request, "board")
         board = resolve_board(request.user)
         context = _build_board_context(request.user, board, request.session)
         return render(request, "boards/board.html", context)

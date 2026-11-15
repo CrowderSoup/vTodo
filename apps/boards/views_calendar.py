@@ -118,6 +118,9 @@ def _build_calendar_context(user, board, year, month, session=None):
 
 class CalendarView(LoginRequiredMixin, View):
     def get(self, request):
+        from apps.workspaces.views import remember_view
+
+        remember_view(request, "calendar")
         board = resolve_board(request.user)
         year, month = _normalize_year_month(request.GET.get("year"), request.GET.get("month"))
         context = _build_calendar_context(request.user, board, year, month, request.session)
