@@ -12,15 +12,6 @@ def test_board_created_on_new_user():
 
 
 @pytest.mark.django_db
-def test_no_columns_auto_created():
-    """Columns are now opt-in custom lanes -- statuses alone define the board's
-    default lanes, so a fresh board has none."""
-    user = User.objects.create_user()
-    board = Board.objects.get(user=user)
-    assert board.columns.count() == 0
-
-
-@pytest.mark.django_db
 def test_four_default_statuses_created():
     user = User.objects.create_user()
     slugs = set(TaskStatus.objects.filter(user=user).values_list("slug", flat=True))

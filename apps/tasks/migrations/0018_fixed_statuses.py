@@ -11,7 +11,7 @@ For each workspace:
 - previous_status (where a done task goes back to when it's reopened) and the
   board's lane filters are pointed at the four as well.
 - The other statuses are deleted. A default status that pointed at one is
-  cleared (the FK is SET_NULL), so new tasks fall back to the first status.
+  cleared (the FK is SET_NULL).
 """
 from django.db import migrations
 from django.utils import timezone
@@ -34,7 +34,10 @@ def forwards(apps, schema_editor):
     Workspace = apps.get_model("workspaces", "Workspace")
     TaskStatus = apps.get_model("tasks", "TaskStatus")
     Task = apps.get_model("tasks", "Task")
-    Column = apps.get_model("boards", "Column")
+    try:
+        Column = apps.get_model("boards", "Column")
+    except LookupError:  # boards.0012 removed custom lanes; tests run this on today's models
+        Column = None
 
     for workspace in Workspace.objects.all():
         existing = {s.slug: s for s in TaskStatus.objects.filter(workspace=workspace)}
@@ -78,7 +81,7 @@ def forwards(apps, schema_editor):
 
         Task.objects.filter(workspace=workspace, previous_status__in=list(extras)).update(previous_status="todo")
 
-        for column in Column.objects.filter(board__workspace=workspace):
+        for column in Column.objects.filter(board__workspace=workspace) if Column else []:
             config = dict(column.filter_config or {})
             statuses = config.get("statuses") or []
             if not any(s in extras for s in statuses):

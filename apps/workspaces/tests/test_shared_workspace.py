@@ -129,55 +129,6 @@ def test_roles_and_membership(client):
 
 
 @pytest.mark.django_db
-def test_default_status_stays_on_its_workspace(client):
-    user = User.objects.create_user()
-    personal = Workspace.objects.get(owner=user)
-    shared = create_shared_workspace(user=user, name="Family")
-    shared_done = shared.statuses.get(slug="done")
-
-    _login(client, user, shared)
-    response = client.post(
-        reverse("users:settings"),
-        {"display_name": "Ada", "default_status": str(shared_done.pk), "timezone": "UTC"},
-    )
-    assert response.status_code == 302
-    shared.refresh_from_db()
-    user.refresh_from_db()
-    assert shared.default_status_id == shared_done.pk
-    assert user.default_status_id is None
-    personal.refresh_from_db()
-    assert personal.default_status_id is None
-
-
-@pytest.mark.django_db
-def test_bad_timezone_does_not_change_the_shared_default(client):
-    user = User.objects.create_user(display_name="Ada", timezone="UTC")
-    personal = Workspace.objects.get(owner=user)
-    shared = create_shared_workspace(user=user, name="Family")
-    todo = shared.statuses.get(slug="todo")
-    shared.default_status = todo
-    shared.save(update_fields=["default_status"])
-
-    _login(client, user, shared)
-    response = client.post(
-        reverse("users:settings"),
-        {"display_name": "Grace", "default_status": "", "timezone": "Not/AZone"},
-        follow=True,
-    )
-
-    user.refresh_from_db()
-    shared.refresh_from_db()
-    personal.refresh_from_db()
-    assert response.status_code == 200
-    assert user.display_name == "Ada"
-    assert user.timezone == "UTC"
-    assert user.default_status_id is None
-    assert shared.default_status_id == todo.pk
-    assert personal.default_status_id is None
-    assert any("recognized timezone" in message.message for message in response.context["messages"])
-
-
-@pytest.mark.django_db
 def test_recurrence_stays_in_the_shared_workspace():
     user = User.objects.create_user()
     shared = create_shared_workspace(user=user, name="Family")

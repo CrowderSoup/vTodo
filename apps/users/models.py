@@ -51,14 +51,6 @@ class User(AbstractBaseUser, PermissionsMixin):
     display_name = models.CharField(max_length=255, blank=True, default="")
     avatar_url = models.URLField(max_length=2000, blank=True, default="")
 
-    default_status = models.ForeignKey(
-        "tasks.TaskStatus",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-        related_name="default_for_users",
-    )
-
     # The page vTodo opens to after sign-in and from the logo (see HomeView).
     VIEW_LIST = "list"
     VIEW_BOARD = "board"

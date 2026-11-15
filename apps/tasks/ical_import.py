@@ -14,7 +14,7 @@ VTODOs (events, journals, alarms, time zone definitions) is ignored.
   zone passed in (the importer's own).
 - COMPLETED (or STATUS:COMPLETED / CANCELLED) puts the task in the workspace's
   first done status, keeping the completion time from the file. Other tasks
-  go in the default status for new tasks.
+  go in To Do, where every new task starts.
 - RRULE:FREQ=DAILY or WEEKLY with an INTERVAL becomes recurrence_days, and
   X-VTODO-RECUR-FROM:COMPLETION sets recurrence_from. A rule vTodo can't
   represent (BYDAY=MO,WE, monthly, ...) still imports the task, as a one-off,

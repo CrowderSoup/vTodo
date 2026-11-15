@@ -4,7 +4,6 @@ import pytest
 from django.apps import apps
 from django.utils import timezone
 
-from apps.boards.models import Board, Column
 from apps.tasks.models import Task, TaskStatus
 from apps.users.models import User
 from apps.workspaces.services import ensure_personal_workspace
@@ -20,8 +19,6 @@ def test_custom_statuses_fold_into_the_fixed_four():
     TaskStatus.objects.create(user=user, workspace=workspace, name="Shipped", slug="shipped", order=5, is_done=True)
     TaskStatus.objects.filter(workspace=workspace, slug="todo").update(name="Next", order=7, color="#123456")
     TaskStatus.objects.filter(workspace=workspace, slug="in_progress").update(is_done=True)
-    user.default_status = TaskStatus.objects.get(workspace=workspace, slug="blocked")
-    user.save(update_fields=["default_status"])
 
     blocked = Task.objects.create(user=user, workspace=workspace, title="Waiting on parts", status="blocked", tags=["car"])
     shipped = Task.objects.create(user=user, workspace=workspace, title="Shipped it", status="shipped")
@@ -32,8 +29,6 @@ def test_custom_statuses_fold_into_the_fixed_four():
     doing = Task.objects.create(
         user=user, workspace=workspace, title="Doing", status="in_progress", completed_at=timezone.now()
     )
-    board, _ = Board.objects.get_or_create(workspace=workspace, defaults={"user": user})
-    column = Column.objects.create(board=board, label="Stuck", filter_config={"statuses": ["blocked", "todo"]})
 
     migration.forwards(apps, None)
 
@@ -54,10 +49,6 @@ def test_custom_statuses_fold_into_the_fixed_four():
     assert reopenable.previous_status == "todo"
     doing.refresh_from_db()
     assert doing.completed_at is None
-    column.refresh_from_db()
-    assert column.filter_config["statuses"] == ["todo"]
-    user.refresh_from_db()
-    assert user.default_status is None
 
 
 @pytest.mark.django_db

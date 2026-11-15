@@ -1,6 +1,4 @@
 (function () {
-  var draggingColumnId = null;
-  var draggingLaneKind = null;
   var draggingTaskId = null;
   var draggingCard = null;
   var dropTargetCard = null;
@@ -776,21 +774,6 @@
   });
 
   document.addEventListener("dragstart", function (event) {
-    var handle = event.target.closest(".col-drag-handle[draggable]");
-    if (handle) {
-      draggingColumnId = handle.dataset.columnId;
-      var column = handle.closest(".board-column");
-      draggingLaneKind = column ? column.dataset.laneKind : null;
-      event.dataTransfer.setData("text/plain", "col:" + draggingColumnId);
-      event.dataTransfer.effectAllowed = "move";
-      setTimeout(function () {
-        if (column) {
-          column.classList.add("col-dragging");
-        }
-      }, 0);
-      return;
-    }
-
     var card = event.target.closest(".task-card[draggable]");
     if (!card) {
       return;
@@ -805,19 +788,6 @@
   });
 
   document.addEventListener("dragend", function (event) {
-    if (draggingColumnId) {
-      var draggedColumn = document.querySelector('.board-column[data-column-id="' + draggingColumnId + '"]');
-      if (draggedColumn) {
-        draggedColumn.classList.remove("col-dragging");
-      }
-      draggingColumnId = null;
-      draggingLaneKind = null;
-      document.querySelectorAll(".board-column.col-drag-over").forEach(function (column) {
-        column.classList.remove("col-drag-over");
-      });
-      return;
-    }
-
     var draggedCard = event.target.closest(".task-card[draggable]");
     if (draggedCard) {
       draggedCard.classList.remove("dragging");
@@ -833,22 +803,6 @@
   });
 
   document.addEventListener("dragover", function (event) {
-    if (draggingColumnId) {
-      var column = event.target.closest(".board-column");
-      if (!column || column.dataset.columnId === draggingColumnId || column.dataset.laneKind !== draggingLaneKind) {
-        return;
-      }
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      document.querySelectorAll(".board-column.col-drag-over").forEach(function (candidate) {
-        if (candidate !== column) {
-          candidate.classList.remove("col-drag-over");
-        }
-      });
-      column.classList.add("col-drag-over");
-      return;
-    }
-
     var list = event.target.closest(".task-list");
     if (!list) {
       return;
@@ -880,14 +834,6 @@
   });
 
   document.addEventListener("dragleave", function (event) {
-    if (draggingColumnId) {
-      var column = event.target.closest(".board-column");
-      if (column && !column.contains(event.relatedTarget)) {
-        column.classList.remove("col-drag-over");
-      }
-      return;
-    }
-
     var list = event.target.closest(".task-list");
     if (list && !list.contains(event.relatedTarget)) {
       list.classList.remove("drag-over");
@@ -898,52 +844,6 @@
   });
 
   document.addEventListener("drop", function (event) {
-    if (draggingColumnId) {
-      var targetColumn = event.target.closest(".board-column");
-      if (!targetColumn || targetColumn.dataset.columnId === draggingColumnId || targetColumn.dataset.laneKind !== draggingLaneKind) {
-        return;
-      }
-      event.preventDefault();
-      targetColumn.classList.remove("col-drag-over");
-
-      var board = document.getElementById("task-list-content");
-      if (!board) {
-        return;
-      }
-      var columns = Array.from(board.querySelectorAll(".board-column"));
-      var draggedElement = board.querySelector('.board-column[data-column-id="' + draggingColumnId + '"]');
-      var draggedIndex = columns.indexOf(draggedElement);
-      var targetIndex = columns.indexOf(targetColumn);
-      var laneHome = draggedElement ? draggedElement.parentNode : null;
-      var laneNext = draggedElement ? draggedElement.nextSibling : null;
-
-      if (draggedElement) {
-        if (draggedIndex < targetIndex) {
-          board.insertBefore(draggedElement, targetColumn.nextSibling);
-        } else {
-          board.insertBefore(draggedElement, targetColumn);
-        }
-      }
-
-      // Status lanes and custom (column) lanes are independent order sequences --
-      // custom lanes always render after status lanes, so only same-kind lanes are
-      // ever reordered against each other (see the dragover/drop kind guards above).
-      var order = Array.from(board.querySelectorAll('.board-column[data-lane-kind="' + draggingLaneKind + '"]')).map(function (column) {
-        return parseInt(column.dataset.columnId.split(":")[1], 10);
-      });
-      // Status lanes keep the fixed status order; only custom lanes move.
-      postJson("/board/columns/reorder/", { order: order }, function () {
-        restoreNode(laneHome, draggedElement, laneNext);
-      });
-
-      if (draggedElement) {
-        draggedElement.classList.remove("col-dragging");
-      }
-      draggingColumnId = null;
-      draggingLaneKind = null;
-      return;
-    }
-
     var list = event.target.closest(".task-list");
     if (!list) {
       return;

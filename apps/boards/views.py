@@ -20,7 +20,6 @@ from apps.tasks.models import Task, TaskActivity, TaskComment, TaskState, TaskSt
 from apps.workspaces.access import (
     active_workspace,
     can_delete_comment,
-    ensure_can_admin,
     ensure_can_write,
     require_admin_on,
     require_write_on,
@@ -44,9 +43,8 @@ from .filtering import (
     lane_key,
     parse_lane_key,
     save_board_filter,
-    task_matches_column,
 )
-from .models import Board, Column, SavedFilter
+from .models import Board, SavedFilter
 from .selectors import resolve_board, user_can_access_board
 
 TASK_CHECKBOX_PATTERN = re.compile(r"<(?P<tag>li|p)>\[(?P<state>[xX ])\]\s*(?P<body>.*?)</(?P=tag)>", re.DOTALL)
@@ -190,11 +188,6 @@ def _hidden_lane_context(user, board, hidden_lane_keys):
         if key in hidden_lane_keys:
             matchers.append(lambda t, slug=status.slug: t.status == slug)
             summaries.append({"dom_id": key, "label": status.name})
-    for column in board.columns.all():
-        key = lane_key("column", column.pk)
-        if key in hidden_lane_keys:
-            matchers.append(lambda t, cfg=column.filter_config: task_matches_column(t, cfg))
-            summaries.append({"dom_id": key, "label": column.label})
     return matchers, summaries
 
 
@@ -219,24 +212,13 @@ def _resolve_task_create_selection(user, board, statuses, lane_param=""):
         status = next((s for s in statuses if s.pk == pk), None)
         if status:
             return lane_key("status", status.pk), status.name, status.slug
-    elif kind == "column":
-        column = board.columns.filter(pk=pk).first()
-        if column:
-            return (
-                lane_key("column", column.pk),
-                column.label,
-                column.default_status(user),
-            )
 
-    from apps.tasks.selectors import default_status_for
+    # Otherwise To Do, as everywhere else a task is made without a status.
+    from apps.tasks.selectors import NEW_TASK_STATUS
 
-    default = default_status_for(user)
-    if default:
-        status_slug = _resolve_status_slug(default.slug, statuses)
-        status = next((s for s in statuses if s.slug == status_slug), None)
-        if status:
-            return lane_key("status", status.pk), status.name, status.slug
-        return "", "your board", status_slug
+    status = next((s for s in statuses if s.slug == NEW_TASK_STATUS), None)
+    if status:
+        return lane_key("status", status.pk), status.name, status.slug
 
     if statuses:
         first = statuses[0]
@@ -363,20 +345,6 @@ def filter_bar_context(task_filter, hidden_lane_summaries, saved_filters, ignore
     }
 
 
-def _column_subtitle(filter_config):
-    due = filter_config.get("due")
-    tags = filter_config.get("tags")
-    if due == "overdue":
-        return "Overdue work collected in one place"
-    if due == "today":
-        return "Cards that need to land today"
-    if due == "this_week":
-        return "Short-horizon work for the week ahead"
-    if tags:
-        return f"Focused on {', '.join(tags)}"
-    return ""
-
-
 def _build_board_context(user, board, session=None):
     today = timezone.localdate()
 
@@ -388,11 +356,7 @@ def _build_board_context(user, board, session=None):
 
     statuses, done_slug, active_slug = _status_context_for(user)
 
-    # Lanes: one per status (the default, always-present lane -- a task belongs to
-    # its status lane by plain equality, never ambiguous) followed by one per custom
-    # Column (an opt-in filtered lane, e.g. "Overdue"). A task can appear in both its
-    # status lane and a matching custom lane -- custom lanes are supplementary views
-    # layered on top, not exclusive claims, so there's no "first match wins" logic here.
+    # Lanes: one per status, in the fixed status order. A task is in exactly one.
     lanes = []
     hidden_lane_summaries = []
 
@@ -418,32 +382,8 @@ def _build_board_context(user, board, session=None):
         if lane["collapsed"]:
             hidden_lane_summaries.append(lane)
 
-    for column in board.columns.all():
-        key = lane_key("column", column.pk)
-        lane_tasks = [t for t in tasks if task_matches_column(t, column.filter_config)]
-        for t in lane_tasks:
-            t.done_slug, t.active_slug = done_slug, active_slug
-        lane = {
-            "kind": "column",
-            "pk": column.pk,
-            "dom_id": key,
-            "label": column.label,
-            "color": column.color,
-            "subtitle": _column_subtitle(column.filter_config),
-            "tasks": lane_tasks,
-            "default_status": column.default_status(user),
-            "collapsed": key in hidden_lane_keys,
-            "hide_url": reverse("boards:lane-hide", args=[key]),
-            "create_lane_param": key,
-        }
-        lanes.append(lane)
-        if lane["collapsed"]:
-            hidden_lane_summaries.append(lane)
-
-    # Only status lanes count toward collapsed tasks: they're exclusive, whereas
-    # custom columns can overlap and would double-count.
     hidden_task_count = (len(all_tasks) - len(tasks)) + sum(
-        len(lane["tasks"]) for lane in hidden_lane_summaries if lane["kind"] == "status"
+        len(lane["tasks"]) for lane in hidden_lane_summaries
     )
 
     saved_filters = list(board.saved_filters.all())
@@ -516,20 +456,11 @@ def _resolve_lane_and_board(user, lane_key):
             raise Http404()
         board = status.workspace.board
         return board, status.name, (lambda t: t.status == status.slug)
-    if kind == "column":
-        column = get_object_or_404(Column.objects.select_related("board"), pk=pk)
-        if not user_can_access_board(user, column.board):
-            raise Http404()
-        return (
-            column.board,
-            column.label,
-            (lambda t: task_matches_column(t, column.filter_config)),
-        )
     raise Http404()
 
 
 class LaneHideView(LoginRequiredMixin, View):
-    """Toggle a lane (status or custom column) collapsed/expanded in the session
+    """Toggle a status lane collapsed/expanded in the session
     filter. A collapsed lane stays on the board -- just without its task list --
     but its tasks are excluded from the calendar entirely (see
     apps.boards.views_calendar._build_calendar_context)."""
@@ -543,10 +474,8 @@ class LaneHideView(LoginRequiredMixin, View):
 
 
 class BoardArchiveDoneView(LoginRequiredMixin, View):
-    """Archive every done task on the board, regardless of which lane (status or
-    custom column) it happens to be displayed in. A board can have more than one
-    is_done status (e.g. "Done" and "Shipped"), so this goes by lifecycle state,
-    not by status slug -- see apps/tasks/lifecycle.py."""
+    """Archive every done task on the board. This goes by lifecycle state, not
+    by status slug -- see apps/tasks/lifecycle.py."""
 
     def post(self, request):
         board = _board_from_post(request)
@@ -557,35 +486,6 @@ class BoardArchiveDoneView(LoginRequiredMixin, View):
             to_archive.update(is_archived=True)
             activity.record_bulk_archived(archived, actor=request.user, source=TaskActivity.SOURCE_WEB)
         return _render_filter_response(request, request.user, board, request.session)
-
-
-class ColumnReorderView(LoginRequiredMixin, View):
-    """Reorders custom (Column) lanes among themselves. Status lanes use
-    StatusReorderView -- the two are independent order sequences; custom lanes
-    always render after all status lanes (see _build_board_context)."""
-
-    def post(self, request):
-        ensure_can_admin(request)
-        try:
-            data = json.loads(request.body)
-            order = data.get("order", [])
-        except (json.JSONDecodeError, AttributeError):
-            return HttpResponse(status=400)
-
-        columns = {c.pk: c for c in Column.objects.filter(pk__in=order).select_related("board")}
-        if columns:
-            board = next(iter(columns.values())).board
-            if board.workspace_id != active_workspace(request).pk or any(
-                c.board_id != board.pk for c in columns.values()
-            ):
-                return HttpResponse(status=403)
-
-        for i, pk in enumerate(order):
-            if pk in columns:
-                columns[pk].order = i
-                columns[pk].save(update_fields=["order"])
-
-        return HttpResponse(status=204)
 
 
 class TaskReorderView(LoginRequiredMixin, View):

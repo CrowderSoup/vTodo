@@ -4,7 +4,8 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 
 ## Features
 
-- **Kanban board** — columns that filter tasks by status, tags, or due date (overdue / today / this week)
+- **My work** — what's overdue, due today and coming up, from every workspace
+- **Kanban board** — one lane per status, with filters for tags and due dates (overdue / today / this week)
 - **One set of statuses** — Backlog, To Do, In Progress, Done in every workspace, with colors you pick
 - **Move tasks between workspaces** — from a task, or several at once from the list; comments, files and history come along
 - **Task details** — title, notes, tags, due date, completion tracking

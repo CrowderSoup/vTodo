@@ -12,7 +12,6 @@ urlpatterns = [
     path("filters/save/", views.SavedFilterSaveView.as_view(), name="filter-save"),
     path("filters/<int:pk>/load/", views.SavedFilterLoadView.as_view(), name="filter-load"),
     path("filters/<int:pk>/delete/", views.SavedFilterDeleteView.as_view(), name="filter-delete"),
-    path("columns/reorder/", views.ColumnReorderView.as_view(), name="column-reorder"),
     path("lanes/<str:lane_key>/hide/", views.LaneHideView.as_view(), name="lane-hide"),
     path("archive-done/", views.BoardArchiveDoneView.as_view(), name="board-archive-done"),
     path("tasks/reorder/", views.TaskReorderView.as_view(), name="task-reorder"),

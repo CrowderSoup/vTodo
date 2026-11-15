@@ -13,34 +13,14 @@ def logged_in_client(client, db):
 
 
 @pytest.mark.django_db
-def test_settings_post_saves_default_status(logged_in_client):
-    client, user = logged_in_client
-    default_status = user.task_statuses.get(slug="done")
-
-    response = client.post(
-        reverse("users:settings"),
-        {
-            "display_name": "",
-            "default_status": str(default_status.pk),
-        },
-    )
-
-    user.refresh_from_db()
-    assert response.status_code == 302
-    assert user.default_status_id == default_status.pk
-
-
-@pytest.mark.django_db
 def test_settings_post_cannot_set_avatar_url_manually(logged_in_client):
     client, user = logged_in_client
-    default_status = user.task_statuses.get(slug="done")
 
     client.post(
         reverse("users:settings"),
         {
             "display_name": "",
             "avatar_url": "https://evil.example.com/not-my-avatar.jpg",
-            "default_status": str(default_status.pk),
         },
     )
 
@@ -49,56 +29,22 @@ def test_settings_post_cannot_set_avatar_url_manually(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_settings_post_rejects_default_status_from_another_user(logged_in_client):
+def test_settings_post_bad_timezone_changes_nothing(logged_in_client):
     client, user = logged_in_client
-    other_user = User.objects.create_user()
-    other_status = other_user.task_statuses.first()
-
-    response = client.post(
-        reverse("users:settings"),
-        {
-            "display_name": "",
-            "default_status": str(other_status.pk),
-        },
-    )
-
-    user.refresh_from_db()
-    assert response.status_code == 302
-    assert user.default_status_id is None
-
-
-@pytest.mark.django_db
-def test_settings_post_bad_timezone_leaves_default_status_unchanged(logged_in_client):
-    from apps.workspaces.models import Workspace
-
-    client, user = logged_in_client
-    workspace = Workspace.objects.get(owner=user)
-    todo = workspace.statuses.get(slug="todo")
-    done = workspace.statuses.get(slug="done")
     user.display_name = "Ada"
     user.timezone = "UTC"
-    user.default_status = todo
-    user.save(update_fields=["display_name", "timezone", "default_status"])
-    workspace.default_status = todo
-    workspace.save(update_fields=["default_status"])
+    user.save(update_fields=["display_name", "timezone"])
 
     response = client.post(
         reverse("users:settings"),
-        {
-            "display_name": "Grace",
-            "default_status": str(done.pk),
-            "timezone": "Not/AZone",
-        },
+        {"display_name": "Grace", "timezone": "Not/AZone"},
         follow=True,
     )
 
     user.refresh_from_db()
-    workspace.refresh_from_db()
     assert response.status_code == 200
     assert user.display_name == "Ada"
     assert user.timezone == "UTC"
-    assert user.default_status_id == todo.pk
-    assert workspace.default_status_id == todo.pk
     assert any("recognized timezone" in message.message for message in response.context["messages"])
 
 
@@ -189,27 +135,6 @@ def test_settings_includes_shared_confirm_modal(logged_in_client):
 # ---------------------------------------------------------------------------
 # Column/status creation
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.django_db
-def test_column_create_creates_on_personal_board(logged_in_client):
-    from apps.boards.models import Board, Column
-
-    client, user = logged_in_client
-
-    response = client.post(
-        reverse("users:column-create"),
-        {"label": "Overdue", "due": "overdue"},
-    )
-
-    assert response.status_code == 200
-    board = Board.objects.get(user=user)
-    column = Column.objects.get(label="Overdue")
-    assert column.board_id == board.pk
-    assert column.filter_config["due"] == "overdue"
-
-
-
 
 
 @pytest.mark.django_db

@@ -30,15 +30,6 @@ class Workspace(models.Model):
         related_name="personal_workspace_owned",
     )
     created_at = models.DateTimeField(auto_now_add=True)
-    # New tasks in this workspace start here. Separate from the account-level
-    # default so a shared workspace does not change someone's personal board.
-    default_status = models.ForeignKey(
-        "tasks.TaskStatus",
-        null=True,
-        blank=True,
-        on_delete=models.SET_NULL,
-        related_name="default_for_workspaces",
-    )
 
     class Meta:
         constraints = [

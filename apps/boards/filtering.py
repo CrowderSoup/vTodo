@@ -21,17 +21,15 @@ SESSION_KEY = "board_filter"
 
 
 def lane_key(kind, pk):
-    """A board lane is either a TaskStatus (the default, implicit lane) or a
-    Column (an opt-in custom/filtered lane). Both are addressed uniformly -- for
-    reorder, hide, archive, and create-in-lane -- via a "kind:pk" key, since
-    status and column primary keys come from different tables and can collide."""
+    """A board lane's key: "status:<pk>", one lane per status. Hiding a lane
+    and adding a task to one go by it."""
     return f"{kind}:{pk}"
 
 
 def parse_lane_key(key):
     """(kind, pk) for a lane key, or (None, None) if it isn't one."""
     kind, _, pk = (key or "").partition(":")
-    if kind not in ("status", "column") or not pk.isdigit():
+    if kind != "status" or not pk.isdigit():
         return None, None
     return kind, int(pk)
 
@@ -46,18 +44,6 @@ def due_matches(due, due_date, today):
     if due == DUE_THIS_WEEK:
         return bool(due_date) and today <= due_date <= today + timedelta(days=7)
     return True
-
-
-def task_matches_column(task, filter_config, today=None):
-    """Whether a task belongs in a custom Column lane. A column's tags match on
-    any one tag, unlike the person's filter, which needs all of them."""
-    statuses = filter_config.get("statuses") or []
-    tags = filter_config.get("tags") or []
-    if statuses and task.status not in statuses:
-        return False
-    if tags and not any(t in task.tags for t in tags):
-        return False
-    return due_matches(filter_config.get("due"), task.due_date, today or timezone.localdate())
 
 
 def _clean_list(values):
