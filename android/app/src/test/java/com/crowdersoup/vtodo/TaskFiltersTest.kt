@@ -116,6 +116,17 @@ class TaskFiltersTest {
     }
 
     @Test
+    fun mineIsTheDefaultAndEveryoneShowsTheRest() {
+        val theirs = task(9, "Aaron's chore", workspaceId = 2).copy(isMine = false, assigneeName = "Aaron")
+        val all = tasks + theirs
+        assertEquals(listOf(12L, 120L, 7L), all.matching(ListQuery()).map { it.id })
+        assertEquals(listOf(12L, 120L, 7L, 9L), all.matching(ListQuery(everyone = true)).map { it.id })
+        val everyone = ListQuery(everyone = true, text = "chore")
+        assertFalse(ListQuery(everyone = true).isActive)
+        assertTrue(everyone.cleared().everyone)
+    }
+
+    @Test
     fun searchMatchesTheProjectName() {
         assertEquals(listOf(12L), ids(ListQuery(text = "bills")))
     }

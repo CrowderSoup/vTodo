@@ -453,3 +453,24 @@ def test_viewers_cant_change_projects_over_the_api(avery):
 
     assert api.get(reverse("project-list")).status_code == 200
     assert api.post(reverse("project-list"), {"name": "X"}, format="json").status_code == 403
+
+
+@pytest.mark.django_db
+def test_the_api_says_which_tasks_are_yours(avery):
+    """The phone's "Mine": My work's rule, per task."""
+    household = create_shared_workspace(user=avery["user"], name="Household")
+    aaron = User.objects.create_user(username="aaron")
+    Membership.objects.create(workspace=household, user=aaron, role=Membership.ROLE_MEMBER)
+    mine = Task.objects.create(user=aaron, workspace=household, title="Assigned to me", assignee=avery["user"])
+    made = Task.objects.create(user=avery["user"], workspace=household, title="I made it")
+    theirs = Task.objects.create(user=aaron, workspace=household, title="Aaron's", assignee=aaron)
+    loose = Task.objects.create(user=aaron, workspace=household, title="Nobody's")
+    solo = _task(avery, "Personal, unassigned")
+
+    shared = {t["id"]: t["is_mine"] for t in _api(avery["user"], household).get(reverse("task-list")).json()}
+    assert shared == {mine.pk: True, made.pk: True, theirs.pk: False, loose.pk: False}
+    personal = _api(avery["user"], avery["personal"]).get(reverse("task-list")).json()
+    assert [t["is_mine"] for t in personal if t["id"] == solo.pk] == [True]
+
+    created = _api(avery["user"], household).post(reverse("task-list"), {"title": "New"}, format="json")
+    assert created.json()["is_mine"] is True

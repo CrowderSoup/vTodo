@@ -42,6 +42,7 @@ object VIcons {
         "M4 13l2.4-7.2A2 2 0 0 1 8.3 4.4h7.4a2 2 0 0 1 1.9 1.4L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z",
         "M4 13h4.5l1.5 2.5h4l1.5-2.5H20",
     )
+    val User = icon("M16 8a4 4 0 1 1-8 0a4 4 0 1 1 8 0z", "M4 20a8 8 0 0 1 16 0")
     val ChevronDown = icon("M6 9l6 6 6-6")
     val Layers = icon("M12 3.5l8.5 4.5L12 12.5 3.5 8z", "M3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5")
     val Trash = icon("M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3")

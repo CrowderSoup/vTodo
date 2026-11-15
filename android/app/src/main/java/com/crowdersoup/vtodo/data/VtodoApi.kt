@@ -43,6 +43,11 @@ data class TaskDto(
     @SerialName("recurrence_from") val recurrenceFrom: String = "completion",
     // Null: the workspace's Inbox.
     val project: Long? = null,
+    // Yours by the website's My work rule: assigned to you, or unassigned and
+    // made by you (or in a workspace that's only you). A server without the
+    // field counts everything as yours.
+    @SerialName("is_mine") val isMine: Boolean = true,
+    @SerialName("assignee_name") val assigneeName: String? = null,
 )
 
 data class TaskBody(
@@ -137,14 +142,9 @@ class VtodoApi(
     suspend fun fetchWorkspaces(session: Session): List<WorkspaceDto> =
         fetchList(session, "/api/v1/workspaces/", null)
 
-    /**
-     * Only open tasks: the app never shows archived or completed ones. With
-     * [assignedToMe], only the caller's tasks in that workspace.
-     */
-    suspend fun fetchTasks(session: Session, workspaceId: Long?, assignedToMe: Boolean = false): List<TaskDto> {
-        val path = if (assignedToMe) "/api/v1/tasks/?open=true&assignee=me" else "/api/v1/tasks/?open=true"
-        return fetchList(session, path, workspaceId)
-    }
+    /** Only open tasks: the app never shows archived or completed ones. */
+    suspend fun fetchTasks(session: Session, workspaceId: Long?): List<TaskDto> =
+        fetchList(session, "/api/v1/tasks/?open=true", workspaceId)
 
     /**
      * The workspace's projects, archived ones too (their tasks still name

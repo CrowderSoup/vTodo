@@ -28,6 +28,9 @@ data class TaskRecord(
     val projectId: Long? = null,
     val projectName: String = "",
     val projectColor: String = "",
+    // Yours by My work's rule; the others show only under "Everyone".
+    val isMine: Boolean = true,
+    val assigneeName: String = "",
 )
 
 data class StatusRecord(
@@ -58,6 +61,8 @@ data class OpenTask(
     override val projectId: Long? = null,
     override val projectName: String = "",
     val projectColor: String = "",
+    override val isMine: Boolean = true,
+    val assigneeName: String = "",
 ) : ListedTask
 
 data class TodayTask(
@@ -76,6 +81,8 @@ data class TodayTask(
     override val projectId: Long? = null,
     override val projectName: String = "",
     val projectColor: String = "",
+    override val isMine: Boolean = true,
+    val assigneeName: String = "",
 ) : ListedTask
 
 /** The task's status in its own workspace, if this phone has it. */
@@ -125,6 +132,8 @@ object TodayTasks {
             projectId = task.projectId,
             projectName = task.projectName,
             projectColor = task.projectColor,
+            isMine = task.isMine,
+            assigneeName = task.assigneeName,
         )
     }
 }
@@ -156,6 +165,8 @@ object OpenTasks {
             projectId = task.projectId,
             projectName = task.projectName,
             projectColor = task.projectColor,
+            isMine = task.isMine,
+            assigneeName = task.assigneeName,
         )
     }
 

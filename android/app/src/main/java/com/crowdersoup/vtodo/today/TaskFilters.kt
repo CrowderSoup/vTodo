@@ -12,6 +12,8 @@ interface ListedTask {
     // Null: the workspace's Inbox.
     val projectId: Long?
     val projectName: String
+    // Yours by My work's rule. "Mine" shows only these.
+    val isMine: Boolean
 }
 
 /** A filter added by tapping a chip on a task. */
@@ -37,11 +39,13 @@ data class ListQuery(
     val filters: List<ChipFilter> = emptyList(),
     // Where you are rather than a filter: clearing the search keeps it.
     val scope: ProjectScope = ProjectScope.All,
+    // "Everyone" rather than the default "Mine". Also kept by clearing.
+    val everyone: Boolean = false,
 ) {
     val isActive get() = text.isNotBlank() || filters.isNotEmpty()
 
     /** The search and filters cleared, the project kept. */
-    fun cleared(): ListQuery = ListQuery(scope = scope)
+    fun cleared(): ListQuery = ListQuery(scope = scope, everyone = everyone)
 
     /** Adds [filter], or takes it off again if it's already on (tapping a chip toggles it). */
     fun toggle(filter: ChipFilter): ListQuery {
@@ -61,13 +65,16 @@ private fun ChipFilter.sameAs(other: ChipFilter): Boolean = when {
 private val taskNumberToken = Regex("""^#(\d+)$""")
 
 /**
- * Tasks in the query's project or Inbox, then every filter has to match, and
+ * Your tasks (everyone's with [ListQuery.everyone]) in the query's project
+ * or Inbox, then every filter has to match, and
  * so does every word of the search. A word matches the title, notes, tags,
  * status, workspace or project; "#12" matches task 12 only, and a bare "12"
  * matches task 12 or the text "12".
  */
 fun <T : ListedTask> List<T>.matching(query: ListQuery): List<T> {
-    val scoped = inScope(query.scope)
+    val scoped = inScope(query.scope).let { tasks ->
+        if (query.everyone || tasks.all { it.isMine }) tasks else tasks.filter { it.isMine }
+    }
     if (!query.isActive) return scoped
     return scoped.matchingSearch(query)
 }

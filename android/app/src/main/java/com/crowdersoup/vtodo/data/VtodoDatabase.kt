@@ -40,6 +40,9 @@ data class TaskEntity(
     val workspaceName: String = "",
     // Null: the workspace's Inbox.
     val projectId: Long? = null,
+    // Shown under "Mine"; the rest only under "Everyone".
+    val isMine: Boolean = true,
+    val assigneeName: String? = null,
 )
 
 /** Every workspace this user is in, so the project picker can list them. */
@@ -93,6 +96,8 @@ fun TaskDto.toEntity(workspace: WorkspaceDto) = TaskEntity(
     workspaceId = workspace.id,
     workspaceName = if (workspace.isPersonal) "" else workspace.name,
     projectId = project,
+    isMine = isMine,
+    assigneeName = assigneeName,
 )
 
 fun WorkspaceDto.toEntity(position: Int) = WorkspaceEntity(
@@ -154,6 +159,8 @@ fun TaskEntity.toRecord(projects: Map<Long, ProjectEntity> = emptyMap()) = TaskR
     projectId = projectId,
     projectName = projectId?.let { projects[it]?.name }.orEmpty(),
     projectColor = projectId?.let { projects[it]?.color }.orEmpty(),
+    isMine = isMine,
+    assigneeName = assigneeName.orEmpty(),
 )
 
 fun StatusDto.toEntity(workspaceId: Long) = StatusEntity(
@@ -255,7 +262,7 @@ internal fun tagsFromJson(raw: String): List<String> {
 
 @Database(
     entities = [TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class VtodoDatabase : RoomDatabase() {

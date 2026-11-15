@@ -262,6 +262,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         query.value = query.value.copy(scope = scope)
     }
 
+    /** "Mine" (false, the default) or "Everyone" (true). */
+    fun showEveryone(everyone: Boolean) {
+        query.value = query.value.copy(everyone = everyone)
+    }
+
     /** From a task's detail page: the list, showing that project or Inbox. */
     fun openScope(scope: ProjectScope) {
         showScope(scope)

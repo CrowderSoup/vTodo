@@ -78,6 +78,8 @@ private data class RowTask(
     val projectId: Long?,
     val projectName: String,
     val projectColor: String,
+    val isMine: Boolean,
+    val assigneeName: String,
 )
 
 private data class RowGroup(val key: String, val label: String, val dot: Color?, val tasks: List<RowTask>)
@@ -97,9 +99,14 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             viewModel.showScope(ProjectScope.All)
         }
     }
-    // Back clears the search, then goes back to all tasks, before it leaves the app.
-    BackHandler(enabled = query.isActive || query.scope != ProjectScope.All) {
-        if (query.isActive) viewModel.clearQuery() else viewModel.showScope(ProjectScope.All)
+    // Back clears the search, then goes back to all tasks, then to just
+    // yours, before it leaves the app.
+    BackHandler(enabled = query.isActive || query.scope != ProjectScope.All || query.everyone) {
+        when {
+            query.isActive -> viewModel.clearQuery()
+            query.scope != ProjectScope.All -> viewModel.showScope(ProjectScope.All)
+            else -> viewModel.showEveryone(false)
+        }
     }
 
     val overdueLabel = stringResource(R.string.overdue)
@@ -111,7 +118,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     RowTask(
                         it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
                         it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
-                        it.projectId, it.projectName, it.projectColor,
+                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
                     )
                 }
                 listOfNotNull(
@@ -126,7 +133,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     RowTask(
                         it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
                         it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
-                        it.projectId, it.projectName, it.projectColor,
+                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
                     )
                 }
                 .groupBy { it.statusName }
@@ -300,17 +307,40 @@ private fun ScopeTitle(state: AppUiState, viewModel: AppViewModel, today: LocalD
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        WhoseToggle(everyone = state.query.everyone, onChange = viewModel::showEveryone)
     }
     if (picking) {
         ProjectScopeSheet(
             current = scope,
             workspaces = state.workspaces,
-            tasks = state.open,
+            tasks = if (state.query.everyone) state.open else state.open.filter { it.isMine },
             onPick = {
                 picking = false
                 viewModel.showScope(it)
             },
             onDismiss = { picking = false },
+        )
+    }
+}
+
+/** "Mine" (yours, the default) or "Everyone" (every open task you can see). */
+@Composable
+private fun WhoseToggle(everyone: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Pill(
+            text = stringResource(R.string.mine),
+            icon = VIcons.User,
+            tone = if (everyone) ChipTone.Plain else ChipTone.Teal,
+            onClick = { onChange(false) },
+        )
+        Pill(
+            text = stringResource(R.string.everyone),
+            icon = VIcons.Layers,
+            tone = if (everyone) ChipTone.Teal else ChipTone.Plain,
+            onClick = { onChange(true) },
         )
     }
 }
@@ -481,6 +511,14 @@ private fun CheckRow(
                         label = if (task.workspaceName.isBlank()) name else "${task.workspaceName} · $name",
                         color = task.projectColor.takeIf { task.projectId != null },
                         onClick = { onScope(place) },
+                    )
+                }
+                // Someone else's, seen under "Everyone": say whose.
+                if (!task.isMine) {
+                    Pill(
+                        text = task.assigneeName.ifBlank { stringResource(R.string.unassigned) },
+                        small = true,
+                        icon = VIcons.User,
                     )
                 }
                 // Tapping a chip narrows the list to tasks that share it.

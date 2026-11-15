@@ -83,7 +83,9 @@ class VtodoRepository(
     suspend fun todaySnapshot(today: LocalDate = LocalDate.now()): List<TodayTask> {
         val statuses = database.statusDao().all().map { it.toRecord() }
         val projects = database.projectDao().all().associateBy { it.id }
-        return TodayTasks.select(database.taskDao().all().map { it.toRecord(projects) }, statuses, today)
+        // The widget shows only your tasks, like the app's default.
+        val mine = database.taskDao().all().filter { it.isMine }.map { it.toRecord(projects) }
+        return TodayTasks.select(mine, statuses, today)
     }
 
     suspend fun findTask(id: Long): OpenTask? {
@@ -150,8 +152,7 @@ class VtodoRepository(
 
     /**
      * Creates a task where [TaskWrite.destination] says (your personal Inbox
-     * by default). In a shared workspace the phone only keeps tasks assigned
-     * to you, so a new unassigned one shows on the website, not here.
+     * by default).
      */
     suspend fun createTask(input: TaskWrite): Result<Unit> {
         val body = input.toBody()
@@ -327,8 +328,7 @@ class VtodoRepository(
     /**
      * Files a task into a project or an Inbox, in its own workspace or
      * another. Moving workspaces, it keeps its status, notes, comments and
-     * files. In a shared workspace the phone only keeps tasks assigned to
-     * you, so a moved task may leave the phone's list.
+     * files.
      */
     suspend fun moveToProject(taskId: Long, destination: Destination): Result<Unit> = attempt {
         withSession { session ->
@@ -357,9 +357,9 @@ class VtodoRepository(
         workspaceHeader(database.taskDao().get(taskId)?.workspaceId ?: 0)
 
     /**
-     * Every open task in the personal workspace, plus the ones assigned to
-     * this user in each shared workspace. Everything is fetched before the
-     * tables are replaced, so a failure part way leaves the old copy.
+     * Every open task in every workspace, each marked whether it's yours (the
+     * list shows "Mine" unless you ask for everyone's). Everything is fetched
+     * before the tables are replaced, so a failure part way leaves the old copy.
      */
     private suspend fun pull(session: Session) {
         val tasks = ArrayList<TaskEntity>()
@@ -369,8 +369,8 @@ class VtodoRepository(
         for (workspace in workspaces) {
             // Every workspace's projects, for the picker, even with no tasks of ours.
             projects += api.fetchProjects(session, workspace.id).map { it.toEntity(workspace.id) }
-            val fetched = api.fetchTasks(session, workspace.id, assignedToMe = !workspace.isPersonal)
-            // Nothing of ours there: its statuses would only clutter the phone.
+            val fetched = api.fetchTasks(session, workspace.id)
+            // No open tasks there: its statuses would only clutter the phone.
             if (fetched.isEmpty() && !workspace.isPersonal) continue
             tasks += fetched.map { it.toEntity(workspace) }
             statuses += api.fetchStatuses(session, workspace.id).map { it.toEntity(workspace.id) }
