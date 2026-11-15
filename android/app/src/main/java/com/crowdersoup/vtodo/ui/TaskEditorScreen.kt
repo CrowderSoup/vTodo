@@ -1,6 +1,7 @@
 package com.crowdersoup.vtodo.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -47,6 +48,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.Destination
+import com.crowdersoup.vtodo.today.WorkspaceRecord
+import com.crowdersoup.vtodo.today.placeLabel
+import com.crowdersoup.vtodo.today.projectById
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_DUE_DATE
 import com.crowdersoup.vtodo.today.addTags
@@ -113,6 +118,13 @@ fun TaskEditorScreen(state: AppUiState, viewModel: AppViewModel) {
                 label = { Text(stringResource(R.string.title)) },
                 singleLine = true,
             )
+            if (creating) {
+                ProjectField(
+                    workspaces = state.workspaces,
+                    destination = state.newTask.destination,
+                    onPick = { viewModel.updateNewTask(destination = it) },
+                )
+            }
             DueDateField(
                 value = dueDate,
                 onChange = { value ->
@@ -197,6 +209,37 @@ fun TaskEditorScreen(state: AppUiState, viewModel: AppViewModel) {
                 RemoveTaskControl(enabled = !state.saving, onRemove = viewModel::deleteTask)
             }
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+/** Where a new task goes: a workspace's Inbox or one of its projects. */
+@Composable
+private fun ProjectField(
+    workspaces: List<WorkspaceRecord>,
+    destination: Destination,
+    onPick: (Destination) -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SectionLabel(stringResource(R.string.project))
+        Box {
+            val project = destination.projectId?.let { workspaces.projectById(it) }
+            ProjectPill(
+                label = workspaces.placeLabel(destination.workspaceId, destination.projectId, stringResource(R.string.inbox)),
+                color = project?.color,
+                onClick = { open = true },
+            )
+            DestinationMenu(
+                expanded = open,
+                workspaces = workspaces,
+                current = destination,
+                onDismiss = { open = false },
+                onPick = {
+                    open = false
+                    onPick(it)
+                },
+            )
         }
     }
 }

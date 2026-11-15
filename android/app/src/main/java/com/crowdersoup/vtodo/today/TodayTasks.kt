@@ -24,6 +24,13 @@ data class TaskRecord(
     val workspaceId: Long = 0,
     // Blank for the personal workspace; shared ones are labelled in the UI.
     val workspaceName: String = "",
+    // Null: the workspace's Inbox. Name and color come from the projects table.
+    val projectId: Long? = null,
+    val projectName: String = "",
+    val projectColor: String = "",
+    // Yours by My work's rule; the others show only under "Everyone".
+    val isMine: Boolean = true,
+    val assigneeName: String = "",
 )
 
 data class StatusRecord(
@@ -51,6 +58,11 @@ data class OpenTask(
     val recurrenceFrom: String = RECURRENCE_FROM_COMPLETION,
     override val workspaceId: Long = 0,
     override val workspaceName: String = "",
+    override val projectId: Long? = null,
+    override val projectName: String = "",
+    val projectColor: String = "",
+    override val isMine: Boolean = true,
+    val assigneeName: String = "",
 ) : ListedTask
 
 data class TodayTask(
@@ -66,6 +78,11 @@ data class TodayTask(
     override val workspaceName: String = "",
     override val notes: String = "",
     override val workspaceId: Long = 0,
+    override val projectId: Long? = null,
+    override val projectName: String = "",
+    val projectColor: String = "",
+    override val isMine: Boolean = true,
+    val assigneeName: String = "",
 ) : ListedTask
 
 /** The task's status in its own workspace, if this phone has it. */
@@ -112,6 +129,11 @@ object TodayTasks {
             workspaceName = task.workspaceName,
             notes = task.notes,
             workspaceId = task.workspaceId,
+            projectId = task.projectId,
+            projectName = task.projectName,
+            projectColor = task.projectColor,
+            isMine = task.isMine,
+            assigneeName = task.assigneeName,
         )
     }
 }
@@ -140,6 +162,11 @@ object OpenTasks {
             recurrenceFrom = normalizeRecurrenceFrom(task.recurrenceFrom),
             workspaceId = task.workspaceId,
             workspaceName = task.workspaceName,
+            projectId = task.projectId,
+            projectName = task.projectName,
+            projectColor = task.projectColor,
+            isMine = task.isMine,
+            assigneeName = task.assigneeName,
         )
     }
 

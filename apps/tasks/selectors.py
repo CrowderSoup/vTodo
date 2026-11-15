@@ -11,6 +11,26 @@ class InvalidStatusError(Exception):
     pass
 
 
+def mine_q(user, workspace_ids):
+    """Which tasks are yours (My work, and the phone's "Mine"): assigned to
+    you, or unassigned and either you made it or you're the only one in its
+    workspace. `workspace_ids` are the workspaces in question."""
+    from django.db.models import Count, Q
+
+    from apps.workspaces.models import Membership
+
+    solo = (
+        Membership.objects.filter(workspace_id__in=list(workspace_ids))
+        .values("workspace_id")
+        .annotate(people=Count("pk"))
+        .filter(people=1)
+        .values_list("workspace_id", flat=True)
+    )
+    solo = list(solo)
+    unassigned_and_yours = Q(user=user) | Q(workspace_id__in=solo) if solo else Q(user=user)
+    return Q(assignee=user) | Q(assignee__isnull=True) & unassigned_and_yours
+
+
 def visible_tasks_qs(user):
     """Tasks on the workspace the user is acting in."""
     return Task.objects.filter(workspace=workspace_for(user))

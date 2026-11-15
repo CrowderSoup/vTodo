@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +41,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -49,6 +51,9 @@ import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.ListQuery
+import com.crowdersoup.vtodo.today.ProjectScope
+import com.crowdersoup.vtodo.today.projectById
+import com.crowdersoup.vtodo.today.workspaceOf
 import com.crowdersoup.vtodo.today.matching
 import com.crowdersoup.vtodo.today.recurrenceLabel
 import com.crowdersoup.vtodo.today.statusColorArgb
@@ -70,6 +75,11 @@ private data class RowTask(
     val recurrenceDays: Int?,
     val workspaceId: Long,
     val workspaceName: String,
+    val projectId: Long?,
+    val projectName: String,
+    val projectColor: String,
+    val isMine: Boolean,
+    val assigneeName: String,
 )
 
 private data class RowGroup(val key: String, val label: String, val dot: Color?, val tasks: List<RowTask>)
@@ -80,8 +90,24 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     val query = state.query
     val todayShown = remember(state.today, query) { state.today.matching(query) }
     val openShown = remember(state.open, query) { state.open.matching(query) }
-    // Back clears the search before it leaves the app.
-    BackHandler(enabled = query.isActive, onBack = viewModel::clearQuery)
+    // A project archived or deleted on the website, or a workspace you left:
+    // go back to everything instead of an empty list under a stale name.
+    LaunchedEffect(query.scope, state.workspaces) {
+        if (state.workspaces.isNotEmpty() && query.scope != ProjectScope.All &&
+            state.workspaces.workspaceOf(query.scope) == null
+        ) {
+            viewModel.showScope(ProjectScope.All)
+        }
+    }
+    // Back clears the search, then goes back to all tasks, then to just
+    // yours, before it leaves the app.
+    BackHandler(enabled = query.isActive || query.scope != ProjectScope.All || query.everyone) {
+        when {
+            query.isActive -> viewModel.clearQuery()
+            query.scope != ProjectScope.All -> viewModel.showScope(ProjectScope.All)
+            else -> viewModel.showEveryone(false)
+        }
+    }
 
     val overdueLabel = stringResource(R.string.overdue)
     val todayLabel = stringResource(R.string.today)
@@ -92,6 +118,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     RowTask(
                         it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
                         it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
+                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
                     )
                 }
                 listOfNotNull(
@@ -106,6 +133,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     RowTask(
                         it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
                         it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
+                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
                     )
                 }
                 .groupBy { it.statusName }
@@ -165,6 +193,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                                     onComplete = { viewModel.complete(task.id) },
                                     onOpen = { viewModel.showTask(task.id) },
                                     onFilter = viewModel::toggleFilter,
+                                    onScope = viewModel::showScope,
                                 )
                             }
                         }
@@ -234,17 +263,85 @@ private fun ListHeader(state: AppUiState, viewModel: AppViewModel, today: LocalD
                 RoundButton(icon = VIcons.Refresh, description = stringResource(R.string.refresh), onClick = viewModel::refresh)
             }
         }
-        Column(modifier = Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        ScopeTitle(state, viewModel, today)
+    }
+}
+
+/**
+ * The part of the list you're looking at, as the page title: "All tasks",
+ * "Inbox" or a project. Tapping it picks another.
+ */
+@Composable
+private fun ScopeTitle(state: AppUiState, viewModel: AppViewModel, today: LocalDate) {
+    var picking by rememberSaveable { mutableStateOf(false) }
+    val scope = state.query.scope
+    val workspace = state.workspaces.workspaceOf(scope)
+    val project = (scope as? ProjectScope.Project)?.let { state.workspaces.projectById(it.id) }
+    val section = stringResource(if (state.section == Section.Today) R.string.today else R.string.open_title)
+    val date = today.format(DateTimeFormatter.ofPattern("EEEE, MMM d", Locale.getDefault()))
+    Column(modifier = Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = stringResource(R.string.choose_project)) { picking = true },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (project != null) ProjectDot(project.color, size = 14.dp)
             Text(
-                text = stringResource(if (state.section == Section.Today) R.string.today else R.string.open_title),
+                text = scopeTitle(scope, state.workspaces),
                 style = MaterialTheme.typography.headlineLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
-            Text(
-                text = today.format(DateTimeFormatter.ofPattern("EEEE, MMM d", Locale.getDefault())),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            Icon(
+                VIcons.ChevronDown,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        Text(
+            text = listOfNotNull(workspace?.name, section, date).joinToString(" · "),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        WhoseToggle(everyone = state.query.everyone, onChange = viewModel::showEveryone)
+    }
+    if (picking) {
+        ProjectScopeSheet(
+            current = scope,
+            workspaces = state.workspaces,
+            tasks = if (state.query.everyone) state.open else state.open.filter { it.isMine },
+            onPick = {
+                picking = false
+                viewModel.showScope(it)
+            },
+            onDismiss = { picking = false },
+        )
+    }
+}
+
+/** "Mine" (yours, the default) or "Everyone" (every open task you can see). */
+@Composable
+private fun WhoseToggle(everyone: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Pill(
+            text = stringResource(R.string.mine),
+            icon = VIcons.User,
+            tone = if (everyone) ChipTone.Plain else ChipTone.Teal,
+            onClick = { onChange(false) },
+        )
+        Pill(
+            text = stringResource(R.string.everyone),
+            icon = VIcons.Layers,
+            tone = if (everyone) ChipTone.Teal else ChipTone.Plain,
+            onClick = { onChange(true) },
+        )
     }
 }
 
@@ -315,7 +412,6 @@ private fun ActiveFilters(query: ListQuery, viewModel: AppViewModel) {
 private fun filterLabel(filter: ChipFilter): String = when (filter) {
     is ChipFilter.Tag -> stringResource(R.string.filter_tag, filter.name)
     is ChipFilter.Status -> stringResource(R.string.filter_status, filter.name)
-    is ChipFilter.Workspace -> stringResource(R.string.filter_workspace, filter.name)
 }
 
 @Composable
@@ -367,6 +463,7 @@ private fun CheckRow(
     onComplete: () -> Unit,
     onOpen: () -> Unit,
     onFilter: (ChipFilter) -> Unit,
+    onScope: (ProjectScope) -> Unit,
 ) {
     val colors = Vtodo.colors
     Row(
@@ -403,17 +500,28 @@ private fun CheckRow(
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.inkSubtle,
                 )
-                // Tapping a chip narrows the list to tasks that share it.
-                if (task.workspaceName.isNotBlank()) {
-                    val filter = ChipFilter.Workspace(task.workspaceId, task.workspaceName)
-                    Pill(
-                        text = task.workspaceName,
-                        small = true,
-                        icon = VIcons.Folder,
-                        tone = if (query.has(filter)) ChipTone.Teal else ChipTone.Plain,
-                        onClick = { onFilter(filter) },
+                // Where it is: its project, or a shared workspace's Inbox
+                // (your own Inbox goes without saying). Tapping it shows that
+                // part of the list; there's no chip for the part you're in.
+                val place = task.projectId?.let { ProjectScope.Project(it) }
+                    ?: ProjectScope.Inbox(task.workspaceId).takeIf { task.workspaceName.isNotBlank() }
+                if (place != null && place != query.scope) {
+                    val name = task.projectName.ifBlank { stringResource(R.string.inbox) }
+                    ProjectPill(
+                        label = if (task.workspaceName.isBlank()) name else "${task.workspaceName} · $name",
+                        color = task.projectColor.takeIf { task.projectId != null },
+                        onClick = { onScope(place) },
                     )
                 }
+                // Someone else's, seen under "Everyone": say whose.
+                if (!task.isMine) {
+                    Pill(
+                        text = task.assigneeName.ifBlank { stringResource(R.string.unassigned) },
+                        small = true,
+                        icon = VIcons.User,
+                    )
+                }
+                // Tapping a chip narrows the list to tasks that share it.
                 if (task.statusName.isNotBlank()) {
                     val filter = ChipFilter.Status(task.statusName, task.statusColor)
                     Pill(

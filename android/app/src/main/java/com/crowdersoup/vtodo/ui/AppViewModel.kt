@@ -10,13 +10,17 @@ import com.crowdersoup.vtodo.VtodoApp
 import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
-import com.crowdersoup.vtodo.data.WorkspaceDto
 import com.crowdersoup.vtodo.today.ChipFilter
+import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.OpenTask
+import com.crowdersoup.vtodo.today.ProjectScope
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.StatusRecord
 import com.crowdersoup.vtodo.today.TodayTask
+import com.crowdersoup.vtodo.today.WorkspaceRecord
+import com.crowdersoup.vtodo.today.destinationFor
+import com.crowdersoup.vtodo.today.placeLabel
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import com.crowdersoup.vtodo.today.normalizeTags
 import com.crowdersoup.vtodo.today.parseDueInput
@@ -54,6 +58,8 @@ data class TaskDraft(
     val workspaceId: Long = 0,
     // Blank for the personal workspace.
     val workspaceName: String = "",
+    // Null: the workspace's Inbox.
+    val projectId: Long? = null,
     // The task as the phone last saw it when this draft was opened. Saving
     // sends only what differs from it.
     val baseline: TaskWrite,
@@ -67,6 +73,8 @@ data class NewTaskDraft(
     val tags: List<String> = emptyList(),
     val recurrenceDays: String = "",
     val recurrenceFrom: String = RECURRENCE_FROM_COMPLETION,
+    // Where it goes: the project you're looking at, or your personal Inbox.
+    val destination: Destination = Destination(0),
 )
 
 /** The open task's files, loaded from the server when the task opens. */
@@ -94,9 +102,9 @@ data class AppUiState(
     // Why the server signed this phone out, for the sign-in screen.
     val signedOutReason: String? = null,
     val files: FilesUi = FilesUi(),
-    // Workspaces the open task can move to, fetched when asked for.
-    val moveTargets: List<WorkspaceDto> = emptyList(),
-    // Search text and chip filters for the list. Kept while a task is open,
+    // Every workspace with its projects: the header's picker and where tasks can go.
+    val workspaces: List<WorkspaceRecord> = emptyList(),
+    // Search text, chip filters and project for the list. Kept while a task is open,
     // so coming back lands on the same narrowed list.
     val query: ListQuery = ListQuery(),
 )
@@ -114,7 +122,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val busy = MutableStateFlow<Set<Long>>(emptySet())
     private val files = MutableStateFlow(FilesUi())
     private val query = MutableStateFlow(ListQuery())
-    private val moveTargets = MutableStateFlow<List<WorkspaceDto>>(emptyList())
 
     // Survives rotation with this ViewModel, and is gone after process death.
     private var launchIntentConsumed = false
@@ -130,8 +137,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         combine(refreshing, saving, message, busy, notice) { refreshing, saving, message, busy, notice ->
             Activity(refreshing, saving, message, busy, notice)
         },
-        combine(files, query, moveTargets) { files, query, targets -> Triple(files, query, targets) },
-    ) { (session, signedOutReason), lists, chrome, activity, (files, query, targets) ->
+        combine(files, query) { files, query -> files to query },
+    ) { (session, signedOutReason), lists, chrome, activity, (files, query) ->
         AppUiState(
             signedIn = session != null,
             signedOutReason = signedOutReason,
@@ -149,7 +156,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             busy = activity.busy,
             files = files,
             query = query,
-            moveTargets = targets,
+            workspaces = lists.workspaces,
         )
     }.stateIn(
         viewModelScope,
@@ -165,7 +172,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (session == null) {
                     screen.value = Screen.List
                     draft.value = null
-                    // Filters can name the old account's workspaces.
+                    // Filters and the project belong to the old account.
                     query.value = ListQuery()
                 }
             }
@@ -245,8 +252,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         showList()
     }
 
+    /** Clears the search and filters; the project stays. */
     fun clearQuery() {
-        query.value = ListQuery()
+        query.value = query.value.cleared()
+    }
+
+    /** Look at one project, an Inbox, or everything ([ProjectScope.All]). */
+    fun showScope(scope: ProjectScope) {
+        query.value = query.value.copy(scope = scope)
+    }
+
+    /** "Mine" (false, the default) or "Everyone" (true). */
+    fun showEveryone(everyone: Boolean) {
+        query.value = query.value.copy(everyone = everyone)
+    }
+
+    /** From a task's detail page: the list, showing that project or Inbox. */
+    fun openScope(scope: ProjectScope) {
+        showScope(scope)
+        showList()
     }
 
     fun showList() {
@@ -257,7 +281,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startNewTask() {
-        newTask.value = NewTaskDraft()
+        newTask.value = NewTaskDraft(destination = state.value.workspaces.destinationFor(query.value.scope))
         message.value = null
         screen.value = Screen.NewTask
     }
@@ -285,6 +309,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         tags: List<String>? = null,
         recurrenceDays: String? = null,
         recurrenceFrom: String? = null,
+        destination: Destination? = null,
     ) {
         val current = newTask.value
         val nextDate = dueDate ?: current.dueDate
@@ -296,6 +321,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             tags = tags?.let(::normalizeTags) ?: current.tags,
             recurrenceDays = recurrenceDays ?: current.recurrenceDays,
             recurrenceFrom = recurrenceFrom?.let(::normalizeRecurrenceFrom) ?: current.recurrenceFrom,
+            destination = destination ?: current.destination,
         )
     }
 
@@ -388,6 +414,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val result = graph.repository.createTask(draft.toWrite(schedule))
             result.onSuccess {
                 refreshTodayWidget(getApplication())
+                // Your personal Inbox goes without saying; anywhere else is worth a word.
+                val personal = state.value.workspaces.firstOrNull { it.personal }?.id
+                if (draft.destination.projectId != null || draft.destination.workspaceId != personal) {
+                    notice.value = "Added to ${placeName(draft.destination)}."
+                }
                 section.value = if (schedule.dueDate != null && !schedule.dueDate.isAfter(LocalDate.now())) {
                     Section.Today
                 } else {
@@ -458,30 +489,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Loads where the open task can move to, for the workspace picker. */
-    fun loadMoveTargets() {
-        viewModelScope.launch {
-            graph.repository.moveTargets()
-                .onSuccess { moveTargets.value = it }
-                .onFailure { message.value = it.message ?: "Couldn't load your workspaces." }
-        }
-    }
-
-    fun moveToWorkspace(target: WorkspaceDto) {
+    /** Files the open task into a project or an Inbox, here or in another workspace. */
+    fun moveToProject(target: Destination) {
         val current = draft.value ?: return
-        if (target.id == current.workspaceId || current.id in busy.value) return
+        if (current.id in busy.value) return
+        if (target.workspaceId == current.workspaceId && target.projectId == current.projectId) return
         viewModelScope.launch {
             busy.value = busy.value + current.id
             message.value = null
-            val result = graph.repository.moveToWorkspace(current.id, target.id)
+            val result = graph.repository.moveToProject(current.id, target)
             refreshTodayWidget(getApplication())
             result.onSuccess {
-                showList()
-                notice.value = "Moved to ${target.name}."
+                notice.value = "Moved to ${placeName(target)}."
+                val fresh = graph.repository.findTask(current.id)
+                if (fresh == null) {
+                    // Not on this phone any more (a shared workspace keeps only your tasks).
+                    showList()
+                } else {
+                    draft.value = fresh.toDraft()
+                }
             }.onFailure { message.value = it.message ?: "Couldn't move that task." }
             busy.value = busy.value - current.id
         }
     }
+
+    private fun placeName(destination: Destination): String =
+        state.value.workspaces.placeLabel(destination.workspaceId, destination.projectId, "Inbox")
 
     fun complete(taskId: Long) {
         if (taskId in busy.value) return
@@ -555,6 +588,7 @@ private fun OpenTask.toDraft() = TaskDraft(
     recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom),
     workspaceId = workspaceId,
     workspaceName = workspaceName,
+    projectId = projectId,
     baseline = TaskWrite(
         title = title,
         notes = notes,
@@ -594,6 +628,7 @@ private fun NewTaskDraft.toWrite(schedule: Schedule) = TaskWrite(
     tags = tags,
     recurrenceDays = schedule.recurrenceDays,
     recurrenceFrom = schedule.recurrenceFrom,
+    destination = destination,
 )
 
 private fun TaskDraft.toWrite(schedule: Schedule) = TaskWrite(

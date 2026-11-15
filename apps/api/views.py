@@ -215,7 +215,16 @@ class TaskViewSet(viewsets.ModelViewSet):
     permission_classes = WORKSPACE_PERMISSIONS
 
     def get_queryset(self):
-        qs = visible_tasks_qs(self.request.user).select_related("assignee", "claimed_by", "project")
+        from django.db.models import BooleanField, ExpressionWrapper
+
+        from apps.tasks.selectors import mine_q
+
+        workspace_id = self.request.active_workspace.pk
+        qs = (
+            visible_tasks_qs(self.request.user)
+            .select_related("assignee", "claimed_by", "project")
+            .annotate(is_mine=ExpressionWrapper(mine_q(self.request.user, [workspace_id]), output_field=BooleanField()))
+        )
         project = self.request.query_params.get("project", "").strip().lower()
         if project == "inbox":
             qs = qs.filter(project__isnull=True)

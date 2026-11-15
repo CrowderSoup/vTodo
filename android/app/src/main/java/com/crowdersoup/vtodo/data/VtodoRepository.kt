@@ -1,11 +1,13 @@
 package com.crowdersoup.vtodo.data
 
 import androidx.room.withTransaction
+import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.OpenTask
 import com.crowdersoup.vtodo.today.OpenTasks
 import com.crowdersoup.vtodo.today.StatusRecord
 import com.crowdersoup.vtodo.today.TodayTask
 import com.crowdersoup.vtodo.today.TodayTasks
+import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.formatDueTime
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import com.crowdersoup.vtodo.today.normalizeTags
@@ -26,12 +28,16 @@ data class TaskWrite(
     val tags: List<String>,
     val recurrenceDays: Int?,
     val recurrenceFrom: String,
+    // Where a new task goes. Ignored for edits: refiling is moveToProject.
+    val destination: Destination? = null,
 )
 
 data class TaskLists(
     val today: List<TodayTask> = emptyList(),
     val open: List<OpenTask> = emptyList(),
     val statuses: List<StatusRecord> = emptyList(),
+    // Every workspace with its projects, for the project picker.
+    val workspaces: List<WorkspaceRecord> = emptyList(),
 )
 
 class VtodoRepository(
@@ -46,13 +52,20 @@ class VtodoRepository(
     private val mutex = Mutex()
 
     fun observeLists(): Flow<TaskLists> {
-        return combine(database.taskDao().observe(), database.statusDao().observe()) { tasks, statuses ->
-            val records = tasks.map { it.toRecord() }
+        return combine(
+            database.taskDao().observe(),
+            database.statusDao().observe(),
+            database.workspaceDao().observe(),
+            database.projectDao().observe(),
+        ) { tasks, statuses, workspaces, projects ->
+            val projectsById = projects.associateBy { it.id }
+            val records = tasks.map { it.toRecord(projectsById) }
             val statusRecords = statuses.map { it.toRecord() }
             TaskLists(
                 today = TodayTasks.select(records, statusRecords, LocalDate.now()),
                 open = OpenTasks.select(records, statusRecords),
                 statuses = statusRecords.sortedBy { it.sortOrder },
+                workspaces = workspaceRecords(workspaces, projects),
             )
         }
     }
@@ -69,13 +82,17 @@ class VtodoRepository(
 
     suspend fun todaySnapshot(today: LocalDate = LocalDate.now()): List<TodayTask> {
         val statuses = database.statusDao().all().map { it.toRecord() }
-        return TodayTasks.select(database.taskDao().all().map { it.toRecord() }, statuses, today)
+        val projects = database.projectDao().all().associateBy { it.id }
+        // The widget shows only your tasks, like the app's default.
+        val mine = database.taskDao().all().filter { it.isMine }.map { it.toRecord(projects) }
+        return TodayTasks.select(mine, statuses, today)
     }
 
     suspend fun findTask(id: Long): OpenTask? {
         val entity = database.taskDao().get(id) ?: return null
         if (entity.isArchived) return null
-        return OpenTasks.from(entity.toRecord(), database.statusDao().all().map { it.toRecord() })
+        val projects = database.projectDao().all().associateBy { it.id }
+        return OpenTasks.from(entity.toRecord(projects), database.statusDao().all().map { it.toRecord() })
     }
 
     suspend fun signIn(baseUrl: String, token: String): Result<Unit> {
@@ -133,12 +150,17 @@ class VtodoRepository(
         withSession { pull(it) }
     }
 
+    /**
+     * Creates a task where [TaskWrite.destination] says (your personal Inbox
+     * by default).
+     */
     suspend fun createTask(input: TaskWrite): Result<Unit> {
         val body = input.toBody()
             ?: return Result.failure(IllegalArgumentException("A title is required."))
+        val workspace = input.destination?.workspaceId?.let(::workspaceHeader)
         return attempt {
             withSession { session ->
-                api.createTask(session, body)
+                api.createTask(session, body.copy(project = input.destination?.projectId), workspace)
                 refreshAfterWrite(session)
             }
         }
@@ -283,6 +305,8 @@ class VtodoRepository(
         database.withTransaction {
             database.taskDao().clear()
             database.statusDao().clear()
+            database.workspaceDao().clear()
+            database.projectDao().clear()
         }
     }
 
@@ -301,23 +325,25 @@ class VtodoRepository(
         )
     }
 
-    /** Files are read from the server each time; the phone doesn't keep them. */
-    /** The workspaces this user can add tasks to: where a task can move. Needs the network. */
-    suspend fun moveTargets(): Result<List<WorkspaceDto>> = attempt {
-        withSession { session -> api.fetchWorkspaces(session).filter { it.canWrite } }
-    }
-
     /**
-     * Moves a task to another workspace. It keeps its status, notes, comments
-     * and files. In a shared workspace the phone only keeps tasks assigned to
-     * you, so a moved task may leave the phone's list.
+     * Files a task into a project or an Inbox, in its own workspace or
+     * another. Moving workspaces, it keeps its status, notes, comments and
+     * files.
      */
-    suspend fun moveToWorkspace(taskId: Long, workspaceId: Long): Result<Unit> = attempt {
+    suspend fun moveToProject(taskId: Long, destination: Destination): Result<Unit> = attempt {
         withSession { session ->
-            api.moveToWorkspace(session, listOf(taskId), workspaceId, workspaceOf(taskId))
+            api.moveToWorkspace(
+                session,
+                listOf(taskId),
+                destination.workspaceId,
+                workspaceOf(taskId),
+                destination.projectId,
+            )
             refreshAfterWrite(session)
         }
     }
+
+    /** Files are read from the server each time; the phone doesn't keep them. */
 
     suspend fun attachments(taskId: Long): Result<List<AttachmentDto>> = attempt {
         withSession { session -> api.fetchAttachments(session, taskId, workspaceOf(taskId)) }
@@ -331,16 +357,20 @@ class VtodoRepository(
         workspaceHeader(database.taskDao().get(taskId)?.workspaceId ?: 0)
 
     /**
-     * Every open task in the personal workspace, plus the ones assigned to
-     * this user in each shared workspace. Everything is fetched before the
-     * tables are replaced, so a failure part way leaves the old copy.
+     * Every open task in every workspace, each marked whether it's yours (the
+     * list shows "Mine" unless you ask for everyone's). Everything is fetched
+     * before the tables are replaced, so a failure part way leaves the old copy.
      */
     private suspend fun pull(session: Session) {
         val tasks = ArrayList<TaskEntity>()
         val statuses = ArrayList<StatusEntity>()
-        for (workspace in api.fetchWorkspaces(session)) {
-            val fetched = api.fetchTasks(session, workspace.id, assignedToMe = !workspace.isPersonal)
-            // Nothing of ours there: its statuses would only clutter the phone.
+        val workspaces = api.fetchWorkspaces(session)
+        val projects = ArrayList<ProjectEntity>()
+        for (workspace in workspaces) {
+            // Every workspace's projects, for the picker, even with no tasks of ours.
+            projects += api.fetchProjects(session, workspace.id).map { it.toEntity(workspace.id) }
+            val fetched = api.fetchTasks(session, workspace.id)
+            // No open tasks there: its statuses would only clutter the phone.
             if (fetched.isEmpty() && !workspace.isPersonal) continue
             tasks += fetched.map { it.toEntity(workspace) }
             statuses += api.fetchStatuses(session, workspace.id).map { it.toEntity(workspace.id) }
@@ -348,8 +378,12 @@ class VtodoRepository(
         database.withTransaction {
             database.taskDao().clear()
             database.statusDao().clear()
+            database.workspaceDao().clear()
+            database.projectDao().clear()
             database.taskDao().insertAll(tasks)
             database.statusDao().insertAll(statuses)
+            database.workspaceDao().insertAll(workspaces.mapIndexed { i, ws -> ws.toEntity(i) })
+            database.projectDao().insertAll(projects)
         }
     }
 

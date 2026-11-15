@@ -58,6 +58,9 @@ class TaskSerializer(serializers.ModelSerializer):
         queryset=Project.objects.all(), allow_null=True, required=False
     )
     project_name = serializers.SerializerMethodField()
+    # Yours, by My work's rule (apps.tasks.selectors.mine_q). The phone
+    # shows these by default.
+    is_mine = serializers.SerializerMethodField()
     # Only a live claim is shown. A lapsed one reads as unclaimed.
     claimed_by = serializers.SerializerMethodField()
     claimed_by_name = serializers.SerializerMethodField()
@@ -80,6 +83,7 @@ class TaskSerializer(serializers.ModelSerializer):
             "project_name",
             "assignee",
             "assignee_name",
+            "is_mine",
             "claimed_by",
             "claimed_by_name",
             "claim_expires_at",
@@ -118,6 +122,17 @@ class TaskSerializer(serializers.ModelSerializer):
         if value.is_archived and value.pk != current:
             raise serializers.ValidationError("That project is archived.")
         return value
+
+    def get_is_mine(self, obj) -> bool:
+        annotated = getattr(obj, "is_mine", None)
+        if annotated is not None:
+            return bool(annotated)
+        from apps.tasks.selectors import mine_q
+
+        request = self.context.get("request")
+        if request is None or obj.pk is None:
+            return False
+        return Task.objects.filter(pk=obj.pk).filter(mine_q(request.user, [obj.workspace_id])).exists()
 
     def get_project_name(self, obj) -> str | None:
         return obj.project.name if obj.project_id else None

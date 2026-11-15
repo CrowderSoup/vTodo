@@ -41,7 +41,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
-import com.crowdersoup.vtodo.data.WorkspaceDto
+import com.crowdersoup.vtodo.today.Destination
+import com.crowdersoup.vtodo.today.WorkspaceRecord
+import com.crowdersoup.vtodo.today.projectById
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.dueChipLabel
 import com.crowdersoup.vtodo.today.fileSizeLabel
@@ -95,14 +97,13 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
         }
 
         RowCard {
-            PropertyRow(VIcons.Folder, stringResource(R.string.workspace)) {
-                WorkspacePicker(
-                    current = draft.workspaceName.ifBlank { stringResource(R.string.personal) },
-                    currentId = draft.workspaceId,
-                    targets = state.moveTargets,
+            PropertyRow(VIcons.Folder, stringResource(R.string.project)) {
+                ProjectPicker(
+                    workspaces = state.workspaces,
+                    current = Destination(draft.workspaceId, draft.projectId),
+                    workspaceName = draft.workspaceName,
                     enabled = draft.id !in state.busy,
-                    onOpen = viewModel::loadMoveTargets,
-                    onPick = viewModel::moveToWorkspace,
+                    onPick = viewModel::moveToProject,
                 )
             }
             RowDivider()
@@ -179,50 +180,34 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
     }
 }
 
-/** The task's workspace; tap to move it to another one. */
+/** The task's project (or Inbox); tap to file it somewhere else, here or in another workspace. */
 @Composable
-private fun WorkspacePicker(
-    current: String,
-    currentId: Long,
-    targets: List<WorkspaceDto>,
+private fun ProjectPicker(
+    workspaces: List<WorkspaceRecord>,
+    current: Destination,
+    workspaceName: String,
     enabled: Boolean,
-    onOpen: () -> Unit,
-    onPick: (WorkspaceDto) -> Unit,
+    onPick: (Destination) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val project = current.projectId?.let { workspaces.projectById(it) }
+    val name = project?.name ?: stringResource(R.string.inbox)
     Box {
-        Pill(
-            text = current,
-            small = true,
-            onClick = if (enabled) ({
-                open = true
-                onOpen()
-            }) else null,
+        ProjectPill(
+            label = if (workspaceName.isBlank()) name else "$workspaceName · $name",
+            color = project?.color,
+            onClick = if (enabled) ({ open = true }) else null,
         )
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            Text(
-                text = stringResource(R.string.move_to).uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            val others = targets.filter { it.id != currentId && !(currentId == 0L && it.isPersonal) }
-            if (targets.isEmpty()) {
-                DropdownMenuItem(text = { Text(stringResource(R.string.loading)) }, onClick = {}, enabled = false)
-            } else if (others.isEmpty()) {
-                DropdownMenuItem(text = { Text(stringResource(R.string.no_other_workspaces)) }, onClick = {}, enabled = false)
-            }
-            others.forEach { workspace ->
-                DropdownMenuItem(
-                    text = { Text(workspace.name) },
-                    leadingIcon = { Icon(VIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    onClick = {
-                        open = false
-                        onPick(workspace)
-                    },
-                )
-            }
-        }
+        DestinationMenu(
+            expanded = open,
+            workspaces = workspaces,
+            current = current,
+            onDismiss = { open = false },
+            onPick = {
+                open = false
+                onPick(it)
+            },
+        )
     }
 }
 

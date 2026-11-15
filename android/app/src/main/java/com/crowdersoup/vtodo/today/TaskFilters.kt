@@ -9,6 +9,11 @@ interface ListedTask {
     val tags: List<String>
     val workspaceId: Long
     val workspaceName: String
+    // Null: the workspace's Inbox.
+    val projectId: Long?
+    val projectName: String
+    // Yours by My work's rule. "Mine" shows only these.
+    val isMine: Boolean
 }
 
 /** A filter added by tapping a chip on a task. */
@@ -27,17 +32,20 @@ sealed interface ChipFilter {
     data class Status(val name: String, val color: String = "") : ChipFilter {
         override val label get() = name
     }
-
-    data class Workspace(val id: Long, val name: String) : ChipFilter {
-        override val label get() = name
-    }
 }
 
 data class ListQuery(
     val text: String = "",
     val filters: List<ChipFilter> = emptyList(),
+    // Where you are rather than a filter: clearing the search keeps it.
+    val scope: ProjectScope = ProjectScope.All,
+    // "Everyone" rather than the default "Mine". Also kept by clearing.
+    val everyone: Boolean = false,
 ) {
     val isActive get() = text.isNotBlank() || filters.isNotEmpty()
+
+    /** The search and filters cleared, the project kept. */
+    fun cleared(): ListQuery = ListQuery(scope = scope, everyone = everyone)
 
     /** Adds [filter], or takes it off again if it's already on (tapping a chip toggles it). */
     fun toggle(filter: ChipFilter): ListQuery {
@@ -51,19 +59,27 @@ data class ListQuery(
 private fun ChipFilter.sameAs(other: ChipFilter): Boolean = when {
     this is ChipFilter.Tag && other is ChipFilter.Tag -> name.equals(other.name, ignoreCase = true)
     this is ChipFilter.Status && other is ChipFilter.Status -> name.equals(other.name, ignoreCase = true)
-    this is ChipFilter.Workspace && other is ChipFilter.Workspace -> id == other.id
     else -> false
 }
 
 private val taskNumberToken = Regex("""^#(\d+)$""")
 
 /**
- * Every filter has to match, and so does every word of the search. A word
- * matches the title, notes, tags, status or workspace; "#12" matches task 12
- * only, and a bare "12" matches task 12 or the text "12".
+ * Your tasks (everyone's with [ListQuery.everyone]) in the query's project
+ * or Inbox, then every filter has to match, and
+ * so does every word of the search. A word matches the title, notes, tags,
+ * status, workspace or project; "#12" matches task 12 only, and a bare "12"
+ * matches task 12 or the text "12".
  */
 fun <T : ListedTask> List<T>.matching(query: ListQuery): List<T> {
-    if (!query.isActive) return this
+    val scoped = inScope(query.scope).let { tasks ->
+        if (query.everyone || tasks.all { it.isMine }) tasks else tasks.filter { it.isMine }
+    }
+    if (!query.isActive) return scoped
+    return scoped.matchingSearch(query)
+}
+
+private fun <T : ListedTask> List<T>.matchingSearch(query: ListQuery): List<T> {
     val words = query.text.trim().lowercase().split(Regex("""\s+""")).filter { it.isNotEmpty() }
     return filter { task -> query.filters.all { task.passes(it) } && words.all { task.hasWord(it) } }
 }
@@ -71,7 +87,6 @@ fun <T : ListedTask> List<T>.matching(query: ListQuery): List<T> {
 private fun ListedTask.passes(filter: ChipFilter): Boolean = when (filter) {
     is ChipFilter.Tag -> tags.any { it.equals(filter.name, ignoreCase = true) }
     is ChipFilter.Status -> statusName.equals(filter.name, ignoreCase = true)
-    is ChipFilter.Workspace -> workspaceId == filter.id
 }
 
 private fun ListedTask.hasWord(word: String): Boolean {
@@ -81,6 +96,7 @@ private fun ListedTask.hasWord(word: String): Boolean {
         notes.lowercase().contains(word) ||
         statusName.lowercase().contains(word) ||
         workspaceName.lowercase().contains(word) ||
+        projectName.lowercase().contains(word) ||
         tags.any { it.lowercase().contains(word) }
 }
 

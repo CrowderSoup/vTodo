@@ -10,7 +10,6 @@ import json
 from datetime import time, timedelta
 
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.db.models import Count, Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
@@ -18,9 +17,8 @@ from django.views import View
 
 from apps.tasks.activity import source_for_request
 from apps.tasks.models import Task
-from apps.tasks.selectors import move_task
+from apps.tasks.selectors import mine_q, move_task
 from apps.workspaces.access import membership_on, memberships_for
-from apps.workspaces.models import Membership
 
 UPCOMING_DAYS = 7
 
@@ -29,16 +27,9 @@ def my_work_tasks(user):
     """Open tasks that are yours, from every workspace, workspace attached."""
     memberships = memberships_for(user)
     workspace_ids = [m.workspace_id for m in memberships]
-    solo = list(
-        Membership.objects.filter(workspace_id__in=workspace_ids)
-        .values("workspace_id")
-        .annotate(people=Count("pk"))
-        .filter(people=1)
-        .values_list("workspace_id", flat=True)
-    )
     tasks = (
         Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True)
-        .filter(Q(assignee=user) | Q(assignee__isnull=True) & (Q(user=user) | Q(workspace_id__in=solo)))
+        .filter(mine_q(user, workspace_ids))
         .select_related("workspace", "assignee", "project")
     )
     writable = {m.workspace_id for m in memberships if m.can_write()}

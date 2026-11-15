@@ -41,6 +41,13 @@ data class TaskDto(
     val tags: List<String> = emptyList(),
     @SerialName("recurrence_days") val recurrenceDays: Int? = null,
     @SerialName("recurrence_from") val recurrenceFrom: String = "completion",
+    // Null: the workspace's Inbox.
+    val project: Long? = null,
+    // Yours by the website's My work rule: assigned to you, or unassigned and
+    // made by you (or in a workspace that's only you). A server without the
+    // field counts everything as yours.
+    @SerialName("is_mine") val isMine: Boolean = true,
+    @SerialName("assignee_name") val assigneeName: String? = null,
 )
 
 data class TaskBody(
@@ -51,6 +58,17 @@ data class TaskBody(
     val tags: List<String>,
     val recurrenceDays: Int?,
     val recurrenceFrom: String,
+    // Null: the workspace's Inbox.
+    val project: Long? = null,
+)
+
+/** What a task is part of, inside a workspace: Chores, Cars, a trip. */
+@Serializable
+data class ProjectDto(
+    val id: Long,
+    val name: String = "",
+    val color: String = "",
+    @SerialName("is_archived") val isArchived: Boolean = false,
 )
 
 @Serializable
@@ -93,7 +111,7 @@ private data class LinkResponse(val url: String = "")
 private data class MoveRequest(@SerialName("new_status") val newStatus: String)
 
 @Serializable
-private data class MoveWorkspaceRequest(val ids: List<Long>, val workspace: Long)
+private data class MoveWorkspaceRequest(val ids: List<Long>, val workspace: Long, val project: Long? = null)
 
 @Serializable
 private data class GoogleClientResponse(@SerialName("client_id") val clientId: String = "")
@@ -124,14 +142,20 @@ class VtodoApi(
     suspend fun fetchWorkspaces(session: Session): List<WorkspaceDto> =
         fetchList(session, "/api/v1/workspaces/", null)
 
+    /** Only open tasks: the app never shows archived or completed ones. */
+    suspend fun fetchTasks(session: Session, workspaceId: Long?): List<TaskDto> =
+        fetchList(session, "/api/v1/tasks/?open=true", workspaceId)
+
     /**
-     * Only open tasks: the app never shows archived or completed ones. With
-     * [assignedToMe], only the caller's tasks in that workspace.
+     * The workspace's projects, archived ones too (their tasks still name
+     * them). Empty from a server that doesn't have projects yet.
      */
-    suspend fun fetchTasks(session: Session, workspaceId: Long?, assignedToMe: Boolean = false): List<TaskDto> {
-        val path = if (assignedToMe) "/api/v1/tasks/?open=true&assignee=me" else "/api/v1/tasks/?open=true"
-        return fetchList(session, path, workspaceId)
-    }
+    suspend fun fetchProjects(session: Session, workspaceId: Long?): List<ProjectDto> =
+        try {
+            fetchList(session, "/api/v1/projects/?archived=true", workspaceId)
+        } catch (e: VtodoApiException) {
+            if (e.httpCode == 404) emptyList() else throw e
+        }
 
     suspend fun fetchStatuses(session: Session, workspaceId: Long? = null): List<StatusDto> =
         fetchList(session, "/api/v1/statuses/", workspaceId)
@@ -228,9 +252,10 @@ class VtodoApi(
         )
     }
 
-    suspend fun createTask(session: Session, body: TaskBody) {
+    /** Creates a task in [workspaceId] (null: personal), in [TaskBody.project] if set. */
+    suspend fun createTask(session: Session, body: TaskBody, workspaceId: Long? = null) {
         call(
-            request(session, "/api/v1/tasks/")
+            request(session, "/api/v1/tasks/", workspaceId)
                 .post(taskPayload(body, null).toString().toRequestBody(jsonMedia))
                 .build(),
         )
@@ -257,9 +282,19 @@ class VtodoApi(
         )
     }
 
-    /** Move tasks from [fromWorkspaceId] (null: personal) into [toWorkspaceId]. */
-    suspend fun moveToWorkspace(session: Session, taskIds: List<Long>, toWorkspaceId: Long, fromWorkspaceId: Long?) {
-        val payload = json.encodeToString(MoveWorkspaceRequest(taskIds, toWorkspaceId))
+    /**
+     * File tasks from [fromWorkspaceId] (null: personal) into [projectId], or
+     * into [toWorkspaceId]'s Inbox when there's no project. The server moves
+     * them between workspaces when it has to.
+     */
+    suspend fun moveToWorkspace(
+        session: Session,
+        taskIds: List<Long>,
+        toWorkspaceId: Long,
+        fromWorkspaceId: Long?,
+        projectId: Long? = null,
+    ) {
+        val payload = json.encodeToString(MoveWorkspaceRequest(taskIds, toWorkspaceId, projectId))
         call(
             request(session, "/api/v1/tasks/move-workspace/", fromWorkspaceId)
                 .post(payload.toRequestBody(jsonMedia))
@@ -366,6 +401,7 @@ internal fun taskPayload(after: TaskBody, before: TaskBody?) = buildJsonObject {
         put("recurrence_days", after.recurrenceDays?.let { JsonPrimitive(it) } ?: JsonNull)
     }
     if (changed { it.recurrenceFrom }) put("recurrence_from", after.recurrenceFrom)
+    if (before == null && after.project != null) put("project", after.project)
 }
 
 private const val MAX_PAGES = 100
