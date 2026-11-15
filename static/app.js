@@ -660,8 +660,72 @@
     syncThemeLabel();
   }
 
+  // ?task=12 opens that task's panel: how My work links to a task in its
+  // workspace. The parameter is dropped so a reload doesn't reopen it.
+  function openTaskFromUrl() {
+    var params = new URLSearchParams(window.location.search);
+    var taskId = params.get("task");
+    if (!taskId || !/^\d+$/.test(taskId) || !window.htmx || !document.getElementById("task-panel-content")) {
+      return;
+    }
+    params.delete("task");
+    var rest = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : ""));
+    window.htmx.ajax("GET", "/board/tasks/" + taskId + "/panel/", {
+      target: "#task-panel-content",
+      swap: "innerHTML",
+    }).then(function () {
+      openTaskPanel();
+    });
+  }
+
+  // The sidebar's workspace groups remember being collapsed, per browser.
+  var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
+
+  function readCollapsed() {
+    try {
+      return JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]");
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function initProjectGroups() {
+    var collapsed = readCollapsed();
+    document.querySelectorAll("[data-project-group]").forEach(function (group) {
+      var id = group.getAttribute("data-project-group");
+      // The workspace you're in stays open.
+      if (collapsed.indexOf(id) !== -1 && !group.querySelector(".is-active")) {
+        group.open = false;
+      }
+      group.addEventListener("toggle", function () {
+        var now = readCollapsed().filter(function (other) { return other !== id; });
+        if (!group.open) {
+          now.push(id);
+        }
+        try {
+          localStorage.setItem(COLLAPSED_KEY, JSON.stringify(now));
+        } catch (e) {
+          // Private mode: it just won't be remembered.
+        }
+      });
+    });
+    document.querySelectorAll(".new-project").forEach(function (adder) {
+      adder.addEventListener("toggle", function () {
+        if (adder.open) {
+          var input = adder.querySelector("input[name=name]");
+          if (input) {
+            input.focus();
+          }
+        }
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     syncThemeLabel();
+    openTaskFromUrl();
+    initProjectGroups();
     initAssigneePickers(document);
 
     var confirmElements = getConfirmModalElements();

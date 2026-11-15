@@ -3,7 +3,7 @@ from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.tasks.claims import assignable_users
-from apps.tasks.models import Task, TaskActivity, TaskComment, TaskStatus
+from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskStatus
 from apps.users.models import User
 from apps.workspaces.models import Membership
 
@@ -22,6 +22,25 @@ class TaskStatusSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "name", "slug", "order", "is_done"]
 
 
+class ProjectSerializer(serializers.ModelSerializer):
+    """A project in the active workspace. A task with no project is in the
+    workspace's Inbox."""
+
+    color = serializers.ChoiceField(choices=Project.COLOR_CHOICES, required=False)
+    open_tasks = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Project
+        fields = ["id", "name", "color", "is_archived", "open_tasks", "created_at"]
+        read_only_fields = ["id", "open_tasks", "created_at"]
+
+    def get_open_tasks(self, obj) -> int:
+        counts = self.context.get("open_counts")
+        if counts is None:
+            return obj.tasks.open().count()
+        return counts.get((obj.workspace_id, obj.pk), 0)
+
+
 class TaskCommentSerializer(serializers.ModelSerializer):
     class Meta:
         model = TaskComment
@@ -34,6 +53,11 @@ class TaskSerializer(serializers.ModelSerializer):
         queryset=User.objects.all(), allow_null=True, required=False
     )
     assignee_name = serializers.SerializerMethodField()
+    # Null: the workspace's Inbox.
+    project = serializers.PrimaryKeyRelatedField(
+        queryset=Project.objects.all(), allow_null=True, required=False
+    )
+    project_name = serializers.SerializerMethodField()
     # Only a live claim is shown. A lapsed one reads as unclaimed.
     claimed_by = serializers.SerializerMethodField()
     claimed_by_name = serializers.SerializerMethodField()
@@ -52,6 +76,8 @@ class TaskSerializer(serializers.ModelSerializer):
             "duration_minutes",
             "tags",
             "is_archived",
+            "project",
+            "project_name",
             "assignee",
             "assignee_name",
             "claimed_by",
@@ -77,6 +103,24 @@ class TaskSerializer(serializers.ModelSerializer):
                 "Assign someone who can change this workspace's tasks, or one of their agents."
             )
         return value
+
+    def validate_project(self, value):
+        if value is None:
+            return value
+        if self.instance is not None:
+            workspace_id = self.instance.workspace_id
+            current = self.instance.project_id
+        else:
+            workspace_id = self.context["request"].active_workspace.pk
+            current = None
+        if value.workspace_id != workspace_id:
+            raise serializers.ValidationError("Pick a project in this task's workspace.")
+        if value.is_archived and value.pk != current:
+            raise serializers.ValidationError("That project is archived.")
+        return value
+
+    def get_project_name(self, obj) -> str | None:
+        return obj.project.name if obj.project_id else None
 
     def get_assignee_name(self, obj) -> str | None:
         return _name(obj.assignee)

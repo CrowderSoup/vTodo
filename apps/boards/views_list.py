@@ -51,7 +51,7 @@ def build_list_context(user, board, session=None):
     today = timezone.localdate()
     task_filter = board_filter_for(board, session)
 
-    all_tasks = set_attachment_counts(board_tasks_qs(board).filter(is_archived=False))
+    all_tasks = set_attachment_counts(task_filter.scope(board_tasks_qs(board)).filter(is_archived=False))
     tasks = task_filter.apply(all_tasks, today)
     if not task_filter.show_done:
         tasks = [t for t in tasks if not t.completed_at]
@@ -102,6 +102,9 @@ def render_list_body(request, board):
 
 class ListView(LoginRequiredMixin, View):
     def get(self, request):
+        from .views_projects import remember_view
+
+        remember_view(request, "list")
         board = resolve_board(request.user)
         context = build_list_context(request.user, board, request.session)
         return render(request, "boards/list/list.html", context)

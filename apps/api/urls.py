@@ -5,6 +5,7 @@ from .views import (
     AssigneeViewSet,
     AttachmentViewSet,
     GoogleSignInView,
+    ProjectViewSet,
     SignOutView,
     TaskCommentViewSet,
     TaskStatusViewSet,
@@ -18,6 +19,7 @@ router.register("tasks", TaskViewSet, basename="task")
 router.register("statuses", TaskStatusViewSet, basename="taskstatus")
 router.register("comments", TaskCommentViewSet, basename="taskcomment")
 router.register("workspaces", WorkspaceViewSet, basename="workspace")
+router.register("projects", ProjectViewSet, basename="project")
 router.register("assignees", AssigneeViewSet, basename="assignee")
 router.register("attachments", AttachmentViewSet, basename="attachment")
 

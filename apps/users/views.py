@@ -13,11 +13,10 @@ def _available_timezones():
 
 
 class HomeView(LoginRequiredMixin, View):
-    """Where sign-in and the logo land: the person's chosen default view."""
+    """Where sign-in and the logo land: My work, from every workspace."""
 
     def get(self, request):
-        user = request.user
-        return redirect(user.VIEW_URL_NAMES.get(user.default_view, "list:list"))
+        return redirect("my_work:home")
 
 
 class SettingsGeneralView(LoginRequiredMixin, View):
@@ -27,7 +26,6 @@ class SettingsGeneralView(LoginRequiredMixin, View):
 
         context = {
             "timezones": _available_timezones(),
-            "view_choices": request.user.VIEW_CHOICES,
             "signed_in_email": primary_email(request.user),
             "active_tab": "general",
         }
@@ -50,10 +48,6 @@ class SettingsGeneralView(LoginRequiredMixin, View):
 
         update_fields = ["display_name"]
         user.display_name = display_name
-        default_view = request.POST.get("default_view", "")
-        if default_view in user.VIEW_URL_NAMES:
-            user.default_view = default_view
-            update_fields.append("default_view")
         if tzname:
             user.timezone = tzname
             update_fields.append("timezone")
@@ -191,11 +185,27 @@ class SettingsBoardView(LoginRequiredMixin, View):
         statuses = list(visible_statuses_qs(request.user).order_by("order"))
         saved_filters = _saved_filters_with_labels(board)
 
+        from apps.tasks.models import Project
+        from apps.tasks.projects import fold_blockers, fold_targets
+
+        membership = getattr(request, "workspace_membership", None)
+        fold_reason = fold_targets_list = None
+        if membership is not None and membership.can_admin() and workspace.kind == "shared":
+            fold_targets_list = fold_targets(request.user, workspace)
+            if not fold_targets_list:
+                # Say why, using the personal workspace (always a target).
+                from apps.workspaces.services import ensure_personal_workspace
+
+                fold_reason = fold_blockers(request.user, workspace, ensure_personal_workspace(request.user))
+
         context = {
             "statuses": statuses,
             "board": board,
             "saved_filters": saved_filters,
             "members": _member_rows(workspace),
+            "archived_projects": Project.objects.filter(workspace=workspace, is_archived=True),
+            "fold_targets": fold_targets_list,
+            "fold_reason": fold_reason,
             "active_tab": "board",
         }
         return render(request, "users/settings/board.html", context)

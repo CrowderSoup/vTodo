@@ -48,8 +48,34 @@ class CreateWorkspaceView(LoginRequiredMixin, View):
             message = exc.messages[0] if getattr(exc, "messages", None) else "Give the workspace a name."
             return render(request, "workspaces/create.html", {"name": name.strip(), "error": message})
         request.session[SESSION_KEY] = workspace.pk
-        messages.success(request, f"Created {workspace.name}.")
-        return redirect("home")
+        messages.success(request, f"Created {workspace.name}. Invite people from Settings → Workspace.")
+        return redirect("users:settings-board")
+
+
+def _go(request, url):
+    from apps.boards.views_projects import _go as go
+
+    return go(request, url)
+
+
+class FoldWorkspaceView(LoginRequiredMixin, View):
+    """Turn the active workspace into a project in another one (Settings →
+    Workspace). See apps.tasks.projects.fold_workspace_into_project."""
+
+    def post(self, request):
+        from apps.tasks.moving import MoveError, target_workspace
+        from apps.tasks.projects import ProjectError, fold_workspace_into_project
+
+        ensure_can_admin(request)
+        source = active_workspace(request)
+        try:
+            target = target_workspace(request.user, request.POST.get("target"))
+            project = fold_workspace_into_project(user=request.user, source=source, target=target)
+        except (MoveError, ProjectError) as exc:
+            messages.error(request, exc.message)
+            return _go(request, reverse("users:settings-board"))
+        messages.success(request, f"{project.name} is now a project in {target.name}.")
+        return _go(request, reverse("projects:open", args=[project.pk]))
 
 
 class MemberAddView(LoginRequiredMixin, View):

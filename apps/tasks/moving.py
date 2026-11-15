@@ -2,9 +2,10 @@
 
 Every workspace has the same statuses, so a task keeps its status, and
 everything else about it comes along too: notes, tags, due date, comments,
-files and its history. Two things can't: an assignee who isn't in the new
-workspace is cleared, and an agent's claim is released (the agent was
-working in the old one).
+files and its history. Three things can't: its project belongs to the old
+workspace (the task lands in the new one's Inbox, or in the project the
+caller names), an assignee who isn't in the new workspace is cleared, and an
+agent's claim is released (the agent was working in the old one).
 """
 
 from django.db import transaction
@@ -47,9 +48,54 @@ def target_workspace(user, workspace_id):
     return membership.workspace
 
 
-def move_to_workspace(user, tasks, target, *, source):
+def destination(user, raw):
+    """(workspace, project) for a picked destination: "inbox:<workspace id>"
+    or "project:<project id>". A bare workspace id means its Inbox."""
+    from apps.tasks.models import Project
+
+    raw = str(raw or "").strip()
+    kind, _, pk = raw.partition(":")
+    if not _:
+        kind, pk = "inbox", raw
+    if kind == "inbox":
+        return target_workspace(user, pk), None
+    if kind == "project" and pk.isdigit():
+        project = Project.objects.filter(pk=int(pk), is_archived=False).first()
+        if project is not None:
+            return target_workspace(user, project.workspace_id), project
+    raise MoveError("No such project.", status=404)
+
+
+def file_tasks(user, tasks, target, project, *, source):
+    """Put `tasks` in `project` (or the Inbox) of `target`: refiled where
+    they already are, moved over from another workspace. Returns the tasks
+    that changed."""
+    from apps.workspaces.access import membership_on
+
+    changed = []
+    with transaction.atomic():
+        elsewhere = [t for t in tasks if t.workspace_id != target.pk]
+        if elsewhere:
+            changed += move_to_workspace(user, elsewhere, target, source=source, project=project)
+        for task in tasks:
+            if task.workspace_id != target.pk or task in changed or task.project_id == getattr(project, "pk", None):
+                continue
+            membership = membership_on(user, task.workspace_id)
+            if membership is None or not membership.can_write():
+                raise MoveError("You can't change tasks in that workspace.", status=403)
+            old = task.project
+            task.project = project
+            task.save(update_fields=["project", "updated_at"])
+            activity.record(task, TaskActivity.UPDATED, actor=user, source=source, field="project",
+                            old=old.name if old else "", new=project.name if project else "")
+            changed.append(task)
+    return changed
+
+
+def move_to_workspace(user, tasks, target, *, source, project=None):
     """Move `tasks` (which `user` can change) into `target`. Returns the ones
-    that moved; tasks already there are skipped."""
+    that moved; tasks already there are skipped. `project`, a project of
+    `target`, is where they land; the default is its Inbox."""
     from apps.attachments.models import Attachment
     from apps.tasks.services import provision_statuses
     from apps.workspaces.access import membership_on
@@ -62,6 +108,9 @@ def move_to_workspace(user, tasks, target, *, source):
         if not can_write[task.workspace_id]:
             raise MoveError("You can't move tasks out of that workspace.", status=403)
 
+    if project is not None and project.workspace_id != target.pk:
+        raise MoveError("That project isn't in the workspace you're moving to.")
+
     moved = []
     with transaction.atomic():
         provision_statuses(user=user, workspace=target)
@@ -73,7 +122,9 @@ def move_to_workspace(user, tasks, target, *, source):
             task.workspace = target
             task.order = next_order
             next_order += 1
-            update = ["workspace", "order", "claimed_by", "claim_expires_at", "updated_at"]
+            old_project = task.project
+            task.project = project
+            update = ["workspace", "project", "order", "claimed_by", "claim_expires_at", "updated_at"]
             task.claimed_by = None
             task.claim_expires_at = None
             dropped_assignee = None
@@ -87,6 +138,9 @@ def move_to_workspace(user, tasks, target, *, source):
             TaskActivity.objects.filter(workspace_id=old.pk, task_pk=task.pk).follow_task_to(target)
             activity.record(task, TaskActivity.UPDATED, actor=user, source=source,
                             field="workspace", old=old.name, new=target.name)
+            if old_project != project:
+                activity.record(task, TaskActivity.UPDATED, actor=user, source=source, field="project",
+                                old=old_project.name if old_project else "", new=project.name if project else "")
             if dropped_assignee is not None:
                 activity.record(task, TaskActivity.UPDATED, actor=user, source=source, field="assignee",
                                 old=dropped_assignee.display_name or dropped_assignee.username, new="")

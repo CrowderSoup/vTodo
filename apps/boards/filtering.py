@@ -5,6 +5,11 @@ have, the tags it must not, a due-date window, a search query, and which lanes
 are collapsed. Every view reads it through `board_filter_for` and writes it
 through `save_board_filter`, so a filter set on one view applies on the others.
 A SavedFilter stores the same shape in `filter_config`.
+
+The filter also carries which project you're looking at (`project`: "" for
+the whole workspace, "inbox", or a project's id). That's where you are, not a
+filter: it isn't counted on the Filters badge, Clear filters keeps it, and a
+saved view applies within whichever project is open.
 """
 
 from dataclasses import dataclass, replace
@@ -57,6 +62,14 @@ def _clean_list(values):
     return tuple(seen)
 
 
+PROJECT_INBOX = "inbox"
+
+
+def _clean_project(value):
+    value = str(value or "").strip()
+    return value if value == PROJECT_INBOX or value.isdigit() else ""
+
+
 # How the list orders and groups tasks. These are layout, not filters: they
 # hide nothing, so they don't count toward the Filters badge, and clearing the
 # filters leaves them alone. The board and calendar ignore them.
@@ -95,6 +108,8 @@ class TaskFilter:
     group: str = GROUP_NONE
     # The list's collapsed groups, as "<group>:<value>" keys (see listing.py).
     collapsed_groups: tuple = ()
+    # Which project: "" for all of them, "inbox", or a project's id.
+    project: str = ""
 
     @classmethod
     def from_config(cls, config):
@@ -117,6 +132,7 @@ class TaskFilter:
             sort_dir=SORT_DESC if config.get("sort_dir") == SORT_DESC else SORT_ASC,
             group=group if group in GROUP_CHOICES else GROUP_NONE,
             collapsed_groups=_clean_list(config.get("collapsed_groups")),
+            project=_clean_project(config.get("project")),
         )
 
     def with_filters_from(self, post):
@@ -162,6 +178,7 @@ class TaskFilter:
             "sort_dir": self.sort_dir,
             "group": self.group,
             "collapsed_groups": list(self.collapsed_groups),
+            "project": self.project,
         }
 
     def replace(self, **changes):
@@ -212,10 +229,31 @@ class TaskFilter:
         }
         return sum(count for name, count in counts.items() if name not in ignore)
 
+    def in_project(self, task):
+        """Whether a task is in the project being looked at."""
+        if self.project == PROJECT_INBOX:
+            return task.project_id is None
+        if self.project:
+            return task.project_id == int(self.project)
+        return True
+
+    def scope(self, tasks):
+        """A task queryset narrowed to the project being looked at. Views
+        count "hidden by filters" against this, so other projects' tasks
+        don't count as hidden."""
+        if self.project == PROJECT_INBOX:
+            return tasks.filter(project__isnull=True)
+        if self.project:
+            return tasks.filter(project_id=int(self.project))
+        return tasks
+
     def matches(self, task, today):
-        """Whether a task passes the tag, due and search filters. Collapsed lanes
-        and done tasks are left to the caller: on the board a collapsed lane still
-        shows its count, and only the list hides done tasks."""
+        """Whether a task is in the project being looked at and passes the
+        tag, due and search filters. Collapsed lanes and done tasks are left to
+        the caller: on the board a collapsed lane still shows its count, and
+        only the list hides done tasks."""
+        if not self.in_project(task):
+            return False
         if self.tags and not all(tag in task.tags for tag in self.tags):
             return False
         if self.exclude_tags and any(tag in task.tags for tag in self.exclude_tags):

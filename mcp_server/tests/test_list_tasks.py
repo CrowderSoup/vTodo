@@ -17,10 +17,19 @@ class FakeClient:
         self.list_statuses_calls = 0
         self.raise_on_statuses = None
 
-    def list_tasks(self, status=None, tags=None, exclude_tags=None, assignee=None, claimable=False):
+    def list_tasks(self, status=None, tags=None, exclude_tags=None, assignee=None, claimable=False, project=None):
+        self.last_project = project
+        tasks = self._tasks
+        if project == "inbox":
+            tasks = [t for t in tasks if not t.get("project")]
+        elif project is not None:
+            tasks = [t for t in tasks if t.get("project") == project]
         if not status:
-            return self._tasks
-        return [t for t in self._tasks if t["status"] == status]
+            return tasks
+        return [t for t in tasks if t["status"] == status]
+
+    def list_projects(self, include_archived=False):
+        return [{"id": 7, "name": "Cars"}]
 
     def list_statuses(self):
         self.list_statuses_calls += 1
@@ -36,6 +45,7 @@ def fake_client(monkeypatch):
             {"id": 1, "status": "todo", "is_archived": False},
             {"id": 2, "status": "todo", "is_archived": True},
             {"id": 3, "status": "done", "is_archived": False},
+            {"id": 4, "status": "todo", "is_archived": False, "project": 7},
         ],
         statuses=[
             {
@@ -102,3 +112,16 @@ def test_list_statuses_error_returns_error_string(fake_client):
     fake_client.raise_on_statuses = VtodoAPIError(500, "boom")
     result = server.list_tasks()
     assert result == "Error 500: boom"
+
+
+def test_project_by_name(fake_client):
+    assert _ids(server.list_tasks(project="cars")) == {4}
+    assert fake_client.last_project == 7
+
+
+def test_project_inbox(fake_client):
+    assert _ids(server.list_tasks(project="Inbox")) == {1}
+
+
+def test_unknown_project_is_an_error(fake_client):
+    assert server.list_tasks(project="Boats").startswith("Error 404")

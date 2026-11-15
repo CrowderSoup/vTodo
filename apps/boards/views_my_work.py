@@ -1,0 +1,121 @@
+"""My work: what's on your plate, from every workspace you're in.
+
+The page asks "what do I need to do?" rather than "what's in this
+workspace?". It's where vTodo opens. A task is yours here when it's
+assigned to you, or when nobody is assigned and either you made it or
+you're the only one in its workspace. Done and archived tasks stay out.
+"""
+
+import json
+from datetime import time, timedelta
+
+from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db.models import Count, Q
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404, render
+from django.utils import timezone
+from django.views import View
+
+from apps.tasks.activity import source_for_request
+from apps.tasks.models import Task
+from apps.tasks.selectors import move_task
+from apps.workspaces.access import membership_on, memberships_for
+from apps.workspaces.models import Membership
+
+UPCOMING_DAYS = 7
+
+
+def my_work_tasks(user):
+    """Open tasks that are yours, from every workspace, workspace attached."""
+    memberships = memberships_for(user)
+    workspace_ids = [m.workspace_id for m in memberships]
+    solo = list(
+        Membership.objects.filter(workspace_id__in=workspace_ids)
+        .values("workspace_id")
+        .annotate(people=Count("pk"))
+        .filter(people=1)
+        .values_list("workspace_id", flat=True)
+    )
+    tasks = (
+        Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True)
+        .filter(Q(assignee=user) | Q(assignee__isnull=True) & (Q(user=user) | Q(workspace_id__in=solo)))
+        .select_related("workspace", "assignee", "project")
+    )
+    writable = {m.workspace_id for m in memberships if m.can_write()}
+    tasks = list(tasks)
+    for task in tasks:
+        task.can_write = task.workspace_id in writable
+    return tasks
+
+
+def _due_key(task):
+    return (task.due_date, task.due_time is None, task.due_time or time.min, task.order)
+
+
+def group_my_work(tasks, today):
+    """Overdue, Today, the next week, what's in progress without a date
+    soon, and everything else (Later)."""
+    soon = today + timedelta(days=UPCOMING_DAYS)
+    groups = {key: [] for key in ("overdue", "today", "upcoming", "doing", "later")}
+    for task in tasks:
+        due = task.due_date
+        if due is not None and due < today:
+            groups["overdue"].append(task)
+        elif due == today:
+            groups["today"].append(task)
+        elif due is not None and due <= soon:
+            groups["upcoming"].append(task)
+        elif task.status == "in_progress":
+            groups["doing"].append(task)
+        else:
+            groups["later"].append(task)
+    for key in ("overdue", "today", "upcoming"):
+        groups[key].sort(key=_due_key)
+    groups["doing"].sort(key=lambda t: (t.due_date is None, t.due_date or today, t.order))
+    groups["later"].sort(key=lambda t: (t.due_date is None, t.due_date or today, t.workspace.name.lower(), t.order))
+    labels = {
+        "overdue": "Overdue",
+        "today": "Today",
+        "upcoming": "Next 7 days",
+        "doing": "In progress",
+        "later": "Later",
+    }
+    return [
+        {"key": key, "label": labels[key], "tasks": groups[key]}
+        for key in labels
+        if groups[key]
+    ]
+
+
+class MyWorkView(LoginRequiredMixin, View):
+    def get(self, request):
+        today = timezone.localdate()
+        tasks = my_work_tasks(request.user)
+        return render(
+            request,
+            "my_work/my_work.html",
+            {
+                "groups": group_my_work(tasks, today),
+                "today": today,
+                "on_my_work": True,
+                "task_count": len(tasks),
+                "overdue_count": sum(1 for t in tasks if t.due_date and t.due_date < today),
+                "today_count": sum(1 for t in tasks if t.due_date == today),
+            },
+        )
+
+
+class MyWorkCompleteView(LoginRequiredMixin, View):
+    """Tick a task off from My work, whichever workspace it's in."""
+
+    def post(self, request, pk):
+        task = get_object_or_404(Task, pk=pk)
+        membership = membership_on(request.user, task.workspace_id)
+        if membership is None:
+            raise Http404()
+        if not membership.can_write():
+            return HttpResponse(status=403)
+        move_task(request.user, task, "done", source=source_for_request(request))
+        response = HttpResponse("")
+        response["HX-Trigger"] = json.dumps({"vtodoToast": f"Done: {task.title}"})
+        return response
