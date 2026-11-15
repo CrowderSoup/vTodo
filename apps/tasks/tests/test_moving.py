@@ -130,10 +130,11 @@ def test_moving_from_the_panel(client, avery):
     _login(client, user, personal)
 
     panel = client.get(reverse("boards:task-panel", args=[task.pk])).content.decode()
-    assert 'aria-label="Workspace"' in panel
+    assert 'aria-label="Project"' in panel
+    assert f'value="inbox:{chores.pk}"' in panel
     response = client.post(
         reverse("boards:task-workspace", args=[task.pk]),
-        {"workspace": chores.pk},
+        {"destination": f"inbox:{chores.pk}"},
         HTTP_HX_REQUEST="true",
         HTTP_HX_CURRENT_URL="http://testserver/list/",
     )
@@ -141,7 +142,7 @@ def test_moving_from_the_panel(client, avery):
     assert response.status_code == 200
     assert "Moved to Chores" in response.content.decode()
     trigger = json.loads(response["HX-Trigger"])
-    assert trigger["vtodoToast"] == "Moved 1 task to Chores."
+    assert trigger["vtodoToast"] == "Moved 1 task to Chores · Inbox."
     assert trigger["vtodoTaskMoved"] is True
     task.refresh_from_db()
     assert task.workspace_id == chores.pk
@@ -160,12 +161,12 @@ def test_moving_several_from_the_list(client, avery):
     assert 'class="task-row-select"' in page
     response = client.post(
         reverse("list:move-workspace"),
-        {"board_id": board.pk, "workspace": chores.pk, "task_ids": [t.pk for t in picked]},
+        {"board_id": board.pk, "destination": f"inbox:{chores.pk}", "task_ids": [t.pk for t in picked]},
         HTTP_HX_REQUEST="true",
     )
 
     assert response.status_code == 200
-    assert json.loads(response["HX-Trigger"])["vtodoToast"] == "Moved 3 tasks to Chores."
+    assert json.loads(response["HX-Trigger"])["vtodoToast"] == "Moved 3 tasks to Chores · Inbox."
     body = response.content.decode()
     assert "Stays" in body and "Chore 1" not in body
     assert Task.objects.filter(workspace=chores).count() == 3
@@ -174,16 +175,20 @@ def test_moving_several_from_the_list(client, avery):
 
 
 @pytest.mark.django_db
-def test_the_list_has_no_picking_with_only_one_workspace(client):
+def test_the_list_can_file_into_projects_with_one_workspace(client):
+    from apps.tasks.projects import create_project
+
     user = User.objects.create_user()
     personal = ensure_personal_workspace(user)
+    cars = create_project(user=user, workspace=personal, name="Cars")
     Task.objects.create(user=user, workspace=personal, title="Lonely", status="todo")
     _login(client, user, personal)
 
     page = client.get(reverse("list:list")).content.decode()
 
-    assert 'id="bulk-move-form"' not in page
-    assert "task-row-select" not in page
+    assert 'id="bulk-move-form"' in page
+    assert "task-row-select" in page
+    assert f'value="project:{cars.pk}"' in page
 
 
 @pytest.mark.django_db
@@ -197,7 +202,7 @@ def test_moving_over_the_api(avery):
     )
 
     assert response.status_code == 200
-    assert response.json() == {"moved": [t.pk for t in tasks], "workspace": chores.pk}
+    assert response.json() == {"moved": [t.pk for t in tasks], "workspace": chores.pk, "project": None}
     assert Task.objects.filter(workspace=chores, status="backlog").count() == 2
 
     gone = client.post(reverse("task-move-workspace"), {"ids": [tasks[0].pk], "workspace": chores.pk}, format="json")

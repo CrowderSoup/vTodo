@@ -185,11 +185,27 @@ class SettingsBoardView(LoginRequiredMixin, View):
         statuses = list(visible_statuses_qs(request.user).order_by("order"))
         saved_filters = _saved_filters_with_labels(board)
 
+        from apps.tasks.models import Project
+        from apps.tasks.projects import fold_blockers, fold_targets
+
+        membership = getattr(request, "workspace_membership", None)
+        fold_reason = fold_targets_list = None
+        if membership is not None and membership.can_admin() and workspace.kind == "shared":
+            fold_targets_list = fold_targets(request.user, workspace)
+            if not fold_targets_list:
+                # Say why, using the personal workspace (always a target).
+                from apps.workspaces.services import ensure_personal_workspace
+
+                fold_reason = fold_blockers(request.user, workspace, ensure_personal_workspace(request.user))
+
         context = {
             "statuses": statuses,
             "board": board,
             "saved_filters": saved_filters,
             "members": _member_rows(workspace),
+            "archived_projects": Project.objects.filter(workspace=workspace, is_archived=True),
+            "fold_targets": fold_targets_list,
+            "fold_reason": fold_reason,
             "active_tab": "board",
         }
         return render(request, "users/settings/board.html", context)

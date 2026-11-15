@@ -39,7 +39,7 @@ def my_work_tasks(user):
     tasks = (
         Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True)
         .filter(Q(assignee=user) | Q(assignee__isnull=True) & (Q(user=user) | Q(workspace_id__in=solo)))
-        .select_related("workspace", "assignee")
+        .select_related("workspace", "assignee", "project")
     )
     writable = {m.workspace_id for m in memberships if m.can_write()}
     tasks = list(tasks)

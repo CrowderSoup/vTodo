@@ -1,13 +1,14 @@
 # vtodo
 
-A personal kanban-style task manager built with Django. Log in with Google, or with your own OpenID Connect provider when one is configured, then manage tasks on a customizable board.
+A personal kanban-style task manager built with Django. Log in with Google, or with your own OpenID Connect provider when one is configured, then manage tasks in projects on a board, a list or a calendar.
 
 ## Features
 
-- **My work** — what's overdue, due today and coming up, from every workspace
+- **Workspaces and projects** — a workspace is *who* sees the work (Personal is just yours; a shared workspace is the people you invite). A project is *what* the work is part of: Chores, Cars, Christmas 2026. Each has a name and a color, and can be archived. A task with no project is in its workspace's Inbox. A workspace that's really a group of your own tasks can be turned into a project (Settings → Workspace).
+- **My work** — what's overdue, due today and coming up, from every workspace and project
 - **Kanban board** — one lane per status, with filters for tags and due dates (overdue / today / this week)
 - **One set of statuses** — Backlog, To Do, In Progress, Done in every workspace, with colors you pick
-- **Move tasks between workspaces** — from a task, or several at once from the list; comments, files and history come along
+- **Refile tasks** — into another project or Inbox, in this workspace or another, from a task or several at once from the list; comments, files and history come along
 - **Task details** — title, notes, tags, due date, completion tracking
 - **Agents** — sub-accounts that work for you through the API (Settings → API → Agents). Assign them tasks; they poll `POST /api/v1/tasks/claim-next/` and hold each task with a renewable lease (`claim` / `release`), so two workers never pick up the same task. An agent acts in its owner's workspaces as a member at most.
 - **Sign-in** — Google via django-allauth, plus an optional OpenID Connect provider such as Pocket ID, Authentik, or Keycloak (authorization code with PKCE)

@@ -262,6 +262,49 @@ def _posted_assignee(request, workspace):
     return True, assignee
 
 
+class _BadProject(Exception):
+    pass
+
+
+def _posted_project(request, workspace, current=None):
+    """(sent, project): whether the form sent a project, and which. Blank is
+    the Inbox. A task may keep an archived project it's already in, but
+    can't be put in one."""
+    from apps.tasks.projects import ProjectError, project_for_task
+
+    if "project" not in request.POST:
+        return False, None
+    try:
+        project = project_for_task(workspace, request.POST.get("project"))
+    except ProjectError:
+        raise _BadProject from None
+    if project is not None and project.is_archived and project != current:
+        raise _BadProject
+    return True, project
+
+
+def _scope_project(board, session):
+    """The project List, Board or Calendar has open, for a new task to land
+    in: None for the Inbox or the whole workspace."""
+    from apps.tasks.models import Project
+
+    scope = board_filter_for(board, session).project
+    if not scope.isdigit():
+        return None
+    return Project.objects.filter(workspace_id=board.workspace_id, pk=int(scope), is_archived=False).first()
+
+
+def _project_options(workspace, current=None):
+    """The projects a task can be put in: the workspace's active ones, plus
+    the archived one it's already in."""
+    from apps.tasks.projects import active_projects
+
+    options = active_projects(workspace)
+    if current is not None and current.is_archived:
+        options.append(current)
+    return options
+
+
 def _task_render_context(user, task):
     from apps.attachments.selectors import set_attachment_counts
 
@@ -294,7 +337,7 @@ def _task_panel_context(user, task):
     return context
 
 
-def _task_panel_create_context(user, board, lane_param="", form_values=None, form_error=""):
+def _task_panel_create_context(user, board, lane_param="", form_values=None, form_error="", session=None):
     statuses, done_slug, active_slug = _status_context_for(user)
     selected_lane_key, selected_lane_name, selected_status = _resolve_task_create_selection(
         user, board, statuses, lane_param
@@ -318,10 +361,17 @@ def _task_panel_create_context(user, board, lane_param="", form_values=None, for
         "known_tags": known_tags_for_board(board),
         "assignee_options": _assignee_options(user, board.workspace),
         "assignee_value": form_values.get("assignee"),
+        "project_options": _project_options(board.workspace),
+        "project_value": form_values["project"] if "project" in form_values else _scope_project_value(board, session),
         "recurrence_days_value": form_values.get("recurrence_days", ""),
         "recurrence_from_value": form_values.get("recurrence_from", Task.RECURRENCE_FROM_COMPLETION),
         "form_error": form_error,
     }
+
+
+def _scope_project_value(board, session):
+    project = _scope_project(board, session) if session is not None else None
+    return str(project.pk) if project else ""
 
 
 def filter_bar_context(task_filter, hidden_lane_summaries, saved_filters, ignore):
@@ -351,7 +401,9 @@ def _build_board_context(user, board, session=None):
     task_filter = board_filter_for(board, session)
     hidden_lane_keys = set(task_filter.hidden_lanes)
 
-    all_tasks = set_attachment_counts(board_tasks_qs(board).filter(is_archived=False).order_by("order", "created_at"))
+    all_tasks = set_attachment_counts(
+        task_filter.scope(board_tasks_qs(board)).filter(is_archived=False).order_by("order", "created_at")
+    )
     tasks = task_filter.apply(all_tasks, today)
 
     statuses, done_slug, active_slug = _status_context_for(user)
@@ -410,7 +462,7 @@ def _build_board_context(user, board, session=None):
 
 class BoardView(LoginRequiredMixin, View):
     def get(self, request):
-        from apps.workspaces.views import remember_view
+        from .views_projects import remember_view
 
         remember_view(request, "board")
         board = resolve_board(request.user)
@@ -477,13 +529,15 @@ class LaneHideView(LoginRequiredMixin, View):
 
 
 class BoardArchiveDoneView(LoginRequiredMixin, View):
-    """Archive every done task on the board. This goes by lifecycle state, not
-    by status slug -- see apps/tasks/lifecycle.py."""
+    """Archive every done task on the board (in the project you have open).
+    This goes by lifecycle state, not by status slug -- see
+    apps/tasks/lifecycle.py."""
 
     def post(self, request):
         board = _board_from_post(request)
         require_write_on(request.user, board.workspace_id)
-        to_archive = board_tasks_qs(board).in_state(TaskState.DONE)
+        scope = board_filter_for(board, request.session)
+        to_archive = scope.scope(board_tasks_qs(board)).in_state(TaskState.DONE)
         with transaction.atomic():
             archived = list(to_archive)
             to_archive.update(is_archived=True)
@@ -530,6 +584,7 @@ class TaskCreateView(LoginRequiredMixin, View):
             task = Task.objects.create(
                 user=request.user,
                 workspace=active_workspace(request),
+                project=_scope_project(resolve_board(request.user), request.session),
                 title=title,
                 status=status,
             )
@@ -693,6 +748,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             board,
             request.GET.get("lane", "").strip(),
             form_values={"due_date": request.GET.get("due_date", "").strip()},
+            session=request.session,
         )
         return render(request, "partials/task_panel_create.html", context)
 
@@ -708,6 +764,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             "recurrence_days": request.POST.get("recurrence_days", "").strip(),
             "recurrence_from": request.POST.get("recurrence_from", Task.RECURRENCE_FROM_COMPLETION),
             "assignee": request.POST.get("assignee", "").strip() or None,
+            "project": request.POST.get("project", "").strip(),
         }
         context = _task_panel_create_context(
             request.user,
@@ -725,6 +782,13 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
         except _BadAssignee:
             context["form_error"] = "Pick someone who can work in this workspace."
             context["assignee_value"] = None
+            return render(request, "partials/task_panel_create.html", context, status=422)
+
+        try:
+            _sent, project = _posted_project(request, board.workspace)
+        except _BadProject:
+            context["form_error"] = "Pick a project in this workspace."
+            context["project_value"] = ""
             return render(request, "partials/task_panel_create.html", context, status=422)
 
         tags = [tag.strip() for tag in form_values["tags"].split(",") if tag.strip()]
@@ -745,6 +809,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
                 recurrence_days=recurrence_days,
                 recurrence_from=recurrence_from,
                 assignee=assignee,
+                project=project,
             )
             lifecycle.start(task)
             activity.record_created(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
@@ -796,6 +861,12 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             return HttpResponse(status=422)
         if assignee_set:
             update_fields.append("assignee")
+        try:
+            project_set, project = _posted_project(request, task.workspace, current=task.project)
+        except _BadProject:
+            return HttpResponse(status=422)
+        if project_set:
+            update_fields.append("project")
 
         board = _board_for_task(task)
         is_calendar, _, _ = _calendar_params_from_request(request)
@@ -814,6 +885,8 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
         task.recurrence_from = recurrence_from
         if assignee_set:
             task.assignee = assignee
+        if project_set:
+            task.project = project
         with transaction.atomic():
             task.save(update_fields=update_fields)
             activity.record_changes(task, before, actor=request.user, source=TaskActivity.SOURCE_WEB)
@@ -1005,7 +1078,10 @@ class SavedFilterLoadView(LoginRequiredMixin, View):
         if not user_can_access_board(request.user, saved_filter.board):
             raise Http404()
         board = saved_filter.board
-        save_board_filter(request, board, TaskFilter.from_config(saved_filter.filter_config))
+        # A saved view applies within the project you have open.
+        here = board_filter_for(board, request.session).project
+        loaded = TaskFilter.from_config(saved_filter.filter_config).replace(project=here)
+        save_board_filter(request, board, loaded)
         return _render_filter_response(request, request.user, board, request.session, sync_search=True)
 
 
@@ -1019,7 +1095,7 @@ class SavedFilterSaveView(LoginRequiredMixin, View):
         SavedFilter.objects.update_or_create(
             board=board,
             name=name,
-            defaults={"filter_config": board_filter_for(board, request.session).to_config()},
+            defaults={"filter_config": board_filter_for(board, request.session).replace(project="").to_config()},
         )
         return _render_filter_response(request, request.user, board, request.session)
 

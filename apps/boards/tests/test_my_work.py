@@ -89,7 +89,7 @@ def test_my_work_is_home_and_completes_across_workspaces(client, setup):
     assert client.get(reverse("home"))["Location"] == reverse("my_work:home")
     page = client.get(reverse("my_work:home")).content.decode()
     assert "Take out bins" in page and "Chores" in page
-    assert f'href="{reverse("workspaces:open", args=[setup["chores"].pk])}?task={elsewhere.pk}"' in page
+    assert f'href="{reverse("workspaces:inbox", args=[setup["chores"].pk])}?task={elsewhere.pk}"' in page
 
     response = client.post(reverse("my_work:complete", args=[elsewhere.pk]), HTTP_HX_REQUEST="true")
 
@@ -133,15 +133,17 @@ def test_opening_a_workspace_goes_to_the_last_view(client, setup):
 
 
 @pytest.mark.django_db
-def test_the_sidebar_lists_workspaces(client, setup):
+def test_the_sidebar_lists_each_workspace_with_its_inbox(client, setup):
     avery = setup["avery"]
     _login(client, avery, setup["chores"])
+    client.get(reverse("workspaces:open", args=[setup["chores"].pk]))
 
     page = client.get(reverse("list:list")).content.decode()
 
     assert reverse("my_work:home") in page
     for workspace in ("personal", "chores", "family"):
         assert f'href="{reverse("workspaces:open", args=[setup[workspace].pk])}"' in page
-    assert 'class="nav-link is-active" href="{}"'.format(reverse("workspaces:open", args=[setup["chores"].pk])) in page
+        assert f'href="{reverse("workspaces:inbox", args=[setup[workspace].pk])}"' in page
+    assert "project-group-link is-active" in page
     assert '<h1 class="page-heading">Chores</h1>' in page
-    assert "New workspace" in page and "New shared workspace" not in page
+    assert "New shared workspace" in page

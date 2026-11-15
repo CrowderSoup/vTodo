@@ -34,7 +34,7 @@ from apps.tasks.claims import (
     lease_from,
     release_task,
 )
-from apps.tasks.models import Task, TaskActivity, TaskComment, TaskStatus
+from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskStatus
 from apps.tasks.selectors import (
     InvalidStatusError,
     default_status_slug,
@@ -52,6 +52,7 @@ from .serializers import (
     AttachmentFinishSerializer,
     AttachmentSerializer,
     AttachmentStartSerializer,
+    ProjectSerializer,
     TaskActivitySerializer,
     TaskCommentSerializer,
     TaskSerializer,
@@ -112,6 +113,81 @@ class TaskStatusViewSet(
 @extend_schema_view(
     list=extend_schema(
         parameters=[
+            OpenApiParameter("archived", bool, description="Include archived projects."),
+        ],
+    ),
+)
+class ProjectViewSet(viewsets.ModelViewSet):
+    """The active workspace's projects: what its tasks are part of. Members
+    can add, rename, recolor, archive and delete them. Deleting a project
+    puts its tasks in the Inbox."""
+
+    serializer_class = ProjectSerializer
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+    permission_classes = WORKSPACE_PERMISSIONS
+
+    def get_queryset(self):
+        qs = Project.objects.filter(workspace=self.request.active_workspace)
+        if self.action == "list" and self.request.query_params.get("archived") not in ("1", "true"):
+            qs = qs.filter(is_archived=False)
+        return qs
+
+    def get_serializer_context(self):
+        from apps.tasks.projects import open_counts
+
+        context = super().get_serializer_context()
+        if self.action == "list":
+            context["open_counts"] = open_counts([self.request.active_workspace])
+        return context
+
+    def create(self, request, *args, **kwargs):
+        from apps.tasks.projects import ProjectError, create_project
+
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            project = create_project(
+                user=request.user,
+                workspace=request.active_workspace,
+                name=serializer.validated_data.get("name", ""),
+                color=serializer.validated_data.get("color", ""),
+            )
+        except ProjectError as err:
+            raise ValidationError({"name": [err.message]})
+        return Response(self.get_serializer(project).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        from apps.tasks.projects import ProjectError, update_project
+
+        project = self.get_object()
+        serializer = self.get_serializer(project, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            update_project(
+                project,
+                name=data.get("name"),
+                color=data.get("color"),
+                is_archived=data.get("is_archived"),
+            )
+        except ProjectError as err:
+            raise ValidationError({"detail": [err.message]})
+        return Response(self.get_serializer(project).data)
+
+    def perform_destroy(self, instance):
+        from apps.tasks.projects import delete_project
+
+        delete_project(instance)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "project",
+                str,
+                description='A project id, or "inbox" for tasks that aren\'t in a project.',
+            ),
             OpenApiParameter(
                 "open",
                 bool,
@@ -139,7 +215,14 @@ class TaskViewSet(viewsets.ModelViewSet):
     permission_classes = WORKSPACE_PERMISSIONS
 
     def get_queryset(self):
-        qs = visible_tasks_qs(self.request.user).select_related("assignee", "claimed_by")
+        qs = visible_tasks_qs(self.request.user).select_related("assignee", "claimed_by", "project")
+        project = self.request.query_params.get("project", "").strip().lower()
+        if project == "inbox":
+            qs = qs.filter(project__isnull=True)
+        elif project.isdigit():
+            qs = qs.filter(project_id=int(project))
+        elif project:
+            raise ValidationError({"project": ['Use a project id or "inbox".']})
         assignee = self.request.query_params.get("assignee", "").strip().lower()
         if assignee == "me":
             qs = qs.filter(assignee=self.request.user)
@@ -208,8 +291,9 @@ class TaskViewSet(viewsets.ModelViewSet):
                 "properties": {
                     "ids": {"type": "array", "items": {"type": "integer"}},
                     "workspace": {"type": "integer"},
+                    "project": {"type": "integer", "nullable": True},
                 },
-                "required": ["ids", "workspace"],
+                "required": ["ids"],
             }
         },
         responses={
@@ -218,18 +302,21 @@ class TaskViewSet(viewsets.ModelViewSet):
                 "properties": {
                     "moved": {"type": "array", "items": {"type": "integer"}},
                     "workspace": {"type": "integer"},
+                    "project": {"type": "integer", "nullable": True},
                 },
             }
         },
         description=(
-            "Move tasks from this workspace to another one you can add tasks to. "
-            "Their status, notes, tags, comments, files and history come along. "
-            "An assignee who isn't in the other workspace is cleared, and claims are released."
+            "File tasks into a project, or into a workspace's Inbox. Send `project` "
+            "(a project id) to put them in that project, wherever it is; send just "
+            "`workspace` for that workspace's Inbox. Tasks moving to another workspace "
+            "keep their status, notes, tags, comments, files and history; an assignee "
+            "who isn't in the other workspace is cleared, and claims are released."
         ),
     )
     @action(detail=False, methods=["post"], url_path="move-workspace")
     def move_workspace(self, request):
-        from apps.tasks.moving import MoveError, move_to_workspace, target_workspace
+        from apps.tasks.moving import MoveError, destination, file_tasks
 
         ids = request.data.get("ids")
         if not isinstance(ids, list) or not ids or not all(isinstance(i, int) for i in ids):
@@ -238,12 +325,22 @@ class TaskViewSet(viewsets.ModelViewSet):
         missing = sorted(set(ids) - {t.pk for t in tasks})
         if missing:
             raise NotFound(f"No such task in this workspace: {', '.join(map(str, missing))}.")
+        project = request.data.get("project")
+        if project is not None and not isinstance(project, int):
+            raise ValidationError({"project": ["A project id, or null for the Inbox."]})
+        if project is None and request.data.get("workspace") is None:
+            raise ValidationError({"workspace": ["Send a workspace, or a project."]})
+        picked = f"project:{project}" if project is not None else f"inbox:{request.data.get('workspace')}"
         try:
-            target = target_workspace(request.user, request.data.get("workspace"))
-            moved = move_to_workspace(request.user, tasks, target, source=source_for_request(request))
+            target, target_project = destination(request.user, picked)
+            moved = file_tasks(request.user, tasks, target, target_project, source=source_for_request(request))
         except MoveError as err:
             return Response({"detail": err.message}, status=err.status)
-        return Response({"moved": [t.pk for t in moved], "workspace": target.pk})
+        return Response({
+            "moved": [t.pk for t in moved],
+            "workspace": target.pk,
+            "project": target_project.pk if target_project else None,
+        })
 
     @extend_schema(
         request={"application/json": {"type": "object", "properties": {"order": {"type": "array", "items": {"type": "integer"}}}}},

@@ -82,8 +82,11 @@ class VtodoClient:
         exclude_tags: list[str] | None = None,
         assignee: str | None = None,
         claimable: bool = False,
+        project: int | str | None = None,
     ) -> list[dict]:
         params: dict[str, Any] = {}
+        if project is not None:
+            params["project"] = project
         if status:
             params["status"] = status
         if tags:
@@ -114,8 +117,11 @@ class VtodoClient:
         recurrence_days: int | None = None,
         recurrence_from: str | None = None,
         assignee: int | None = None,
+        project: int | None = None,
     ) -> dict:
         payload: dict[str, Any] = {"title": title}
+        if project is not None:
+            payload["project"] = project
         if notes is not None:
             payload["notes"] = notes
         if status is not None:
@@ -155,10 +161,17 @@ class VtodoClient:
         r = self._request("POST", "/tasks/claim-next/", json=payload)
         return None if r.status_code == 204 else r.json()
 
-    def move_to_workspace(self, task_ids: list[int], workspace_id: int) -> dict:
-        return self._request(
-            "POST", "/tasks/move-workspace/", json={"ids": task_ids, "workspace": workspace_id}
-        ).json()
+    def move_to_workspace(
+        self, task_ids: list[int], workspace_id: int | None = None, project_id: int | None = None
+    ) -> dict:
+        """File tasks into a project (by id, in any workspace), or into a
+        workspace's Inbox when only workspace_id is given."""
+        payload: dict[str, Any] = {"ids": task_ids}
+        if workspace_id is not None:
+            payload["workspace"] = workspace_id
+        if project_id is not None:
+            payload["project"] = project_id
+        return self._request("POST", "/tasks/move-workspace/", json=payload).json()
 
     def move_task(self, task_id: int, new_status: str) -> dict:
         return self._request("POST", f"/tasks/{task_id}/move/", json={"new_status": new_status}).json()
@@ -170,6 +183,24 @@ class VtodoClient:
     def import_tasks(self, ics: str, dry_run: bool = True) -> dict:
         """Import an iCalendar (.ics) document; with dry_run, only a preview."""
         return self._request("POST", "/tasks/import/", json={"ics": ics, "dry_run": dry_run}).json()
+
+    # ── Projects ───────────────────────────────────────────────────────────
+
+    def list_projects(self, include_archived: bool = False) -> list[dict]:
+        params = {"archived": "true"} if include_archived else {}
+        return self._request("GET", "/projects/", params=params).json()
+
+    def create_project(self, name: str, color: str | None = None) -> dict:
+        payload: dict[str, Any] = {"name": name}
+        if color:
+            payload["color"] = color
+        return self._request("POST", "/projects/", json=payload).json()
+
+    def update_project(self, project_id: int, **fields: Any) -> dict:
+        return self._request("PATCH", f"/projects/{project_id}/", json=fields).json()
+
+    def delete_project(self, project_id: int) -> None:
+        self._request("DELETE", f"/projects/{project_id}/")
 
     # ── Statuses ───────────────────────────────────────────────────────────
 

@@ -50,7 +50,7 @@ def _build_calendar_context(user, board, year, month, session=None):
     weeks = cal.monthdatescalendar(year, month)
     grid_start, grid_end = weeks[0][0], weeks[-1][-1]
 
-    all_tasks = task_filter.apply(set_attachment_counts(board_tasks_qs(board).filter(is_archived=False)), today)
+    all_tasks = task_filter.apply(set_attachment_counts(task_filter.scope(board_tasks_qs(board)).filter(is_archived=False)), today)
     if hidden_lane_matchers:
         all_tasks = [t for t in all_tasks if not any(matches(t) for matches in hidden_lane_matchers)]
 
@@ -118,7 +118,7 @@ def _build_calendar_context(user, board, year, month, session=None):
 
 class CalendarView(LoginRequiredMixin, View):
     def get(self, request):
-        from apps.workspaces.views import remember_view
+        from .views_projects import remember_view
 
         remember_view(request, "calendar")
         board = resolve_board(request.user)

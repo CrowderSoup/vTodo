@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import models
+from django.db.models.functions import Lower
 from django.utils.text import slugify
 
 # (name, slug, order, is_done) — the starter workflow given to every new personal
@@ -51,6 +52,53 @@ class TaskStatus(models.Model):
         if not self.slug:
             self.slug = slugify(self.name)
         super().save(*args, **kwargs)
+
+
+class Project(models.Model):
+    """What a task is part of, inside a workspace: Chores, Cars, Christmas
+    2026. A workspace is who can see the work; a project groups the work.
+    A task with no project is in its workspace's Inbox.
+
+    Deliberately small: a name and a color from a fixed palette. Every
+    project has the workspace's statuses and views.
+    """
+
+    COLOR_CHOICES = [
+        ("marigold", "Marigold"),
+        ("teal", "Teal"),
+        ("copper", "Copper"),
+        ("rose", "Rose"),
+        ("plum", "Plum"),
+        ("sky", "Sky"),
+        ("sage", "Sage"),
+        ("slate", "Slate"),
+    ]
+    COLORS = [key for key, _ in COLOR_CHOICES]
+
+    workspace = models.ForeignKey(
+        "workspaces.Workspace",
+        on_delete=models.CASCADE,
+        related_name="projects",
+    )
+    name = models.CharField(max_length=100)
+    color = models.CharField(max_length=16, choices=COLOR_CHOICES, default="teal")
+    # An archived project leaves the sidebar and the project pickers. Its
+    # tasks keep it.
+    is_archived = models.BooleanField(default=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = [Lower("name")]
+
+    def __str__(self):
+        return self.name
 
 
 class TaskState(models.TextChoices):
@@ -117,6 +165,14 @@ class Task(models.Model):
     workspace = models.ForeignKey(
         "workspaces.Workspace",
         on_delete=models.CASCADE,
+        related_name="tasks",
+    )
+    # None: the workspace's Inbox. Always a project of the task's workspace.
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="tasks",
     )
     title = models.CharField(max_length=500)
@@ -242,6 +298,7 @@ class Task(models.Model):
         return Task.objects.create(
             user=self.user,
             workspace_id=self.workspace_id,
+            project_id=self.project_id,
             title=self.title,
             notes=self.notes,
             status="backlog",

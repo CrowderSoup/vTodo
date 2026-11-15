@@ -190,6 +190,25 @@ def _resolve_assignee(client: VtodoClient, assignee: int | str) -> int:
     raise VtodoAPIError(400, f"More than one assignee is named {text!r}. Pass their id instead.")
 
 
+INBOX_NAMES = {"inbox", "none", ""}
+
+
+def _resolve_project(client: VtodoClient, project: int | str) -> int | None:
+    """A project id from an id or a name in this client's workspace. "inbox"
+    means no project (None)."""
+    if isinstance(project, int) and not isinstance(project, bool):
+        return project
+    text = str(project).strip()
+    if text.casefold() in INBOX_NAMES:
+        return None
+    if text.isdigit():
+        return int(text)
+    matches = [p for p in client.list_projects() if p["name"].casefold() == text.casefold()]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    raise VtodoAPIError(404, f"No project named {text!r} here. Call list_projects to see them.")
+
+
 def _client(workspace: int | str | None = None) -> VtodoClient:
     client = _current_client()
     workspace_id = _resolve_workspace(client, workspace)
@@ -277,7 +296,8 @@ def list_workspaces() -> str:
     """List the workspaces you belong to and your role in each.
 
     Personal is yours alone. A shared workspace is one other people are in
-    too. Pass a workspace's id or name as `workspace` to the task, comment and
+    too. Inside a workspace, tasks are grouped into projects (list_projects);
+    a task with no project is in the workspace's Inbox. Pass a workspace's id or name as `workspace` to the task, comment and
     status tools to act in it; leave it out for Personal. Roles: a viewer can
     only read, a member can change tasks and comments, and an owner can also
     change statuses.
@@ -300,9 +320,13 @@ def list_tasks(
     include_done: bool = False,
     assignee: str | None = None,
     claimable: bool = False,
+    project: int | str | None = None,
     workspace: int | str | None = None,
 ) -> str:
-    """List tasks, optionally filtered by status slug and/or tags.
+    """List tasks, optionally filtered by project, status slug and/or tags.
+
+    project is a project id or name from list_projects, or "inbox" for tasks
+    that aren't in a project. Leave it out for every task in the workspace.
 
     tags requires a task to have every listed tag; exclude_tags drops any task
     that has any of the listed tags (e.g. "show me everything except `home`").
@@ -318,9 +342,13 @@ def list_tasks(
     """
     try:
         client = _client(workspace)
+        project_filter = None
+        if project is not None:
+            project_id = _resolve_project(client, project)
+            project_filter = "inbox" if project_id is None else project_id
         tasks = client.list_tasks(
             status=status, tags=tags, exclude_tags=exclude_tags,
-            assignee=assignee, claimable=claimable,
+            assignee=assignee, claimable=claimable, project=project_filter,
         )
         if not include_archived:
             tasks = [t for t in tasks if not t.get("is_archived")]
@@ -356,9 +384,13 @@ def create_task(
     recurrence_days: int | None = None,
     recurrence_from: str | None = None,
     assignee: int | str | None = None,
+    project: int | str | None = None,
     workspace: int | str | None = None,
 ) -> str:
     """Create a new task. due_date format: YYYY-MM-DD, due_time format: HH:MM.
+
+    project is a project id or name from list_projects. Leave it out to put
+    the task in the workspace's Inbox.
 
     duration_minutes is only meaningful alongside due_time. To make the task
     recurring, set recurrence_days (how many days after it's next due) and
@@ -383,6 +415,7 @@ def create_task(
             recurrence_days=recurrence_days,
             recurrence_from=recurrence_from,
             assignee=None if assignee is None else _resolve_assignee(client, assignee),
+            project=None if project is None else _resolve_project(client, project),
         ))
     except VtodoAPIError as e:
         return _err(e)
@@ -408,9 +441,14 @@ def update_task(
     clear_recurrence: bool = False,
     assignee: int | str | None = None,
     clear_assignee: bool = False,
+    project: int | str | None = None,
     workspace: int | str | None = None,
 ) -> str:
     """Update one or more fields on an existing task.
+
+    project is a project id or name from list_projects in the task's
+    workspace, or "inbox" to take it out of its project. (To move a task to
+    another workspace, use move_to_workspace.)
 
     Omitted fields are left unchanged. notes, due_date, due_time,
     duration_minutes, and recurrence_days can't be blanked out just by
@@ -469,6 +507,8 @@ def update_task(
             fields["assignee"] = None
         elif assignee is not None:
             fields["assignee"] = _resolve_assignee(client, assignee)
+        if project is not None:
+            fields["project"] = _resolve_project(client, project)
         return _ok(client.update_task(id, **fields))
     except VtodoAPIError as e:
         return _err(e)
@@ -500,21 +540,111 @@ def move_task(id: int, new_status: str, workspace: int | str | None = None) -> s
 
 
 @_tool()
-def move_to_workspace(ids: list[int], to: int | str, workspace: int | str | None = None) -> str:
-    """Move tasks to another workspace.
+def move_to_workspace(
+    ids: list[int],
+    to: int | str,
+    project: int | str | None = None,
+    workspace: int | str | None = None,
+) -> str:
+    """Move tasks to another workspace (or file them within this one).
 
     ids are task ids in `workspace` (the one they're in now; leave it out for
     Personal). `to` is the workspace to move them to, by id or name from
-    list_workspaces. Every workspace has the same statuses, so each task
-    keeps its status, notes, tags, comments, files and history. An assignee
-    who isn't in the other workspace is cleared, and claims are released.
+    list_workspaces. project is a project in `to`, by id or name; leave it
+    out for that workspace's Inbox. Every workspace has the same statuses, so
+    each task keeps its status, notes, tags, comments, files and history. An
+    assignee who isn't in the other workspace is cleared, and claims are
+    released.
     """
     try:
         client = _client(workspace)
         target = _resolve_workspace(client, to)
         if target is None:
             target = next(w["id"] for w in client.list_workspaces() if w["kind"] == "personal")
-        return _ok(client.move_to_workspace(ids, target))
+        project_id = None
+        if project is not None:
+            project_id = _resolve_project(client.in_workspace(target), project)
+        return _ok(client.move_to_workspace(ids, target, project_id))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+# ── Project tools ──────────────────────────────────────────────────────────────
+
+
+@_tool()
+def list_projects(include_archived: bool = False, workspace: int | str | None = None) -> str:
+    """List a workspace's projects, with how many open tasks each has.
+
+    A workspace is who can see the work; a project is what it's part of
+    (Chores, Cars, a trip). Tasks with no project are in the Inbox.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        return _ok(_client(workspace).list_projects(include_archived=include_archived))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@_tool()
+def create_project(name: str, color: str | None = None, workspace: int | str | None = None) -> str:
+    """Create a project. color is one of marigold, teal, copper, rose, plum,
+    sky, sage or slate; leave it out to get one the workspace uses least.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        return _ok(_client(workspace).create_project(name, color=color))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@_tool()
+def update_project(
+    project: int | str,
+    name: str | None = None,
+    color: str | None = None,
+    archived: bool | None = None,
+    workspace: int | str | None = None,
+) -> str:
+    """Rename a project, change its color, or archive it (archived=True; it
+    leaves the sidebar and its tasks keep it) or restore it (archived=False).
+    project is an id or name from list_projects.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    fields: dict[str, Any] = {}
+    if name is not None:
+        fields["name"] = name
+    if color is not None:
+        fields["color"] = color
+    if archived is not None:
+        fields["is_archived"] = archived
+    try:
+        client = _client(workspace)
+        project_id = _resolve_project(client, project)
+        if project_id is None:
+            raise VtodoAPIError(400, "The Inbox isn't a project.")
+        return _ok(client.update_project(project_id, **fields))
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@_tool()
+def delete_project(project: int | str, workspace: int | str | None = None) -> str:
+    """Delete a project. Its tasks aren't deleted: they go to the Inbox.
+    project is an id or name from list_projects.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        client = _client(workspace)
+        project_id = _resolve_project(client, project)
+        if project_id is None:
+            raise VtodoAPIError(400, "The Inbox isn't a project.")
+        client.delete_project(project_id)
+        return f"Project {project_id} deleted. Its tasks are in the Inbox."
     except VtodoAPIError as e:
         return _err(e)
 

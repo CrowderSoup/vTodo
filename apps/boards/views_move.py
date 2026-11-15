@@ -1,5 +1,6 @@
-"""Moving tasks to another workspace: one from its panel, several from the
-list. The work is apps/tasks/moving.py; these answer the page."""
+"""Filing tasks into a project (or an Inbox), in this workspace or another:
+one from its panel, several from the list. The work is apps/tasks/moving.py;
+these answer the page."""
 
 import json
 from urllib.parse import urlparse
@@ -10,7 +11,7 @@ from django.shortcuts import render
 from django.views import View
 
 from apps.tasks.activity import source_for_request
-from apps.tasks.moving import MoveError, move_to_workspace, target_workspace
+from apps.tasks.moving import MoveError, destination, file_tasks
 from apps.tasks.selectors import get_task_or_404, visible_tasks_qs
 from apps.workspaces.access import ensure_can_write
 
@@ -24,30 +25,49 @@ def _toast(response, message):
     return response
 
 
-def _moved_message(count, workspace):
+def _picked(request):
+    """The destination the form picked. `workspace` is the older field."""
+    return request.POST.get("destination") or request.POST.get("workspace")
+
+
+def _place_name(workspace, project, here):
+    """How the toast names a destination."""
+    place = project.name if project else "Inbox"
+    return place if workspace.pk == here else f"{workspace.name} · {place}"
+
+
+def _moved_message(count, workspace, project, here):
     noun = "task" if count == 1 else "tasks"
-    return f"Moved {count} {noun} to {workspace.name}."
+    return f"Moved {count} {noun} to {_place_name(workspace, project, here)}."
 
 
 class TaskWorkspaceView(LoginRequiredMixin, View):
-    """Move one task, from its panel. The panel then says where it went: the
-    task isn't on this workspace's pages any more."""
+    """File one task from its panel. Moved to another workspace, the panel
+    says where it went (it isn't on this workspace's pages any more);
+    refiled here, the panel stays open."""
 
     def post(self, request, pk):
+        from .views import _task_panel_context
+
         ensure_can_write(request)
         task = get_task_or_404(request.user, pk)
+        here = task.workspace_id
         try:
-            target = target_workspace(request.user, request.POST.get("workspace"))
-            move_to_workspace(request.user, [task], target, source=source_for_request(request))
+            target, project = destination(request.user, _picked(request))
+            file_tasks(request.user, [task], target, project, source=source_for_request(request))
         except MoveError as err:
             return HttpResponse(err.message, status=err.status)
-        here = urlparse(request.headers.get("HX-Current-URL", "")).path or "/"
+        message = _moved_message(1, target, project, here)
+        if target.pk == here:
+            response = render(request, "partials/task_panel_content.html", _task_panel_context(request.user, task))
+            return _toast(response, message)
+        path = urlparse(request.headers.get("HX-Current-URL", "")).path or "/"
         response = render(
             request,
             "partials/task_panel_moved.html",
-            {"task": task, "target": target, "next_path": here},
+            {"task": task, "target": target, "project": project, "next_path": path},
         )
-        return _toast(response, _moved_message(1, target))
+        return _toast(response, message)
 
 
 class ListMoveWorkspaceView(LoginRequiredMixin, View):
@@ -59,12 +79,13 @@ class ListMoveWorkspaceView(LoginRequiredMixin, View):
         ids = [int(pk) for pk in request.POST.getlist("task_ids") if pk.isdigit()]
         tasks = list(visible_tasks_qs(request.user).filter(pk__in=ids).select_related("workspace", "assignee"))
         try:
-            target = target_workspace(request.user, request.POST.get("workspace"))
-            moved = move_to_workspace(request.user, tasks, target, source=source_for_request(request))
+            target, project = destination(request.user, _picked(request))
+            moved = file_tasks(request.user, tasks, target, project, source=source_for_request(request))
         except MoveError as err:
             response = render_list_body(request, board)
             response["HX-Trigger"] = json.dumps({"vtodoToast": err.message})
             return response
         response = render_list_body(request, board)
-        response["HX-Trigger"] = json.dumps({"vtodoToast": _moved_message(len(moved), target)})
+        message = _moved_message(len(moved), target, project, board.workspace_id)
+        response["HX-Trigger"] = json.dumps({"vtodoToast": message})
         return response

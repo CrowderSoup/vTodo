@@ -679,9 +679,53 @@
     });
   }
 
+  // The sidebar's workspace groups remember being collapsed, per browser.
+  var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
+
+  function readCollapsed() {
+    try {
+      return JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]");
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function initProjectGroups() {
+    var collapsed = readCollapsed();
+    document.querySelectorAll("[data-project-group]").forEach(function (group) {
+      var id = group.getAttribute("data-project-group");
+      // The workspace you're in stays open.
+      if (collapsed.indexOf(id) !== -1 && !group.querySelector(".is-active")) {
+        group.open = false;
+      }
+      group.addEventListener("toggle", function () {
+        var now = readCollapsed().filter(function (other) { return other !== id; });
+        if (!group.open) {
+          now.push(id);
+        }
+        try {
+          localStorage.setItem(COLLAPSED_KEY, JSON.stringify(now));
+        } catch (e) {
+          // Private mode: it just won't be remembered.
+        }
+      });
+    });
+    document.querySelectorAll(".new-project").forEach(function (adder) {
+      adder.addEventListener("toggle", function () {
+        if (adder.open) {
+          var input = adder.querySelector("input[name=name]");
+          if (input) {
+            input.focus();
+          }
+        }
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     syncThemeLabel();
     openTaskFromUrl();
+    initProjectGroups();
     initAssigneePickers(document);
 
     var confirmElements = getConfirmModalElements();
