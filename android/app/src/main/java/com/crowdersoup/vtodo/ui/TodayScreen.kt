@@ -131,6 +131,11 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             if (query.filters.isNotEmpty()) {
                 item(key = "filters") { ActiveFilters(query, viewModel) }
             }
+            state.notice?.let { note ->
+                item(key = "notice") {
+                    Pill(text = note, tone = ChipTone.Teal, icon = VIcons.Check, onClick = viewModel::dismissNotice)
+                }
+            }
             state.message?.let { note ->
                 item(key = "message") {
                     Text(text = note, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 6.dp))

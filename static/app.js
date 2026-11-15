@@ -3,7 +3,6 @@
   var draggingLaneKind = null;
   var draggingTaskId = null;
   var draggingCard = null;
-  var draggingStatusId = null;
   var dropTargetCard = null;
   var dropPosition = null;
   var notesEditor = null;
@@ -932,9 +931,8 @@
       var order = Array.from(board.querySelectorAll('.board-column[data-lane-kind="' + draggingLaneKind + '"]')).map(function (column) {
         return parseInt(column.dataset.columnId.split(":")[1], 10);
       });
-      var reorderUrl = draggingLaneKind === "status" ? "/board/statuses/reorder/" : "/board/columns/reorder/";
-
-      postJson(reorderUrl, { order: order }, function () {
+      // Status lanes keep the fixed status order; only custom lanes move.
+      postJson("/board/columns/reorder/", { order: order }, function () {
         restoreNode(laneHome, draggedElement, laneNext);
       });
 
@@ -1057,111 +1055,6 @@
     }
   });
 
-  // Settings > Board Setup: drag-reorder the status list (independent of the live
-  // board's column/lane drag handling above -- different page, own state, posts to
-  // StatusReorderView).
-  document.addEventListener("dragstart", function (event) {
-    var handle = event.target.closest(".status-drag-handle[draggable]");
-    if (!handle) {
-      return;
-    }
-    var row = handle.closest(".status-row");
-    draggingStatusId = handle.dataset.statusId;
-    event.dataTransfer.setData("text/plain", "status:" + draggingStatusId);
-    event.dataTransfer.effectAllowed = "move";
-    setTimeout(function () {
-      if (row) {
-        row.classList.add("status-dragging");
-      }
-    }, 0);
-  });
-
-  document.addEventListener("dragend", function (event) {
-    if (!draggingStatusId) {
-      return;
-    }
-    var draggedRow = document.querySelector('.status-row[data-status-id="' + draggingStatusId + '"]');
-    if (draggedRow) {
-      draggedRow.classList.remove("status-dragging");
-    }
-    draggingStatusId = null;
-    document.querySelectorAll(".status-row.status-drag-over").forEach(function (row) {
-      row.classList.remove("status-drag-over");
-    });
-  });
-
-  document.addEventListener("dragover", function (event) {
-    if (!draggingStatusId) {
-      return;
-    }
-    var row = event.target.closest(".status-row");
-    if (!row || row.dataset.statusId === draggingStatusId) {
-      return;
-    }
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    document.querySelectorAll(".status-row.status-drag-over").forEach(function (candidate) {
-      if (candidate !== row) {
-        candidate.classList.remove("status-drag-over");
-      }
-    });
-    row.classList.add("status-drag-over");
-  });
-
-  document.addEventListener("dragleave", function (event) {
-    if (!draggingStatusId) {
-      return;
-    }
-    var row = event.target.closest(".status-row");
-    if (row && !row.contains(event.relatedTarget)) {
-      row.classList.remove("status-drag-over");
-    }
-  });
-
-  document.addEventListener("drop", function (event) {
-    if (!draggingStatusId) {
-      return;
-    }
-    var targetRow = event.target.closest(".status-row");
-    if (!targetRow || targetRow.dataset.statusId === draggingStatusId) {
-      return;
-    }
-    event.preventDefault();
-    targetRow.classList.remove("status-drag-over");
-
-    var list = document.getElementById("status-list");
-    if (!list) {
-      return;
-    }
-    var rows = Array.from(list.querySelectorAll(".status-row"));
-    var draggedRow = list.querySelector('.status-row[data-status-id="' + draggingStatusId + '"]');
-    var draggedIndex = rows.indexOf(draggedRow);
-    var targetIndex = rows.indexOf(targetRow);
-    var statusHome = draggedRow ? draggedRow.parentNode : null;
-    var statusNext = draggedRow ? draggedRow.nextSibling : null;
-
-    if (draggedRow) {
-      if (draggedIndex < targetIndex) {
-        targetRow.parentElement.insertBefore(draggedRow, targetRow.nextSibling);
-      } else {
-        targetRow.parentElement.insertBefore(draggedRow, targetRow);
-      }
-    }
-
-    var order = Array.from(list.querySelectorAll(".status-row")).map(function (row) {
-      return parseInt(row.dataset.statusId, 10);
-    });
-
-    postJson("/board/statuses/reorder/", { order: order }, function () {
-      restoreNode(statusHome, draggedRow, statusNext);
-    });
-
-    if (draggedRow) {
-      draggedRow.classList.remove("status-dragging");
-    }
-    draggingStatusId = null;
-  });
-
   // Calendar: drag a task card onto a day cell or the no-date pane to reschedule
   // it. Uses a distinct .calendar-drop-zone class (never .task-list) so this never
   // double-fires alongside the board's own .task-list drag handling above.
@@ -1227,6 +1120,76 @@
 
     if (!didOpenModal && window.confirm(event.detail.question)) {
       event.detail.issueRequest(true);
+    }
+  });
+
+  // A short message at the bottom of the page. The server sends one with
+  // HX-Trigger: {"vtodoToast": "Moved 3 tasks to Chores."}.
+  var toastTimer = null;
+  function showToast(message) {
+    var toast = document.getElementById("toast");
+    if (!toast || !message) {
+      return;
+    }
+    toast.textContent = message;
+    toast.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(function () {
+      toast.hidden = true;
+    }, 3500);
+  }
+
+  document.body.addEventListener("vtodoToast", function (event) {
+    showToast(event.detail && event.detail.value);
+  });
+
+  // A task moved to another workspace from its panel: redraw the page's
+  // tasks through the filter bar, the way a filter change does.
+  document.body.addEventListener("vtodoTaskMoved", function () {
+    var form = document.getElementById("board-filter-form");
+    if (form && document.getElementById("task-list-content") && window.htmx) {
+      window.htmx.ajax("POST", form.getAttribute("hx-post"), {
+        source: form,
+        target: "#task-list-content",
+        swap: "innerHTML",
+      });
+    }
+  });
+
+  // List: picking tasks to move. The row checkboxes belong to
+  // #bulk-move-form, which shows while any are ticked.
+  function syncBulkBar() {
+    var bar = document.getElementById("bulk-move-form");
+    if (!bar) {
+      return;
+    }
+    var picked = document.querySelectorAll(".task-row-select:checked").length;
+    bar.hidden = picked === 0;
+    document.documentElement.classList.toggle("is-selecting", picked > 0);
+    var count = bar.querySelector("[data-bulk-count]");
+    if (count) {
+      count.textContent = picked + " selected";
+    }
+  }
+
+  document.addEventListener("change", function (event) {
+    if (event.target.classList && event.target.classList.contains("task-row-select")) {
+      syncBulkBar();
+    }
+  });
+
+  document.addEventListener("click", function (event) {
+    if (event.target.closest("[data-bulk-clear]")) {
+      document.querySelectorAll(".task-row-select:checked").forEach(function (box) {
+        box.checked = false;
+      });
+      syncBulkBar();
+    }
+  });
+
+  document.body.addEventListener("htmx:afterSwap", function (event) {
+    if (event.target.id === "task-list-content") {
+      syncBulkBar();
     }
   });
 

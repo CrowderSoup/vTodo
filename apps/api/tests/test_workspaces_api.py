@@ -142,17 +142,14 @@ def test_member_changes_tasks_but_not_statuses(shared):
 
 
 @pytest.mark.django_db
-def test_owner_changes_statuses(shared):
+def test_owner_changes_status_colors(shared):
     client = _api(shared["owner"], shared["workspace"])
 
-    response = client.post(reverse("taskstatus-list"), {"name": "Blocked"}, format="json")
-
-    assert response.status_code == 201
-    status = TaskStatus.objects.get(slug="blocked")
-    assert status.workspace_id == shared["workspace"].pk
+    assert client.post(reverse("taskstatus-list"), {"name": "Blocked"}, format="json").status_code == 405
     assert client.patch(
-        reverse("taskstatus-detail", args=["blocked"]), {"color": "#ff0000"}, format="json"
+        reverse("taskstatus-detail", args=["todo"]), {"color": "#ff0000"}, format="json"
     ).status_code == 200
+    assert TaskStatus.objects.get(workspace=shared["workspace"], slug="todo").color == "#ff0000"
 
 
 @pytest.mark.django_db

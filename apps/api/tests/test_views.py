@@ -128,36 +128,29 @@ def test_task_reorder_ignores_tasks_not_visible_to_user(api_client_for):
 
 
 @pytest.mark.django_db
-def test_status_reorder_updates_order(api_client_for):
+def test_statuses_are_fixed_over_the_api(api_client_for):
     from apps.tasks.models import TaskStatus
 
     user = User.objects.create_user()
-    s1 = TaskStatus.objects.create(user=user, name="Blocked", slug="blocked", order=10)
-    s2 = TaskStatus.objects.create(user=user, name="Review", slug="review", order=11)
     client = api_client_for(user)
 
-    response = client.post(reverse("taskstatus-reorder"), {"order": [s2.pk, s1.pk]}, format="json")
+    assert client.post(reverse("taskstatus-list"), {"name": "Blocked"}, format="json").status_code == 405
+    assert client.delete(reverse("taskstatus-detail", args=["todo"])).status_code == 405
+    response = client.patch(
+        reverse("taskstatus-detail", args=["todo"]),
+        {"name": "Next", "is_done": True, "order": 9, "color": "#ff0000"},
+        format="json",
+    )
 
-    assert response.status_code == 204
-    s1.refresh_from_db()
-    s2.refresh_from_db()
-    assert s2.order == 0
-    assert s1.order == 1
+    assert response.status_code == 200
+    todo = TaskStatus.objects.get(user=user, slug="todo")
+    assert (todo.name, todo.is_done, todo.order, todo.color) == ("To Do", False, 1, "#ff0000")
+    assert list(TaskStatus.objects.filter(user=user).values_list("slug", flat=True)) == [
+        "backlog", "todo", "in_progress", "done",
+    ]
 
 
-@pytest.mark.django_db
-def test_status_reorder_rejects_another_users_statuses(api_client_for):
-    from apps.tasks.models import TaskStatus
 
-    user = User.objects.create_user()
-    outsider = User.objects.create_user()
-    mine = TaskStatus.objects.create(user=user, name="Blocked", slug="blocked", order=10)
-    theirs = TaskStatus.objects.create(user=outsider, name="Blocked", slug="blocked", order=10)
-    client = api_client_for(user)
-
-    response = client.post(reverse("taskstatus-reorder"), {"order": [mine.pk, theirs.pk]}, format="json")
-
-    assert response.status_code == 403
 
 
 @pytest.mark.django_db

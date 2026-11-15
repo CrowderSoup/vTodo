@@ -288,6 +288,12 @@ class TaskActivityQuerySet(models.QuerySet):
     def delete(self):
         raise ValueError("TaskActivity is append-only.")
 
+    def follow_task_to(self, workspace):
+        """The one other edit: when a task moves to another workspace its
+        history goes with it. The rows themselves aren't rewritten, only
+        which workspace may read them."""
+        return super().update(workspace=workspace)
+
 
 class TaskActivity(models.Model):
     """Append-only history of changes to a task.

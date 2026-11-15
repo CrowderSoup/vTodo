@@ -35,9 +35,25 @@ def queue_file_deletion(sender, instance, origin=None, **kwargs):
 
 @receiver(pre_delete, sender=Workspace)
 def queue_owner_deletion(sender, instance, **kwargs):
+    """Delete the workspace's files in vUpload.
+
+    Usually that's one call for everything under its owner. But a task that
+    moved to another workspace took its files along while vUpload still keeps
+    them under this owner, so then only this workspace's own files go, one by
+    one. Files that moved in from elsewhere are kept under their old owner and
+    go one by one too."""
     from apps.attachments.services import owner_for
 
-    PendingDeletion.objects.create(kind=PendingDeletion.KIND_OWNER, target=owner_for(instance.pk))
+    owner = owner_for(instance.pk)
+    here = Attachment.objects.filter(workspace=instance)
+    moved_away = Attachment.objects.filter(vupload_owner=owner).exclude(workspace=instance).exists()
+    one_by_one = here if moved_away else here.exclude(vupload_owner=owner)
+    PendingDeletion.objects.bulk_create(
+        PendingDeletion(kind=PendingDeletion.KIND_FILE, target=str(file_id))
+        for file_id in one_by_one.values_list("file_id", flat=True)
+    )
+    if not moved_away:
+        PendingDeletion.objects.create(kind=PendingDeletion.KIND_OWNER, target=owner)
     _process_after_commit()
 
 

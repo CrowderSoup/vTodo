@@ -155,6 +155,11 @@ class VtodoClient:
         r = self._request("POST", "/tasks/claim-next/", json=payload)
         return None if r.status_code == 204 else r.json()
 
+    def move_to_workspace(self, task_ids: list[int], workspace_id: int) -> dict:
+        return self._request(
+            "POST", "/tasks/move-workspace/", json={"ids": task_ids, "workspace": workspace_id}
+        ).json()
+
     def move_task(self, task_id: int, new_status: str) -> dict:
         return self._request("POST", f"/tasks/{task_id}/move/", json={"new_status": new_status}).json()
 
@@ -171,27 +176,8 @@ class VtodoClient:
     def list_statuses(self) -> list[dict]:
         return self._request("GET", "/statuses/").json()
 
-    def create_status(
-        self,
-        name: str,
-        color: str | None = None,
-        is_done: bool | None = None,
-    ) -> dict:
-        payload: dict[str, Any] = {"name": name}
-        if color is not None:
-            payload["color"] = color
-        if is_done is not None:
-            payload["is_done"] = is_done
-        return self._request("POST", "/statuses/", json=payload).json()
-
     def update_status(self, slug: str, **fields: Any) -> dict:
         return self._request("PATCH", f"/statuses/{slug}/", json=fields).json()
-
-    def delete_status(self, slug: str) -> None:
-        self._request("DELETE", f"/statuses/{slug}/")
-
-    def reorder_statuses(self, order: list[int]) -> None:
-        self._request("POST", "/statuses/reorder/", json={"order": order})
 
     # ── Comments ───────────────────────────────────────────────────────────
 

@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import views, views_move
 
 app_name = "boards"
 
@@ -13,7 +13,6 @@ urlpatterns = [
     path("filters/<int:pk>/load/", views.SavedFilterLoadView.as_view(), name="filter-load"),
     path("filters/<int:pk>/delete/", views.SavedFilterDeleteView.as_view(), name="filter-delete"),
     path("columns/reorder/", views.ColumnReorderView.as_view(), name="column-reorder"),
-    path("statuses/reorder/", views.StatusReorderView.as_view(), name="status-reorder"),
     path("lanes/<str:lane_key>/hide/", views.LaneHideView.as_view(), name="lane-hide"),
     path("archive-done/", views.BoardArchiveDoneView.as_view(), name="board-archive-done"),
     path("tasks/reorder/", views.TaskReorderView.as_view(), name="task-reorder"),
@@ -21,6 +20,7 @@ urlpatterns = [
     path("tasks/<int:pk>/update/", views.TaskUpdateView.as_view(), name="task-update"),
     path("tasks/<int:pk>/move/", views.TaskMoveView.as_view(), name="task-move"),
     path("tasks/<int:pk>/delete/", views.TaskDeleteView.as_view(), name="task-delete"),
+    path("tasks/<int:pk>/workspace/", views_move.TaskWorkspaceView.as_view(), name="task-workspace"),
     path("tasks/<int:pk>/", views.TaskDetailView.as_view(), name="task-detail"),
     path("tasks/<int:pk>/edit/", views.TaskEditView.as_view(), name="task-edit"),
     path("tasks/<int:pk>/panel/", views.TaskPanelView.as_view(), name="task-panel"),

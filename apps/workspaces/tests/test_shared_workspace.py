@@ -116,15 +116,16 @@ def test_roles_and_membership(client):
     assert task.workspace_id == shared.pk
     assert task.user_id == member.pk
 
-    status_denied = client.post(reverse("users:status-create"), {"name": "Waiting"})
-    assert status_denied.status_code == 403
-    assert not TaskStatus.objects.filter(name="Waiting").exists()
+    todo = TaskStatus.objects.get(workspace=shared, slug="todo")
+    color_url = reverse("users:status-color-update", args=[todo.pk])
+    assert client.post(color_url, {"color": "#ff0000"}).status_code == 403
 
     _login(client, owner, shared)
-    status_ok = client.post(reverse("users:status-create"), {"name": "Waiting"})
-    assert status_ok.status_code == 200
-    assert TaskStatus.objects.get(name="Waiting").workspace_id == shared.pk
-    assert not TaskStatus.objects.filter(user=owner, workspace__kind="personal", name="Waiting").exists()
+    assert client.post(color_url, {"color": "#ff0000"}).status_code == 200
+    todo.refresh_from_db()
+    assert todo.color == "#ff0000"
+    personal_todo = TaskStatus.objects.get(workspace__owner=owner, workspace__kind="personal", slug="todo")
+    assert personal_todo.color == ""
 
 
 @pytest.mark.django_db
@@ -271,9 +272,10 @@ def test_viewers_do_not_get_drag_handles(client):
     assert b'draggable="true"' in member_board
     assert b"col-drag-handle" not in member_board
 
+    # Status lanes keep the fixed status order, so nobody gets a lane grip for them.
     _login(client, owner, shared)
     owner_board = client.get(reverse("boards:board")).content
-    assert b'class="col-drag-handle" draggable="true"' in owner_board
+    assert b"col-drag-handle" not in owner_board
 
 
 @pytest.mark.django_db

@@ -1,31 +1,20 @@
-def provision_statuses(*, user, workspace=None, copy_from_user=None):
-    """Seed TaskStatus rows for a workspace.
+def provision_statuses(*, user, workspace=None):
+    """Give a workspace vTodo's statuses: Backlog, To Do, In Progress, Done.
 
-    Copies the personal statuses of copy_from_user (name/slug/order/color/is_done)
-    if given, else seeds from DEFAULT_STATUS_DEFS. `workspace` defaults to the
-    user's personal workspace.
+    Every workspace has the same four (DEFAULT_STATUS_DEFS); only their
+    colours can change. Missing ones are created, so this is safe to run
+    again. `workspace` defaults to the user's personal workspace.
     """
     from apps.tasks.models import DEFAULT_STATUS_DEFS, TaskStatus
-    from apps.workspaces.models import Workspace
     from apps.workspaces.services import ensure_personal_workspace
 
     if workspace is None:
         workspace = ensure_personal_workspace(user)
 
-    if copy_from_user is not None:
-        source_statuses = TaskStatus.objects.filter(
-            user=copy_from_user,
-            workspace__owner=copy_from_user,
-            workspace__kind=Workspace.KIND_PERSONAL,
-        )
-        rows = [
-            (status.name, status.slug, status.order, status.is_done, status.color)
-            for status in source_statuses
-        ]
-    else:
-        rows = [(name, slug, order, is_done, "") for name, slug, order, is_done in DEFAULT_STATUS_DEFS]
-
-    for name, slug, order, is_done, color in rows:
+    existing = set(TaskStatus.objects.filter(workspace=workspace).values_list("slug", flat=True))
+    for name, slug, order, is_done in DEFAULT_STATUS_DEFS:
+        if slug in existing:
+            continue
         TaskStatus.objects.create(
             user=user,
             workspace=workspace,
@@ -33,5 +22,4 @@ def provision_statuses(*, user, workspace=None, copy_from_user=None):
             slug=slug,
             order=order,
             is_done=is_done,
-            color=color,
         )

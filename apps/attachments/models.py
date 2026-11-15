@@ -36,6 +36,11 @@ class Attachment(models.Model):
     # vUpload's id for the file. The object key is derived from it, never
     # from the name.
     file_id = models.UUIDField(unique=True)
+    # The vUpload owner the bytes are kept under ("workspace:<id>", where the
+    # file was uploaded). It stays put when the task moves to another
+    # workspace: vUpload can't change a file's owner. Deleting a workspace
+    # reads it so it never deletes files that moved away (see signals.py).
+    vupload_owner = models.CharField(max_length=64, default="")
     # As vUpload recorded it (control characters dropped, slashes replaced).
     original_name = models.CharField(max_length=255)
     content_type = models.CharField(max_length=127)

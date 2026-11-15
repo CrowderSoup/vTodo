@@ -68,6 +68,7 @@ data class WorkspaceDto(
     val id: Long,
     val name: String = "",
     val kind: String = "",
+    @SerialName("can_write") val canWrite: Boolean = true,
 ) {
     val isPersonal: Boolean get() = kind == "personal"
 }
@@ -90,6 +91,9 @@ private data class LinkResponse(val url: String = "")
 
 @Serializable
 private data class MoveRequest(@SerialName("new_status") val newStatus: String)
+
+@Serializable
+private data class MoveWorkspaceRequest(val ids: List<Long>, val workspace: Long)
 
 @Serializable
 private data class GoogleClientResponse(@SerialName("client_id") val clientId: String = "")
@@ -248,6 +252,16 @@ class VtodoApi(
         val payload = json.encodeToString(MoveRequest(newStatus))
         call(
             request(session, "/api/v1/tasks/$taskId/move/", workspaceId)
+                .post(payload.toRequestBody(jsonMedia))
+                .build(),
+        )
+    }
+
+    /** Move tasks from [fromWorkspaceId] (null: personal) into [toWorkspaceId]. */
+    suspend fun moveToWorkspace(session: Session, taskIds: List<Long>, toWorkspaceId: Long, fromWorkspaceId: Long?) {
+        val payload = json.encodeToString(MoveWorkspaceRequest(taskIds, toWorkspaceId))
+        call(
+            request(session, "/api/v1/tasks/move-workspace/", fromWorkspaceId)
                 .post(payload.toRequestBody(jsonMedia))
                 .build(),
         )

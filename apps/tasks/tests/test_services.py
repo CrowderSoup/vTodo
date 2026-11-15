@@ -17,17 +17,13 @@ def test_provision_statuses_seeds_defaults_without_copy_source():
 
 
 @pytest.mark.django_db
-def test_provision_statuses_copies_from_user():
-    owner = User.objects.create_user()
-    personal = TaskStatus.objects.filter(user=owner).order_by("order")
-    personal.filter(slug="in_progress").update(color="#ff0000")
+def test_provision_statuses_fills_in_only_what_is_missing():
+    user = User.objects.create_user()
+    TaskStatus.objects.filter(user=user, slug="in_progress").delete()
+    TaskStatus.objects.filter(user=user, slug="todo").update(color="#ff0000")
 
-    new_user = User.objects.create_user()
-    TaskStatus.objects.filter(user=new_user).delete()
-    provision_statuses(user=new_user, copy_from_user=owner)
+    provision_statuses(user=user)
 
-    copied_statuses = list(TaskStatus.objects.filter(user=new_user).order_by("order"))
-    personal_statuses = list(personal)
-    assert [(s.name, s.slug, s.order, s.is_done, s.color) for s in copied_statuses] == [
-        (s.name, s.slug, s.order, s.is_done, s.color) for s in personal_statuses
-    ]
+    statuses = list(TaskStatus.objects.filter(user=user).order_by("order"))
+    assert [s.slug for s in statuses] == ["backlog", "todo", "in_progress", "done"]
+    assert statuses[1].color == "#ff0000"

@@ -1124,37 +1124,9 @@ def test_task_appears_in_both_status_lane_and_matching_custom_lane(logged_in_cli
     assert labels.index("Urgent") > labels.index("Done")
 
 
-@pytest.mark.django_db
-def test_status_reorder_updates_order(logged_in_client):
-    client, user = logged_in_client
-    statuses = list(TaskStatus.objects.filter(user=user).order_by("order"))
-    reversed_order = [s.pk for s in reversed(statuses)]
-
-    response = client.post(
-        reverse("boards:status-reorder"),
-        data=json.dumps({"order": reversed_order}),
-        content_type="application/json",
-    )
-
-    assert response.status_code == 204
-    new_order = list(TaskStatus.objects.filter(user=user).order_by("order"))
-    assert [s.pk for s in new_order] == reversed_order
 
 
-@pytest.mark.django_db
-def test_status_reorder_rejects_another_users_statuses(logged_in_client):
-    """A user can't reorder statuses they don't own."""
-    client, user = logged_in_client
-    other = User.objects.create_user()
-    other_status_pk = TaskStatus.objects.filter(user=other).first().pk
 
-    response = client.post(
-        reverse("boards:status-reorder"),
-        data=json.dumps({"order": [other_status_pk]}),
-        content_type="application/json",
-    )
-
-    assert response.status_code == 403
 
 
 @pytest.mark.django_db

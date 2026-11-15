@@ -588,32 +588,6 @@ class ColumnReorderView(LoginRequiredMixin, View):
         return HttpResponse(status=204)
 
 
-class StatusReorderView(LoginRequiredMixin, View):
-    """Reorders status lanes among themselves. See ColumnReorderView for the
-    equivalent on custom lanes."""
-
-    def post(self, request):
-        ensure_can_admin(request)
-        try:
-            data = json.loads(request.body)
-            order = data.get("order", [])
-        except (json.JSONDecodeError, AttributeError):
-            return HttpResponse(status=400)
-
-        statuses = {s.pk: s for s in TaskStatus.objects.filter(pk__in=order)}
-        if statuses:
-            workspace_id = active_workspace(request).pk
-            if any(s.workspace_id != workspace_id for s in statuses.values()):
-                return HttpResponse(status=403)
-
-        for i, pk in enumerate(order):
-            if pk in statuses:
-                statuses[pk].order = i
-                statuses[pk].save(update_fields=["order"])
-
-        return HttpResponse(status=204)
-
-
 class TaskReorderView(LoginRequiredMixin, View):
     def post(self, request):
         ensure_can_write(request)
