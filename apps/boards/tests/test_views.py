@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from django.urls import reverse
 from django.utils import timezone
 
-from apps.boards.models import Board, Column
+from apps.boards.models import Board
 from apps.boards.views import _render_markdown
 from apps.tasks.models import Task, TaskStatus
 from apps.users.models import User
@@ -334,28 +334,6 @@ def test_board_overdue_count(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_task_matches_column_overdue_uses_users_local_today():
-    """A task due "today" in the user's local timezone must not be flagged
-    overdue just because UTC has already rolled over to the next calendar day
-    (e.g. evening in a UTC-negative zone)."""
-    from datetime import datetime, timezone as dt_timezone
-    from unittest.mock import patch
-    from zoneinfo import ZoneInfo
-
-    from apps.boards.filtering import task_matches_column
-
-    user = User.objects.create_user(timezone="America/Chicago")
-    # 9pm on Jan 1 in America/Chicago (UTC-6) is already Jan 2 in UTC.
-    now_utc = datetime(2026, 1, 2, 3, 0, tzinfo=dt_timezone.utc)
-    task = Task.objects.create(user=user, title="Due tonight", status="todo", due_date=date(2026, 1, 1))
-
-    with timezone.override(ZoneInfo("America/Chicago")):
-        with patch("apps.boards.filtering.timezone.now", return_value=now_utc):
-            assert task_matches_column(task, {"due": "overdue"}) is False
-            assert task_matches_column(task, {"due": "today"}) is True
-
-
-@pytest.mark.django_db
 def test_board_active_filter_count_with_tag_filter(logged_in_client):
     """active_filter_count increments for each active tag filter."""
     client, user = logged_in_client
@@ -579,12 +557,12 @@ def test_board_includes_shared_confirm_modal(logged_in_client):
 @pytest.mark.django_db
 def test_task_panel_create_renders_without_comments_form(logged_in_client):
     client, user = logged_in_client
-    first_status = TaskStatus.objects.filter(user=user).order_by("order").first()
+    todo = TaskStatus.objects.get(user=user, slug="todo")
     response = client.get(reverse("boards:task-panel-create"))
     content = response.content.decode()
     assert response.status_code == 200
-    assert response.context["selected_lane_param"] == f"status:{first_status.pk}"
-    assert response.context["selected_status"] == first_status.slug
+    assert response.context["selected_lane_param"] == f"status:{todo.pk}"
+    assert response.context["selected_status"] == "todo"
     assert 'id="task-comment-form"' not in content
     assert "Create task" in content
 
@@ -602,38 +580,8 @@ def test_task_panel_create_includes_known_tags_from_board(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_task_panel_create_uses_default_status_when_user_has_one(logged_in_client):
-    client, user = logged_in_client
-    default_status = user.task_statuses.get(slug="in_progress")
-    user.default_status = default_status
-    user.save(update_fields=["default_status"])
-
-    response = client.get(reverse("boards:task-panel-create"))
-    assert response.status_code == 200
-    assert response.context["selected_lane_param"] == f"status:{default_status.pk}"
-    assert response.context["selected_status"] == "in_progress"
-
-
-@pytest.mark.django_db
-def test_task_panel_create_explicit_column_overrides_default_status(logged_in_client):
-    client, user = logged_in_client
-    user.default_status = user.task_statuses.get(slug="done")
-    user.save(update_fields=["default_status"])
-    explicit_status = user.task_statuses.get(slug="todo")
-
-    response = client.get(f'{reverse("boards:task-panel-create")}?lane=status:{explicit_status.pk}')
-    assert response.status_code == 200
-    assert response.context["selected_lane_param"] == f"status:{explicit_status.pk}"
-    assert response.context["selected_status"] == "todo"
-
-
-@pytest.mark.django_db
 def test_task_panel_create_creates_task_and_refreshes_board(logged_in_client):
     client, user = logged_in_client
-    default_status = user.task_statuses.get(slug="in_progress")
-    user.default_status = default_status
-    user.save(update_fields=["default_status"])
-
     response = client.post(
         reverse("boards:task-panel-create"),
         {
@@ -649,7 +597,7 @@ def test_task_panel_create_creates_task_and_refreshes_board(logged_in_client):
     task = Task.objects.get(user=user, title="Panel created task")
 
     assert response.status_code == 200
-    assert task.status == "in_progress"
+    assert task.status == "todo"
     assert task.notes == "Fresh context"
     assert task.tags == ["ops", "urgent"]
     assert 'hx-swap-oob="innerHTML"' in content
@@ -807,9 +755,6 @@ def test_task_move_from_panel_refreshes_panel_and_board(logged_in_client):
 @pytest.mark.django_db
 def test_task_move_redraws_only_lanes_the_card_left_or_joined(logged_in_client):
     client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    urgent = Column.objects.create(board=board, label="Urgent", filter_config={"tags": ["urgent"]}, order=0)
-    later = Column.objects.create(board=board, label="Later", filter_config={"tags": ["later"]}, order=1)
     task = Task.objects.create(user=user, title="Carry me", status="todo", tags=["urgent"])
     todo = user.task_statuses.get(slug="todo")
     in_progress = user.task_statuses.get(slug="in_progress")
@@ -825,11 +770,8 @@ def test_task_move_redraws_only_lanes_the_card_left_or_joined(logged_in_client):
     assert response.status_code == 200
     assert f'id="lane-status-{todo.pk}"' in content
     assert f'id="lane-status-{in_progress.pk}"' in content
-    assert f'id="lane-column-{urgent.pk}"' in content
     assert f'id="lane-status-{backlog.pk}"' not in content
-    assert f'id="lane-column-{later.pk}"' not in content
     assert f'id="task-{task.pk}-status-{in_progress.pk}"' in content
-    assert f'id="task-{task.pk}-column-{urgent.pk}"' in content
     assert 'id="archive-done-slot"' in content
 
 
@@ -859,18 +801,14 @@ def test_completing_a_recurring_task_includes_the_spawned_card(logged_in_client)
 
 
 @pytest.mark.django_db
-def test_board_gives_each_lane_occurrence_its_own_card_id(logged_in_client):
+def test_board_cards_are_keyed_by_their_lane(logged_in_client):
     client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    urgent = Column.objects.create(board=board, label="Urgent", filter_config={"tags": ["urgent"]}, order=0)
     task = Task.objects.create(user=user, title="Fix it", status="todo", tags=["urgent"])
     todo = user.task_statuses.get(slug="todo")
 
-    response = client.get(reverse("boards:board"))
-    content = response.content.decode()
+    content = client.get(reverse("boards:board")).content.decode()
 
     assert f'id="task-{task.pk}-status-{todo.pk}"' in content
-    assert f'id="task-{task.pk}-column-{urgent.pk}"' in content
     assert f'id="task-{task.pk}"' not in content
 
 
@@ -1035,10 +973,8 @@ def test_task_update_includes_today_in_context(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_task_delete_redraws_the_lanes_that_showed_it(logged_in_client):
+def test_task_delete_redraws_the_lane_that_showed_it(logged_in_client):
     client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    urgent = Column.objects.create(board=board, label="Urgent", filter_config={"tags": ["urgent"]}, order=0)
     task = Task.objects.create(user=user, title="Bye", status="todo", tags=["urgent"])
     todo = user.task_statuses.get(slug="todo")
     backlog = user.task_statuses.get(slug="backlog")
@@ -1052,7 +988,6 @@ def test_task_delete_redraws_the_lanes_that_showed_it(logged_in_client):
     assert response.status_code == 200
     assert not Task.objects.filter(pk=task.pk).exists()
     assert f'id="lane-status-{todo.pk}"' in content
-    assert f'id="lane-column-{urgent.pk}"' in content
     assert f'id="lane-status-{backlog.pk}"' not in content
     assert "Bye" not in content
 
@@ -1091,42 +1026,14 @@ def test_task_detail_404s_for_another_users_task(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_lanes_are_built_from_statuses_with_no_columns(logged_in_client):
-    """A fresh personal board has zero Column rows, yet still renders one lane per
-    status (the whole point of the merge)."""
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    assert board.columns.count() == 0
+def test_the_board_has_one_lane_per_status(logged_in_client):
+    client, _ = logged_in_client
 
     response = client.get(reverse("boards:board"))
     lanes = response.context["lanes"]
 
     assert [lane["kind"] for lane in lanes] == ["status"] * 4
     assert [lane["label"] for lane in lanes] == ["Backlog", "To Do", "In Progress", "Done"]
-
-
-@pytest.mark.django_db
-def test_task_appears_in_both_status_lane_and_matching_custom_lane(logged_in_client):
-    """A custom lane is a supplementary view, not an exclusive claim -- a task shows
-    in its status lane AND any custom lane whose filter also matches it."""
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    Column.objects.create(board=board, label="Urgent", filter_config={"tags": ["urgent"]}, order=0)
-    task = Task.objects.create(user=user, title="Fix it", status="todo", tags=["urgent"])
-
-    response = client.get(reverse("boards:board"))
-    lanes = {lane["label"]: lane["tasks"] for lane in response.context["lanes"]}
-
-    assert task in lanes["To Do"]
-    assert task in lanes["Urgent"]
-    # Custom lanes always render after every status lane.
-    labels = [lane["label"] for lane in response.context["lanes"]]
-    assert labels.index("Urgent") > labels.index("Done")
-
-
-
-
-
 
 
 @pytest.mark.django_db

@@ -118,7 +118,7 @@ def test_imports_a_task_from_another_app():
     assert task.tags == ["home", "errands", "shop"]
     assert task.due_date == datetime.date(2026, 11, 20)
     assert task.due_time is None
-    assert task.status == "backlog"  # the first status, as for any new task
+    assert task.status == "todo"  # where every new task starts
     assert task.completed_at is None
     assert TaskActivity.objects.filter(task=task, action=TaskActivity.CREATED).count() == 1
 

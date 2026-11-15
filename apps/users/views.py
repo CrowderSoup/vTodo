@@ -6,36 +6,10 @@ from django.urls import reverse
 from django.views import View
 
 
-def _hero_stats(workspace):
-    from apps.boards.models import Board
-    from apps.tasks.models import TaskStatus
-
-    statuses_count = TaskStatus.objects.filter(workspace=workspace).count()
-    try:
-        columns_count = workspace.board.columns.count()
-    except Board.DoesNotExist:
-        columns_count = 0
-
-    return {
-        "statuses_count": statuses_count,
-        "custom_lanes_count": columns_count,
-    }
-
-
 def _available_timezones():
     from zoneinfo import available_timezones
 
     return sorted(available_timezones())
-
-
-def _default_status_id(user, workspace):
-    if workspace.default_status_id:
-        return workspace.default_status_id
-    from apps.workspaces.models import Workspace
-
-    if workspace.kind == Workspace.KIND_PERSONAL and workspace.owner_id == user.pk:
-        return user.default_status_id
-    return None
 
 
 class HomeView(LoginRequiredMixin, View):
@@ -49,36 +23,21 @@ class HomeView(LoginRequiredMixin, View):
 class SettingsGeneralView(LoginRequiredMixin, View):
     def get(self, request):
         from apps.accounts.linking import settings_connection_context
-        from apps.tasks.models import TaskStatus
         from apps.users.selectors import primary_email
-        from apps.workspaces.access import active_workspace
-
-        workspace = active_workspace(request)
-        statuses = TaskStatus.objects.filter(workspace=workspace)
 
         context = {
-            "statuses": statuses,
-            "default_status_id": _default_status_id(request.user, workspace),
             "timezones": _available_timezones(),
             "view_choices": request.user.VIEW_CHOICES,
             "signed_in_email": primary_email(request.user),
             "active_tab": "general",
         }
         context.update(settings_connection_context(request.user))
-        context.update(_hero_stats(workspace))
         return render(request, "users/settings/general.html", context)
 
     def post(self, request):
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-        from django.db import transaction
-
-        from apps.tasks.models import TaskStatus
-        from apps.workspaces.access import active_workspace
-        from apps.workspaces.models import Workspace
-
         user = request.user
-        workspace = active_workspace(request)
         display_name = request.POST.get("display_name", "").strip()
 
         tzname = request.POST.get("timezone", "").strip()
@@ -99,25 +58,7 @@ class SettingsGeneralView(LoginRequiredMixin, View):
             user.timezone = tzname
             update_fields.append("timezone")
 
-        update_default_status = (
-            request.workspace_membership.can_admin() and "default_status" in request.POST
-        )
-        default_status = None
-        if update_default_status:
-            default_status_id = request.POST.get("default_status", "").strip()
-            if default_status_id.isdigit():
-                default_status = TaskStatus.objects.filter(
-                    workspace=workspace, pk=int(default_status_id)
-                ).first()
-
-        with transaction.atomic():
-            if update_default_status:
-                workspace.default_status = default_status
-                workspace.save(update_fields=["default_status"])
-                if workspace.kind == Workspace.KIND_PERSONAL and workspace.owner_id == user.pk:
-                    user.default_status = default_status
-                    update_fields.append("default_status")
-            user.save(update_fields=update_fields)
+        user.save(update_fields=update_fields)
 
         messages.success(request, "Settings saved.")
         return redirect(reverse("users:settings"))
@@ -196,7 +137,6 @@ class TaskImportView(LoginRequiredMixin, View):
             "filename": filename,
             "active_tab": "general",
         }
-        context.update(_hero_stats(workspace))
         return render(request, "users/settings/import_preview.html", context)
 
 
@@ -207,7 +147,6 @@ def _saved_filters_with_labels(board):
     statuses_by_pk = {
         s.pk: s.name for s in TaskStatus.objects.filter(workspace_id=board.workspace_id)
     }
-    columns_by_pk = {column.pk: column.label for column in board.columns.all()}
     saved_filters = list(board.saved_filters.all())
     for sf in saved_filters:
         labels = []
@@ -215,8 +154,6 @@ def _saved_filters_with_labels(board):
             kind, pk = parse_lane_key(key)
             if kind == "status":
                 labels.append(statuses_by_pk.get(pk, ""))
-            elif kind == "column":
-                labels.append(columns_by_pk.get(pk, ""))
         sf.hidden_column_labels = labels
     return saved_filters
 
@@ -252,15 +189,12 @@ class SettingsBoardView(LoginRequiredMixin, View):
         workspace = active_workspace(request)
         board = resolve_board(request.user)
         statuses = list(visible_statuses_qs(request.user).order_by("order"))
-        columns = list(board.columns.all())
         saved_filters = _saved_filters_with_labels(board)
 
         context = {
             "statuses": statuses,
             "board": board,
-            "columns": columns,
             "saved_filters": saved_filters,
-            "default_status_id": _default_status_id(request.user, workspace),
             "members": _member_rows(workspace),
             "active_tab": "board",
         }
@@ -337,12 +271,9 @@ class DeviceTokenRevokeView(LoginRequiredMixin, View):
 
 def _status_list_context(request):
     from apps.tasks.selectors import visible_statuses_qs
-    from apps.workspaces.access import active_workspace
 
-    workspace = active_workspace(request)
     return {
         "statuses": list(visible_statuses_qs(request.user).order_by("order")),
-        "default_status_id": _default_status_id(request.user, workspace),
     }
 
 
@@ -364,67 +295,6 @@ class TaskStatusColorUpdateView(LoginRequiredMixin, View):
         status.save(update_fields=["color"])
 
         return render(request, "users/_status_list.html", _status_list_context(request))
-
-
-class ColumnCreateView(LoginRequiredMixin, View):
-    def post(self, request):
-        from apps.boards.models import Column
-        from apps.boards.selectors import resolve_board
-        from apps.workspaces.access import ensure_can_admin
-
-        ensure_can_admin(request)
-        label = request.POST.get("label", "").strip()
-        if not label:
-            return HttpResponse(status=422)
-
-        board = resolve_board(request.user)
-
-        tags_raw = request.POST.get("tags", "")
-        due = request.POST.get("due") or None
-
-        statuses = [s.strip() for s in request.POST.getlist("statuses") if s.strip()]
-        tags = [t.strip() for t in tags_raw.split(",") if t.strip()]
-
-        order = board.columns.count()
-        Column.objects.create(
-            board=board,
-            label=label,
-            filter_config={
-                "statuses": statuses,
-                "tags": tags,
-                "due": due,
-            },
-            order=order,
-        )
-        columns = list(board.columns.all())
-        return render(request, "users/_column_list.html", {"columns": columns})
-
-
-class ColumnStatusOptionsView(LoginRequiredMixin, View):
-    def get(self, request):
-        from apps.tasks.selectors import visible_statuses_qs
-
-        statuses = visible_statuses_qs(request.user)
-        return render(request, "users/_column_status_options.html", {"statuses": statuses})
-
-
-class ColumnDeleteView(LoginRequiredMixin, View):
-    def post(self, request, pk):
-        from apps.boards.models import Column
-        from apps.boards.selectors import user_can_access_board
-        from apps.workspaces.access import active_workspace, ensure_can_admin
-
-        ensure_can_admin(request)
-        column = get_object_or_404(Column.objects.select_related("board"), pk=pk)
-        if (
-            not user_can_access_board(request.user, column.board)
-            or column.board.workspace_id != active_workspace(request).pk
-        ):
-            raise Http404()
-        board = column.board
-        column.delete()
-        columns = list(board.columns.all())
-        return render(request, "users/_column_list.html", {"columns": columns})
 
 
 class SavedViewDeleteView(LoginRequiredMixin, View):

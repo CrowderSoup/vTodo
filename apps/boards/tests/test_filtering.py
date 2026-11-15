@@ -10,7 +10,6 @@ from apps.boards.filtering import (
     board_filter_for,
     due_matches,
     parse_lane_key,
-    task_matches_column,
 )
 
 TODAY = date(2026, 3, 10)
@@ -63,11 +62,11 @@ def test_from_config_drops_junk():
         "exclude_tags": None,
         "due": "next_year",
         "q": "  milk ",
-        "hidden_lanes": ["status:3", "nonsense", "column:x", "column:4"],
+        "hidden_lanes": ["status:3", "nonsense", "column:x", "status:4"],
         "unknown": "ignored",
     })
     assert task_filter == TaskFilter(
-        tags=("home", "chore"), q="milk", hidden_lanes=("status:3", "column:4")
+        tags=("home", "chore"), q="milk", hidden_lanes=("status:3", "status:4")
     )
     assert TaskFilter.from_config(None) == TaskFilter()
     assert TaskFilter.from_config("not a dict") == TaskFilter()
@@ -137,7 +136,6 @@ def test_show_done_from_the_filter_bar():
     assert posted("0", "1") is True  # hidden "0" then the ticked checkbox
 
 
-
 def test_including_and_excluding_a_tag_move_it_between_lists():
     task_filter = TaskFilter(tags=("home",), exclude_tags=("work",))
     assert task_filter.including_tag("work") == TaskFilter(tags=("home", "work"))
@@ -186,17 +184,9 @@ def test_board_filter_for_reads_this_boards_slice_of_the_session():
     assert board_filter_for(board, None) == TaskFilter()
 
 
-def test_column_tags_match_on_any_tag():
-    task = _task(tags=["home"], status="todo", due_date=TODAY)
-    assert task_matches_column(task, {"tags": ["home", "work"]}, TODAY)
-    assert not task_matches_column(task, {"statuses": ["done"]}, TODAY)
-    assert task_matches_column(task, {"due": "today"}, TODAY)
-    assert not task_matches_column(task, {"due": "overdue"}, TODAY)
-
-
 def test_parse_lane_key():
     assert parse_lane_key("status:3") == ("status", 3)
-    assert parse_lane_key("column:12") == ("column", 12)
+    assert parse_lane_key("column:12") == (None, None)  # custom lanes are gone
     assert parse_lane_key("lane:1") == (None, None)
     assert parse_lane_key("status:x") == (None, None)
     assert parse_lane_key(None) == (None, None)

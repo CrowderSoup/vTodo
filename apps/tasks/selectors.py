@@ -38,42 +38,13 @@ def visible_statuses_qs(user):
     return TaskStatus.objects.filter(workspace=workspace_for(user))
 
 
-def default_status_for(user):
-    """The status new tasks should start in, or None to use the first one.
-
-    A workspace default wins. A personal workspace still honors the older
-    account-level default when the workspace itself has none.
-    """
-    workspace = workspace_for(user)
-    if workspace.default_status_id:
-        status = TaskStatus.objects.filter(
-            pk=workspace.default_status_id, workspace=workspace
-        ).first()
-        if status:
-            return status
-    from apps.workspaces.models import Workspace
-
-    account = user.account
-    if (
-        workspace.kind == Workspace.KIND_PERSONAL
-        and workspace.owner_id == account.pk
-        and account.default_status_id
-    ):
-        return TaskStatus.objects.filter(
-            pk=account.default_status_id, workspace=workspace
-        ).first()
-    return None
+NEW_TASK_STATUS = "todo"
 
 
 def default_status_slug(user):
-    """Status for a new task created without one. Matches the board's create
-    panel, so a task from the API lands in a column that exists instead of a
-    hard-coded "todo"."""
-    default = default_status_for(user)
-    if default:
-        return default.slug
-    first = visible_statuses_qs(user).first()
-    return first.slug if first else "todo"
+    """Status for a new task created without one: To Do, in every
+    workspace. (Adding from a board lane uses that lane's status.)"""
+    return NEW_TASK_STATUS
 
 
 def resolve_status_for_task(task):
