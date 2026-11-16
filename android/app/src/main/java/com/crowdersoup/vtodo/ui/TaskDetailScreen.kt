@@ -212,7 +212,7 @@ private fun ProjectPicker(
 }
 
 @Composable
-private fun PropertyRow(icon: ImageVector, label: String, value: @Composable () -> Unit) {
+internal fun PropertyRow(icon: ImageVector, label: String, value: @Composable () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
