@@ -182,6 +182,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "observability.UserMiddleware",
     "apps.users.middleware.TimezoneMiddleware",
     "apps.workspaces.middleware.ActiveWorkspaceMiddleware",
     "allauth.account.middleware.AccountMiddleware",
@@ -312,14 +313,19 @@ LOGGING = {
     "disable_existing_loggers": False,
     "formatters": {
         "verbose": {
-            "format": "{levelname} {asctime} {name} {message}",
+            # trace_id matches the request's trace in GlitchTip ("-" outside one).
+            "format": "{levelname} {asctime} {name} trace={trace_id} {message}",
             "style": "{",
         },
+    },
+    "filters": {
+        "trace_id": {"()": "observability.TraceIdFilter"},
     },
     "handlers": {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "verbose",
+            "filters": ["trace_id"],
         },
     },
     "loggers": {
@@ -405,3 +411,10 @@ if DEBUG:
         INTERNAL_IPS = ["127.0.0.1"]
     except ImportError:
         pass
+
+# Error tracking, request tracing, and logs to GlitchTip (observability/).
+# Off without SENTRY_DSN. Web and the Celery worker both load these settings;
+# SENTRY_COMPONENT tells them apart (mcp_server starts its own).
+import observability  # noqa: E402
+
+observability.init(env("SENTRY_COMPONENT", default="web"))

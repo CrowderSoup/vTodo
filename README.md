@@ -80,6 +80,31 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `EMAIL_HOST_PASSWORD` | SMTP password | |
 | `EMAIL_USE_TLS` | Enable STARTTLS | `True` |
 | `DEFAULT_FROM_EMAIL` | From address for outgoing mail | `vtodo <noreply@example.com>` |
+| `SENTRY_DSN` | GlitchTip (or Sentry) DSN. Unset sends nothing. See [Observability](#observability) | |
+| `SENTRY_ENVIRONMENT` | Environment name on events | `production` |
+| `SENTRY_RELEASE` | Release name on events. Production sets `vtodo@<commit>` | |
+| `SENTRY_TRACES_SAMPLE_RATE` | Share of requests traced (health checks never are) | `1.0` |
+| `SENTRY_TRACE_TARGETS` | Comma-separated URL regexes that get trace headers | vtodo, vUpload, localhost |
+| `SENTRY_COMPONENT` | `web` or `worker`, a tag on every event (the MCP server sets `mcp`) | `web` |
+
+## Observability
+
+Errors, request traces, and logs go to GlitchTip at `errors.crowder.cloud`
+(self-hosted on the home server; see `GlitchTip/README.md` in the Server
+repo). `observability/` sets it up for all three processes:
+
+- **Errors** with the signed-in user's id, username, and kind (person or
+  agent). No cookies, auth headers, IPs, or bodies.
+- **A transaction per web request, Celery task, and MCP request**, with spans
+  for SQL, Redis, outgoing HTTP, templates, and each MCP tool call. The MCP
+  server's API calls carry the trace, so a tool call and the Django requests
+  it makes are one trace.
+- **Logs** at INFO and up, linked to their trace. MCP tool calls that return
+  an API error log it: 401, 403 and 5xx as warnings.
+- **stdout** lines carry `trace=<id>`, so `kamal app logs | grep <id>` finds a
+  request seen in GlitchTip.
+
+Tests use `observability.testing.MemoryTransport` to see what would be sent.
 
 ## Authentication
 
