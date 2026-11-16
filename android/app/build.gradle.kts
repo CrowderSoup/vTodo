@@ -15,6 +15,16 @@ plugins {
 fun releaseSecret(name: String): String? =
     providers.gradleProperty(name).orElse(providers.environmentVariable(name)).orNull?.takeIf { it.isNotBlank() }
 
+// CI builds number themselves by the workflow run (Forgejo sets
+// GITHUB_RUN_NUMBER, which only goes up), so each APK installs as a newer
+// update of the last. Local builds stay at the floor and can't update over a
+// CI build; uninstall first, or pass -PvtodoBuildNumber=<n>.
+// The last hand-set versionCode. Build numbers start above it.
+val minVersionCode = 6
+val buildNumber: Int = providers.gradleProperty("vtodoBuildNumber")
+    .orElse(providers.environmentVariable("GITHUB_RUN_NUMBER"))
+    .orNull?.toIntOrNull()?.coerceAtLeast(minVersionCode) ?: minVersionCode
+
 android {
     namespace = "com.crowdersoup.vtodo"
     compileSdk = 37
@@ -23,8 +33,8 @@ android {
         applicationId = "com.crowdersoup.vtodo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.4.2"
+        versionCode = buildNumber
+        versionName = "0.4.2 ($buildNumber)"
     }
 
     signingConfigs {
