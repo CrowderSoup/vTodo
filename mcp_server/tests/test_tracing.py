@@ -59,6 +59,23 @@ def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
     assert seen["traceparent"].split("-")[1] == tool["span_id"]
 
 
+def test_a_bug_in_a_tool_is_reported(monkeypatch, sent):
+    def broken(self):
+        raise RuntimeError("list_workspaces broke")
+
+    monkeypatch.setattr(server.VtodoClient, "list_workspaces", broken)
+    monkeypatch.setattr(server.mcp, "_session_manager", None)
+    with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
+        r = http.post("/mcp", headers=HEADERS, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_workspaces", "arguments": {}},
+        })
+    assert r.json()["result"]["isError"]
+    sentry_sdk.get_client().flush()
+    (event,) = [e for e in sent.items("event") if e.get("exception")]
+    assert event["exception"]["values"][-1]["value"] == "list_workspaces broke"
+
+
 @pytest.mark.parametrize(("status", "level"), [(401, logging.WARNING), (500, logging.WARNING), (404, logging.INFO)])
 def test_api_errors_returned_to_the_caller_are_logged(caplog, status, level):
     caplog.set_level(logging.INFO, logger="vtodo.mcp")

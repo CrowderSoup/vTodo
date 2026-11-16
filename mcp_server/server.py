@@ -19,6 +19,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from .client import VtodoAPIError, VtodoClient
 from .config import load_settings
@@ -261,7 +262,15 @@ def _tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., str]], Callable[
             # A span per tool call (observability/), around the thread hop,
             # so the tool's API requests nest under it in the trace.
             with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
-                return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
+                try:
+                    return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
+                except ToolError:
+                    raise
+                except Exception:
+                    # A bug: FastMCP turns it into an error result without
+                    # logging it, so this is the only place it gets reported.
+                    sentry_sdk.capture_exception()
+                    raise
 
         register(run)
         return fn
