@@ -115,6 +115,7 @@ class VtodoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        Telemetry.start(this)
         graph = AppGraph(this)
         if (graph.sessionStore.current() != null) {
             SyncScheduler.onSignedIn(this)

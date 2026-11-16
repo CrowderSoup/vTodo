@@ -35,6 +35,11 @@ android {
         targetSdk = 36
         versionCode = buildNumber
         versionName = "0.4.2 ($buildNumber)"
+
+        // GlitchTip DSN (errors.crowder.cloud, project vtodo-android). Only CI
+        // release builds get one, so local and debug builds report nothing.
+        val sentryDsn = releaseSecret("VTODO_SENTRY_DSN").orEmpty()
+        buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
     }
 
     signingConfigs {
@@ -71,6 +76,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
 }
@@ -210,6 +216,8 @@ dependencies {
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.google.id)
     implementation(libs.okhttp)
+    implementation(libs.sentry.android.core)
+    implementation(libs.sentry.okhttp)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 
