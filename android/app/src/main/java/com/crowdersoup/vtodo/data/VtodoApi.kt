@@ -19,6 +19,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import io.sentry.okhttp.SentryOkHttpInterceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -133,6 +134,10 @@ class VtodoApi(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        // A span per API call, and the trace header for our own server
+        // (Telemetry.TRACE_TARGETS), so the request and the server's work
+        // are one trace in GlitchTip. Does nothing while Sentry is off.
+        .addInterceptor(SentryOkHttpInterceptor())
         .build(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }

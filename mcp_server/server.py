@@ -14,10 +14,12 @@ from typing import Any
 
 import anyio.to_thread
 import httpx
+import sentry_sdk
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from .client import VtodoAPIError, VtodoClient
 from .config import load_settings
@@ -257,7 +259,18 @@ def _tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., str]], Callable[
     def decorator(fn: Callable[..., str]) -> Callable[..., str]:
         @functools.wraps(fn)
         async def run(*a: Any, **kw: Any) -> str:
-            return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
+            # A span per tool call (observability/), around the thread hop,
+            # so the tool's API requests nest under it in the trace.
+            with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
+                try:
+                    return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
+                except ToolError:
+                    raise
+                except Exception:
+                    # A bug: FastMCP turns it into an error result without
+                    # logging it, so this is the only place it gets reported.
+                    sentry_sdk.capture_exception()
+                    raise
 
         register(run)
         return fn
@@ -285,6 +298,11 @@ def _ok(data: Any) -> str:
 
 
 def _err(e: VtodoAPIError) -> str:
+    # The tool returns the error as text, so nothing raises. Log it so it
+    # shows in GlitchTip with the request's trace: auth and server failures as
+    # warnings, ordinary 4xx (not found, validation) as info.
+    level = logging.WARNING if e.status_code in (401, 403) or e.status_code >= 500 else logging.INFO
+    logger.log(level, "API error %s: %s", e.status_code, e.detail)
     return f"Error {e.status_code}: {e.detail}"
 
 
@@ -1051,6 +1069,19 @@ _CORS_HEADERS = [
 
 
 def main() -> None:
+    # Errors, traces and logs to GlitchTip; off without SENTRY_DSN. Starlette
+    # makes a transaction per MCP request, _tool a span per tool call, and
+    # the requests integration a span per API call. The API call carries the
+    # trace, so the Django side of it lands in the same trace.
+    import observability
+
+    observability.init("mcp")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(asctime)s %(name)s trace=%(trace_id)s %(message)s",
+    )
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(observability.TraceIdFilter())
     if _settings.transport == "sse":
         import uvicorn
 

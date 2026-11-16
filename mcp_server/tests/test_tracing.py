@@ -1,0 +1,84 @@
+"""The MCP server's traces and logs: a tool call is one trace, and the API
+calls it makes (in a worker thread) belong to it."""
+
+import logging
+import os
+
+import pytest
+import sentry_sdk
+
+os.environ.setdefault("VTODO_API_TOKEN", "test-token")
+
+from starlette.testclient import TestClient  # noqa: E402
+
+import observability  # noqa: E402
+from mcp_server import server  # noqa: E402
+from mcp_server.client import VtodoAPIError  # noqa: E402
+from observability.testing import MemoryTransport  # noqa: E402
+
+HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+    "Mcp-Protocol-Version": "2025-06-18",
+}
+
+
+@pytest.fixture
+def sent():
+    transport = MemoryTransport()
+    observability.init("mcp", dsn="https://key@errors.example.test/1", transport=transport)
+    yield transport
+    sentry_sdk.get_client().flush()
+    sentry_sdk.init()
+
+
+def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
+    seen = {}
+
+    def list_workspaces(self):
+        # What the outgoing API request would carry as its sentry-trace header.
+        seen["traceparent"] = sentry_sdk.get_traceparent()
+        return [{"id": 1, "name": "Personal"}]
+
+    monkeypatch.setattr(server.VtodoClient, "list_workspaces", list_workspaces)
+    monkeypatch.setattr(server.mcp, "_session_manager", None)
+    with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
+        r = http.post("/mcp", headers=HEADERS, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_workspaces", "arguments": {}},
+        })
+    assert r.status_code == 200
+    sentry_sdk.get_client().flush()
+
+    (txn,) = sent.items("transaction")
+    assert txn["tags"]["component"] == "mcp"
+    assert seen["traceparent"].split("-")[0] == txn["contexts"]["trace"]["trace_id"]
+    (tool,) = [s for s in txn["spans"] if s["op"] == "mcp.tool"]
+    assert tool["description"] == "list_workspaces"
+    # The API call happened inside the tool's span.
+    assert seen["traceparent"].split("-")[1] == tool["span_id"]
+
+
+def test_a_bug_in_a_tool_is_reported(monkeypatch, sent):
+    def broken(self):
+        raise RuntimeError("list_workspaces broke")
+
+    monkeypatch.setattr(server.VtodoClient, "list_workspaces", broken)
+    monkeypatch.setattr(server.mcp, "_session_manager", None)
+    with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
+        r = http.post("/mcp", headers=HEADERS, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_workspaces", "arguments": {}},
+        })
+    assert r.json()["result"]["isError"]
+    sentry_sdk.get_client().flush()
+    (event,) = [e for e in sent.items("event") if e.get("exception")]
+    assert event["exception"]["values"][-1]["value"] == "list_workspaces broke"
+
+
+@pytest.mark.parametrize(("status", "level"), [(401, logging.WARNING), (500, logging.WARNING), (404, logging.INFO)])
+def test_api_errors_returned_to_the_caller_are_logged(caplog, status, level):
+    caplog.set_level(logging.INFO, logger="vtodo.mcp")
+    assert server._err(VtodoAPIError(status, "nope")) == f"Error {status}: nope"
+    (record,) = [r for r in caplog.records if r.name == "vtodo.mcp"]
+    assert record.levelno == level
