@@ -694,6 +694,23 @@
     });
   }
 
+  // The create form in the panel, for the active workspace. My work leaves
+  // the panel naming whichever workspace its last task was in, so clear that
+  // first or the new task would land there.
+  function openNewTaskPanel() {
+    var content = document.getElementById("task-panel-content");
+    if (!content || !window.htmx) {
+      return;
+    }
+    delete content.dataset.workspaceId;
+    window.htmx.ajax("GET", "/board/tasks/panel/create/", {
+      target: "#task-panel-content",
+      swap: "innerHTML",
+    }).then(function () {
+      openTaskPanel();
+    });
+  }
+
   // The X-Workspace-Id header for requests made from the task panel, or none.
   function panelWorkspaceHeaders() {
     var content = document.getElementById("task-panel-content");
@@ -1218,6 +1235,7 @@
   });
 
   window.openTaskPanel = openTaskPanel;
+  window.openNewTaskPanel = openNewTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
   window.vtodoToggleTheme = vtodoToggleTheme;

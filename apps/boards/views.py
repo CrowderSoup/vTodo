@@ -762,6 +762,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             form_values={"due_date": request.GET.get("due_date", "").strip()},
             session=request.session,
         )
+        context["on_my_work"] = is_my_work_page(request)
         return render(request, "partials/task_panel_create.html", context)
 
     def post(self, request):
@@ -784,6 +785,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             request.POST.get("lane", "").strip(),
             form_values=form_values,
         )
+        context["on_my_work"] = is_my_work_page(request)
 
         if not form_values["title"]:
             context["form_error"] = "Add a title before creating the task."
@@ -826,6 +828,8 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             lifecycle.start(task)
             activity.record_created(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
 
+        if context["on_my_work"]:
+            return render_my_work_update(request, task)
         return _render_task_panel_with_list_update(request, request.user, task, board, request.session)
 
 
