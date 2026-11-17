@@ -22,7 +22,7 @@ def list_page(page, login, transactional_db):
         lifecycle.start(task)
     login(user)
     page.goto(reverse("list:list"))
-    page.wait_for_function("window.htmx !== undefined")
+    page.wait_for_function("() => window.htmx !== undefined")
     return page
 
 

@@ -1070,6 +1070,51 @@
     draggingCard = null;
   });
 
+  // What used to be inline handlers (onclick=, hx-on::), which the Content
+  // Security Policy no longer runs. Templates mark elements with data-*
+  // attributes instead, and these listeners act on them.
+  document.addEventListener("click", function (event) {
+    var target = event.target.closest("[data-close-panel], [data-new-task], [data-theme-choice], [data-confirm]");
+    if (!target) {
+      return;
+    }
+    if (target.hasAttribute("data-confirm")) {
+      if (!window.confirm(target.getAttribute("data-confirm"))) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    } else if (target.hasAttribute("data-close-panel")) {
+      closeTaskPanel();
+    } else if (target.hasAttribute("data-new-task")) {
+      openNewTaskPanel();
+    } else if (target.hasAttribute("data-theme-choice")) {
+      vtodoSetTheme(target.getAttribute("data-theme-choice"));
+    }
+  }, true);
+
+  document.addEventListener("change", function (event) {
+    var target = event.target;
+    if (target.matches("select[data-submit-on-change]") && target.form) {
+      target.form.submit();
+    } else if (target.matches("select[data-load-saved-view]") && target.value && window.htmx) {
+      window.htmx.ajax("POST", target.value, { target: "#task-list-content", swap: "innerHTML" });
+    }
+  });
+
+  document.addEventListener("htmx:afterRequest", function (event) {
+    var elt = event.detail && event.detail.elt;
+    if (!elt || !elt.closest) {
+      return;
+    }
+    if (elt.closest("[data-opens-panel]")) {
+      openTaskPanel();
+    } else if (elt.closest("[data-closes-panel]")) {
+      closeTaskPanel();
+    } else if (elt.matches("form[data-reset-after]")) {
+      elt.reset();
+    }
+  });
+
   document.addEventListener("htmx:configRequest", function (event) {
     var csrfToken = getCsrfToken();
     if (csrfToken) {

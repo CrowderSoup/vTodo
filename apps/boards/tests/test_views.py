@@ -653,7 +653,7 @@ def test_task_detail_for_incomplete_task_shows_complete_edit_and_delete(logged_i
     assert 'title="Delete task"' in content
     assert f'hx-get="{reverse("boards:task-panel-edit", kwargs={"pk": task.pk})}"' in content
     assert 'hx-target="#task-panel-content"' in content
-    assert 'hx-on::after-request="openTaskPanel()"' in content
+    assert "data-opens-panel" in content
     assert content.index('title="Mark complete"') < content.index('title="Edit task"')
     assert content.index('title="Edit task"') < content.index('title="Delete task"')
 

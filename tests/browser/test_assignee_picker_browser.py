@@ -16,7 +16,7 @@ def panel(page, login, transactional_db):
     task = Task.objects.create(user=user, title="Ship it", status="todo")
     login(user)
     page.goto(reverse("boards:board"))
-    page.wait_for_function("window.htmx !== undefined")
+    page.wait_for_function("() => window.htmx !== undefined")
     page.locator("article.task-card .task-title-btn", has_text="Ship it").click()
     page.get_by_role("button", name="Edit task").click()
     picker = page.locator("#task-panel-assignee-field")
