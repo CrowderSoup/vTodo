@@ -18,7 +18,7 @@ def board_page(page, login, transactional_db):
 
     def open_board():
         page.goto(reverse("boards:board"))
-        page.wait_for_function("window.htmx !== undefined")
+        page.wait_for_function("() => window.htmx !== undefined")
         return page
 
     open_board.user = user
@@ -83,8 +83,8 @@ def test_search_keeps_typing_focus_and_cursor_through_refresh(board_page):
     page.keyboard.press("ArrowLeft")
     held[0].continue_()
 
-    page.wait_for_function("window.searchAfterFirstSwap")
-    assert page.evaluate("window.searchAfterFirstSwap") == {
+    page.wait_for_function("() => window.searchAfterFirstSwap")
+    assert page.evaluate("() => window.searchAfterFirstSwap") == {
         "focused": True, "value": "relese", "start": 4, "end": 4,
     }
 

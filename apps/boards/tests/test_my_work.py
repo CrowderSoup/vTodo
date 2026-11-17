@@ -226,7 +226,7 @@ def test_a_new_task_from_my_work_lands_on_my_work(client, setup):
     _login(client, avery, setup["personal"])
 
     page = client.get(reverse("my_work:home")).content.decode()
-    assert "openNewTaskPanel()" in page
+    assert "data-new-task" in page
 
     form = client.get(reverse("boards:task-panel-create"), **FROM_MY_WORK).content.decode()
     assert "New task in Personal" in form
@@ -253,6 +253,6 @@ def test_my_work_hides_new_task_without_write_access(client, setup):
     viewer = User.objects.create_user(username="viewer", display_name="Viewer")
     Membership.objects.create(workspace=family, user=viewer, role=Membership.ROLE_VIEWER)
     _login(client, viewer, family)
-    assert "openNewTaskPanel()" not in client.get(reverse("my_work:home")).content.decode()
+    assert "data-new-task" not in client.get(reverse("my_work:home")).content.decode()
     _login(client, aaron, family)
-    assert "openNewTaskPanel()" in client.get(reverse("my_work:home")).content.decode()
+    assert "data-new-task" in client.get(reverse("my_work:home")).content.decode()

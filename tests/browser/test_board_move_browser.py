@@ -17,7 +17,7 @@ def board_page(page, login, transactional_db):
 
     def open_board():
         page.goto(reverse("boards:board"))
-        page.wait_for_function("window.htmx !== undefined")
+        page.wait_for_function("() => window.htmx !== undefined")
         return page
 
     open_board.user = user

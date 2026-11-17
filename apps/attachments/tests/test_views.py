@@ -223,7 +223,7 @@ def test_files_section_hidden_when_attachments_are_off(db, owner, settings):
 
 
 def test_csp_allows_puts_to_the_bucket(settings):
-    connect = settings.CONTENT_SECURITY_POLICY["DIRECTIVES"]["connect-src"]
+    connect = settings.SECURE_CSP["connect-src"]
     assert "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com" in connect
 
 

@@ -23,7 +23,13 @@ def fake(monkeypatch):
 
 
 @pytest.fixture
-def board(page, login, transactional_db, fake):
+def board(page, login, transactional_db, fake, settings):
+    # The fake bucket is another origin, as vUpload's is: let the browser
+    # PUT to it, as the real policy lets it PUT to VUPLOAD_UPLOAD_ORIGIN.
+    settings.SECURE_CSP = {
+        **settings.SECURE_CSP,
+        "connect-src": [*settings.SECURE_CSP["connect-src"], "https://bucket.test"],
+    }
     user = User.objects.create_user()
     task = Task.objects.create(user=user, title="Receipts", status="todo")
     lifecycle.start(task)
@@ -43,7 +49,7 @@ def board(page, login, transactional_db, fake):
     # Registered after the conftest's catch-all, so it wins for the bucket.
     page.context.route("https://bucket.test/**", bucket)
     page.goto(reverse("boards:board"))
-    page.wait_for_function("window.htmx !== undefined")
+    page.wait_for_function("() => window.htmx !== undefined")
     page.get_by_role("button", name="Receipts").click()
     expect(page.locator("#task-attachments")).to_be_visible()
     return page, task, puts

@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import environ
+from django.utils.csp import CSP
 
 from apps.accounts.oidc import DEFAULT_NAME, DEFAULT_PROVIDER_ID, oidc_provider_settings
 
@@ -177,6 +178,7 @@ VTODO_MCP_RESOURCE_URL = env("VTODO_MCP_PUBLIC_URL", default="")
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -388,18 +390,25 @@ VUPLOAD_UPLOAD_ORIGIN = env(
     "VUPLOAD_UPLOAD_ORIGIN", default="https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
 )
 
-# Content Security Policy (Django 6.0 built-in)
-# See: https://docs.djangoproject.com/en/6.0/ref/middleware/#content-security-policy
-CONTENT_SECURITY_POLICY = {
-    "DIRECTIVES": {
-        "default-src": ["'self'"],
-        "script-src": ["'self'", "https://unpkg.com", "'unsafe-inline'"],
-        "style-src": ["'self'", "https://unpkg.com", "'unsafe-inline'"],
-        "img-src": ["'self'", "data:", "https:"],
-        # The browser PUTs attachments straight to vUpload's bucket.
-        "connect-src": ["'self'", VUPLOAD_UPLOAD_ORIGIN],
-        "font-src": ["'self'", "https://unpkg.com"],
-    }
+# Content Security Policy (Django 6.0 built-in, ContentSecurityPolicyMiddleware).
+# Every script and stylesheet is vTodo's own (static/vendor/ holds htmx,
+# EasyMDE and oat), and no template has inline script or on*= handlers, so
+# scripts are 'self' only: injected markup can't run code. Styles still allow
+# inline style="" (templates set a few colours that way, and EasyMDE sets
+# styles as it draws). No form-action: sign-in and the MCP OAuth consent page
+# redirect to Google, the OpenID Connect provider, and the client.
+SECURE_CSP = {
+    "default-src": [CSP.SELF],
+    "script-src": [CSP.SELF],
+    "style-src": [CSP.SELF, CSP.UNSAFE_INLINE],
+    # Avatars from Google, and attachment previews from vUpload's bucket.
+    "img-src": [CSP.SELF, "data:", "blob:", "https:"],
+    # The browser PUTs attachments straight to vUpload's bucket.
+    "connect-src": [CSP.SELF, VUPLOAD_UPLOAD_ORIGIN],
+    "font-src": [CSP.SELF],
+    "object-src": [CSP.NONE],
+    "base-uri": [CSP.SELF],
+    "frame-ancestors": [CSP.NONE],
 }
 
 if DEBUG:
