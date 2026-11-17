@@ -25,6 +25,12 @@
     throw err;
   }
 
+  // X-Workspace-Id when the panel shows a task from another workspace
+  // (opened from My work). See openTaskInPanel in app.js.
+  function panelHeaders() {
+    return window.vtodoPanelWorkspaceHeaders ? window.vtodoPanelWorkspaceHeaders() : {};
+  }
+
   // Steps 1 and 2. Resolves to the vUpload file id.
   function uploadOne(startUrl, file) {
     if (file.size > MAX_BYTES) {
@@ -33,7 +39,7 @@
     return fetch(startUrl, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
+      headers: Object.assign({ "Content-Type": "application/json", "X-CSRFToken": csrfToken() }, panelHeaders()),
       body: JSON.stringify({ filename: file.name, content_type: file.type, size: file.size }),
     })
       .then(function (resp) {
@@ -129,7 +135,7 @@
           return fetch(finishUrl, {
             method: "POST",
             credentials: "same-origin",
-            headers: { "X-CSRFToken": csrfToken(), "HX-Request": "true" },
+            headers: Object.assign({ "X-CSRFToken": csrfToken(), "HX-Request": "true" }, panelHeaders()),
             body: form,
           }).then(function (resp) {
             return resp.text().then(function (html) {

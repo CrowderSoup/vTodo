@@ -14,9 +14,9 @@ from django.views import View
 from apps.attachments import services
 from apps.attachments.models import Attachment
 from apps.attachments.selectors import task_attachments
-from apps.tasks.models import TaskActivity
+from apps.tasks.models import Task, TaskActivity
 from apps.tasks.selectors import get_task_or_404
-from apps.workspaces.access import bind_request_workspace, ensure_can_write
+from apps.workspaces.access import bind_request_workspace, ensure_can_write, memberships_for
 
 
 def _membership(request):
@@ -90,10 +90,15 @@ class AttachmentFinishView(LoginRequiredMixin, View):
 
 
 class AttachmentDownloadView(LoginRequiredMixin, View):
-    """Anyone who can see the task can download. ?inline=1 shows an image."""
+    """Anyone who can see the task can download. ?inline=1 shows an image.
+
+    Any workspace you're in counts, not only the active one: My work opens
+    tasks from every workspace in its panel, and a link or <img> can't send
+    X-Workspace-Id the way the panel's other requests do."""
 
     def get(self, request, pk, attachment_pk):
-        task = get_task_or_404(request.user, pk)
+        workspace_ids = [m.workspace_id for m in memberships_for(request.user)]
+        task = get_object_or_404(Task, pk=pk, workspace_id__in=workspace_ids)
         attachment = get_object_or_404(Attachment, pk=attachment_pk, task=task)
         try:
             url = services.download_url(attachment, inline=request.GET.get("inline") == "1")

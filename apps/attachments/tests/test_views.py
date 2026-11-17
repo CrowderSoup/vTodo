@@ -124,6 +124,21 @@ def test_viewers_download_but_cant_upload_or_delete(fake_vupload, owner, shared)
     assert reverse("attachments:delete", args=[task.pk, a.pk]) not in panel
 
 
+def test_files_open_from_any_workspace_youre_in(fake_vupload, owner, shared):
+    """My work opens a task from another workspace in its panel. Its file
+    links and thumbnails are plain GETs with no X-Workspace-Id, so they work
+    whichever workspace is active, for members only."""
+    task = Task.objects.create(user=owner, workspace=shared, title="Shared")
+    upload(client_for(owner, shared), fake_vupload, task)
+    a = Attachment.objects.get()
+    url = reverse("attachments:download", args=[task.pk, a.pk])
+
+    elsewhere = client_for(owner)  # active workspace: their personal one
+    assert elsewhere.get(url + "?inline=1").status_code == 302
+    assert elsewhere.session.get(SESSION_KEY) != shared.pk
+    assert client_for(User.objects.create_user()).get(url).status_code == 404
+
+
 def test_outsiders_get_404(fake_vupload, owner):
     task = Task.objects.create(user=owner, title="Mine")
     upload(client_for(owner), fake_vupload, task)

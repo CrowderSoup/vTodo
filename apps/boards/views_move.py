@@ -17,6 +17,7 @@ from apps.workspaces.access import ensure_can_write
 
 from .views import _board_from_post
 from .views_list import render_list_body
+from .views_my_work import is_my_work_page, render_my_work_update
 
 
 def _toast(response, message):
@@ -58,6 +59,10 @@ class TaskWorkspaceView(LoginRequiredMixin, View):
         except MoveError as err:
             return HttpResponse(err.message, status=err.status)
         message = _moved_message(1, target, project, here)
+        # My work lists every workspace, so the task stays on the page either
+        # way: keep its panel open, and redraw the list for its new place.
+        if is_my_work_page(request):
+            return _toast(render_my_work_update(request, task), message)
         if target.pk == here:
             response = render(request, "partials/task_panel_content.html", _task_panel_context(request.user, task))
             return _toast(response, message)
