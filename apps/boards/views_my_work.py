@@ -129,6 +129,8 @@ class MyWorkCompleteView(LoginRequiredMixin, View):
         if not membership.can_write():
             return HttpResponse(status=403)
         move_task(request.user, task, "done", source=source_for_request(request))
-        response = HttpResponse("")
+        # The row goes (its swap target gets no main content), and the list and
+        # counts are redrawn out of band so an emptied group disappears too.
+        response = render_my_work_update(request)
         response["HX-Trigger"] = json.dumps({"vtodoToast": f"Done: {task.title}"})
         return response
