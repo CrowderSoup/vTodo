@@ -611,13 +611,20 @@
     }
   }
 
-  function syncThemeLabel() {
-    var label = document.getElementById("theme-label");
-    if (!label) {
-      return;
+  // The theme switch in the user menu: Auto (follow the device), Light, Dark.
+  function themeChoice() {
+    try {
+      return localStorage.getItem("vtodo-theme") || "system";
+    } catch (e) {
+      return "system";
     }
-    var isDark = document.documentElement.getAttribute("data-theme") === "dark";
-    label.textContent = isDark ? "Light" : "Dark";
+  }
+
+  function syncThemeSwitch() {
+    var choice = themeChoice();
+    document.querySelectorAll("[data-theme-choice]").forEach(function (button) {
+      button.setAttribute("aria-pressed", button.dataset.themeChoice === choice ? "true" : "false");
+    });
   }
 
   function closeOpenDisclosures(exception) {
@@ -651,13 +658,18 @@
     destroyEditors();
   }
 
-  function vtodoToggleTheme() {
-    var html = document.documentElement;
-    var isDark = html.getAttribute("data-theme") === "dark";
-    var nextTheme = isDark ? "light" : "dark";
-    html.setAttribute("data-theme", nextTheme);
-    localStorage.setItem("vtodo-theme", nextTheme);
-    syncThemeLabel();
+  function vtodoSetTheme(choice) {
+    try {
+      if (choice === "light" || choice === "dark") {
+        localStorage.setItem("vtodo-theme", choice);
+      } else {
+        localStorage.removeItem("vtodo-theme");
+      }
+    } catch (e) {}
+    if (window.vtodoApplyTheme) {
+      window.vtodoApplyTheme();
+    }
+    syncThemeSwitch();
   }
 
   // ?task=12 opens that task's panel: how a link from another page (a task
@@ -778,7 +790,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    syncThemeLabel();
+    syncThemeSwitch();
     openTaskFromUrl();
     initProjectGroups();
     initAssigneePickers(document);
@@ -1220,5 +1232,5 @@
   window.openTaskPanel = openTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
-  window.vtodoToggleTheme = vtodoToggleTheme;
+  window.vtodoSetTheme = vtodoSetTheme;
 })();
