@@ -145,19 +145,62 @@
     }
   }
 
+  // The editor toolbar: vJournal's buttons and icons, not EasyMDE's Font
+  // Awesome set (which it would fetch from a CDN).
+  function editorButton(name, action, icon, title) {
+    return {
+      name: name,
+      action: action,
+      title: title,
+      icon: '<svg class="i" aria-hidden="true"><use href="#i-' + icon + '"/></svg>',
+    };
+  }
+
+  function insertCheckbox(editor) {
+    var cm = editor.codemirror;
+    var line = cm.getCursor().line;
+    var text = cm.getLine(line);
+    if (/^\s*[-*] \[[ xX]\] /.test(text)) {
+      return;
+    }
+    var bullet = text.match(/^(\s*)[-*] /);
+    if (bullet) {
+      cm.replaceRange(bullet[0] + "[ ] ", { line: line, ch: 0 }, { line: line, ch: bullet[0].length });
+    } else {
+      cm.replaceRange("- [ ] ", { line: line, ch: 0 });
+    }
+    cm.focus();
+  }
+
+  function editorOptions(element, minHeight) {
+    var EasyMDE = window.EasyMDE;
+    return {
+      element: element,
+      spellChecker: false,
+      status: false,
+      autoDownloadFontAwesome: false,
+      minHeight: minHeight,
+      toolbar: [
+        editorButton("bold", EasyMDE.toggleBold, "bold", "Bold"),
+        editorButton("italic", EasyMDE.toggleItalic, "italic", "Italic"),
+        editorButton("heading", EasyMDE.toggleHeadingSmaller, "heading", "Heading"),
+        "|",
+        editorButton("unordered-list", EasyMDE.toggleUnorderedList, "bullets", "Bulleted list"),
+        editorButton("checkbox", insertCheckbox, "checkbox", "Checkbox"),
+        "|",
+        editorButton("link", EasyMDE.drawLink, "link", "Link"),
+        editorButton("code", EasyMDE.toggleCodeBlock, "code", "Code"),
+      ],
+    };
+  }
+
   function initTaskEditors() {
     var notesTextarea = document.getElementById("task-notes-editor");
     if (notesTextarea && window.EasyMDE) {
       if (notesEditor) {
         notesEditor.toTextArea();
       }
-      notesEditor = new window.EasyMDE({
-        element: notesTextarea,
-        spellChecker: false,
-        status: false,
-        autoDownloadFontAwesome: true,
-        minHeight: "180px",
-      });
+      notesEditor = new window.EasyMDE(editorOptions(notesTextarea, "180px"));
       notesEditor.codemirror.on("change", function () {
         notesTextarea.value = notesEditor.value();
       });
@@ -169,13 +212,7 @@
       if (commentEditor) {
         commentEditor.toTextArea();
       }
-      commentEditor = new window.EasyMDE({
-        element: commentTextarea,
-        spellChecker: false,
-        status: false,
-        autoDownloadFontAwesome: true,
-        minHeight: "100px",
-      });
+      commentEditor = new window.EasyMDE(editorOptions(commentTextarea, "100px"));
       commentEditor.codemirror.on("change", function () {
         commentTextarea.value = commentEditor.value();
       });
@@ -611,13 +648,20 @@
     }
   }
 
-  function syncThemeLabel() {
-    var label = document.getElementById("theme-label");
-    if (!label) {
-      return;
+  // The theme switch in the user menu: Auto (follow the device), Light, Dark.
+  function themeChoice() {
+    try {
+      return localStorage.getItem("vtodo-theme") || "system";
+    } catch (e) {
+      return "system";
     }
-    var isDark = document.documentElement.getAttribute("data-theme") === "dark";
-    label.textContent = isDark ? "Light" : "Dark";
+  }
+
+  function syncThemeSwitch() {
+    var choice = themeChoice();
+    document.querySelectorAll("[data-theme-choice]").forEach(function (button) {
+      button.setAttribute("aria-pressed", button.dataset.themeChoice === choice ? "true" : "false");
+    });
   }
 
   function closeOpenDisclosures(exception) {
@@ -651,13 +695,18 @@
     destroyEditors();
   }
 
-  function vtodoToggleTheme() {
-    var html = document.documentElement;
-    var isDark = html.getAttribute("data-theme") === "dark";
-    var nextTheme = isDark ? "light" : "dark";
-    html.setAttribute("data-theme", nextTheme);
-    localStorage.setItem("vtodo-theme", nextTheme);
-    syncThemeLabel();
+  function vtodoSetTheme(choice) {
+    try {
+      if (choice === "light" || choice === "dark") {
+        localStorage.setItem("vtodo-theme", choice);
+      } else {
+        localStorage.removeItem("vtodo-theme");
+      }
+    } catch (e) {}
+    if (window.vtodoApplyTheme) {
+      window.vtodoApplyTheme();
+    }
+    syncThemeSwitch();
   }
 
   // ?task=12 opens that task's panel: how a link from another page (a task
@@ -795,7 +844,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
-    syncThemeLabel();
+    syncThemeSwitch();
     openTaskFromUrl();
     initProjectGroups();
     initAssigneePickers(document);
@@ -1238,5 +1287,5 @@
   window.openNewTaskPanel = openNewTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
-  window.vtodoToggleTheme = vtodoToggleTheme;
+  window.vtodoSetTheme = vtodoSetTheme;
 })();

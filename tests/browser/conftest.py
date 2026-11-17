@@ -6,11 +6,11 @@ test sandbox, so a missing browser fails loudly instead of passing quietly).
 Run only these with `pytest -m browser`, or leave them out with
 `pytest -m "not browser"`.
 
-The page loads htmx from unpkg, but tests must run with no network. The
-browser context serves htmx from a copy in vendor/ and aborts every other
-request that isn't to the live server (stylesheets, EasyMDE). Static files
-come straight from the source tree, so a stale `collectstatic` output in
-staticfiles/ can't shadow them.
+Tests must run with no network. The page's scripts and stylesheets (htmx,
+EasyMDE, oat) are all in static/vendor/, and the browser context aborts any
+request that isn't to the live server. Static files come straight from the
+source tree, so a stale `collectstatic` output in staticfiles/ can't shadow
+them.
 
 Playwright's sync API runs an event loop on this thread for as long as it is
 started. pytest-playwright keeps that going until the end of the session, and
@@ -31,8 +31,6 @@ from django.test import Client
 # share connections, so this is safe here.
 os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
 
-HTMX_URL = "https://unpkg.com/htmx.org@2.0.4"
-HTMX_PATH = Path(__file__).parent / "vendor" / "htmx-2.0.4.min.js"
 
 
 def _chromium_installed():
@@ -81,8 +79,6 @@ def _route(route, live_server):
             route.fulfill(status=404)
     elif url.startswith(live_server.url):
         route.continue_()
-    elif url.startswith(HTMX_URL):
-        route.fulfill(path=HTMX_PATH, content_type="application/javascript")
     else:
         route.abort()
 
