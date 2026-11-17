@@ -216,3 +216,43 @@ def test_moving_a_task_from_my_work_keeps_its_panel_open(client, setup):
     assert 'id="my-work-list" hx-swap-oob="innerHTML"' in body and "Chores" in body
     task.refresh_from_db()
     assert task.workspace_id == setup["chores"].pk
+
+
+@pytest.mark.django_db
+def test_a_new_task_from_my_work_lands_on_my_work(client, setup):
+    """My work has its own New task button. The task goes in the active
+    workspace and the answer is My work's list, not a board's lanes."""
+    avery = setup["avery"]
+    _login(client, avery, setup["personal"])
+
+    page = client.get(reverse("my_work:home")).content.decode()
+    assert "openNewTaskPanel()" in page
+
+    form = client.get(reverse("boards:task-panel-create"), **FROM_MY_WORK).content.decode()
+    assert "New task in Personal" in form
+
+    created = client.post(
+        reverse("boards:task-panel-create"),
+        {"title": "Buy stamps", "due_date": timezone.localdate().isoformat()},
+        **FROM_MY_WORK,
+    )
+    assert created.status_code == 200, created.content
+    body = created.content.decode()
+    task = Task.objects.get(title="Buy stamps")
+    assert task.workspace_id == setup["personal"].pk
+    assert 'id="my-work-list" hx-swap-oob="innerHTML"' in body and "Buy stamps" in body
+    assert "1 due today" in body
+    assert "task-panel-header" in body  # the new task, open in the panel
+    assert "lane" not in body.split('id="my-work-list"')[0]
+
+
+@pytest.mark.django_db
+def test_my_work_hides_new_task_without_write_access(client, setup):
+    aaron = setup["aaron"]
+    family = setup["family"]
+    viewer = User.objects.create_user(username="viewer", display_name="Viewer")
+    Membership.objects.create(workspace=family, user=viewer, role=Membership.ROLE_VIEWER)
+    _login(client, viewer, family)
+    assert "openNewTaskPanel()" not in client.get(reverse("my_work:home")).content.decode()
+    _login(client, aaron, family)
+    assert "openNewTaskPanel()" in client.get(reverse("my_work:home")).content.decode()
