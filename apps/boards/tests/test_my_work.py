@@ -95,6 +95,11 @@ def test_my_work_is_home_and_completes_across_workspaces(client, setup):
 
     assert response.status_code == 200
     assert json.loads(response["HX-Trigger"])["vtodoToast"] == "Done: Take out bins"
+    body = response.content.decode()
+    # The list and counts are redrawn so an emptied group (here, Today) goes away.
+    assert 'id="my-work-list" hx-swap-oob="innerHTML"' in body
+    assert 'id="my-work-kicker" hx-swap-oob="innerHTML"' in body
+    assert "Take out bins" not in body and "due today" not in body
     elsewhere.refresh_from_db()
     assert elsewhere.status == "done" and elsewhere.completed_at is not None
 
