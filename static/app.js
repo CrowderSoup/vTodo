@@ -145,19 +145,62 @@
     }
   }
 
+  // The editor toolbar: vJournal's buttons and icons, not EasyMDE's Font
+  // Awesome set (which it would fetch from a CDN).
+  function editorButton(name, action, icon, title) {
+    return {
+      name: name,
+      action: action,
+      title: title,
+      icon: '<svg class="i" aria-hidden="true"><use href="#i-' + icon + '"/></svg>',
+    };
+  }
+
+  function insertCheckbox(editor) {
+    var cm = editor.codemirror;
+    var line = cm.getCursor().line;
+    var text = cm.getLine(line);
+    if (/^\s*[-*] \[[ xX]\] /.test(text)) {
+      return;
+    }
+    var bullet = text.match(/^(\s*)[-*] /);
+    if (bullet) {
+      cm.replaceRange(bullet[0] + "[ ] ", { line: line, ch: 0 }, { line: line, ch: bullet[0].length });
+    } else {
+      cm.replaceRange("- [ ] ", { line: line, ch: 0 });
+    }
+    cm.focus();
+  }
+
+  function editorOptions(element, minHeight) {
+    var EasyMDE = window.EasyMDE;
+    return {
+      element: element,
+      spellChecker: false,
+      status: false,
+      autoDownloadFontAwesome: false,
+      minHeight: minHeight,
+      toolbar: [
+        editorButton("bold", EasyMDE.toggleBold, "bold", "Bold"),
+        editorButton("italic", EasyMDE.toggleItalic, "italic", "Italic"),
+        editorButton("heading", EasyMDE.toggleHeadingSmaller, "heading", "Heading"),
+        "|",
+        editorButton("unordered-list", EasyMDE.toggleUnorderedList, "bullets", "Bulleted list"),
+        editorButton("checkbox", insertCheckbox, "checkbox", "Checkbox"),
+        "|",
+        editorButton("link", EasyMDE.drawLink, "link", "Link"),
+        editorButton("code", EasyMDE.toggleCodeBlock, "code", "Code"),
+      ],
+    };
+  }
+
   function initTaskEditors() {
     var notesTextarea = document.getElementById("task-notes-editor");
     if (notesTextarea && window.EasyMDE) {
       if (notesEditor) {
         notesEditor.toTextArea();
       }
-      notesEditor = new window.EasyMDE({
-        element: notesTextarea,
-        spellChecker: false,
-        status: false,
-        autoDownloadFontAwesome: true,
-        minHeight: "180px",
-      });
+      notesEditor = new window.EasyMDE(editorOptions(notesTextarea, "180px"));
       notesEditor.codemirror.on("change", function () {
         notesTextarea.value = notesEditor.value();
       });
@@ -169,13 +212,7 @@
       if (commentEditor) {
         commentEditor.toTextArea();
       }
-      commentEditor = new window.EasyMDE({
-        element: commentTextarea,
-        spellChecker: false,
-        status: false,
-        autoDownloadFontAwesome: true,
-        minHeight: "100px",
-      });
+      commentEditor = new window.EasyMDE(editorOptions(commentTextarea, "100px"));
       commentEditor.codemirror.on("change", function () {
         commentTextarea.value = commentEditor.value();
       });
