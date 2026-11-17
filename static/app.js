@@ -660,8 +660,9 @@
     syncThemeLabel();
   }
 
-  // ?task=12 opens that task's panel: how My work links to a task in its
-  // workspace. The parameter is dropped so a reload doesn't reopen it.
+  // ?task=12 opens that task's panel: how a link from another page (a task
+  // moved to another workspace, say) opens it in its project. The parameter
+  // is dropped so a reload doesn't reopen it.
   function openTaskFromUrl() {
     var params = new URLSearchParams(window.location.search);
     var taskId = params.get("task");
@@ -671,13 +672,67 @@
     params.delete("task");
     var rest = params.toString();
     window.history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : ""));
+    openTaskInPanel(taskId, null);
+  }
+
+  // Open a task in the panel. `workspaceId` is for a task outside the active
+  // workspace (My work lists every one): the panel's requests then name that
+  // workspace in X-Workspace-Id, and the active workspace stays as it is.
+  function openTaskInPanel(taskId, workspaceId) {
+    var content = document.getElementById("task-panel-content");
+    if (workspaceId) {
+      content.dataset.workspaceId = workspaceId;
+    } else {
+      delete content.dataset.workspaceId;
+    }
     window.htmx.ajax("GET", "/board/tasks/" + taskId + "/panel/", {
       target: "#task-panel-content",
       swap: "innerHTML",
+      headers: panelWorkspaceHeaders(),
     }).then(function () {
       openTaskPanel();
     });
   }
+
+  // The X-Workspace-Id header for requests made from the task panel, or none.
+  function panelWorkspaceHeaders() {
+    var content = document.getElementById("task-panel-content");
+    var id = content && content.dataset.workspaceId;
+    return id ? { "X-Workspace-Id": id } : {};
+  }
+
+  // A link marked data-panel-task opens that task in the panel, right here
+  // (data-panel-workspace names its workspace). It stays a real link, so a
+  // ctrl/cmd/middle click still opens the task's project in a new tab.
+  document.addEventListener("click", function (event) {
+    var link = event.target.closest("a[data-panel-task]");
+    if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    if (!window.htmx || !document.getElementById("task-panel-content")) {
+      return;
+    }
+    event.preventDefault();
+    openTaskInPanel(link.getAttribute("data-panel-task"), link.getAttribute("data-panel-workspace"));
+  });
+
+  // My work's list is redrawn after a change in the task panel. Keep the
+  // "Later" group open if it was.
+  var myWorkLaterOpen = false;
+  document.addEventListener("htmx:oobBeforeSwap", function (event) {
+    if (event.detail.target && event.detail.target.id === "my-work-list") {
+      var later = event.detail.target.querySelector("details.my-work-later");
+      myWorkLaterOpen = !!(later && later.open);
+    }
+  });
+  document.addEventListener("htmx:oobAfterSwap", function (event) {
+    if (event.detail.target && event.detail.target.id === "my-work-list" && myWorkLaterOpen) {
+      var later = event.detail.target.querySelector("details.my-work-later");
+      if (later) {
+        later.open = true;
+      }
+    }
+  });
 
   // The sidebar's workspace groups remember being collapsed, per browser.
   var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
@@ -955,6 +1010,11 @@
       event.detail.headers["X-CSRFToken"] = csrfToken;
     }
 
+    var panel = document.getElementById("task-panel-content");
+    if (panel && event.detail.elt && panel.contains(event.detail.elt)) {
+      Object.assign(event.detail.headers, panelWorkspaceHeaders());
+    }
+
     syncEditorValue(event, notesEditor, "task-notes-editor", "notes");
     syncEditorValue(event, commentEditor, "task-comment-editor", "body");
     flushTagInputFields(event);
@@ -1158,6 +1218,7 @@
   });
 
   window.openTaskPanel = openTaskPanel;
+  window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
   window.vtodoToggleTheme = vtodoToggleTheme;
 })();

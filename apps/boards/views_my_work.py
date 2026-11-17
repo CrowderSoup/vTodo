@@ -8,10 +8,12 @@ you're the only one in its workspace. Done and archived tasks stay out.
 
 import json
 from datetime import time, timedelta
+from urllib.parse import urlparse
 
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views import View
 
@@ -78,22 +80,42 @@ def group_my_work(tasks, today):
     ]
 
 
+def my_work_context(user):
+    today = timezone.localdate()
+    tasks = my_work_tasks(user)
+    return {
+        "groups": group_my_work(tasks, today),
+        "today": today,
+        "on_my_work": True,
+        "task_count": len(tasks),
+        "overdue_count": sum(1 for t in tasks if t.due_date and t.due_date < today),
+        "today_count": sum(1 for t in tasks if t.due_date == today),
+    }
+
+
+def is_my_work_page(request):
+    """Whether the htmx request came from My work, where a task opens in the
+    panel without leaving the page. Changes made in that panel (save, move,
+    complete, delete) answer with My work's list, not a board's lanes."""
+    path = urlparse(request.headers.get("HX-Current-URL", "")).path
+    return path == reverse("my_work:home")
+
+
+def render_my_work_update(request, task=None):
+    """The answer to a change made from My work's task panel: the list and
+    its counts out of band, plus the panel again when there's a task to show."""
+    context = my_work_context(request.user)
+    if task is None:
+        return render(request, "my_work/_update.html", context)
+    from .views import _task_panel_context
+
+    context.update(_task_panel_context(request.user, task))
+    return render(request, "my_work/_panel_update.html", context)
+
+
 class MyWorkView(LoginRequiredMixin, View):
     def get(self, request):
-        today = timezone.localdate()
-        tasks = my_work_tasks(request.user)
-        return render(
-            request,
-            "my_work/my_work.html",
-            {
-                "groups": group_my_work(tasks, today),
-                "today": today,
-                "on_my_work": True,
-                "task_count": len(tasks),
-                "overdue_count": sum(1 for t in tasks if t.due_date and t.due_date < today),
-                "today_count": sum(1 for t in tasks if t.due_date == today),
-            },
-        )
+        return render(request, "my_work/my_work.html", my_work_context(request.user))
 
 
 class MyWorkCompleteView(LoginRequiredMixin, View):

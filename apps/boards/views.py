@@ -46,6 +46,7 @@ from .filtering import (
 )
 from .models import Board, SavedFilter
 from .selectors import resolve_board, user_can_access_board
+from .views_my_work import is_my_work_page, render_my_work_update
 
 TASK_CHECKBOX_PATTERN = re.compile(r"<(?P<tag>li|p)>\[(?P<state>[xX ])\]\s*(?P<body>.*?)</(?P=tag)>", re.DOTALL)
 
@@ -635,6 +636,12 @@ class TaskMoveView(LoginRequiredMixin, View):
         new_status = request.POST.get("new_status", "")
         board = _board_for_task(task)
         panel_target = request.headers.get("HX-Target") == "task-panel-content"
+        if is_my_work_page(request):
+            try:
+                move_task(request.user, task, new_status)
+            except InvalidStatusError:
+                return HttpResponse(status=422)
+            return render_my_work_update(request, task if panel_target else None)
         if _is_list_page(request):
             try:
                 move_task(request.user, task, new_status)
@@ -681,6 +688,11 @@ class TaskDeleteView(LoginRequiredMixin, View):
         ensure_can_write(request)
         task = get_task_or_404(request.user, pk)
         board = _board_for_task(task)
+        if is_my_work_page(request):
+            with transaction.atomic():
+                activity.record_deleted(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
+                task.delete()
+            return render_my_work_update(request)
         if _is_list_page(request):
             with transaction.atomic():
                 activity.record_deleted(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
@@ -869,9 +881,10 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             update_fields.append("project")
 
         board = _board_for_task(task)
+        on_my_work = is_my_work_page(request)
         is_calendar, _, _ = _calendar_params_from_request(request)
         before_ids = set()
-        if not is_calendar and not _is_list_page(request):
+        if not on_my_work and not is_calendar and not _is_list_page(request):
             before = _build_board_context(request.user, board, request.session)
             before_ids = _lane_dom_ids_containing(before["lanes"], [task.pk])
 
@@ -891,6 +904,8 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             task.save(update_fields=update_fields)
             activity.record_changes(task, before, actor=request.user, source=TaskActivity.SOURCE_WEB)
 
+        if on_my_work:
+            return render_my_work_update(request, task)
         if _is_list_page(request):
             return _render_list_update(request, board, task)
         context = _task_panel_context(request.user, task)

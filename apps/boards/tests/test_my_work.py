@@ -89,7 +89,7 @@ def test_my_work_is_home_and_completes_across_workspaces(client, setup):
     assert client.get(reverse("home"))["Location"] == reverse("my_work:home")
     page = client.get(reverse("my_work:home")).content.decode()
     assert "Take out bins" in page and "Chores" in page
-    assert f'href="{reverse("workspaces:inbox", args=[setup["chores"].pk])}?task={elsewhere.pk}"' in page
+    assert f'href="{reverse("workspaces:inbox", args=[setup["chores"].pk])}?task={elsewhere.pk}" data-panel-task="{elsewhere.pk}" data-panel-workspace="{setup["chores"].pk}"' in page
 
     response = client.post(reverse("my_work:complete", args=[elsewhere.pk]), HTTP_HX_REQUEST="true")
 
@@ -147,3 +147,72 @@ def test_the_sidebar_lists_each_workspace_with_its_inbox(client, setup):
     assert "project-group-link is-active" in page
     assert '<h1 class="page-heading">Chores</h1>' in page
     assert "New shared workspace" in page
+
+
+FROM_MY_WORK = {"HTTP_HX_REQUEST": "true", "HTTP_HX_CURRENT_URL": "http://testserver/my-work/"}
+
+
+def _in(workspace):
+    """What the panel sends for a task opened from My work."""
+    return {**FROM_MY_WORK, "HTTP_X_WORKSPACE_ID": str(workspace.pk)}
+
+
+@pytest.mark.django_db
+def test_the_panel_on_my_work_redraws_my_work(client, setup):
+    """A task opened from My work stays on My work: what's done in its panel
+    answers with My work's list, from any workspace, not a board's lanes."""
+    avery = setup["avery"]
+    task = Task.objects.create(user=avery, workspace=setup["chores"], title="Sweep porch")
+    other = Task.objects.create(user=avery, workspace=setup["personal"], title="Call the vet")
+    _login(client, avery, setup["personal"])
+
+    # Opened from My work, a task from another workspace shows in the panel
+    # without making that workspace the active one.
+    assert client.get(reverse("boards:task-panel", args=[task.pk]), **FROM_MY_WORK).status_code == 404
+    panel = client.get(reverse("boards:task-panel", args=[task.pk]), **_in(setup["chores"]))
+    assert panel.status_code == 200 and "Sweep porch" in panel.content.decode()
+    assert client.session[SESSION_KEY] == setup["personal"].pk
+
+    saved = client.post(
+        reverse("boards:task-panel-update", args=[task.pk]),
+        {"title": "Sweep the porch", "notes": "", "tags": "", "due_date": timezone.localdate().isoformat()},
+        HTTP_HX_TARGET="task-panel-content",
+        **_in(setup["chores"]),
+    ).content.decode()
+    assert 'id="my-work-list" hx-swap-oob="innerHTML"' in saved
+    assert 'id="my-work-kicker" hx-swap-oob="innerHTML"' in saved
+    assert "1 due today" in saved
+    assert "Sweep the porch" in saved and "Call the vet" in saved
+    assert "task-panel-header" in saved  # the panel, redrawn
+    assert "lane" not in saved.split('id="my-work-list"')[0]
+
+    completed = client.post(
+        reverse("boards:task-move", args=[task.pk]), {"new_status": "done"}, **_in(setup["chores"])
+    ).content.decode()
+    assert "task-panel-header" not in completed  # the panel closes itself
+    assert "Sweep the porch" not in completed and "Call the vet" in completed
+
+    deleted = client.post(reverse("boards:task-delete", args=[other.pk]), **_in(setup["personal"])).content.decode()
+    assert not Task.objects.filter(pk=other.pk).exists()
+    assert "Nothing on your plate" in deleted
+
+
+@pytest.mark.django_db
+def test_moving_a_task_from_my_work_keeps_its_panel_open(client, setup):
+    avery = setup["avery"]
+    task = Task.objects.create(user=avery, workspace=setup["personal"], title="Fix the gate")
+    _login(client, avery, setup["personal"])
+
+    response = client.post(
+        reverse("boards:task-workspace", args=[task.pk]),
+        {"destination": str(setup["chores"].pk)},
+        HTTP_HX_TARGET="task-panel-content",
+        **_in(setup["personal"]),
+    )
+
+    assert response.status_code == 200, response.content
+    body = response.content.decode()
+    assert "Moved to" not in body and "task-panel-header" in body
+    assert 'id="my-work-list" hx-swap-oob="innerHTML"' in body and "Chores" in body
+    task.refresh_from_db()
+    assert task.workspace_id == setup["chores"].pk
