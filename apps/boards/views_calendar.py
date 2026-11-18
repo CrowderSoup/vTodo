@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views import View
 
@@ -76,9 +77,9 @@ def _parse_scope(scope, writable_ids, member_ids):
     return workspace_id, None
 
 
-def calendar_tasks(user, scope="", everyone=False):
-    """Open tasks for the calendar, each with its workspace and whether you
-    can change it (task.can_write)."""
+def calendar_queryset(user, scope="", everyone=False):
+    """Open tasks for the calendar, as a queryset, and the workspaces you can
+    change."""
     memberships = memberships_for(user)
     member_ids = [m.workspace_id for m in memberships]
     writable = {m.workspace_id for m in memberships if m.can_write()}
@@ -91,10 +92,34 @@ def calendar_tasks(user, scope="", everyone=False):
         tasks = tasks.filter(project_id=project)
     if not everyone:
         tasks = tasks.filter(mine_q(user, ids))
-    tasks = list(set_attachment_counts(tasks.select_related("workspace", "project", "assignee")))
+    return tasks.select_related("workspace", "project", "assignee"), writable
+
+
+def calendar_tasks(user, scope="", everyone=False, start=None, end=None):
+    """The open tasks due between start and end (the month's grid), each with
+    whether you can change it (task.can_write)."""
+    tasks, writable = calendar_queryset(user, scope, everyone)
+    tasks = list(set_attachment_counts(tasks.filter(due_date__range=(start, end))))
     for task in tasks:
         task.can_write = task.workspace_id in writable
     return tasks
+
+
+def undated_page(user, scope, everyone, page):
+    """One page of the tasks with no due date, by workspace then board order:
+    (tasks, whether there's another page)."""
+    from django.db.models.functions import Lower
+
+    from .views_my_work import LAZY_PAGE
+
+    tasks, writable = calendar_queryset(user, scope, everyone)
+    begin = (page - 1) * LAZY_PAGE
+    rows = list(
+        tasks.filter(due_date__isnull=True).order_by(Lower("workspace__name"), "order", "pk")[begin : begin + LAZY_PAGE + 1]
+    )
+    for task in rows:
+        task.can_write = task.workspace_id in writable
+    return rows[:LAZY_PAGE], len(rows) > LAZY_PAGE
 
 
 def scope_options(user):
@@ -129,15 +154,14 @@ def build_calendar_context(user, query):
     weeks = cal.monthdatescalendar(year, month)
     grid_start, grid_end = weeks[0][0], weeks[-1][-1]
 
-    all_tasks = calendar_tasks(user, scope, everyone)
+    dated = calendar_tasks(user, scope, everyone, grid_start, grid_end)
     statuses, done_slug, active_slug = _status_context_for(user)
-    for task in all_tasks:
+    for task in dated:
         task.done_slug, task.active_slug = done_slug, active_slug
 
     by_date = {}
-    for task in all_tasks:
-        if task.due_date and grid_start <= task.due_date <= grid_end:
-            by_date.setdefault(task.due_date, []).append(task)
+    for task in dated:
+        by_date.setdefault(task.due_date, []).append(task)
 
     def _sort_key(t):
         # date-only ("all-day") tasks first, then chronological by due_time
@@ -160,10 +184,9 @@ def build_calendar_context(user, query):
             })
         weeks_ctx.append(cells)
 
-    undated = sorted(
-        (t for t in all_tasks if not t.due_date),
-        key=lambda t: (t.workspace.name.lower(), t.order, t.created_at),
-    )
+    # No due date is counted here; its tasks come when it's opened.
+    undated_count = calendar_queryset(user, scope, everyone)[0].filter(due_date__isnull=True).count()
+    filters = {key: value for key, value in (("scope", scope), ("everyone", "1" if everyone else "")) if value}
 
     def link(**changes):
         state = {"year": year, "month": month, "scope": scope, "everyone": "1" if everyone else ""}
@@ -177,7 +200,8 @@ def build_calendar_context(user, query):
         "month": month,
         "month_label": date(year, month, 1).strftime("%B %Y"),
         "weeks": weeks_ctx,
-        "undated_tasks": undated,
+        "undated_count": undated_count,
+        "undated_url": reverse("calendar:undated") + ("?" + urlencode(filters) if filters else ""),
         "statuses": statuses,
         "done_slug": done_slug,
         "active_slug": active_slug,
@@ -203,8 +227,6 @@ def render_calendar_update(request, template="calendar/_calendar_body.html", ext
 
 def is_calendar_page(request):
     """Whether an htmx request came from the calendar page."""
-    from django.urls import reverse
-
     path = urlparse(request.headers.get("HX-Current-URL", "")).path
     return path == reverse("calendar:calendar")
 
@@ -214,6 +236,20 @@ class CalendarView(LoginRequiredMixin, View):
         context = build_calendar_context(request.user, calendar_query(request))
         context["on_calendar"] = True
         return render(request, "calendar/calendar.html", context)
+
+
+class UndatedView(LoginRequiredMixin, View):
+    """A page of No due date, when it's opened, with the calendar's filters."""
+
+    def get(self, request):
+        from .views_my_work import page_number, render_lazy_page
+
+        scope, everyone = request.GET.get("scope", ""), request.GET.get("everyone") == "1"
+        page = page_number(request)
+        rows, more = undated_page(request.user, scope, everyone, page)
+        query = {key: value for key, value in (("scope", scope), ("everyone", "1" if everyone else "")) if value}
+        next_url = reverse("calendar:undated") + "?" + urlencode({**query, "page": page + 1})
+        return render_lazy_page(request, rows, more, next_url, draggable=True)
 
 
 class TaskRescheduleView(LoginRequiredMixin, View):

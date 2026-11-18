@@ -786,23 +786,55 @@
     openTaskInPanel(link.getAttribute("data-panel-task"), link.getAttribute("data-panel-workspace"));
   });
 
-  // My work's list is redrawn after a change in the task panel. Keep the
-  // "Later" group open if it was.
-  var myWorkLaterOpen = false;
-  document.addEventListener("htmx:oobBeforeSwap", function (event) {
-    if (event.detail.target && event.detail.target.id === "my-work-list") {
-      var later = event.detail.target.querySelector("details.my-work-later");
-      myWorkLaterOpen = !!(later && later.open);
+  // A group that's only counted until it's opened (partials/_lazy_group.html:
+  // My work's Later, the calendar's No due date). Opening it fetches the
+  // first page; its Show more row fetches the next.
+  function loadLazyGroup(group) {
+    if (!group.open || group.dataset.lazyLoaded || !window.htmx) {
+      return;
     }
-  });
-  document.addEventListener("htmx:oobAfterSwap", function (event) {
-    if (event.detail.target && event.detail.target.id === "my-work-list" && myWorkLaterOpen) {
-      var later = event.detail.target.querySelector("details.my-work-later");
-      if (later) {
-        later.open = true;
+    group.dataset.lazyLoaded = "1";
+    window.htmx.ajax("GET", group.dataset.lazyUrl, {
+      target: group.querySelector("[data-lazy-rows]"),
+      swap: "innerHTML",
+    });
+  }
+  document.addEventListener("toggle", function (event) {
+    if (event.target.matches && event.target.matches("details[data-lazy-group]")) {
+      loadLazyGroup(event.target);
+    }
+  }, true);
+
+  // A change made in the task panel redraws the page's list. A lazy group
+  // that was open opens again (and fetches again: its count may have changed).
+  var openLazyGroups = [];
+  function rememberLazyGroups(event) {
+    var target = event.detail.target;
+    if (!target || !target.querySelectorAll) {
+      return;
+    }
+    openLazyGroups = Array.from(target.querySelectorAll("details[data-lazy-group][open]")).map(function (group) {
+      return group.dataset.lazyGroup;
+    });
+  }
+  function reopenLazyGroups(event) {
+    var target = event.detail.target;
+    if (!target || !target.querySelectorAll || !openLazyGroups.length) {
+      return;
+    }
+    openLazyGroups.forEach(function (key) {
+      var group = target.querySelector('details[data-lazy-group="' + key + '"]');
+      if (group) {
+        group.open = true;
+        loadLazyGroup(group);
       }
-    }
-  });
+    });
+    openLazyGroups = [];
+  }
+  document.addEventListener("htmx:beforeSwap", rememberLazyGroups);
+  document.addEventListener("htmx:oobBeforeSwap", rememberLazyGroups);
+  document.addEventListener("htmx:afterSwap", reopenLazyGroups);
+  document.addEventListener("htmx:oobAfterSwap", reopenLazyGroups);
 
   // The sidebar's workspace groups remember being collapsed, per browser.
   var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
@@ -963,7 +995,8 @@
   });
 
   document.addEventListener("dragstart", function (event) {
-    var card = event.target.closest(".task-card[draggable]");
+    // A card, or a My work row in the calendar's No due date.
+    var card = event.target.closest(".task-card[draggable], .task-row[draggable]");
     if (!card) {
       return;
     }
@@ -977,7 +1010,7 @@
   });
 
   document.addEventListener("dragend", function (event) {
-    var draggedCard = event.target.closest(".task-card[draggable]");
+    var draggedCard = event.target.closest(".task-card[draggable], .task-row[draggable]");
     if (draggedCard) {
       draggedCard.classList.remove("dragging");
     }

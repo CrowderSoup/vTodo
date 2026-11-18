@@ -24,7 +24,7 @@ def test_calendar_view_200s_with_expected_context_keys(logged_in_client):
     response = client.get(reverse("calendar:calendar"))
     assert response.status_code == 200
     for key in (
-        "weeks", "undated_tasks", "month_label", "year", "month",
+        "weeks", "undated_count", "undated_url", "month_label", "year", "month",
         "prev_link", "today_link", "next_link", "scope", "everyone", "scope_groups",
     ):
         assert key in response.context, f"missing context key: {key}"
@@ -104,16 +104,17 @@ def test_task_on_adjacent_month_day_appears_in_its_visible_cell(logged_in_client
 
 
 @pytest.mark.django_db
-def test_undated_task_appears_only_in_undated_tasks(logged_in_client):
+def test_undated_tasks_are_counted_then_fetched_when_opened(logged_in_client):
     client, user = logged_in_client
     today = timezone.localdate()
     Task.objects.create(user=user, title="No date", status="todo")
     dated = Task.objects.create(user=user, title="Has date", status="todo", due_date=today)
 
     response = client.get(reverse("calendar:calendar"))
-    undated_titles = [t.title for t in response.context["undated_tasks"]]
-    assert "No date" in undated_titles
-    assert "Has date" not in undated_titles
+    assert response.context["undated_count"] == 1
+    assert "No date" not in response.content.decode()  # only counted
+    undated = client.get(response.context["undated_url"]).content.decode()
+    assert "No date" in undated and "Has date" not in undated
 
     all_cell_tasks = [t for week in response.context["weeks"] for cell in week for t in cell["tasks"]]
     assert dated in all_cell_tasks
@@ -352,11 +353,11 @@ def test_task_panel_create_post_from_board_returns_board_oob(logged_in_client):
 @pytest.mark.django_db
 def test_task_panel_update_from_calendar_oob_uses_compact_card(logged_in_client):
     client, user = logged_in_client
-    task = Task.objects.create(user=user, title="Editable", status="todo")
+    task = Task.objects.create(user=user, title="Editable", status="todo", due_date=timezone.localdate())
 
     response = client.post(
         reverse("boards:task-panel-update", args=[task.pk]),
-        {"title": "Editable", "notes": "", "due_date": "", "tags": "",
+        {"title": "Editable", "notes": "", "due_date": timezone.localdate().isoformat(), "tags": "",
          "recurrence_days": "", "recurrence_from": "completion"},
         HTTP_HX_CURRENT_URL=_calendar_current_url(),
     )
@@ -530,3 +531,28 @@ def test_a_new_task_from_a_day_shows_its_date_in_the_panel(client, two_workspace
     assert "Nov 25, 2026" in body
     assert 'data-panel-task="' in body.split('id="task-list-content"')[1]  # the calendar, redrawn
     assert Task.objects.get(title="Pick up the turkey").workspace_id == two_workspaces["personal"].pk
+
+
+@pytest.mark.django_db
+def test_no_due_date_follows_the_calendars_filters_and_pages(client, two_workspaces):
+    from apps.boards.views_my_work import LAZY_PAGE
+
+    me, avery, family = two_workspaces["me"], two_workspaces["avery"], two_workspaces["family"]
+    Task.objects.create(user=me, workspace=two_workspaces["personal"], title="My undated")
+    Task.objects.create(user=avery, workspace=family, title="Avery undated")
+    for i in range(LAZY_PAGE):
+        Task.objects.create(user=me, workspace=family, title=f"Family undated {i:02d}")
+    client.force_login(me)
+
+    mine = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6})
+    assert mine.context["undated_count"] == LAZY_PAGE + 1  # not Avery's
+    everyone = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6, "everyone": "1", "scope": f"ws:{family.pk}"})
+    assert everyone.context["undated_count"] == LAZY_PAGE + 1  # Family only, Avery's too
+    url = everyone.context["undated_url"]
+    assert f"scope=ws%3A{family.pk}" in url and "everyone=1" in url
+    first = client.get(url).content.decode()
+    assert "My undated" not in first and first.count('class="task-row"') == LAZY_PAGE
+    assert 'draggable="true"' in first  # rows drag onto a day
+    assert "page=2" in first and "everyone=1" in first
+    second = client.get(url + "&page=2").content.decode()
+    assert second.count('class="task-row"') == 1
