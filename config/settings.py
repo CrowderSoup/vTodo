@@ -208,6 +208,7 @@ TEMPLATES = [
                 "django.contrib.messages.context_processors.messages",
                 "apps.siteadmin.context_processors.admin_status",
                 "apps.workspaces.context_processors.workspace_nav",
+                "apps.workspaces.context_processors.vsuite_apps",
             ],
         },
     },
@@ -292,6 +293,10 @@ CELERY_BEAT_SCHEDULE = {
 # http://vupload:8080 on the droplet's Docker network. Either one empty turns
 # attachments off.
 VUPLOAD_URL = env("VUPLOAD_URL", default="")
+
+# The vSuite app switcher by the logo: vTodo's siblings, by their address.
+# Empty leaves an app out of the menu.
+VJOURNAL_URL = env("VJOURNAL_URL", default="https://vjournal.crowdersoup.com/").rstrip("/") + "/"
 VUPLOAD_APP_KEY = env("VUPLOAD_APP_KEY", default="")
 
 # Email
