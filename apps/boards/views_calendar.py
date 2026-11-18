@@ -169,6 +169,14 @@ def build_calendar_context(user, query):
             return (0, "", t.title)
         return (1, t.due_time, t.title)
 
+    # On a phone the month is a list (the agenda): this month's days that
+    # have tasks, every task, in the same order as their cells.
+    agenda = [
+        {"date": day, "is_today": day == today, "tasks": sorted(by_date[day], key=_sort_key)}
+        for day in sorted(by_date)
+        if day.month == month
+    ]
+
     weeks_ctx = []
     for week in weeks:
         cells = []
@@ -200,6 +208,7 @@ def build_calendar_context(user, query):
         "month": month,
         "month_label": date(year, month, 1).strftime("%B %Y"),
         "weeks": weeks_ctx,
+        "agenda": agenda,
         "undated_count": undated_count,
         "undated_url": reverse("calendar:undated") + ("?" + urlencode(filters) if filters else ""),
         "statuses": statuses,

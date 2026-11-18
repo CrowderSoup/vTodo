@@ -556,3 +556,29 @@ def test_no_due_date_follows_the_calendars_filters_and_pages(client, two_workspa
     assert "page=2" in first and "everyone=1" in first
     second = client.get(url + "&page=2").content.decode()
     assert second.count('class="task-row"') == 1
+
+
+@pytest.mark.django_db
+def test_a_phone_gets_the_month_as_a_list(client, two_workspaces):
+    """The agenda: this month's days that have tasks, every task (not just
+    the three a cell shows), in day order, with the calendar's filters."""
+    me = two_workspaces["me"]
+    personal = two_workspaces["personal"]
+    for i in range(4):
+        Task.objects.create(user=me, workspace=personal, title=f"Busy {i}", due_date=date(2026, 6, 12))
+    Task.objects.create(user=me, workspace=personal, title="Next month", due_date=date(2026, 7, 1))
+    client.force_login(me)
+
+    response = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6})
+    agenda = response.context["agenda"]
+    assert [day["date"] for day in agenda] == [date(2026, 6, 10), date(2026, 6, 12)]
+    assert [t.title for t in agenda[1]["tasks"]] == ["Busy 0", "Busy 1", "Busy 2", "Busy 3"]
+    assert "Next month" not in [t.title for day in agenda for t in day["tasks"]]  # in the grid's last row, not this month
+    page = response.content.decode()
+    assert 'class="calendar-agenda"' in page and "Fri, Jun 12" in page
+
+    everyone = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6, "everyone": "1"})
+    assert "Avery's thing" in [t.title for day in everyone.context["agenda"] for t in day["tasks"]]
+
+    empty = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 1}).content.decode()
+    assert "Nothing due in January 2026." in empty
