@@ -43,6 +43,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -55,6 +57,9 @@ import com.crowdersoup.vtodo.today.ProjectScope
 import com.crowdersoup.vtodo.today.projectById
 import com.crowdersoup.vtodo.today.workspaceOf
 import com.crowdersoup.vtodo.today.matching
+import com.crowdersoup.vtodo.today.MyWorkGroup
+import com.crowdersoup.vtodo.today.OpenTask
+import com.crowdersoup.vtodo.today.myWorkGroups
 import com.crowdersoup.vtodo.today.recurrenceLabel
 import com.crowdersoup.vtodo.today.statusColorArgb
 import com.crowdersoup.vtodo.today.taskNumber
@@ -82,13 +87,19 @@ private data class RowTask(
     val assigneeName: String,
 )
 
-private data class RowGroup(val key: String, val label: String, val dot: Color?, val tasks: List<RowTask>)
+private data class RowGroup(
+    val key: String,
+    val label: String,
+    val dot: Color?,
+    val tasks: List<RowTask>,
+    // Later: a count until it's tapped open.
+    val collapsible: Boolean = false,
+)
 
 @Composable
 fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     val today = LocalDate.now()
     val query = state.query
-    val todayShown = remember(state.today, query) { state.today.matching(query) }
     val openShown = remember(state.open, query) { state.open.matching(query) }
     // A project archived or deleted on the website, or a workspace you left:
     // go back to everything instead of an empty list under a stale name.
@@ -109,33 +120,40 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
         }
     }
 
-    val overdueLabel = stringResource(R.string.overdue)
-    val todayLabel = stringResource(R.string.today)
-    val groups = remember(state.section, todayShown, openShown, today, overdueLabel, todayLabel) {
+    val labels = mapOf(
+        MyWorkGroup.Overdue to stringResource(R.string.overdue),
+        MyWorkGroup.Today to stringResource(R.string.today),
+        MyWorkGroup.Upcoming to stringResource(R.string.next_7_days),
+        MyWorkGroup.Doing to stringResource(R.string.in_progress),
+        MyWorkGroup.Later to stringResource(R.string.later),
+    )
+    val colors = Vtodo.colors
+    val dots = mapOf(
+        MyWorkGroup.Overdue to MaterialTheme.colorScheme.error,
+        MyWorkGroup.Today to colors.marigold,
+        MyWorkGroup.Upcoming to MaterialTheme.colorScheme.primary,
+        MyWorkGroup.Doing to colors.copper,
+        MyWorkGroup.Later to colors.inkSubtle,
+    )
+    fun OpenTask.toRow() = RowTask(
+        id, title, dueDate, dueTime, statusName, statusColor,
+        tags, recurrenceDays, workspaceId, workspaceName,
+        projectId, projectName, projectColor, isMine, assigneeName,
+    )
+    val groups = remember(state.section, openShown, today, labels, dots) {
         when (state.section) {
-            Section.Today -> {
-                val rows = todayShown.map {
-                    RowTask(
-                        it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
-                        it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
-                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
-                    )
-                }
-                listOfNotNull(
-                    rows.filter { it.dueDate != null && it.dueDate < today }
-                        .takeIf { it.isNotEmpty() }?.let { RowGroup("overdue", overdueLabel, null, it) },
-                    rows.filter { it.dueDate == null || it.dueDate >= today }
-                        .takeIf { it.isNotEmpty() }?.let { RowGroup("today", todayLabel, null, it) },
+            // My work: the website's groups, from the open tasks you're looking at.
+            Section.MyWork -> myWorkGroups(openShown, today).map { (group, tasks) ->
+                RowGroup(
+                    key = group.name.lowercase(),
+                    label = labels.getValue(group),
+                    dot = dots.getValue(group),
+                    tasks = tasks.map { it.toRow() },
+                    collapsible = group == MyWorkGroup.Later,
                 )
             }
             Section.Open -> openShown
-                .map {
-                    RowTask(
-                        it.id, it.title, it.dueDate, it.dueTime, it.statusName, it.statusColor,
-                        it.tags, it.recurrenceDays, it.workspaceId, it.workspaceName,
-                        it.projectId, it.projectName, it.projectColor, it.isMine, it.assigneeName,
-                    )
-                }
+                .map { it.toRow() }
                 .groupBy { it.statusName }
                 .map { (name, tasks) ->
                     RowGroup(
@@ -147,6 +165,17 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                 }
         }
     }
+    // Later starts closed, as on the website; Browse opens the project sheet.
+    var laterOpen by rememberSaveable { mutableStateOf(false) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    val searchFocus = remember { FocusRequester() }
+    var focusSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(focusSearch) {
+        if (focusSearch) {
+            runCatching { searchFocus.requestFocus() }
+            focusSearch = false
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -154,8 +183,10 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            item(key = "head") { ListHeader(state, viewModel, today) }
-            item(key = "search") { SearchField(text = query.text, onChange = viewModel::search) }
+            item(key = "head") { ListHeader(state, viewModel, today, picking = picking, onPicking = { picking = it }) }
+            item(key = "search") {
+                SearchField(text = query.text, onChange = viewModel::search, modifier = Modifier.focusRequester(searchFocus))
+            }
             if (query.filters.isNotEmpty()) {
                 item(key = "filters") { ActiveFilters(query, viewModel) }
             }
@@ -172,7 +203,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             if (groups.isEmpty()) {
                 item(key = "empty") {
                     EmptyState(
-                        stringResource(if (state.section == Section.Today) R.string.nothing_due else R.string.nothing_open),
+                        stringResource(if (state.section == Section.MyWork) R.string.nothing_on_your_plate else R.string.nothing_open),
                         query,
                         viewModel,
                     )
@@ -181,8 +212,18 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             groups.forEach { group ->
                 item(key = group.key) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SectionLabel(group.label, dot = group.dot, count = group.tasks.size)
-                        RowCard {
+                        val open = !group.collapsible || laterOpen
+                        SectionLabel(
+                            group.label,
+                            dot = group.dot,
+                            count = group.tasks.size,
+                            modifier = if (group.collapsible) {
+                                Modifier.clip(RoundedCornerShape(10.dp)).clickable { laterOpen = !laterOpen }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        if (open) RowCard {
                             group.tasks.forEachIndexed { index, task ->
                                 if (index > 0) RowDivider()
                                 CheckRow(
@@ -202,15 +243,22 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             }
         }
 
+        // The vSuite phone bar: My work · + · Search · Browse (Calendar's place
+        // waits for a calendar on Android).
         PillBar(
             left = listOf(
-                PillItem(sectionLabel(R.string.today, todayShown.size, query), VIcons.Sun, state.section == Section.Today) {
-                    viewModel.showSection(Section.Today)
+                PillItem(stringResource(R.string.my_work), VIcons.Sun, state.section == Section.MyWork) {
+                    viewModel.showSection(Section.MyWork)
                 },
             ),
             right = listOf(
-                PillItem(sectionLabel(R.string.open_tasks, openShown.size, query), VIcons.List, state.section == Section.Open) {
+                PillItem(stringResource(R.string.search), VIcons.Search, state.section == Section.Open && query.isActive) {
                     viewModel.showSection(Section.Open)
+                    focusSearch = true
+                },
+                PillItem(stringResource(R.string.browse), VIcons.Grid, state.section == Section.Open && !query.isActive) {
+                    viewModel.showSection(Section.Open)
+                    picking = true
                 },
             ),
             newLabel = stringResource(R.string.add_task),
@@ -224,7 +272,13 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
 }
 
 @Composable
-private fun ListHeader(state: AppUiState, viewModel: AppViewModel, today: LocalDate) {
+private fun ListHeader(
+    state: AppUiState,
+    viewModel: AppViewModel,
+    today: LocalDate,
+    picking: Boolean,
+    onPicking: (Boolean) -> Unit,
+) {
     var menu by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = Modifier
@@ -263,7 +317,7 @@ private fun ListHeader(state: AppUiState, viewModel: AppViewModel, today: LocalD
                 RoundButton(icon = VIcons.Refresh, description = stringResource(R.string.refresh), onClick = viewModel::refresh)
             }
         }
-        ScopeTitle(state, viewModel, today)
+        ScopeTitle(state, viewModel, today, picking, onPicking)
     }
 }
 
@@ -272,18 +326,23 @@ private fun ListHeader(state: AppUiState, viewModel: AppViewModel, today: LocalD
  * "Inbox" or a project. Tapping it picks another.
  */
 @Composable
-private fun ScopeTitle(state: AppUiState, viewModel: AppViewModel, today: LocalDate) {
-    var picking by rememberSaveable { mutableStateOf(false) }
+private fun ScopeTitle(
+    state: AppUiState,
+    viewModel: AppViewModel,
+    today: LocalDate,
+    picking: Boolean,
+    onPicking: (Boolean) -> Unit,
+) {
     val scope = state.query.scope
     val workspace = state.workspaces.workspaceOf(scope)
     val project = (scope as? ProjectScope.Project)?.let { state.workspaces.projectById(it.id) }
-    val section = stringResource(if (state.section == Section.Today) R.string.today else R.string.open_title)
+    val section = stringResource(if (state.section == Section.MyWork) R.string.my_work else R.string.open_title)
     val date = today.format(DateTimeFormatter.ofPattern("EEEE, MMM d", Locale.getDefault()))
     Column(modifier = Modifier.padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(12.dp))
-                .clickable(onClickLabel = stringResource(R.string.choose_project)) { picking = true },
+                .clickable(onClickLabel = stringResource(R.string.choose_project)) { onPicking(true) },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -315,10 +374,10 @@ private fun ScopeTitle(state: AppUiState, viewModel: AppViewModel, today: LocalD
             workspaces = state.workspaces,
             tasks = if (state.query.everyone) state.open else state.open.filter { it.isMine },
             onPick = {
-                picking = false
+                onPicking(false)
                 viewModel.showScope(it)
             },
-            onDismiss = { picking = false },
+            onDismiss = { onPicking(false) },
         )
     }
 }
@@ -346,20 +405,13 @@ private fun WhoseToggle(everyone: Boolean, onChange: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun sectionLabel(name: Int, count: Int, query: ListQuery): String {
-    val label = stringResource(name)
-    // Counts only help while searching: they say whether the other tab has matches.
-    return if (query.isActive) "$label · $count" else label
-}
-
-@Composable
-private fun SearchField(text: String, onChange: (String) -> Unit) {
+private fun SearchField(text: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
     val focus = LocalFocusManager.current
     val colors = Vtodo.colors
     OutlinedTextField(
         value = text,
         onValueChange = onChange,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         placeholder = { Text(stringResource(R.string.search_hint)) },
         leadingIcon = { Icon(VIcons.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
         singleLine = true,
