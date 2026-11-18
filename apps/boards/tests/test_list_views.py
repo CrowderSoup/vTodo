@@ -322,3 +322,121 @@ def test_viewers_see_the_list_without_controls(client):
 def test_list_requires_login(client):
     response = client.get(reverse("list:list"))
     assert response.status_code == 302
+
+
+# --- the toolbar and select mode ------------------------------------------------
+
+
+def _bulk(client, board, action, tasks, **fields):
+    import json
+
+    response = client.post(
+        reverse("list:bulk"),
+        {"board_id": board.pk, "action": action, "task_ids": [t.pk for t in tasks], **fields},
+        **FROM_LIST,
+    )
+    return response, json.loads(response.get("HX-Trigger") or "{}")
+
+
+@pytest.mark.django_db
+def test_the_toolbar_splits_filter_display_and_more(logged_in, user):
+    _done(user, "Finished")
+    html = logged_in.get(reverse("list:list")).content.decode()
+    bar = html[html.index('class="view-bar"'):html.index('class="filter-chips"')]
+    # List | Board, search, Filter, Display, ⋯, in that order.
+    order = ['class="view-tabs"', 'id="board-filter-q"', ">\n      Filter", "Display</span>", 'aria-label="More"']
+    assert [bar.index(part) for part in order] == sorted(bar.index(part) for part in order)
+    # Show done is a filter now; group and sort are Display.
+    assert bar.index("Show done") < bar.index("Display</span>")
+    assert bar.index('name="group"') > bar.index("Display</span>")
+    # ⋯ holds Select tasks and Archive done.
+    more = bar[bar.index('data-popover="more"'):]
+    assert "data-select-start" in more and "Archive done cards (1)" in more
+    # The rows' checkboxes and the actions are there for select mode.
+    assert 'form="bulk-form"' in html and 'id="bulk-form"' in html and "data-select-bar" in html
+
+
+@pytest.mark.django_db
+def test_active_filters_show_as_chips(logged_in, user, board):
+    _set_filter(logged_in, board, {"tags": ["home"], "exclude_tags": ["work"], "due": "today", "show_done": False})
+    html = logged_in.get(reverse("list:list")).content.decode()
+    chips = html[html.index('class="filter-chips"'):html.index('id="save-filter-modal"')]
+    assert 'data-filter-drop="tags" data-value="home"' in chips
+    assert 'data-filter-drop="exclude_tags" data-value="work"' in chips
+    assert 'data-filter-drop="due"' in chips and "Due today" in chips
+    assert 'data-filter-drop="show_done"' in chips and "Done hidden" in chips
+    assert "Clear filters" in chips
+    # The form still carries the tags, so a change elsewhere keeps them.
+    form = html[html.index('id="board-filter-form"'):]
+    form = form[:form.index("</form>")]
+    assert '<input type="checkbox" name="tags" value="home" checked hidden>' in form
+
+
+@pytest.mark.django_db
+def test_the_board_has_filter_and_more_but_no_display(logged_in, user):
+    _done(user, "Finished")
+    html = logged_in.get(reverse("boards:board")).content.decode()
+    bar = html[html.index('class="view-bar"'):html.index('class="filter-chips"')]
+    assert "Display</span>" not in bar and "data-select-start" not in bar
+    assert "Archive done cards (1)" in bar
+    assert f'aria-current="page" href="{reverse("boards:board")}"' in bar
+
+
+@pytest.mark.django_db
+def test_bulk_sets_a_due_date(logged_in, user, board):
+    picked = [_task(user, "One"), _task(user, "Two")]
+    keep = _task(user, "Keep")
+    response, trigger = _bulk(logged_in, board, "due", picked, due="tomorrow")
+    tomorrow = timezone.localdate() + timedelta(days=1)
+    assert response.status_code == 200
+    assert [Task.objects.get(pk=t.pk).due_date for t in picked] == [tomorrow, tomorrow]
+    assert Task.objects.get(pk=keep.pk).due_date is None
+    assert trigger["vtodoToast"] == f"Set 2 tasks due {tomorrow.strftime('%b')} {tomorrow.day}."
+    assert trigger["vtodoSelectDone"] is True
+
+
+@pytest.mark.django_db
+def test_bulk_picks_a_date_or_clears_it(logged_in, user, board):
+    task = _task(user, "One", due_date=timezone.localdate())
+    _bulk(logged_in, board, "due", [task], due="pick", due_date="2027-01-05")
+    assert str(Task.objects.get(pk=task.pk).due_date) == "2027-01-05"
+    _response, trigger = _bulk(logged_in, board, "due", [task], due="none")
+    assert Task.objects.get(pk=task.pk).due_date is None
+    assert trigger["vtodoToast"] == "Cleared the due date on 1 task."
+    # A bad date changes nothing and stays in select mode.
+    _response, trigger = _bulk(logged_in, board, "due", [task], due="pick", due_date="nope")
+    assert trigger == {"vtodoToast": "Pick a due date."}
+
+
+@pytest.mark.django_db
+def test_bulk_moves_to_a_status_and_completes(logged_in, user, board):
+    one, two = _task(user, "One"), _task(user, "Two")
+    _response, trigger = _bulk(logged_in, board, "status", [one, two], status="in_progress")
+    assert {Task.objects.get(pk=t.pk).status for t in (one, two)} == {"in_progress"}
+    assert trigger["vtodoToast"].startswith("Moved 2 tasks to ")
+
+    _response, trigger = _bulk(logged_in, board, "complete", [one])
+    one.refresh_from_db()
+    assert one.status == "done" and one.completed_at is not None
+    assert trigger["vtodoToast"] == "Completed 1 task."
+
+    _response, trigger = _bulk(logged_in, board, "status", [two], status="nonsense")
+    assert trigger == {"vtodoToast": "Pick a status."}
+
+
+@pytest.mark.django_db
+def test_bulk_only_touches_this_lists_tasks(logged_in, user, board):
+    """A task id from another workspace (or someone else's) is ignored."""
+    other = User.objects.create_user()
+    theirs = Task.objects.create(user=other, title="Theirs", status="todo")
+    response, trigger = _bulk(logged_in, board, "complete", [theirs])
+    theirs.refresh_from_db()
+    assert theirs.completed_at is None
+    assert trigger == {"vtodoToast": "None of those tasks are here any more."}
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_bulk_needs_an_action(logged_in, user, board):
+    response, _trigger = _bulk(logged_in, board, "explode", [_task(user, "One")])
+    assert response.status_code == 422

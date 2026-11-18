@@ -35,16 +35,16 @@ def test_sidebar_becomes_the_browse_sheet_on_narrow_screens():
     assert "transform: translateY(104%);" in css
     assert "html.sidebar-open .sidebar {\n    transform: none;" in css
     assert ".sidebar-scrim,\n.bottombar,\n.sheet-handle {\n  display: none;\n}" in css
-    assert "  html.sidebar-open .bottombar,\n  body.panel-open .bottombar {\n    display: none;" in css
+    assert "  html.sidebar-open .bottombar,\n  body.panel-open .bottombar,\n  html.is-selecting body.page-list .bottombar {\n    display: none;" in css
 
 
 def test_page_tools_space_their_buttons():
-    """Search, Filters and Archive done cards sit side by side in the page
-    header; without a gap they butt right up against each other."""
+    """List | Board, search, Filter, Display and ⋯ sit side by side in the
+    view bar; without a gap they butt right up against each other."""
     css = CSS_PATH.read_text()
 
     assert (
-        ".page-tools {\n"
+        ".view-bar {\n"
         "  display: flex;\n"
         "  flex-wrap: wrap;\n"
         "  align-items: center;\n"
