@@ -323,6 +323,8 @@ def test_the_app_switcher_goes_to_vjournal(client, setup, settings):
     switcher = page.split('class="user-menu app-switcher"')[1].split("</div>\n        </div>")[0]
     assert 'href="https://vjournal.example.test/"' in switcher and ">vJournal<" in switcher
     assert 'aria-current="true"' in switcher  # vTodo, where you are
+    # The other app opens in a new tab, so you keep your place here.
+    assert 'href="https://vjournal.example.test/" target="_blank" rel="noopener"' in switcher
     # Without an address there's nowhere to switch to, so no switcher.
     settings.VJOURNAL_URL = "/"
     assert "app-switcher" not in client.get(reverse("my_work:home")).content.decode()
