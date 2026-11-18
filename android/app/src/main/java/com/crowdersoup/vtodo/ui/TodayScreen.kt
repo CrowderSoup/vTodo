@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -170,8 +172,11 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     var picking by rememberSaveable { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
     var focusSearch by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
     LaunchedEffect(focusSearch) {
         if (focusSearch) {
+            // The box is near the top of the list: bring it back into view first.
+            listState.animateScrollToItem(0)
             runCatching { searchFocus.requestFocus() }
             focusSearch = false
         }
@@ -179,11 +184,21 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            item(key = "head") { ListHeader(state, viewModel, today, picking = picking, onPicking = { picking = it }) }
+            item(key = "head") {
+                ListHeader(
+                    state,
+                    viewModel,
+                    today,
+                    picking = picking,
+                    onPicking = { picking = it },
+                    onSearch = { focusSearch = true },
+                )
+            }
             item(key = "search") {
                 SearchField(text = query.text, onChange = viewModel::search, modifier = Modifier.focusRequester(searchFocus))
             }
@@ -243,8 +258,8 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             }
         }
 
-        // The vSuite phone bar: My work · + · Search · Browse (Calendar's place
-        // waits for a calendar on Android).
+        // The vSuite phone bar, balanced: My work · + · Browse. Search is a
+        // round button at the top, beside refresh, next to the box it focuses.
         PillBar(
             left = listOf(
                 PillItem(stringResource(R.string.my_work), VIcons.Sun, state.section == Section.MyWork) {
@@ -252,11 +267,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                 },
             ),
             right = listOf(
-                PillItem(stringResource(R.string.search), VIcons.Search, state.section == Section.Open && query.isActive) {
-                    viewModel.showSection(Section.Open)
-                    focusSearch = true
-                },
-                PillItem(stringResource(R.string.browse), VIcons.Grid, state.section == Section.Open && !query.isActive) {
+                PillItem(stringResource(R.string.browse), VIcons.Grid, state.section == Section.Open) {
                     viewModel.showSection(Section.Open)
                     picking = true
                 },
@@ -278,6 +289,7 @@ private fun ListHeader(
     today: LocalDate,
     picking: Boolean,
     onPicking: (Boolean) -> Unit,
+    onSearch: () -> Unit,
 ) {
     var menu by rememberSaveable { mutableStateOf(false) }
     Column(
@@ -309,6 +321,8 @@ private fun ListHeader(
                 }
             }
             Spacer(Modifier.weight(1f))
+            RoundButton(icon = VIcons.Search, description = stringResource(R.string.search), onClick = onSearch)
+            Spacer(Modifier.width(10.dp))
             if (state.refreshing) {
                 Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
