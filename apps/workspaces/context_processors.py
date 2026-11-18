@@ -97,3 +97,16 @@ def _projects_nav(request, user, active):
         "current_project": current_project,
         "active_projects": projects.get(active.pk, []),
     }
+
+
+def vsuite_apps(request):
+    """The app switcher by the logo: vTodo, and vJournal when it has an
+    address (VJOURNAL_URL). vHub joins when there is one."""
+    from django.conf import settings
+
+    if not getattr(getattr(request, "user", None), "is_authenticated", False):
+        return {}
+    apps = [{"name": "vTodo", "url": "/", "current": True}]
+    if settings.VJOURNAL_URL.strip("/"):
+        apps.append({"name": "vJournal", "url": settings.VJOURNAL_URL, "current": False})
+    return {"vsuite_apps": apps}

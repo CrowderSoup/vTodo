@@ -313,3 +313,16 @@ def test_searching_from_the_sidebar_searches_the_workspace_list(client, setup):
     page = client.get(reverse("list:list"), {"q": "vet"}).content.decode()
     main = page.split('id="task-list-content"')[1]
     assert "Call the vet" in main and "Buy stamps" not in main
+
+
+@pytest.mark.django_db
+def test_the_app_switcher_goes_to_vjournal(client, setup, settings):
+    _login(client, setup["avery"], setup["personal"])
+    settings.VJOURNAL_URL = "https://vjournal.example.test/"
+    page = client.get(reverse("my_work:home")).content.decode()
+    switcher = page.split('class="user-menu app-switcher"')[1].split("</div>\n        </div>")[0]
+    assert 'href="https://vjournal.example.test/"' in switcher and ">vJournal<" in switcher
+    assert 'aria-current="true"' in switcher  # vTodo, where you are
+    # Without an address there's nowhere to switch to, so no switcher.
+    settings.VJOURNAL_URL = "/"
+    assert "app-switcher" not in client.get(reverse("my_work:home")).content.decode()
