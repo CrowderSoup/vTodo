@@ -81,11 +81,12 @@ android {
 
 }
 
-// The website owns the mark and the palette. This copies static/logo.png into the
-// launcher icon and writes the color constants from static/app.css, so the app
-// cannot keep a second copy that drifts.
+// The website owns the mark, and vSuite's shared tokens own the palette. This
+// copies static/logo.png into the launcher icon and writes the color constants
+// from static/vendor/vsuite-theme/tokens.css (vJournal's packages/theme, which
+// the website loads), so the app cannot keep a second copy that drifts.
 val syncBrand = tasks.register<SyncBrandTask>("syncBrand") {
-    cssFile.set(rootProject.file("../static/app.css"))
+    cssFile.set(rootProject.file("../static/vendor/vsuite-theme/tokens.css"))
     logoFile.set(rootProject.file("../static/logo.png"))
     resDir.set(layout.buildDirectory.dir("generated/brand/res"))
     kotlinDir.set(layout.buildDirectory.dir("generated/brand/kotlin"))
@@ -116,19 +117,21 @@ abstract class SyncBrandTask : DefaultTask() {
         val css = cssFile.get().asFile.readText()
         fun block(marker: String): String {
             val start = css.indexOf(marker)
-            if (start < 0) error("app.css has no $marker block")
+            if (start < 0) error("tokens.css has no $marker block")
             val open = css.indexOf('{', start)
             val close = css.indexOf('}', open)
-            if (open < 0 || close < 0) error("app.css block $marker is not closed")
+            if (open < 0 || close < 0) error("tokens.css block $marker is not closed")
             return css.substring(open + 1, close)
         }
         fun hex(source: String, variable: String): String {
             val match = Regex("""${Regex.escape(variable)}\s*:\s*(#[0-9A-Fa-f]{6})""").find(source)
-                ?: error("app.css is missing $variable")
+                ?: error("tokens.css is missing $variable")
             return match.groupValues[1].uppercase()
         }
         val light = block(":root")
-        val dark = block("[data-theme=\"dark\"]")
+        // The dark block the page's data-theme="dark" uses (tokens.css keeps the
+        // device-dark block the same; its test checks).
+        val dark = block(":root[data-theme=\"dark\"]")
         // The palette tokens (vJournal's names), not the aliases built on them.
         val pairs = listOf(
             "bg" to "--paper",
@@ -179,7 +182,7 @@ abstract class SyncBrandTask : DefaultTask() {
             buildString {
                 appendLine("package com.crowdersoup.vtodo.brand")
                 appendLine()
-                appendLine("// Generated from static/app.css by syncBrand. Do not edit.")
+                appendLine("// Generated from static/vendor/vsuite-theme/tokens.css by syncBrand. Do not edit.")
                 appendLine("object Brand {")
                 colors.forEach { (name, value) ->
                     appendLine("    const val ${name.uppercase()} = 0xFF${value.removePrefix("#")}L")
