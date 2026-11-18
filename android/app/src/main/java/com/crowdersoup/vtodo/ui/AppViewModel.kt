@@ -36,7 +36,8 @@ import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
 
-enum class Section { Today, Open }
+/** My work (yours, by when, as on the website) or every open task, by status. */
+enum class Section { MyWork, Open }
 
 sealed interface Screen {
     data object List : Screen
@@ -86,7 +87,7 @@ data class FilesUi(
 
 data class AppUiState(
     val signedIn: Boolean = false,
-    val section: Section = Section.Today,
+    val section: Section = Section.MyWork,
     val today: List<TodayTask> = emptyList(),
     val open: List<OpenTask> = emptyList(),
     val statuses: List<StatusRecord> = emptyList(),
@@ -111,7 +112,7 @@ data class AppUiState(
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val graph = (app as VtodoApp).graph
-    private val section = MutableStateFlow(Section.Today)
+    private val section = MutableStateFlow(Section.MyWork)
     private val screen = MutableStateFlow<Screen>(Screen.List)
     private val draft = MutableStateFlow<TaskDraft?>(null)
     private val newTask = MutableStateFlow(NewTaskDraft())
@@ -419,11 +420,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (draft.destination.projectId != null || draft.destination.workspaceId != personal) {
                     notice.value = "Added to ${placeName(draft.destination)}."
                 }
-                section.value = if (schedule.dueDate != null && !schedule.dueDate.isAfter(LocalDate.now())) {
-                    Section.Today
-                } else {
-                    Section.Open
-                }
+                // My work has a place for any date (or none): Later.
+                section.value = Section.MyWork
                 screen.value = Screen.List
             }.onFailure { message.value = it.message }
             saving.value = false

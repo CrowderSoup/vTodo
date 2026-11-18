@@ -9,9 +9,9 @@ import java.io.File
 class BrandTest {
     @Test
     fun colorsMatchTheWebsiteCss() {
-        val css = repoFile("static/app.css").readText()
+        val css = repoFile("static/vendor/vsuite-theme/tokens.css").readText()
         val light = colors(css, ":root")
-        val dark = colors(css, "[data-theme=\"dark\"]")
+        val dark = colors(css, ":root[data-theme=\"dark\"]")
         assertEquals(light.getValue("--paper"), Brand.BG)
         assertEquals(light.getValue("--paper-2"), Brand.BG_ELEVATED)
         assertEquals(light.getValue("--ink"), Brand.TEXT)
