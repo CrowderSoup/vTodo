@@ -106,6 +106,10 @@ class ListView(LoginRequiredMixin, View):
 
         remember_view(request, "list")
         board = resolve_board(request.user)
+        # The sidebar's search box: ?q= searches this workspace's list.
+        if "q" in request.GET:
+            task_filter = board_filter_for(board, request.session)
+            save_board_filter(request, board, task_filter.replace(q=request.GET["q"].strip()))
         context = build_list_context(request.user, board, request.session)
         return render(request, "boards/list/list.html", context)
 

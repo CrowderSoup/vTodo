@@ -17,10 +17,9 @@ import vsuite_theme  # noqa: E402
 # .icon-btn--danger:hover.
 DECLARED = re.compile(r"^\s*(--[\w-]+)\s*:", re.MULTILINE)
 
-# A shared token vTodo still sets for itself, and why.
-OWN = {
-    "--sidebar-w": "264px until vTodo moves to the shared frame (272px)",
-}
+# A shared token vTodo still sets for itself, and why. (None: vTodo's
+# sidebar is the shared 272px since it moved to the vSuite frame.)
+OWN = {}
 
 
 def test_the_copy_is_what_vjournal_made():
