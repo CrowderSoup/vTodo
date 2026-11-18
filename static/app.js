@@ -919,7 +919,8 @@
     }
   });
 
-  // The sidebar is a drawer below 900px (see .sidebar in app.css).
+  // Below 900px the sidebar is the Browse sheet (see .sidebar in app.css),
+  // opened from the bar's Browse; its Search opens it at the search box.
   function setSidebarOpen(open) {
     document.documentElement.classList.toggle("sidebar-open", open);
   }
@@ -927,6 +928,14 @@
   document.addEventListener("click", function (event) {
     if (event.target.closest("[data-sidebar-toggle]")) {
       setSidebarOpen(!document.documentElement.classList.contains("sidebar-open"));
+      return;
+    }
+    if (event.target.closest("[data-sidebar-search-open]")) {
+      setSidebarOpen(true);
+      var search = document.querySelector("[data-sidebar-search]");
+      if (search) {
+        search.focus({ preventScroll: true });
+      }
       return;
     }
     if (event.target.closest("[data-sidebar-close]")) {

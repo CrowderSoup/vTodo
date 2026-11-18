@@ -289,3 +289,27 @@ def test_later_is_counted_and_comes_a_page_at_a_time(client, setup):
     assert f"{reverse('my_work:later')}?page=2" in first
     second = client.get(reverse("my_work:later"), {"page": 2}).content.decode()
     assert second.count('class="task-row"') == 4 and "?page=3" not in second
+
+
+@pytest.mark.django_db
+def test_the_frame_has_search_and_the_phone_bar(client, setup):
+    avery = setup["avery"]
+    _login(client, avery, setup["personal"])
+    page = client.get(reverse("my_work:home")).content.decode()
+    assert 'class="sidebar-search"' in page and 'name="q"' in page
+    bar = page.split('class="bottombar"')[1].split("</nav>")[0]
+    for name in ("My work", "Calendar", "Search", "Browse"):
+        assert f"<span>{name}</span>" in bar, name
+    assert "data-new-task" in bar and 'href="/my-work/" aria-current="page"' in bar
+    assert 'class="mobile-bar"' not in page  # Browse replaced the top bar's menu
+
+
+@pytest.mark.django_db
+def test_searching_from_the_sidebar_searches_the_workspace_list(client, setup):
+    avery, personal = setup["avery"], setup["personal"]
+    Task.objects.create(user=avery, workspace=personal, title="Call the vet")
+    Task.objects.create(user=avery, workspace=personal, title="Buy stamps")
+    _login(client, avery, personal)
+    page = client.get(reverse("list:list"), {"q": "vet"}).content.decode()
+    main = page.split('id="task-list-content"')[1]
+    assert "Call the vet" in main and "Buy stamps" not in main
