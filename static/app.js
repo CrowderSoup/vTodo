@@ -1337,40 +1337,254 @@
     }
   });
 
-  // List: picking tasks to move. The row checkboxes belong to
-  // #bulk-move-form, which shows while any are ticked.
-  function syncBulkBar() {
-    var bar = document.getElementById("bulk-move-form");
-    if (!bar) {
-      return;
-    }
-    var picked = document.querySelectorAll(".task-row-select:checked").length;
-    bar.hidden = picked === 0;
-    document.documentElement.classList.toggle("is-selecting", picked > 0);
-    var count = bar.querySelector("[data-bulk-count]");
-    if (count) {
-      count.textContent = picked + " selected";
-    }
+  // --- select mode: the list ------------------------------------------------
+  // ⋯ → Select tasks, Shift-click a row, or a long press on one. The circles
+  // become checkboxes (CSS: html.is-selecting), a tap on a row ticks it
+  // instead of opening it, the selection bar takes the toolbar's place and
+  // the actions (#bulk-form) float at the bottom. Done, Escape or a
+  // finished action leaves it.
+  var root = document.documentElement;
+
+  function selecting() {
+    return root.classList.contains("is-selecting");
   }
 
-  document.addEventListener("change", function (event) {
-    if (event.target.classList && event.target.classList.contains("task-row-select")) {
-      syncBulkBar();
+  function bulkForm() {
+    return document.getElementById("bulk-form");
+  }
+
+  function syncSelection() {
+    var bar = document.querySelector("[data-select-bar]");
+    var form = bulkForm();
+    if (!bar || !form) {
+      return;
+    }
+    var on = selecting();
+    bar.hidden = !on;
+    form.hidden = !on;
+    var boxes = document.querySelectorAll("#task-list-content .task-row-select");
+    var picked = document.querySelectorAll("#task-list-content .task-row-select:checked").length;
+    bar.querySelector("[data-bulk-count]").textContent = picked + " selected";
+    var all = bar.querySelector("[data-select-all]");
+    if (all) {
+      all.textContent = boxes.length && picked === boxes.length ? "Select none" : "Select all " + boxes.length;
+    }
+    form.querySelector("[data-bulk-actions]").disabled = picked === 0;
+  }
+
+  function startSelecting(row) {
+    if (!bulkForm()) {
+      return;
+    }
+    root.classList.add("is-selecting");
+    closeOpenDisclosures(null);
+    var box = row && row.querySelector(".task-row-select");
+    if (box) {
+      box.checked = true;
+    }
+    syncSelection();
+  }
+
+  function endSelecting() {
+    root.classList.remove("is-selecting");
+    document.querySelectorAll(".task-row-select:checked").forEach(function (box) {
+      box.checked = false;
+    });
+    var form = bulkForm();
+    if (form) {
+      form.reset();
+    }
+    syncSelection();
+  }
+
+  function runBulk(action) {
+    var form = bulkForm();
+    if (!form || !window.htmx) {
+      return;
+    }
+    form.querySelector("[data-bulk-action-field]").value = action;
+    window.htmx.trigger(form, "submit");
+  }
+
+  // A long press starts selecting with that row; its click mustn't untick it.
+  var pressTimer = null;
+  var pressed = false;
+  document.addEventListener("touchstart", function (event) {
+    var row = event.target.closest && event.target.closest("#task-list-content .task-row");
+    pressed = false;
+    if (!row || selecting() || !bulkForm() || event.touches.length !== 1) {
+      return;
+    }
+    pressTimer = window.setTimeout(function () {
+      pressed = true;
+      startSelecting(row);
+      if (navigator.vibrate) {
+        navigator.vibrate(10);
+      }
+    }, 450);
+  }, { passive: true });
+  ["touchmove", "touchend", "touchcancel"].forEach(function (type) {
+    document.addEventListener(type, function () {
+      window.clearTimeout(pressTimer);
+    }, { passive: true });
+  });
+  document.addEventListener("contextmenu", function (event) {
+    if (pressed) {
+      event.preventDefault();
     }
   });
 
+  // Capture: in select mode a row's click ticks it, before htmx opens the
+  // panel or a tag filters the list.
   document.addEventListener("click", function (event) {
-    if (event.target.closest("[data-bulk-clear]")) {
-      document.querySelectorAll(".task-row-select:checked").forEach(function (box) {
-        box.checked = false;
+    if (!event.target.closest) {
+      return;
+    }
+    if (event.target.closest("[data-select-start]")) {
+      startSelecting(null);
+      return;
+    }
+    if (event.target.closest("[data-select-end]")) {
+      endSelecting();
+      return;
+    }
+    if (event.target.closest("[data-select-all]")) {
+      var boxes = document.querySelectorAll("#task-list-content .task-row-select");
+      var every = Array.prototype.every.call(boxes, function (box) { return box.checked; });
+      boxes.forEach(function (box) {
+        box.checked = !every;
       });
-      syncBulkBar();
+      syncSelection();
+      return;
+    }
+    var run = event.target.closest("[data-bulk-run]");
+    if (run) {
+      runBulk(run.getAttribute("data-bulk-run"));
+      return;
+    }
+    var row = event.target.closest("#task-list-content .task-row");
+    if (!row || !bulkForm()) {
+      return;
+    }
+    if (pressed) {
+      pressed = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (selecting()) {
+      if (event.target.classList.contains("task-row-select")) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      var box = row.querySelector(".task-row-select");
+      if (box) {
+        box.checked = !box.checked;
+        syncSelection();
+      }
+      return;
+    }
+    if (event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      startSelecting(row);
+    }
+  }, true);
+
+  document.addEventListener("change", function (event) {
+    var target = event.target;
+    if (target.classList && target.classList.contains("task-row-select")) {
+      syncSelection();
+      return;
+    }
+    if (!target.form || target.form.id !== "bulk-form") {
+      return;
+    }
+    if (target.matches("[data-bulk-action]") && target.value) {
+      if (target.value === "pick") {
+        var date = target.form.querySelector("[data-bulk-date]");
+        try {
+          date.showPicker();
+        } catch (_) {
+          date.focus();
+        }
+        return;
+      }
+      runBulk(target.getAttribute("data-bulk-action"));
+    } else if (target.matches("[data-bulk-date]") && target.value) {
+      runBulk("due");
     }
   });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && selecting() && !document.body.classList.contains("panel-open")) {
+      endSelecting();
+    }
+  });
+
+  document.body.addEventListener("vtodoSelectDone", endSelecting);
 
   document.body.addEventListener("htmx:afterSwap", function (event) {
     if (event.target.id === "task-list-content") {
-      syncBulkBar();
+      syncSelection();
+    }
+  });
+
+  // --- the toolbar's filter chips: × drops that filter -----------------------
+  document.addEventListener("click", function (event) {
+    var chip = event.target.closest && event.target.closest("[data-filter-drop]");
+    if (!chip || !window.htmx) {
+      return;
+    }
+    var field = chip.getAttribute("data-filter-drop");
+    var form = document.getElementById("board-filter-form");
+    if (field === "q") {
+      var q = document.getElementById("board-filter-q");
+      if (q) {
+        q.value = "";
+        window.htmx.trigger(q, "input");
+      }
+      return;
+    }
+    if (field === "show_done") {
+      var done = document.querySelector('input[type="checkbox"][name="show_done"]');
+      if (done) {
+        done.checked = true;
+        window.htmx.trigger(done, "change");
+      }
+      return;
+    }
+    if (!form) {
+      return;
+    }
+    if (field === "due" && form.elements.due) {
+      form.elements.due.value = "";
+    } else {
+      form.querySelectorAll('input[name="' + field + '"]').forEach(function (input) {
+        if (input.value === chip.getAttribute("data-value")) {
+          input.checked = false;
+        }
+      });
+    }
+    window.htmx.trigger(form, "change");
+  });
+
+  // The toolbar is redrawn after each change it makes: keep its open menu open.
+  document.addEventListener("htmx:oobBeforeSwap", function (event) {
+    if (event.detail.target.id === "board-filter") {
+      var open = event.detail.target.querySelector(".filter-bar-popover.open[data-popover]");
+      event.detail.openPopover = open ? open.getAttribute("data-popover") : null;
+    }
+  });
+  document.addEventListener("htmx:oobAfterSwap", function (event) {
+    var name = event.detail.openPopover;
+    if (name) {
+      var again = document.querySelector('#board-filter [data-popover="' + name + '"]');
+      if (again) {
+        again.classList.add("open");
+      }
+      delete event.detail.openPopover;
     }
   });
 

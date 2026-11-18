@@ -104,7 +104,7 @@ def test_clear_filters_empties_search(board_page):
         search.fill("release")
     expect(cards(page)).to_have_text(["Release notes"])
 
-    page.locator(".filter-bar-trigger").click()
+    # Clear filters is beside the chips, under the toolbar.
     page.get_by_role("button", name="Clear filters").click()
 
     expect(search).to_have_value("")
@@ -119,7 +119,7 @@ def test_loading_saved_view_fills_search(board_page):
     search = page.locator("#board-filter-q")
     expect(search).to_have_value("")
 
-    page.locator(".filter-bar-trigger").click()
+    page.locator(".filter-bar-trigger", has_text="Filter").click()
     page.locator("#saved-filter-select").select_option(label="Release work")
 
     expect(search).to_have_value("release")

@@ -94,3 +94,101 @@ class ListMoveWorkspaceView(LoginRequiredMixin, View):
         message = _moved_message(len(moved), target, project, board.workspace_id)
         response["HX-Trigger"] = json.dumps({"vtodoToast": message})
         return response
+
+
+def _due_from(request, today):
+    """The due date the bulk bar picked: (found, date or None)."""
+    from datetime import date, timedelta
+
+    picked = request.POST.get("due", "")
+    if picked == "today":
+        return True, today
+    if picked == "tomorrow":
+        return True, today + timedelta(days=1)
+    if picked == "next_week":
+        return True, today + timedelta(days=7)
+    if picked == "none":
+        return True, None
+    if picked == "pick":
+        try:
+            return True, date.fromisoformat(request.POST.get("due_date", ""))
+        except ValueError:
+            return False, None
+    return False, None
+
+
+def _count(n):
+    return f"{n} task" if n == 1 else f"{n} tasks"
+
+
+class ListBulkView(LoginRequiredMixin, View):
+    """Select mode's actions on the tasks picked in the list: move them, set
+    their due date or status, or complete them. Then redraw the list, and
+    say what happened."""
+
+    ACTIONS = ("move", "due", "status", "complete")
+
+    def post(self, request):
+        from django.utils import timezone
+
+        from apps.tasks.selectors import InvalidStatusError, move_task, reschedule_task
+
+        from .views import _status_context_for
+
+        ensure_can_write(request)
+        board = _board_from_post(request)
+        action = request.POST.get("action", "")
+        if action not in self.ACTIONS:
+            return HttpResponse("Pick something to do with them.", status=422)
+        ids = [int(pk) for pk in request.POST.getlist("task_ids") if pk.isdigit()]
+        # Only the tasks this list shows: the board's workspace.
+        tasks = list(
+            visible_tasks_qs(request.user)
+            .filter(pk__in=ids, workspace_id=board.workspace_id)
+            .select_related("workspace", "assignee")
+        )
+        source = source_for_request(request)
+
+        def answer(message, done=True):
+            response = render_list_body(request, board)
+            trigger = {"vtodoToast": message}
+            if done:
+                trigger["vtodoSelectDone"] = True
+            response["HX-Trigger"] = json.dumps(trigger)
+            return response
+
+        if not tasks:
+            return answer("None of those tasks are here any more.", done=False)
+
+        if action == "move":
+            try:
+                target, project = destination(request.user, _picked(request))
+                moved = file_tasks(request.user, tasks, target, project, source=source)
+            except MoveError as err:
+                return answer(err.message, done=False)
+            return answer(_moved_message(len(moved), target, project, board.workspace_id))
+
+        if action == "due":
+            found, due = _due_from(request, timezone.localdate())
+            if not found:
+                return answer("Pick a due date.", done=False)
+            for task in tasks:
+                reschedule_task(request.user, task, due, source=source)
+            if due is None:
+                return answer(f"Cleared the due date on {_count(len(tasks))}.")
+            return answer(f"Set {_count(len(tasks))} due {due.strftime('%b')} {due.day}.")
+
+        statuses, done_slug, _active = _status_context_for(request.user)
+        slug = done_slug if action == "complete" else request.POST.get("status", "")
+        status = next((s for s in statuses if s.slug == slug), None)
+        if status is None:
+            return answer("Pick a status.", done=False)
+        try:
+            for task in tasks:
+                if task.status != slug:
+                    move_task(request.user, task, slug, source=source)
+        except InvalidStatusError:
+            return answer("That status isn't in this workspace.", done=False)
+        if action == "complete":
+            return answer(f"Completed {_count(len(tasks))}.")
+        return answer(f"Moved {_count(len(tasks))} to {status.name}.")

@@ -42,7 +42,9 @@ def test_mark_complete_leaves_an_unrelated_lane_in_place(board_page):
     done_lane = page.locator(f"#lane-status-{done.pk}")
     expect(done_lane).to_contain_text("Release notes")
     expect(page.locator(f"#lane-status-{todo.pk}")).not_to_contain_text("Release notes")
-    expect(page.get_by_role("button", name="Archive done cards (1)")).to_be_visible()
+    # Archive done is in ⋯ now.
+    page.get_by_role("button", name="More").click()
+    expect(page.get_by_role("menuitem", name="Archive done cards (1)")).to_be_visible()
     same_node = page.evaluate(
         "(id) => window.untouchedLane === document.getElementById(id)",
         f"lane-status-{in_progress.pk}",

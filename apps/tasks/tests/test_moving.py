@@ -157,7 +157,7 @@ def test_moving_several_from_the_list(client, avery):
     _login(client, user, personal)
 
     page = client.get(reverse("list:list")).content.decode()
-    assert 'id="bulk-move-form"' in page
+    assert 'id="bulk-form"' in page
     assert 'class="task-row-select"' in page
     response = client.post(
         reverse("list:move-workspace"),
@@ -186,7 +186,7 @@ def test_the_list_can_file_into_projects_with_one_workspace(client):
 
     page = client.get(reverse("list:list")).content.decode()
 
-    assert 'id="bulk-move-form"' in page
+    assert 'id="bulk-form"' in page
     assert "task-row-select" in page
     assert f'value="project:{cars.pk}"' in page
 
