@@ -4,6 +4,10 @@ The page asks "what do I need to do?" rather than "what's in this
 workspace?". It's where vTodo opens. A task is yours here when it's
 assigned to you, or when nobody is assigned and either you made it or
 you're the only one in its workspace. Done and archived tasks stay out.
+
+What's due within a week, or in progress, is drawn with the page. Later
+(everything else) is only counted: its tasks come a page at a time when
+it's opened (LaterView), so a long someday list doesn't weigh on the page.
 """
 
 import json
@@ -11,6 +15,8 @@ from datetime import time, timedelta
 from urllib.parse import urlparse
 
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db.models import F, Q
+from django.db.models.functions import Lower
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
@@ -23,6 +29,9 @@ from apps.tasks.selectors import mine_q, move_task
 from apps.workspaces.access import membership_on, memberships_for
 
 UPCOMING_DAYS = 7
+# Rows per page in a group loaded when it's opened (Later, and the
+# calendar's No due date).
+LAZY_PAGE = 25
 
 
 def my_work_tasks(user):
@@ -80,16 +89,56 @@ def group_my_work(tasks, today):
     ]
 
 
+def _mine_open(user):
+    """Your open tasks, from every workspace, as a queryset, and the
+    workspaces you can change."""
+    memberships = memberships_for(user)
+    workspace_ids = [m.workspace_id for m in memberships]
+    tasks = Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True).filter(
+        mine_q(user, workspace_ids)
+    )
+    return tasks, {m.workspace_id for m in memberships if m.can_write()}
+
+
+def _later_q(today):
+    """Later: no date or a date past next week, and not in progress."""
+    soon = today + timedelta(days=UPCOMING_DAYS)
+    return (Q(due_date__isnull=True) | Q(due_date__gt=soon)) & ~Q(status="in_progress")
+
+
+def later_page(user, page):
+    """One page of Later, in its order: dated first, soonest first, then by
+    workspace. Returns (tasks, whether there's another page)."""
+    tasks, writable = _mine_open(user)
+    start = (page - 1) * LAZY_PAGE
+    rows = list(
+        tasks.filter(_later_q(timezone.localdate()))
+        .select_related("workspace", "assignee", "project")
+        .order_by(F("due_date").asc(nulls_last=True), Lower("workspace__name"), "order", "pk")[start : start + LAZY_PAGE + 1]
+    )
+    for task in rows:
+        task.can_write = task.workspace_id in writable
+    return rows[:LAZY_PAGE], len(rows) > LAZY_PAGE
+
+
 def my_work_context(user):
     today = timezone.localdate()
-    tasks = my_work_tasks(user)
+    tasks, writable = _mine_open(user)
+    later = _later_q(today)
+    near = list(tasks.exclude(later).select_related("workspace", "assignee", "project"))
+    for task in near:
+        task.can_write = task.workspace_id in writable
+    later_count = tasks.filter(later).count()
+    groups = group_my_work(near, today)
+    if later_count:
+        groups.append({"key": "later", "label": "Later", "count": later_count, "url": reverse("my_work:later")})
     return {
-        "groups": group_my_work(tasks, today),
+        "groups": groups,
         "today": today,
         "on_my_work": True,
-        "task_count": len(tasks),
-        "overdue_count": sum(1 for t in tasks if t.due_date and t.due_date < today),
-        "today_count": sum(1 for t in tasks if t.due_date == today),
+        "task_count": len(near) + later_count,
+        "overdue_count": sum(1 for t in near if t.due_date and t.due_date < today),
+        "today_count": sum(1 for t in near if t.due_date == today),
     }
 
 
@@ -111,6 +160,30 @@ def render_my_work_update(request, task=None):
 
     context.update(_task_panel_context(request.user, task))
     return render(request, "my_work/_panel_update.html", context)
+
+
+def page_number(request):
+    raw = request.GET.get("page", "1")
+    return max(1, int(raw)) if raw.isdigit() else 1
+
+
+def render_lazy_page(request, rows, more, next_url, **extra):
+    """Rows for a group opened on demand, and a Show more row when there are
+    more. The rows are My work's rows (my_work/_row.html)."""
+    return render(
+        request,
+        "partials/_lazy_rows.html",
+        {"tasks": rows, "more": more, "next_url": next_url, "today": timezone.localdate(), **extra},
+    )
+
+
+class LaterView(LoginRequiredMixin, View):
+    """A page of My work's Later, when it's opened."""
+
+    def get(self, request):
+        page = page_number(request)
+        rows, more = later_page(request.user, page)
+        return render_lazy_page(request, rows, more, f"{reverse('my_work:later')}?page={page + 1}", group_key="later")
 
 
 class MyWorkView(LoginRequiredMixin, View):

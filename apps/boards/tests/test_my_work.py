@@ -115,9 +115,12 @@ def test_completing_needs_write_access(client, setup):
 
     assert client.post(reverse("my_work:complete", args=[theirs.pk])).status_code == 403
     assert client.post(reverse("my_work:complete", args=[stranger.pk])).status_code == 404
+    # Undated, it's in Later: counted on the page, its row when opened.
     page = client.get(reverse("my_work:home")).content.decode()
-    assert "Read only" in page
-    assert reverse("my_work:complete", args=[theirs.pk]) not in page
+    assert 'data-lazy-group="later"' in page and "Read only" not in page
+    later = client.get(reverse("my_work:later")).content.decode()
+    assert "Read only" in later
+    assert reverse("my_work:complete", args=[theirs.pk]) not in later
 
 
 @pytest.mark.django_db
@@ -169,7 +172,7 @@ def test_the_panel_on_my_work_redraws_my_work(client, setup):
     answers with My work's list, from any workspace, not a board's lanes."""
     avery = setup["avery"]
     task = Task.objects.create(user=avery, workspace=setup["chores"], title="Sweep porch")
-    other = Task.objects.create(user=avery, workspace=setup["personal"], title="Call the vet")
+    other = Task.objects.create(user=avery, workspace=setup["personal"], title="Call the vet", due_date=timezone.localdate())
     _login(client, avery, setup["personal"])
 
     # Opened from My work, a task from another workspace shows in the panel
@@ -187,7 +190,7 @@ def test_the_panel_on_my_work_redraws_my_work(client, setup):
     ).content.decode()
     assert 'id="my-work-list" hx-swap-oob="innerHTML"' in saved
     assert 'id="my-work-kicker" hx-swap-oob="innerHTML"' in saved
-    assert "1 due today" in saved
+    assert "2 due today" in saved
     assert "Sweep the porch" in saved and "Call the vet" in saved
     assert "task-panel-header" in saved  # the panel, redrawn
     assert "lane" not in saved.split('id="my-work-list"')[0]
@@ -262,3 +265,27 @@ def test_my_work_hides_new_task_without_write_access(client, setup):
     assert "data-new-task" not in client.get(reverse("my_work:home")).content.decode()
     _login(client, aaron, family)
     assert "data-new-task" in client.get(reverse("my_work:home")).content.decode()
+
+
+@pytest.mark.django_db
+def test_later_is_counted_and_comes_a_page_at_a_time(client, setup):
+    from apps.boards.views_my_work import LAZY_PAGE
+
+    avery, personal = setup["avery"], setup["personal"]
+    today = timezone.localdate()
+    for i in range(LAZY_PAGE + 3):
+        Task.objects.create(user=avery, workspace=personal, title=f"Someday {i:02d}", order=i)
+    Task.objects.create(user=avery, workspace=personal, title="Far off", due_date=today + timedelta(days=30))
+    Task.objects.create(user=avery, workspace=personal, title="Soon", due_date=today + timedelta(days=2))
+    _login(client, avery, personal)
+
+    page = client.get(reverse("my_work:home")).content.decode()
+    assert "Soon" in page and "Far off" not in page and "Someday" not in page
+    assert f'<span class="column-badge">{LAZY_PAGE + 4}</span>' in page
+
+    first = client.get(reverse("my_work:later")).content.decode()
+    assert first.index("Far off") < first.index("Someday 00")  # dated first
+    assert first.count('class="task-row"') == LAZY_PAGE
+    assert f"{reverse('my_work:later')}?page=2" in first
+    second = client.get(reverse("my_work:later"), {"page": 2}).content.decode()
+    assert second.count('class="task-row"') == 4 and "?page=3" not in second
