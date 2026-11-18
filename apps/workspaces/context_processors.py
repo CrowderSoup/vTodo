@@ -1,7 +1,7 @@
 from apps.workspaces.access import bind_request_workspace
 from apps.workspaces.models import Membership, Workspace
 
-WORKSPACE_PAGES = {"list", "boards", "calendar"}
+WORKSPACE_PAGES = {"list", "boards"}
 
 
 def workspace_nav(request):
@@ -21,7 +21,7 @@ def workspace_nav(request):
         "can_write_workspace": membership.can_write(),
         "can_admin_workspace": membership.can_admin(),
         "workspace_role_choices": Membership.ROLE_CHOICES,
-        # List, Board or Calendar: a page of the active workspace, so the
+        # List or Board: a page of the active workspace, so the
         # sidebar marks it.
         "on_workspace_page": getattr(request.resolver_match, "namespace", "") in WORKSPACE_PAGES,
     }

@@ -746,13 +746,17 @@
   // The create form in the panel, for the active workspace. My work leaves
   // the panel naming whichever workspace its last task was in, so clear that
   // first or the new task would land there.
-  function openNewTaskPanel() {
+  function openNewTaskPanel(dueDate) {
     var content = document.getElementById("task-panel-content");
     if (!content || !window.htmx) {
       return;
     }
     delete content.dataset.workspaceId;
-    window.htmx.ajax("GET", "/board/tasks/panel/create/", {
+    var url = "/board/tasks/panel/create/";
+    if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+      url += "?due_date=" + dueDate;
+    }
+    window.htmx.ajax("GET", url, {
       target: "#task-panel-content",
       swap: "innerHTML",
     }).then(function () {
@@ -1086,7 +1090,7 @@
     } else if (target.hasAttribute("data-close-panel")) {
       closeTaskPanel();
     } else if (target.hasAttribute("data-new-task")) {
-      openNewTaskPanel();
+      openNewTaskPanel(target.getAttribute("data-due-date"));
     } else if (target.hasAttribute("data-theme-choice")) {
       vtodoSetTheme(target.getAttribute("data-theme-choice"));
     }
@@ -1094,7 +1098,7 @@
 
   document.addEventListener("change", function (event) {
     var target = event.target;
-    if (target.matches("select[data-submit-on-change]") && target.form) {
+    if (target.matches("select[data-submit-on-change], input[data-submit-on-change]") && target.form) {
       target.form.submit();
     } else if (target.matches("select[data-load-saved-view]") && target.value && window.htmx) {
       window.htmx.ajax("POST", target.value, { target: "#task-list-content", swap: "innerHTML" });

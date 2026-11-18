@@ -2,7 +2,7 @@ import json
 import re
 import markdown as md
 import nh3
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -68,27 +68,6 @@ def _board_from_post(request):
     return board
 
 
-def _calendar_params_from_request(request):
-    """Infer (is_calendar, year, month) from the HX-Current-URL header, which htmx
-    sends on every request it fires -- including ones chained from the task panel --
-    so a mutation endpoint can tell whether the page that issued it is the calendar
-    or the board without threading an explicit 'origin' param through every card and
-    button. year/month come from that URL's own ?year=&month= (the calendar page's
-    bookmarkable state), defaulting to today's month if absent or unparsable."""
-    current_url = request.headers.get("HX-Current-URL", "")
-    parsed = urlparse(current_url)
-    if "/calendar/" not in parsed.path:
-        return False, None, None
-    qs = parse_qs(parsed.query)
-    today = timezone.localdate()
-    try:
-        year = int(qs.get("year", [today.year])[0])
-        month = int(qs.get("month", [today.month])[0])
-    except (ValueError, IndexError):
-        year, month = today.year, today.month
-    return True, year, month
-
-
 def _lane_dom_ids_containing(lanes, task_pks):
     """Lane keys that currently show one of these tasks."""
     wanted = {pk for pk in task_pks if pk}
@@ -142,12 +121,6 @@ def _render_filter_response(request, user, board, session, sync_search=False):
                 "boardSearchSync": {"q": board_filter_for(board, session).q},
             })
         return response
-    is_calendar, year, month = _calendar_params_from_request(request)
-    if is_calendar:
-        from .views_calendar import _build_calendar_context
-
-        context = _build_calendar_context(user, board, year, month, session)
-        return render(request, "calendar/_filter_response.html", context)
     context = _build_board_context(user, board, session)
     response = render(request, "boards/_filter_response.html", context)
     if sync_search:
@@ -157,6 +130,18 @@ def _render_filter_response(request, user, board, session, sync_search=False):
     return response
 
 
+def is_calendar_page(request):
+    from .views_calendar import is_calendar_page as check
+
+    return check(request)
+
+
+def render_calendar_update(request, template="calendar/_calendar_body.html", extra=None):
+    from .views_calendar import render_calendar_update as render_update
+
+    return render_update(request, template, extra)
+
+
 def _render_task_panel_with_list_update(request, user, task, board, session):
     """Panel response for actions that still replace the whole list (creating a
     task) or the calendar body. A status change from the panel's dropdown uses
@@ -164,12 +149,8 @@ def _render_task_panel_with_list_update(request, user, task, board, session):
     if _is_list_page(request):
         return _render_list_update(request, board, task)
     context = _task_panel_context(user, task)
-    is_calendar, year, month = _calendar_params_from_request(request)
-    if is_calendar:
-        from .views_calendar import _build_calendar_context
-
-        context.update(_build_calendar_context(user, board, year, month, session))
-        return render(request, "partials/task_panel_calendar_response.html", context)
+    if is_calendar_page(request):
+        return render_calendar_update(request, "partials/task_panel_calendar_response.html", context)
     context.update(_build_board_context(user, board, session))
     return render(request, "partials/task_panel_board_response.html", context)
 
@@ -649,7 +630,7 @@ class TaskMoveView(LoginRequiredMixin, View):
                 return HttpResponse(status=422)
             return _render_list_update(request, board, task if panel_target else None)
 
-        is_calendar, year, month = _calendar_params_from_request(request)
+        is_calendar = is_calendar_page(request)
         before_ids = set()
         if not is_calendar:
             before = _build_board_context(request.user, board, request.session)
@@ -665,10 +646,7 @@ class TaskMoveView(LoginRequiredMixin, View):
                 return _render_task_panel_with_list_update(
                     request, request.user, task, board, request.session
                 )
-            from .views_calendar import _build_calendar_context
-
-            context = _build_calendar_context(request.user, board, year, month, request.session)
-            return render(request, "calendar/_move_response.html", context)
+            return render_calendar_update(request, "calendar/_move_response.html")
 
         spawned = getattr(task, "spawned_recurrence", None)
         touched_pks = [task.pk]
@@ -698,17 +676,12 @@ class TaskDeleteView(LoginRequiredMixin, View):
                 activity.record_deleted(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
                 task.delete()
             return _render_list_update(request, board)
-        is_calendar, year, month = _calendar_params_from_request(request)
-        if is_calendar:
+        if is_calendar_page(request):
             deleted_pk = task.pk
             with transaction.atomic():
                 activity.record_deleted(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
                 task.delete()
-            from .views_calendar import _build_calendar_context
-
-            context = _build_calendar_context(request.user, board, year, month, request.session)
-            context["deleted_task_pk"] = deleted_pk
-            return render(request, "calendar/_delete_response.html", context)
+            return render_calendar_update(request, "calendar/_delete_response.html", {"deleted_task_pk": deleted_pk})
 
         before = _build_board_context(request.user, board, request.session)
         before_ids = _lane_dom_ids_containing(before["lanes"], [task.pk])
@@ -763,6 +736,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             session=request.session,
         )
         context["on_my_work"] = is_my_work_page(request)
+        context["on_calendar"] = is_calendar_page(request)
         return render(request, "partials/task_panel_create.html", context)
 
     def post(self, request):
@@ -786,6 +760,7 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             form_values=form_values,
         )
         context["on_my_work"] = is_my_work_page(request)
+        context["on_calendar"] = is_calendar_page(request)
 
         if not form_values["title"]:
             context["form_error"] = "Add a title before creating the task."
@@ -827,6 +802,9 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
             )
             lifecycle.start(task)
             activity.record_created(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
+        # The form's due date is still a string on this instance: read it
+        # back as a date, or the panel can't show or compare it.
+        task.refresh_from_db()
 
         if context["on_my_work"]:
             return render_my_work_update(request, task)
@@ -886,7 +864,7 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
 
         board = _board_for_task(task)
         on_my_work = is_my_work_page(request)
-        is_calendar, _, _ = _calendar_params_from_request(request)
+        is_calendar = is_calendar_page(request)
         before_ids = set()
         if not on_my_work and not is_calendar and not _is_list_page(request):
             before = _build_board_context(request.user, board, request.session)
@@ -914,7 +892,8 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             return _render_list_update(request, board, task)
         context = _task_panel_context(request.user, task)
         if is_calendar:
-            return render(request, "partials/task_panel_update_response.html", context)
+            # Redraw the calendar too: a new due date moves the card.
+            return render_calendar_update(request, "partials/task_panel_calendar_response.html", context)
 
         after = _build_board_context(request.user, board, request.session)
         touched = before_ids | _lane_dom_ids_containing(after["lanes"], [task.pk])

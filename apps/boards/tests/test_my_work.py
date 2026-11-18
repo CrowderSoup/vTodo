@@ -130,8 +130,9 @@ def test_opening_a_workspace_goes_to_the_last_view(client, setup):
 
     assert response["Location"] == reverse("boards:board") + "?task=12"
     assert client.session[SESSION_KEY] == chores.pk
+    # Calendar isn't a workspace's view any more: a remembered one opens the List.
     assert client.get(reverse("workspaces:open", args=[chores.pk]) + "?view=calendar")["Location"] == reverse(
-        "calendar:calendar"
+        "list:list"
     )
     stranger = create_shared_workspace(user=setup["aaron"], name="Not hers")
     assert client.get(reverse("workspaces:open", args=[stranger.pk])).status_code == 404

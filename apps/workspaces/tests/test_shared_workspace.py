@@ -212,11 +212,13 @@ def test_viewers_do_not_get_drag_handles(client):
 
     _login(client, viewer, shared)
     board = client.get(reverse("boards:board")).content
-    calendar = client.get(reverse("calendar:calendar")).content
+    # The calendar shows the shared task (everyone's, this workspace), but its
+    # card can't be dragged: a viewer can't change it.
+    calendar = client.get(reverse("calendar:calendar"), {"everyone": "1", "scope": f"ws:{shared.pk}"}).content
+    assert b"Visible" in calendar
     assert b'draggable="true"' not in board
     assert b"col-drag-handle" not in board
     assert b'draggable="true"' not in calendar
-    assert b"calendar-drop-zone" not in calendar
 
     _login(client, member, shared)
     member_board = client.get(reverse("boards:board")).content
