@@ -138,7 +138,8 @@ def test_opening_a_project_scopes_every_view(client, avery):
     response = client.get(reverse("projects:open", args=[avery["chores"].pk]))
     assert response.status_code == 302
 
-    for name in ("list:list", "boards:board", "calendar:calendar"):
+    # Calendar isn't a view of one workspace any more, so it's List and Board.
+    for name in ("list:list", "boards:board"):
         page = client.get(reverse(name)).content.decode()
         assert '<h1 class="page-heading">Chores</h1>' in page, name
         assert "Vacuum" in page

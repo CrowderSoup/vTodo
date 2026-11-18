@@ -25,8 +25,7 @@ def test_calendar_view_200s_with_expected_context_keys(logged_in_client):
     assert response.status_code == 200
     for key in (
         "weeks", "undated_tasks", "month_label", "year", "month",
-        "prev_year", "prev_month", "next_year", "next_month",
-        "today_year", "today_month", "active_filter", "hide_due_filter",
+        "prev_link", "today_link", "next_link", "scope", "everyone", "scope_groups",
     ):
         assert key in response.context, f"missing context key: {key}"
 
@@ -46,10 +45,8 @@ def test_calendar_view_honors_year_month_query_params(logged_in_client):
     response = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 2})
     assert response.context["year"] == 2026
     assert response.context["month"] == 2
-    assert response.context["prev_year"] == 2026
-    assert response.context["prev_month"] == 1
-    assert response.context["next_year"] == 2026
-    assert response.context["next_month"] == 3
+    assert response.context["prev_link"] == "?year=2026&month=1"
+    assert response.context["next_link"] == "?year=2026&month=3"
 
 
 @pytest.mark.django_db
@@ -123,7 +120,8 @@ def test_undated_task_appears_only_in_undated_tasks(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_completed_and_overdue_tasks_still_shown(logged_in_client):
+def test_overdue_tasks_show_and_done_ones_dont(logged_in_client):
+    """Like My work: what's still to do, overdue included."""
     client, user = logged_in_client
     today = timezone.localdate()
     yesterday = today - timedelta(days=1)
@@ -136,7 +134,7 @@ def test_completed_and_overdue_tasks_still_shown(logged_in_client):
     response = client.get(reverse("calendar:calendar"))
     all_cell_tasks = [t for week in response.context["weeks"] for cell in week for t in cell["tasks"]]
     titles = [t.title for t in all_cell_tasks]
-    assert "Done yesterday" in titles
+    assert "Done yesterday" not in titles
     assert "Overdue open" in titles
 
 
@@ -175,61 +173,6 @@ def test_day_overflow_truncates_and_counts_remainder(logged_in_client):
 # ---------------------------------------------------------------------------
 # Filters shared with board (session-keyed by board.pk)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.django_db
-def test_calendar_honors_board_session_tag_filter(logged_in_client):
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    today = timezone.localdate()
-    Task.objects.create(user=user, title="Tagged", status="todo", due_date=today, tags=["urgent"])
-    Task.objects.create(user=user, title="Untagged", status="todo", due_date=today)
-
-    client.post(reverse("boards:board-filter"), {"tags": "urgent", "board_id": board.pk})
-    response = client.get(reverse("calendar:calendar"))
-
-    all_cell_tasks = [t for week in response.context["weeks"] for cell in week for t in cell["tasks"]]
-    titles = [t.title for t in all_cell_tasks]
-    assert "Tagged" in titles
-    assert "Untagged" not in titles
-
-
-@pytest.mark.django_db
-def test_calendar_ignores_board_due_filter(logged_in_client):
-    """Board's 'due=overdue' session filter is deliberately not applied on
-    calendar -- month navigation is calendar's equivalent, so a dated non-overdue
-    task must still show even if 'overdue' is the active board filter."""
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    today = timezone.localdate()
-    Task.objects.create(user=user, title="Due today", status="todo", due_date=today)
-
-    client.post(reverse("boards:board-filter"), {"due": "overdue", "board_id": board.pk})
-    response = client.get(reverse("calendar:calendar"))
-
-    all_cell_tasks = [t for week in response.context["weeks"] for cell in week for t in cell["tasks"]]
-    assert "Due today" in [t.title for t in all_cell_tasks]
-
-
-@pytest.mark.django_db
-def test_calendar_excludes_tasks_from_collapsed_lane(logged_in_client):
-    """A lane collapsed on the board (LaneHideView) must still hide its tasks
-    from the calendar -- collapsing only changes the board's own rendering."""
-    from apps.tasks.models import TaskStatus
-
-    client, user = logged_in_client
-    status = TaskStatus.objects.get(user=user, slug="todo")
-    today = timezone.localdate()
-    Task.objects.create(user=user, title="In collapsed lane", status="todo", due_date=today)
-    Task.objects.create(user=user, title="Elsewhere", status="backlog", due_date=today)
-
-    client.post(reverse("boards:lane-hide", args=[f"status:{status.pk}"]))
-    response = client.get(reverse("calendar:calendar"))
-
-    all_cell_tasks = [t for week in response.context["weeks"] for cell in week for t in cell["tasks"]]
-    titles = [t.title for t in all_cell_tasks]
-    assert "In collapsed lane" not in titles
-    assert "Elsewhere" in titles
 
 
 # ---------------------------------------------------------------------------
@@ -363,39 +306,6 @@ def test_mark_complete_from_panel_on_calendar_page_refreshes_calendar(logged_in_
     assert "board-column" not in content
 
 
-@pytest.mark.django_db
-def test_board_filter_from_calendar_page_rerenders_calendar_body(logged_in_client):
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-
-    response = client.post(
-        reverse("boards:board-filter"),
-        {"board_id": board.pk, "tags": "urgent"},
-        HTTP_HX_CURRENT_URL=_calendar_current_url(),
-    )
-    content = response.content.decode()
-    assert response.status_code == 200
-    assert "calendar-month-grid" in content
-
-
-@pytest.mark.django_db
-def test_saved_filter_load_from_calendar_page_rerenders_calendar_body(logged_in_client):
-    from apps.boards.models import SavedFilter
-
-    client, user = logged_in_client
-    board = Board.objects.get(user=user)
-    saved = SavedFilter.objects.create(board=board, name="Urgent", filter_config={"tags": ["urgent"]})
-
-    response = client.post(
-        reverse("boards:filter-load", args=[saved.pk]),
-        {},
-        HTTP_HX_CURRENT_URL=_calendar_current_url(),
-    )
-    content = response.content.decode()
-    assert response.status_code == 200
-    assert "calendar-month-grid" in content
-
-
 # ---------------------------------------------------------------------------
 # Task panel: due_date pre-fill, origin-aware responses
 # ---------------------------------------------------------------------------
@@ -477,7 +387,7 @@ def test_task_panel_update_from_board_oob_uses_full_card(logged_in_client):
 
 
 def _calendar_nav_link_html(content):
-    match = re.search(r'<a (?:class="[^"]*" )?href="/calendar/"[^>]*>.*?Calendar</a>', content)
+    match = re.search(r'<a class="[^"]*" href="/calendar/"[^>]*>.*?Calendar</span></a>', content)
     assert match, "calendar nav link not found"
     return match.group(0)
 
@@ -486,7 +396,7 @@ def _calendar_nav_link_html(content):
 def test_calendar_nav_link_active_on_calendar_page(logged_in_client):
     client, _ = logged_in_client
     response = client.get(reverse("calendar:calendar"))
-    assert "is-active" in _calendar_nav_link_html(response.content.decode())  # the Calendar tab
+    assert "is-active" in _calendar_nav_link_html(response.content.decode())  # in the sidebar, under My work
 
 
 @pytest.mark.django_db
@@ -494,3 +404,129 @@ def test_calendar_nav_link_inactive_on_board_page(logged_in_client):
     client, _ = logged_in_client
     response = client.get(reverse("boards:board"))
     assert "is-active" not in _calendar_nav_link_html(response.content.decode())
+
+
+# ---------------------------------------------------------------------------
+# Every workspace: yours, everyone's, one scope
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_workspaces(db):
+    from apps.tasks.models import Project
+    from apps.workspaces.models import Membership
+    from apps.workspaces.services import create_shared_workspace, ensure_personal_workspace
+
+    me = User.objects.create_user(username="me", display_name="Me")
+    avery = User.objects.create_user(username="avery", display_name="Avery")
+    personal = ensure_personal_workspace(me)
+    family = create_shared_workspace(user=me, name="Family")
+    Membership.objects.create(workspace=family, user=avery, role=Membership.ROLE_MEMBER)
+    house = Project.objects.create(workspace=family, name="House", created_by=me)
+    day = date(2026, 6, 10)
+    Task.objects.create(user=me, workspace=personal, title="Dentist", due_date=day)
+    Task.objects.create(user=me, workspace=family, project=house, title="Gutters", due_date=day)
+    Task.objects.create(user=avery, workspace=family, title="Avery's thing", due_date=day)
+    return {"me": me, "avery": avery, "personal": personal, "family": family, "house": house}
+
+
+def _titles(response):
+    return sorted(t.title for week in response.context["weeks"] for cell in week for t in cell["tasks"] + cell["overflow_tasks"])
+
+
+@pytest.mark.django_db
+def test_the_calendar_is_yours_from_every_workspace(client, two_workspaces):
+    client.force_login(two_workspaces["me"])
+    june = {"year": 2026, "month": 6}
+    # Yours, as My work counts it: your Personal task and the Family task you
+    # made, not Avery's.
+    assert _titles(client.get(reverse("calendar:calendar"), june)) == ["Dentist", "Gutters"]
+    # Everyone's adds hers.
+    assert _titles(client.get(reverse("calendar:calendar"), {**june, "everyone": "1"})) == [
+        "Avery's thing", "Dentist", "Gutters",
+    ]
+    family, house = two_workspaces["family"], two_workspaces["house"]
+    scoped = client.get(reverse("calendar:calendar"), {**june, "everyone": "1", "scope": f"ws:{family.pk}"})
+    assert _titles(scoped) == ["Avery's thing", "Gutters"]
+    inbox = client.get(reverse("calendar:calendar"), {**june, "everyone": "1", "scope": f"ws:{family.pk}:inbox"})
+    assert _titles(inbox) == ["Avery's thing"]
+    project = client.get(reverse("calendar:calendar"), {**june, "scope": f"ws:{family.pk}:p:{house.pk}"})
+    assert _titles(project) == ["Gutters"]
+    # The month links keep the filters.
+    assert "scope=ws" in scoped.context["next_link"] and "everyone=1" in scoped.context["next_link"]
+
+
+@pytest.mark.django_db
+def test_a_scope_that_isnt_yours_is_every_workspace(client, two_workspaces):
+    from apps.workspaces.services import ensure_personal_workspace
+
+    stranger = User.objects.create_user(username="stranger")
+    theirs = ensure_personal_workspace(stranger)
+    Task.objects.create(user=stranger, workspace=theirs, title="Not yours", due_date=date(2026, 6, 10))
+    client.force_login(two_workspaces["me"])
+    page = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6, "everyone": "1", "scope": f"ws:{theirs.pk}"})
+    assert "Not yours" not in _titles(page) and "Dentist" in _titles(page)
+
+
+@pytest.mark.django_db
+def test_a_card_opens_in_its_own_workspace(client, two_workspaces):
+    client.force_login(two_workspaces["me"])
+    page = client.get(reverse("calendar:calendar"), {"year": 2026, "month": 6}).content.decode()
+    gutters = Task.objects.get(title="Gutters")
+    assert f'data-panel-task="{gutters.pk}" data-panel-workspace="{two_workspaces["family"].pk}"' in page
+
+
+@pytest.mark.django_db
+def test_dragging_a_task_from_another_workspace(client, two_workspaces):
+    """The drag carries no workspace: the task's own decides, and the
+    calendar comes back with the filters it had."""
+    me, family = two_workspaces["me"], two_workspaces["family"]
+    client.force_login(me)
+    gutters = Task.objects.get(title="Gutters")
+    response = client.post(
+        reverse("calendar:task-reschedule", args=[gutters.pk]),
+        {"due_date": "2026-06-20"},
+        HTTP_HX_REQUEST="true",
+        HTTP_HX_CURRENT_URL=f"http://testserver/calendar/?year=2026&month=6&everyone=1&scope=ws:{family.pk}",
+    )
+    assert response.status_code == 200, response.content
+    gutters.refresh_from_db()
+    assert gutters.due_date == date(2026, 6, 20)
+    assert response.context["everyone"] and response.context["scope"] == f"ws:{family.pk}"
+
+    # A workspace you only view: no.
+    from apps.workspaces.models import Membership
+
+    viewer = User.objects.create_user(username="viewer")
+    Membership.objects.create(workspace=family, user=viewer, role=Membership.ROLE_VIEWER)
+    client.force_login(viewer)
+    assert client.post(reverse("calendar:task-reschedule", args=[gutters.pk]), {"due_date": ""}).status_code == 403
+    stranger = User.objects.create_user(username="stranger2")
+    client.force_login(stranger)
+    assert client.post(reverse("calendar:task-reschedule", args=[gutters.pk]), {"due_date": ""}).status_code == 404
+
+
+@pytest.mark.django_db
+def test_list_and_board_no_longer_have_a_calendar_tab(logged_in_client):
+    client, _ = logged_in_client
+    for name in ("list:list", "boards:board"):
+        tabs = client.get(reverse(name)).content.decode().split('class="view-tabs"')[1].split("</nav>")[0]
+        assert "/calendar/" not in tabs, name
+
+
+@pytest.mark.django_db
+def test_a_new_task_from_a_day_shows_its_date_in_the_panel(client, two_workspaces):
+    """The day's + makes the task in the active workspace, due that day, and
+    the panel says so (the date used to come back blank)."""
+    client.force_login(two_workspaces["me"])
+    response = client.post(
+        reverse("boards:task-panel-create"),
+        {"title": "Pick up the turkey", "due_date": "2026-11-25"},
+        HTTP_HX_REQUEST="true",
+        HTTP_HX_CURRENT_URL="http://testserver/calendar/?year=2026&month=11",
+    )
+    assert response.status_code == 200, response.content
+    body = response.content.decode()
+    assert "Nov 25, 2026" in body
+    assert 'data-panel-task="' in body.split('id="task-list-content"')[1]  # the calendar, redrawn
+    assert Task.objects.get(title="Pick up the turkey").workspace_id == two_workspaces["personal"].pk

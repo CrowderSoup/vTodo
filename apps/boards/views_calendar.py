@@ -1,19 +1,35 @@
+"""Calendar: your work by due date, from every workspace you're in.
+
+Like My work, it asks "what's on my plate, and when?" rather than "what's in
+this workspace?", so there's one Calendar, beside My work, not one per
+workspace. By default it shows what My work shows (tasks that are yours,
+see mine_q); "Everyone's" shows every open task, and a scope narrows it to
+one workspace, its Inbox, or a project. Both are in the page's URL
+(?scope=ws:3:p:7&everyone=1), so a change made from the calendar (the task
+panel, a drag) redraws it as it was, read back from HX-Current-URL.
+
+New tasks from the calendar go in the active workspace, as on My work. A
+task opened from it acts in its own workspace (the panel sends
+X-Workspace-Id), and a drag checks the task's workspace, not the active one.
+"""
+
 import calendar as calendar_module
 from datetime import date
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.http import HttpResponse
-from django.shortcuts import render
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views import View
 
 from apps.attachments.selectors import set_attachment_counts
-from apps.tasks.selectors import board_tasks_qs, get_task_or_404, reschedule_task
-from apps.workspaces.access import ensure_can_write
+from apps.tasks.activity import source_for_request
+from apps.tasks.models import Project, Task
+from apps.tasks.selectors import mine_q, reschedule_task
+from apps.workspaces.access import membership_on, memberships_for
 
-from .filtering import CALENDAR_IGNORES, board_filter_for
-from .selectors import resolve_board
-from .views import _hidden_lane_context, _status_context_for, filter_bar_context
+from .views import _status_context_for
 
 DAY_OVERFLOW_THRESHOLD = 3
 
@@ -36,33 +52,92 @@ def _normalize_year_month(year_param, month_param):
     return year, month
 
 
-def _build_calendar_context(user, board, year, month, session=None):
-    today = timezone.localdate()
+def calendar_query(request):
+    """The calendar's state: from the page's own URL for the page itself, or
+    from HX-Current-URL for a change made on it (a drag, the task panel)."""
+    if request.headers.get("HX-Current-URL"):
+        query = parse_qs(urlparse(request.headers["HX-Current-URL"]).query)
+        return {key: values[0] for key, values in query.items()}
+    return request.GET.dict()
 
-    # The board's due-date filter and search don't apply here: month navigation
-    # is the calendar's due-date filter, and the calendar has no search box.
-    task_filter = board_filter_for(board, session).without(CALENDAR_IGNORES)
-    hidden_lane_matchers, hidden_lane_summaries = _hidden_lane_context(
-        user, board, set(task_filter.hidden_lanes)
+
+def _parse_scope(scope, writable_ids, member_ids):
+    """"", "ws:3", "ws:3:inbox" or "ws:3:p:7" as (workspace_id, project):
+    project is None (all of it), "inbox", or a project id. Anything that
+    isn't one of your workspaces is all of them."""
+    parts = (scope or "").split(":")
+    if len(parts) < 2 or parts[0] != "ws" or not parts[1].isdigit() or int(parts[1]) not in member_ids:
+        return None, None
+    workspace_id = int(parts[1])
+    if len(parts) == 3 and parts[2] == "inbox":
+        return workspace_id, "inbox"
+    if len(parts) == 4 and parts[2] == "p" and parts[3].isdigit():
+        return workspace_id, int(parts[3])
+    return workspace_id, None
+
+
+def calendar_tasks(user, scope="", everyone=False):
+    """Open tasks for the calendar, each with its workspace and whether you
+    can change it (task.can_write)."""
+    memberships = memberships_for(user)
+    member_ids = [m.workspace_id for m in memberships]
+    writable = {m.workspace_id for m in memberships if m.can_write()}
+    workspace_id, project = _parse_scope(scope, writable, member_ids)
+    ids = [workspace_id] if workspace_id else member_ids
+    tasks = Task.objects.filter(workspace_id__in=ids, is_archived=False).open()
+    if project == "inbox":
+        tasks = tasks.filter(project__isnull=True)
+    elif project is not None:
+        tasks = tasks.filter(project_id=project)
+    if not everyone:
+        tasks = tasks.filter(mine_q(user, ids))
+    tasks = list(set_attachment_counts(tasks.select_related("workspace", "project", "assignee")))
+    for task in tasks:
+        task.can_write = task.workspace_id in writable
+    return tasks
+
+
+def scope_options(user):
+    """The scope picker: every workspace, then its Inbox and projects."""
+    memberships = sorted(
+        memberships_for(user),
+        key=lambda m: (m.workspace.kind != m.workspace.KIND_PERSONAL, m.workspace.name.lower()),
     )
+    projects = {}
+    for project in Project.objects.filter(
+        workspace_id__in=[m.workspace_id for m in memberships], is_archived=False
+    ).order_by("name"):
+        projects.setdefault(project.workspace_id, []).append(project)
+    groups = []
+    for membership in memberships:
+        ws = membership.workspace
+        options = [(f"ws:{ws.pk}", f"All of {ws.name}"), (f"ws:{ws.pk}:inbox", f"{ws.name} · Inbox")]
+        options += [(f"ws:{ws.pk}:p:{p.pk}", f"{ws.name} · {p.name}") for p in projects.get(ws.pk, [])]
+        groups.append({"label": ws.name, "options": options})
+    return groups
+
+
+def build_calendar_context(user, query):
+    """Everything the calendar page and its partials draw, for `query` (see
+    calendar_query): year, month, scope, everyone."""
+    today = timezone.localdate()
+    year, month = _normalize_year_month(query.get("year"), query.get("month"))
+    scope = query.get("scope", "")
+    everyone = query.get("everyone") == "1"
 
     cal = calendar_module.Calendar(firstweekday=6)  # Sunday-start weeks
     weeks = cal.monthdatescalendar(year, month)
     grid_start, grid_end = weeks[0][0], weeks[-1][-1]
 
-    all_tasks = task_filter.apply(set_attachment_counts(task_filter.scope(board_tasks_qs(board)).filter(is_archived=False)), today)
-    if hidden_lane_matchers:
-        all_tasks = [t for t in all_tasks if not any(matches(t) for matches in hidden_lane_matchers)]
-
-    dated = [t for t in all_tasks if t.due_date and grid_start <= t.due_date <= grid_end]
-    undated = [t for t in all_tasks if not t.due_date]
-
+    all_tasks = calendar_tasks(user, scope, everyone)
     statuses, done_slug, active_slug = _status_context_for(user)
+    for task in all_tasks:
+        task.done_slug, task.active_slug = done_slug, active_slug
 
     by_date = {}
-    for t in dated:
-        t.done_slug, t.active_slug = done_slug, active_slug
-        by_date.setdefault(t.due_date, []).append(t)
+    for task in all_tasks:
+        if task.due_date and grid_start <= task.due_date <= grid_end:
+            by_date.setdefault(task.due_date, []).append(task)
 
     def _sort_key(t):
         # date-only ("all-day") tasks first, then chronological by due_time
@@ -85,54 +160,73 @@ def _build_calendar_context(user, board, year, month, session=None):
             })
         weeks_ctx.append(cells)
 
-    undated_sorted = sorted(undated, key=lambda t: (t.order, t.created_at))
-    for t in undated_sorted:
-        t.done_slug, t.active_slug = done_slug, active_slug
+    undated = sorted(
+        (t for t in all_tasks if not t.due_date),
+        key=lambda t: (t.workspace.name.lower(), t.order, t.created_at),
+    )
+
+    def link(**changes):
+        state = {"year": year, "month": month, "scope": scope, "everyone": "1" if everyone else ""}
+        state.update(changes)
+        return "?" + urlencode({key: value for key, value in state.items() if value})
 
     prev_year, prev_month = _shift_month(year, month, -1)
     next_year, next_month = _shift_month(year, month, 1)
-
     return {
-        "board": board,
         "year": year,
         "month": month,
         "month_label": date(year, month, 1).strftime("%B %Y"),
         "weeks": weeks_ctx,
-        "undated_tasks": undated_sorted,
+        "undated_tasks": undated,
         "statuses": statuses,
         "done_slug": done_slug,
         "active_slug": active_slug,
         "today": today,
-        "prev_year": prev_year,
-        "prev_month": prev_month,
-        "next_year": next_year,
-        "next_month": next_month,
-        "today_year": today.year,
-        "today_month": today.month,
-        **filter_bar_context(
-            task_filter, hidden_lane_summaries, list(board.saved_filters.all()), CALENDAR_IGNORES
-        ),
-        "hide_due_filter": True,
+        "scope": scope,
+        "everyone": everyone,
+        "scope_groups": scope_options(user),
+        "prev_link": link(year=prev_year, month=prev_month),
+        "today_link": link(year=today.year, month=today.month),
+        "next_link": link(year=next_year, month=next_month),
+        # Day cells take drops (and +) when you can change something here.
+        "can_drop": any(m.can_write() for m in memberships_for(user)),
     }
+
+
+def render_calendar_update(request, template="calendar/_calendar_body.html", extra=None):
+    """A change made on the calendar page: redraw it as the page had it."""
+    context = build_calendar_context(request.user, calendar_query(request))
+    if extra:
+        context.update(extra)
+    return render(request, template, context)
+
+
+def is_calendar_page(request):
+    """Whether an htmx request came from the calendar page."""
+    from django.urls import reverse
+
+    path = urlparse(request.headers.get("HX-Current-URL", "")).path
+    return path == reverse("calendar:calendar")
 
 
 class CalendarView(LoginRequiredMixin, View):
     def get(self, request):
-        from .views_projects import remember_view
-
-        remember_view(request, "calendar")
-        board = resolve_board(request.user)
-        year, month = _normalize_year_month(request.GET.get("year"), request.GET.get("month"))
-        context = _build_calendar_context(request.user, board, year, month, request.session)
+        context = build_calendar_context(request.user, calendar_query(request))
+        context["on_calendar"] = True
         return render(request, "calendar/calendar.html", context)
 
 
 class TaskRescheduleView(LoginRequiredMixin, View):
-    def post(self, request, pk):
-        from .views import _board_for_task, _calendar_params_from_request
+    """Drag a card to a day (or to No due date). The task can be in any of
+    your workspaces; you need write access to that one."""
 
-        ensure_can_write(request)
-        task = get_task_or_404(request.user, pk)
+    def post(self, request, pk):
+        task = get_object_or_404(Task, pk=pk)
+        membership = membership_on(request.user, task.workspace_id)
+        if membership is None:
+            raise Http404()
+        if not membership.can_write():
+            return HttpResponse(status=403)
         raw = request.POST.get("due_date", "").strip()
         new_due_date = None
         if raw:
@@ -140,17 +234,5 @@ class TaskRescheduleView(LoginRequiredMixin, View):
                 new_due_date = date.fromisoformat(raw)
             except ValueError:
                 return HttpResponse(status=422)
-
-        reschedule_task(request.user, task, new_due_date)
-
-        board = _board_for_task(task)
-        # The drag-and-drop POST carries no ?year=&month= of its own -- read the
-        # month the calendar page currently has open from HX-Current-URL (the same
-        # mechanism the board/calendar page-detection helpers use), so a reschedule
-        # doesn't snap the view back to today's month.
-        _, year, month = _calendar_params_from_request(request)
-        if year is None:
-            ref = new_due_date or timezone.localdate()
-            year, month = ref.year, ref.month
-        context = _build_calendar_context(request.user, board, year, month, request.session)
-        return render(request, "calendar/_calendar_body.html", context)
+        reschedule_task(request.user, task, new_due_date, source=source_for_request(request))
+        return render_calendar_update(request)

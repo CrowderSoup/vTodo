@@ -27,12 +27,14 @@ from apps.workspaces.access import SESSION_KEY, membership_on
 from .filtering import board_filter_for, save_board_filter
 from .models import Board
 
-VIEW_URLS = {"list": "list:list", "board": "boards:board", "calendar": "calendar:calendar"}
+# Calendar isn't a view of one workspace any more (views_calendar.py): a
+# remembered "calendar" opens the List.
+VIEW_URLS = {"list": "list:list", "board": "boards:board"}
 LAST_VIEW_KEY = "vtodo_last_view"
 
 
 def remember_view(request, view):
-    """List, Board and Calendar call this, so opening a workspace or project
+    """List and Board call this, so opening a workspace or project
     from the sidebar lands on the view you were last using."""
     request.session[LAST_VIEW_KEY] = view
 
