@@ -170,6 +170,9 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     // Later starts closed, as on the website; Browse opens the project sheet.
     var laterOpen by rememberSaveable { mutableStateOf(false) }
     var picking by rememberSaveable { mutableStateOf(false) }
+    // Browse opens the same sheet as the title, but what you pick from it is
+    // that list (all its open tasks), as on the website. Only a pick switches.
+    var browsing by rememberSaveable { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
     var focusSearch by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -195,7 +198,11 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     viewModel,
                     today,
                     picking = picking,
-                    onPicking = { picking = it },
+                    onPicking = {
+                        picking = it
+                        if (!it) browsing = false
+                    },
+                    onPicked = { if (browsing) viewModel.showSection(Section.Open) },
                     onSearch = { focusSearch = true },
                 )
             }
@@ -268,7 +275,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             ),
             right = listOf(
                 PillItem(stringResource(R.string.browse), VIcons.Grid, state.section == Section.Open) {
-                    viewModel.showSection(Section.Open)
+                    browsing = true
                     picking = true
                 },
             ),
@@ -289,6 +296,7 @@ private fun ListHeader(
     today: LocalDate,
     picking: Boolean,
     onPicking: (Boolean) -> Unit,
+    onPicked: () -> Unit,
     onSearch: () -> Unit,
 ) {
     var menu by rememberSaveable { mutableStateOf(false) }
@@ -331,7 +339,7 @@ private fun ListHeader(
                 RoundButton(icon = VIcons.Refresh, description = stringResource(R.string.refresh), onClick = viewModel::refresh)
             }
         }
-        ScopeTitle(state, viewModel, today, picking, onPicking)
+        ScopeTitle(state, viewModel, today, picking, onPicking, onPicked)
     }
 }
 
@@ -346,6 +354,7 @@ private fun ScopeTitle(
     today: LocalDate,
     picking: Boolean,
     onPicking: (Boolean) -> Unit,
+    onPicked: () -> Unit,
 ) {
     val scope = state.query.scope
     val workspace = state.workspaces.workspaceOf(scope)
@@ -388,6 +397,7 @@ private fun ScopeTitle(
             workspaces = state.workspaces,
             tasks = if (state.query.everyone) state.open else state.open.filter { it.isMine },
             onPick = {
+                onPicked()
                 onPicking(false)
                 viewModel.showScope(it)
             },
