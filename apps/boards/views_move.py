@@ -176,7 +176,9 @@ class ListBulkView(LoginRequiredMixin, View):
                 reschedule_task(request.user, task, due, source=source)
             if due is None:
                 return answer(f"Cleared the due date on {_count(len(tasks))}.")
-            return answer(f"Set {_count(len(tasks))} due {due.strftime('%b')} {due.day}.")
+            from apps.tasks.templatetags.dates import short_date
+
+            return answer(f"Set {_count(len(tasks))} due {short_date(due)}.")
 
         statuses, done_slug, _active = _status_context_for(request.user)
         slug = done_slug if action == "complete" else request.POST.get("status", "")

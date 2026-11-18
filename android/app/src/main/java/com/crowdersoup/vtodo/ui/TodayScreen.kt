@@ -53,6 +53,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.shortDate
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.ProjectScope
@@ -524,7 +525,7 @@ private fun EmptyState(emptyText: String, query: ListQuery, viewModel: AppViewMo
 
 /** "Nov 14", "Today", "Today · 3:00 PM": the group already says whether it's late. */
 private fun shortDue(due: LocalDate, time: LocalTime?, today: LocalDate, locale: Locale): String {
-    val day = if (due == today) "Today" else due.format(DateTimeFormatter.ofPattern("MMM d", locale))
+    val day = if (due == today) "Today" else shortDate(due, today, locale)
     val clock = time?.format(DateTimeFormatter.ofPattern("h:mm a", locale))
     return if (clock == null) day else "$day · $clock"
 }

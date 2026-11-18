@@ -187,9 +187,16 @@ fun parseDueInput(text: String): Result<LocalDate?> {
     return Result.success(date)
 }
 
+/**
+ * A date, said the vSuite way: "Nov 17", with the year only when it isn't
+ * this one ("Nov 17, 2025"). The website's |short_date says it the same.
+ */
+fun shortDate(date: LocalDate, today: LocalDate, locale: Locale): String =
+    date.format(DateTimeFormatter.ofPattern(if (date.year == today.year) "MMM d" else "MMM d, yyyy", locale))
+
 fun dueLabel(task: TodayTask, today: LocalDate, locale: Locale): String {
     val day = if (task.dueDate < today) {
-        "Overdue · " + task.dueDate.format(DateTimeFormatter.ofPattern("MMM d", locale))
+        "Overdue · " + shortDate(task.dueDate, today, locale)
     } else {
         "Today"
     }
@@ -204,9 +211,9 @@ fun openDateLabel(task: OpenTask, today: LocalDate, locale: Locale): String? {
 
 fun dueChipLabel(due: LocalDate, time: LocalTime?, today: LocalDate, locale: Locale): String {
     val day = when {
-        due < today -> "Overdue · " + due.format(DateTimeFormatter.ofPattern("MMM d", locale))
+        due < today -> "Overdue · " + shortDate(due, today, locale)
         due == today -> "Today"
-        else -> due.format(DateTimeFormatter.ofPattern("MMM d", locale))
+        else -> shortDate(due, today, locale)
     }
     val clock = time?.format(DateTimeFormatter.ofPattern("h:mm a", locale))
     return if (clock == null) day else "$day · $clock"

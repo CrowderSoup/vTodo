@@ -522,13 +522,14 @@ def test_a_new_task_from_a_day_shows_its_date_in_the_panel(client, two_workspace
     client.force_login(two_workspaces["me"])
     response = client.post(
         reverse("boards:task-panel-create"),
-        {"title": "Pick up the turkey", "due_date": "2026-11-25"},
+        {"title": "Pick up the turkey", "due_date": f"{timezone.localdate().year + 1}-11-25"},
         HTTP_HX_REQUEST="true",
-        HTTP_HX_CURRENT_URL="http://testserver/calendar/?year=2026&month=11",
+        HTTP_HX_CURRENT_URL=f"http://testserver/calendar/?year={timezone.localdate().year + 1}&month=11",
     )
     assert response.status_code == 200, response.content
     body = response.content.decode()
-    assert "Nov 25, 2026" in body
+    # Another year's date says its year.
+    assert f"Nov 25, {timezone.localdate().year + 1}" in body
     assert 'data-panel-task="' in body.split('id="task-list-content"')[1]  # the calendar, redrawn
     assert Task.objects.get(title="Pick up the turkey").workspace_id == two_workspaces["personal"].pk
 
