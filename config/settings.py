@@ -226,15 +226,31 @@ WSGI_APPLICATION = "config.wsgi.application"
 DATABASES = {
     "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
 }
+# DATABASE_PORT moves the connection to another port of the same server: 25061
+# is DigitalOcean's PgBouncer pool, which is named after its database and
+# takes the same login (crowder-cloud's docs/database-users.md). It's set in
+# config/deploy.yml, so moving onto the pool or off it is a commit, not a
+# change to the DATABASE_URL secret.
+if env("DATABASE_PORT", default=""):
+    DATABASES["default"]["PORT"] = env.int("DATABASE_PORT")
 # Keep each worker thread's database connection between requests. Production
 # Postgres is DigitalOcean's managed cluster, over TLS: a new connection is a
 # TCP and TLS handshake plus a password exchange, before any query, on every
 # click. Health checks reopen a connection the server has dropped instead of
 # failing the request. Each gunicorn thread holds one (GUNICORN_WORKERS x
-# GUNICORN_THREADS: 8 by default), so mind the cluster's connection limit
-# when raising either.
+# GUNICORN_THREADS: 8 by default).
 DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=600)
 DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
+# Behind DigitalOcean's PgBouncer pool (port 25061, transaction mode; see
+# crowder-cloud's docs/database-users.md) those 8 are clients of the pool, which
+# shares a few real connections with nothing else, so they don't count against
+# the cluster's limit. Transaction mode can hand each transaction a different
+# server connection, so nothing may outlive one: no server-side cursors
+# (.iterator()). psycopg2 doesn't prepare statements. Turning PGBOUNCER on
+# without a pool costs nothing.
+PGBOUNCER = env.bool("PGBOUNCER", default=str(DATABASES["default"].get("PORT", "")) == "25061")
+if PGBOUNCER:
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
 
 AUTH_USER_MODEL = "users.User"
 LOGIN_URL = "/login/"
