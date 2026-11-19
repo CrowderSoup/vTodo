@@ -35,7 +35,7 @@ def test_nothing_is_blocked_and_the_panel_still_works(page, login, transactional
 
     page.get_by_role("button", name="Water the plants").click()
     expect(panel).to_have_class(re.compile(r"\bopen\b"))
-    expect(page.locator(".EasyMDEContainer").first).to_be_visible()  # the comment editor loaded
+    expect(page.locator(".vsuite-editor .cm-content").first).to_be_visible()  # the comment editor loaded
     page.locator("#task-panel-content [data-close-panel]").first.click()
     expect(panel).not_to_have_class(re.compile(r"\bopen\b"))
 

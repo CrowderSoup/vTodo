@@ -7,7 +7,7 @@ Run only these with `pytest -m browser`, or leave them out with
 `pytest -m "not browser"`.
 
 Tests must run with no network. The page's scripts and stylesheets (htmx,
-EasyMDE, oat) are all in static/vendor/, and the browser context aborts any
+oat, vSuite's editor) are all in static/vendor/, and the browser context aborts any
 request that isn't to the live server. Static files come straight from the
 source tree, so a stale `collectstatic` output in staticfiles/ can't shadow
 them.

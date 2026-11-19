@@ -398,11 +398,11 @@ VUPLOAD_UPLOAD_ORIGIN = env(
 )
 
 # Content Security Policy (Django 6.0 built-in, ContentSecurityPolicyMiddleware).
-# Every script and stylesheet is vTodo's own (static/vendor/ holds htmx,
-# EasyMDE and oat), and no template has inline script or on*= handlers, so
-# scripts are 'self' only: injected markup can't run code. Styles still allow
-# inline style="" (templates set a few colours that way, and EasyMDE sets
-# styles as it draws). No form-action: sign-in and the MCP OAuth consent page
+# Every script and stylesheet is vTodo's own (static/vendor/ holds htmx, oat,
+# and vSuite's theme and Markdown editor), and no template has inline script
+# or on*= handlers, so scripts are 'self' only: injected markup can't run
+# code. Styles still allow inline style="" (templates set a few colours that
+# way, and the editor, CodeMirror, adds its own styles as it draws). No form-action: sign-in and the MCP OAuth consent page
 # redirect to Google, the OpenID Connect provider, and the client.
 SECURE_CSP = {
     "default-src": [CSP.SELF],

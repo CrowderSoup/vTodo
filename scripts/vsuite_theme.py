@@ -1,14 +1,16 @@
-"""Copy vSuite's shared theme into vTodo, or check the copy.
+"""Copy vSuite's shared theme and editor into vTodo, or check the copy.
 
-vTodo and vJournal share their colours, type and frame. They live in the
-vJournal repository (packages/theme). vTodo keeps a copy of the files it
-uses in static/vendor/vsuite-theme/, with SOURCE.json saying which vJournal
-commit they came from and each file's sha256.
+vTodo and vJournal share their colours, type, frame and Markdown editor.
+They live in the vJournal repository: packages/theme, and the editor built
+from packages/editor (server/static/web/vsuite-editor.js). vTodo keeps a
+copy of the files it uses in static/vendor/vsuite-theme/, with SOURCE.json
+saying which vJournal commit they came from and each file's sha256.
 
     uv run python scripts/vsuite_theme.py ../vJournal   # update from a checkout
     uv run python scripts/vsuite_theme.py --check       # the copy is untouched
 
-Never edit the copies: change packages/theme in vJournal, then update.
+Never edit the copies: change them in vJournal (and rebuild its web
+assets, for the editor), then update.
 tests/test_vsuite_theme.py runs the check in CI.
 """
 
@@ -20,7 +22,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-FILES = ["tokens.css", "frame.css"]
+# Each copied file, and where it is in vJournal.
+SOURCES = {
+    "tokens.css": "packages/theme/tokens.css",
+    "frame.css": "packages/theme/frame.css",
+    "editor.css": "packages/theme/editor.css",
+    "vsuite-editor.js": "server/static/web/vsuite-editor.js",
+}
+FILES = list(SOURCES)
 VENDOR = Path(__file__).resolve().parent.parent / "static" / "vendor" / "vsuite-theme"
 SOURCE = VENDOR / "SOURCE.json"
 
@@ -30,27 +39,29 @@ def sha256(path):
 
 
 def update(checkout):
-    theme = Path(checkout) / "packages" / "theme"
-    if not theme.is_dir():
-        sys.exit(f"No packages/theme in {checkout}: pass a vJournal checkout.")
+    root = Path(checkout)
+    missing = [path for path in SOURCES.values() if not (root / path).is_file()]
+    if missing:
+        sys.exit(f"No {', '.join(missing)} in {checkout}: pass a vJournal checkout.")
     commit = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     dirty = subprocess.run(
-        ["git", "-C", str(checkout), "status", "--porcelain", "--", "packages/theme"],
+        ["git", "-C", str(checkout), "status", "--porcelain", "--", *SOURCES.values()],
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
     if dirty:
-        sys.exit("packages/theme has uncommitted changes in that checkout: commit them first.")
+        sys.exit("Those files have uncommitted changes in that checkout: commit them first.")
     VENDOR.mkdir(parents=True, exist_ok=True)
-    for name in FILES:
-        shutil.copyfile(theme / name, VENDOR / name)
+    for name, path in SOURCES.items():
+        shutil.copyfile(root / path, VENDOR / name)
     SOURCE.write_text(
         json.dumps(
             {
-                "from": "vJournal packages/theme",
+                "from": "vJournal",
+                "sources": SOURCES,
                 "commit": commit,
                 "files": {name: sha256(VENDOR / name) for name in FILES},
             },

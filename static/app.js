@@ -136,88 +136,70 @@
 
   function destroyEditors() {
     if (notesEditor) {
-      notesEditor.toTextArea();
+      notesEditor.destroy();
       notesEditor = null;
     }
     if (commentEditor) {
-      commentEditor.toTextArea();
+      commentEditor.destroy();
       commentEditor = null;
     }
   }
 
-  // The editor toolbar: vJournal's buttons and icons, not EasyMDE's Font
-  // Awesome set (which it would fetch from a CDN).
-  function editorButton(name, action, icon, title) {
-    return {
-      name: name,
-      action: action,
-      title: title,
-      icon: '<svg class="i" aria-hidden="true"><use href="#i-' + icon + '"/></svg>',
-    };
+  // The Markdown editor for task notes and comments: vJournal's, the same in
+  // both apps (static/vendor/vsuite-theme/vsuite-editor.js, copied from
+  // vJournal by scripts/vsuite_theme.py). It's big, so it loads the first
+  // time a panel needs it, from <meta name="vsuite-editor">.
+  var editorScript = null;
+  function loadEditor() {
+    if (window.vsuiteEditor) {
+      return Promise.resolve(window.vsuiteEditor);
+    }
+    if (!editorScript) {
+      var meta = document.querySelector('meta[name="vsuite-editor"]');
+      editorScript = new Promise(function (resolve, reject) {
+        if (!meta) {
+          reject(new Error("No editor on this page."));
+          return;
+        }
+        var script = document.createElement("script");
+        script.src = meta.content;
+        script.onload = function () {
+          resolve(window.vsuiteEditor);
+        };
+        script.onerror = function () {
+          editorScript = null;
+          reject(new Error("The editor didn't load."));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return editorScript;
   }
 
-  function insertCheckbox(editor) {
-    var cm = editor.codemirror;
-    var line = cm.getCursor().line;
-    var text = cm.getLine(line);
-    if (/^\s*[-*] \[[ xX]\] /.test(text)) {
+  // The textarea stays what the form posts: the editor writes every change
+  // back to it. Until the editor loads, or if it can't, the textarea works.
+  function initTaskEditors() {
+    if (!document.getElementById("task-notes-editor") && !document.getElementById("task-comment-editor")) {
       return;
     }
-    var bullet = text.match(/^(\s*)[-*] /);
-    if (bullet) {
-      cm.replaceRange(bullet[0] + "[ ] ", { line: line, ch: 0 }, { line: line, ch: bullet[0].length });
-    } else {
-      cm.replaceRange("- [ ] ", { line: line, ch: 0 });
-    }
-    cm.focus();
-  }
-
-  function editorOptions(element, minHeight) {
-    var EasyMDE = window.EasyMDE;
-    return {
-      element: element,
-      spellChecker: false,
-      status: false,
-      autoDownloadFontAwesome: false,
-      minHeight: minHeight,
-      toolbar: [
-        editorButton("bold", EasyMDE.toggleBold, "bold", "Bold"),
-        editorButton("italic", EasyMDE.toggleItalic, "italic", "Italic"),
-        editorButton("heading", EasyMDE.toggleHeadingSmaller, "heading", "Heading"),
-        "|",
-        editorButton("unordered-list", EasyMDE.toggleUnorderedList, "bullets", "Bulleted list"),
-        editorButton("checkbox", insertCheckbox, "checkbox", "Checkbox"),
-        "|",
-        editorButton("link", EasyMDE.drawLink, "link", "Link"),
-        editorButton("code", EasyMDE.toggleCodeBlock, "code", "Code"),
-      ],
-    };
-  }
-
-  function initTaskEditors() {
-    var notesTextarea = document.getElementById("task-notes-editor");
-    if (notesTextarea && window.EasyMDE) {
-      if (notesEditor) {
-        notesEditor.toTextArea();
+    loadEditor().then(function () {
+      var notesTextarea = document.getElementById("task-notes-editor");
+      if (notesTextarea && !notesTextarea.hidden) {
+        if (notesEditor) {
+          notesEditor.destroy();
+        }
+        notesEditor = window.vsuiteEditor.mount(notesTextarea, { minHeight: "180px" });
       }
-      notesEditor = new window.EasyMDE(editorOptions(notesTextarea, "180px"));
-      notesEditor.codemirror.on("change", function () {
-        notesTextarea.value = notesEditor.value();
-      });
-      notesTextarea.value = notesEditor.value();
-    }
-
-    var commentTextarea = document.getElementById("task-comment-editor");
-    if (commentTextarea && window.EasyMDE) {
-      if (commentEditor) {
-        commentEditor.toTextArea();
+      var commentTextarea = document.getElementById("task-comment-editor");
+      if (commentTextarea && !commentTextarea.hidden) {
+        if (commentEditor) {
+          commentEditor.destroy();
+        }
+        commentEditor = window.vsuiteEditor.mount(commentTextarea, { minHeight: "90px" });
       }
-      commentEditor = new window.EasyMDE(editorOptions(commentTextarea, "100px"));
-      commentEditor.codemirror.on("change", function () {
-        commentTextarea.value = commentEditor.value();
-      });
-      commentTextarea.value = commentEditor.value();
-    }
+    }, function () {
+      /* The plain textareas still work. */
+    });
   }
 
   function getTagInputElements(container) {
@@ -1232,7 +1214,7 @@
 
   document.addEventListener("htmx:afterRequest", function (event) {
     if (event.target.id === "task-comment-form" && event.detail.successful && commentEditor) {
-      commentEditor.value("");
+      commentEditor.setValue("");
     }
   });
 
