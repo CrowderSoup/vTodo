@@ -180,6 +180,11 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
+    # Pages and API JSON, gzipped: List and Board are a few hundred KB of
+    # HTML. Below WhiteNoise, which serves static files pre-compressed and
+    # answers before this runs. (BREACH: Django masks the CSRF token anew on
+    # every response, which is the secret that attack goes after.)
+    "django.middleware.gzip.GZipMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -221,6 +226,15 @@ WSGI_APPLICATION = "config.wsgi.application"
 DATABASES = {
     "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
 }
+# Keep each worker thread's database connection between requests. Production
+# Postgres is DigitalOcean's managed cluster, over TLS: a new connection is a
+# TCP and TLS handshake plus a password exchange, before any query, on every
+# click. Health checks reopen a connection the server has dropped instead of
+# failing the request. Each gunicorn thread holds one (GUNICORN_WORKERS x
+# GUNICORN_THREADS: 8 by default), so mind the cluster's connection limit
+# when raising either.
+DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=600)
+DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 
 AUTH_USER_MODEL = "users.User"
 LOGIN_URL = "/login/"
@@ -252,7 +266,8 @@ STORAGES = {
 def cache_config(broker_url):
     """Redis when a broker is configured. In-memory when it is not.
 
-    The web process uses the cache for invite rate limiting only. Leaving
+    The web process uses the cache for invite rate limiting and sessions
+    (SESSION_ENGINE, written through to the database). Leaving
     CELERY_BROKER_URL unset lets the board run without Redis. Production sets
     the variable, and the Celery worker still needs Redis for Google Calendar
     sync.
@@ -276,6 +291,10 @@ def cache_config(broker_url):
 # used when someone starts Celery without configuring a broker.
 _celery_broker_url = env("CELERY_BROKER_URL", default="")
 CACHES = cache_config(_celery_broker_url)
+# Sessions read from the cache (Redis in production), written through to the
+# database so a Redis restart doesn't sign anyone out. Saves a session query
+# on every request.
+SESSION_ENGINE = "django.contrib.sessions.backends.cached_db"
 
 # Celery
 CELERY_BROKER_URL = _celery_broker_url or "redis://localhost:6379/0"

@@ -22,6 +22,23 @@ class ProjectError(Exception):
         self.status = status
 
 
+def open_projects_by_workspace(workspace_ids):
+    """{workspace_id: [its projects that aren't archived, by name]}, read
+    once per request: the sidebar and the calendar's scope picker both
+    want every one of your workspaces' projects."""
+    from apps.workspaces.access import request_memo
+
+    ids = tuple(sorted(set(workspace_ids)))
+
+    def load():
+        found = {}
+        for project in Project.objects.filter(workspace_id__in=ids, is_archived=False):
+            found.setdefault(project.workspace_id, []).append(project)
+        return found
+
+    return {ws: list(projects) for ws, projects in request_memo(("open_projects", ids), load).items()}
+
+
 def active_projects(workspace):
     """The workspace's projects that aren't archived, by name."""
     return list(Project.objects.filter(workspace=workspace, is_archived=False))

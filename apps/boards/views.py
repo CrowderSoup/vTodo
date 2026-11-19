@@ -45,7 +45,7 @@ from .filtering import (
     save_board_filter,
 )
 from .models import Board, SavedFilter
-from .selectors import resolve_board, user_can_access_board
+from .selectors import board_for_workspace, resolve_board, user_can_access_board
 from .views_my_work import is_my_work_page, render_my_work_update
 
 TASK_CHECKBOX_PATTERN = re.compile(r"<(?P<tag>li|p)>\[(?P<state>[xX ])\]\s*(?P<body>.*?)</(?P=tag)>", re.DOTALL)
@@ -53,7 +53,10 @@ TASK_CHECKBOX_PATTERN = re.compile(r"<(?P<tag>li|p)>\[(?P<state>[xX ])\]\s*(?P<b
 
 def _board_for_task(task):
     """The board a task belongs on: its workspace's board."""
-    return Board.objects.get(workspace_id=task.workspace_id)
+    board = board_for_workspace(task.workspace_id)
+    if board is None:
+        raise Board.DoesNotExist
+    return board
 
 
 def _board_from_post(request):

@@ -304,6 +304,9 @@ def board_filter_for(board, session):
 
 def save_board_filter(request, board, task_filter):
     all_filters = request.session.get(SESSION_KEY) or {}
-    all_filters[str(board.pk)] = task_filter.to_config()
+    config = task_filter.to_config()
+    if all_filters.get(str(board.pk)) == config:
+        return  # unchanged: no session write
+    all_filters[str(board.pk)] = config
     request.session[SESSION_KEY] = all_filters
     request.session.modified = True

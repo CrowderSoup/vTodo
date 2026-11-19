@@ -46,24 +46,23 @@ def _projects_nav(request, user, active):
     """The sidebar's projects: each of your workspaces (personal first) with
     its Inbox and projects and their open-task counts, plus where you are."""
     from apps.boards.filtering import board_filter_for
-    from apps.boards.models import Board
+    from apps.boards.selectors import board_for_workspace
     from apps.tasks.models import Project
-    from apps.tasks.projects import INBOX, open_counts
+    from apps.tasks.projects import INBOX, open_counts, open_projects_by_workspace
+    from apps.workspaces.access import memberships_for
 
     memberships = sorted(
-        Membership.objects.filter(user=user).select_related("workspace"),
+        memberships_for(user),
         key=lambda m: (m.workspace.kind != Workspace.KIND_PERSONAL, m.workspace.name.lower()),
     )
     spaces = [m.workspace for m in memberships]
-    projects = {}
-    for project in Project.objects.filter(workspace__in=spaces, is_archived=False):
-        projects.setdefault(project.workspace_id, []).append(project)
+    projects = open_projects_by_workspace(ws.pk for ws in spaces)
     counts = open_counts(spaces)
 
     on_page = getattr(request.resolver_match, "namespace", "") in WORKSPACE_PAGES
     scope = None
     if on_page:
-        board = Board.objects.filter(workspace=active).first()
+        board = board_for_workspace(active.pk)
         scope = board_filter_for(board, request.session).project if board else ""
 
     nav = []

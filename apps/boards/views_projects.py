@@ -25,7 +25,7 @@ from apps.tasks.projects import (
 from apps.workspaces.access import SESSION_KEY, membership_on
 
 from .filtering import board_filter_for, save_board_filter
-from .models import Board
+from .selectors import board_for_workspace
 
 # Calendar isn't a view of one workspace any more (views_calendar.py): a
 # remembered "calendar" opens the List.
@@ -35,8 +35,12 @@ LAST_VIEW_KEY = "vtodo_last_view"
 
 def remember_view(request, view):
     """List and Board call this, so opening a workspace or project
-    from the sidebar lands on the view you were last using."""
-    request.session[LAST_VIEW_KEY] = view
+    from the sidebar lands on the view you were last using.
+
+    Only when it changed: setting a session key saves the session at the
+    end of the request, and that's a database write on every page view."""
+    if request.session.get(LAST_VIEW_KEY) != view:
+        request.session[LAST_VIEW_KEY] = view
 
 
 def open_scope(request, workspace_id, project=""):
@@ -46,7 +50,7 @@ def open_scope(request, workspace_id, project=""):
     if membership_on(request.user, workspace_id) is None:
         raise Http404("No such workspace.")
     request.session[SESSION_KEY] = workspace_id
-    board = Board.objects.filter(workspace_id=workspace_id).first()
+    board = board_for_workspace(workspace_id)
     if board is not None:
         task_filter = board_filter_for(board, request.session)
         save_board_filter(request, board, task_filter.replace(project=str(project)))
