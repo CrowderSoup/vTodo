@@ -861,7 +861,10 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", function () {
+  // What a page needs once its body is in place: on first load, and again
+  // after each sidebar click (hx-boost swaps the whole body, so anything
+  // bound to an element inside it is bound again).
+  function initPage() {
     syncThemeSwitch();
     openTaskFromUrl();
     initProjectGroups();
@@ -898,6 +901,45 @@
           closeConfirmModal();
         }
       });
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", initPage);
+
+  // The sidebar and the phone's bar are hx-boost: a click fetches the next
+  // page and swaps its body in, so the stylesheets, scripts and fonts stay
+  // loaded. htmx keeps <body>'s own attributes, so carry the page's class
+  // (page-board, page-list...) over, and drop what the last page left open.
+  var boostedBodyClass = null;
+
+  // A sidebar click, not one of the other requests aimed at body with
+  // swap "none" (a card dropped on the board).
+  function isBoostedPage(event) {
+    return event.detail.target === document.body && event.detail.boosted === true;
+  }
+
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    if (!isBoostedPage(event)) {
+      return;
+    }
+    var match = /<body[^>]*\sclass="([^"]*)"/i.exec(event.detail.serverResponse || "");
+    boostedBodyClass = match ? match[1] : "";
+    // The panel and its editors are about to go with the old body.
+    destroyEditors();
+  });
+
+  document.addEventListener("htmx:afterSwap", function (event) {
+    if (!isBoostedPage(event) || boostedBodyClass === null) {
+      return;
+    }
+    document.body.className = boostedBodyClass;
+    boostedBodyClass = null;
+    setSidebarOpen(false);
+  });
+
+  document.addEventListener("htmx:afterSettle", function (event) {
+    if (isBoostedPage(event)) {
+      initPage();
     }
   });
 

@@ -33,4 +33,7 @@ RUN addgroup --system app && adduser --system --ingroup app app \
 USER app
 
 EXPOSE 8000
-CMD ["sh", "-c", "uv run manage.py migrate && uv run gunicorn config.wsgi:application -b 0.0.0.0:${PORT:-8000} -w ${GUNICORN_WORKERS:-2}"]
+# Threads let a worker answer the requests htmx sends side by side (a page and
+# its panel) instead of queueing them behind each other. Each thread keeps its
+# own database connection (CONN_MAX_AGE in config/settings.py).
+CMD ["sh", "-c", "uv run manage.py migrate && uv run gunicorn config.wsgi:application -b 0.0.0.0:${PORT:-8000} -w ${GUNICORN_WORKERS:-2} --threads ${GUNICORN_THREADS:-4}"]

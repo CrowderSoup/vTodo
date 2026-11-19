@@ -19,14 +19,20 @@ def mine_q(user, workspace_ids):
 
     from apps.workspaces.models import Membership
 
-    solo = (
-        Membership.objects.filter(workspace_id__in=list(workspace_ids))
-        .values("workspace_id")
-        .annotate(people=Count("pk"))
-        .filter(people=1)
-        .values_list("workspace_id", flat=True)
+    from apps.workspaces.access import request_memo
+
+    ids = tuple(sorted(set(workspace_ids)))
+    # Calendar asks twice per page (its tasks, and its count).
+    solo = request_memo(
+        ("solo_workspaces", ids),
+        lambda: list(
+            Membership.objects.filter(workspace_id__in=ids)
+            .values("workspace_id")
+            .annotate(people=Count("pk"))
+            .filter(people=1)
+            .values_list("workspace_id", flat=True)
+        ),
     )
-    solo = list(solo)
     unassigned_and_yours = Q(user=user) | Q(workspace_id__in=solo) if solo else Q(user=user)
     return Q(assignee=user) | Q(assignee__isnull=True) & unassigned_and_yours
 
@@ -42,7 +48,8 @@ def board_tasks_qs(board):
 
 
 def get_task_or_404(user, pk):
-    return get_object_or_404(visible_tasks_qs(user), pk=pk)
+    # The panel shows its project and assignee: one query, not three.
+    return get_object_or_404(visible_tasks_qs(user).select_related("project", "assignee"), pk=pk)
 
 
 def known_tags_for_board(board):

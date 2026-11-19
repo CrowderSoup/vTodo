@@ -1,7 +1,8 @@
 from django.conf import settings
-from django.db.models.signals import post_save, pre_delete, pre_save
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
+from apps.workspaces.access import forget_request_memo
 from apps.workspaces.services import (
     ensure_personal_workspace,
     hand_off_shared_workspaces,
@@ -39,3 +40,17 @@ def connect_workspace_assignment():
             weak=False,
             dispatch_uid=f"assign-workspace-{model._meta.label_lower}",
         )
+
+    # What request_memo holds: a change to any of these during a request
+    # means the page drawn after it has to read them again.
+    from apps.tasks.models import Project
+    from apps.workspaces.models import Membership, Workspace
+
+    for model in (Membership, Workspace, Board, Project):
+        for signal in (post_save, post_delete):
+            signal.connect(
+                forget_request_memo,
+                sender=model,
+                weak=False,
+                dispatch_uid=f"forget-request-memo-{signal is post_save}-{model._meta.label_lower}",
+            )

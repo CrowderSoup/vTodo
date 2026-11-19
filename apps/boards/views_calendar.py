@@ -26,7 +26,8 @@ from django.views import View
 
 from apps.attachments.selectors import set_attachment_counts
 from apps.tasks.activity import source_for_request
-from apps.tasks.models import Project, Task
+from apps.tasks.models import Task
+from apps.tasks.projects import open_projects_by_workspace
 from apps.tasks.selectors import mine_q, reschedule_task
 from apps.workspaces.access import membership_on, memberships_for
 
@@ -128,11 +129,7 @@ def scope_options(user):
         memberships_for(user),
         key=lambda m: (m.workspace.kind != m.workspace.KIND_PERSONAL, m.workspace.name.lower()),
     )
-    projects = {}
-    for project in Project.objects.filter(
-        workspace_id__in=[m.workspace_id for m in memberships], is_archived=False
-    ).order_by("name"):
-        projects.setdefault(project.workspace_id, []).append(project)
+    projects = open_projects_by_workspace(m.workspace_id for m in memberships)
     groups = []
     for membership in memberships:
         ws = membership.workspace

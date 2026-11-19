@@ -28,6 +28,35 @@ def reset_request(token):
     _request.reset(token)
 
 
+_MEMO_ATTR = "_vtodo_memo"
+
+
+def request_memo(key, compute):
+    """compute(), once per request.
+
+    The sidebar, the active workspace and the page itself each want the
+    same memberships, board and projects, and every query is a round trip
+    to the database. Outside a request (tests, Celery) this just calls
+    compute(). Saving or deleting a membership, workspace, board or project
+    forgets everything (forget_request_memo), so a page drawn after a change
+    sees it. Keys name whose data it is: ("memberships", user.pk).
+    """
+    request = _request.get()
+    if request is None:
+        return compute()
+    memo = request.__dict__.setdefault(_MEMO_ATTR, {})
+    if key not in memo:
+        memo[key] = compute()
+    return memo[key]
+
+
+def forget_request_memo(*args, **kwargs):
+    """A signal receiver: drop this request's memo (request_memo)."""
+    request = _request.get()
+    if request is not None:
+        request.__dict__.pop(_MEMO_ATTR, None)
+
+
 def bind_request_workspace(request):
     """Set request.active_workspace once the user is authenticated.
 
@@ -57,7 +86,16 @@ def _as_agent(membership, agent):
 
 def memberships_for(user):
     """Every workspace `user` can act in, as Membership rows. An agent's rows
-    are its parent's, capped at member, and are not saved."""
+    are its parent's, capped at member, and are not saved.
+
+    A new list each call (callers sort it), of the same rows within one
+    request."""
+    if getattr(user, "pk", None) is None:
+        return _load_memberships(user)
+    return list(request_memo(("memberships", user.pk), lambda: _load_memberships(user)))
+
+
+def _load_memberships(user):
     if getattr(user, "is_agent", False):
         return [
             _as_agent(m, user)
@@ -67,7 +105,16 @@ def memberships_for(user):
 
 
 def membership_on(user, workspace_id):
-    """What `user` may do in this workspace, or None when they are not in it."""
+    """What `user` may do in this workspace, or None when they are not in it.
+
+    During a request this reads memberships_for, which the sidebar and the
+    page need anyway, so it costs no query of its own."""
+    if _request.get() is not None and getattr(user, "pk", None) is not None:
+        try:
+            workspace_id = int(workspace_id)
+        except (TypeError, ValueError):
+            return None
+        return next((m for m in memberships_for(user) if m.workspace_id == workspace_id), None)
     if getattr(user, "is_agent", False):
         membership = (
             Membership.objects.filter(user_id=user.parent_id, workspace_id=workspace_id)
