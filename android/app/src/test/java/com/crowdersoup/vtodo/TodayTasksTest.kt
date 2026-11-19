@@ -7,6 +7,7 @@ import com.crowdersoup.vtodo.today.TodayTask
 import com.crowdersoup.vtodo.today.TodayTasks
 import com.crowdersoup.vtodo.today.addTags
 import com.crowdersoup.vtodo.today.dueLabel
+import com.crowdersoup.vtodo.today.shortDate
 import com.crowdersoup.vtodo.today.formatDueTime
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import com.crowdersoup.vtodo.today.normalizeTags
@@ -222,4 +223,11 @@ class TodayTasksTest {
         recurrenceDays = recurrenceDays,
         recurrenceFrom = recurrenceFrom,
     )
+
+    @Test
+    fun shortDateSaysTheYearOnlyWhenItIsNotThisOne() {
+        val today = LocalDate.of(2026, 11, 18)
+        assertEquals("Jan 5", shortDate(LocalDate.of(2026, 1, 5), today, Locale.US))
+        assertEquals("Jan 5, 2027", shortDate(LocalDate.of(2027, 1, 5), today, Locale.US))
+    }
 }

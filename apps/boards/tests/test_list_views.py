@@ -391,7 +391,9 @@ def test_bulk_sets_a_due_date(logged_in, user, board):
     assert response.status_code == 200
     assert [Task.objects.get(pk=t.pk).due_date for t in picked] == [tomorrow, tomorrow]
     assert Task.objects.get(pk=keep.pk).due_date is None
-    assert trigger["vtodoToast"] == f"Set 2 tasks due {tomorrow.strftime('%b')} {tomorrow.day}."
+    from apps.tasks.templatetags.dates import short_date
+
+    assert trigger["vtodoToast"] == f"Set 2 tasks due {short_date(tomorrow)}."
     assert trigger["vtodoSelectDone"] is True
 
 
