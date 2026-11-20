@@ -2,6 +2,7 @@ package com.crowdersoup.vtodo.data
 
 import androidx.room.withTransaction
 import com.crowdersoup.vtodo.today.Destination
+import com.crowdersoup.vtodo.today.FieldRecord
 import com.crowdersoup.vtodo.today.OpenTask
 import com.crowdersoup.vtodo.today.OpenTasks
 import com.crowdersoup.vtodo.today.StatusRecord
@@ -30,6 +31,10 @@ data class TaskWrite(
     val recurrenceFrom: String,
     // Where a new task goes. Ignored for edits: refiling is moveToProject.
     val destination: Destination? = null,
+    // Custom field values by name; blank clears one.
+    val customFields: Map<String, String> = emptyMap(),
+    // Why, for the fields that ask (Waiting on).
+    val fieldReasons: Map<String, String> = emptyMap(),
 )
 
 data class TaskLists(
@@ -38,6 +43,8 @@ data class TaskLists(
     val statuses: List<StatusRecord> = emptyList(),
     // Every workspace with its projects, for the project picker.
     val workspaces: List<WorkspaceRecord> = emptyList(),
+    // Every workspace's custom fields, for showing and editing tasks.
+    val fields: List<FieldRecord> = emptyList(),
 )
 
 class VtodoRepository(
@@ -57,15 +64,19 @@ class VtodoRepository(
             database.statusDao().observe(),
             database.workspaceDao().observe(),
             database.projectDao().observe(),
-        ) { tasks, statuses, workspaces, projects ->
+            database.fieldDao().observe(),
+        ) { tasks, statuses, workspaces, projects, fields ->
             val projectsById = projects.associateBy { it.id }
-            val records = tasks.map { it.toRecord(projectsById) }
+            val fieldRecords = fields.map { it.toRecord() }
+            val fieldsByWorkspace = fieldRecords.groupBy { it.workspaceId }
+            val records = tasks.map { it.toRecord(projectsById, fieldsByWorkspace) }
             val statusRecords = statuses.map { it.toRecord() }
             TaskLists(
                 today = TodayTasks.select(records, statusRecords, LocalDate.now()),
                 open = OpenTasks.select(records, statusRecords),
                 statuses = statusRecords.sortedBy { it.sortOrder },
                 workspaces = workspaceRecords(workspaces, projects),
+                fields = fieldRecords,
             )
         }
     }
@@ -92,7 +103,8 @@ class VtodoRepository(
         val entity = database.taskDao().get(id) ?: return null
         if (entity.isArchived) return null
         val projects = database.projectDao().all().associateBy { it.id }
-        return OpenTasks.from(entity.toRecord(projects), database.statusDao().all().map { it.toRecord() })
+        val fields = database.fieldDao().all().map { it.toRecord() }.groupBy { it.workspaceId }
+        return OpenTasks.from(entity.toRecord(projects, fields), database.statusDao().all().map { it.toRecord() })
     }
 
     suspend fun signIn(baseUrl: String, token: String): Result<Unit> {
@@ -307,6 +319,7 @@ class VtodoRepository(
             database.statusDao().clear()
             database.workspaceDao().clear()
             database.projectDao().clear()
+            database.fieldDao().clear()
         }
     }
 
@@ -322,6 +335,8 @@ class VtodoRepository(
             tags = normalizeTags(tags),
             recurrenceDays = recurrenceDays?.takeIf { it >= 1 },
             recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom),
+            customFields = customFields,
+            fieldReasons = fieldReasons,
         )
     }
 
@@ -366,9 +381,12 @@ class VtodoRepository(
         val statuses = ArrayList<StatusEntity>()
         val workspaces = api.fetchWorkspaces(session)
         val projects = ArrayList<ProjectEntity>()
+        val fields = ArrayList<FieldEntity>()
         for (workspace in workspaces) {
             // Every workspace's projects, for the picker, even with no tasks of ours.
             projects += api.fetchProjects(session, workspace.id).map { it.toEntity(workspace.id) }
+            // And its fields, for a new task filed there.
+            fields += api.fetchFields(session, workspace.id).map { it.toEntity(workspace.id) }
             val fetched = api.fetchTasks(session, workspace.id)
             // No open tasks there: its statuses would only clutter the phone.
             if (fetched.isEmpty() && !workspace.isPersonal) continue
@@ -380,10 +398,12 @@ class VtodoRepository(
             database.statusDao().clear()
             database.workspaceDao().clear()
             database.projectDao().clear()
+            database.fieldDao().clear()
             database.taskDao().insertAll(tasks)
             database.statusDao().insertAll(statuses)
             database.workspaceDao().insertAll(workspaces.mapIndexed { i, ws -> ws.toEntity(i) })
             database.projectDao().insertAll(projects)
+            database.fieldDao().insertAll(fields)
         }
     }
 

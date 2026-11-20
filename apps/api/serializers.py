@@ -60,6 +60,17 @@ class TaskFieldSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_options(self, obj) -> list[dict]:
+        """A choice field's options; for a person field, who it can name (by
+        the name `custom_fields` takes), so a client can offer them."""
+        if obj.kind == TaskField.PERSON:
+            from apps.tasks.fields import person_name
+
+            people = self.context.setdefault("field_people", {})
+            if obj.workspace_id not in people:
+                people[obj.workspace_id] = [
+                    {"label": person_name(p), "color": ""} for p in assignable_users(obj.workspace)
+                ]
+            return people[obj.workspace_id]
         return [{"label": o["label"], "color": o.get("color", "")} for o in obj.options]
 
 

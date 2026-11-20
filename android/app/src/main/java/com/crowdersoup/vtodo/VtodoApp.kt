@@ -85,13 +85,26 @@ private val MIGRATION_6_7 = object : Migration(6, 7) {
     }
 }
 
+private val MIGRATION_7_8 = object : Migration(7, 8) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        // Custom fields. Tasks get their values on the next sync.
+        db.execSQL("ALTER TABLE tasks ADD COLUMN customFields TEXT NOT NULL DEFAULT '{}'")
+        db.execSQL("ALTER TABLE tasks ADD COLUMN fieldReasons TEXT NOT NULL DEFAULT '{}'")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `fields` (`id` INTEGER NOT NULL, `workspaceId` INTEGER NOT NULL, " +
+                "`name` TEXT NOT NULL, `kind` TEXT NOT NULL, `options` TEXT NOT NULL, " +
+                "`askReason` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        )
+    }
+}
+
 class AppGraph(context: Application) {
     val sessionStore = SessionStore(context)
     val database: VtodoDatabase = Room.databaseBuilder(
         context,
         VtodoDatabase::class.java,
         "vtodo.db",
-    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
+    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
     val repository = VtodoRepository(
         database,
         VtodoApi(),

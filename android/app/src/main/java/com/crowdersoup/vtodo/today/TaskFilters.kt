@@ -14,6 +14,8 @@ interface ListedTask {
     val projectName: String
     // Yours by My work's rule. "Mine" shows only these.
     val isMine: Boolean
+    // Custom field values, in field order.
+    val fields: List<FieldValue>
 }
 
 /** A filter added by tapping a chip on a task. */
@@ -31,6 +33,14 @@ sealed interface ChipFilter {
      */
     data class Status(val name: String, val color: String = "") : ChipFilter {
         override val label get() = name
+    }
+
+    /**
+     * A custom field's value, like Priority Critical or Waiting on Avery.
+     * By name, so it matches the same field in every workspace.
+     */
+    data class Field(val name: String, val value: String, val kind: String = FIELD_TEXT) : ChipFilter {
+        override val label get() = fieldChipLabel(FieldValue(name, value, kind))
     }
 }
 
@@ -59,6 +69,8 @@ data class ListQuery(
 private fun ChipFilter.sameAs(other: ChipFilter): Boolean = when {
     this is ChipFilter.Tag && other is ChipFilter.Tag -> name.equals(other.name, ignoreCase = true)
     this is ChipFilter.Status && other is ChipFilter.Status -> name.equals(other.name, ignoreCase = true)
+    this is ChipFilter.Field && other is ChipFilter.Field ->
+        name.equals(other.name, ignoreCase = true) && value.equals(other.value, ignoreCase = true)
     else -> false
 }
 
@@ -87,6 +99,9 @@ private fun <T : ListedTask> List<T>.matchingSearch(query: ListQuery): List<T> {
 private fun ListedTask.passes(filter: ChipFilter): Boolean = when (filter) {
     is ChipFilter.Tag -> tags.any { it.equals(filter.name, ignoreCase = true) }
     is ChipFilter.Status -> statusName.equals(filter.name, ignoreCase = true)
+    is ChipFilter.Field -> fields.any {
+        it.name.equals(filter.name, ignoreCase = true) && it.value.equals(filter.value, ignoreCase = true)
+    }
 }
 
 private fun ListedTask.hasWord(word: String): Boolean {
@@ -97,7 +112,8 @@ private fun ListedTask.hasWord(word: String): Boolean {
         statusName.lowercase().contains(word) ||
         workspaceName.lowercase().contains(word) ||
         projectName.lowercase().contains(word) ||
-        tags.any { it.lowercase().contains(word) }
+        tags.any { it.lowercase().contains(word) } ||
+        fields.any { it.value.lowercase().contains(word) }
 }
 
 fun taskNumber(id: Long): String = "#$id"

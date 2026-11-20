@@ -49,7 +49,28 @@ data class TaskDto(
     // field counts everything as yours.
     @SerialName("is_mine") val isMine: Boolean = true,
     @SerialName("assignee_name") val assigneeName: String? = null,
+    // The workspace's custom fields this task has set, by name: an option's
+    // label, a person's name, a number or a date, as text.
+    @SerialName("custom_fields") val customFields: Map<String, JsonElement> = emptyMap(),
+    // Why a field that asks why (Waiting on) has its value.
+    @SerialName("field_reasons") val fieldReasons: Map<String, String> = emptyMap(),
 )
+
+/** A workspace's custom field: Priority, Size, Waiting on. */
+@Serializable
+data class FieldDto(
+    val id: Long,
+    val name: String,
+    // "select", "person", "number", "text", "date" or "checkbox".
+    val kind: String = "text",
+    // A select's options; for a person field, who it can name.
+    val options: List<FieldOptionDto> = emptyList(),
+    @SerialName("ask_reason") val askReason: Boolean = false,
+    val order: Int = 0,
+)
+
+@Serializable
+data class FieldOptionDto(val label: String, val color: String = "")
 
 data class TaskBody(
     val title: String,
@@ -61,6 +82,10 @@ data class TaskBody(
     val recurrenceFrom: String,
     // Null: the workspace's Inbox.
     val project: Long? = null,
+    // Custom field values by name; blank clears one.
+    val customFields: Map<String, String> = emptyMap(),
+    // Why, for fields that ask (sent with the value they explain).
+    val fieldReasons: Map<String, String> = emptyMap(),
 )
 
 /** What a task is part of, inside a workspace: Chores, Cars, a trip. */
@@ -158,6 +183,14 @@ class VtodoApi(
     suspend fun fetchProjects(session: Session, workspaceId: Long?): List<ProjectDto> =
         try {
             fetchList(session, "/api/v1/projects/?archived=true", workspaceId)
+        } catch (e: VtodoApiException) {
+            if (e.httpCode == 404) emptyList() else throw e
+        }
+
+    /** The workspace's custom fields. Empty from a server that doesn't have them yet. */
+    suspend fun fetchFields(session: Session, workspaceId: Long?): List<FieldDto> =
+        try {
+            fetchList(session, "/api/v1/fields/", workspaceId)
         } catch (e: VtodoApiException) {
             if (e.httpCode == 404) emptyList() else throw e
         }
@@ -380,6 +413,7 @@ class VtodoApi(
         val detail = runCatching { json.decodeFromString<ErrorBody>(body).detail }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
+            ?: if (code == 400) validationMessage(body) else null
         if (detail != null) return detail
         return when (code) {
             401, 403 -> "That token was rejected. Copy a new one from Settings, then API token."
@@ -407,6 +441,46 @@ internal fun taskPayload(after: TaskBody, before: TaskBody?) = buildJsonObject {
     }
     if (changed { it.recurrenceFrom }) put("recurrence_from", after.recurrenceFrom)
     if (before == null && after.project != null) put("project", after.project)
+    // Only the fields that changed: one set on the website meanwhile stays.
+    val oldFields = before?.customFields.orEmpty()
+    val fieldChanges = (oldFields.keys + after.customFields.keys).filter { name ->
+        oldFields[name].orEmpty().trim() != after.customFields[name].orEmpty().trim()
+    }
+    if (fieldChanges.isNotEmpty()) {
+        put("custom_fields", buildJsonObject {
+            fieldChanges.forEach { name ->
+                val value = after.customFields[name]?.trim().orEmpty()
+                put(name, if (value.isEmpty()) JsonNull else JsonPrimitive(value))
+            }
+        })
+    }
+    val reasons = after.fieldReasons.filterValues { it.isNotBlank() }
+    if (reasons.isNotEmpty()) {
+        put("field_reasons", buildJsonObject { reasons.forEach { (name, why) -> put(name, why.trim()) } })
+    }
+}
+
+/**
+ * The first message in a 400's {"field": ["message"]} body, like the
+ * server's "Say why when you set Waiting on". Null when there's none.
+ */
+internal fun validationMessage(body: String): String? {
+    val root = runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return null
+    for (value in root.values) {
+        val first = when (value) {
+            is JsonArray -> value.firstOrNull()
+            else -> value
+        }
+        val text = (first as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (!text.isNullOrBlank()) return text
+    }
+    return null
+}
+
+/** A field value from the API as text: "Critical", "Avery", "4". */
+internal fun fieldText(value: JsonElement): String? {
+    if (value is JsonNull) return null
+    return (value as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 }
 
 private const val MAX_PAGES = 100

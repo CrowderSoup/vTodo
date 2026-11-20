@@ -492,13 +492,15 @@ def test_api_unknown_field_and_bad_filter(avery, home):
 
 
 @pytest.mark.django_db
-def test_api_lists_the_workspace_fields(avery, home):
+def test_api_lists_the_workspace_fields(avery, aaron, home):
     rows = _api(avery, home).get(reverse("taskfield-list")).data
 
     assert [(r["name"], r["kind"], r["ask_reason"]) for r in rows] == [
         ("Priority", "select", False), ("Size", "select", False), ("Waiting on", "person", True),
     ]
     assert rows[0]["options"][0] == {"label": "Critical", "color": "rose"}
+    # A person field lists who it can name, for the phone's picker.
+    assert {o["label"] for o in rows[2]["options"]} == {"Avery", "Aaron"}
 
 
 # ── Converting tags ────────────────────────────────────────────────────────────

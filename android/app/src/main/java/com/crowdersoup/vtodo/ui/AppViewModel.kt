@@ -10,6 +10,10 @@ import com.crowdersoup.vtodo.VtodoApp
 import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
+import com.crowdersoup.vtodo.today.FieldRecord
+import com.crowdersoup.vtodo.today.fieldsFor
+import com.crowdersoup.vtodo.today.missingReason
+import com.crowdersoup.vtodo.today.reasonsToSend
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.ListQuery
@@ -61,6 +65,12 @@ data class TaskDraft(
     val workspaceName: String = "",
     // Null: the workspace's Inbox.
     val projectId: Long? = null,
+    // Custom field values by name, as edited.
+    val customFields: Map<String, String> = emptyMap(),
+    // Reasons typed in this edit, for fields that ask why.
+    val fieldReasons: Map<String, String> = emptyMap(),
+    // The reasons the task has now.
+    val currentReasons: Map<String, String> = emptyMap(),
     // The task as the phone last saw it when this draft was opened. Saving
     // sends only what differs from it.
     val baseline: TaskWrite,
@@ -76,6 +86,8 @@ data class NewTaskDraft(
     val recurrenceFrom: String = RECURRENCE_FROM_COMPLETION,
     // Where it goes: the project you're looking at, or your personal Inbox.
     val destination: Destination = Destination(0),
+    val customFields: Map<String, String> = emptyMap(),
+    val fieldReasons: Map<String, String> = emptyMap(),
 )
 
 /** The open task's files, loaded from the server when the task opens. */
@@ -108,7 +120,15 @@ data class AppUiState(
     // Search text, chip filters and project for the list. Kept while a task is open,
     // so coming back lands on the same narrowed list.
     val query: ListQuery = ListQuery(),
-)
+    // Every workspace's custom fields.
+    val fields: List<FieldRecord> = emptyList(),
+) {
+    /** A workspace's fields in order; 0 is the personal workspace. */
+    fun fieldsIn(workspaceId: Long): List<FieldRecord> {
+        val id = if (workspaceId > 0) workspaceId else workspaces.firstOrNull { it.personal }?.id ?: 0L
+        return fieldsFor(fields, id)
+    }
+}
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val graph = (app as VtodoApp).graph
@@ -158,6 +178,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             files = files,
             query = query,
             workspaces = lists.workspaces,
+            fields = lists.fields,
         )
     }.stateIn(
         viewModelScope,
@@ -405,14 +426,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /** Sets a custom field in the task being written (blank clears it). */
+    fun setField(name: String, value: String) {
+        if (screen.value == Screen.NewTask) {
+            newTask.value = newTask.value.let { it.copy(customFields = it.customFields + (name to value)) }
+        } else {
+            draft.value = draft.value?.let { it.copy(customFields = it.customFields + (name to value)) }
+        }
+    }
+
+    /** Why, for a field that asks (Waiting on). Clearing the field, it's the answer. */
+    fun setFieldReason(name: String, text: String) {
+        if (screen.value == Screen.NewTask) {
+            newTask.value = newTask.value.let { it.copy(fieldReasons = it.fieldReasons + (name to text)) }
+        } else {
+            draft.value = draft.value?.let { it.copy(fieldReasons = it.fieldReasons + (name to text)) }
+        }
+    }
+
+    /** Says which field still needs a reason, or null when saving can go ahead. */
+    private fun reasonProblem(workspaceId: Long, before: Map<String, String>, after: Map<String, String>, reasons: Map<String, String>): String? {
+        val field = missingReason(state.value.fieldsIn(workspaceId), before, after, reasons) ?: return null
+        return "Say why you set ${field.name}: what's needed from ${after[field.name].orEmpty().trim()}?"
+    }
+
     fun saveNewTask() {
         if (saving.value) return
         val draft = newTask.value
+        reasonProblem(draft.destination.workspaceId, emptyMap(), draft.customFields, draft.fieldReasons)?.let {
+            message.value = it
+            return
+        }
         val schedule = scheduleFrom(draft.dueDate, draft.dueTime, draft.recurrenceDays, draft.recurrenceFrom) ?: return
         viewModelScope.launch {
             saving.value = true
             message.value = null
-            val result = graph.repository.createTask(draft.toWrite(schedule))
+            val result = graph.repository.createTask(
+                draft.toWrite(schedule, state.value.fieldsIn(draft.destination.workspaceId)),
+            )
             result.onSuccess {
                 refreshTodayWidget(getApplication())
                 // Your personal Inbox goes without saying; anywhere else is worth a word.
@@ -432,11 +483,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (saving.value) return
         val current = draft.value ?: return
         val session = graph.sessionStore.current() ?: return
+        reasonProblem(current.workspaceId, current.baseline.customFields, current.customFields, current.fieldReasons)?.let {
+            message.value = it
+            return
+        }
         val schedule = scheduleFrom(current.dueDate, current.dueTime, current.recurrenceDays, current.recurrenceFrom) ?: return
         viewModelScope.launch {
             saving.value = true
             message.value = null
-            val result = graph.repository.saveTask(current.id, current.toWrite(schedule), current.baseline)
+            val result = graph.repository.saveTask(
+                current.id,
+                current.toWrite(schedule, state.value.fieldsIn(current.workspaceId)),
+                current.baseline,
+            )
             if (graph.sessionStore.current() != session) {
                 result.onFailure { message.value = it.message }
                 saving.value = false
@@ -587,6 +646,8 @@ private fun OpenTask.toDraft() = TaskDraft(
     workspaceId = workspaceId,
     workspaceName = workspaceName,
     projectId = projectId,
+    customFields = customFields,
+    currentReasons = fieldReasons,
     baseline = TaskWrite(
         title = title,
         notes = notes,
@@ -595,6 +656,7 @@ private fun OpenTask.toDraft() = TaskDraft(
         tags = tags,
         recurrenceDays = recurrenceDays,
         recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom),
+        customFields = customFields,
     ),
 )
 
@@ -618,7 +680,7 @@ private fun nextDueTime(
     }
 }
 
-private fun NewTaskDraft.toWrite(schedule: Schedule) = TaskWrite(
+private fun NewTaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) = TaskWrite(
     title = title,
     notes = notes,
     dueDate = schedule.dueDate,
@@ -627,9 +689,12 @@ private fun NewTaskDraft.toWrite(schedule: Schedule) = TaskWrite(
     recurrenceDays = schedule.recurrenceDays,
     recurrenceFrom = schedule.recurrenceFrom,
     destination = destination,
+    // Only this workspace's fields: the project picker may have moved it.
+    customFields = customFields.filterKeys { name -> fields.any { it.name == name } },
+    fieldReasons = reasonsToSend(fields, emptyMap(), customFields, fieldReasons),
 )
 
-private fun TaskDraft.toWrite(schedule: Schedule) = TaskWrite(
+private fun TaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) = TaskWrite(
     title = title,
     notes = notes,
     dueDate = schedule.dueDate,
@@ -637,4 +702,6 @@ private fun TaskDraft.toWrite(schedule: Schedule) = TaskWrite(
     tags = tags,
     recurrenceDays = schedule.recurrenceDays,
     recurrenceFrom = schedule.recurrenceFrom,
+    customFields = customFields,
+    fieldReasons = reasonsToSend(fields, baseline.customFields, customFields, fieldReasons, currentReasons),
 )

@@ -8,14 +8,19 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import com.crowdersoup.vtodo.today.FieldOption
+import com.crowdersoup.vtodo.today.FieldRecord
 import com.crowdersoup.vtodo.today.ProjectRecord
+import com.crowdersoup.vtodo.today.fieldValues
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.StatusRecord
 import com.crowdersoup.vtodo.today.TaskRecord
 import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
@@ -43,6 +48,22 @@ data class TaskEntity(
     // Shown under "Mine"; the rest only under "Everyone".
     val isMine: Boolean = true,
     val assigneeName: String? = null,
+    // JSON objects: {field name: value} and {field name: why}.
+    val customFields: String = "{}",
+    val fieldReasons: String = "{}",
+)
+
+/** A workspace's custom fields, so tasks show them and the editor offers them. */
+@Entity(tableName = "fields")
+data class FieldEntity(
+    @PrimaryKey val id: Long,
+    val workspaceId: Long,
+    val name: String,
+    val kind: String,
+    // JSON list of {"label", "color"}.
+    val options: String,
+    val askReason: Boolean,
+    val sortOrder: Int,
 )
 
 /** Every workspace this user is in, so the project picker can list them. */
@@ -98,6 +119,28 @@ fun TaskDto.toEntity(workspace: WorkspaceDto) = TaskEntity(
     projectId = project,
     isMine = isMine,
     assigneeName = assigneeName,
+    customFields = mapToJson(customFields.mapNotNull { (name, value) -> fieldText(value)?.let { name to it } }.toMap()),
+    fieldReasons = mapToJson(fieldReasons.filterValues { it.isNotBlank() }),
+)
+
+fun FieldDto.toEntity(workspaceId: Long) = FieldEntity(
+    id = id,
+    workspaceId = workspaceId,
+    name = name,
+    kind = kind,
+    options = optionsToJson(options.map { StoredOption(it.label, it.color) }),
+    askReason = askReason,
+    sortOrder = order,
+)
+
+fun FieldEntity.toRecord() = FieldRecord(
+    id = id,
+    workspaceId = workspaceId,
+    name = name,
+    kind = kind,
+    options = optionsFromJson(options).map { FieldOption(it.label, it.color) },
+    askReason = askReason,
+    sortOrder = sortOrder,
 )
 
 fun WorkspaceDto.toEntity(position: Int) = WorkspaceEntity(
@@ -140,8 +183,14 @@ fun workspaceRecords(workspaces: List<WorkspaceEntity>, projects: List<ProjectEn
     }
 }
 
-/** [projects] by id, to name each task's project. */
-fun TaskEntity.toRecord(projects: Map<Long, ProjectEntity> = emptyMap()) = TaskRecord(
+/**
+ * [projects] by id, to name each task's project; [fields] by workspace id, to
+ * put its custom field values in order.
+ */
+fun TaskEntity.toRecord(
+    projects: Map<Long, ProjectEntity> = emptyMap(),
+    fields: Map<Long, List<FieldRecord>> = emptyMap(),
+) = TaskRecord(
     id = id,
     title = title,
     status = status,
@@ -161,6 +210,9 @@ fun TaskEntity.toRecord(projects: Map<Long, ProjectEntity> = emptyMap()) = TaskR
     projectColor = projectId?.let { projects[it]?.color }.orEmpty(),
     isMine = isMine,
     assigneeName = assigneeName.orEmpty(),
+    customFields = mapFromJson(customFields),
+    fieldReasons = mapFromJson(fieldReasons),
+    fields = fieldValues(mapFromJson(customFields), mapFromJson(fieldReasons), fields[workspaceId].orEmpty()),
 )
 
 fun StatusDto.toEntity(workspaceId: Long) = StatusEntity(
@@ -237,6 +289,21 @@ interface WorkspaceDao {
 }
 
 @Dao
+interface FieldDao {
+    @Query("SELECT * FROM fields")
+    fun observe(): Flow<List<FieldEntity>>
+
+    @Query("SELECT * FROM fields")
+    suspend fun all(): List<FieldEntity>
+
+    @Query("DELETE FROM fields")
+    suspend fun clear()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(fields: List<FieldEntity>)
+}
+
+@Dao
 interface ProjectDao {
     @Query("SELECT * FROM projects")
     fun observe(): Flow<List<ProjectEntity>>
@@ -260,9 +327,28 @@ internal fun tagsFromJson(raw: String): List<String> {
     return runCatching { tagJson.decodeFromString(tagListSerializer, raw) }.getOrDefault(emptyList())
 }
 
+private val stringMapSerializer = MapSerializer(String.serializer(), String.serializer())
+
+internal fun mapToJson(map: Map<String, String>): String = tagJson.encodeToString(stringMapSerializer, map)
+
+internal fun mapFromJson(raw: String): Map<String, String> =
+    runCatching { tagJson.decodeFromString(stringMapSerializer, raw) }.getOrDefault(emptyMap())
+
+@Serializable
+internal data class StoredOption(val label: String, val color: String = "")
+
+private val optionListSerializer = ListSerializer(StoredOption.serializer())
+
+internal fun optionsToJson(options: List<StoredOption>): String = tagJson.encodeToString(optionListSerializer, options)
+
+internal fun optionsFromJson(raw: String): List<StoredOption> =
+    runCatching { tagJson.decodeFromString(optionListSerializer, raw) }.getOrDefault(emptyList())
+
 @Database(
-    entities = [TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class],
-    version = 7,
+    entities = [
+        TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class, FieldEntity::class,
+    ],
+    version = 8,
     exportSchema = false,
 )
 abstract class VtodoDatabase : RoomDatabase() {
@@ -270,4 +356,5 @@ abstract class VtodoDatabase : RoomDatabase() {
     abstract fun statusDao(): StatusDao
     abstract fun workspaceDao(): WorkspaceDao
     abstract fun projectDao(): ProjectDao
+    abstract fun fieldDao(): FieldDao
 }
