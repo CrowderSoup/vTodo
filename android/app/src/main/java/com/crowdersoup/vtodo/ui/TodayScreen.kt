@@ -53,6 +53,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.FieldValue
 import com.crowdersoup.vtodo.today.shortDate
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.ListQuery
@@ -88,6 +89,7 @@ private data class RowTask(
     val projectColor: String,
     val isMine: Boolean,
     val assigneeName: String,
+    val fields: List<FieldValue> = emptyList(),
 )
 
 private data class RowGroup(
@@ -141,7 +143,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     fun OpenTask.toRow() = RowTask(
         id, title, dueDate, dueTime, statusName, statusColor,
         tags, recurrenceDays, workspaceId, workspaceName,
-        projectId, projectName, projectColor, isMine, assigneeName,
+        projectId, projectName, projectColor, isMine, assigneeName, fields,
     )
     val groups = remember(state.section, openShown, today, labels, dots) {
         when (state.section) {
@@ -489,6 +491,7 @@ private fun ActiveFilters(query: ListQuery, viewModel: AppViewModel) {
 private fun filterLabel(filter: ChipFilter): String = when (filter) {
     is ChipFilter.Tag -> stringResource(R.string.filter_tag, filter.name)
     is ChipFilter.Status -> stringResource(R.string.filter_status, filter.name)
+    is ChipFilter.Field -> filter.label
 }
 
 @Composable
@@ -607,6 +610,11 @@ private fun CheckRow(
                         tone = if (query.has(filter)) ChipTone.Teal else ChipTone.Plain,
                         onClick = { onFilter(filter) },
                     )
+                }
+                // Custom fields (Priority, Waiting on): tap one to see the tasks that share it.
+                task.fields.forEach { value ->
+                    val filter = ChipFilter.Field(value.name, value.value, value.kind)
+                    FieldChip(value = value, active = query.has(filter), onClick = { onFilter(filter) })
                 }
                 task.tags.forEach { tag ->
                     val filter = ChipFilter.Tag(tag)

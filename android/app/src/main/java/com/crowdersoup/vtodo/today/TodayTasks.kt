@@ -31,6 +31,11 @@ data class TaskRecord(
     // Yours by My work's rule; the others show only under "Everyone".
     val isMine: Boolean = true,
     val assigneeName: String = "",
+    // Custom field values by name, and why for the fields that ask.
+    val customFields: Map<String, String> = emptyMap(),
+    val fieldReasons: Map<String, String> = emptyMap(),
+    // The same, in the workspace's field order, for showing.
+    val fields: List<FieldValue> = emptyList(),
 )
 
 data class StatusRecord(
@@ -63,6 +68,9 @@ data class OpenTask(
     val projectColor: String = "",
     override val isMine: Boolean = true,
     val assigneeName: String = "",
+    override val fields: List<FieldValue> = emptyList(),
+    val customFields: Map<String, String> = emptyMap(),
+    val fieldReasons: Map<String, String> = emptyMap(),
 ) : ListedTask
 
 data class TodayTask(
@@ -83,6 +91,7 @@ data class TodayTask(
     val projectColor: String = "",
     override val isMine: Boolean = true,
     val assigneeName: String = "",
+    override val fields: List<FieldValue> = emptyList(),
 ) : ListedTask
 
 /** The task's status in its own workspace, if this phone has it. */
@@ -134,6 +143,7 @@ object TodayTasks {
             projectColor = task.projectColor,
             isMine = task.isMine,
             assigneeName = task.assigneeName,
+            fields = task.fields,
         )
     }
 }
@@ -167,6 +177,9 @@ object OpenTasks {
             projectColor = task.projectColor,
             isMine = task.isMine,
             assigneeName = task.assigneeName,
+            fields = task.fields,
+            customFields = task.customFields,
+            fieldReasons = task.fieldReasons,
         )
     }
 

@@ -53,6 +53,7 @@ from .serializers import (
     AttachmentSerializer,
     AttachmentStartSerializer,
     ProjectSerializer,
+    TaskFieldSerializer,
     TaskActivitySerializer,
     TaskCommentSerializer,
     TaskSerializer,
@@ -102,6 +103,18 @@ class AgentViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
         from apps.users.agents import agents_of
 
         return agents_of(self.request.user.account)
+
+class TaskFieldViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
+    """The active workspace's custom fields. Owners change them in Settings →
+    Workspace; tasks are given values through `custom_fields`."""
+
+    serializer_class = TaskFieldSerializer
+    permission_classes = WORKSPACE_PERMISSIONS
+
+    def get_queryset(self):
+        from apps.tasks.models import TaskField
+
+        return TaskField.objects.filter(workspace=self.request.active_workspace)
 
 
 class TaskStatusViewSet(
@@ -220,6 +233,15 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 bool,
                 description="Only tasks nobody holds a live claim on.",
             ),
+            OpenApiParameter(
+                "field",
+                str,
+                many=True,
+                description=(
+                    'A custom field filter, "Name=Value" (e.g. "Priority=Critical", '
+                    '"Waiting on=Avery"); "Name=" for tasks without it. Repeat for more.'
+                ),
+            ),
         ],
     ),
 )
@@ -270,7 +292,36 @@ class TaskViewSet(viewsets.ModelViewSet):
         if exclude_tags:
             excluded_pks = [t.pk for t in qs if any(tag in (t.tags or []) for tag in exclude_tags)]
             qs = qs.exclude(pk__in=excluded_pks)
+        for spec in self.request.query_params.getlist("field"):
+            qs = self._filter_field(qs, spec)
         return qs
+
+    def _filter_field(self, qs, spec):
+        from apps.tasks import fields
+
+        name, sep, raw = spec.partition("=")
+        if not sep:
+            raise ValidationError({"field": ['Use "Name=Value", e.g. "Priority=Critical".']})
+        workspace = self.request.active_workspace
+        try:
+            task_field = fields.by_name(fields.workspace_fields(workspace.pk), name)
+            value = fields.parse(task_field, raw, workspace)
+        except fields.FieldError as err:
+            raise ValidationError({"field": [err.message]})
+        if value is None:
+            return qs.exclude(field_values__has_key=task_field.key)
+        return qs.filter(**{f"field_values__{task_field.key}": value})
+
+    def _save_fields(self, task, custom_fields, field_reasons, source, history=True):
+        from apps.tasks import fields
+
+        if not custom_fields and not field_reasons:
+            return
+        try:
+            values, reasons = fields.named_changes(task, custom_fields, field_reasons)
+            fields.set_fields(task, values, reasons, actor=self.request.user, source=source, history=history)
+        except fields.FieldError as err:
+            raise ValidationError({"custom_fields": [err.message]})
 
     def perform_create(self, serializer):
         workspace = self.request.active_workspace
@@ -278,12 +329,16 @@ class TaskViewSet(viewsets.ModelViewSet):
         extra = {}
         if "status" not in serializer.validated_data:
             extra["status"] = default_status_slug(self.request.user)
+        custom_fields = serializer.validated_data.pop("custom_fields", None)
+        field_reasons = serializer.validated_data.pop("field_reasons", None)
+        source = source_for_request(self.request)
         with transaction.atomic():
             task = serializer.save(
                 user=self.request.user, workspace=workspace, order=order, **extra
             )
             lifecycle.start(task)
-            activity.record_created(task, actor=self.request.user, source=source_for_request(self.request))
+            activity.record_created(task, actor=self.request.user, source=source)
+            self._save_fields(task, custom_fields, field_reasons, source, history=False)
 
     def perform_update(self, serializer):
         # A status change has to go through move_task so completing a task
@@ -291,11 +346,14 @@ class TaskViewSet(viewsets.ModelViewSet):
         # the same as the board and the move action. Saving `status` as a
         # plain field skipped all of that (e.g. the MCP's update_task).
         new_status = serializer.validated_data.pop("status", None)
+        custom_fields = serializer.validated_data.pop("custom_fields", None)
+        field_reasons = serializer.validated_data.pop("field_reasons", None)
         source = source_for_request(self.request)
         with transaction.atomic():
             before = activity.snapshot(serializer.instance)
             task = serializer.save()
             activity.record_changes(task, before, actor=self.request.user, source=source)
+            self._save_fields(task, custom_fields, field_reasons, source)
             if new_status is not None and new_status != task.status:
                 try:
                     move_task(self.request.user, task, new_status, source=source)

@@ -251,6 +251,29 @@ class _BadProject(Exception):
     pass
 
 
+def _posted_fields(request, workspace_id):
+    """Custom field values a task form sent: (values, reasons, posted), with
+    values and reasons keyed by TaskField for apps.tasks.fields, and posted
+    keyed as _task_field_inputs.html reads it back after an error. Fields
+    the form didn't send are left alone."""
+    from apps.tasks.fields import workspace_fields
+
+    values, reasons, posted = {}, {}, {}
+    for task_field in workspace_fields(workspace_id):
+        name = f"field_{task_field.key}"
+        if name not in request.POST:
+            continue
+        # A checkbox sends a hidden "" and then "yes" when ticked.
+        raw = request.POST.getlist(name)[-1].strip()
+        values[task_field] = raw
+        posted[task_field.key] = raw
+        reason = request.POST.get(f"field_reason_{task_field.key}", "").strip()
+        if reason:
+            reasons[task_field] = reason
+            posted[f"reason_{task_field.key}"] = reason
+    return values, reasons, posted
+
+
 def _posted_project(request, workspace, current=None):
     """(sent, project): whether the form sent a project, and which. Blank is
     the Inbox. A task may keep an archived project it's already in, but
@@ -373,6 +396,7 @@ def filter_bar_context(task_filter, hidden_lane_summaries, saved_filters, ignore
             "hidden_lanes": hidden_lane_summaries,
             "hidden_lane_keys": list(task_filter.hidden_lanes),
             "show_done": task_filter.show_done,
+            "fields": dict(task_filter.fields),
         },
         "active_filter_count": task_filter.active_count(ignore=ignore),
         "saved_filters": saved_filters,
@@ -789,22 +813,36 @@ class TaskPanelCreateView(LoginRequiredMixin, View):
         if recurrence_from not in (Task.RECURRENCE_FROM_COMPLETION, Task.RECURRENCE_FROM_DUE_DATE):
             recurrence_from = Task.RECURRENCE_FROM_COMPLETION
 
-        with transaction.atomic():
-            task = Task.objects.create(
-                user=request.user,
-                workspace=active_workspace(request),
-                title=form_values["title"],
-                notes=form_values["notes"],
-                status=context["selected_status"],
-                due_date=form_values["due_date"] or None,
-                tags=tags,
-                recurrence_days=recurrence_days,
-                recurrence_from=recurrence_from,
-                assignee=assignee,
-                project=project,
-            )
-            lifecycle.start(task)
-            activity.record_created(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
+        from apps.tasks import fields
+
+        field_values, field_reasons, posted_fields = _posted_fields(request, board.workspace_id)
+        try:
+            with transaction.atomic():
+                task = Task.objects.create(
+                    user=request.user,
+                    workspace=active_workspace(request),
+                    title=form_values["title"],
+                    notes=form_values["notes"],
+                    status=context["selected_status"],
+                    due_date=form_values["due_date"] or None,
+                    tags=tags,
+                    recurrence_days=recurrence_days,
+                    recurrence_from=recurrence_from,
+                    assignee=assignee,
+                    project=project,
+                )
+                field_changes = fields.apply_changes(task, field_values, field_reasons)
+                if field_changes.rows:
+                    task.save(update_fields=["field_values", "field_reasons"])
+                lifecycle.start(task)
+                activity.record_created(task, actor=request.user, source=TaskActivity.SOURCE_WEB)
+                # "Created" covers the values; only the reasons need a comment.
+                field_changes.rows = []
+                fields.record(task, field_changes, actor=request.user, source=TaskActivity.SOURCE_WEB)
+        except fields.FieldError as err:
+            context["form_error"] = err.message
+            context["posted_fields"] = posted_fields
+            return render(request, "partials/task_panel_create.html", context)
         # The form's due date is still a string on this instance: read it
         # back as a date, or the panel can't show or compare it.
         task.refresh_from_db()
@@ -864,6 +902,9 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             return HttpResponse(status=422)
         if project_set:
             update_fields.append("project")
+        field_values, field_reasons, posted_fields = _posted_fields(request, task.workspace_id)
+        if field_values:
+            update_fields += ["field_values", "field_reasons"]
 
         board = _board_for_task(task)
         on_my_work = is_my_work_page(request)
@@ -885,9 +926,24 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
             task.assignee = assignee
         if project_set:
             task.project = project
+        from apps.tasks import fields
+
+        try:
+            field_changes = fields.apply_changes(task, field_values, field_reasons)
+        except fields.FieldError as err:
+            # Show the form again with what they typed, unsaved.
+            context = _task_render_context(request.user, task)
+            context.update({
+                "known_tags": known_tags_for_board(context["board"]),
+                "assignee_options": _assignee_options(request.user, task.workspace),
+                "form_error": err.message,
+                "posted_fields": posted_fields,
+            })
+            return render(request, "partials/task_panel_edit.html", context)
         with transaction.atomic():
             task.save(update_fields=update_fields)
             activity.record_changes(task, before, actor=request.user, source=TaskActivity.SOURCE_WEB)
+            fields.record(task, field_changes, actor=request.user, source=TaskActivity.SOURCE_WEB)
 
         if on_my_work:
             return render_my_work_update(request, task)

@@ -7,7 +7,7 @@ never reach the list).
 
 from datetime import timedelta
 
-from .filtering import GROUP_NONE, SORT_DESC
+from .filtering import GROUP_NONE, SORT_DESC, field_token
 
 NO_DUE_DATE_LABEL = "No due date"
 
@@ -21,9 +21,47 @@ def _assignee_name(task):
     return (assignee.display_name or assignee.username).casefold() if assignee else None
 
 
-def _sort_value(task, sort, status_rank):
+def custom_field(key, tasks):
+    """The TaskField a "field:<id>" sort or group names, or None."""
+    from apps.tasks.fields import workspace_fields
+
+    kind, _, pk = (key or "").partition(":")
+    if kind != "field" or not pk.isdigit() or not tasks:
+        return None
+    return next((f for f in workspace_fields(tasks[0].workspace_id) if f.pk == int(pk)), None)
+
+
+def _people_names(task_field, tasks):
+    from apps.tasks.fields import person_name
+    from apps.users.models import User
+
+    if task_field is None or task_field.kind != "person":
+        return {}
+    ids = {t.field_values.get(task_field.key) for t in tasks if (t.field_values or {}).get(task_field.key)}
+    return {u.pk: person_name(u) for u in User.objects.filter(pk__in=ids)}
+
+
+def _field_sort_value(task, task_field, names):
+    value = (task.field_values or {}).get(task_field.key)
+    if value is None:
+        return None
+    if task_field.kind == "select":
+        ids = [o["id"] for o in task_field.options]
+        return ids.index(value) if value in ids else None
+    if task_field.kind == "person":
+        return names.get(value, "").casefold() or None
+    if task_field.kind == "number":
+        return value if isinstance(value, (int, float)) else None
+    if task_field.kind == "checkbox":
+        return 0
+    return str(value).casefold()
+
+
+def _sort_value(task, sort, status_rank, field_sort=None):
     """The value a task sorts by, or None when it has none (no due date, nobody
     assigned). Those go last in either direction."""
+    if field_sort is not None:
+        return _field_sort_value(task, *field_sort)
     if sort == "due":
         if task.due_date is None:
             return None
@@ -47,13 +85,21 @@ def sort_tasks(tasks, sort, sort_dir, statuses):
     and tasks with nothing to sort by, keep the board's order."""
     status_rank = {status.slug: rank for rank, status in enumerate(statuses)}
     descending = sort_dir == SORT_DESC
+    tasks = list(tasks)
+    task_field = custom_field(sort, tasks)
+    field_sort = (task_field, _people_names(task_field, tasks)) if task_field else None
+    if field_sort is None and sort.startswith("field:"):
+        sort = "manual"  # a field that's gone
+
+    def value(task):
+        return _sort_value(task, sort, status_rank, field_sort)
 
     def ordered(group):
         group = sorted(group, key=_manual_key)
-        valued = [t for t in group if _sort_value(t, sort, status_rank) is not None]
-        missing = [t for t in group if _sort_value(t, sort, status_rank) is None]
+        valued = [t for t in group if value(t) is not None]
+        missing = [t for t in group if value(t) is None]
         # sorted() is stable, so equal values keep the manual order above.
-        valued.sort(key=lambda t: _sort_value(t, sort, status_rank), reverse=descending)
+        valued.sort(key=value, reverse=descending)
         return valued + missing
 
     open_tasks = [t for t in tasks if not t.completed_at]
@@ -130,6 +176,45 @@ def group_tasks(tasks, group, *, statuses, viewer, today):
         tags = sorted({tag for task in tasks for tag in task.tags}, key=str.casefold)
         groups = [_group("tag", tag, tag, [t for t in tasks if tag in t.tags]) for tag in tags]
         groups.append(_group("tag", "", "Untagged", [t for t in tasks if not t.tags]))
+    elif custom_field(group, list(tasks)) is not None:
+        groups = _field_groups(group, custom_field(group, list(tasks)), tasks, viewer)
     else:
         return [_group(GROUP_NONE, "", "", list(tasks))]
     return [g for g in groups if g["tasks"]]
+
+
+def _field_groups(group, task_field, tasks, viewer):
+    """One group per option (in order), person or value, then "No <field>"."""
+    from apps.tasks.fields import display
+
+    key = task_field.key
+
+    def token(task):
+        return field_token((task.field_values or {}).get(key))
+
+    if task_field.kind == "select":
+        groups = [
+            _group(group, o["id"], o["label"], [t for t in tasks if token(t) == o["id"]], o.get("color", ""))
+            for o in task_field.options
+        ]
+    else:
+        names = _people_names(task_field, list(tasks))
+        seen = []
+        for task in tasks:
+            raw = (task.field_values or {}).get(key)
+            if raw is not None and field_token(raw) not in [s for s, _ in seen]:
+                seen.append((field_token(raw), raw))
+        if task_field.kind == "person":
+            seen.sort(key=lambda item: (item[1] != viewer.pk, names.get(item[1], "").casefold()))
+        else:
+            seen.sort(key=lambda item: str(item[1]).casefold())
+        groups = []
+        for value, raw in seen:
+            label = display(task_field, raw, names)
+            if task_field.kind == "person" and raw == viewer.pk:
+                label = "Me"
+            elif task_field.kind == "checkbox":
+                label = task_field.name
+            groups.append(_group(group, value, label, [t for t in tasks if token(t) == value]))
+    groups.append(_group(group, "", f"No {task_field.name.lower()}", [t for t in tasks if not token(t)]))
+    return groups

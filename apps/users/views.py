@@ -204,6 +204,7 @@ class SettingsBoardView(LoginRequiredMixin, View):
             "saved_filters": saved_filters,
             "members": _member_rows(workspace),
             "archived_projects": Project.objects.filter(workspace=workspace, is_archived=True),
+            **_field_list_context(request),
             "fold_targets": fold_targets_list,
             "fold_reason": fold_reason,
             "active_tab": "board",
@@ -341,3 +342,99 @@ class ApiTokenRegenerateView(LoginRequiredMixin, View):
         Token.objects.filter(user=request.user).delete()
         token = Token.objects.create(user=request.user)
         return render(request, "users/_api_token.html", {"api_token": token.key})
+
+
+# ── Custom task fields (Settings → Workspace → Fields) ─────────────────────────
+
+
+def _field_list_context(request, error=""):
+    from apps.tasks.fields import PRESETS
+    from apps.tasks.models import TaskField
+    from apps.workspaces.access import active_workspace
+
+    workspace = active_workspace(request)
+    return {
+        "task_fields": list(TaskField.objects.filter(workspace=workspace)),
+        "field_kinds": TaskField.KIND_CHOICES,
+        "field_presets": [(key, preset["label"], preset["help"]) for key, preset in PRESETS.items()],
+        "field_error": error,
+    }
+
+
+def _render_fields(request, error=""):
+    return render(request, "users/_field_list.html", _field_list_context(request, error))
+
+
+def _workspace_field(request, pk):
+    from apps.tasks.models import TaskField
+    from apps.workspaces.access import active_workspace, ensure_can_admin
+
+    ensure_can_admin(request)
+    return get_object_or_404(TaskField, workspace=active_workspace(request), pk=pk)
+
+
+class FieldCreateView(LoginRequiredMixin, View):
+    def post(self, request):
+        from apps.tasks.fields import FieldError, create_field
+        from apps.workspaces.access import active_workspace, ensure_can_admin
+
+        ensure_can_admin(request)
+        try:
+            create_field(
+                active_workspace(request),
+                name=request.POST.get("name", ""),
+                kind=request.POST.get("kind", ""),
+                options_text=request.POST.get("options", ""),
+                ask_reason=request.POST.get("ask_reason") == "1",
+            )
+        except FieldError as err:
+            return _render_fields(request, err.message)
+        return _render_fields(request)
+
+
+class FieldUpdateView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from apps.tasks.fields import FieldError, update_field
+
+        task_field = _workspace_field(request, pk)
+        try:
+            update_field(
+                task_field,
+                name=request.POST.get("name"),
+                options_text=request.POST.get("options") if "options" in request.POST else None,
+                ask_reason=request.POST.get("ask_reason") == "1",
+            )
+        except FieldError as err:
+            return _render_fields(request, err.message)
+        return _render_fields(request)
+
+
+class FieldMoveView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from apps.tasks.fields import move_field
+
+        move_field(_workspace_field(request, pk), -1 if request.POST.get("direction") == "up" else 1)
+        return _render_fields(request)
+
+
+class FieldDeleteView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from apps.tasks.fields import delete_field
+
+        delete_field(_workspace_field(request, pk))
+        return _render_fields(request)
+
+
+class FieldPresetView(LoginRequiredMixin, View):
+    def post(self, request):
+        from apps.tasks.fields import FieldError, apply_preset
+        from apps.workspaces.access import active_workspace, ensure_can_admin
+
+        ensure_can_admin(request)
+        try:
+            added = apply_preset(active_workspace(request), request.POST.get("preset", ""))
+        except FieldError as err:
+            return _render_fields(request, err.message)
+        if not added:
+            return _render_fields(request, "This workspace already has every field in that preset.")
+        return _render_fields(request)

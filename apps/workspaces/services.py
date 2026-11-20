@@ -110,6 +110,9 @@ def create_shared_workspace(*, user, name):
     from apps.tasks.services import provision_statuses
 
     provision_statuses(user=user, workspace=workspace)
+    from apps.tasks.fields import provision_fields
+
+    provision_fields(workspace)
     return workspace
 
 

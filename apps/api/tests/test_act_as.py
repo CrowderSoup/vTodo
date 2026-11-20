@@ -150,3 +150,21 @@ def test_agents_lists_your_agents(avery, spotter, oauth_client_for):
 
     assert [(r["id"], r["name"], r["kind"]) for r in rows] == [(spotter.pk, "Spotter", "agent")]
     assert [r["id"] for r in as_agent] == [spotter.pk]
+
+
+@pytest.mark.django_db
+def test_an_agent_setting_waiting_on_is_credited_with_the_reason(avery, spotter):
+    task = _task(avery, "Set goal pace")
+    client = _token_api(avery, HTTP_X_VTODO_ACT_AS=str(spotter.pk))
+
+    response = client.patch(
+        reverse("task-detail", args=[task.pk]),
+        {"custom_fields": {"Waiting on": "Avery"}, "field_reasons": {"Waiting on": "A or B?"}},
+        format="json",
+    )
+
+    assert response.status_code == 200, response.data
+    assert response.data["custom_fields"] == {"Waiting on": "Avery"}
+    comment = TaskComment.objects.get(task=task)
+    assert (comment.author, comment.body) == (spotter, "**Waiting on: Avery**: A or B?")
+    assert TaskActivity.objects.filter(task=task, field__startswith="field:").get().actor == spotter

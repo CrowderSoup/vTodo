@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AgentViewSet,
+    TaskFieldViewSet,
     AssigneeViewSet,
     AttachmentViewSet,
     GoogleSignInView,
@@ -22,6 +23,7 @@ router.register("comments", TaskCommentViewSet, basename="taskcomment")
 router.register("workspaces", WorkspaceViewSet, basename="workspace")
 router.register("projects", ProjectViewSet, basename="project")
 router.register("agents", AgentViewSet, basename="agent")
+router.register("fields", TaskFieldViewSet, basename="taskfield")
 router.register("assignees", AssigneeViewSet, basename="assignee")
 router.register("attachments", AttachmentViewSet, basename="attachment")
 
