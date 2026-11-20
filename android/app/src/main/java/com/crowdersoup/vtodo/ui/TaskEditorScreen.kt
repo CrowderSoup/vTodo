@@ -232,6 +232,16 @@ fun TaskEditorScreen(state: AppUiState, viewModel: AppViewModel) {
             }
         }
 
+        FieldsCard(
+            fields = if (creating) state.fieldsIn(state.newTask.destination.workspaceId) else state.fieldsIn(draft?.workspaceId ?: 0L),
+            values = if (creating) state.newTask.customFields else draft?.customFields.orEmpty(),
+            before = if (creating) emptyMap() else draft?.baseline?.customFields.orEmpty(),
+            reasons = if (creating) state.newTask.fieldReasons else draft?.fieldReasons.orEmpty(),
+            currentReasons = if (creating) emptyMap() else draft?.currentReasons.orEmpty(),
+            onValue = viewModel::setField,
+            onReason = viewModel::setFieldReason,
+        )
+
         NotesCard(notes = notes, onChange = { update(notes = it) })
 
         if (!creating) {
@@ -489,7 +499,7 @@ private fun repeatLabel(days: Int): String = when (days) {
 
 /** A small, quiet text field that sits inside a property row. */
 @Composable
-private fun InlineField(
+internal fun InlineField(
     value: String,
     onChange: (String) -> Unit,
     placeholder: String,

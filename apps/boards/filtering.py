@@ -65,6 +65,34 @@ def _clean_list(values):
 PROJECT_INBOX = "inbox"
 
 
+def _clean_fields(config):
+    """Custom field filters, {TaskField.key: "<value>"}: one value each, an
+    option id, a person's id or "yes". Kept as sorted pairs."""
+    from apps.tasks.models import is_field_key
+
+    if not isinstance(config, dict):
+        return ()
+    pairs = []
+    for key, value in config.items():
+        key, value = str(key).strip(), str(value or "").strip()
+        if is_field_key(key) and value:
+            pairs.append((key, value[:64]))
+    return tuple(sorted(pairs))
+
+
+def field_token(value):
+    """A stored field value as a filter compares it."""
+    if value is True:
+        return "yes"
+    return "" if value is None else str(value)
+
+
+def _custom_key(value):
+    """"field:<id>" sorts and groups by a custom field."""
+    kind, _, pk = str(value or "").partition(":")
+    return kind == "field" and pk.isdigit()
+
+
 def _clean_project(value):
     value = str(value or "").strip()
     return value if value == PROJECT_INBOX or value.isdigit() else ""
@@ -80,7 +108,7 @@ SORT_DESC = "desc"
 GROUP_NONE = "none"
 GROUP_CHOICES = (GROUP_NONE, "status", "assignee", "due", "tag")
 
-FILTER_FIELDS = ("tags", "exclude_tags", "due", "q", "hidden_lanes", "show_done")
+FILTER_FIELDS = ("tags", "exclude_tags", "due", "q", "hidden_lanes", "show_done", "fields")
 LAYOUT_FIELDS = ("sort", "sort_dir", "group", "collapsed_groups")
 
 # The fields each view doesn't use. They don't count toward its Filters badge
@@ -110,6 +138,8 @@ class TaskFilter:
     collapsed_groups: tuple = ()
     # Which project: "" for all of them, "inbox", or a project's id.
     project: str = ""
+    # Custom field filters: (TaskField.key, value) pairs (see _clean_fields).
+    fields: tuple = ()
 
     @classmethod
     def from_config(cls, config):
@@ -128,11 +158,12 @@ class TaskFilter:
                 key for key in _clean_list(config.get("hidden_lanes")) if parse_lane_key(key)[0]
             ),
             show_done=config.get("show_done") is not False,
-            sort=sort if sort in SORT_CHOICES else SORT_MANUAL,
+            sort=sort if sort in SORT_CHOICES or _custom_key(sort) else SORT_MANUAL,
             sort_dir=SORT_DESC if config.get("sort_dir") == SORT_DESC else SORT_ASC,
-            group=group if group in GROUP_CHOICES else GROUP_NONE,
+            group=group if group in GROUP_CHOICES or _custom_key(group) else GROUP_NONE,
             collapsed_groups=_clean_list(config.get("collapsed_groups")),
             project=_clean_project(config.get("project")),
+            fields=_clean_fields(config.get("fields")),
         )
 
     def with_filters_from(self, post):
@@ -150,6 +181,11 @@ class TaskFilter:
             "q": post.get("q", ""),
             "hidden_lanes": post.getlist("hidden_lanes"),
             "show_done": not show_done or show_done[-1] != "0",
+            "fields": {
+                name[len("field_"):]: post.get(name)
+                for name in post
+                if name.startswith("field_f") and name[len("field_f"):].isdigit()
+            },
         })
         return self.replace(**{name: getattr(posted, name) for name in FILTER_FIELDS})
 
@@ -179,6 +215,7 @@ class TaskFilter:
             "group": self.group,
             "collapsed_groups": list(self.collapsed_groups),
             "project": self.project,
+            "fields": dict(self.fields),
         }
 
     def replace(self, **changes):
@@ -226,6 +263,7 @@ class TaskFilter:
             "due": int(bool(self.due)),
             "q": int(bool(self.q)),
             "show_done": int(not self.show_done),
+            "fields": len(self.fields),
         }
         return sum(count for name, count in counts.items() if name not in ignore)
 
@@ -260,6 +298,10 @@ class TaskFilter:
             return False
         if not due_matches(self.due, task.due_date, today):
             return False
+        if self.fields:
+            values = task.field_values or {}
+            if any(field_token(values.get(key)) != value for key, value in self.fields):
+                return False
         if self.q:
             query = self.q.lower()
             if query not in task.title.lower() and query not in task.notes.lower():

@@ -101,6 +101,76 @@ class Project(models.Model):
         return self.name
 
 
+def field_key(pk):
+    return f"f{pk}"
+
+
+def is_field_key(value):
+    value = str(value or "")
+    return value[:1] == "f" and value[1:].isdigit()
+
+
+class TaskField(models.Model):
+    """A field a workspace adds to its tasks: Priority, Size, Waiting on.
+
+    Each task keeps its values in Task.field_values, keyed by this field's id,
+    so renaming a field or one of its options never touches the tasks. A
+    select's options are [{"id", "label", "color"}]; tasks store the id.
+    apps/tasks/fields.py reads and writes values; nothing else should.
+    """
+
+    SELECT = "select"
+    PERSON = "person"
+    NUMBER = "number"
+    TEXT = "text"
+    DATE = "date"
+    CHECKBOX = "checkbox"
+    KIND_CHOICES = [
+        (SELECT, "Choice"),
+        (PERSON, "Person"),
+        (NUMBER, "Number"),
+        (TEXT, "Text"),
+        (DATE, "Date"),
+        (CHECKBOX, "Yes/no"),
+    ]
+
+    workspace = models.ForeignKey(
+        "workspaces.Workspace",
+        on_delete=models.CASCADE,
+        related_name="task_fields",
+    )
+    name = models.CharField(max_length=60)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    options = models.JSONField(default=list, blank=True)
+    # Setting a value (to something, or to someone else) needs a reason,
+    # which is saved as a comment. On by default for Waiting on.
+    ask_reason = models.BooleanField(default=False)
+    order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["order", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                Lower("name"),
+                "workspace",
+                name="taskfield_unique_workspace_name",
+            ),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def key(self):
+        """Its key in Task.field_values: "f<id>". Not the bare id: JSON
+        lookups read a numeric key as an array index."""
+        return field_key(self.pk)
+
+    def option(self, option_id):
+        return next((o for o in self.options if o.get("id") == option_id), None)
+
+
 class TaskState(models.TextChoices):
     """Where a task is in its lifecycle. See apps/tasks/lifecycle.py."""
 
@@ -188,6 +258,11 @@ class Task(models.Model):
     due_time = models.TimeField(null=True, blank=True)
     duration_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
     tags = models.JSONField(default=list, blank=True)
+    # Custom field values, {TaskField.key: value}; see apps/tasks/fields.py.
+    field_values = models.JSONField(default=dict, blank=True)
+    # Why a field that asks for a reason (Waiting on) has its value:
+    # {TaskField.key: text}. The full reason is also a comment.
+    field_reasons = models.JSONField(default=dict, blank=True)
     # The iCalendar UID this task is exported under (apps/tasks/ical.py). An
     # import keeps the UID from the file, so importing the same file twice
     # updates tasks instead of duplicating them.
@@ -306,9 +381,23 @@ class Task(models.Model):
             due_time=self.due_time,
             duration_minutes=self.duration_minutes,
             tags=list(self.tags),
+            # Not the ones that need a reason: whoever this one waited on
+            # isn't who the next one waits on.
+            field_values=self.recurring_field_values(),
             recurrence_days=self.recurrence_days,
             recurrence_from=self.recurrence_from,
         )
+
+    def recurring_field_values(self):
+        if not self.field_values:
+            return {}
+        asking = {
+            field_key(pk)
+            for pk in TaskField.objects.filter(workspace_id=self.workspace_id, ask_reason=True).values_list(
+                "pk", flat=True
+            )
+        }
+        return {k: v for k, v in self.field_values.items() if k not in asking}
 
 
 class TaskComment(models.Model):
@@ -329,6 +418,10 @@ class TaskComment(models.Model):
 
     def __str__(self):
         return f"Comment on {self.task_id} @ {self.created_at}"
+
+
+# TaskActivity.field for a custom field: "field:<TaskField id>".
+CUSTOM_FIELD_PREFIX = "field:"
 
 
 class TaskActivityQuerySet(models.QuerySet):
@@ -446,6 +539,12 @@ class TaskActivity(models.Model):
 
     @property
     def field_label(self):
+        """What the history says changed. A custom field is stored as
+        "field:<id>" and shown by its current name."""
+        if self.field.startswith(CUSTOM_FIELD_PREFIX):
+            pk = self.field[len(CUSTOM_FIELD_PREFIX):]
+            name = TaskField.objects.filter(pk=pk).values_list("name", flat=True).first() if pk.isdigit() else None
+            return name or "a field"
         return self.field.replace("_", " ")
 
     def save(self, *args, **kwargs):

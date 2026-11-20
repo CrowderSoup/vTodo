@@ -41,6 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.fieldValues
 import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.projectById
@@ -127,6 +128,15 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
                 PropertyRow(VIcons.Repeat, stringResource(R.string.repeat_every)) {
                     Text(recurrenceLabel(repeatDays))
                 }
+            }
+            // Custom fields, in the workspace's order, with why for the ones that ask.
+            val shownFields = fieldValues(
+                draft.customFields,
+                draft.currentReasons,
+                state.fieldsIn(draft.workspaceId),
+            )
+            FieldRows(shownFields) { value ->
+                viewModel.filterList(ChipFilter.Field(value.name, value.value, value.kind))
             }
             if (draft.tags.isNotEmpty()) {
                 RowDivider()

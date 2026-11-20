@@ -84,14 +84,27 @@ def build_list_context(user, board, session=None):
             "group": task_filter.group,
             "show_done": task_filter.show_done,
         },
-        "sort_options": SORT_OPTIONS,
-        "group_options": GROUP_OPTIONS,
+        "sort_options": SORT_OPTIONS + _field_options(board, sortable=True),
+        "group_options": GROUP_OPTIONS + _field_options(board, sortable=False),
         "total_task_count": len(all_tasks),
         "visible_task_count": len(tasks),
         "hidden_task_count": len(all_tasks) - len(tasks),
         "done_task_count": sum(1 for task in all_tasks if task.completed_at),
         **filter_bar_context(task_filter, [], list(board.saved_filters.all()), LIST_IGNORES),
     }
+
+
+def _field_options(board, *, sortable):
+    """The workspace's custom fields as sort or group choices. Free text and
+    dates group poorly, so only choices, people and yes/no group."""
+    from apps.tasks.fields import workspace_fields
+
+    groupable = ("select", "person", "checkbox")
+    return tuple(
+        (f"field:{f.pk}", f.name)
+        for f in workspace_fields(board.workspace_id)
+        if sortable or f.kind in groupable
+    )
 
 
 def render_list_body(request, board):
