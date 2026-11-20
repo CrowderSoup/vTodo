@@ -100,7 +100,8 @@ REST_FRAMEWORK = {
         "apps.api.authentication.ApiTokenAuthentication",
         # Remote MCP clients' OAuth tokens, forwarded by mcp_server. Listed
         # before SessionAuthentication so a 401 still advertises a scheme.
-        "oauth2_provider.contrib.rest_framework.OAuth2Authentication",
+        # Both honour X-Vtodo-Act-As (apps/api/authentication.py).
+        "apps.api.authentication.OAuth2ActAsAuthentication",
         "rest_framework.authentication.SessionAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [

@@ -91,6 +91,19 @@ class AssigneeViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
         return assignable_users(self.request.active_workspace)
 
 
+class AgentViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
+    """The caller's agents: the ids X-Vtodo-Act-As takes. An agent (or a
+    person acting as one) sees its parent's agents, itself included.
+    Agents are added in Settings → API."""
+
+    serializer_class = AssigneeSerializer
+    permission_classes = [IsAuthenticated, OAuthTokenHasTasksScope]
+
+    def get_queryset(self):
+        from apps.users.agents import agents_of
+
+        return agents_of(self.request.user.account)
+
 class TaskFieldViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
     """The active workspace's custom fields. Owners change them in Settings →
     Workspace; tasks are given values through `custom_fields`."""

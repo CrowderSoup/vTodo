@@ -211,8 +211,35 @@ def _resolve_project(client: VtodoClient, project: int | str) -> int | None:
     raise VtodoAPIError(404, f"No project named {text!r} here. Call list_projects to see them.")
 
 
-def _client(workspace: int | str | None = None) -> VtodoClient:
+def _resolve_agent(client: VtodoClient, act_as: int | str | None) -> int | None:
+    """An agent's user id from an id or a name in list_agents. None (or
+    blank) means the caller themself."""
+    if act_as is None or isinstance(act_as, bool):
+        return None
+    if isinstance(act_as, int):
+        return act_as
+    text = act_as.strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    matches = [a for a in client.list_agents() if (a.get("name") or "").casefold() == text.casefold()]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    if not matches:
+        raise VtodoAPIError(
+            404,
+            f"You have no agent named {text!r}. Call list_agents to see yours; "
+            "add one in vtodo under Settings → API.",
+        )
+    raise VtodoAPIError(400, f"More than one of your agents is named {text!r}. Pass its id instead.")
+
+
+def _client(workspace: int | str | None = None, act_as: int | str | None = None) -> VtodoClient:
     client = _current_client()
+    agent_id = _resolve_agent(client, act_as)
+    if agent_id is not None:
+        client = client.acting_as(agent_id)
     workspace_id = _resolve_workspace(client, workspace)
     return client if workspace_id is None else client.in_workspace(workspace_id)
 
@@ -341,6 +368,7 @@ def list_tasks(
     project: int | str | None = None,
     custom_fields: dict[str, Any] | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """List tasks, optionally filtered by project, status slug and/or tags.
 
@@ -361,9 +389,10 @@ def list_tasks(
     passing a status (e.g. "done") always returns that status's tasks.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         project_filter = None
         if project is not None:
             project_id = _resolve_project(client, project)
@@ -384,13 +413,14 @@ def list_tasks(
 
 
 @_tool()
-def get_task(id: int, workspace: int | str | None = None) -> str:
+def get_task(id: int, workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """Get a single task by its numeric ID.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).get_task(id))
+        return _ok(_client(workspace, act_as).get_task(id))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -411,6 +441,7 @@ def create_task(
     custom_fields: dict[str, Any] | None = None,
     field_reasons: dict[str, str] | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Create a new task. due_date format: YYYY-MM-DD, due_time format: HH:MM.
 
@@ -434,9 +465,10 @@ def create_task(
     that will pick the task up by claiming it.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         return _ok(client.create_task(
             title,
             notes=notes,
@@ -480,6 +512,7 @@ def update_task(
     custom_fields: dict[str, Any] | None = None,
     field_reasons: dict[str, str] | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Update one or more fields on an existing task.
 
@@ -512,6 +545,7 @@ def update_task(
     user id or name from list_assignees; clear_assignee=True unassigns.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     fields: dict[str, Any] = {}
     if title is not None:
@@ -551,7 +585,7 @@ def update_task(
     if recurrence_from is not None:
         fields["recurrence_from"] = recurrence_from
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         if clear_assignee:
             fields["assignee"] = None
         elif assignee is not None:
@@ -568,26 +602,37 @@ def update_task(
 
 
 @_tool()
-def delete_task(id: int, workspace: int | str | None = None) -> str:
+def delete_task(
+    id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Delete a task by its numeric ID.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        _client(workspace).delete_task(id)
+        _client(workspace, act_as).delete_task(id)
         return f"Task {id} deleted."
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def move_task(id: int, new_status: str, workspace: int | str | None = None) -> str:
+def move_task(
+    id: int,
+    new_status: str,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Move a task to a different status column (pass the status slug).
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).move_task(id, new_status))
+        return _ok(_client(workspace, act_as).move_task(id, new_status))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -598,6 +643,7 @@ def move_to_workspace(
     to: int | str,
     project: int | str | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Move tasks to another workspace (or file them within this one).
 
@@ -608,9 +654,11 @@ def move_to_workspace(
     each task keeps its status, notes, tags, comments, files and history. An
     assignee who isn't in the other workspace is cleared, and claims are
     released.
+
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         target = _resolve_workspace(client, to)
         if target is None:
             target = next(w["id"] for w in client.list_workspaces() if w["kind"] == "personal")
@@ -626,29 +674,40 @@ def move_to_workspace(
 
 
 @_tool()
-def list_projects(include_archived: bool = False, workspace: int | str | None = None) -> str:
+def list_projects(
+    include_archived: bool = False,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """List a workspace's projects, with how many open tasks each has.
 
     A workspace is who can see the work; a project is what it's part of
     (Chores, Cars, a trip). Tasks with no project are in the Inbox.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_projects(include_archived=include_archived))
+        return _ok(_client(workspace, act_as).list_projects(include_archived=include_archived))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def create_project(name: str, color: str | None = None, workspace: int | str | None = None) -> str:
+def create_project(
+    name: str,
+    color: str | None = None,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Create a project. color is one of marigold, teal, copper, rose, plum,
     sky, sage or slate; leave it out to get one the workspace uses least.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).create_project(name, color=color))
+        return _ok(_client(workspace, act_as).create_project(name, color=color))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -660,12 +719,14 @@ def update_project(
     color: str | None = None,
     archived: bool | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Rename a project, change its color, or archive it (archived=True; it
     leaves the sidebar and its tasks keep it) or restore it (archived=False).
     project is an id or name from list_projects.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     fields: dict[str, Any] = {}
     if name is not None:
@@ -675,7 +736,7 @@ def update_project(
     if archived is not None:
         fields["is_archived"] = archived
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         project_id = _resolve_project(client, project)
         if project_id is None:
             raise VtodoAPIError(400, "The Inbox isn't a project.")
@@ -685,14 +746,19 @@ def update_project(
 
 
 @_tool()
-def delete_project(project: int | str, workspace: int | str | None = None) -> str:
+def delete_project(
+    project: int | str,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Delete a project. Its tasks aren't deleted: they go to the Inbox.
     project is an id or name from list_projects.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         project_id = _resolve_project(client, project)
         if project_id is None:
             raise VtodoAPIError(400, "The Inbox isn't a project.")
@@ -703,7 +769,11 @@ def delete_project(project: int | str, workspace: int | str | None = None) -> st
 
 
 @_tool()
-def reorder_tasks(ids: list[int], workspace: int | str | None = None) -> str:
+def reorder_tasks(
+    ids: list[int],
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Set the display order of a set of tasks.
 
     Pass task IDs in the order you want them to appear; the first ID becomes
@@ -711,9 +781,10 @@ def reorder_tasks(ids: list[int], workspace: int | str | None = None) -> str:
     in the list are left untouched.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        _client(workspace).reorder_tasks(ids)
+        _client(workspace, act_as).reorder_tasks(ids)
         return f"Reordered {len(ids)} task(s)."
     except VtodoAPIError as e:
         return _err(e)
@@ -721,7 +792,7 @@ def reorder_tasks(ids: list[int], workspace: int | str | None = None) -> str:
 
 
 @_tool()
-def export_tasks(workspace: int | str | None = None) -> str:
+def export_tasks(workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """Export every task in a workspace as an iCalendar (.ics) document.
 
     One VTODO per task, done and archived tasks included. Recurring tasks get
@@ -730,15 +801,21 @@ def export_tasks(workspace: int | str | None = None) -> str:
     are left out. Returns the file's text, ready to save as a .ics file.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _client(workspace).export_tasks()
+        return _client(workspace, act_as).export_tasks()
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def import_tasks(ics: str, dry_run: bool = True, workspace: int | str | None = None) -> str:
+def import_tasks(
+    ics: str,
+    dry_run: bool = True,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Import tasks from an iCalendar (.ics) document of VTODOs, e.g. an
     export from vTodo, Todoist, TickTick, Apple Reminders or Thunderbird.
 
@@ -753,9 +830,10 @@ def import_tasks(ics: str, dry_run: bool = True, workspace: int | str | None = N
     column. Events and anything other than VTODOs are ignored.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).import_tasks(ics, dry_run=dry_run))
+        return _ok(_client(workspace, act_as).import_tasks(ics, dry_run=dry_run))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -763,35 +841,60 @@ def import_tasks(ics: str, dry_run: bool = True, workspace: int | str | None = N
 
 
 @_tool()
-def list_fields(workspace: int | str | None = None) -> str:
+def list_agents() -> str:
+    """List your agents: sub-accounts that act for you, each with its own
+    name in task history, comments and claims.
+
+    If you are one of several AI sessions (workers) sharing this person's
+    connection, and they gave you an agent's name, pass it as act_as to every
+    tool that changes tasks, comments or claims. Your changes are then made
+    and recorded as that agent, and claim_next_task picks up tasks assigned
+    to it. An agent can change tasks wherever its person can, but never acts
+    as a workspace owner. People add agents in vtodo under Settings → API.
+    """
+    try:
+        return _ok(_current_client().list_agents())
+    except VtodoAPIError as e:
+        return _err(e)
+
+
+@_tool()
+def list_fields(workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """List the workspace's custom fields: name, kind ("select" with its
     options, "person", "number", "text", "date", "checkbox") and whether it
     asks why (ask_reason). Set them on tasks with custom_fields in
     create_task and update_task, and filter list_tasks by them.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_fields())
+        return _ok(_client(workspace, act_as).list_fields())
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def list_assignees(workspace: int | str | None = None) -> str:
+def list_assignees(workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """List who tasks can be assigned to: people who can change the
     workspace's tasks (kind "human") and their agents (kind "agent").
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_assignees())
+        return _ok(_client(workspace, act_as).list_assignees())
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def claim_task(id: int, lease_seconds: int | None = None, workspace: int | str | None = None) -> str:
+def claim_task(
+    id: int,
+    lease_seconds: int | None = None,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Claim a task so no one else picks it up, or renew your claim.
 
     The claim lasts lease_seconds (default 900, 30 to 86400) and then lapses.
@@ -799,36 +902,47 @@ def claim_task(id: int, lease_seconds: int | None = None, workspace: int | str |
     holds it. Moving the task to a done status releases the claim.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).claim_task(id, lease_seconds))
+        return _ok(_client(workspace, act_as).claim_task(id, lease_seconds))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def release_task(id: int, workspace: int | str | None = None) -> str:
+def release_task(
+    id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Drop the claim on a task so someone else can pick it up. A person can
     release anyone's claim; an agent only its own.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).release_task(id))
+        return _ok(_client(workspace, act_as).release_task(id))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def claim_next_task(lease_seconds: int | None = None, workspace: int | str | None = None) -> str:
+def claim_next_task(
+    lease_seconds: int | None = None,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Claim the next open task assigned to you that nobody is working on, in
     board order. Returns the task, or a message when there's nothing waiting.
     lease_seconds works as in claim_task.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        task = _client(workspace).claim_next_task(lease_seconds)
+        task = _client(workspace, act_as).claim_next_task(lease_seconds)
     except VtodoAPIError as e:
         return _err(e)
     if task is None:
@@ -840,37 +954,53 @@ def claim_next_task(lease_seconds: int | None = None, workspace: int | str | Non
 
 
 @_tool()
-def list_comments(task_id: int, workspace: int | str | None = None) -> str:
+def list_comments(
+    task_id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """List all comments on a task.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_comments(task_id))
+        return _ok(_client(workspace, act_as).list_comments(task_id))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def add_comment(task_id: int, body: str, workspace: int | str | None = None) -> str:
+def add_comment(
+    task_id: int,
+    body: str,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Add a comment to a task without editing it.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).add_comment(task_id, body))
+        return _ok(_client(workspace, act_as).add_comment(task_id, body))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def delete_comment(comment_id: int, workspace: int | str | None = None) -> str:
+def delete_comment(
+    comment_id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Delete a task comment by its ID.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        _client(workspace).delete_comment(comment_id)
+        _client(workspace, act_as).delete_comment(comment_id)
         return f"Comment {comment_id} deleted."
     except VtodoAPIError as e:
         return _err(e)
@@ -888,28 +1018,38 @@ _TEXT_TYPES = {"text/plain", "text/markdown", "text/csv"}
 
 
 @_tool()
-def list_attachments(task_id: int, workspace: int | str | None = None) -> str:
+def list_attachments(
+    task_id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """List the files on a task, including those on its comments (`comment`
     is the comment id, or null for the task itself).
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_attachments(task_id))
+        return _ok(_client(workspace, act_as).list_attachments(task_id))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def get_attachment(id: int, workspace: int | str | None = None) -> str:
+def get_attachment(
+    id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Get one attachment. A text, Markdown or CSV file up to 256 KB comes
     back with its `text`. Anything else comes back with `link`, a URL to the
     bytes that works for 5 minutes (download it with curl if you need it).
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        client = _client(workspace)
+        client = _client(workspace, act_as)
         info = client.get_attachment(id)
         info.pop("download_url", None)
         if info["content_type"] in _TEXT_TYPES and info["size"] <= MAX_TEXT_READ:
@@ -928,6 +1068,7 @@ def create_attachment_upload(
     size: int,
     content_type: str = "",
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Step 1 of attaching a file that's on disk (up to 25 MB).
 
@@ -941,9 +1082,10 @@ def create_attachment_upload(
     docx/xlsx/pptx, odt/ods/odp. No zip, no macro-enabled Office files.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        up = _client(workspace).start_attachment_upload(task_id, filename, content_type, size)
+        up = _client(workspace, act_as).start_attachment_upload(task_id, filename, content_type, size)
     except VtodoAPIError as e:
         return _err(e)
     ctype = up["upload_headers"].get("Content-Type", "")
@@ -963,15 +1105,17 @@ def attach(
     upload_id: str,
     comment_id: int | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Step 2: attach an uploaded file (from create_attachment_upload) to the
     task, or to one of its comments with comment_id. The file's bytes are
     checked; a file that isn't what its name says is refused and deleted.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).finish_attachment_upload(task_id, upload_id, comment_id))
+        return _ok(_client(workspace, act_as).finish_attachment_upload(task_id, upload_id, comment_id))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -984,11 +1128,13 @@ def add_attachment(
     content_type: str = "",
     comment_id: int | None = None,
     workspace: int | str | None = None,
+    act_as: int | str | None = None,
 ) -> str:
     """Attach a small file (up to 1 MB) sent inline as base64, for when you
     can't run curl. For a file on disk, use create_attachment_upload instead.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     import base64
     import binascii
@@ -1002,35 +1148,45 @@ def add_attachment(
     if len(data) > MAX_INLINE_UPLOAD:
         return "Error 413: Inline files are limited to 1 MB. Use create_attachment_upload."
     try:
-        return _ok(_client(workspace).upload_attachment(task_id, filename, data, content_type, comment_id))
+        return _ok(_client(workspace, act_as).upload_attachment(task_id, filename, data, content_type, comment_id))
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def delete_attachment(id: int, workspace: int | str | None = None) -> str:
+def delete_attachment(
+    id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Delete an attachment. Its uploader or a workspace owner can.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        _client(workspace).delete_attachment(id)
+        _client(workspace, act_as).delete_attachment(id)
         return f"Attachment {id} deleted."
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def list_activity(task_id: int, workspace: int | str | None = None) -> str:
+def list_activity(
+    task_id: int,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """List a task's change history, oldest first: who (actor), where from
     (source: web, api, mcp, system), what (action, field) and the old/new
     values. Note text and comment bodies are not included, only that they
     changed.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_activity(task_id))
+        return _ok(_client(workspace, act_as).list_activity(task_id))
     except VtodoAPIError as e:
         return _err(e)
 
@@ -1039,29 +1195,36 @@ def list_activity(task_id: int, workspace: int | str | None = None) -> str:
 
 
 @_tool()
-def list_statuses(workspace: int | str | None = None) -> str:
+def list_statuses(workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """List the workspace's statuses: Backlog, To Do, In Progress and Done,
     the same four in every workspace.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).list_statuses())
+        return _ok(_client(workspace, act_as).list_statuses())
     except VtodoAPIError as e:
         return _err(e)
 
 
 @_tool()
-def update_status(slug: str, color: str, workspace: int | str | None = None) -> str:
+def update_status(
+    slug: str,
+    color: str,
+    workspace: int | str | None = None,
+    act_as: int | str | None = None,
+) -> str:
     """Change a status's color (a hex string like #ff0000, or "" for the default).
 
     Every workspace has the same four statuses (backlog, todo, in_progress,
     done); they can't be added, removed, renamed or reordered.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
-        return _ok(_client(workspace).update_status(slug, color=color))
+        return _ok(_client(workspace, act_as).update_status(slug, color=color))
     except VtodoAPIError as e:
         return _err(e)
 
