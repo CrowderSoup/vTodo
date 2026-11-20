@@ -34,17 +34,28 @@ class VtodoClient:
         self._session = requests.Session()
         # X-Vtodo-Client labels this traffic as MCP in the task activity log.
         self._session.headers.update({"Authorization": f"{scheme} {token}", "X-Vtodo-Client": "mcp"})
-        # Sent with each request. Empty means the caller's personal workspace.
+        # Sent with each request. Empty means the caller themself, in their
+        # personal workspace.
         self._headers: dict[str, str] = {}
+
+    def _with_header(self, name: str, value: str) -> "VtodoClient":
+        scoped = copy.copy(self)
+        scoped._headers = {**self._headers, name: value}
+        return scoped
 
     def in_workspace(self, workspace_id: int | None) -> "VtodoClient":
         """A client acting in another workspace, sharing this one's session.
         None keeps the personal workspace."""
         if workspace_id is None:
             return self
-        scoped = copy.copy(self)
-        scoped._headers = {"X-Workspace-Id": str(workspace_id)}
-        return scoped
+        return self._with_header("X-Workspace-Id", str(workspace_id))
+
+    def acting_as(self, agent_id: int | None) -> "VtodoClient":
+        """A client whose requests run as one of the caller's agents
+        (apps/api/authentication.py:act_as). None keeps the caller."""
+        if agent_id is None:
+            return self
+        return self._with_header("X-Vtodo-Act-As", str(agent_id))
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
         kwargs.setdefault("timeout", REQUEST_TIMEOUT)
@@ -277,6 +288,9 @@ class VtodoClient:
 
     def list_workspaces(self) -> list[dict]:
         return self._request("GET", "/workspaces/").json()
+
+    def list_agents(self) -> list[dict]:
+        return self._request("GET", "/agents/").json()
 
     def list_assignees(self) -> list[dict]:
         return self._request("GET", "/assignees/").json()
