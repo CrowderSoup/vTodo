@@ -1582,8 +1582,10 @@
     if (!form) {
       return;
     }
-    if (field === "due" && form.elements.due) {
-      form.elements.due.value = "";
+    var select = form.elements[field];
+    if (select && select.tagName === "SELECT") {
+      // Due date, and custom field filters (field_<id>).
+      select.value = "";
     } else {
       form.querySelectorAll('input[name="' + field + '"]').forEach(function (input) {
         if (input.value === chip.getAttribute("data-value")) {
@@ -1613,6 +1615,25 @@
   });
 
   window.openTaskPanel = openTaskPanel;
+  // A custom field that asks for a reason (Waiting on): picking someone new
+  // makes the reason box required, so the browser asks before the server
+  // has to (apps/tasks/fields.py checks again).
+  document.addEventListener("change", function (event) {
+    var select = event.target;
+    if (!select.matches || !select.matches("select[data-asks-reason]")) {
+      return;
+    }
+    var reason = document.getElementById(select.getAttribute("data-asks-reason"));
+    if (!reason) {
+      return;
+    }
+    var changed = select.value !== "" && select.value !== select.getAttribute("data-initial");
+    reason.required = changed;
+    if (changed) {
+      reason.focus();
+    }
+  });
+
   window.openNewTaskPanel = openNewTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;

@@ -3,7 +3,7 @@ from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.tasks.claims import assignable_users
-from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskStatus
+from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskField, TaskStatus
 from apps.users.models import User
 from apps.workspaces.models import Membership
 
@@ -48,7 +48,32 @@ class TaskCommentSerializer(serializers.ModelSerializer):
         read_only_fields = ["author", "created_at"]
 
 
+class TaskFieldSerializer(serializers.ModelSerializer):
+    """A custom field in the active workspace. Tasks carry its value under
+    its name in `custom_fields`."""
+
+    options = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TaskField
+        fields = ["id", "name", "kind", "options", "ask_reason", "order"]
+        read_only_fields = fields
+
+    def get_options(self, obj) -> list[dict]:
+        return [{"label": o["label"], "color": o.get("color", "")} for o in obj.options]
+
+
 class TaskSerializer(serializers.ModelSerializer):
+    # Read: {field name: value} for the fields this task has set (an
+    # option's label, a person's name). Write: {field name: value}; null or
+    # "" clears one. Fields left out are kept. See apps/tasks/fields.py.
+    custom_fields = serializers.DictField(
+        child=serializers.JSONField(allow_null=True), required=False, write_only=True
+    )
+    # Read: {field name: why}, for fields that ask why (Waiting on). Write:
+    # the reason for a value set in the same request; it's also posted as a
+    # comment. Required when setting such a field.
+    field_reasons = serializers.DictField(child=serializers.CharField(allow_blank=True), required=False, write_only=True)
     assignee = serializers.PrimaryKeyRelatedField(
         queryset=User.objects.all(), allow_null=True, required=False
     )
@@ -89,11 +114,21 @@ class TaskSerializer(serializers.ModelSerializer):
             "claim_expires_at",
             "recurrence_days",
             "recurrence_from",
+            "custom_fields",
+            "field_reasons",
             "created_at",
             "updated_at",
             "completed_at",
         ]
         read_only_fields = ["created_at", "updated_at", "completed_at"]
+
+    def to_representation(self, instance):
+        from apps.tasks.fields import reasons_by_name, values_by_name
+
+        data = super().to_representation(instance)
+        data["custom_fields"] = values_by_name(instance)
+        data["field_reasons"] = reasons_by_name(instance)
+        return data
 
     def validate_assignee(self, value):
         if value is None:
@@ -158,13 +193,15 @@ class TaskSerializer(serializers.ModelSerializer):
 
 class TaskActivitySerializer(serializers.ModelSerializer):
     task = serializers.IntegerField(source="task_pk", read_only=True)
+    # What changed, readably: a custom field's name for "field:<id>".
+    field_label = serializers.CharField(read_only=True)
     actor_name = serializers.SerializerMethodField()
 
     class Meta:
         model = TaskActivity
         fields = [
             "id", "task", "actor", "actor_name", "source", "action",
-            "field", "old_value", "new_value", "created_at",
+            "field", "field_label", "old_value", "new_value", "created_at",
         ]
         read_only_fields = fields
 

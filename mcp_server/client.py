@@ -83,8 +83,11 @@ class VtodoClient:
         assignee: str | None = None,
         claimable: bool = False,
         project: int | str | None = None,
+        custom_fields: dict[str, Any] | None = None,
     ) -> list[dict]:
         params: dict[str, Any] = {}
+        if custom_fields:
+            params["field"] = [f"{name}={'' if value is None else value}" for name, value in custom_fields.items()]
         if project is not None:
             params["project"] = project
         if status:
@@ -118,8 +121,14 @@ class VtodoClient:
         recurrence_from: str | None = None,
         assignee: int | None = None,
         project: int | None = None,
+        custom_fields: dict[str, Any] | None = None,
+        field_reasons: dict[str, str] | None = None,
     ) -> dict:
         payload: dict[str, Any] = {"title": title}
+        if custom_fields:
+            payload["custom_fields"] = custom_fields
+        if field_reasons:
+            payload["field_reasons"] = field_reasons
         if project is not None:
             payload["project"] = project
         if notes is not None:
@@ -277,6 +286,9 @@ class VtodoClient:
 
     def list_workspaces(self) -> list[dict]:
         return self._request("GET", "/workspaces/").json()
+
+    def list_fields(self) -> list[dict]:
+        return self._request("GET", "/fields/").json()
 
     def list_assignees(self) -> list[dict]:
         return self._request("GET", "/assignees/").json()

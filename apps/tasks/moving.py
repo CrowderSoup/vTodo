@@ -97,6 +97,7 @@ def move_to_workspace(user, tasks, target, *, source, project=None):
     that moved; tasks already there are skipped. `project`, a project of
     `target`, is where they land; the default is its Inbox."""
     from apps.attachments.models import Attachment
+    from apps.tasks.fields import carry_to_workspace
     from apps.tasks.services import provision_statuses
     from apps.workspaces.access import membership_on
 
@@ -119,12 +120,16 @@ def move_to_workspace(user, tasks, target, *, source, project=None):
             if task.workspace_id == target.pk:
                 continue
             old = task.workspace
-            task.workspace = target
             task.order = next_order
             next_order += 1
             old_project = task.project
             task.project = project
-            update = ["workspace", "project", "order", "claimed_by", "claim_expires_at", "updated_at"]
+            task.field_values, task.field_reasons = carry_to_workspace(task, target)
+            task.workspace = target
+            update = [
+                "workspace", "project", "order", "claimed_by", "claim_expires_at",
+                "field_values", "field_reasons", "updated_at",
+            ]
             task.claimed_by = None
             task.claim_expires_at = None
             dropped_assignee = None

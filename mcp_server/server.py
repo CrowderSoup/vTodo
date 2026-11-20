@@ -339,9 +339,13 @@ def list_tasks(
     assignee: str | None = None,
     claimable: bool = False,
     project: int | str | None = None,
+    custom_fields: dict[str, Any] | None = None,
     workspace: int | str | None = None,
 ) -> str:
     """List tasks, optionally filtered by project, status slug and/or tags.
+
+    custom_fields keeps tasks whose fields match, e.g. {"Priority":
+    "Critical"} or {"Waiting on": "Avery"}; null keeps tasks without it.
 
     project is a project id or name from list_projects, or "inbox" for tasks
     that aren't in a project. Leave it out for every task in the workspace.
@@ -367,6 +371,7 @@ def list_tasks(
         tasks = client.list_tasks(
             status=status, tags=tags, exclude_tags=exclude_tags,
             assignee=assignee, claimable=claimable, project=project_filter,
+            **({"custom_fields": custom_fields} if custom_fields else {}),
         )
         if not include_archived:
             tasks = [t for t in tasks if not t.get("is_archived")]
@@ -403,9 +408,19 @@ def create_task(
     recurrence_from: str | None = None,
     assignee: int | str | None = None,
     project: int | str | None = None,
+    custom_fields: dict[str, Any] | None = None,
+    field_reasons: dict[str, str] | None = None,
     workspace: int | str | None = None,
 ) -> str:
     """Create a new task. due_date format: YYYY-MM-DD, due_time format: HH:MM.
+
+    custom_fields sets the workspace's fields by name, e.g.
+    {"Priority": "Critical", "Size": "M", "Waiting on": "Avery"}. Call
+    list_fields to see them and their options. Use fields for what they
+    cover instead of tags like "priority-high". A field that asks why
+    (Waiting on) needs field_reasons in the same call, e.g.
+    {"Waiting on": "Which goal pace, A or B?"}; the reason is posted as a
+    comment so the person sees what's needed.
 
     project is a project id or name from list_projects. Leave it out to put
     the task in the workspace's Inbox.
@@ -434,6 +449,8 @@ def create_task(
             recurrence_from=recurrence_from,
             assignee=None if assignee is None else _resolve_assignee(client, assignee),
             project=None if project is None else _resolve_project(client, project),
+            custom_fields=custom_fields,
+            field_reasons=field_reasons,
         ))
     except VtodoAPIError as e:
         return _err(e)
@@ -460,9 +477,23 @@ def update_task(
     assignee: int | str | None = None,
     clear_assignee: bool = False,
     project: int | str | None = None,
+    custom_fields: dict[str, Any] | None = None,
+    field_reasons: dict[str, str] | None = None,
     workspace: int | str | None = None,
 ) -> str:
     """Update one or more fields on an existing task.
+
+    custom_fields sets the workspace's fields by name, e.g.
+    {"Priority": "Critical", "Size": "M", "Waiting on": "Avery"}. Call
+    list_fields to see them and their options. Use fields for what they
+    cover instead of tags like "priority-high". A field that asks why
+    (Waiting on) needs field_reasons in the same call, e.g.
+    {"Waiting on": "Which goal pace, A or B?"}; the reason is posted as a
+    comment so the person sees what's needed.
+    Fields you leave out of custom_fields are kept; null or "" clears one.
+    To change only why (the same person is still needed, for something
+    new), pass just field_reasons. When you clear a field that asks why,
+    a field_reasons entry for it is posted as the answer.
 
     project is a project id or name from list_projects in the task's
     workspace, or "inbox" to take it out of its project. (To move a task to
@@ -527,6 +558,10 @@ def update_task(
             fields["assignee"] = _resolve_assignee(client, assignee)
         if project is not None:
             fields["project"] = _resolve_project(client, project)
+        if custom_fields:
+            fields["custom_fields"] = custom_fields
+        if field_reasons:
+            fields["field_reasons"] = field_reasons
         return _ok(client.update_task(id, **fields))
     except VtodoAPIError as e:
         return _err(e)
@@ -725,6 +760,21 @@ def import_tasks(ics: str, dry_run: bool = True, workspace: int | str | None = N
         return _err(e)
 
 # ── Assignment and claim tools ─────────────────────────────────────────────────
+
+
+@_tool()
+def list_fields(workspace: int | str | None = None) -> str:
+    """List the workspace's custom fields: name, kind ("select" with its
+    options, "person", "number", "text", "date", "checkbox") and whether it
+    asks why (ask_reason). Set them on tasks with custom_fields in
+    create_task and update_task, and filter list_tasks by them.
+
+    workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
+    """
+    try:
+        return _ok(_client(workspace).list_fields())
+    except VtodoAPIError as e:
+        return _err(e)
 
 
 @_tool()
