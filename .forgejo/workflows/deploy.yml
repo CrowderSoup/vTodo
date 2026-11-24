@@ -38,6 +38,14 @@ jobs:
       VUPLOAD_APP_KEY: ${{ secrets.VUPLOAD_APP_KEY }}
       # Optional too: empty sends nothing to GlitchTip.
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      # Optional: each empty one switches its part off (observability/).
+      SENTRY_BROWSER_DSN: ${{ secrets.SENTRY_BROWSER_DSN }}
+      PYROSCOPE_PASSWORD: ${{ secrets.PYROSCOPE_PASSWORD }}
+      HEARTBEAT_GCAL_SYNC_URL: ${{ secrets.HEARTBEAT_GCAL_SYNC_URL }}
+      HEARTBEAT_VUPLOAD_PURGE_URL: ${{ secrets.HEARTBEAT_VUPLOAD_PURGE_URL }}
+      # Optional: a GlitchTip auth token (project:releases) for uploading the
+      # browser bundle's source map. Empty skips the upload.
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Check the secrets are set
@@ -101,6 +109,27 @@ jobs:
           REDIS_PASSWORD=$REDIS_PASSWORD
           VUPLOAD_APP_KEY=$VUPLOAD_APP_KEY
           SENTRY_DSN=$SENTRY_DSN
+          SENTRY_BROWSER_DSN=$SENTRY_BROWSER_DSN
+          PYROSCOPE_PASSWORD=$PYROSCOPE_PASSWORD
+          HEARTBEAT_GCAL_SYNC_URL=$HEARTBEAT_GCAL_SYNC_URL
+          HEARTBEAT_VUPLOAD_PURGE_URL=$HEARTBEAT_VUPLOAD_PURGE_URL
           SECRETS
       - name: Deploy
         run: kamal deploy
+      # static/telemetry.js carries a debug ID (assets/telemetry/build.mjs);
+      # its map isn't committed, so build it again and upload it. After the
+      # deploy, so a failed upload never holds one back.
+      - name: Upload the browser source map to GlitchTip
+        if: env.SENTRY_AUTH_TOKEN != ''
+        continue-on-error: true
+        working-directory: assets/telemetry
+        env:
+          SENTRY_URL: https://errors.crowder.cloud
+        run: |
+          npm ci
+          npm run build
+          git diff --quiet -- ../../static/telemetry.js || { echo "built bundle differs from the deployed one; not uploading"; exit 1; }
+          node_modules/.bin/sentry-cli sourcemaps upload \
+            --org crowder-cloud --project vtodo-web \
+            --release "vtodo@$(git rev-parse --short=12 HEAD)" \
+            maps ../../static/telemetry.js

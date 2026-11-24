@@ -274,6 +274,15 @@ mcp = FastMCP(
 )
 
 
+def _profiled(fn: Callable[..., str], *a: Any, **kw: Any) -> str:
+    """Runs a tool in its worker thread with its profile samples labelled
+    `tool <name>` (observability/profiling.py)."""
+    from observability import profiling
+
+    with profiling.endpoint(f"tool {fn.__name__}"):
+        return fn(*a, **kw)
+
+
 def _tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., str]], Callable[..., str]]:
     """@mcp.tool() for the sync tools below. They make blocking requests
     calls to the API. FastMCP calls a sync tool on the event loop, so one
@@ -290,7 +299,7 @@ def _tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., str]], Callable[
             # so the tool's API requests nest under it in the trace.
             with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
                 try:
-                    return await anyio.to_thread.run_sync(functools.partial(fn, *a, **kw))
+                    return await anyio.to_thread.run_sync(functools.partial(_profiled, fn, *a, **kw))
                 except ToolError:
                     raise
                 except Exception:
