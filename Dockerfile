@@ -16,9 +16,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir uv
 
 COPY pyproject.toml uv.lock* ./
-RUN uv sync --no-dev && rm -rf /root/.cache/uv
+# Bytecode compiled at build time (compileall, for the venv here and the app
+# below). PYTHONDONTWRITEBYTECODE stops writing .pyc at runtime, so
+# without these every gunicorn worker compiled Django and every dependency
+# from source when it booted: ~12 s of CPU per worker on the droplet,
+# enough to miss kamal-proxy's 30 s health check when the droplet is busy.
+RUN uv sync --no-dev && rm -rf /root/.cache/uv \
+    && .venv/bin/python -m compileall -q -j 0 .venv/lib
 
 COPY . .
+RUN .venv/bin/python -m compileall -q -j 0 apps config observability mcp_server
 
 # collectstatic only needs settings.py to import cleanly; it never touches
 # INTEGRATIONS_ENCRYPTION_KEY's value (that's read lazily by the Fernet cipher
