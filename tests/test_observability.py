@@ -161,3 +161,79 @@ def test_trace_headers_only_go_to_our_services(sent):
     assert should_propagate_trace(c, "http://vupload:8080/v1/uploads")
     assert not should_propagate_trace(c, "https://www.googleapis.com/calendar/v3")
     assert not should_propagate_trace(c, "https://app.ourskylight.com/api")
+
+
+# --- scanner noise, profile labels, heartbeats --------------------------------
+
+def test_unmatched_paths_are_not_transactions():
+    """The SDK names a request no route matched by its URL (source "url")."""
+    keep = observability.before_send_transaction
+
+    def txn(name, source, op="http.server"):
+        return {"transaction": name, "transaction_info": {"source": source}, "contexts": {"trace": {"op": op}}}
+
+    assert keep(txn("/backup.tar", "url"), {}) is None
+    assert keep(txn("/api/tasks/{pk}/", "route"), {}) is not None
+    assert keep(txn("apps.attachments.tasks.purge_vupload_deletions", "task", op="queue.task.celery"), {}) is not None
+
+
+def test_a_request_samples_carry_its_route(client, monkeypatch):
+    import sys
+    import types
+    from contextlib import contextmanager
+
+    from observability import profiling
+
+    seen = []
+
+    @contextmanager
+    def tag_wrapper(tags):
+        seen.append(dict(tags))
+        yield
+
+    monkeypatch.setitem(sys.modules, "pyroscope", types.SimpleNamespace(tag_wrapper=tag_wrapper))
+    monkeypatch.setattr(profiling, "_started", True)
+    client.get("/up/")
+    client.get("/no/such/page/")
+    assert seen == [{"endpoint": "/up/"}, {"endpoint": "unmatched"}]
+
+
+def test_the_profiler_stays_off_without_its_settings(monkeypatch):
+    from observability import profiling
+
+    monkeypatch.delenv("PYROSCOPE_SERVER", raising=False)
+    monkeypatch.setattr(profiling, "_started", False)
+    assert profiling.start("web") is False
+
+
+def test_a_scheduled_task_pings_its_heartbeat(settings, monkeypatch):
+    from config.celery import ping_heartbeat
+
+    pinged = []
+    monkeypatch.setattr(observability.requests, "post", lambda url, timeout: pinged.append(url) or _Ok())
+    settings.HEARTBEATS = {"apps.attachments.tasks.purge_vupload_deletions": "https://hb.example.test/x/"}
+    ping_heartbeat(sender=types_ns(name="apps.attachments.tasks.purge_vupload_deletions"))
+    ping_heartbeat(sender=types_ns(name="apps.something.else"))
+    assert pinged == ["https://hb.example.test/x/"]
+
+
+def test_a_failed_ping_is_only_logged(monkeypatch, caplog):
+    import requests
+
+    def down(url, timeout):
+        raise requests.ConnectionError("no route")
+
+    monkeypatch.setattr(observability.requests, "post", down)
+    observability.heartbeat("https://hb.example.test/x/")  # doesn't raise
+    assert "heartbeat ping failed" in caplog.text
+
+
+class _Ok:
+    def raise_for_status(self):
+        pass
+
+
+def types_ns(**kw):
+    import types
+
+    return types.SimpleNamespace(**kw)

@@ -191,6 +191,7 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "observability.UserMiddleware",
+    "observability.profiling.ProfileMiddleware",
     "apps.users.middleware.TimezoneMiddleware",
     "apps.workspaces.middleware.ActiveWorkspaceMiddleware",
     "allauth.account.middleware.AccountMiddleware",
@@ -217,6 +218,7 @@ TEMPLATES = [
                 "apps.siteadmin.context_processors.admin_status",
                 "apps.workspaces.context_processors.workspace_nav",
                 "apps.workspaces.context_processors.vsuite_apps",
+                "observability.browser_context",
             ],
         },
     },
@@ -325,6 +327,13 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.attachments.tasks.purge_vupload_deletions",
         "schedule": 600.0,
     },
+}
+# GlitchTip heartbeat monitors, pinged when a scheduled task finishes
+# (config/celery.py). Empty URL: no ping. The URLs are secrets (the UUID is
+# the only guard), one monitor per task.
+HEARTBEATS = {
+    "apps.integrations.tasks.sync_all_google_calendar_connections": env("HEARTBEAT_GCAL_SYNC_URL", default=""),
+    "apps.attachments.tasks.purge_vupload_deletions": env("HEARTBEAT_VUPLOAD_PURGE_URL", default=""),
 }
 
 # vUpload, the suite's internal file store (attachments). No public hostname:
@@ -447,7 +456,9 @@ SECURE_CSP = {
     # Avatars from Google, and attachment previews from vUpload's bucket.
     "img-src": [CSP.SELF, "data:", "blob:", "https:"],
     # The browser PUTs attachments straight to vUpload's bucket.
-    "connect-src": [CSP.SELF, VUPLOAD_UPLOAD_ORIGIN],
+    # ... and, with the browser SDK on, sends errors and traces to GlitchTip.
+    "connect-src": [CSP.SELF, VUPLOAD_UPLOAD_ORIGIN]
+    + (["https://errors.crowder.cloud"] if env("SENTRY_BROWSER_DSN", default="") else []),
     "font-src": [CSP.SELF],
     "object-src": [CSP.NONE],
     "base-uri": [CSP.SELF],
