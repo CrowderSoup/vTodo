@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.contrib.auth.hashers import get_hasher, identify_hasher, make_password
 from django.utils import timezone
 from oauth2_provider.models import get_access_token_model, get_refresh_token_model
 from oauth2_provider.oauth2_validators import OAuth2Validator
@@ -9,7 +10,43 @@ AccessToken = get_access_token_model()
 RefreshToken = get_refresh_token_model()
 
 
-class VtodoOAuth2Validator(OAuth2Validator):
+class FastClientSecrets:
+    """Re-hashes a client secret stored with an older, slower hasher
+    (apps/api/hashers.py) once its client has signed in with it: the only
+    time we have the secret itself. A validator handles one request."""
+
+    _proven_secret = None
+
+    def _check_secret(self, provided_secret, stored_secret):
+        ok = super()._check_secret(provided_secret, stored_secret)
+        if ok:
+            self._proven_secret = provided_secret
+        return ok
+
+    def authenticate_client(self, request, *args, **kwargs):
+        self._proven_secret = None
+        ok = super().authenticate_client(request, *args, **kwargs)
+        if ok and self._proven_secret is not None:
+            rehash_client_secret(request.client, self._proven_secret)
+        return ok
+
+
+def rehash_client_secret(client, secret):
+    stored = client.client_secret
+    try:
+        current = identify_hasher(stored)
+    except ValueError:
+        return  # Kept in plain text (hash_client_secret=False).
+    wanted = get_hasher(oauth2_settings.CLIENT_SECRET_HASHER)
+    if current.algorithm == wanted.algorithm and not current.must_update(stored):
+        return
+    rehashed = make_password(secret, hasher=wanted)
+    # Only if no one changed it meanwhile; update() skips the field's hashing.
+    type(client).objects.filter(pk=client.pk, client_secret=stored).update(client_secret=rehashed)
+    client.client_secret = rehashed
+
+
+class VtodoOAuth2Validator(FastClientSecrets, OAuth2Validator):
     """OAUTH2_VALIDATOR_CLASS (config/settings.py:OAUTH2_PROVIDER).
 
     Refresh tokens don't rotate here, so one refresh token stays valid for
