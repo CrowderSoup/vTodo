@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import environ
+from django.conf import global_settings
 from django.utils.csp import CSP
 
 from apps.accounts.oidc import DEFAULT_NAME, DEFAULT_PROVIDER_ID, oidc_provider_settings
@@ -153,6 +154,9 @@ OAUTH2_PROVIDER = {
     # when one grant is refreshed several times in a row.
     "REFRESH_TOKEN_GRACE_PERIOD_SECONDS": 120,
     "OAUTH2_VALIDATOR_CLASS": "apps.api.oauth_validators.VtodoOAuth2Validator",
+    # Client secrets are long and random, so they skip the password hasher's
+    # million rounds (apps/api/hashers.py).
+    "CLIENT_SECRET_HASHER": "client_secret_pbkdf2_sha256",
     # MCP clients (e.g. Claude) self-register via RFC 7591 before any user is
     # logged in, so registration can't require an authenticated session —
     # this is the toolkit's "open registration" permission class.
@@ -172,6 +176,8 @@ OAUTH2_PROVIDER = {
     # apps/api/views.py:validate_api_resource_token.
     "RESOURCE_SERVER_TOKEN_RESOURCE_VALIDATOR": "apps.api.views.validate_api_resource_token",
 }
+# Django's own list first, so people's passwords keep its default.
+PASSWORD_HASHERS = [*global_settings.PASSWORD_HASHERS, "apps.api.hashers.ClientSecretHasher"]
 
 # mcp_server's public resource identifier, the audience of the OAuth tokens
 # it forwards to the API. Same value as the mcp role's VTODO_MCP_PUBLIC_URL.
