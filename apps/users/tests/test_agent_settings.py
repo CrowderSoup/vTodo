@@ -196,3 +196,44 @@ def test_board_cards_show_the_assignee(client):
     board = client.get(reverse("boards:board"))
 
     assert b'title="Assigned to Coder"' in board.content
+
+
+@pytest.mark.django_db
+def test_rename_an_agent_keeps_its_token(client):
+    user = User.objects.create_user()
+    agent, raw = create_agent(parent=user, name="Brush:")
+    client.force_login(user)
+
+    response = client.post(reverse("users:agent-rename", args=[agent.pk]), {"name": "  Brush  "})
+
+    assert response.status_code == 200
+    agent.refresh_from_db()
+    assert agent.display_name == "Brush"
+    assert b"Brush:" not in response.content
+    assert _works(raw)
+
+
+@pytest.mark.django_db
+def test_blank_rename_is_refused(client):
+    user = User.objects.create_user()
+    agent, _raw = create_agent(parent=user, name="Brush")
+    client.force_login(user)
+
+    response = client.post(reverse("users:agent-rename", args=[agent.pk]), {"name": " "})
+
+    assert b"Give the agent a name." in response.content
+    agent.refresh_from_db()
+    assert agent.display_name == "Brush"
+
+
+@pytest.mark.django_db
+def test_cannot_rename_someone_elses_agent(client):
+    owner = User.objects.create_user()
+    agent, _raw = create_agent(parent=owner, name="Brush")
+    client.force_login(User.objects.create_user())
+
+    response = client.post(reverse("users:agent-rename", args=[agent.pk]), {"name": "Mine"})
+
+    assert response.status_code == 404
+    agent.refresh_from_db()
+    assert agent.display_name == "Brush"
