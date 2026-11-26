@@ -9,16 +9,21 @@ from apps.users.models import User
 AGENT_TOKEN_NAME = "Agent token"
 
 
-def create_agent(*, parent, name):
-    """A new agent for `parent`, and its token. The raw token is only
-    returned here, so show it once."""
-    if parent.is_agent:
-        raise ValidationError("An agent can't have agents of its own.")
+def _clean_name(name):
     name = (name or "").strip()
     if not name:
         raise ValidationError("Give the agent a name.")
     if len(name) > 255:
         raise ValidationError("That name is too long.")
+    return name
+
+
+def create_agent(*, parent, name):
+    """A new agent for `parent`, and its token. The raw token is only
+    returned here, so show it once."""
+    if parent.is_agent:
+        raise ValidationError("An agent can't have agents of its own.")
+    name = _clean_name(name)
     with transaction.atomic():
         agent = User.objects.create_user(
             kind=User.KIND_AGENT,
@@ -28,6 +33,13 @@ def create_agent(*, parent, name):
         )
         _token, raw = DeviceToken.issue(agent, AGENT_TOKEN_NAME)
     return agent, raw
+
+
+def rename_agent(agent, name):
+    """Give the agent a new name. Its token and its tasks stay as they are."""
+    agent.display_name = _clean_name(name)
+    agent.save(update_fields=["display_name"])
+    return agent
 
 
 def reissue_agent_token(agent):

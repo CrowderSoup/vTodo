@@ -256,6 +256,22 @@ class AgentCreateView(LoginRequiredMixin, View):
         return render(request, "users/_agents.html", context)
 
 
+class AgentRenameView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from django.core.exceptions import ValidationError
+
+        from apps.users.agents import agents_of, rename_agent
+
+        agent = get_object_or_404(agents_of(request.user), pk=pk)
+        context = {}
+        try:
+            rename_agent(agent, request.POST.get("name", ""))
+        except ValidationError as exc:
+            context["agent_error"] = exc.messages[0]
+        context["agents"] = _agents(request.user)
+        return render(request, "users/_agents.html", context)
+
+
 class AgentTokenView(LoginRequiredMixin, View):
     def post(self, request, pk):
         from apps.users.agents import agents_of, reissue_agent_token
