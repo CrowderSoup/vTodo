@@ -77,7 +77,6 @@ def build_list_context(user, board, session=None):
         "active_slug": active_slug,
         "today": today,
         "list_view": True,
-        "show_task_search": True,
         "layout": {
             "sort": task_filter.sort,
             "sort_desc": task_filter.sort_dir == SORT_DESC,
@@ -90,7 +89,9 @@ def build_list_context(user, board, session=None):
         "visible_task_count": len(tasks),
         "hidden_task_count": len(all_tasks) - len(tasks),
         "done_task_count": sum(1 for task in all_tasks if task.completed_at),
-        **filter_bar_context(task_filter, [], list(board.saved_filters.all()), LIST_IGNORES),
+        **filter_bar_context(
+            task_filter, list(board.saved_filters.all()), LIST_IGNORES, board=board, viewer=user, tasks=all_tasks,
+        ),
     }
 
 
@@ -128,13 +129,16 @@ class ListView(LoginRequiredMixin, View):
 
 
 class ListLayoutView(LoginRequiredMixin, View):
-    """Change how the list is sorted or grouped."""
+    """Change how the list or the board is laid out: the Display menu's sort,
+    grouping and card properties. Answers whichever page sent it."""
 
     def post(self, request):
+        from .views import _render_filter_response
+
         board = _board_from_post(request)
         task_filter = board_filter_for(board, request.session)
         save_board_filter(request, board, task_filter.with_layout_from(request.POST))
-        return render_list_body(request, board)
+        return _render_filter_response(request, request.user, board, request.session)
 
 
 class ListGroupToggleView(LoginRequiredMixin, View):

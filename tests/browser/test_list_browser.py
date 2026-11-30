@@ -76,9 +76,9 @@ def test_completing_moves_the_task_to_the_bottom(list_page):
 
 def test_show_done_toggle(list_page):
     page = list_page
-    # Show done is a filter: it's in Filter, and stays open as the list redraws.
-    page.locator(".filter-bar-trigger", has_text="Filter").click()
-    show_done = page.get_by_role("checkbox", name="Show done")
+    # Show done sits in Display, which stays open as the list redraws.
+    page.get_by_role("button", name="Display").click()
+    show_done = page.get_by_role("switch", name="Show done tasks")
     expect(show_done).to_be_checked()
 
     show_done.uncheck()
@@ -87,14 +87,14 @@ def test_show_done_toggle(list_page):
 
     expect(page.get_by_role("button", name="Show done tasks")).to_be_visible()  # the chip
 
-    page.get_by_role("checkbox", name="Show done").check()
+    show_done.check()
     expect(rows(page)).to_have_count(4)
 
 
 def test_select_mode_sets_a_due_date(list_page):
     page = list_page
-    page.get_by_role("button", name="More").click()
-    page.get_by_role("menuitem", name="Select tasks").click()
+    page.get_by_role("button", name="Display").click()
+    page.get_by_role("button", name="Select tasks").click()
     # A tap on a row ticks it instead of opening it.
     rows(page).filter(has_text="Buy milk").click()
     rows(page).filter(has_text="Fix bike").click()

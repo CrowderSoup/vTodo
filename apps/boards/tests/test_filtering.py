@@ -74,10 +74,52 @@ def test_from_config_drops_junk():
 
 def test_config_round_trip():
     task_filter = TaskFilter(
-        tags=("a",), exclude_tags=("b",), due="today", q="x", hidden_lanes=("status:1",),
+        tags=("a",), exclude_tags=("b",), due=("today", "overdue"), q="x", hidden_lanes=("status:1",),
         show_done=False, sort="due", sort_dir="desc", group="status", collapsed_groups=("status:done",),
+        fields=(("f1", ("o2", "o1")),), hidden_props=("tags", "files"),
     )
     assert TaskFilter.from_config(task_filter.to_config()) == task_filter
+
+
+def test_filters_saved_with_one_value_read_as_a_list_of_one():
+    """Sessions and saved views from before filters took several values."""
+    task_filter = TaskFilter.from_config({"due": "today", "fields": {"f1": "o1", "f2": "", "bad": "x"}})
+    assert task_filter.due == ("today",)
+    assert task_filter.fields == (("f1", ("o1",)),)
+
+
+def test_due_and_fields_match_any_of_their_values():
+    overdue = _task(due_date=TODAY - timedelta(days=1))
+    today = _task(due_date=TODAY)
+    later = _task(due_date=TODAY + timedelta(days=30))
+    assert TaskFilter(due=("overdue", "today")).apply([overdue, today, later], TODAY) == [overdue, today]
+
+    critical, normal, low, unset = (
+        SimpleNamespace(**vars(_task()), field_values=values)
+        for values in ({"f1": "crit"}, {"f1": "norm"}, {"f1": "low"}, {})
+    )
+    task_filter = TaskFilter(fields=(("f1", ("crit", "norm")),))
+    assert task_filter.apply([critical, normal, low, unset], TODAY) == [critical, normal]
+
+
+def test_the_filter_form_takes_several_values_per_field():
+    post = QueryDict(mutable=True)
+    post.setlist("due", ["today", "nonsense", "overdue"])
+    post.setlist("field_f1", ["crit", "norm"])
+    task_filter = TaskFilter().with_filters_from(post)
+    assert task_filter.due == ("today", "overdue")
+    assert task_filter.fields == (("f1", ("crit", "norm")),)
+    assert task_filter.active_count() == 2  # one per field, however many values
+
+
+def test_display_form_sets_the_hidden_card_properties():
+    post = QueryDict(mutable=True)
+    post["props_form"] = "1"
+    post.setlist("shown_props", ["id", "due", "assignee", "fields"])
+    after = TaskFilter(sort="due").with_layout_from(post)
+    assert after == TaskFilter(sort="due", hidden_props=("tags", "files"))
+    # Without the marker (the sort and group form), they're left alone.
+    assert after.with_layout_from(QueryDict("sort=title")).hidden_props == ("tags", "files")
 
 
 def test_old_configs_get_the_default_layout():
@@ -114,12 +156,14 @@ def test_filter_bar_form_replaces_the_filters_and_keeps_the_layout():
     post = QueryDict(mutable=True)
     post.setlist("tags", ["home"])
     post.setlist("exclude_tags", ["work"])
-    post.setlist("hidden_lanes", ["status:2"])
     post["due"] = "overdue"
     post["q"] = "milk"
-    before = TaskFilter(tags=("old",), q="old", sort="due", group="tag", collapsed_groups=("tag:a",))
+    before = TaskFilter(
+        tags=("old",), q="old", sort="due", group="tag", collapsed_groups=("tag:a",), hidden_lanes=("status:2",),
+    )
+    # Collapsed lanes are layout: the form doesn't carry them, and they stay.
     assert before.with_filters_from(post) == TaskFilter(
-        tags=("home",), exclude_tags=("work",), due="overdue", q="milk", hidden_lanes=("status:2",),
+        tags=("home",), exclude_tags=("work",), due=("overdue",), q="milk", hidden_lanes=("status:2",),
         sort="due", group="tag", collapsed_groups=("tag:a",),
     )
 
@@ -152,11 +196,11 @@ def test_toggling_a_lane():
 
 def test_active_count_counts_filters_but_not_layout():
     task_filter = TaskFilter(
-        tags=("a", "b"), exclude_tags=("c",), due="today", q="x", hidden_lanes=("status:1",),
-        show_done=False, sort="title", group="tag",
+        tags=("a", "b"), exclude_tags=("c",), due=("today",), q="x", hidden_lanes=("status:1",),
+        show_done=False, sort="title", group="tag", hidden_props=("tags",),
     )
-    assert task_filter.active_count() == 7
-    assert task_filter.active_count(ignore=CALENDAR_IGNORES) == 4
+    assert task_filter.active_count() == 6
+    assert task_filter.active_count(ignore=CALENDAR_IGNORES) == 3
 
 
 def test_saved_filter_matching_ignores_fields_the_view_does_not_use():
@@ -164,7 +208,7 @@ def test_saved_filter_matching_ignores_fields_the_view_does_not_use():
     current = TaskFilter(group="tag")
     assert current.matching_saved_filter(saved) is None
     assert current.matching_saved_filter(saved, ignore=CALENDAR_IGNORES).name == "Week"
-    assert TaskFilter(due="this_week").matching_saved_filter(saved, ignore=BOARD_IGNORES).name == "Week"
+    assert TaskFilter(due=("this_week",)).matching_saved_filter(saved, ignore=BOARD_IGNORES).name == "Week"
 
 
 def test_saved_filter_matches_regardless_of_order():
@@ -172,7 +216,9 @@ def test_saved_filter_matches_regardless_of_order():
         SimpleNamespace(name="Other", filter_config={"tags": ["x"]}),
         SimpleNamespace(name="Home", filter_config={"tags": ["chore", "home"], "due": "today"}),
     ]
-    assert TaskFilter(tags=("home", "chore"), due="today").matching_saved_filter(saved).name == "Home"
+    assert TaskFilter(tags=("home", "chore"), due=("today",)).matching_saved_filter(saved).name == "Home"
+    fields = [SimpleNamespace(name="Urgent", filter_config={"fields": {"f1": ["norm", "crit"]}})]
+    assert TaskFilter(fields=(("f1", ("crit", "norm")),)).matching_saved_filter(fields).name == "Urgent"
     assert TaskFilter(tags=("home",)).matching_saved_filter(saved) is None
 
 

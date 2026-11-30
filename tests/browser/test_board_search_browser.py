@@ -1,7 +1,11 @@
-"""Board search box behavior that only shows up in a real browser: htmx
-re-renders the filter bar around the box while the user is typing in it."""
+"""The board's Filter menu in a real browser: searching from its box, picking
+several values for a filter, and the menu staying where it was while htmx
+redraws the toolbar around it."""
+from datetime import timedelta
+
 import pytest
 from django.urls import reverse
+from django.utils import timezone
 from playwright.sync_api import expect
 
 from apps.boards.models import Board
@@ -12,8 +16,10 @@ from apps.users.models import User
 @pytest.fixture
 def board_page(page, login, transactional_db):
     user = User.objects.create_user()
-    Task.objects.create(user=user, title="Release notes", status="todo")
-    Task.objects.create(user=user, title="Groceries", status="todo")
+    today = timezone.localdate()
+    Task.objects.create(user=user, title="Release notes", status="todo", due_date=today)
+    Task.objects.create(user=user, title="Groceries", status="todo", due_date=today - timedelta(days=2))
+    Task.objects.create(user=user, title="Someday", status="todo")
     login(user)
 
     def open_board():
@@ -29,86 +35,107 @@ def cards(page):
     return page.locator("article.task-card .task-title-btn")
 
 
-def search_selection(page):
-    return page.evaluate("""() => {
-        const input = document.getElementById("board-filter-q");
-        return {
-            focused: document.activeElement === input,
-            value: input.value,
-            start: input.selectionStart,
-            end: input.selectionEnd,
-        };
-    }""")
+def menu(page):
+    return page.locator("[data-filter-menu]")
+
+
+def menu_box(page):
+    return page.locator("[data-filter-menu-q]")
 
 
 def filter_response(page):
     return page.expect_response(lambda r: r.url.endswith(reverse("boards:board-filter")))
 
 
-def test_search_keeps_typing_focus_and_cursor_through_refresh(board_page):
+def test_typing_in_the_filter_box_and_pressing_enter_searches_titles(board_page):
     page = board_page()
-    search = page.locator("#board-filter-q")
-    # Note the box's state when the first refresh has swapped in, before any
-    # later request can run.
-    page.evaluate("""() => document.addEventListener("htmx:afterSettle", () => {
-        if (!window.searchAfterFirstSwap) {
-            const input = document.getElementById("board-filter-q");
-            window.searchAfterFirstSwap = {
-                focused: document.activeElement === input,
-                value: input.value,
-                start: input.selectionStart,
-                end: input.selectionEnd,
-            };
-        }
-    })""")
-    held = []
+    page.get_by_role("button", name="Filter").click()
+    expect(menu_box(page)).to_be_focused()
 
-    def hold_first(route):
-        if held:
-            route.fallback()
-        else:
-            held.append(route)
-
-    page.route(f"**{reverse('boards:board-filter')}", hold_first)
-
-    search.click()
-    search.press_sequentially("rel", delay=30)
-    while not held:
-        page.wait_for_timeout(20)
-
-    # Keep typing while that request is in flight, then let its response
-    # land well inside the 300ms debounce, so it isn't replaced by the next.
-    page.keyboard.type("ese")
-    page.keyboard.press("ArrowLeft")
-    page.keyboard.press("ArrowLeft")
-    held[0].continue_()
-
-    page.wait_for_function("() => window.searchAfterFirstSwap")
-    assert page.evaluate("() => window.searchAfterFirstSwap") == {
-        "focused": True, "value": "relese", "start": 4, "end": 4,
-    }
-
-    # The debounced request for "relese" matches nothing. Typing on without
-    # clicking only lands in the box if it still has focus.
-    expect(cards(page)).to_have_count(0)
+    menu_box(page).fill("release")
+    expect(page.get_by_role("button", name="Search titles for “release”")).to_be_visible()
     with filter_response(page):
-        page.keyboard.type("a")
+        menu_box(page).press("Enter")
+
     expect(cards(page)).to_have_text(["Release notes"])
-    assert search_selection(page) == {"focused": True, "value": "release", "start": 5, "end": 5}
+    chips = page.locator(".filter-chips")
+    expect(chips).to_contain_text("Title")
+    expect(chips).to_contain_text("“release”")
+    expect(page.locator("#board-filter-q")).to_have_value("release")
+
+
+def test_a_filter_takes_several_values_and_the_menu_stays_at_that_field(board_page):
+    page = board_page()
+    page.get_by_role("button", name="Filter").click()
+    menu(page).get_by_role("button", name="Due date").click()
+
+    with filter_response(page):
+        menu(page).get_by_label("Due today").check()
+    expect(cards(page)).to_have_text(["Release notes"])
+    # The toolbar was redrawn; the menu is still open at Due date.
+    expect(menu(page)).to_be_visible()
+    expect(menu(page).get_by_label("Overdue")).to_be_visible()
+
+    with filter_response(page):
+        menu(page).get_by_label("Overdue").check()
+    expect(cards(page)).to_have_text(["Release notes", "Groceries"])
+    expect(page.locator(".filter-chips")).to_contain_text("is any of")
+
+    # × on the chip drops both values.
+    page.keyboard.press("Escape")
+    with filter_response(page):
+        page.get_by_role("button", name="Stop filtering by Due date").click()
+    expect(cards(page)).to_have_count(3)
+
+
+def test_typing_finds_values_inside_fields(board_page):
+    page = board_page()
+    page.get_by_role("button", name="Filter").click()
+    menu_box(page).fill("overd")
+    expect(menu(page).get_by_label("Overdue")).to_be_visible()
+    expect(menu(page).get_by_label("Due today")).to_be_hidden()
+    with filter_response(page):
+        menu(page).get_by_label("Overdue").check()
+    expect(cards(page)).to_have_text(["Groceries"])
+
+
+def test_a_chip_opens_the_menu_at_its_field(board_page):
+    page = board_page()
+    page.get_by_role("button", name="Filter").click()
+    menu(page).get_by_role("button", name="Due date").click()
+    with filter_response(page):
+        menu(page).get_by_label("Overdue").check()
+    # Escape steps back to the fields, then closes the menu.
+    page.keyboard.press("Escape")
+    expect(menu(page).get_by_role("button", name="Due date")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu(page)).to_be_hidden()
+
+    page.locator(".filter-chips").get_by_role("button", name="Overdue").click()
+    expect(menu(page)).to_be_visible()
+    expect(menu(page).get_by_label("Overdue")).to_be_checked()
+
+
+def test_f_opens_the_filter_menu(board_page):
+    page = board_page()
+    page.locator("body").press("f")
+    expect(menu(page)).to_be_visible()
+    expect(menu_box(page)).to_be_focused()
 
 
 def test_clear_filters_empties_search(board_page):
     page = board_page()
-    search = page.locator("#board-filter-q")
+    page.get_by_role("button", name="Filter").click()
+    menu_box(page).fill("release")
     with filter_response(page):
-        search.fill("release")
+        menu_box(page).press("Enter")
     expect(cards(page)).to_have_text(["Release notes"])
 
-    # Clear filters is beside the chips, under the toolbar.
+    page.keyboard.press("Escape")
     page.get_by_role("button", name="Clear filters").click()
 
-    expect(search).to_have_value("")
-    expect(cards(page)).to_have_count(2)
+    expect(page.locator("#board-filter-q")).to_have_value("")
+    expect(cards(page)).to_have_count(3)
 
 
 def test_loading_saved_view_fills_search(board_page):
@@ -116,11 +143,10 @@ def test_loading_saved_view_fills_search(board_page):
     board = Board.objects.get(user=open_board.user)
     board.saved_filters.create(name="Release work", filter_config={"q": "release"})
     page = open_board()
-    search = page.locator("#board-filter-q")
-    expect(search).to_have_value("")
 
-    page.locator(".filter-bar-trigger", has_text="Filter").click()
-    page.locator("#saved-filter-select").select_option(label="Release work")
+    page.get_by_role("button", name="Filter").click()
+    menu(page).get_by_role("button", name="Saved views").click()
+    menu(page).get_by_role("button", name="Release work").click()
 
-    expect(search).to_have_value("release")
+    expect(page.locator("#board-filter-q")).to_have_value("release")
     expect(cards(page)).to_have_text(["Release notes"])

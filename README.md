@@ -6,7 +6,7 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 
 - **Workspaces and projects** — a workspace is *who* sees the work (Personal is just yours; a shared workspace is the people you invite). A project is *what* the work is part of: Chores, Cars, Christmas 2026. Each has a name and a color, and can be archived. A task with no project is in its workspace's Inbox. A workspace that's really a group of your own tasks can be turned into a project (Settings → Workspace).
 - **My work** — what's overdue, due today and coming up, from every workspace and project
-- **Kanban board** — one lane per status, with filters for tags and due dates (overdue / today / this week)
+- **Kanban board and list** — one lane per status, or one sorted, grouped list. Two buttons do the rest: **Filter** (`F` or `/`) finds a field or value as you type, searches titles on Enter, and takes several values per filter ("Priority is Critical or Normal"); **Display** switches List and Board (`V`), sets the list's grouping and sort, and picks what each card shows. Filters and layout are kept per person
 - **One set of statuses** — Backlog, To Do, In Progress, Done in every workspace, with colors you pick
 - **Refile tasks** — into another project or Inbox, in this workspace or another, from a task or several at once from the list; comments, files and history come along
 - **Task details** — title, notes, tags, due date, completion tracking

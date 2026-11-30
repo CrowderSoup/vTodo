@@ -36,8 +36,10 @@ from apps.tasks.selectors import (
     visible_tasks_qs,
 )
 
+from .filter_menu import filter_menu
 from .filtering import (
     BOARD_IGNORES,
+    CARD_PROPS,
     TaskFilter,
     board_filter_for,
     lane_key,
@@ -382,25 +384,33 @@ def _scope_project_value(board, session):
     return str(project.pk) if project else ""
 
 
-def filter_bar_context(task_filter, hidden_lane_summaries, saved_filters, ignore):
-    """What the filter bar needs: the active filters as pills, the count on the
-    Filters button, and which saved view (if any) is the current filter.
-    `ignore` names the fields this view doesn't use (see filtering.py)."""
+def filter_bar_context(task_filter, saved_filters, ignore, *, board, viewer, tasks):
+    """What the toolbar needs: the Filter menu and its chips, the dot on the
+    Filter button, which saved view (if any) is the current filter, and the
+    card properties Display hides. `ignore` names the fields this view
+    doesn't use (see filtering.py); `tasks` are the tasks in view, whose tags
+    the menu offers."""
     saved = task_filter.matching_saved_filter(saved_filters, ignore=ignore)
     return {
         "active_filter": {
             "tags": list(task_filter.tags),
             "exclude_tags": list(task_filter.exclude_tags),
-            "due": task_filter.due,
             "q": task_filter.q,
-            "hidden_lanes": hidden_lane_summaries,
-            "hidden_lane_keys": list(task_filter.hidden_lanes),
             "show_done": task_filter.show_done,
-            "fields": dict(task_filter.fields),
         },
+        "filter_menu": filter_menu(
+            task_filter, board.workspace_id, viewer,
+            tags={tag for task in tasks for tag in task.tags},
+            include_due="due" not in ignore,
+        ),
         "active_filter_count": task_filter.active_count(ignore=ignore),
         "saved_filters": saved_filters,
         "active_saved_filter_name": saved.name if saved else None,
+        "card_props": [
+            {"key": key, "label": label, "shown": key not in task_filter.hidden_props}
+            for key, label in CARD_PROPS
+        ],
+        "hidden_props": " ".join(task_filter.hidden_props),
     }
 
 
@@ -419,7 +429,6 @@ def _build_board_context(user, board, session=None):
 
     # Lanes: one per status, in the fixed status order. A task is in exactly one.
     lanes = []
-    hidden_lane_summaries = []
 
     for status in statuses:
         key = lane_key("status", status.pk)
@@ -440,12 +449,9 @@ def _build_board_context(user, board, session=None):
             "create_lane_param": key,
         }
         lanes.append(lane)
-        if lane["collapsed"]:
-            hidden_lane_summaries.append(lane)
 
-    hidden_task_count = (len(all_tasks) - len(tasks)) + sum(
-        len(lane["tasks"]) for lane in hidden_lane_summaries
-    )
+    # A collapsed lane is layout, not a filter: its tasks aren't "hidden".
+    hidden_task_count = len(all_tasks) - len(tasks)
 
     saved_filters = list(board.saved_filters.all())
     for number, lane in enumerate(lanes, start=1):
@@ -457,8 +463,7 @@ def _build_board_context(user, board, session=None):
         "statuses": statuses,
         "done_slug": done_slug,
         "active_slug": active_slug,
-        **filter_bar_context(task_filter, hidden_lane_summaries, saved_filters, BOARD_IGNORES),
-        "show_task_search": True,
+        **filter_bar_context(task_filter, saved_filters, BOARD_IGNORES, board=board, viewer=user, tasks=all_tasks),
         "today": today,
         "total_task_count": len(all_tasks),
         "visible_task_count": len(tasks),
@@ -1135,9 +1140,12 @@ class SavedFilterLoadView(LoginRequiredMixin, View):
         if not user_can_access_board(request.user, saved_filter.board):
             raise Http404()
         board = saved_filter.board
-        # A saved view applies within the project you have open.
-        here = board_filter_for(board, request.session).project
-        loaded = TaskFilter.from_config(saved_filter.filter_config).replace(project=here)
+        # A saved view applies within the project you have open, and leaves
+        # what your cards show as you had it: that's yours, not the view's.
+        current = board_filter_for(board, request.session)
+        loaded = TaskFilter.from_config(saved_filter.filter_config).replace(
+            project=current.project, hidden_props=current.hidden_props,
+        )
         save_board_filter(request, board, loaded)
         return _render_filter_response(request, request.user, board, request.session, sync_search=True)
 
@@ -1152,7 +1160,9 @@ class SavedFilterSaveView(LoginRequiredMixin, View):
         SavedFilter.objects.update_or_create(
             board=board,
             name=name,
-            defaults={"filter_config": board_filter_for(board, request.session).replace(project="").to_config()},
+            defaults={
+                "filter_config": board_filter_for(board, request.session).replace(project="", hidden_props=()).to_config(),
+            },
         )
         return _render_filter_response(request, request.user, board, request.session)
 
