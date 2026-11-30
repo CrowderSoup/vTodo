@@ -15,8 +15,9 @@ from django.utils import timezone
 from django.views import View
 
 from apps.tasks import activity, lifecycle
+from apps.tasks.fields import FieldError, set_fields
 from apps.tasks.claims import assignable_users
-from apps.tasks.models import Task, TaskActivity, TaskComment, TaskState, TaskStatus
+from apps.tasks.models import Task, TaskActivity, TaskComment, TaskField, TaskState, TaskStatus
 from apps.workspaces.access import (
     active_workspace,
     can_delete_comment,
@@ -40,12 +41,17 @@ from .filter_menu import filter_menu
 from .filtering import (
     BOARD_IGNORES,
     CARD_PROPS,
+    SORT_DESC,
+    SORT_MANUAL,
     TaskFilter,
+    field_token,
     board_filter_for,
     lane_key,
+    parse_field_lane,
     parse_lane_key,
     save_board_filter,
 )
+from .listing import sort_tasks
 from .models import Board, SavedFilter
 from .selectors import board_for_workspace, resolve_board, user_can_access_board
 from .views_my_work import is_my_work_page, render_my_work_update
@@ -414,6 +420,85 @@ def filter_bar_context(task_filter, saved_filters, ignore, *, board, viewer, tas
     }
 
 
+def _lane(kind, pk, key, label, color, tasks, hidden_lane_keys, *, default_status=None, field=None, value=None):
+    return {
+        "kind": kind,
+        "pk": pk,
+        "dom_id": key,
+        "label": label,
+        "color": color,
+        "subtitle": "",
+        "tasks": tasks,
+        "default_status": default_status,
+        "field": field,
+        "field_value": value,
+        "collapsed": key in hidden_lane_keys,
+        "hide_url": reverse("boards:lane-hide", args=[key]),
+        "create_lane_param": key,
+    }
+
+
+# Fields whose values make good columns: a choice, a person, yes or no.
+COLUMN_KINDS = ("select", "person", "checkbox")
+
+
+def column_field_options(board):
+    """(value, label) for Display → Columns."""
+    from apps.tasks.fields import workspace_fields
+
+    return (("status", "Status"),) + tuple(
+        (f"field:{f.pk}", f.name) for f in workspace_fields(board.workspace_id) if f.kind in COLUMN_KINDS
+    )
+
+
+def _column_field(board, columns):
+    """The TaskField the board's columns are, or None for statuses (also
+    when the field has since been deleted or changed kind)."""
+    from apps.tasks.fields import workspace_fields
+
+    kind, _, pk = columns.partition(":")
+    if kind != "field" or not pk.isdigit():
+        return None
+    return next(
+        (f for f in workspace_fields(board.workspace_id) if f.pk == int(pk) and f.kind in COLUMN_KINDS),
+        None,
+    )
+
+
+def _field_lanes(task_field, tasks, hidden_lane_keys, board, viewer):
+    """One lane per value of `task_field`, then one for tasks without one.
+    A choice field shows every option; a person field shows you and whoever
+    holds a task; yes/no shows Yes."""
+    from apps.tasks.fields import person_name
+    from apps.tasks.templatetags.task_fields import _people
+
+    def token(task):
+        return field_token((task.field_values or {}).get(task_field.key))
+
+    if task_field.kind == "select":
+        values = [(o["id"], o["label"], o.get("color", "")) for o in task_field.options]
+    elif task_field.kind == "person":
+        held = {token(t) for t in tasks}
+        people = sorted(
+            (p for p in _people(board.workspace_id) if p.pk == viewer.pk or str(p.pk) in held),
+            key=lambda p: (p.pk != viewer.pk, person_name(p).casefold()),
+        )
+        values = [(str(p.pk), "Me" if p.pk == viewer.pk else person_name(p), "") for p in people]
+    else:
+        values = [("yes", "Yes", "")]
+    values.append(("", f"No {task_field.name.lower()}", ""))
+
+    lanes = []
+    for value, label, color in values:
+        key = lane_key("field", f"{task_field.pk}:{value}")
+        lanes.append(_lane(
+            "field", f"{task_field.pk}-{value or 'none'}", key, label,
+            f"var(--proj-{color})" if color else "",
+            [t for t in tasks if token(t) == value], hidden_lane_keys, field=task_field, value=value,
+        ))
+    return lanes
+
+
 def _build_board_context(user, board, session=None):
     today = timezone.localdate()
 
@@ -426,29 +511,25 @@ def _build_board_context(user, board, session=None):
     tasks = task_filter.apply(all_tasks, today)
 
     statuses, done_slug, active_slug = _status_context_for(user)
+    for t in tasks:
+        t.done_slug, t.active_slug = done_slug, active_slug
+    sorted_board = task_filter.sort != SORT_MANUAL
+    if sorted_board:
+        tasks = sort_tasks(tasks, task_filter.sort, task_filter.sort_dir, statuses)
 
-    # Lanes: one per status, in the fixed status order. A task is in exactly one.
-    lanes = []
-
-    for status in statuses:
-        key = lane_key("status", status.pk)
-        lane_tasks = [t for t in tasks if t.status == status.slug]
-        for t in lane_tasks:
-            t.done_slug, t.active_slug = done_slug, active_slug
-        lane = {
-            "kind": "status",
-            "pk": status.pk,
-            "dom_id": key,
-            "label": status.name,
-            "color": status.color,
-            "subtitle": "",
-            "tasks": lane_tasks,
-            "default_status": status.slug,
-            "collapsed": key in hidden_lane_keys,
-            "hide_url": reverse("boards:lane-hide", args=[key]),
-            "create_lane_param": key,
-        }
-        lanes.append(lane)
+    # Lanes: one per status, in the fixed status order, or one per value of
+    # the field the board is laid out by. A task is in exactly one.
+    column_field = _column_field(board, task_filter.columns)
+    if column_field is None:
+        lanes = [
+            _lane("status", status.pk, lane_key("status", status.pk), status.name, status.color,
+                  [t for t in tasks if t.status == status.slug], hidden_lane_keys, default_status=status.slug)
+            for status in statuses
+        ]
+    else:
+        lanes = _field_lanes(column_field, tasks, hidden_lane_keys, board, user)
+    for lane in lanes:
+        lane["sorted"] = sorted_board
 
     # A collapsed lane is layout, not a filter: its tasks aren't "hidden".
     hidden_task_count = len(all_tasks) - len(tasks)
@@ -457,9 +538,19 @@ def _build_board_context(user, board, session=None):
     for number, lane in enumerate(lanes, start=1):
         lane["number"] = number
 
+    from .views_list import board_sort_options
+
     return {
         "board": board,
         "lanes": lanes,
+        "column_field": column_field,
+        "column_options": column_field_options(board),
+        "sort_options": board_sort_options(board),
+        "layout": {
+            "columns": f"field:{column_field.pk}" if column_field else "status",
+            "sort": task_filter.sort,
+            "sort_desc": task_filter.sort_dir == SORT_DESC,
+        },
         "statuses": statuses,
         "done_slug": done_slug,
         "active_slug": active_slug,
@@ -525,6 +616,15 @@ def _resolve_lane_and_board(user, lane_key):
             raise Http404()
         board = status.workspace.board
         return board, status.name, (lambda t: t.status == status.slug)
+    if kind == "field":
+        task_field = get_object_or_404(TaskField, pk=pk)
+        if not Membership.objects.filter(workspace_id=task_field.workspace_id, user=user).exists():
+            raise Http404()
+        value = parse_field_lane(lane_key)[1]
+        board = task_field.workspace.board
+        return board, task_field.name, (
+            lambda t: field_token((t.field_values or {}).get(task_field.key)) == value
+        )
     raise Http404()
 
 
@@ -668,10 +768,27 @@ class TaskMoveView(LoginRequiredMixin, View):
             before = _build_board_context(request.user, board, request.session)
             before_ids = _lane_dom_ids_containing(before["lanes"], [task.pk])
 
-        try:
-            move_task(request.user, task, new_status)
-        except InvalidStatusError:
-            return HttpResponse(status=422)
+        field_lane = parse_field_lane(request.POST.get("field_lane", ""))
+        if field_lane:
+            # Dropped on a column of the field the board is laid out by.
+            task_field = get_object_or_404(TaskField, pk=field_lane[0], workspace_id=task.workspace_id)
+            try:
+                set_fields(
+                    task, {task_field: field_lane[1] or None},
+                    actor=request.user, source=TaskActivity.SOURCE_WEB,
+                )
+            except FieldError as err:
+                # Waiting on asks why, which a drop can't say: the card stays.
+                response = HttpResponse()
+                response["HX-Trigger"] = json.dumps({
+                    "vtodoToast": f"{err} Open the task to set it.",
+                })
+                return response
+        else:
+            try:
+                move_task(request.user, task, new_status)
+            except InvalidStatusError:
+                return HttpResponse(status=422)
 
         if is_calendar:
             if panel_target:

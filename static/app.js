@@ -1113,7 +1113,9 @@
     var taskId = event.dataTransfer.getData("text/plain");
     var card = draggingCard;
 
-    if (card && card.closest(".task-list") === list) {
+    if (card && card.closest(".task-list") === list && list.hasAttribute("data-sorted")) {
+      // The board is sorted (Display → Ordering): its order isn't the drag order.
+    } else if (card && card.closest(".task-list") === list) {
       var cardHome = card.parentNode;
       var cardNext = card.nextSibling;
       if (dropTargetCard && dropTargetCard !== card) {
@@ -1133,7 +1135,10 @@
       window.htmx.ajax("POST", "/board/tasks/" + taskId + "/move/", {
         target: "body",
         swap: "none",
-        values: { new_status: list.dataset.defaultStatus },
+        // A column of statuses sets the status; a column of a field's values sets the field.
+        values: list.dataset.fieldLane
+          ? { field_lane: list.dataset.fieldLane }
+          : { new_status: list.dataset.defaultStatus },
       });
     }
 

@@ -95,6 +95,12 @@ def build_list_context(user, board, session=None):
     }
 
 
+def board_sort_options(board):
+    """Display → Ordering on the board: the list's sorts, less Status (each
+    column is one status, or the board is laid out by something else)."""
+    return tuple(option for option in SORT_OPTIONS if option[0] != "status") + _field_options(board, sortable=True)
+
+
 def _field_options(board, *, sortable):
     """The workspace's custom fields as sort or group choices. Free text and
     dates group poorly, so only choices, people and yes/no group."""

@@ -76,3 +76,31 @@ def test_drag_to_another_lane_leaves_an_unrelated_lane_in_place(board_page):
         f"lane-status-{backlog.pk}",
     )
     assert same_node
+
+
+def test_columns_by_priority_and_dragging_between_them(board_page):
+    from apps.tasks.models import TaskField
+
+    user = board_page.user
+    page = board_page()
+    # Wide enough for all four Priority columns, so the drag stays on screen.
+    page.set_viewport_size({"width": 1700, "height": 900})
+    workspace = Task.objects.get(user=user, title="Release notes").workspace
+    priority = TaskField.objects.get(workspace=workspace, name="Priority")
+    critical = next(o["id"] for o in priority.options if o["label"] == "Critical")
+
+    page.get_by_role("button", name="Display").click()
+    with page.expect_response(lambda response: "/layout/" in response.url and response.ok):
+        page.get_by_label("Columns").select_option(label="Priority")
+    critical_lane = page.locator(f"#lane-field-{priority.pk}-{critical}")
+    expect(critical_lane).to_contain_text("Critical")
+    expect(page.locator(f"#lane-field-{priority.pk}-none")).to_contain_text("Release notes")
+    page.keyboard.press("Escape")
+
+    card = page.locator("article.task-card", has_text="Release notes")
+    with page.expect_response(lambda response: response.url.endswith("/move/") and response.ok):
+        card.drag_to(page.locator(f'[id="col-tasks-field:{priority.pk}:{critical}"]'))
+
+    expect(critical_lane).to_contain_text("Release notes")
+    task = Task.objects.get(user=user, title="Release notes")
+    assert task.field_values == {priority.key: critical}

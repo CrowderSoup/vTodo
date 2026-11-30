@@ -13,6 +13,7 @@ filter: it isn't counted on the Filters badge, Clear filters keeps it, and a
 saved view applies within whichever project is open.
 """
 
+import re
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
@@ -27,17 +28,34 @@ SESSION_KEY = "board_filter"
 
 
 def lane_key(kind, pk):
-    """A board lane's key: "status:<pk>", one lane per status. Hiding a lane
-    and adding a task to one go by it."""
+    """A board lane's key. Hiding a lane and adding a task to one go by it.
+    "status:<pk>" when the board's columns are statuses, "field:<pk>:<value>"
+    when they're a custom field's values ("" is the lane for no value)."""
     return f"{kind}:{pk}"
 
 
+_LANE_VALUE = re.compile(r"[A-Za-z0-9_-]{0,64}")
+
+
 def parse_lane_key(key):
-    """(kind, pk) for a lane key, or (None, None) if it isn't one."""
-    kind, _, pk = (key or "").partition(":")
-    if kind != "status" or not pk.isdigit():
-        return None, None
-    return kind, int(pk)
+    """(kind, pk) for a lane key, or (None, None) if it isn't one. A field
+    lane's pk is its field's; parse_field_lane has its value."""
+    kind, _, rest = (key or "").partition(":")
+    if kind == "status" and rest.isdigit():
+        return kind, int(rest)
+    if kind == "field":
+        pk, sep, value = rest.partition(":")
+        if pk.isdigit() and sep and _LANE_VALUE.fullmatch(value):
+            return kind, int(pk)
+    return None, None
+
+
+def parse_field_lane(key):
+    """(field pk, value) for a field lane's key, or None."""
+    kind, pk = parse_lane_key(key)
+    if kind != "field":
+        return None
+    return pk, key.split(":", 2)[2]
 
 
 def due_matches(due, due_date, today):
@@ -137,7 +155,10 @@ CARD_PROP_KEYS = tuple(key for key, _ in CARD_PROPS)
 FILTER_FIELDS = ("tags", "exclude_tags", "due", "q", "show_done", "fields")
 # Collapsed lanes are how the board looks, not which tasks it holds, so they
 # sit with the layout: Clear filters leaves them, and they aren't a filter chip.
-LAYOUT_FIELDS = ("sort", "sort_dir", "group", "collapsed_groups", "hidden_lanes", "hidden_props")
+LAYOUT_FIELDS = ("sort", "sort_dir", "group", "collapsed_groups", "hidden_lanes", "hidden_props", "columns")
+# The board's columns: one per status, or one per value of a custom field
+# ("field:<id>"). Its order is the same `sort` as the list's.
+COLUMNS_STATUS = "status"
 
 # The fields each view doesn't use. They don't count toward its Filters badge
 # or toward which saved view is selected. The board shows done tasks in their
@@ -171,6 +192,8 @@ class TaskFilter:
     fields: tuple = ()
     # Card properties (CARD_PROP_KEYS) this person has hidden.
     hidden_props: tuple = ()
+    # The board's columns: COLUMNS_STATUS or "field:<id>".
+    columns: str = COLUMNS_STATUS
 
     @classmethod
     def from_config(cls, config):
@@ -179,6 +202,7 @@ class TaskFilter:
         config = config if isinstance(config, dict) else {}
         sort = config.get("sort")
         group = config.get("group")
+        columns = config.get("columns")
         return cls(
             tags=_clean_list(config.get("tags")),
             exclude_tags=_clean_list(config.get("exclude_tags")),
@@ -195,6 +219,7 @@ class TaskFilter:
             project=_clean_project(config.get("project")),
             fields=_clean_fields(config.get("fields")),
             hidden_props=tuple(p for p in _clean_list(config.get("hidden_props")) if p in CARD_PROP_KEYS),
+            columns=columns if _custom_key(columns) else COLUMNS_STATUS,
         )
 
     def with_filters_from(self, post):
@@ -222,12 +247,13 @@ class TaskFilter:
 
     def with_layout_from(self, post):
         """The Display menu applied to this filter: the list's sort and group,
+        the board's columns,
         and the card properties (sent as `shown_props` along with a
         `props_form` marker, since no box ticked sends nothing). A field the
         form doesn't send is kept. Changing the grouping forgets which groups
         were collapsed, since those were groups of another kind."""
         config = self.to_config()
-        for name in ("sort", "sort_dir", "group"):
+        for name in ("sort", "sort_dir", "group", "columns"):
             if name in post:
                 config[name] = post.get(name)
         if "props_form" in post:
@@ -253,6 +279,7 @@ class TaskFilter:
             "project": self.project,
             "fields": {key: list(values) for key, values in self.fields},
             "hidden_props": list(self.hidden_props),
+            "columns": self.columns,
         }
 
     def replace(self, **changes):
