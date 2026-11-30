@@ -333,5 +333,5 @@ def test_web_export_needs_login(client):
 @pytest.mark.django_db
 def test_settings_page_links_to_the_export(client):
     client.force_login(User.objects.create_user())
-    response = client.get(reverse("users:settings"))
+    response = client.get(reverse("users:settings-board"))
     assert reverse("users:task-export").encode() in response.content

@@ -452,7 +452,7 @@ def test_web_import_previews_then_imports(client):
         {"confirm": "1", "ics": preview.context["ics"], "filename": "tasks.ics"},
         follow=True,
     )
-    assert confirm.redirect_chain[-1][0] == reverse("users:settings")
+    assert confirm.redirect_chain[-1][0] == reverse("users:settings-board")
     assert b"2 new, 0 updated, 0 skipped" in confirm.content
     assert Task.objects.filter(user=user).count() == 2
 
@@ -480,7 +480,7 @@ def test_web_import_needs_write_access(client):
     session[SESSION_KEY] = workspace.pk
     session.save()
 
-    settings_page = client.get(reverse("users:settings"))
+    settings_page = client.get(reverse("users:settings-board"))
     assert reverse("users:task-import").encode() not in settings_page.content
     response = client.post(
         reverse("users:task-import"), {"confirm": "1", "ics": _cal("UID:a\r\nSUMMARY:A")}
@@ -492,5 +492,5 @@ def test_web_import_needs_write_access(client):
 @pytest.mark.django_db
 def test_settings_page_has_the_import_form(client):
     client.force_login(User.objects.create_user())
-    response = client.get(reverse("users:settings"))
+    response = client.get(reverse("users:settings-board"))
     assert reverse("users:task-import").encode() in response.content

@@ -102,7 +102,7 @@ def test_settings_lists_and_revokes_own_devices(client):
     theirs, _ = DeviceToken.issue(other, "Their phone")
     client.force_login(user)
 
-    page = client.get(reverse("users:settings-api"))
+    page = client.get(reverse("users:settings"))
     assert b"My phone" in page.content
     assert b"Their phone" not in page.content
 

@@ -27,7 +27,7 @@ class DashboardView(AdminRequiredMixin, View):
             "site_settings": site_settings,
             "mode_choices": SiteSettings.MODE_CHOICES,
             "pending_invites": pending_invites,
-            "active_tab": "signups",
+            "active_tab": "admin",
         }
         return render(request, "siteadmin/dashboard.html", context)
 

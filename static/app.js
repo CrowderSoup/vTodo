@@ -650,6 +650,10 @@
     document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .user-menu-popover.open").forEach(function (menu) {
       if (menu !== exception && !(exception && menu.contains(exception))) {
         menu.classList.remove("open");
+        var host = menu.closest(".frame-account-menu");
+        if (host) {
+          host.classList.remove("frame-popover-open");
+        }
         var opener = menu.previousElementSibling;
         if (opener && opener.hasAttribute("data-disclosure-toggle")) {
           opener.setAttribute("aria-expanded", "false");
@@ -970,6 +974,20 @@
       setSidebarOpen(false);
     }
 
+    var copyBtn = event.target.closest("[data-copy]");
+    if (copyBtn && navigator.clipboard) {
+      var copyVal = copyBtn.getAttribute("data-copy") || "";
+      var copyLabel = copyBtn.querySelector("[data-copy-label]") || copyBtn;
+      var prevLabel = copyLabel.textContent;
+      navigator.clipboard.writeText(copyVal).then(function () {
+        copyLabel.textContent = "Copied";
+        window.setTimeout(function () {
+          copyLabel.textContent = prevLabel;
+        }, 1600);
+      }).catch(function () {});
+      return;
+    }
+
     var disclosureToggle = event.target.closest("[data-disclosure-toggle]");
     if (disclosureToggle) {
       event.preventDefault();
@@ -977,9 +995,14 @@
       if (disclosure) {
         var isOpen = disclosure.classList.contains("open");
         closeOpenDisclosures(isOpen ? null : disclosure);
-        disclosure.classList.toggle("open");
-        disclosureToggle.setAttribute("aria-expanded", isOpen ? "false" : "true");
-        if (!isOpen && disclosure.matches("[data-filter-menu]")) {
+        var nextOpen = !isOpen;
+        disclosure.classList.toggle("open", nextOpen);
+        disclosureToggle.setAttribute("aria-expanded", String(nextOpen));
+        var accountHost = disclosureToggle.closest(".frame-account-menu");
+        if (accountHost) {
+          accountHost.classList.toggle("frame-popover-open", nextOpen);
+        }
+        if (nextOpen && disclosure.matches("[data-filter-menu]")) {
           resetFilterMenu(disclosure, true);
         }
       }

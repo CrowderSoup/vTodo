@@ -101,7 +101,7 @@ def test_settings_offers_connect_oidc_when_configured(logged_in_client, settings
     assert response.status_code == 200
     assert "Connect Pocket ID" in content
     assert "process=connect" in content
-    assert 'form="oidc-connect-form"' in content
+    assert '<form method="post" action=' in content
 
 
 @pytest.mark.django_db
@@ -117,8 +117,23 @@ def test_settings_hides_connect_when_oidc_is_already_linked(logged_in_client, se
     content = response.content.decode()
 
     assert response.status_code == 200
-    assert "<span class=\"pill\">Pocket ID</span>" in content
+    assert "Pocket ID" in content
+    assert "Connected" in content
     assert "Connect Pocket ID" not in content
+
+
+@pytest.mark.django_db
+def test_settings_workspace_has_inline_picker_and_api_token_uses_htmx(logged_in_client):
+    client, _ = logged_in_client
+
+    workspace_page = client.get(reverse("users:settings-board")).content.decode()
+    assert 'name="workspace"' in workspace_page
+    assert reverse("workspaces:switch") in workspace_page
+
+    token_html = client.get(reverse("users:api-token")).content.decode()
+    assert f'hx-post="{reverse("users:api-token-regenerate")}"' in token_html
+    assert 'hx-target="#api-token-section"' in token_html
+    assert "data-copy=" in token_html
 
 
 @pytest.mark.django_db
