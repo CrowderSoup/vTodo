@@ -150,3 +150,19 @@ def test_loading_saved_view_fills_search(board_page):
 
     expect(page.locator("#board-filter-q")).to_have_value("release")
     expect(cards(page)).to_have_text(["Release notes"])
+
+
+def test_an_open_menu_marks_its_button_and_fits_its_width(board_page):
+    page = board_page()
+    for name in ("Display", "Filter"):
+        button = page.locator(f'.view-bar [aria-label^="{name}"]')
+        button.click()
+        expect(button).to_have_attribute("aria-expanded", "true")
+        popover = button.locator("xpath=following-sibling::*[1]")
+        assert popover.evaluate("e => e.scrollWidth <= e.clientWidth")
+        # The open menu's button looks pressed (after its short transition).
+        page.wait_for_function(
+            "e => getComputedStyle(e).backgroundColor !== 'rgba(0, 0, 0, 0)'", arg=button.element_handle()
+        )
+        page.keyboard.press("Escape")
+        expect(button).to_have_attribute("aria-expanded", "false")
