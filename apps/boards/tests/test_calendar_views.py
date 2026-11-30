@@ -511,7 +511,7 @@ def test_dragging_a_task_from_another_workspace(client, two_workspaces):
 def test_list_and_board_no_longer_have_a_calendar_tab(logged_in_client):
     client, _ = logged_in_client
     for name in ("list:list", "boards:board"):
-        tabs = client.get(reverse(name)).content.decode().split('class="view-tabs"')[1].split("</nav>")[0]
+        tabs = client.get(reverse(name)).content.decode().split('class="view-tabs')[1].split("</nav>")[0]
         assert "/calendar/" not in tabs, name
 
 

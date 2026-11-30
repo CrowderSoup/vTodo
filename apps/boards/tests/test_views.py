@@ -56,8 +56,9 @@ def test_board_search_matches_title_or_notes(logged_in_client, title, notes, que
     html = response.content.decode()
     assert 'hx-swap-oob="true"' in html
     assert "HX-Trigger-After-Swap" not in response
-    assert 'hx-preserve' in html
     assert 'filter-count-badge">1</span>' in html
+    # The search shows as a chip: Title contains "…".
+    assert f"“{query}”" in html and 'data-filter-drop="q"' in html
     assert "1 of 2 hidden" in html
 
     response = client.get(reverse("boards:board"))
@@ -119,19 +120,19 @@ def test_board_clear_filters_clears_search(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_board_search_input_renders_in_header(logged_in_client):
+def test_board_search_lives_in_the_filter_menu(logged_in_client):
+    """No search box on the page: the Filter menu's box searches, and the
+    form carries the search as a hidden field."""
     client, _ = logged_in_client
-    response = client.get(reverse("boards:board"))
-    html = response.content.decode()
-    slot = html[html.index('id="board-filter"'):]
-    assert slot.index('id="board-filter-q"') < slot.index("filter-bar-trigger")
-    assert 'placeholder="Search tasks"' in slot
-    assert 'aria-label="Search tasks"' in slot
-    assert 'form="board-filter-form"' in slot
-    assert 'hx-include="#board-filter-form"' in slot
-    assert 'hx-trigger="input changed delay:300ms"' in slot
-    assert "hx-preserve" in slot
-    assert 'hx-sync="this:replace"' in slot
+    html = client.get(reverse("boards:board")).content.decode()
+    head = html[html.index('class="page-head"'):html.index('id="task-list-content"')]
+    menu = head[head.index('data-filter-menu'):head.index('aria-label="Display"')]
+    assert 'placeholder="Search or filter…"' in menu
+    assert "data-filter-search" in menu
+    form = menu[menu.index('id="board-filter-form"'):]
+    assert '<input type="hidden" id="board-filter-q" name="q" value="">' in form
+    # Filter and Display sit in the header, before New task.
+    assert head.index('id="board-filter"') < head.index("new-task-btn")
 
 
 @pytest.mark.django_db
@@ -299,14 +300,16 @@ def test_board_done_task_count(logged_in_client):
 
 
 @pytest.mark.django_db
-def test_header_shows_filters_before_archive_done(logged_in_client):
-    """The header filter slot lists the Filters trigger first, then Archive done cards."""
+def test_archive_done_is_in_display_and_on_the_done_lane(logged_in_client):
     client, user = logged_in_client
     Task.objects.create(user=user, title="Done", status="done", completed_at=timezone.now())
-    response = client.get(reverse("boards:board"))
-    html = response.content.decode()
-    slot = html[html.index('id="board-filter"'):]
-    assert slot.index("filter-bar-trigger") < slot.index("Archive done cards")
+    done = user.task_statuses.get(slug="done")
+    html = client.get(reverse("boards:board")).content.decode()
+    display = html[html.index('data-popover="display"'):html.index('class="filter-chips"')]
+    assert "Archive done tasks" in display
+    lane = html[html.index(f'id="lane-status-{done.pk}"'):]
+    lane = lane[:lane.index("</section>")]
+    assert reverse("boards:board-archive-done") in lane and 'title="Archive the done tasks"' in lane
 
 
 @pytest.mark.django_db
@@ -359,7 +362,7 @@ def test_board_active_filter_count_with_due_filter(logged_in_client):
 
 @pytest.mark.django_db
 def test_board_active_filter_count_combined(logged_in_client):
-    """active_filter_count sums tags + due + hidden_lanes."""
+    """active_filter_count sums tags + due; collapsed lanes are layout, not a filter."""
     client, user = logged_in_client
     board = Board.objects.get(user=user)
     status_pk = TaskStatus.objects.filter(user=user).first().pk
@@ -367,7 +370,7 @@ def test_board_active_filter_count_combined(logged_in_client):
     session["board_filter"] = {str(board.pk): {"tags": ["x"], "due": "overdue", "hidden_lanes": [f"status:{status_pk}"]}}
     session.save()
     response = client.get(reverse("boards:board"))
-    assert response.context["active_filter_count"] == 3
+    assert response.context["active_filter_count"] == 2
 
 
 @pytest.mark.django_db
@@ -399,7 +402,7 @@ def test_board_hidden_task_count_with_tag_filter(logged_in_client):
 
 @pytest.mark.django_db
 def test_board_hidden_task_count_with_collapsed_status_lane(logged_in_client):
-    """hidden_task_count counts tasks sitting in a collapsed status lane."""
+    """A collapsed lane's tasks aren't counted as hidden by filters."""
     client, user = logged_in_client
     board = Board.objects.get(user=user)
     status = TaskStatus.objects.get(user=user, slug="todo")
@@ -408,7 +411,7 @@ def test_board_hidden_task_count_with_collapsed_status_lane(logged_in_client):
     session["board_filter"] = {str(board.pk): {"tags": [], "due": "", "hidden_lanes": [f"status:{status.pk}"]}}
     session.save()
     response = client.get(reverse("boards:board"))
-    assert response.context["hidden_task_count"] == 1
+    assert response.context["hidden_task_count"] == 0
 
 
 @pytest.mark.django_db
@@ -797,7 +800,7 @@ def test_completing_a_recurring_task_includes_the_spawned_card(logged_in_client)
     assert f'id="lane-status-{backlog.pk}"' in content
     assert f'id="lane-status-{in_progress.pk}"' not in content
     assert f'id="task-{spawned.pk}-status-{backlog.pk}"' in content
-    assert "Archive done cards (1)" in content
+    assert "Archive done tasks" in content and 'Archive 1 done task?' in content
 
 
 @pytest.mark.django_db

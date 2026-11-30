@@ -101,35 +101,3 @@ def task_field_inputs(task=None, workspace_id=None, posted=None):
             "reason_value": posted.get(f"reason_{key}", ""),
         })
     return inputs
-
-
-@register.simple_tag
-def field_filters(workspace_id, active=None, viewer=None):
-    """The filter bar's field filters: one select per choice, person or yes/no
-    field, with what's chosen now. [{field, name, choices, current, current_label}]"""
-    active = active or {}
-    out = []
-    for task_field in workspace_fields(workspace_id):
-        if task_field.kind == TaskField.SELECT:
-            choices = [(o["id"], o["label"]) for o in task_field.options]
-        elif task_field.kind == TaskField.PERSON:
-            people = sorted(
-                _people(workspace_id),
-                key=lambda p: (viewer is None or p.pk != viewer.pk, person_name(p).casefold()),
-            )
-            choices = [
-                (str(p.pk), "Me" if viewer is not None and p.pk == viewer.pk else person_name(p)) for p in people
-            ]
-        elif task_field.kind == TaskField.CHECKBOX:
-            choices = [("yes", "Yes")]
-        else:
-            continue
-        current = active.get(task_field.key, "")
-        out.append({
-            "field": task_field,
-            "name": f"field_{task_field.key}",
-            "choices": choices,
-            "current": current,
-            "current_label": next((label for value, label in choices if value == current), ""),
-        })
-    return out

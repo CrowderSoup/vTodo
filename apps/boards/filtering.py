@@ -1,8 +1,9 @@
 """The task filter the board, the calendar and the list share.
 
 A person's filter lives in their session, one per board: the tags a task must
-have, the tags it must not, a due-date window, a search query, and which lanes
-are collapsed. Every view reads it through `board_filter_for` and writes it
+have, the tags it must not, due-date windows, custom field values, a search
+query, and how the page is laid out (sort, grouping, collapsed lanes and
+groups, which properties the cards show). Every view reads it through `board_filter_for` and writes it
 through `save_board_filter`, so a filter set on one view applies on the others.
 A SavedFilter stores the same shape in `filter_config`.
 
@@ -12,6 +13,7 @@ filter: it isn't counted on the Filters badge, Clear filters keeps it, and a
 saved view applies within whichever project is open.
 """
 
+import re
 from dataclasses import dataclass, replace
 from datetime import timedelta
 
@@ -26,17 +28,34 @@ SESSION_KEY = "board_filter"
 
 
 def lane_key(kind, pk):
-    """A board lane's key: "status:<pk>", one lane per status. Hiding a lane
-    and adding a task to one go by it."""
+    """A board lane's key. Hiding a lane and adding a task to one go by it.
+    "status:<pk>" when the board's columns are statuses, "field:<pk>:<value>"
+    when they're a custom field's values ("" is the lane for no value)."""
     return f"{kind}:{pk}"
 
 
+_LANE_VALUE = re.compile(r"[A-Za-z0-9_-]{0,64}")
+
+
 def parse_lane_key(key):
-    """(kind, pk) for a lane key, or (None, None) if it isn't one."""
-    kind, _, pk = (key or "").partition(":")
-    if kind != "status" or not pk.isdigit():
-        return None, None
-    return kind, int(pk)
+    """(kind, pk) for a lane key, or (None, None) if it isn't one. A field
+    lane's pk is its field's; parse_field_lane has its value."""
+    kind, _, rest = (key or "").partition(":")
+    if kind == "status" and rest.isdigit():
+        return kind, int(rest)
+    if kind == "field":
+        pk, sep, value = rest.partition(":")
+        if pk.isdigit() and sep and _LANE_VALUE.fullmatch(value):
+            return kind, int(pk)
+    return None, None
+
+
+def parse_field_lane(key):
+    """(field pk, value) for a field lane's key, or None."""
+    kind, pk = parse_lane_key(key)
+    if kind != "field":
+        return None
+    return pk, key.split(":", 2)[2]
 
 
 def due_matches(due, due_date, today):
@@ -65,18 +84,32 @@ def _clean_list(values):
 PROJECT_INBOX = "inbox"
 
 
+def _as_list(value):
+    """A stored value as a list: filters saved before they took several values
+    hold a single string."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [] if value in (None, "") else [value]
+
+
+def _clean_due(value):
+    return tuple(due for due in _clean_list(_as_list(value)) if due in DUE_CHOICES)
+
+
 def _clean_fields(config):
-    """Custom field filters, {TaskField.key: "<value>"}: one value each, an
-    option id, a person's id or "yes". Kept as sorted pairs."""
+    """Custom field filters, {TaskField.key: ["<value>", ...]}: option ids,
+    people's ids or "yes". A task matches a field when its value is any of
+    them. Kept as (key, (values...)) pairs sorted by key."""
     from apps.tasks.models import is_field_key
 
     if not isinstance(config, dict):
         return ()
     pairs = []
-    for key, value in config.items():
-        key, value = str(key).strip(), str(value or "").strip()
-        if is_field_key(key) and value:
-            pairs.append((key, value[:64]))
+    for key, values in config.items():
+        key = str(key).strip()
+        values = tuple(v[:64] for v in _clean_list(_as_list(values)))
+        if is_field_key(key) and values:
+            pairs.append((key, values))
     return tuple(sorted(pairs))
 
 
@@ -107,9 +140,25 @@ SORT_ASC = "asc"
 SORT_DESC = "desc"
 GROUP_NONE = "none"
 GROUP_CHOICES = (GROUP_NONE, "status", "assignee", "due", "tag")
+# What a card or row can leave out (Display → On each card). Hidden ones are
+# stored, so a property added later shows until someone hides it.
+CARD_PROPS = (
+    ("id", "ID"),
+    ("tags", "Tags"),
+    ("fields", "Fields"),
+    ("due", "Due date"),
+    ("assignee", "Assignee"),
+    ("files", "Files"),
+)
+CARD_PROP_KEYS = tuple(key for key, _ in CARD_PROPS)
 
-FILTER_FIELDS = ("tags", "exclude_tags", "due", "q", "hidden_lanes", "show_done", "fields")
-LAYOUT_FIELDS = ("sort", "sort_dir", "group", "collapsed_groups")
+FILTER_FIELDS = ("tags", "exclude_tags", "due", "q", "show_done", "fields")
+# Collapsed lanes are how the board looks, not which tasks it holds, so they
+# sit with the layout: Clear filters leaves them, and they aren't a filter chip.
+LAYOUT_FIELDS = ("sort", "sort_dir", "group", "collapsed_groups", "hidden_lanes", "hidden_props", "columns")
+# The board's columns: one per status, or one per value of a custom field
+# ("field:<id>"). Its order is the same `sort` as the list's.
+COLUMNS_STATUS = "status"
 
 # The fields each view doesn't use. They don't count toward its Filters badge
 # or toward which saved view is selected. The board shows done tasks in their
@@ -126,7 +175,8 @@ LIST_IGNORES = ("hidden_lanes",)
 class TaskFilter:
     tags: tuple = ()
     exclude_tags: tuple = ()
-    due: str = ""
+    # Due-date windows (DUE_CHOICES): a task in any of them matches.
+    due: tuple = ()
     q: str = ""
     hidden_lanes: tuple = ()
     # Done tasks show (at the bottom of the list) unless this is turned off.
@@ -138,21 +188,25 @@ class TaskFilter:
     collapsed_groups: tuple = ()
     # Which project: "" for all of them, "inbox", or a project's id.
     project: str = ""
-    # Custom field filters: (TaskField.key, value) pairs (see _clean_fields).
+    # Custom field filters: (TaskField.key, (values...)) pairs (see _clean_fields).
     fields: tuple = ()
+    # Card properties (CARD_PROP_KEYS) this person has hidden.
+    hidden_props: tuple = ()
+    # The board's columns: COLUMNS_STATUS or "field:<id>".
+    columns: str = COLUMNS_STATUS
 
     @classmethod
     def from_config(cls, config):
         """A filter from a session or SavedFilter dict. Anything malformed or
         unknown is dropped rather than trusted."""
         config = config if isinstance(config, dict) else {}
-        due = str(config.get("due") or "").strip()
         sort = config.get("sort")
         group = config.get("group")
+        columns = config.get("columns")
         return cls(
             tags=_clean_list(config.get("tags")),
             exclude_tags=_clean_list(config.get("exclude_tags")),
-            due=due if due in DUE_CHOICES else "",
+            due=_clean_due(config.get("due")),
             q=str(config.get("q") or "").strip(),
             hidden_lanes=tuple(
                 key for key in _clean_list(config.get("hidden_lanes")) if parse_lane_key(key)[0]
@@ -164,11 +218,14 @@ class TaskFilter:
             collapsed_groups=_clean_list(config.get("collapsed_groups")),
             project=_clean_project(config.get("project")),
             fields=_clean_fields(config.get("fields")),
+            hidden_props=tuple(p for p in _clean_list(config.get("hidden_props")) if p in CARD_PROP_KEYS),
+            columns=columns if _custom_key(columns) else COLUMNS_STATUS,
         )
 
     def with_filters_from(self, post):
-        """The filter bar's form applied to this filter. The form carries every
-        filter, so a filter it leaves out is off; the layout is kept.
+        """The filter menu's form applied to this filter. The form carries every
+        filter, so a filter it leaves out is off; the layout is kept. Due
+        dates and custom fields are checkboxes, so each can send several.
 
         `show_done` is a hidden "0" followed by a "1" checkbox where the list
         shows it, and a hidden input with the current value elsewhere. No value
@@ -177,12 +234,11 @@ class TaskFilter:
         posted = TaskFilter.from_config({
             "tags": post.getlist("tags"),
             "exclude_tags": post.getlist("exclude_tags"),
-            "due": post.get("due", ""),
+            "due": post.getlist("due"),
             "q": post.get("q", ""),
-            "hidden_lanes": post.getlist("hidden_lanes"),
             "show_done": not show_done or show_done[-1] != "0",
             "fields": {
-                name[len("field_"):]: post.get(name)
+                name[len("field_"):]: post.getlist(name)
                 for name in post
                 if name.startswith("field_f") and name[len("field_f"):].isdigit()
             },
@@ -190,13 +246,19 @@ class TaskFilter:
         return self.replace(**{name: getattr(posted, name) for name in FILTER_FIELDS})
 
     def with_layout_from(self, post):
-        """The list's sort and group controls applied to this filter. A field
-        the form doesn't send is kept. Changing the grouping forgets which
-        groups were collapsed, since those were groups of another kind."""
+        """The Display menu applied to this filter: the list's sort and group,
+        the board's columns,
+        and the card properties (sent as `shown_props` along with a
+        `props_form` marker, since no box ticked sends nothing). A field the
+        form doesn't send is kept. Changing the grouping forgets which groups
+        were collapsed, since those were groups of another kind."""
         config = self.to_config()
-        for name in ("sort", "sort_dir", "group"):
+        for name in ("sort", "sort_dir", "group", "columns"):
             if name in post:
                 config[name] = post.get(name)
+        if "props_form" in post:
+            shown = set(post.getlist("shown_props"))
+            config["hidden_props"] = [key for key in CARD_PROP_KEYS if key not in shown]
         updated = TaskFilter.from_config(config)
         if updated.group != self.group:
             updated = updated.replace(collapsed_groups=())
@@ -206,7 +268,7 @@ class TaskFilter:
         return {
             "tags": list(self.tags),
             "exclude_tags": list(self.exclude_tags),
-            "due": self.due,
+            "due": list(self.due),
             "q": self.q,
             "hidden_lanes": list(self.hidden_lanes),
             "show_done": self.show_done,
@@ -215,7 +277,9 @@ class TaskFilter:
             "group": self.group,
             "collapsed_groups": list(self.collapsed_groups),
             "project": self.project,
-            "fields": dict(self.fields),
+            "fields": {key: list(values) for key, values in self.fields},
+            "hidden_props": list(self.hidden_props),
+            "columns": self.columns,
         }
 
     def replace(self, **changes):
@@ -259,7 +323,6 @@ class TaskFilter:
         counts = {
             "tags": len(self.tags),
             "exclude_tags": len(self.exclude_tags),
-            "hidden_lanes": len(self.hidden_lanes),
             "due": int(bool(self.due)),
             "q": int(bool(self.q)),
             "show_done": int(not self.show_done),
@@ -296,11 +359,11 @@ class TaskFilter:
             return False
         if self.exclude_tags and any(tag in task.tags for tag in self.exclude_tags):
             return False
-        if not due_matches(self.due, task.due_date, today):
+        if self.due and not any(due_matches(due, task.due_date, today) for due in self.due):
             return False
         if self.fields:
             values = task.field_values or {}
-            if any(field_token(values.get(key)) != value for key, value in self.fields):
+            if any(field_token(values.get(key)) not in wanted for key, wanted in self.fields):
                 return False
         if self.q:
             query = self.q.lower()
@@ -318,11 +381,15 @@ class TaskFilter:
         return self.replace(**{name: getattr(defaults, name) for name in fields})
 
     def _identity(self):
-        # Order doesn't make two filters different.
-        return tuple(
-            sorted(value) if isinstance(value, tuple) else value
-            for value in (getattr(self, name) for name in FILTER_FIELDS + LAYOUT_FIELDS)
-        )
+        # Order doesn't make two filters different, nor does the order of a
+        # field's values.
+        def normal(name):
+            value = getattr(self, name)
+            if name == "fields":
+                return tuple((key, tuple(sorted(values))) for key, values in value)
+            return tuple(sorted(value)) if isinstance(value, tuple) else value
+
+        return tuple(normal(name) for name in FILTER_FIELDS + LAYOUT_FIELDS)
 
     def same_as(self, other):
         return self._identity() == other._identity()

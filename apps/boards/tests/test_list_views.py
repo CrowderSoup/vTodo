@@ -262,29 +262,23 @@ def test_creating_from_the_list(logged_in, user):
 
 
 @pytest.mark.django_db
-def test_list_filter_keeps_the_boards_collapsed_lanes(logged_in, user, board):
+def test_collapsed_lanes_are_layout_not_a_filter(logged_in, user, board):
+    """The board's collapsed lanes aren't counted or shown as a filter on
+    the list, and filtering there keeps them."""
     _set_filter(logged_in, board, {"hidden_lanes": ["status:1"]})
     response = logged_in.get(reverse("list:list"))
-    html = response.content.decode()
-    assert '<input type="hidden" name="hidden_lanes" value="status:1">' in html
-    # Collapsed lanes don't apply to the list, so they aren't an active filter here.
     assert response.context["active_filter_count"] == 0
+    assert "Collapsed" not in response.content.decode()
+    logged_in.post(reverse("boards:board-filter"), {"board_id": board.pk, "tags": ["home"]})
+    assert logged_in.session["board_filter"][str(board.pk)]["hidden_lanes"] == ["status:1"]
 
 
 @pytest.mark.django_db
-def test_clear_filters_on_the_list_keeps_the_boards_collapsed_lanes(logged_in, user, board):
+def test_clear_filters_keeps_the_boards_collapsed_lanes(logged_in, user, board):
     _set_filter(logged_in, board, {"tags": ["home"], "hidden_lanes": ["status:1"]})
-    html = logged_in.get(reverse("list:list")).content.decode()
-    clear_form = html[:html.index("Clear filters")]
-    clear_form = clear_form[clear_form.rindex("<form"):]
-    assert 'name="hidden_lanes" value="status:1"' in clear_form
-
-    response = logged_in.post(
-        reverse("boards:board-filter"), {"board_id": board.pk, "hidden_lanes": ["status:1"]}, **FROM_LIST,
-    )
-    stored = logged_in.session["board_filter"][str(board.pk)]
-    assert (stored["tags"], stored["hidden_lanes"]) == ([], ["status:1"])
-    assert response.context["active_filter_count"] == 0
+    logged_in.post(reverse("boards:board-filter"), {"board_id": board.pk})
+    saved = logged_in.session["board_filter"][str(board.pk)]
+    assert saved["tags"] == [] and saved["hidden_lanes"] == ["status:1"]
 
 
 @pytest.mark.django_db
@@ -339,47 +333,79 @@ def _bulk(client, board, action, tasks, **fields):
 
 
 @pytest.mark.django_db
-def test_the_toolbar_splits_filter_display_and_more(logged_in, user):
+def test_the_toolbar_is_filter_and_display(logged_in, user):
     _done(user, "Finished")
     html = logged_in.get(reverse("list:list")).content.decode()
     bar = html[html.index('class="view-bar"'):html.index('class="filter-chips"')]
-    # List | Board, search, Filter, Display, ⋯, in that order.
-    order = ['class="view-tabs"', 'id="board-filter-q"', ">\n      Filter", "Display</span>", 'aria-label="More"']
-    assert [bar.index(part) for part in order] == sorted(bar.index(part) for part in order)
-    # Show done is a filter now; group and sort are Display.
-    assert bar.index("Show done") < bar.index("Display</span>")
-    assert bar.index('name="group"') > bar.index("Display</span>")
-    # ⋯ holds Select tasks and Archive done.
-    more = bar[bar.index('data-popover="more"'):]
-    assert "data-select-start" in more and "Archive done cards (1)" in more
+    # Two buttons, Filter then Display; no ⋯ and no search box of its own.
+    assert bar.index('title="Filter (F)"') < bar.index('aria-label="Display"')
+    assert 'aria-label="More"' not in bar and 'placeholder="Search tasks"' not in bar
+    display = bar[bar.index('data-popover="display"'):]
+    # Display: List | Board first, then group, sort, Show done, card properties,
+    # then Select tasks and Archive done.
+    order = ['class="view-tabs', 'name="group"', 'name="sort"', "Show done tasks", 'name="shown_props"',
+             "data-select-start", "Archive done tasks"]
+    assert [display.index(part) for part in order] == sorted(display.index(part) for part in order)
+    assert f'class="is-active" aria-current="page" href="{reverse("list:list")}"' in display
     # The rows' checkboxes and the actions are there for select mode.
     assert 'form="bulk-form"' in html and 'id="bulk-form"' in html and "data-select-bar" in html
 
 
 @pytest.mark.django_db
 def test_active_filters_show_as_chips(logged_in, user, board):
-    _set_filter(logged_in, board, {"tags": ["home"], "exclude_tags": ["work"], "due": "today", "show_done": False})
+    _set_filter(logged_in, board, {
+        "tags": ["home"], "exclude_tags": ["work"], "due": ["today", "overdue"], "show_done": False,
+    })
     html = logged_in.get(reverse("list:list")).content.decode()
     chips = html[html.index('class="filter-chips"'):html.index('id="save-filter-modal"')]
-    assert 'data-filter-drop="tags" data-value="home"' in chips
+    assert 'data-filter-drop="tags"' in chips and "#home" in chips
     assert 'data-filter-drop="exclude_tags" data-value="work"' in chips
-    assert 'data-filter-drop="due"' in chips and "Due today" in chips
-    assert 'data-filter-drop="show_done"' in chips and "Done hidden" in chips
+    # Several values read as "is any of", in the order they were picked.
+    due = chips[chips.index('data-filter-open="due"'):]
+    due = due[:due.index('data-filter-drop="due"')]
+    assert "is any of" in due and due.index("Due today") < due.index("Overdue")
+    assert 'data-filter-drop="show_done"' in chips and "Done tasks" in chips
     assert "Clear filters" in chips
-    # The form still carries the tags, so a change elsewhere keeps them.
+    # The menu ticks what's on, and carries the hidden tags with every change.
     form = html[html.index('id="board-filter-form"'):]
     form = form[:form.index("</form>")]
-    assert '<input type="checkbox" name="tags" value="home" checked hidden>' in form
+    assert '<input type="checkbox" name="due" value="today" checked>' in form
+    assert '<input type="checkbox" name="due" value="this_week">' in form
+    assert '<input type="checkbox" name="tags" value="home" checked>' in form
+    assert '<input type="checkbox" name="exclude_tags" value="work" checked hidden>' in form
 
 
 @pytest.mark.django_db
-def test_the_board_has_filter_and_more_but_no_display(logged_in, user):
+def test_the_filter_menu_offers_the_tags_in_view(logged_in, user):
+    _task(user, "Mow", tags=["yard", "Chores"])
+    html = logged_in.get(reverse("list:list")).content.decode()
+    tags = html[html.index('data-menu-pane="tags"'):]
+    tags = tags[:tags.index("</div>")]
+    assert tags.index('value="Chores"') < tags.index('value="yard"')
+
+
+@pytest.mark.django_db
+def test_the_boards_display_has_the_view_and_card_properties(logged_in, user):
     _done(user, "Finished")
     html = logged_in.get(reverse("boards:board")).content.decode()
-    bar = html[html.index('class="view-bar"'):html.index('class="filter-chips"')]
-    assert "Display</span>" not in bar and "data-select-start" not in bar
-    assert "Archive done cards (1)" in bar
-    assert f'aria-current="page" href="{reverse("boards:board")}"' in bar
+    display = html[html.index('data-popover="display"'):html.index('class="filter-chips"')]
+    assert f'class="is-active" aria-current="page" href="{reverse("boards:board")}"' in display
+    assert "On each card" in display and 'name="shown_props"' in display
+    assert "Archive done tasks" in display
+    assert 'name="group"' not in display and "data-select-start" not in display
+
+
+@pytest.mark.django_db
+def test_hiding_a_card_property_from_the_board(logged_in, user, board):
+    response = logged_in.post(
+        reverse("list:layout"),
+        {"board_id": board.pk, "props_form": "1", "shown_props": ["id", "due", "assignee", "fields", "files"]},
+        HTTP_HX_CURRENT_URL="http://testserver" + reverse("boards:board"),
+    )
+    assert logged_in.session["board_filter"][str(board.pk)]["hidden_props"] == ["tags"]
+    html = response.content.decode()
+    # The board answers with its lanes and toolbar, which hides tags.
+    assert "lanes" in response.context and 'data-hide-props="tags"' in html
 
 
 @pytest.mark.django_db
@@ -442,3 +468,16 @@ def test_bulk_only_touches_this_lists_tasks(logged_in, user, board):
 def test_bulk_needs_an_action(logged_in, user, board):
     response, _trigger = _bulk(logged_in, board, "explode", [_task(user, "One")])
     assert response.status_code == 422
+
+
+@pytest.mark.django_db
+def test_saved_views_leave_each_persons_card_properties_alone(logged_in, user, board):
+    _set_filter(logged_in, board, {"tags": ["home"], "hidden_props": ["tags"]})
+    logged_in.post(reverse("boards:filter-save"), {"board_id": board.pk, "name": "Home"})
+    saved = board.saved_filters.get(name="Home")
+    assert saved.filter_config["hidden_props"] == []
+
+    _set_filter(logged_in, board, {"hidden_props": ["files"]})
+    logged_in.post(reverse("boards:filter-load", args=[saved.pk]))
+    mine = logged_in.session["board_filter"][str(board.pk)]
+    assert mine["tags"] == ["home"] and mine["hidden_props"] == ["files"]
