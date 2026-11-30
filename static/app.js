@@ -650,6 +650,10 @@
     document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .user-menu-popover.open").forEach(function (menu) {
       if (menu !== exception && !(exception && menu.contains(exception))) {
         menu.classList.remove("open");
+        var opener = menu.previousElementSibling;
+        if (opener && opener.hasAttribute("data-disclosure-toggle")) {
+          opener.setAttribute("aria-expanded", "false");
+        }
       }
     });
   }
@@ -974,6 +978,7 @@
         var isOpen = disclosure.classList.contains("open");
         closeOpenDisclosures(isOpen ? null : disclosure);
         disclosure.classList.toggle("open");
+        disclosureToggle.setAttribute("aria-expanded", isOpen ? "false" : "true");
         if (!isOpen && disclosure.matches("[data-filter-menu]")) {
           resetFilterMenu(disclosure, true);
         }
@@ -1614,6 +1619,7 @@
     }
     closeOpenDisclosures(menu);
     menu.classList.add("open");
+    menu.previousElementSibling.setAttribute("aria-expanded", "true");
     if (pane === "search") {
       var q = document.getElementById("board-filter-q");
       resetFilterMenu(menu, true);
@@ -1794,6 +1800,9 @@
       return;
     }
     again.classList.add("open");
+    if (again.previousElementSibling) {
+      again.previousElementSibling.setAttribute("aria-expanded", "true");
+    }
     if (keep.pane === undefined) {
       return;
     }
