@@ -1,9 +1,6 @@
-from celery import shared_task
-
-
-@shared_task
 def purge_vupload_deletions():
-    """Retry vUpload deletes that didn't go through right after commit."""
+    """Retry vUpload deletes that didn't go through right after commit.
+    Scheduled every 10 minutes (settings.PERIODIC_JOBS, config/periodic.py)."""
     from apps.attachments.services import process_pending_deletions
 
     total = 0

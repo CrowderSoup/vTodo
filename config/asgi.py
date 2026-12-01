@@ -12,6 +12,9 @@ are already signed in carry on. With no VTODO_MCP_PUBLIC_URL (local runs),
 Lifespan events go to the MCP app, which needs them to start its session
 manager; Django doesn't take them.
 
+The scheduled jobs (Google Calendar sync, the vUpload delete retry) run on a
+thread in this process when RUN_PERIODIC_JOBS is on (config/periodic.py).
+
 Run with: uvicorn config.asgi:application
 """
 
@@ -142,3 +145,7 @@ async def _plain(send, status: int, body: bytes):
 
 
 application = build(make_mcp_app())
+
+from config import periodic  # noqa: E402
+
+periodic.start()

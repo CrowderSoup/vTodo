@@ -20,7 +20,7 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 
 - Python 3.13+
 
-The board runs on the SQLite file Django creates locally. PostgreSQL, Redis, and a Celery worker are the deploy shape. Redis backs invite rate limiting once `CELERY_BROKER_URL` is set, and the worker runs Google Calendar sync every 10 minutes. A local checkout can leave both unset.
+The board runs on the SQLite file Django creates locally. PostgreSQL and Redis are the deploy shape. Redis backs the cache (sessions, invite rate limiting) once `CELERY_BROKER_URL` is set. The scheduled jobs, Google Calendar sync and the vUpload delete retry, run every 10 minutes on a thread in the web process when `RUN_PERIODIC_JOBS` is on (`config/periodic.py`); `python manage.py runjobs` runs them once by hand. A local checkout can leave all of it unset.
 
 ## Local development
 
@@ -64,9 +64,10 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `SECRET_KEY` | Django secret key | *(required)* |
 | `DEBUG` | Enable debug mode | `True` |
 | `DATABASE_URL` | Database URL. Unset uses SQLite at `db.sqlite3` | SQLite |
-| `CELERY_BROKER_URL` | Redis URL. Unset keeps the cache in memory and skips Redis. Set it for Google Calendar sync | |
+| `CELERY_BROKER_URL` | Redis URL for the cache (the name is left over from Celery, which vTodo no longer runs). Unset keeps the cache in memory and skips Redis | |
+| `RUN_PERIODIC_JOBS` | Run the scheduled jobs (`settings.PERIODIC_JOBS`) on a thread in the web process. Production turns it on | `False` |
 | `WEB_WORKERS` | uvicorn worker processes in the container | `1` |
-| `DB_POOL` | Postgres only: a connection pool per web process (`DB_POOL_MAX`, `DB_POOL_MIN`, `DB_POOL_TIMEOUT`, `DB_POOL_MAX_IDLE`). The Celery worker sets it `False` and keeps one connection per process (`CONN_MAX_AGE`) | `True` |
+| `DB_POOL` | Postgres only: a connection pool per web process (`DB_POOL_MAX`, `DB_POOL_MIN`, `DB_POOL_TIMEOUT`, `DB_POOL_MAX_IDLE`). `False` keeps a persistent connection per thread instead (`CONN_MAX_AGE`) | `True` |
 | `VTODO_MCP_PUBLIC_URL` | The MCP endpoint's public URL. It's the OAuth audience of MCP tokens, and requests for its host go to the MCP server. Unset serves `/mcp` on any host | |
 | `VTODO_API_URL` | vtodo's own public URL: the MCP OAuth issuer is `<this>/o` | `http://localhost:8000` |
 | `ALLOWED_HOSTS` | Comma-separated allowed hostnames | `localhost,127.0.0.1` |
@@ -90,17 +91,17 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `SENTRY_RELEASE` | Release name on events. Production sets `vtodo@<commit>` | |
 | `SENTRY_TRACES_SAMPLE_RATE` | Share of requests traced (health checks never are) | `1.0` |
 | `SENTRY_TRACE_TARGETS` | Comma-separated URL regexes that get trace headers | vtodo, vUpload, localhost |
-| `SENTRY_COMPONENT` | `web` or `worker`, a tag on every event (the stdio MCP server sets `mcp`) | `web` |
+| `SENTRY_COMPONENT` | A tag on every event: `web` (the stdio MCP server sets `mcp`) | `web` |
 
 ## Observability
 
 Errors, request traces, and logs go to GlitchTip at `errors.crowder.cloud`
 (self-hosted on the home server; see `GlitchTip/README.md` in the Server
-repo). `observability/` sets it up for all three processes:
+repo). `observability/` sets it up for the web process (with its scheduled jobs) and the stdio MCP server:
 
 - **Errors** with the signed-in user's id, username, and kind (person or
   agent). No cookies, auth headers, IPs, or bodies.
-- **A transaction per web request, Celery task, and MCP request**, with spans
+- **A transaction per web request, scheduled job, and MCP request**, with spans
   for SQL, Redis, outgoing HTTP, templates, and each MCP tool call. The MCP
   server's in-process API calls carry the trace, so a tool call and the Django
   requests it makes are one trace.

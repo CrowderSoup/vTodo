@@ -265,8 +265,9 @@ if PGBOUNCER:
 # Under ASGI Django can't keep a connection between requests: each request
 # runs on a thread of its own, so a persistent connection would be left open
 # on a thread that's gone. WEB_WORKERS (1) x DB_POOL_MAX (10) at most, all
-# PgBouncer clients. The Celery worker's role sets DB_POOL=False and keeps
-# one persistent connection per process instead (config/deploy.yml).
+# PgBouncer clients. The scheduled jobs' thread (config/periodic.py) borrows
+# from the same pool. DB_POOL=False keeps a persistent connection per thread
+# instead (CONN_MAX_AGE).
 DB_POOL = POSTGRES and env.bool("DB_POOL", default=True)
 if DB_POOL:
     DATABASES["default"]["CONN_MAX_AGE"] = 0
@@ -306,20 +307,19 @@ STORAGES = {
     },
 }
 
-def cache_config(broker_url):
-    """Redis when a broker is configured. In-memory when it is not.
+def cache_config(redis_url):
+    """Redis when a URL is configured. In-memory when it is not.
 
-    The web process uses the cache for invite rate limiting and sessions
-    (SESSION_ENGINE, written through to the database). Leaving
-    CELERY_BROKER_URL unset lets the board run without Redis. Production sets
-    the variable, and the Celery worker still needs Redis for Google Calendar
-    sync.
+    The web process uses the cache for invite rate limiting, sessions
+    (SESSION_ENGINE, written through to the database), and the scheduled
+    jobs' run locks (config/periodic.py). Leaving CELERY_BROKER_URL unset
+    lets the board run without Redis.
     """
-    if broker_url:
+    if redis_url:
         return {
             "default": {
                 "BACKEND": "django.core.cache.backends.redis.RedisCache",
-                "LOCATION": broker_url,
+                "LOCATION": redis_url,
             }
         }
     return {
@@ -330,31 +330,26 @@ def cache_config(broker_url):
     }
 
 
-# Empty means "no Redis for the web process". The worker default below is only
-# used when someone starts Celery without configuring a broker.
-_celery_broker_url = env("CELERY_BROKER_URL", default="")
-CACHES = cache_config(_celery_broker_url)
+# The Redis URL. Still named for Celery, which vTodo no longer runs, so the
+# deploy's existing secret keeps working. Empty means no Redis.
+CACHES = cache_config(env("CELERY_BROKER_URL", default=""))
 # Sessions read from the cache (Redis in production), written through to the
 # database so a Redis restart doesn't sign anyone out. Saves a session query
 # on every request.
 SESSION_ENGINE = "django.contrib.sessions.backends.cached_db"
 
-# Celery
-CELERY_BROKER_URL = _celery_broker_url or "redis://localhost:6379/0"
-CELERY_RESULT_BACKEND = CELERY_BROKER_URL
-CELERY_BEAT_SCHEDULE = {
-    "sync-google-calendar-connections": {
-        "task": "apps.integrations.tasks.sync_all_google_calendar_connections",
-        "schedule": 600.0,  # 10 minutes
-    },
-    "purge-vupload-deletions": {
-        "task": "apps.attachments.tasks.purge_vupload_deletions",
-        "schedule": 600.0,
-    },
+# Scheduled jobs: dotted path -> interval in seconds. They run on a thread in
+# the web process (config/periodic.py, started by config/asgi.py) when
+# RUN_PERIODIC_JOBS is on, which config/deploy.yml sets. Off by default, so
+# tests, local runs and management commands don't start it.
+RUN_PERIODIC_JOBS = env.bool("RUN_PERIODIC_JOBS", default=False)
+PERIODIC_JOBS = {
+    "apps.integrations.tasks.sync_all_google_calendar_connections": 600,
+    "apps.attachments.tasks.purge_vupload_deletions": 600,
 }
-# GlitchTip heartbeat monitors, pinged when a scheduled task finishes
-# (config/celery.py). Empty URL: no ping. The URLs are secrets (the UUID is
-# the only guard), one monitor per task.
+# GlitchTip heartbeat monitors, pinged when a scheduled job finishes
+# (config/periodic.py). Empty URL: no ping. The URLs are secrets (the UUID is
+# the only guard), one monitor per job.
 HEARTBEATS = {
     "apps.integrations.tasks.sync_all_google_calendar_connections": env("HEARTBEAT_GCAL_SYNC_URL", default=""),
     "apps.attachments.tasks.purge_vupload_deletions": env("HEARTBEAT_VUPLOAD_PURGE_URL", default=""),
@@ -505,8 +500,8 @@ if DEBUG:
         pass
 
 # Error tracking, request tracing, and logs to GlitchTip (observability/).
-# Off without SENTRY_DSN. Web and the Celery worker both load these settings;
-# SENTRY_COMPONENT tells them apart (mcp_server starts its own).
+# Off without SENTRY_DSN. SENTRY_COMPONENT names the process ("web"; the
+# standalone mcp_server starts its own).
 import observability  # noqa: E402
 
 observability.init(env("SENTRY_COMPONENT", default="web"))
