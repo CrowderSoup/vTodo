@@ -18,7 +18,7 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 
 ## Requirements
 
-- Python 3.12+
+- Python 3.13+
 
 The board runs on the SQLite file Django creates locally. PostgreSQL, Redis, and a Celery worker are the deploy shape. Redis backs invite rate limiting once `CELERY_BROKER_URL` is set, and the worker runs Google Calendar sync every 10 minutes. A local checkout can leave both unset.
 
