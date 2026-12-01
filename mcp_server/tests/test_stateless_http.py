@@ -2,20 +2,18 @@
 with no session id, or with one from a process that no longer exists (as
 after a deploy), so the connector doesn't break mid-conversation."""
 
-import os
-
 import pytest
 
-os.environ.setdefault("VTODO_API_TOKEN", "test-token")
+from starlette.testclient import TestClient
 
-from starlette.testclient import TestClient  # noqa: E402
-
-from mcp_server import server  # noqa: E402
+from mcp_server import server
 
 HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
     "Mcp-Protocol-Version": "2025-06-18",
+    # Any token: the fixture fakes whoami to accept it.
+    "Authorization": "Bearer caller-token",
 }
 
 
@@ -24,6 +22,9 @@ def http(monkeypatch):
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", lambda self: [{"id": 1, "name": "Personal"}])
     # The session manager can only run once per instance, so build a fresh one.
     monkeypatch.setattr(server.mcp, "_session_manager", None)
+    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    server._whoami_cache.clear()
+    server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as client:
         yield client
 

@@ -1,4 +1,5 @@
-# Kamal 2 deploy config for vtodo (vtodo.crowdersoup.com + mcp.vtodo.crowdersoup.com)
+# Kamal 2 deploy config for vtodo (vtodo.crowdersoup.com + mcp.vtodo.crowdersoup.com,
+# both served by the web role: config/asgi.py)
 #
 # vtodo owns Redis for the crowder-cloud droplet. Boot it before deploying padd:
 #   kamal accessory boot redis
@@ -14,28 +15,14 @@ servers:
       - 64.23.247.60
     proxy:
       ssl: true
-      host: vtodo.crowdersoup.com
+      # mcp.vtodo.crowdersoup.com is the MCP server, in the same process
+      # (config/asgi.py sends that host to it). Connectors keep using it.
+      hosts:
+        - vtodo.crowdersoup.com
+        - mcp.vtodo.crowdersoup.com
       app_port: 8000
       healthcheck:
         path: /up/
-  mcp:
-    hosts:
-      - 64.23.247.60
-    cmd: "uv run python -m mcp_server"
-    proxy:
-      ssl: true
-      host: mcp.vtodo.crowdersoup.com
-      app_port: 8001
-      healthcheck:
-        path: /up
-    env:
-      clear:
-        VTODO_API_URL: https://vtodo.crowdersoup.com
-        VTODO_MCP_TRANSPORT: sse
-        # VTODO_MCP_PUBLIC_URL is in the shared env below. No API/MCP secrets
-        # needed here: each caller authorizes via OAuth
-        # (config/settings.py:OAUTH2_PROVIDER), and mcp_server forwards that
-        # caller's token to the API.
   worker:
     hosts:
       - 64.23.247.60
@@ -45,6 +32,9 @@ servers:
     env:
       clear:
         SENTRY_COMPONENT: worker
+        # Prefork children with one persistent connection each, not the web
+        # process's pool (config/settings.py).
+        DB_POOL: "False"
 
 registry:
   server: git.crowdersoup.com
@@ -71,10 +61,14 @@ env:
     # docs/database-users.md). Remove it to connect directly again.
     DATABASE_PORT: "25061"
     # Must match the streamable_http_path Claude actually hits ("/mcp"). It's
-    # the OAuth resource identifier (RFC 8707/9728) for mcp_server, and the
-    # web role needs it too: the API accepts tokens with this audience
-    # (apps/api/views.py:validate_api_resource_token).
+    # the OAuth resource identifier (RFC 8707/9728) for mcp_server, the API
+    # accepts tokens with this audience
+    # (apps/api/views.py:validate_api_resource_token), and its host is the
+    # one config/asgi.py sends to MCP.
     VTODO_MCP_PUBLIC_URL: https://mcp.vtodo.crowdersoup.com/mcp
+    # mcp_server's OAuth issuer (<this>/o) and the base of its in-process API
+    # calls (mcp_server/inprocess.py).
+    VTODO_API_URL: https://vtodo.crowdersoup.com
     ALLOWED_HOSTS: vtodo.crowdersoup.com,localhost,127.0.0.1,*
     CSRF_TRUSTED_ORIGINS: https://vtodo.crowdersoup.com
     EMAIL_BACKEND: django.core.mail.backends.smtp.EmailBackend
@@ -99,7 +93,7 @@ env:
     SENTRY_ENVIRONMENT: production
     SENTRY_RELEASE: vtodo@<%= `git rev-parse --short=12 HEAD`.strip %>
     # Pyroscope (observability/profiling.py): CPU and allocation profiles
-    # from web, worker and mcp. PYROSCOPE_PASSWORD is a secret; with it
+    # from web (with MCP) and worker. PYROSCOPE_PASSWORD is a secret; with it
     # empty nothing is sent.
     PYROSCOPE_SERVER: https://errors.crowder.cloud/pyroscope
   secret:

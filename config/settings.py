@@ -180,7 +180,7 @@ OAUTH2_PROVIDER = {
 PASSWORD_HASHERS = [*global_settings.PASSWORD_HASHERS, "apps.api.hashers.ClientSecretHasher"]
 
 # mcp_server's public resource identifier, the audience of the OAuth tokens
-# it forwards to the API. Same value as the mcp role's VTODO_MCP_PUBLIC_URL.
+# it forwards to the API. Its host is where config/asgi.py serves MCP.
 VTODO_MCP_RESOURCE_URL = env("VTODO_MCP_PUBLIC_URL", default="")
 
 MIDDLEWARE = [
@@ -231,6 +231,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"
 
 DATABASES = {
     "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}"),
@@ -242,24 +243,41 @@ DATABASES = {
 # change to the DATABASE_URL secret.
 if env("DATABASE_PORT", default=""):
     DATABASES["default"]["PORT"] = env.int("DATABASE_PORT")
-# Keep each worker thread's database connection between requests. Production
-# Postgres is DigitalOcean's managed cluster, over TLS: a new connection is a
-# TCP and TLS handshake plus a password exchange, before any query, on every
-# click. Health checks reopen a connection the server has dropped instead of
-# failing the request. Each gunicorn thread holds one (GUNICORN_WORKERS x
-# GUNICORN_THREADS: 8 by default).
-DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=600)
+# Production Postgres is DigitalOcean's managed cluster, over TLS: a new
+# connection is a TCP and TLS handshake plus a password exchange, before any
+# query. So connections are reused, and health checks reopen one the server
+# has dropped instead of failing the request.
 DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 # Behind DigitalOcean's PgBouncer pool (port 25061, transaction mode; see
-# crowder-cloud's docs/database-users.md) those 8 are clients of the pool, which
-# shares a few real connections with nothing else, so they don't count against
-# the cluster's limit. Transaction mode can hand each transaction a different
-# server connection, so nothing may outlive one: no server-side cursors
-# (.iterator()). psycopg2 doesn't prepare statements. Turning PGBOUNCER on
-# without a pool costs nothing.
+# crowder-cloud's docs/database-users.md) our connections are clients of the
+# pool, which shares a few real connections with nothing else, so they don't
+# count against the cluster's limit. Transaction mode can hand each
+# transaction a different server connection, so nothing may outlive one: no
+# server-side cursors (.iterator()) and no prepared statements. Turning
+# PGBOUNCER on without a pool costs nothing.
 PGBOUNCER = env.bool("PGBOUNCER", default=str(DATABASES["default"].get("PORT", "")) == "25061")
+POSTGRES = DATABASES["default"]["ENGINE"] == "django.db.backends.postgresql"
 if PGBOUNCER:
     DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
+    if POSTGRES:
+        DATABASES["default"].setdefault("OPTIONS", {})["prepare_threshold"] = None
+# The web process (uvicorn, config/asgi.py) keeps a pool of connections.
+# Under ASGI Django can't keep a connection between requests: each request
+# runs on a thread of its own, so a persistent connection would be left open
+# on a thread that's gone. WEB_WORKERS (2) x DB_POOL_MAX (10) at most, all
+# PgBouncer clients. The Celery worker's role sets DB_POOL=False and keeps
+# one persistent connection per process instead (config/deploy.yml).
+DB_POOL = POSTGRES and env.bool("DB_POOL", default=True)
+if DB_POOL:
+    DATABASES["default"]["CONN_MAX_AGE"] = 0
+    DATABASES["default"].setdefault("OPTIONS", {})["pool"] = {
+        "min_size": env.int("DB_POOL_MIN", default=1),
+        "max_size": env.int("DB_POOL_MAX", default=10 if PGBOUNCER else 3),
+        "timeout": env.int("DB_POOL_TIMEOUT", default=10),
+        "max_idle": env.int("DB_POOL_MAX_IDLE", default=300),
+    }
+else:
+    DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=600)
 
 AUTH_USER_MODEL = "users.User"
 LOGIN_URL = "/login/"
@@ -397,6 +415,11 @@ LOGGING = {
         "django": {
             "handlers": ["console"],
             "level": "WARNING",
+        },
+        # mcp_server (vtodo.mcp), which runs in the web process.
+        "vtodo": {
+            "handlers": ["console"],
+            "level": "INFO",
         },
     },
 }

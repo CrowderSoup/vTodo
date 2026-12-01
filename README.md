@@ -53,7 +53,7 @@ docker build -t vtodo .
 docker run --env-file .env -p 8000:8000 vtodo
 ```
 
-The container runs `migrate` automatically on startup before serving with Gunicorn.
+The container runs `migrate` automatically on startup, then serves with uvicorn (`config/asgi.py`): the Django app, and the MCP server on the host of `VTODO_MCP_PUBLIC_URL` (in production, `mcp.vtodo.crowdersoup.com` is routed to the same container). The MCP tools call the API in the same process, with no network hop. `python -m mcp_server` still runs it over stdio, as the account `VTODO_API_TOKEN` belongs to, against the vtodo at `VTODO_API_URL`.
 
 ## Configuration
 
@@ -65,6 +65,10 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `DEBUG` | Enable debug mode | `True` |
 | `DATABASE_URL` | Database URL. Unset uses SQLite at `db.sqlite3` | SQLite |
 | `CELERY_BROKER_URL` | Redis URL. Unset keeps the cache in memory and skips Redis. Set it for Google Calendar sync | |
+| `WEB_WORKERS` | uvicorn worker processes in the container | `2` |
+| `DB_POOL` | Postgres only: a connection pool per web process (`DB_POOL_MAX`, `DB_POOL_MIN`, `DB_POOL_TIMEOUT`, `DB_POOL_MAX_IDLE`). The Celery worker sets it `False` and keeps one connection per process (`CONN_MAX_AGE`) | `True` |
+| `VTODO_MCP_PUBLIC_URL` | The MCP endpoint's public URL. It's the OAuth audience of MCP tokens, and requests for its host go to the MCP server. Unset serves `/mcp` on any host | |
+| `VTODO_API_URL` | vtodo's own public URL: the MCP OAuth issuer is `<this>/o` | `http://localhost:8000` |
 | `ALLOWED_HOSTS` | Comma-separated allowed hostnames | `localhost,127.0.0.1` |
 | `CSRF_TRUSTED_ORIGINS` | Comma-separated trusted origins | `http://localhost:8000` |
 | `GOOGLE_CLIENT_ID` | Web OAuth client ID from Google Cloud Console. The Android app uses this as the ID-token audience. | |
@@ -86,7 +90,7 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `SENTRY_RELEASE` | Release name on events. Production sets `vtodo@<commit>` | |
 | `SENTRY_TRACES_SAMPLE_RATE` | Share of requests traced (health checks never are) | `1.0` |
 | `SENTRY_TRACE_TARGETS` | Comma-separated URL regexes that get trace headers | vtodo, vUpload, localhost |
-| `SENTRY_COMPONENT` | `web` or `worker`, a tag on every event (the MCP server sets `mcp`) | `web` |
+| `SENTRY_COMPONENT` | `web` or `worker`, a tag on every event (the stdio MCP server sets `mcp`) | `web` |
 
 ## Observability
 
@@ -98,8 +102,8 @@ repo). `observability/` sets it up for all three processes:
   agent). No cookies, auth headers, IPs, or bodies.
 - **A transaction per web request, Celery task, and MCP request**, with spans
   for SQL, Redis, outgoing HTTP, templates, and each MCP tool call. The MCP
-  server's API calls carry the trace, so a tool call and the Django requests
-  it makes are one trace.
+  server's in-process API calls carry the trace, so a tool call and the Django
+  requests it makes are one trace.
 - **Logs** at INFO and up, linked to their trace. MCP tool calls that return
   an API error log it: 401, 403 and 5xx as warnings.
 - **stdout** lines carry `trace=<id>`, so `kamal app logs | grep <id>` finds a

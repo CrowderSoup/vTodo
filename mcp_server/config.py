@@ -7,18 +7,17 @@ from dataclasses import dataclass
 
 @dataclass
 class Settings:
+    # Over HTTP (inside the web process, config/asgi.py) the API is called
+    # in-process at this base URL (mcp_server/inprocess.py), so only its
+    # scheme and host matter. Over stdio it's the real vtodo to call.
     api_url: str
-    # Only required for stdio transport, where the whole process acts as one
-    # fixed vtodo account. sse transport resolves a different account per
-    # request via OAuth instead -- see mcp_server/server.py:_VtodoTokenVerifier.
-    api_token: str | None
-    transport: str = "stdio"
-    host: str = "0.0.0.0"
-    port: int = 8001
-    # The canonical public URL MCP clients use to reach this server's
-    # streamable-HTTP endpoint (must include the streamable_http_path, "/mcp"
-    # by default). Only meaningful for sse transport, where it becomes the
-    # OAuth resource identifier (RFC 8707/9728).
+    # Only for stdio, where the whole process acts as one fixed vtodo account.
+    # Over HTTP each caller signs in with OAuth instead -- see
+    # mcp_server/server.py:_VtodoTokenVerifier.
+    api_token: str | None = None
+    # The canonical public URL MCP clients use to reach the streamable-HTTP
+    # endpoint (with its "/mcp" path). It's the OAuth resource identifier
+    # (RFC 8707/9728) of the tokens they're given.
     resource_server_url: str = ""
 
     @property
@@ -34,32 +33,28 @@ class Settings:
 
 
 def load_settings() -> Settings:
-    parser = argparse.ArgumentParser(description="vtodo MCP server")
-    parser.add_argument("--api-url", default=None, help="vtodo API base URL")
-    parser.add_argument("--api-token", default=None, help="vtodo API token (stdio mode only)")
-    parser.add_argument("--transport", default=None, help="Transport: stdio or sse")
-    parser.add_argument("--host", default=None, help="Host to bind (SSE mode)")
-    parser.add_argument("--port", default=None, type=int, help="Port to bind (SSE mode)")
-    args, _ = parser.parse_known_args()
-
-    api_url = args.api_url or os.environ.get("VTODO_API_URL", "http://localhost:8000")
-    transport = args.transport or os.environ.get("VTODO_MCP_TRANSPORT", "stdio")
-    api_token = args.api_token or os.environ.get("VTODO_API_TOKEN") or None
-
-    if transport == "stdio" and not api_token:
-        raise ValueError(
-            "API token is required for stdio transport. Set VTODO_API_TOKEN env var or pass --api-token."
-        )
-
-    host = args.host or os.environ.get("VTODO_MCP_HOST", "0.0.0.0")
-    port = args.port or int(os.environ.get("VTODO_MCP_PORT", "8001"))
-    resource_server_url = os.environ.get("VTODO_MCP_PUBLIC_URL", f"http://{host}:{port}/mcp")
-
+    """Settings from the environment, read when mcp_server.server is imported.
+    Nothing here is required, so the web process can import the server."""
+    api_url = os.environ.get("VTODO_API_URL", "http://localhost:8000").rstrip("/")
     return Settings(
-        api_url=api_url.rstrip("/"),
-        api_token=api_token,
-        transport=transport,
-        host=host,
-        port=port,
-        resource_server_url=resource_server_url,
+        api_url=api_url,
+        api_token=os.environ.get("VTODO_API_TOKEN") or None,
+        resource_server_url=os.environ.get("VTODO_MCP_PUBLIC_URL", f"{api_url}/mcp"),
     )
+
+
+def load_stdio_settings(argv: list[str] | None = None) -> Settings:
+    """Settings for `python -m mcp_server`: stdio, as one vtodo account."""
+    parser = argparse.ArgumentParser(description="vtodo MCP server (stdio)")
+    parser.add_argument("--api-url", default=None, help="vtodo base URL")
+    parser.add_argument("--api-token", default=None, help="vtodo API token")
+    args, _ = parser.parse_known_args(argv)
+
+    settings = load_settings()
+    if args.api_url:
+        settings.api_url = args.api_url.rstrip("/")
+    if args.api_token:
+        settings.api_token = args.api_token
+    if not settings.api_token:
+        raise ValueError("An API token is required. Set VTODO_API_TOKEN or pass --api-token.")
+    return settings

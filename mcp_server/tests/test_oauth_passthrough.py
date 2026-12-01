@@ -1,51 +1,32 @@
 import asyncio
-import os
 
 import pytest
 
-# server.py loads settings at import time and stdio mode requires a token.
-os.environ.setdefault("VTODO_API_TOKEN", "test-token")
-
-from mcp_server import server  # noqa: E402
-from mcp_server.client import VtodoClient  # noqa: E402
+from mcp_server import server
+from mcp_server.client import VtodoClient
 
 
-class FakeResponse:
-    def __init__(self, status_code, payload=None):
-        self.status_code = status_code
-        self._payload = payload or {}
-
-    def json(self):
-        return self._payload
-
-
-class FakeAsyncClient:
-    """Stands in for httpx.AsyncClient; counts whoami round trips. Set
+class FakeWhoami:
+    """Stands in for server._whoami_status; counts whoami checks. Set
     `error` to an exception to raise it instead of answering."""
 
     calls = 0
     status_code = 200
     error = None
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def get(self, url, headers, timeout):
+    def __call__(self, token):
         type(self).calls += 1
         if type(self).error is not None:
             raise type(self).error
-        return FakeResponse(type(self).status_code, {"user_id": 1, "username": "u"})
+        return type(self).status_code
 
 
 @pytest.fixture(autouse=True)
 def fake_whoami(monkeypatch):
-    FakeAsyncClient.calls = 0
-    FakeAsyncClient.status_code = 200
-    FakeAsyncClient.error = None
-    monkeypatch.setattr(server.httpx, "AsyncClient", FakeAsyncClient)
+    FakeWhoami.calls = 0
+    FakeWhoami.status_code = 200
+    FakeWhoami.error = None
+    monkeypatch.setattr(server, "_whoami_status", FakeWhoami())
 
     async def no_sleep(_seconds):
         return None
@@ -69,11 +50,11 @@ def test_verified_token_carries_only_the_callers_own_token():
 
 
 def test_rejected_token_is_not_cached():
-    FakeAsyncClient.status_code = 401
+    FakeWhoami.status_code = 401
 
     assert verify("revoked") is None
     assert verify("revoked") is None
-    assert FakeAsyncClient.calls == 2
+    assert FakeWhoami.calls == 2
 
 
 def test_cache_stores_hashes_not_tokens():
@@ -89,12 +70,12 @@ def test_cached_check_expires_after_ttl(monkeypatch):
 
     verify("oauth-token-c")
     verify("oauth-token-c")
-    assert FakeAsyncClient.calls == 1
+    assert FakeWhoami.calls == 1
 
     now[0] += server._WHOAMI_CACHE_TTL_SECONDS + 1
-    FakeAsyncClient.status_code = 401
+    FakeWhoami.status_code = 401
     assert verify("oauth-token-c") is None
-    assert FakeAsyncClient.calls == 2
+    assert FakeWhoami.calls == 2
 
 
 def test_cache_is_bounded(monkeypatch):
@@ -121,7 +102,7 @@ def test_client_defaults_to_drf_token_scheme():
 
 
 def test_forbidden_token_is_rejected():
-    FakeAsyncClient.status_code = 403
+    FakeWhoami.status_code = 403
 
     assert verify("no-scope") is None
 
@@ -130,34 +111,34 @@ def test_forbidden_token_is_rejected():
 def test_whoami_errors_are_not_treated_as_a_bad_token(status_code):
     """A 401 here would make Claude refresh, and if that also failed, ask to
     sign in again. Server errors during a deploy must not do that."""
-    FakeAsyncClient.status_code = status_code
+    FakeWhoami.status_code = status_code
 
     with pytest.raises(server.WhoamiUnavailable):
         verify("good-token")
-    assert FakeAsyncClient.calls == server._WHOAMI_ATTEMPTS
+    assert FakeWhoami.calls == server._WHOAMI_ATTEMPTS
     assert server._token_key("good-token") not in server._whoami_cache
 
 
-def test_unreachable_whoami_is_not_treated_as_a_bad_token():
-    FakeAsyncClient.error = server.httpx.ConnectError("connection refused")
+def test_a_failing_whoami_check_is_not_treated_as_a_bad_token():
+    FakeWhoami.error = RuntimeError("database is down")
 
     with pytest.raises(server.WhoamiUnavailable):
         verify("good-token")
 
 
-def test_whoami_is_retried_once(monkeypatch):
-    class FlakyClient(FakeAsyncClient):
-        async def get(self, url, headers, timeout):
+def test_whoami_is_retried_once():
+    class Flaky(FakeWhoami):
+        def __call__(self, token):
             type(self).calls += 1
             if type(self).calls == 1:
-                raise server.httpx.ReadTimeout("slow")
-            return FakeResponse(200)
+                raise RuntimeError("blip")
+            return 200
 
-    FlakyClient.calls = 0
-    monkeypatch.setattr(server.httpx, "AsyncClient", FlakyClient)
+    Flaky.calls = 0
+    server._whoami_status = Flaky()
 
     assert verify("good-token").token == "good-token"
-    assert FlakyClient.calls == 2
+    assert Flaky.calls == 2
 
 
 def test_api_401_forgets_the_token(monkeypatch):
