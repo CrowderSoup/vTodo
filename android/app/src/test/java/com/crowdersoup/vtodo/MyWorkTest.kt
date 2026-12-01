@@ -51,13 +51,22 @@ class MyWorkTest {
             mapOf(
                 MyWorkGroup.Overdue to listOf("Late"),
                 MyWorkGroup.Today to listOf("Now"),
-                MyWorkGroup.Upcoming to listOf("Soon"),
                 MyWorkGroup.Doing to listOf("Doing"),
+                MyWorkGroup.Upcoming to listOf("Soon"),
                 MyWorkGroup.Later to listOf("Far off", "Someday"),
             ),
             titles(groups),
         )
-        assertEquals(MyWorkGroup.entries.toList(), groups.keys.toList())
+        assertEquals(
+            listOf(
+                MyWorkGroup.Overdue,
+                MyWorkGroup.Today,
+                MyWorkGroup.Doing,
+                MyWorkGroup.Upcoming,
+                MyWorkGroup.Later,
+            ),
+            groups.keys.toList(),
+        )
     }
 
     @Test
