@@ -25,13 +25,16 @@ class VtodoClient:
         token: str,
         scheme: str = "Token",
         on_unauthorized: Callable[[], None] | None = None,
+        session: requests.Session | None = None,
     ) -> None:
         """scheme is "Token" for a DRF API token (stdio mode) or "Bearer" for
-        a remote caller's OAuth access token forwarded by sse mode.
-        on_unauthorized is called when the API answers 401."""
+        a remote caller's OAuth access token (over HTTP).
+        on_unauthorized is called when the API answers 401. session is how
+        requests reach the API: the network by default, or Django in this
+        process (mcp_server/inprocess.py)."""
         self._base = base_url.rstrip("/") + "/api/v1"
         self._on_unauthorized = on_unauthorized
-        self._session = requests.Session()
+        self._session = session if session is not None else requests.Session()
         # X-Vtodo-Client labels this traffic as MCP in the task activity log.
         self._session.headers.update({"Authorization": f"{scheme} {token}", "X-Vtodo-Client": "mcp"})
         # Sent with each request. Empty means the caller themself, in their

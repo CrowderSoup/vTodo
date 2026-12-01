@@ -1,3 +1,15 @@
+"""vtodo's MCP server.
+
+Over streamable HTTP it runs inside the web process (config/asgi.py), and
+each caller signs in with OAuth against vtodo's own authorization server at
+/o. Its tools call the vtodo API as that caller, in-process
+(mcp_server/inprocess.py), so the API's checks apply unchanged and no request
+leaves the process.
+
+`python -m mcp_server` runs it over stdio instead, as one vtodo account
+(VTODO_API_TOKEN) calling a vtodo over the network (VTODO_API_URL), for a
+local MCP client.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -13,29 +25,26 @@ from datetime import date, datetime
 from typing import Any
 
 import anyio.to_thread
-import httpx
 import sentry_sdk
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 
+from . import inprocess
 from .client import VtodoAPIError, VtodoClient
-from .config import load_settings
+from .config import load_settings, load_stdio_settings
 
-# Initialised once when the module is imported (i.e. when the process starts).
+# Read once, when the module is imported.
 _settings = load_settings()
 
 logger = logging.getLogger("vtodo.mcp")
 
-# stdio mode acts as a single fixed vtodo account (VTODO_API_TOKEN); sse mode
-# calls the API as each caller, with their own OAuth access token (checked by
-# _VtodoTokenVerifier below), so there's no single client to build at import
-# time in that case.
-_stdio_client = (
-    VtodoClient(_settings.api_url, _settings.api_token) if _settings.transport == "stdio" else None
-)
+# Set by main() for stdio, which acts as one fixed vtodo account. Over HTTP
+# each caller's own OAuth access token is used instead (_current_client).
+_stdio_client: VtodoClient | None = None
 
 # sha256(caller's OAuth access token) -> when its whoami check expires. Short
 # and bounded: a token revoked in vtodo stops working here within the TTL, and
@@ -45,17 +54,15 @@ _WHOAMI_CACHE_TTL_SECONDS = 60
 _WHOAMI_CACHE_MAX_ENTRIES = 1024
 _whoami_cache: OrderedDict[str, float] = OrderedDict()
 # sha256(OAuth access token) -> VtodoClient sending that token as a Bearer, so
-# a caller's tool calls reuse one pooled requests.Session. Bounded the same
-# way; access tokens expire hourly, so old entries are dead weight.
+# a caller's tool calls reuse one client. Bounded the same way; access tokens
+# expire hourly, so old entries are dead weight.
 _VTODO_CLIENTS_MAX_ENTRIES = 256
 _vtodo_clients: OrderedDict[str, VtodoClient] = OrderedDict()
 # Tools run in worker threads (see _tool below), so _vtodo_clients is shared
 # between threads.
 _vtodo_clients_lock = threading.Lock()
 
-# How long one whoami call may take, and how many times to try. A deploy of
-# the web role or a busy gunicorn worker can make one attempt fail.
-_WHOAMI_TIMEOUT_SECONDS = 10
+# How many times to ask whoami. One attempt can fail on a database blip.
 _WHOAMI_ATTEMPTS = 2
 
 
@@ -71,22 +78,29 @@ def _remember(cache: OrderedDict, key: str, value: Any, max_entries: int) -> Non
 
 
 class WhoamiUnavailable(Exception):
-    """vtodo couldn't say whether a token is valid: it was down, timed out,
-    or returned an error. This is not a rejection of the token."""
+    """vtodo couldn't say whether a token is valid: the check raised or
+    returned a server error. This is not a rejection of the token."""
+
+
+def _whoami_status(token: str) -> int:
+    """The HTTP status Django's whoami endpoint (apps/api/views.py:WhoAmIView)
+    gives this token, asked in-process. Blocking: call it from a thread."""
+    with inprocess.session() as http:
+        return http.get(_settings.whoami_url, headers={"Authorization": f"Bearer {token}"}).status_code
 
 
 class _VtodoTokenVerifier:
     """Checks a remote MCP client's OAuth access token by asking Django's
-    whoami endpoint (apps/api/views.py:WhoAmIView) whether it's valid. Tool
-    calls then send that same token to the vtodo API, which enforces scope
-    and audience itself, so no long-lived DRF token is involved.
+    whoami endpoint whether it's valid. Tool calls then send that same token
+    to the vtodo API, which enforces scope and audience itself, so no
+    long-lived DRF token is involved.
 
     Only a 401 or 403 from whoami means the token is bad. That makes the SDK
     answer 401, and the MCP client refreshes or asks the person to sign in
-    again. If vtodo is unreachable or returns some other error, this raises
-    WhoamiUnavailable, so the request fails with a server error and the token
-    is left alone. Answering 401 for those made Claude refresh during every
-    web deploy, and ask for a new sign-in when the refresh failed too.
+    again. Any other failure raises WhoamiUnavailable, so the request fails
+    with a server error and the token is left alone: answering 401 for those
+    made Claude refresh, and ask for a new sign-in when the refresh failed
+    too.
     """
 
     async def verify_token(self, token: str) -> AccessToken | None:
@@ -108,24 +122,20 @@ class _VtodoTokenVerifier:
     async def _ask_whoami(self, token: str) -> bool:
         """True if vtodo accepts the token, False if it rejects it."""
         problem = ""
-        async with httpx.AsyncClient() as http:
-            for attempt in range(_WHOAMI_ATTEMPTS):
-                if attempt:
-                    await asyncio.sleep(0.5)
-                try:
-                    resp = await http.get(
-                        _settings.whoami_url,
-                        headers={"Authorization": f"Bearer {token}"},
-                        timeout=_WHOAMI_TIMEOUT_SECONDS,
-                    )
-                except httpx.HTTPError as e:
-                    problem = f"{type(e).__name__}: {e}"
-                    continue
-                if resp.status_code == 200:
-                    return True
-                if resp.status_code in (401, 403):
-                    return False
-                problem = f"HTTP {resp.status_code}"
+        for attempt in range(_WHOAMI_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(0.5)
+            try:
+                # Off the event loop: Django's ORM is sync.
+                status = await anyio.to_thread.run_sync(_whoami_status, token)
+            except Exception as e:
+                problem = f"{type(e).__name__}: {e}"
+                continue
+            if status == 200:
+                return True
+            if status in (401, 403):
+                return False
+            problem = f"HTTP {status}"
         logger.warning("whoami check failed, not treating the token as invalid: %s", problem)
         raise WhoamiUnavailable(problem)
 
@@ -144,6 +154,7 @@ def _current_client() -> VtodoClient:
                 access_token.token,
                 scheme="Bearer",
                 on_unauthorized=functools.partial(_forget_token, key),
+                session=inprocess.session(),
             )
         _remember(_vtodo_clients, key, client, _VTODO_CLIENTS_MAX_ENTRIES)
     return client
@@ -246,20 +257,16 @@ def _client(workspace: int | str | None = None, act_as: int | str | None = None)
 
 mcp = FastMCP(
     "vtodo",
-    host=_settings.host,
-    token_verifier=_VtodoTokenVerifier() if _settings.transport == "sse" else None,
-    auth=(
-        AuthSettings(
-            issuer_url=_settings.issuer_url,
-            resource_server_url=_settings.resource_server_url,
-            required_scopes=["tasks"],
-            # whoami checks the audience: the API's RESOURCE_SERVER_TOKEN_RESOURCE_VALIDATOR
-            # (apps/api/views.py:validate_api_resource_token). The verifier
-            # doesn't learn the token's resource, so the SDK can't also check it.
-            validate_token_resource=False,
-        )
-        if _settings.transport == "sse"
-        else None
+    # Only used over HTTP; stdio has no transport to authenticate.
+    token_verifier=_VtodoTokenVerifier(),
+    auth=AuthSettings(
+        issuer_url=_settings.issuer_url,
+        resource_server_url=_settings.resource_server_url,
+        required_scopes=["tasks"],
+        # whoami checks the audience: the API's RESOURCE_SERVER_TOKEN_RESOURCE_VALIDATOR
+        # (apps/api/views.py:validate_api_resource_token). The verifier
+        # doesn't learn the token's resource, so the SDK can't also check it.
+        validate_token_resource=False,
     ),
     # No per-client sessions. Every tool call here is a separate request to
     # the API, and nothing is pushed back to the client, so a session has
@@ -271,6 +278,10 @@ mcp = FastMCP(
     # Each tool result is one JSON response instead of an SSE stream, so
     # kamal-proxy has no long-lived stream to buffer or time out.
     json_response=True,
+    # DNS-rebinding protection is for servers on localhost. This one is public
+    # behind kamal-proxy, which only routes vtodo's own hostnames here, and
+    # every request needs an OAuth token.
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
 
 
@@ -1277,26 +1288,17 @@ def resource_tasks_overdue() -> str:
         return _err(e)
 
 
-_CORS_HEADERS = [
-    (b"access-control-allow-origin", b"*"),
-    (b"access-control-allow-methods", b"GET, POST, DELETE, OPTIONS"),
-    (
-        b"access-control-allow-headers",
-        b"Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
-    ),
-    # A browser client must be able to read the 401's WWW-Authenticate (it
-    # points at the OAuth metadata) to start or redo sign-in.
-    (b"access-control-expose-headers", b"WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version"),
-]
-
-
 def main() -> None:
-    # Errors, traces and logs to GlitchTip; off without SENTRY_DSN. Starlette
-    # makes a transaction per MCP request, _tool a span per tool call, and
-    # the requests integration a span per API call. The API call carries the
-    # trace, so the Django side of it lands in the same trace.
+    """`python -m mcp_server`: stdio, as the account VTODO_API_TOKEN belongs
+    to, calling the vtodo at VTODO_API_URL. Over HTTP the server is part of
+    the web process instead (config/asgi.py)."""
+    global _settings, _stdio_client
+
     import observability
 
+    _settings = load_stdio_settings()
+    _stdio_client = VtodoClient(_settings.api_url, _settings.api_token)
+    # Errors, traces and logs to GlitchTip; off without SENTRY_DSN.
     observability.init("mcp")
     logging.basicConfig(
         level=logging.INFO,
@@ -1304,52 +1306,4 @@ def main() -> None:
     )
     for handler in logging.getLogger().handlers:
         handler.addFilter(observability.TraceIdFilter())
-    if _settings.transport == "sse":
-        import uvicorn
-
-        # Streamable HTTP is the current MCP transport standard; Claude.ai web
-        # uses it. The route is registered at /mcp, which matches what DO
-        # forwards when preserve_path_prefix is true for the /mcp ingress
-        # rule. Bearer-token auth, the 401/WWW-Authenticate challenge, and the
-        # RFC 9728 protected-resource metadata route are all handled by the
-        # mcp SDK itself via the token_verifier/auth passed to FastMCP above.
-        http_app = mcp.streamable_http_app()
-
-        async def auth_app(scope, receive, send):
-            if scope["type"] != "http":
-                await http_app(scope, receive, send)
-                return
-
-            # Inject CORS headers into every HTTP response.
-            async def send_with_cors(message):
-                if message["type"] == "http.response.start":
-                    headers = list(message.get("headers", []))
-                    headers.extend(_CORS_HEADERS)
-                    message = {**message, "headers": headers}
-                await send(message)
-
-            # Handle CORS preflight before auth so browsers can negotiate.
-            if scope.get("method") == "OPTIONS":
-                await send_with_cors({
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-length", b"0")],
-                })
-                await send({"type": "http.response.body", "body": b""})
-                return
-
-            # Unauthenticated health check for Kamal's proxy.
-            if scope.get("path") == "/up":
-                await send_with_cors({
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-length", b"2")],
-                })
-                await send({"type": "http.response.body", "body": b"OK"})
-                return
-
-            await http_app(scope, receive, send_with_cors)
-
-        uvicorn.run(auth_app, host=_settings.host, port=_settings.port)
-    else:
-        mcp.run(transport="stdio")
+    mcp.run(transport="stdio")

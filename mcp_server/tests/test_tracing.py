@@ -2,24 +2,22 @@
 calls it makes (in a worker thread) belong to it."""
 
 import logging
-import os
-
 import pytest
 import sentry_sdk
 
-os.environ.setdefault("VTODO_API_TOKEN", "test-token")
+from starlette.testclient import TestClient
 
-from starlette.testclient import TestClient  # noqa: E402
-
-import observability  # noqa: E402
-from mcp_server import server  # noqa: E402
-from mcp_server.client import VtodoAPIError  # noqa: E402
-from observability.testing import MemoryTransport  # noqa: E402
+import observability
+from mcp_server import server
+from mcp_server.client import VtodoAPIError
+from observability.testing import MemoryTransport
 
 HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
     "Mcp-Protocol-Version": "2025-06-18",
+    # Any token: the fixture fakes whoami to accept it.
+    "Authorization": "Bearer caller-token",
 }
 
 
@@ -42,6 +40,9 @@ def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", list_workspaces)
     monkeypatch.setattr(server.mcp, "_session_manager", None)
+    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    server._whoami_cache.clear()
+    server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
         r = http.post("/mcp", headers=HEADERS, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -65,6 +66,9 @@ def test_a_bug_in_a_tool_is_reported(monkeypatch, sent):
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", broken)
     monkeypatch.setattr(server.mcp, "_session_manager", None)
+    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    server._whoami_cache.clear()
+    server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
         r = http.post("/mcp", headers=HEADERS, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",

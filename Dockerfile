@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir uv
 COPY pyproject.toml uv.lock* ./
 # Bytecode compiled at build time (compileall, for the venv here and the app
 # below). PYTHONDONTWRITEBYTECODE stops writing .pyc at runtime, so
-# without these every gunicorn worker compiled Django and every dependency
+# without these every web worker compiled Django and every dependency
 # from source when it booted: ~12 s of CPU per worker on the droplet,
 # enough to miss kamal-proxy's 30 s health check when the droplet is busy.
 RUN uv sync --no-dev && rm -rf /root/.cache/uv \
@@ -40,7 +40,6 @@ RUN addgroup --system app && adduser --system --ingroup app app \
 USER app
 
 EXPOSE 8000
-# Threads let a worker answer the requests htmx sends side by side (a page and
-# its panel) instead of queueing them behind each other. Each thread keeps its
-# own database connection (CONN_MAX_AGE in config/settings.py).
-CMD ["sh", "-c", "uv run manage.py migrate && uv run gunicorn config.wsgi:application -b 0.0.0.0:${PORT:-8000} -w ${GUNICORN_WORKERS:-2} --threads ${GUNICORN_THREADS:-4}"]
+# Django and the MCP server (mcp.vtodo.crowdersoup.com) in one ASGI app
+# (config/asgi.py). kamal-proxy sets X-Forwarded-*, so trust it.
+CMD ["sh", "-c", "uv run manage.py migrate && exec uv run uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_WORKERS:-2} --proxy-headers --forwarded-allow-ips '*'"]
