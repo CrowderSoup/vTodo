@@ -41,5 +41,7 @@ USER app
 
 EXPOSE 8000
 # Django and the MCP server (mcp.vtodo.crowdersoup.com) in one ASGI app
-# (config/asgi.py). kamal-proxy sets X-Forwarded-*, so trust it.
-CMD ["sh", "-c", "uv run manage.py migrate && exec uv run uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_WORKERS:-2} --proxy-headers --forwarded-allow-ips '*'"]
+# (config/asgi.py). kamal-proxy sets X-Forwarded-*, so trust it. One worker:
+# requests run side by side on threads, and uvicorn starts each extra worker
+# with spawn, not fork, so every one costs a full copy of Django (~115 MB).
+CMD ["sh", "-c", "uv run manage.py migrate && exec uv run uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_WORKERS:-1} --proxy-headers --forwarded-allow-ips '*'"]
