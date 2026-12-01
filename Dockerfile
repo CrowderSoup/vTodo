@@ -1,30 +1,18 @@
-FROM python:3.12-slim
+FROM python:3.13.16-slim-bookworm AS build
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONPATH="/app" \
-    UV_NO_DEV=1 \
-    UV_NO_CACHE=1
-
+# uv from PyPI rather than its ghcr image. psycopg[binary] ships its own libpq,
+# so no compiler or libpq-dev is needed to install anything.
+RUN pip install --no-cache-dir uv==0.12.24
+# UV_COMPILE_BYTECODE: the venv's .pyc are built here. PYTHONDONTWRITEBYTECODE
+# stops writing them at runtime, so without it every boot compiled Django and
+# every dependency from source: ~12 s of CPU on the droplet, enough to miss
+# kamal-proxy's 30 s health check when the droplet is busy.
+ENV UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq-dev gcc \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install uv
-RUN pip install --no-cache-dir uv
-
-COPY pyproject.toml uv.lock* ./
-# Bytecode compiled at build time (compileall, for the venv here and the app
-# below). PYTHONDONTWRITEBYTECODE stops writing .pyc at runtime, so
-# without these every web worker compiled Django and every dependency
-# from source when it booted: ~12 s of CPU per worker on the droplet,
-# enough to miss kamal-proxy's 30 s health check when the droplet is busy.
-RUN uv sync --no-dev && rm -rf /root/.cache/uv \
-    && .venv/bin/python -m compileall -q -j 0 .venv/lib
-
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv sync --locked --no-dev --no-install-project
 COPY . .
+# The app's own code, compiled for the same reason as the venv.
 RUN .venv/bin/python -m compileall -q -j 0 apps config observability mcp_server
 
 # collectstatic only needs settings.py to import cleanly; it never touches
@@ -33,10 +21,19 @@ RUN .venv/bin/python -m compileall -q -j 0 apps config observability mcp_server
 # to this RUN via ARG (not ENV) so it never bakes into the image/runtime env --
 # the real key must still come from Kamal at deploy time.
 ARG INTEGRATIONS_ENCRYPTION_KEY=collectstatic-build-time-placeholder
-RUN INTEGRATIONS_ENCRYPTION_KEY=${INTEGRATIONS_ENCRYPTION_KEY} uv run manage.py collectstatic --noinput
+RUN INTEGRATIONS_ENCRYPTION_KEY=${INTEGRATIONS_ENCRYPTION_KEY} .venv/bin/python manage.py collectstatic --noinput
 
-RUN addgroup --system app && adduser --system --ingroup app app \
-    && chown -R app:app /app
+
+FROM python:3.13.16-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH="/app" \
+    PATH="/app/.venv/bin:$PATH"
+WORKDIR /app
+COPY --from=build /app /app
+
+RUN useradd --system --no-create-home app
 USER app
 
 EXPOSE 8000
@@ -44,4 +41,4 @@ EXPOSE 8000
 # (config/asgi.py). kamal-proxy sets X-Forwarded-*, so trust it. One worker:
 # requests run side by side on threads, and uvicorn starts each extra worker
 # with spawn, not fork, so every one costs a full copy of Django (~115 MB).
-CMD ["sh", "-c", "uv run manage.py migrate && exec uv run uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_WORKERS:-1} --proxy-headers --forwarded-allow-ips '*'"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && exec uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_WORKERS:-1} --proxy-headers --forwarded-allow-ips '*'"]
