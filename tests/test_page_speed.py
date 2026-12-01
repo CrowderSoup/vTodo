@@ -160,7 +160,13 @@ def test_pages_are_gzipped(logged_in, busy):
 def test_database_connections_are_kept_between_requests():
     database = settings.DATABASES["default"]
 
-    assert database["CONN_MAX_AGE"] > 0
+    # Postgres under uvicorn reuses connections through a pool, which Django
+    # requires CONN_MAX_AGE=0 for; anything else keeps them per thread.
+    if settings.DB_POOL:
+        assert database["OPTIONS"]["pool"]
+        assert database["CONN_MAX_AGE"] == 0
+    else:
+        assert database["CONN_MAX_AGE"] > 0
     assert database["CONN_HEALTH_CHECKS"] is True
 
 
