@@ -959,6 +959,45 @@
   // (page-board, page-list...) over, and drop what the last page left open.
   var boostedBodyClass = null;
 
+  // Snapshot the stylesheets, scripts and lazy editor URL this tab loaded.
+  // If a deploy ships new hashed assets while the tab is open, an hx-boost
+  // navigation would swap the new <body> into the old <head>; noticing the
+  // change lets us fall back to a real page load instead.
+  function headAssetSignature(root) {
+    if (!root || !root.querySelectorAll) {
+      return "";
+    }
+    var assets = [];
+    root.querySelectorAll('link[rel="stylesheet"][href^="/"]').forEach(function (el) {
+      var href = el.getAttribute("href");
+      if (href && href.indexOf("//") !== 0) {
+        assets.push("css:" + href);
+      }
+    });
+    root.querySelectorAll('script[src^="/"]').forEach(function (el) {
+      var src = el.getAttribute("src");
+      if (src && src.indexOf("//") !== 0) {
+        assets.push("js:" + src);
+      }
+    });
+    var editor = root.querySelector('meta[name="vsuite-editor"][content]');
+    if (editor) {
+      assets.push("editor:" + editor.getAttribute("content"));
+    }
+    return assets.join("\n");
+  }
+
+  function responseHeadAssets(html) {
+    var end = html.search(/<\/head>/i);
+    if (end === -1) {
+      return "";
+    }
+    var doc = new DOMParser().parseFromString(html.slice(0, end + 7), "text/html");
+    return headAssetSignature(doc.head);
+  }
+
+  var loadedHeadAssets = headAssetSignature(document.head);
+
   // A sidebar click, not one of the other requests aimed at body with
   // swap "none" (a card dropped on the board).
   function isBoostedPage(event) {
@@ -969,7 +1008,20 @@
     if (!isBoostedPage(event)) {
       return;
     }
-    var match = /<body[^>]*\sclass="([^"]*)"/i.exec(event.detail.serverResponse || "");
+    var response = event.detail.serverResponse || "";
+    var nextAssets = responseHeadAssets(response);
+    if (loadedHeadAssets && nextAssets && nextAssets !== loadedHeadAssets) {
+      event.detail.shouldSwap = false;
+      var nextUrl = (event.detail.xhr && event.detail.xhr.responseURL)
+        || (event.detail.pathInfo && event.detail.pathInfo.finalRequestPath);
+      if (!nextUrl || nextUrl === window.location.href) {
+        window.location.reload();
+      } else {
+        window.location.assign(nextUrl);
+      }
+      return;
+    }
+    var match = /<body[^>]*\sclass="([^"]*)"/i.exec(response);
     boostedBodyClass = match ? match[1] : "";
     // The panel and its editors are about to go with the old body.
     destroyEditors();
