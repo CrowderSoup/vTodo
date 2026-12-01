@@ -1,12 +1,11 @@
 import logging
 
-from celery import shared_task
-
 logger = logging.getLogger(__name__)
 
 
-@shared_task
 def sync_all_google_calendar_connections():
+    """Sync every active connection. Scheduled every 10 minutes
+    (settings.PERIODIC_JOBS, config/periodic.py)."""
     from apps.integrations.google_calendar.client import GoogleCalendarAuthError
     from apps.integrations.google_calendar.sync import sync_connection
     from apps.integrations.models import GoogleCalendarConnection

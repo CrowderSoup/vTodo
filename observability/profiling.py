@@ -4,8 +4,8 @@ GlitchTip shows which request or task was slow and where its time went
 between SQL, HTTP and templates. Pyroscope shows the Python underneath: CPU
 time by function, and allocations, sampled all the time at low cost.
 
-Every profile carries `service_name` (vtodo), `component` (web, worker, mcp),
-`release` and `environment`. While a request, Celery task or MCP tool runs,
+Every profile carries `service_name` (vtodo), `component` (web, mcp),
+`release` and `environment`. While a request, scheduled job or MCP tool runs,
 its samples also carry `endpoint`: the same name GlitchTip gives the
 transaction (`/api/tasks/{pk}/`, a task's dotted name, `tool create_task`).
 To look into a slow transaction, filter Pyroscope on that endpoint.
@@ -37,8 +37,7 @@ _tags: dict[str, str] = {}
 
 
 def start(component: str) -> bool:
-    """Start the profiler in this process. Once per process; a forked child
-    (a Celery pool worker) starts its own."""
+    """Start the profiler in this process, once."""
     global _started
     server = os.environ.get("PYROSCOPE_SERVER", "").strip()
     password = os.environ.get("PYROSCOPE_PASSWORD", "").strip()

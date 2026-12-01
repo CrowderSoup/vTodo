@@ -2,12 +2,12 @@
 
 GlitchTip (self-hosted, Sentry SDK compatible) gets:
 - errors, with the signed-in user's id, username, and kind;
-- a transaction per web request, Celery task, and MCP request, with spans for
+- a transaction per web request, scheduled job, and MCP request, with spans for
   SQL, Redis, outgoing HTTP (the MCP server's API calls, vUpload) and
   templates. Trace headers go only to our own services (SENTRY_TRACE_TARGETS),
   so an MCP call and the API requests it makes share one trace id;
 - Python log records at INFO and above, linked to the trace they ran in;
-- a heartbeat ping from each scheduled task that finishes (heartbeat()), so
+- a heartbeat ping from each scheduled job that finishes (heartbeat()), so
   GlitchTip alerts when one stops running.
 
 Requests no route matches (scanners after /backup.zip and the like) are not
@@ -19,7 +19,8 @@ names.
 
 Everything is off unless SENTRY_DSN is set, so tests, local runs, and forks
 send nothing. `init(component)` is called once per process: from settings for
-web and the Celery worker, and from mcp_server's main().
+web (which also runs the scheduled jobs, config/periodic.py), and from
+mcp_server's main().
 
 stdout logs (`kamal app logs`) carry the same trace id through TraceIdFilter,
 so a log line can be found in GlitchTip and the other way round.
@@ -80,13 +81,8 @@ def before_send_transaction(event: dict[str, Any], hint: dict[str, Any]) -> dict
 
 def init(component: str, **overrides: Any) -> bool:
     """Start the SDK for this process, and the profiler (profiling.py).
-    Returns False (and sends nothing to GlitchTip) without a DSN.
-
-    The Celery worker's main process doesn't profile: the pool's forked
-    children do the work, and each starts its own profiler
-    (config/celery.py)."""
-    if component != "worker":
-        profiling.start(component)
+    Returns False (and sends nothing to GlitchTip) without a DSN."""
+    profiling.start(component)
     dsn = os.environ.get("SENTRY_DSN", "").strip()
     if not dsn and "dsn" not in overrides:
         return False

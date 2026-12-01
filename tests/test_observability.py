@@ -174,7 +174,7 @@ def test_unmatched_paths_are_not_transactions():
 
     assert keep(txn("/backup.tar", "url"), {}) is None
     assert keep(txn("/api/tasks/{pk}/", "route"), {}) is not None
-    assert keep(txn("apps.attachments.tasks.purge_vupload_deletions", "task", op="queue.task.celery"), {}) is not None
+    assert keep(txn("apps.attachments.tasks.purge_vupload_deletions", "task", op="task"), {}) is not None
 
 
 def test_a_request_samples_carry_its_route(client, monkeypatch):
@@ -206,14 +206,14 @@ def test_the_profiler_stays_off_without_its_settings(monkeypatch):
     assert profiling.start("web") is False
 
 
-def test_a_scheduled_task_pings_its_heartbeat(settings, monkeypatch):
-    from config.celery import ping_heartbeat
+def test_a_scheduled_job_pings_its_heartbeat(settings, monkeypatch):
+    from config.periodic import Job
 
     pinged = []
     monkeypatch.setattr(observability.requests, "post", lambda url, timeout: pinged.append(url) or _Ok())
-    settings.HEARTBEATS = {"apps.attachments.tasks.purge_vupload_deletions": "https://hb.example.test/x/"}
-    ping_heartbeat(sender=types_ns(name="apps.attachments.tasks.purge_vupload_deletions"))
-    ping_heartbeat(sender=types_ns(name="apps.something.else"))
+    settings.HEARTBEATS = {"tests.test_observability.types_ns": "https://hb.example.test/x/"}
+    Job("tests.test_observability.types_ns", 600).run(lock=False)
+    Job("tests.test_observability._Ok", 600).run(lock=False)
     assert pinged == ["https://hb.example.test/x/"]
 
 
