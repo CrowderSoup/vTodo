@@ -264,7 +264,7 @@ if PGBOUNCER:
 # The web process (uvicorn, config/asgi.py) keeps a pool of connections.
 # Under ASGI Django can't keep a connection between requests: each request
 # runs on a thread of its own, so a persistent connection would be left open
-# on a thread that's gone. WEB_WORKERS (2) x DB_POOL_MAX (10) at most, all
+# on a thread that's gone. WEB_WORKERS (1) x DB_POOL_MAX (10) at most, all
 # PgBouncer clients. The Celery worker's role sets DB_POOL=False and keeps
 # one persistent connection per process instead (config/deploy.yml).
 DB_POOL = POSTGRES and env.bool("DB_POOL", default=True)

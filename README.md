@@ -65,7 +65,7 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `DEBUG` | Enable debug mode | `True` |
 | `DATABASE_URL` | Database URL. Unset uses SQLite at `db.sqlite3` | SQLite |
 | `CELERY_BROKER_URL` | Redis URL. Unset keeps the cache in memory and skips Redis. Set it for Google Calendar sync | |
-| `WEB_WORKERS` | uvicorn worker processes in the container | `2` |
+| `WEB_WORKERS` | uvicorn worker processes in the container | `1` |
 | `DB_POOL` | Postgres only: a connection pool per web process (`DB_POOL_MAX`, `DB_POOL_MIN`, `DB_POOL_TIMEOUT`, `DB_POOL_MAX_IDLE`). The Celery worker sets it `False` and keeps one connection per process (`CONN_MAX_AGE`) | `True` |
 | `VTODO_MCP_PUBLIC_URL` | The MCP endpoint's public URL. It's the OAuth audience of MCP tokens, and requests for its host go to the MCP server. Unset serves `/mcp` on any host | |
 | `VTODO_API_URL` | vtodo's own public URL: the MCP OAuth issuer is `<this>/o` | `http://localhost:8000` |
