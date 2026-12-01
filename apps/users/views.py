@@ -27,6 +27,7 @@ class SettingsGeneralView(LoginRequiredMixin, View):
         context = {
             "timezones": _available_timezones(),
             "signed_in_email": primary_email(request.user),
+            "devices": request.user.device_tokens.all(),
             "active_tab": "general",
         }
         context.update(settings_connection_context(request.user))
@@ -75,7 +76,7 @@ class TaskImportView(LoginRequiredMixin, View):
     two requests and the confirm step works it out again from scratch."""
 
     def get(self, request):
-        return redirect(reverse("users:settings"))
+        return redirect(reverse("users:settings-board"))
 
     def post(self, request):
         from apps.tasks import ical_import
@@ -93,16 +94,16 @@ class TaskImportView(LoginRequiredMixin, View):
             upload = request.FILES.get("file")
             if upload is None:
                 messages.error(request, "Choose an .ics file to import.")
-                return redirect(reverse("users:settings"))
+                return redirect(reverse("users:settings-board"))
             filename = upload.name
             if upload.size > ical_import.MAX_BYTES:
                 messages.error(request, "That file is too big. The limit is 2 MB.")
-                return redirect(reverse("users:settings"))
+                return redirect(reverse("users:settings-board"))
             try:
                 text = upload.read().decode("utf-8-sig")
             except UnicodeDecodeError:
                 messages.error(request, "That file isn't UTF-8 text, so it can't be an .ics file.")
-                return redirect(reverse("users:settings"))
+                return redirect(reverse("users:settings-board"))
 
         try:
             result = ical_import.import_ics(
@@ -115,7 +116,7 @@ class TaskImportView(LoginRequiredMixin, View):
             )
         except ical_import.IcsImportError as e:
             messages.error(request, str(e))
-            return redirect(reverse("users:settings"))
+            return redirect(reverse("users:settings-board"))
 
         if confirm:
             messages.success(request, f"Imported {filename or 'the file'}: {result.summary}.")
@@ -123,13 +124,13 @@ class TaskImportView(LoginRequiredMixin, View):
                 messages.warning(request, warning)
             if len(result.warnings) > 5:
                 messages.warning(request, f"…and {len(result.warnings) - 5} more warnings.")
-            return redirect(reverse("users:settings"))
+            return redirect(reverse("users:settings-board"))
 
         context = {
             "result": result,
             "ics": text,
             "filename": filename,
-            "active_tab": "general",
+            "active_tab": "board",
         }
         return render(request, "users/settings/import_preview.html", context)
 
