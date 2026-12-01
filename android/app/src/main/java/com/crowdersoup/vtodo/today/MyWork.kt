@@ -4,10 +4,10 @@ import java.time.LocalDate
 
 /**
  * My work, as the website draws it (apps/boards/views_my_work.py): your open
- * tasks by when. Overdue, Today, the next week, what's in progress without
- * a date that soon, and everything else (Later).
+ * tasks by when. Overdue, Today, what's in progress without a date that soon,
+ * the next week, and everything else (Later).
  */
-enum class MyWorkGroup { Overdue, Today, Upcoming, Doing, Later }
+enum class MyWorkGroup { Overdue, Today, Doing, Upcoming, Later }
 
 const val UPCOMING_DAYS = 7L
 private const val IN_PROGRESS = "in_progress"

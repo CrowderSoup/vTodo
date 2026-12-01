@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,7 +98,7 @@ private data class RowGroup(
     val label: String,
     val dot: Color?,
     val tasks: List<RowTask>,
-    // Later: a count until it's tapped open.
+    // My work groups fold away when tapped; Later starts closed.
     val collapsible: Boolean = false,
 )
 
@@ -128,16 +129,16 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     val labels = mapOf(
         MyWorkGroup.Overdue to stringResource(R.string.overdue),
         MyWorkGroup.Today to stringResource(R.string.today),
-        MyWorkGroup.Upcoming to stringResource(R.string.next_7_days),
         MyWorkGroup.Doing to stringResource(R.string.in_progress),
+        MyWorkGroup.Upcoming to stringResource(R.string.next_7_days),
         MyWorkGroup.Later to stringResource(R.string.later),
     )
     val colors = Vtodo.colors
     val dots = mapOf(
         MyWorkGroup.Overdue to MaterialTheme.colorScheme.error,
         MyWorkGroup.Today to colors.marigold,
-        MyWorkGroup.Upcoming to MaterialTheme.colorScheme.primary,
         MyWorkGroup.Doing to colors.copper,
+        MyWorkGroup.Upcoming to MaterialTheme.colorScheme.primary,
         MyWorkGroup.Later to colors.inkSubtle,
     )
     fun OpenTask.toRow() = RowTask(
@@ -154,7 +155,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                     label = labels.getValue(group),
                     dot = dots.getValue(group),
                     tasks = tasks.map { it.toRow() },
-                    collapsible = group == MyWorkGroup.Later,
+                    collapsible = true,
                 )
             }
             Section.Open -> openShown
@@ -170,8 +171,12 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
                 }
         }
     }
-    // Later starts closed, as on the website; Browse opens the project sheet.
-    var laterOpen by rememberSaveable { mutableStateOf(false) }
+    // Every My work group folds away: Later starts closed, as on the website.
+    var collapsed by rememberSaveable(
+        stateSaver = listSaver<Set<String>, String>(save = { it.toList() }, restore = { it.toSet() }),
+    ) {
+        mutableStateOf(setOf(MyWorkGroup.Later.name.lowercase()))
+    }
     var picking by rememberSaveable { mutableStateOf(false) }
     // Browse opens the same sheet as the title, but what you pick from it is
     // that list (all its open tasks), as on the website. Only a pick switches.
@@ -237,13 +242,16 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
             groups.forEach { group ->
                 item(key = group.key) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val open = !group.collapsible || laterOpen
+                        val open = !group.collapsible || group.key !in collapsed
                         SectionLabel(
                             group.label,
                             dot = group.dot,
                             count = group.tasks.size,
+                            expanded = if (group.collapsible) open else null,
                             modifier = if (group.collapsible) {
-                                Modifier.clip(RoundedCornerShape(10.dp)).clickable { laterOpen = !laterOpen }
+                                Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                    collapsed = if (open) collapsed + group.key else collapsed - group.key
+                                }
                             } else {
                                 Modifier
                             },

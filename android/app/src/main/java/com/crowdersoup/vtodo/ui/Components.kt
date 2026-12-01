@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -87,12 +88,28 @@ fun CheckRing(onClick: () -> Unit, enabled: Boolean, description: String) {
 
 /** A small uppercase label over a card, like vJournal's section labels. */
 @Composable
-fun SectionLabel(text: String, modifier: Modifier = Modifier, dot: Color? = null, count: Int? = null) {
+fun SectionLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+    dot: Color? = null,
+    count: Int? = null,
+    expanded: Boolean? = null,
+) {
     Row(
         modifier = modifier.padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (expanded != null) {
+            Icon(
+                imageVector = VIcons.ChevronDown,
+                contentDescription = null,
+                tint = Vtodo.colors.inkSubtle,
+                modifier = Modifier
+                    .size(14.dp)
+                    .rotate(if (expanded) 0f else -90f),
+            )
+        }
         if (dot != null) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
         }

@@ -55,10 +55,10 @@ def _due_key(task):
 
 
 def group_my_work(tasks, today):
-    """Overdue, Today, the next week, what's in progress without a date
-    soon, and everything else (Later)."""
+    """Overdue, Today, what's in progress without a date soon, the next week,
+    and everything else (Later)."""
     soon = today + timedelta(days=UPCOMING_DAYS)
-    groups = {key: [] for key in ("overdue", "today", "upcoming", "doing", "later")}
+    groups = {key: [] for key in ("overdue", "today", "doing", "upcoming", "later")}
     for task in tasks:
         due = task.due_date
         if due is not None and due < today:
@@ -78,8 +78,8 @@ def group_my_work(tasks, today):
     labels = {
         "overdue": "Overdue",
         "today": "Today",
-        "upcoming": "Next 7 days",
         "doing": "In progress",
+        "upcoming": "Next 7 days",
         "later": "Later",
     }
     return [

@@ -73,10 +73,33 @@ def test_my_work_is_grouped_by_when(setup):
     assert [(g["label"], [t.title for t in g["tasks"]]) for g in groups] == [
         ("Overdue", ["Late"]),
         ("Today", ["Now"]),
-        ("Next 7 days", ["Soon"]),
         ("In progress", ["Doing"]),
+        ("Next 7 days", ["Soon"]),
         ("Later", ["Far off", "Someday"]),
     ]
+
+
+@pytest.mark.django_db
+def test_my_work_sections_order_and_collapsible_markup(client, setup):
+    avery, today = setup["avery"], timezone.localdate()
+    personal = setup["personal"]
+
+    Task.objects.create(user=avery, workspace=personal, title="Late", due_date=today - timedelta(days=1))
+    Task.objects.create(user=avery, workspace=personal, title="Now", due_date=today)
+    Task.objects.create(user=avery, workspace=personal, title="Doing", status="in_progress")
+    Task.objects.create(user=avery, workspace=personal, title="Soon", due_date=today + timedelta(days=3))
+    Task.objects.create(user=avery, workspace=personal, title="Someday")
+    _login(client, avery, personal)
+
+    page = client.get(reverse("my_work:home")).content.decode()
+    positions = [
+        page.index('class="list-group my-work-overdue" open data-my-work-group="overdue"'),
+        page.index('class="list-group my-work-today" open data-my-work-group="today"'),
+        page.index('class="list-group my-work-doing" open data-my-work-group="doing"'),
+        page.index('class="list-group my-work-upcoming" open data-my-work-group="upcoming"'),
+        page.index('data-lazy-group="later"'),
+    ]
+    assert positions == sorted(positions)
 
 
 @pytest.mark.django_db

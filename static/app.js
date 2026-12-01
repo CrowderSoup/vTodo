@@ -795,36 +795,75 @@
     }
   }, true);
 
-  // A change made in the task panel redraws the page's list. A lazy group
-  // that was open opens again (and fetches again: its count may have changed).
-  var openLazyGroups = [];
-  function rememberLazyGroups(event) {
+  // A change made in the task panel or a checkbox redraws the page's list. A
+  // lazy group that was open opens again (and fetches again: its count may
+  // have changed), and any My work group that was collapsed stays collapsed.
+  var pendingGroupStates = new Map();
+  function rememberGroupStates(event) {
     var target = event.detail.target;
     if (!target || !target.querySelectorAll) {
       return;
     }
-    openLazyGroups = Array.from(target.querySelectorAll("details[data-lazy-group][open]")).map(function (group) {
+    var openLazy = Array.from(target.querySelectorAll("details[data-lazy-group][open]")).map(function (group) {
       return group.dataset.lazyGroup;
     });
-  }
-  function reopenLazyGroups(event) {
-    var target = event.detail.target;
-    if (!target || !target.querySelectorAll || !openLazyGroups.length) {
+    var closedGroups = Array.from(target.querySelectorAll("details[data-my-work-group]:not([open])")).map(function (group) {
+      return group.dataset.myWorkGroup;
+    });
+    if (!openLazy.length && !closedGroups.length) {
       return;
     }
-    openLazyGroups.forEach(function (key) {
+    // Close collapsed My work groups on the incoming OOB fragment before
+    // insertion so they never flash open.
+    var fragment = event.detail.fragment;
+    if (fragment && fragment.querySelectorAll) {
+      closedGroups.forEach(function (key) {
+        var group = fragment.querySelector('details[data-my-work-group="' + key + '"]');
+        if (group) {
+          group.open = false;
+        }
+      });
+    }
+    pendingGroupStates.set(target, { openLazy: openLazy, closedGroups: closedGroups });
+  }
+  function applyGroupState(target) {
+    if (!target || !pendingGroupStates.has(target)) {
+      return;
+    }
+    var state = pendingGroupStates.get(target);
+    pendingGroupStates.delete(target);
+    state.openLazy.forEach(function (key) {
       var group = target.querySelector('details[data-lazy-group="' + key + '"]');
       if (group) {
         group.open = true;
         loadLazyGroup(group);
       }
     });
-    openLazyGroups = [];
+    state.closedGroups.forEach(function (key) {
+      var group = target.querySelector('details[data-my-work-group="' + key + '"]');
+      if (group) {
+        group.open = false;
+      }
+    });
   }
-  document.addEventListener("htmx:beforeSwap", rememberLazyGroups);
-  document.addEventListener("htmx:oobBeforeSwap", rememberLazyGroups);
-  document.addEventListener("htmx:afterSwap", reopenLazyGroups);
-  document.addEventListener("htmx:oobAfterSwap", reopenLazyGroups);
+  function restoreGroupStates(event) {
+    if (!pendingGroupStates.size) {
+      return;
+    }
+    if (event.type === "htmx:afterRequest") {
+      // If the main swap target was detached by an OOB innerHTML swap (e.g.
+      // ticking off a My work row), oobAfterSwap never bubbled to document;
+      // afterRequest fires on a live ancestor once all swaps are done.
+      Array.from(pendingGroupStates.keys()).forEach(applyGroupState);
+      return;
+    }
+    applyGroupState(event.detail.target);
+  }
+  document.addEventListener("htmx:beforeSwap", rememberGroupStates);
+  document.addEventListener("htmx:oobBeforeSwap", rememberGroupStates);
+  document.addEventListener("htmx:afterSwap", restoreGroupStates);
+  document.addEventListener("htmx:oobAfterSwap", restoreGroupStates);
+  document.addEventListener("htmx:afterRequest", restoreGroupStates);
 
   // The sidebar's workspace groups remember being collapsed, per browser.
   var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
