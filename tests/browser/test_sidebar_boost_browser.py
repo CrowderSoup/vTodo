@@ -71,3 +71,36 @@ def test_dragging_a_card_after_a_boosted_click_still_moves_it(page, login, user)
     expect(page.locator(f"#lane-status-{in_progress.pk}")).to_contain_text("Release notes")
     # The drop's request aims at body with swap "none": the page stays the Board.
     expect(page.locator("body")).to_have_class(re.compile(r"\bpage-board\b"))
+
+
+def test_a_sidebar_click_reloads_when_head_assets_changed_after_a_deploy(page, login, user):
+    _start(page, login, user, "my_work:home")
+
+    # Simulate a deploy that shipped a newly hashed app.css while this tab was open.
+    def serve_new_asset_hash(route):
+        response = route.fetch()
+        body = response.text().replace("app.css", "app.deadbeef1234.css")
+        route.fulfill(response=response, body=body)
+
+    page.route("**/calendar/**", serve_new_asset_hash, times=1)
+    page.locator("#sidebar").get_by_role("link", name="Calendar").click()
+
+    expect(page).to_have_url(re.compile(r"/calendar/"))
+    expect(page.locator("body")).to_have_class(re.compile(r"\bpage-calendar\b"))
+    # The full reload cleared the marker that a boosted swap would have kept.
+    assert page.evaluate("() => window.stillHere === undefined")
+
+
+def test_loading_the_lazy_editor_does_not_force_a_reload_on_the_next_click(page, login, user):
+    _start(page, login, user, "list:list")
+
+    # Opening the task panel injects vsuite-editor.js into document.head.
+    page.get_by_role("button", name="Release notes", exact=True).click()
+    expect(page.locator("#task-panel")).to_have_class(re.compile(r"\bopen\b"))
+    page.wait_for_function("() => !!document.head.querySelector('script[src*=\"vsuite-editor\"]')")
+
+    page.locator("#sidebar").get_by_role("link", name="Calendar").click()
+
+    expect(page).to_have_url(re.compile(r"/calendar/"))
+    expect(page.locator("body")).to_have_class(re.compile(r"\bpage-calendar\b"))
+    assert page.evaluate("() => window.stillHere === true")
