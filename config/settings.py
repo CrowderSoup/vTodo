@@ -360,6 +360,15 @@ HEARTBEATS = {
 # attachments off.
 VUPLOAD_URL = env("VUPLOAD_URL", default="")
 
+# Android App Links: /.well-known/assetlinks.json (config/app_links.py) lets
+# the Android app open vTodo links instead of the browser. SHA-256 fingerprints
+# of the certificates that sign the app, comma-separated, colon form
+# ("AB:CD:..."), from `keytool -list -v -keystore vtodo-release.jks`. Never the
+# committed debug key's: its password is public. Empty serves a 404, so links
+# stay in the browser.
+ANDROID_APP_PACKAGE = "com.crowdersoup.vtodo"
+ANDROID_APP_LINK_FINGERPRINTS = env.list("ANDROID_APP_LINK_FINGERPRINTS", default=[])
+
 # The vSuite app switcher by the logo: vTodo's siblings, by their address.
 # Empty leaves an app out of the menu.
 VJOURNAL_URL = env("VJOURNAL_URL", default="https://vjournal.crowdersoup.com/").rstrip("/") + "/"

@@ -7,7 +7,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.crowdersoup.vtodo.MainActivity
 import com.crowdersoup.vtodo.VtodoApp
+import com.crowdersoup.vtodo.data.AppLink
 import com.crowdersoup.vtodo.data.AttachmentDto
+import com.crowdersoup.vtodo.data.parseAppLink
 import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
 import com.crowdersoup.vtodo.today.FieldRecord
@@ -352,6 +354,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openFromIntent(intent: Intent?) {
         launchIntentConsumed = true
+        if (intent?.action == Intent.ACTION_VIEW) {
+            openLink(intent)
+            return
+        }
         if (intent?.action != MainActivity.ACTION_OPEN) return
         if (!intent.hasExtra(MainActivity.EXTRA_TASK_ID)) {
             showList()
@@ -360,6 +366,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val id = intent.getLongExtra(MainActivity.EXTRA_TASK_ID, -1L)
         intent.removeExtra(MainActivity.EXTRA_TASK_ID)
         if (id > 0) showTask(id)
+    }
+
+    /** A https link to the website (App Links), from a browser, vJournal or a chat. */
+    private fun openLink(intent: Intent) {
+        val link = intent.dataString
+        // Process death delivers the same intent again. Drop the link so it
+        // doesn't reopen the task over whatever the person had open.
+        intent.data = null
+        when (val target = parseAppLink(link, graph.sessionStore.current()?.baseUrl)) {
+            is AppLink.Task -> showTask(target.id)
+            AppLink.Home -> showList()
+        }
     }
 
     fun showTask(id: Long) {

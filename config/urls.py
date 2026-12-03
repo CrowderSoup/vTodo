@@ -6,9 +6,11 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, Spec
 from oauth2_provider.urls import metadata_urlpatterns as oauth2_metadata_urlpatterns
 
 from apps.users.views import HomeView
+from config import app_links
 
 urlpatterns = [
     path("up/", lambda request: HttpResponse("OK")),
+    path(".well-known/assetlinks.json", app_links.assetlinks, name="assetlinks"),
     path("", RedirectView.as_view(url="/login/", permanent=False)),
     path("login/", include("apps.accounts.urls", namespace="accounts")),
     path("home/", HomeView.as_view(), name="home"),

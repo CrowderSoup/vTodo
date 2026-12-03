@@ -193,6 +193,25 @@ adb install -r vtodo.apk
 
 A phone that has the old debug-signed build has to uninstall it first, because the signature changed. The phone only holds a copy of the website's data, so sign in again afterwards.
 
+### Links open the app (App Links)
+
+A `https://vtodo.crowdersoup.com` link to My work, the board, the list, the calendar, a project or a workspace opens the app instead of the browser, and a link with `?task=<id>` opens that task. Sign-in, OAuth (`/o/`), the API and Settings stay in the browser. A task opens only when the phone is signed in to the server the link points at, and only if it's synced to the phone (open tasks); otherwise the app opens on its task list.
+
+Android checks this when the app is installed, against `/.well-known/assetlinks.json` (`config/app_links.py`). Set `ANDROID_APP_LINK_FINGERPRINTS` to the SHA-256 fingerprint of the release key, comma-separated if there's more than one:
+
+```bash
+keytool -list -v -keystore vtodo-release.jks -alias vtodo | grep SHA256
+```
+
+Never add the committed debug key's fingerprint. Unset, the file is a 404 and links stay in the browser. To check a phone, reinstall the release APK, then:
+
+```bash
+adb shell pm get-app-links com.crowdersoup.vtodo     # vtodo.crowdersoup.com: verified
+adb shell pm verify-app-links --re-verify com.crowdersoup.vtodo   # after changing the fingerprint
+```
+
+The host is in `AndroidManifest.xml`. A self-hosted server on another host needs its own build with that host, so its links stay in the browser.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
