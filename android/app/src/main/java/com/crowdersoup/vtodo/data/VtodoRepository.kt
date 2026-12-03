@@ -35,6 +35,8 @@ data class TaskWrite(
     val customFields: Map<String, String> = emptyMap(),
     // Why, for the fields that ask (Waiting on).
     val fieldReasons: Map<String, String> = emptyMap(),
+    // Null: nobody.
+    val assigneeId: Long? = null,
 )
 
 data class TaskLists(
@@ -59,13 +61,17 @@ class VtodoRepository(
     private val mutex = Mutex()
 
     fun observeLists(): Flow<TaskLists> {
+        val places = combine(
+            database.workspaceDao().observe(),
+            database.projectDao().observe(),
+            database.assigneeDao().observe(),
+        ) { workspaces, projects, assignees -> Triple(workspaces, projects, assignees) }
         return combine(
             database.taskDao().observe(),
             database.statusDao().observe(),
-            database.workspaceDao().observe(),
-            database.projectDao().observe(),
+            places,
             database.fieldDao().observe(),
-        ) { tasks, statuses, workspaces, projects, fields ->
+        ) { tasks, statuses, (workspaces, projects, assignees), fields ->
             val projectsById = projects.associateBy { it.id }
             val fieldRecords = fields.map { it.toRecord() }
             val fieldsByWorkspace = fieldRecords.groupBy { it.workspaceId }
@@ -75,7 +81,7 @@ class VtodoRepository(
                 today = TodayTasks.select(records, statusRecords, LocalDate.now()),
                 open = OpenTasks.select(records, statusRecords),
                 statuses = statusRecords.sortedBy { it.sortOrder },
-                workspaces = workspaceRecords(workspaces, projects),
+                workspaces = workspaceRecords(workspaces, projects, assignees),
                 fields = fieldRecords,
             )
         }
@@ -327,6 +333,7 @@ class VtodoRepository(
             database.workspaceDao().clear()
             database.projectDao().clear()
             database.fieldDao().clear()
+            database.assigneeDao().clear()
         }
     }
 
@@ -344,6 +351,7 @@ class VtodoRepository(
             recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom),
             customFields = customFields,
             fieldReasons = fieldReasons,
+            assignee = assigneeId,
         )
     }
 
@@ -389,11 +397,14 @@ class VtodoRepository(
         val workspaces = api.fetchWorkspaces(session)
         val projects = ArrayList<ProjectEntity>()
         val fields = ArrayList<FieldEntity>()
+        val assignees = ArrayList<AssigneeEntity>()
         for (workspace in workspaces) {
             // Every workspace's projects, for the picker, even with no tasks of ours.
             projects += api.fetchProjects(session, workspace.id).map { it.toEntity(workspace.id) }
             // And its fields, for a new task filed there.
             fields += api.fetchFields(session, workspace.id).map { it.toEntity(workspace.id) }
+            // And who its tasks can be assigned to.
+            assignees += api.fetchAssignees(session, workspace.id).mapIndexed { i, a -> a.toEntity(workspace.id, i) }
             val fetched = api.fetchTasks(session, workspace.id)
             // No open tasks there: its statuses would only clutter the phone.
             if (fetched.isEmpty() && !workspace.isPersonal) continue
@@ -406,11 +417,13 @@ class VtodoRepository(
             database.workspaceDao().clear()
             database.projectDao().clear()
             database.fieldDao().clear()
+            database.assigneeDao().clear()
             database.taskDao().insertAll(tasks)
             database.statusDao().insertAll(statuses)
             database.workspaceDao().insertAll(workspaces.mapIndexed { i, ws -> ws.toEntity(i) })
             database.projectDao().insertAll(projects)
             database.fieldDao().insertAll(fields)
+            database.assigneeDao().insertAll(assignees)
         }
     }
 

@@ -31,6 +31,7 @@ data class TaskRecord(
     // Yours by My work's rule; the others show only under "Everyone".
     val isMine: Boolean = true,
     val assigneeName: String = "",
+    val assigneeId: Long? = null,
     // Custom field values by name, and why for the fields that ask.
     val customFields: Map<String, String> = emptyMap(),
     val fieldReasons: Map<String, String> = emptyMap(),
@@ -68,6 +69,7 @@ data class OpenTask(
     val projectColor: String = "",
     override val isMine: Boolean = true,
     val assigneeName: String = "",
+    val assigneeId: Long? = null,
     override val fields: List<FieldValue> = emptyList(),
     val customFields: Map<String, String> = emptyMap(),
     val fieldReasons: Map<String, String> = emptyMap(),
@@ -177,6 +179,7 @@ object OpenTasks {
             projectColor = task.projectColor,
             isMine = task.isMine,
             assigneeName = task.assigneeName,
+            assigneeId = task.assigneeId,
             fields = task.fields,
             customFields = task.customFields,
             fieldReasons = task.fieldReasons,

@@ -73,4 +73,17 @@ class TaskPayloadTest {
         assertEquals(setOf("recurrence_days"), json.keys)
         assertEquals(JsonNull, json["recurrence_days"])
     }
+
+    @Test
+    fun aNewTaskNamesItsAssigneeOnlyWhenThereIsOne() {
+        assertEquals(JsonPrimitive(4L), taskPayload(base.copy(assignee = 4), null)["assignee"])
+        assertTrue("assignee" !in taskPayload(base, null).keys)
+    }
+
+    @Test
+    fun editsSendTheAssigneeOnlyWhenItChanged() {
+        assertEquals(JsonPrimitive(9L), taskPayload(base.copy(assignee = 9), base.copy(assignee = 4))["assignee"])
+        assertEquals(JsonNull, taskPayload(base, base.copy(assignee = 4))["assignee"])
+        assertTrue("assignee" !in taskPayload(base.copy(assignee = 4, title = "New"), base.copy(assignee = 4)).keys)
+    }
 }

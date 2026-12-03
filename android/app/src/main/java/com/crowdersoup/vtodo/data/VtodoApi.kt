@@ -48,6 +48,8 @@ data class TaskDto(
     // made by you (or in a workspace that's only you). A server without the
     // field counts everything as yours.
     @SerialName("is_mine") val isMine: Boolean = true,
+    // Who it's assigned to (a person or an agent), or null.
+    val assignee: Long? = null,
     @SerialName("assignee_name") val assigneeName: String? = null,
     // The workspace's custom fields this task has set, by name: an option's
     // label, a person's name, a number or a date, as text.
@@ -69,6 +71,15 @@ data class FieldDto(
     val order: Int = 0,
 )
 
+/** Someone a task in a workspace can be assigned to: a member who can change its tasks, or their agent. */
+@Serializable
+data class AssigneeDto(
+    val id: Long,
+    val name: String = "",
+    // "person" or "agent".
+    val kind: String = "person",
+)
+
 @Serializable
 data class FieldOptionDto(val label: String, val color: String = "")
 
@@ -86,6 +97,8 @@ data class TaskBody(
     val customFields: Map<String, String> = emptyMap(),
     // Why, for fields that ask (sent with the value they explain).
     val fieldReasons: Map<String, String> = emptyMap(),
+    // Null: nobody.
+    val assignee: Long? = null,
 )
 
 /** What a task is part of, inside a workspace: Chores, Cars, a trip. */
@@ -191,6 +204,13 @@ class VtodoApi(
     suspend fun fetchFields(session: Session, workspaceId: Long?): List<FieldDto> =
         try {
             fetchList(session, "/api/v1/fields/", workspaceId)
+        } catch (e: VtodoApiException) {
+            if (e.httpCode == 404) emptyList() else throw e
+        }
+
+    suspend fun fetchAssignees(session: Session, workspaceId: Long?): List<AssigneeDto> =
+        try {
+            fetchList(session, "/api/v1/assignees/", workspaceId)
         } catch (e: VtodoApiException) {
             if (e.httpCode == 404) emptyList() else throw e
         }
@@ -441,6 +461,11 @@ internal fun taskPayload(after: TaskBody, before: TaskBody?) = buildJsonObject {
     }
     if (changed { it.recurrenceFrom }) put("recurrence_from", after.recurrenceFrom)
     if (before == null && after.project != null) put("project", after.project)
+    if (before == null) {
+        if (after.assignee != null) put("assignee", after.assignee)
+    } else if (before.assignee != after.assignee) {
+        put("assignee", after.assignee?.let { JsonPrimitive(it) } ?: JsonNull)
+    }
     // Only the fields that changed: one set on the website meanwhile stays.
     val oldFields = before?.customFields.orEmpty()
     val fieldChanges = (oldFields.keys + after.customFields.keys).filter { name ->
