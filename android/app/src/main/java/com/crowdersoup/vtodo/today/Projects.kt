@@ -20,7 +20,11 @@ data class WorkspaceRecord(
     val canWrite: Boolean,
     // Not archived, by name.
     val projects: List<ProjectRecord> = emptyList(),
-) {
+    // Who its tasks can be assigned to: members who can change them, then agents.
+    val assignees: List<AssigneeRecord> = emptyList(),
+)
+
+data class AssigneeRecord(val id: Long, val name: String, val isAgent: Boolean = false) {
     /** "Personal" is how the website names it too. */
     val label: String get() = name
 }

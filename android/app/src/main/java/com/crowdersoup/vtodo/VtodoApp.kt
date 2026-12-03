@@ -98,13 +98,25 @@ private val MIGRATION_7_8 = object : Migration(7, 8) {
     }
 }
 
+private val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        // Assigning from the phone. The next sync fills both in.
+        db.execSQL("ALTER TABLE tasks ADD COLUMN assigneeId INTEGER")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `assignees` (`workspaceId` INTEGER NOT NULL, `id` INTEGER NOT NULL, " +
+                "`name` TEXT NOT NULL, `kind` TEXT NOT NULL, `position` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`workspaceId`, `id`))",
+        )
+    }
+}
+
 class AppGraph(context: Application) {
     val sessionStore = SessionStore(context)
     val database: VtodoDatabase = Room.databaseBuilder(
         context,
         VtodoDatabase::class.java,
         "vtodo.db",
-    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
+    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
     val repository = VtodoRepository(
         database,
         VtodoApi(),

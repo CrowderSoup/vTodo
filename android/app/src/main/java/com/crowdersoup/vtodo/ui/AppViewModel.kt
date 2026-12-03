@@ -16,6 +16,7 @@ import com.crowdersoup.vtodo.today.FieldRecord
 import com.crowdersoup.vtodo.today.fieldsFor
 import com.crowdersoup.vtodo.today.missingReason
 import com.crowdersoup.vtodo.today.reasonsToSend
+import com.crowdersoup.vtodo.today.AssigneeRecord
 import com.crowdersoup.vtodo.today.ChipFilter
 import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.ListQuery
@@ -73,6 +74,9 @@ data class TaskDraft(
     val fieldReasons: Map<String, String> = emptyMap(),
     // The reasons the task has now.
     val currentReasons: Map<String, String> = emptyMap(),
+    // Null: nobody. The name is for showing someone the phone has no list for.
+    val assigneeId: Long? = null,
+    val assigneeName: String = "",
     // The task as the phone last saw it when this draft was opened. Saving
     // sends only what differs from it.
     val baseline: TaskWrite,
@@ -90,6 +94,8 @@ data class NewTaskDraft(
     val destination: Destination = Destination(0),
     val customFields: Map<String, String> = emptyMap(),
     val fieldReasons: Map<String, String> = emptyMap(),
+    // Null: nobody, which the website counts as yours since you made it.
+    val assigneeId: Long? = null,
 )
 
 /** The open task's files, loaded from the server when the task opens. */
@@ -129,6 +135,12 @@ data class AppUiState(
     fun fieldsIn(workspaceId: Long): List<FieldRecord> {
         val id = if (workspaceId > 0) workspaceId else workspaces.firstOrNull { it.personal }?.id ?: 0L
         return fieldsFor(fields, id)
+    }
+
+    /** Who a workspace's tasks can be assigned to; 0 is the personal workspace. */
+    fun assigneesIn(workspaceId: Long): List<AssigneeRecord> {
+        val workspace = if (workspaceId > 0) workspaces.firstOrNull { it.id == workspaceId } else workspaces.firstOrNull { it.personal }
+        return workspace?.assignees.orEmpty()
     }
 }
 
@@ -453,6 +465,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Assigns the task being written to someone, or to nobody (null). */
+    fun setAssignee(id: Long?) {
+        if (screen.value == Screen.NewTask) {
+            newTask.value = newTask.value.copy(assigneeId = id)
+        } else {
+            draft.value = draft.value?.let { current ->
+                val name = state.value.assigneesIn(current.workspaceId).firstOrNull { it.id == id }?.name.orEmpty()
+                current.copy(assigneeId = id, assigneeName = name)
+            }
+        }
+    }
+
     /** Why, for a field that asks (Waiting on). Clearing the field, it's the answer. */
     fun setFieldReason(name: String, text: String) {
         if (screen.value == Screen.NewTask) {
@@ -480,7 +504,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             saving.value = true
             message.value = null
             val result = graph.repository.createTask(
-                draft.toWrite(schedule, state.value.fieldsIn(draft.destination.workspaceId)),
+                draft.toWrite(
+                    schedule,
+                    state.value.fieldsIn(draft.destination.workspaceId),
+                    state.value.assigneesIn(draft.destination.workspaceId),
+                ),
             )
             result.onSuccess {
                 refreshTodayWidget(getApplication())
@@ -666,6 +694,8 @@ private fun OpenTask.toDraft() = TaskDraft(
     projectId = projectId,
     customFields = customFields,
     currentReasons = fieldReasons,
+    assigneeId = assigneeId,
+    assigneeName = assigneeName,
     baseline = TaskWrite(
         title = title,
         notes = notes,
@@ -675,6 +705,7 @@ private fun OpenTask.toDraft() = TaskDraft(
         recurrenceDays = recurrenceDays,
         recurrenceFrom = normalizeRecurrenceFrom(recurrenceFrom),
         customFields = customFields,
+        assigneeId = assigneeId,
     ),
 )
 
@@ -698,7 +729,7 @@ private fun nextDueTime(
     }
 }
 
-private fun NewTaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) = TaskWrite(
+private fun NewTaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>, assignees: List<AssigneeRecord>) = TaskWrite(
     title = title,
     notes = notes,
     dueDate = schedule.dueDate,
@@ -710,6 +741,8 @@ private fun NewTaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) 
     // Only this workspace's fields: the project picker may have moved it.
     customFields = customFields.filterKeys { name -> fields.any { it.name == name } },
     fieldReasons = reasonsToSend(fields, emptyMap(), customFields, fieldReasons),
+    // Only someone who can be assigned there: the project picker may have moved it.
+    assigneeId = assigneeId?.takeIf { id -> assignees.any { it.id == id } },
 )
 
 private fun TaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) = TaskWrite(
@@ -722,4 +755,5 @@ private fun TaskDraft.toWrite(schedule: Schedule, fields: List<FieldRecord>) = T
     recurrenceFrom = schedule.recurrenceFrom,
     customFields = customFields,
     fieldReasons = reasonsToSend(fields, baseline.customFields, customFields, fieldReasons, currentReasons),
+    assigneeId = assigneeId,
 )

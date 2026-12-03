@@ -8,6 +8,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import com.crowdersoup.vtodo.today.AssigneeRecord
 import com.crowdersoup.vtodo.today.FieldOption
 import com.crowdersoup.vtodo.today.FieldRecord
 import com.crowdersoup.vtodo.today.ProjectRecord
@@ -48,6 +49,7 @@ data class TaskEntity(
     // Shown under "Mine"; the rest only under "Everyone".
     val isMine: Boolean = true,
     val assigneeName: String? = null,
+    val assigneeId: Long? = null,
     // JSON objects: {field name: value} and {field name: why}.
     val customFields: String = "{}",
     val fieldReasons: String = "{}",
@@ -64,6 +66,17 @@ data class FieldEntity(
     val options: String,
     val askReason: Boolean,
     val sortOrder: Int,
+)
+
+/** Who a workspace's tasks can be assigned to, in the server's order. */
+@Entity(tableName = "assignees", primaryKeys = ["workspaceId", "id"])
+data class AssigneeEntity(
+    val workspaceId: Long,
+    val id: Long,
+    val name: String,
+    // "person" or "agent".
+    val kind: String,
+    val position: Int,
 )
 
 /** Every workspace this user is in, so the project picker can list them. */
@@ -119,6 +132,7 @@ fun TaskDto.toEntity(workspace: WorkspaceDto) = TaskEntity(
     projectId = project,
     isMine = isMine,
     assigneeName = assigneeName,
+    assigneeId = assignee,
     customFields = mapToJson(customFields.mapNotNull { (name, value) -> fieldText(value)?.let { name to it } }.toMap()),
     fieldReasons = mapToJson(fieldReasons.filterValues { it.isNotBlank() }),
 )
@@ -168,8 +182,13 @@ fun ProjectEntity.toRecord() = ProjectRecord(
 )
 
 /** Workspaces in order, each with its projects that aren't archived, by name. */
-fun workspaceRecords(workspaces: List<WorkspaceEntity>, projects: List<ProjectEntity>): List<WorkspaceRecord> {
+fun workspaceRecords(
+    workspaces: List<WorkspaceEntity>,
+    projects: List<ProjectEntity>,
+    assignees: List<AssigneeEntity> = emptyList(),
+): List<WorkspaceRecord> {
     val byWorkspace = projects.filter { !it.isArchived }.groupBy { it.workspaceId }
+    val people = assignees.groupBy { it.workspaceId }
     return workspaces.sortedBy { it.position }.map { ws ->
         WorkspaceRecord(
             id = ws.id,
@@ -179,9 +198,20 @@ fun workspaceRecords(workspaces: List<WorkspaceEntity>, projects: List<ProjectEn
             projects = byWorkspace[ws.id].orEmpty()
                 .sortedBy { it.name.lowercase() }
                 .map { it.toRecord() },
+            assignees = people[ws.id].orEmpty()
+                .sortedBy { it.position }
+                .map { AssigneeRecord(it.id, it.name, isAgent = it.kind == "agent") },
         )
     }
 }
+
+fun AssigneeDto.toEntity(workspaceId: Long, position: Int) = AssigneeEntity(
+    workspaceId = workspaceId,
+    id = id,
+    name = name,
+    kind = kind,
+    position = position,
+)
 
 /**
  * [projects] by id, to name each task's project; [fields] by workspace id, to
@@ -210,6 +240,7 @@ fun TaskEntity.toRecord(
     projectColor = projectId?.let { projects[it]?.color }.orEmpty(),
     isMine = isMine,
     assigneeName = assigneeName.orEmpty(),
+    assigneeId = assigneeId,
     customFields = mapFromJson(customFields),
     fieldReasons = mapFromJson(fieldReasons),
     fields = fieldValues(mapFromJson(customFields), mapFromJson(fieldReasons), fields[workspaceId].orEmpty()),
@@ -304,6 +335,18 @@ interface FieldDao {
 }
 
 @Dao
+interface AssigneeDao {
+    @Query("SELECT * FROM assignees")
+    fun observe(): Flow<List<AssigneeEntity>>
+
+    @Query("DELETE FROM assignees")
+    suspend fun clear()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(assignees: List<AssigneeEntity>)
+}
+
+@Dao
 interface ProjectDao {
     @Query("SELECT * FROM projects")
     fun observe(): Flow<List<ProjectEntity>>
@@ -347,8 +390,9 @@ internal fun optionsFromJson(raw: String): List<StoredOption> =
 @Database(
     entities = [
         TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class, FieldEntity::class,
+        AssigneeEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class VtodoDatabase : RoomDatabase() {
@@ -357,4 +401,5 @@ abstract class VtodoDatabase : RoomDatabase() {
     abstract fun workspaceDao(): WorkspaceDao
     abstract fun projectDao(): ProjectDao
     abstract fun fieldDao(): FieldDao
+    abstract fun assigneeDao(): AssigneeDao
 }

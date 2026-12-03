@@ -65,6 +65,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
+import com.crowdersoup.vtodo.today.AssigneeRecord
 import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_DUE_DATE
@@ -190,6 +191,15 @@ fun TaskEditorScreen(state: AppUiState, viewModel: AppViewModel) {
                 }
                 RowDivider()
             }
+            PropertyRow(VIcons.User, stringResource(R.string.assignee)) {
+                AssigneePicker(
+                    people = state.assigneesIn(if (creating) state.newTask.destination.workspaceId else draft?.workspaceId ?: 0L),
+                    selected = if (creating) state.newTask.assigneeId else draft?.assigneeId,
+                    selectedName = if (creating) "" else draft?.assigneeName.orEmpty(),
+                    onPick = viewModel::setAssignee,
+                )
+            }
+            RowDivider()
             PropertyRow(VIcons.Clock, stringResource(R.string.due_date)) {
                 DueValue(value = dueDate, onChange = { update(dueDate = it) })
             }
@@ -662,5 +672,46 @@ private fun ClearButton(description: String, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Icon(VIcons.Close, contentDescription = description, tint = Vtodo.colors.inkSubtle, modifier = Modifier.size(16.dp))
+    }
+}
+
+/** Unassigned, or one of the people (and agents) who can be given the workspace's tasks. */
+@Composable
+private fun AssigneePicker(
+    people: List<AssigneeRecord>,
+    selected: Long?,
+    selectedName: String,
+    onPick: (Long?) -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val label = when {
+        selected == null -> stringResource(R.string.unassigned)
+        else -> people.firstOrNull { it.id == selected }?.name ?: selectedName.ifBlank { stringResource(R.string.unassigned) }
+    }
+    Box {
+        Pill(
+            text = label,
+            tone = if (selected == null) ChipTone.Plain else ChipTone.Teal,
+            icon = VIcons.ChevronDown,
+            onClick = { open = true },
+        )
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.unassigned)) },
+                onClick = {
+                    open = false
+                    onPick(null)
+                },
+            )
+            people.forEach { person ->
+                DropdownMenuItem(
+                    text = { Text(if (person.isAgent) stringResource(R.string.assignee_agent, person.name) else person.name) },
+                    onClick = {
+                        open = false
+                        onPick(person.id)
+                    },
+                )
+            }
+        }
     }
 }

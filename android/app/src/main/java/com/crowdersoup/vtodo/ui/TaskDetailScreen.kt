@@ -108,6 +108,15 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
                 )
             }
             RowDivider()
+            PropertyRow(VIcons.User, stringResource(R.string.assignee)) {
+                Text(
+                    text = draft.assigneeName.takeIf { draft.assigneeId != null && it.isNotBlank() }
+                        ?: stringResource(R.string.unassigned),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (draft.assigneeId == null) Vtodo.colors.inkSubtle else MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            RowDivider()
             PropertyRow(VIcons.Clock, stringResource(R.string.due_date)) {
                 if (due != null) {
                     Pill(
