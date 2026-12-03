@@ -193,6 +193,14 @@ adb install -r vtodo.apk
 
 A phone that has the old debug-signed build has to uninstall it first, because the signature changed. The phone only holds a copy of the website's data, so sign in again afterwards.
 
+### Reminders at a task's due time
+
+When one of your open tasks has a due date and a due time, the phone notifies you at that time, by the phone's clock. Tap the notification to open the task. **Done** completes it the same way checking it off does, so a repeating task comes back with its next due date and its next reminder. If that fails (no connection, say), the notification comes back with the reason.
+
+The phone sets the alarms itself from the tasks it last synced (`notify/`). Nothing is pushed from the server, so a time added or changed on the website only counts once the phone syncs: when you open the app, or within about 30 minutes in the background. A reminder that came due in the last 30 minutes before a sync, or while the phone was off, shows right away, marked "Was due". Older ones are just overdue on Today. Alarms are set again after a reboot, an app update, and a clock or time zone change.
+
+Only tasks that are yours (My work) remind you. Android 13 and newer ask for permission to notify after the first sign-in; turn them on later under the phone's settings for vTodo. Exact timing uses `USE_EXACT_ALARM`, which is fine for an APK you install yourself but needs a policy review on Google Play.
+
 ### Links open the app (App Links)
 
 A `https://vtodo.crowdersoup.com` link to My work, the board, the list, the calendar, a project or a workspace opens the app instead of the browser, and a link with `?task=<id>` opens that task. Sign-in, OAuth (`/o/`), the API and Settings stay in the browser. A task opens only when the phone is signed in to the server the link points at, and only if it's synced to the phone (open tasks); otherwise the app opens on its task list.

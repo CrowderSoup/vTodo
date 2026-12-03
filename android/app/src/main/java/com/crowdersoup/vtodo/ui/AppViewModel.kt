@@ -31,7 +31,7 @@ import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import com.crowdersoup.vtodo.today.normalizeTags
 import com.crowdersoup.vtodo.today.parseDueInput
 import com.crowdersoup.vtodo.today.parseRecurrenceDays
-import com.crowdersoup.vtodo.widget.refreshTodayWidget
+import com.crowdersoup.vtodo.refreshOnPhone
 import com.crowdersoup.vtodo.work.SyncScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -235,7 +235,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun finishSignIn(result: Result<Unit>) {
         result.onSuccess {
             SyncScheduler.onSignedIn(getApplication())
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
         }.onFailure { error ->
             message.value = error.message
         }
@@ -248,7 +248,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message.value = null
             graph.repository.sync()
                 .onFailure { message.value = it.message }
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
             refreshing.value = false
         }
     }
@@ -347,6 +347,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             recurrenceFrom = recurrenceFrom?.let(::normalizeRecurrenceFrom) ?: current.recurrenceFrom,
             destination = destination ?: current.destination,
         )
+    }
+
+    /** Notifications were just allowed: show any reminder that came due while they weren't. */
+    fun remindersAllowed() {
+        viewModelScope.launch { refreshOnPhone(getApplication()) }
     }
 
     fun shouldApplyLaunchIntent(restoredInstance: Boolean): Boolean =
@@ -483,7 +488,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 draft.toWrite(schedule, state.value.fieldsIn(draft.destination.workspaceId)),
             )
             result.onSuccess {
-                refreshTodayWidget(getApplication())
+                refreshOnPhone(getApplication())
                 // Your personal Inbox goes without saying; anywhere else is worth a word.
                 val personal = state.value.workspaces.firstOrNull { it.personal }?.id
                 if (draft.destination.projectId != null || draft.destination.workspaceId != personal) {
@@ -520,7 +525,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             result.onSuccess {
-                refreshTodayWidget(getApplication())
+                refreshOnPhone(getApplication())
                 val fresh = graph.repository.findTask(current.id)
                 if (graph.sessionStore.current() != session) return@onSuccess
                 if (fresh == null) {
@@ -542,7 +547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message.value = null
             val result = graph.repository.deleteTask(current.id)
             result.onSuccess {
-                refreshTodayWidget(getApplication())
+                refreshOnPhone(getApplication())
                 showList()
             }.onFailure { message.value = it.message }
             saving.value = false
@@ -556,7 +561,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             busy.value = busy.value + current.id
             message.value = null
             val result = graph.repository.move(current.id, statusSlug)
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
             result.onSuccess {
                 draft.value = draft.value?.copy(statusSlug = statusSlug)
             }.onFailure { message.value = it.message ?: "Couldn't move that task." }
@@ -573,7 +578,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             busy.value = busy.value + current.id
             message.value = null
             val result = graph.repository.moveToProject(current.id, target)
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
             result.onSuccess {
                 notice.value = "Moved to ${placeName(target)}."
                 val fresh = graph.repository.findTask(current.id)
@@ -596,7 +601,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             busy.value = busy.value + taskId
             val result = graph.repository.complete(taskId)
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
             result.onFailure { message.value = it.message ?: "Couldn't complete that task." }
             busy.value = busy.value - taskId
         }
@@ -631,7 +636,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message.value = null
             draft.value = null
             screen.value = Screen.List
-            refreshTodayWidget(getApplication())
+            refreshOnPhone(getApplication())
         }
     }
 

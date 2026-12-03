@@ -9,7 +9,7 @@ import com.crowdersoup.vtodo.data.SessionStore
 import com.crowdersoup.vtodo.data.VtodoApi
 import com.crowdersoup.vtodo.data.VtodoDatabase
 import com.crowdersoup.vtodo.data.VtodoRepository
-import com.crowdersoup.vtodo.widget.refreshTodayWidget
+import com.crowdersoup.vtodo.notify.createReminderChannel
 import com.crowdersoup.vtodo.work.SyncScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -129,10 +129,11 @@ class VtodoApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Telemetry.start(this)
+        createReminderChannel(this)
         graph = AppGraph(this)
         if (graph.sessionStore.current() != null) {
             SyncScheduler.onSignedIn(this)
-            scope.launch { refreshTodayWidget(this@VtodoApp) }
+            scope.launch { refreshOnPhone(this@VtodoApp) }
         }
     }
 }

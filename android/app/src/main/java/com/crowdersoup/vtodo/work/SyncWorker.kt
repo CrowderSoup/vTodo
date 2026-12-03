@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.crowdersoup.vtodo.VtodoApp
-import com.crowdersoup.vtodo.widget.refreshTodayWidget
+import com.crowdersoup.vtodo.refreshOnPhone
 
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
@@ -13,11 +13,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             // Signed out, possibly by a 401 in the last run. Retrying would
             // only back off and try again forever.
             SyncScheduler.cancel(applicationContext)
-            refreshTodayWidget(applicationContext)
+            refreshOnPhone(applicationContext)
             return Result.success()
         }
         val outcome = graph.repository.sync()
-        refreshTodayWidget(applicationContext)
+        refreshOnPhone(applicationContext)
         return workerResult(outcome)
     }
 }
