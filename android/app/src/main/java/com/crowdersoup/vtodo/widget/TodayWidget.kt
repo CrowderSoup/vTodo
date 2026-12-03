@@ -41,6 +41,7 @@ import androidx.glance.text.TextStyle
 import com.crowdersoup.vtodo.MainActivity
 import com.crowdersoup.vtodo.R
 import com.crowdersoup.vtodo.VtodoApp
+import com.crowdersoup.vtodo.refreshOnPhone
 import com.crowdersoup.vtodo.brand.Brand
 import com.crowdersoup.vtodo.today.TodayTask
 import com.crowdersoup.vtodo.today.dueLabel
@@ -216,7 +217,7 @@ class CompleteTaskAction : ActionCallback {
         val taskId = parameters[TaskIdKey] ?: return
         val app = context.applicationContext as? VtodoApp ?: return
         app.graph.repository.complete(taskId)
-        refreshTodayWidget(context)
+        refreshOnPhone(context)
     }
 }
 

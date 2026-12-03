@@ -99,6 +99,13 @@ class VtodoRepository(
         return TodayTasks.select(mine, statuses, today)
     }
 
+    /** Every open task on the phone, for scheduling reminders. */
+    suspend fun openSnapshot(): List<OpenTask> {
+        val statuses = database.statusDao().all().map { it.toRecord() }
+        val projects = database.projectDao().all().associateBy { it.id }
+        return OpenTasks.select(database.taskDao().all().map { it.toRecord(projects) }, statuses)
+    }
+
     suspend fun findTask(id: Long): OpenTask? {
         val entity = database.taskDao().get(id) ?: return null
         if (entity.isArchived) return null
