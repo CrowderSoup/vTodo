@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,12 +31,6 @@ import com.crowdersoup.vtodo.ui.VtodoTheme
 class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
-    // Reminders only show once the person allows notifications (Android 13+).
-    private val askForNotifications =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) viewModel.remindersAllowed()
-        }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -47,8 +42,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             VtodoTheme {
                 val state by viewModel.state.collectAsStateWithLifecycle()
+                // Reminders only show once the person allows notifications (Android 13+).
+                val askForNotifications = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission(),
+                ) { granted -> if (granted) viewModel.remindersAllowed() }
                 LaunchedEffect(state.signedIn) {
-                    if (state.signedIn) maybeAskForNotifications()
+                    if (state.signedIn && shouldAskForNotifications()) {
+                        askForNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
                 // Back steps out of a task or editor instead of closing the app.
                 BackHandler(enabled = state.signedIn && state.screen != Screen.List) {
@@ -67,14 +68,14 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Asks once, after the first sign-in. Settings can turn them on later. */
-    private fun maybeAskForNotifications() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    private fun shouldAskForNotifications(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         val permission = Manifest.permission.POST_NOTIFICATIONS
-        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) return
+        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) return false
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)) return
+        if (prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)) return false
         prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, true).apply()
-        askForNotifications.launch(permission)
+        return true
     }
 
     override fun onNewIntent(intent: Intent) {
