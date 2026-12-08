@@ -150,4 +150,9 @@ def move_to_workspace(user, tasks, target, *, source, project=None):
                 activity.record(task, TaskActivity.UPDATED, actor=user, source=source, field="assignee",
                                 old=dropped_assignee.display_name or dropped_assignee.username, new="")
             moved.append(task)
+        if moved:
+            # A task only blocks tasks in its own workspace.
+            from apps.tasks.dependencies import drop_cross_workspace
+
+            drop_cross_workspace(moved, actor=user, source=source)
     return moved

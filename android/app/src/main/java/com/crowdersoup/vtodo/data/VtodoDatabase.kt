@@ -15,6 +15,7 @@ import com.crowdersoup.vtodo.today.ProjectRecord
 import com.crowdersoup.vtodo.today.fieldValues
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
 import com.crowdersoup.vtodo.today.StatusRecord
+import com.crowdersoup.vtodo.today.TaskLink
 import com.crowdersoup.vtodo.today.TaskRecord
 import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
@@ -53,6 +54,10 @@ data class TaskEntity(
     // JSON objects: {field name: value} and {field name: why}.
     val customFields: String = "{}",
     val fieldReasons: String = "{}",
+    // JSON lists of TaskLinkDto: what blocks this task, and what it blocks.
+    val blockedBy: String = "[]",
+    val blocks: String = "[]",
+    val isBlocked: Boolean = false,
 )
 
 /** A workspace's custom fields, so tasks show them and the editor offers them. */
@@ -135,6 +140,9 @@ fun TaskDto.toEntity(workspace: WorkspaceDto) = TaskEntity(
     assigneeId = assignee,
     customFields = mapToJson(customFields.mapNotNull { (name, value) -> fieldText(value)?.let { name to it } }.toMap()),
     fieldReasons = mapToJson(fieldReasons.filterValues { it.isNotBlank() }),
+    blockedBy = linksToJson(blockedBy),
+    blocks = linksToJson(blocks),
+    isBlocked = isBlocked,
 )
 
 fun FieldDto.toEntity(workspaceId: Long) = FieldEntity(
@@ -244,7 +252,12 @@ fun TaskEntity.toRecord(
     customFields = mapFromJson(customFields),
     fieldReasons = mapFromJson(fieldReasons),
     fields = fieldValues(mapFromJson(customFields), mapFromJson(fieldReasons), fields[workspaceId].orEmpty()),
+    blockedBy = linksFromJson(blockedBy).map { it.toLink() },
+    blocks = linksFromJson(blocks).map { it.toLink() },
+    isBlocked = isBlocked,
 )
+
+private fun TaskLinkDto.toLink() = TaskLink(id = id, title = title, status = status, isDone = isDone)
 
 fun StatusDto.toEntity(workspaceId: Long) = StatusEntity(
     slug = slug,
@@ -377,6 +390,13 @@ internal fun mapToJson(map: Map<String, String>): String = tagJson.encodeToStrin
 internal fun mapFromJson(raw: String): Map<String, String> =
     runCatching { tagJson.decodeFromString(stringMapSerializer, raw) }.getOrDefault(emptyMap())
 
+private val linkListSerializer = ListSerializer(TaskLinkDto.serializer())
+
+internal fun linksToJson(links: List<TaskLinkDto>): String = tagJson.encodeToString(linkListSerializer, links)
+
+internal fun linksFromJson(raw: String): List<TaskLinkDto> =
+    runCatching { tagJson.decodeFromString(linkListSerializer, raw) }.getOrDefault(emptyList())
+
 @Serializable
 internal data class StoredOption(val label: String, val color: String = "")
 
@@ -392,7 +412,7 @@ internal fun optionsFromJson(raw: String): List<StoredOption> =
         TaskEntity::class, StatusEntity::class, WorkspaceEntity::class, ProjectEntity::class, FieldEntity::class,
         AssigneeEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class VtodoDatabase : RoomDatabase() {

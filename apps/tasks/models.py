@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import models
-from django.db.models.functions import Lower
+from django.db.models.functions import Coalesce, Lower
 from django.utils.text import slugify
 
 # (name, slug, order, is_done) — the starter workflow given to every new personal
@@ -207,6 +207,26 @@ class TaskQuerySet(models.QuerySet):
     def open(self):
         return self.in_state(TaskState.OPEN)
 
+    def with_blockers(self):
+        """Annotate `open_blocker_count`: how many tasks still to do block
+        each one. A task with any is blocked (see apps/tasks/dependencies.py)."""
+        open_blockers = (
+            TaskDependency.objects.filter(
+                blocked_id=models.OuterRef("pk"),
+                blocker__is_archived=False,
+                blocker__completed_at__isnull=True,
+            )
+            .order_by()
+            .values("blocked_id")
+            .annotate(n=models.Count("pk"))
+            .values("n")
+        )
+        return self.annotate(
+            open_blocker_count=Coalesce(
+                models.Subquery(open_blockers, output_field=models.IntegerField()), 0
+            )
+        )
+
     def claimable(self, now=None):
         """Tasks nobody holds: never claimed, released, or lapsed."""
         from django.utils import timezone
@@ -400,6 +420,40 @@ class Task(models.Model):
         return {k: v for k, v in self.field_values.items() if k not in asking}
 
 
+class TaskDependency(models.Model):
+    """`blocker` has to be done before `blocked` can start: `blocker` blocks
+    `blocked`, and `blocked` is blocked by `blocker`.
+
+    Both tasks are in the same workspace, a task can't block itself, a pair
+    is linked once, and links never form a cycle. apps/tasks/dependencies.py
+    checks all of that and records the history; create links through it.
+    """
+
+    blocker = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="blocks_links")
+    blocked = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="blocked_by_links")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["blocker", "blocked"], name="taskdependency_unique_pair"),
+            models.CheckConstraint(
+                condition=~models.Q(blocker=models.F("blocked")),
+                name="taskdependency_not_self",
+            ),
+        ]
+
+    def __str__(self):
+        return f"#{self.blocker_id} blocks #{self.blocked_id}"
+
+
 class TaskComment(models.Model):
     task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="comments")
     # Null for comments written before authors were recorded.
@@ -478,6 +532,10 @@ class TaskActivity(models.Model):
     RELEASED = "released"
     ATTACHED = "attached"
     ATTACHMENT_DELETED = "attachment_deleted"
+    # field is "blocked_by" or "blocks"; the other task is new_value (linked)
+    # or old_value (unlinked), as "#id title".
+    LINKED = "linked"
+    UNLINKED = "unlinked"
     ACTION_CHOICES = [
         (CREATED, "Created"),
         (UPDATED, "Updated"),
@@ -491,6 +549,8 @@ class TaskActivity(models.Model):
         (RELEASED, "Released"),
         (ATTACHED, "Attached a file"),
         (ATTACHMENT_DELETED, "Deleted a file"),
+        (LINKED, "Linked a task"),
+        (UNLINKED, "Unlinked a task"),
     ]
 
     # Who created the row. The workspace owns it, so it outlives this person.

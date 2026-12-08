@@ -91,6 +91,8 @@ private data class RowTask(
     val isMine: Boolean,
     val assigneeName: String,
     val fields: List<FieldValue> = emptyList(),
+    // Waiting on a task that isn't done.
+    val isBlocked: Boolean = false,
 )
 
 private data class RowGroup(
@@ -144,7 +146,7 @@ fun TaskListScreen(state: AppUiState, viewModel: AppViewModel) {
     fun OpenTask.toRow() = RowTask(
         id, title, dueDate, dueTime, statusName, statusColor,
         tags, recurrenceDays, workspaceId, workspaceName,
-        projectId, projectName, projectColor, isMine, assigneeName, fields,
+        projectId, projectName, projectColor, isMine, assigneeName, fields, isBlocked,
     )
     val groups = remember(state.section, openShown, today, labels, dots) {
         when (state.section) {
@@ -588,6 +590,9 @@ private fun CheckRow(
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.inkSubtle,
                 )
+                if (task.isBlocked) {
+                    Pill(text = stringResource(R.string.blocked), small = true, tone = ChipTone.Danger, icon = VIcons.Blocked)
+                }
                 // Where it is: its project, or a shared workspace's Inbox
                 // (your own Inbox goes without saying). Tapping it shows that
                 // part of the list; there's no chip for the part you're in.

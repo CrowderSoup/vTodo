@@ -171,6 +171,15 @@ class VtodoClient:
     def delete_task(self, task_id: int) -> None:
         self._request("DELETE", f"/tasks/{task_id}/")
 
+    # ── Dependencies ───────────────────────────────────────────────────────
+    # direction is "blocked-by" (other blocks task) or "blocks" (task blocks other).
+
+    def add_dependency(self, task_id: int, direction: str, other_id: int) -> dict:
+        return self._request("POST", f"/tasks/{task_id}/{direction}/", json={"task": other_id}).json()
+
+    def remove_dependency(self, task_id: int, direction: str, other_id: int) -> dict:
+        return self._request("DELETE", f"/tasks/{task_id}/{direction}/{other_id}/").json()
+
     def claim_task(self, task_id: int, lease_seconds: int | None = None) -> dict:
         payload = {} if lease_seconds is None else {"lease_seconds": lease_seconds}
         return self._request("POST", f"/tasks/{task_id}/claim/", json=payload).json()

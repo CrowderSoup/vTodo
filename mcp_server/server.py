@@ -436,6 +436,12 @@ def list_tasks(
 def get_task(id: int, workspace: int | str | None = None, act_as: int | str | None = None) -> str:
     """Get a single task by its numeric ID.
 
+    blocked_by lists the tasks that have to be done first, blocks the tasks
+    waiting on this one ({id, title, status, is_done} each). is_blocked is
+    true while any task in blocked_by isn't done or archived. Change them
+    with update_task (add_blocked_by, remove_blocked_by, add_blocks,
+    remove_blocks).
+
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
     act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
@@ -460,6 +466,8 @@ def create_task(
     project: int | str | None = None,
     custom_fields: dict[str, Any] | None = None,
     field_reasons: dict[str, str] | None = None,
+    blocked_by: list[int] | None = None,
+    blocks: list[int] | None = None,
     workspace: int | str | None = None,
     act_as: int | str | None = None,
 ) -> str:
@@ -484,12 +492,17 @@ def create_task(
     assignee is a user id or name from list_assignees: a person, or an agent
     that will pick the task up by claiming it.
 
+    blocked_by are ids of tasks that have to be done before this one;
+    blocks are ids of tasks that wait on this one. They must be in the same
+    workspace, and links can't form a loop. If a link is refused the task is
+    still created, and the result is {"task": …, "errors": […]}.
+
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
     act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
     """
     try:
         client = _client(workspace, act_as)
-        return _ok(client.create_task(
+        task = client.create_task(
             title,
             notes=notes,
             status=status,
@@ -503,7 +516,10 @@ def create_task(
             project=None if project is None else _resolve_project(client, project),
             custom_fields=custom_fields,
             field_reasons=field_reasons,
-        ))
+        )
+        if not blocked_by and not blocks:
+            return _ok(task)
+        return _with_links(client, task["id"], add_blocked_by=blocked_by, add_blocks=blocks)
     except VtodoAPIError as e:
         return _err(e)
 
@@ -531,6 +547,10 @@ def update_task(
     project: int | str | None = None,
     custom_fields: dict[str, Any] | None = None,
     field_reasons: dict[str, str] | None = None,
+    add_blocked_by: list[int] | None = None,
+    remove_blocked_by: list[int] | None = None,
+    add_blocks: list[int] | None = None,
+    remove_blocks: list[int] | None = None,
     workspace: int | str | None = None,
     act_as: int | str | None = None,
 ) -> str:
@@ -563,6 +583,13 @@ def update_task(
     unarchive the task without deleting it. due_time format: HH:MM.
     recurrence_from is "completion" (default) or "due_date". assignee is a
     user id or name from list_assignees; clear_assignee=True unassigns.
+
+    Dependencies: add_blocked_by / remove_blocked_by are ids of tasks that
+    have to be done before this one; add_blocks / remove_blocks are ids of
+    tasks that wait on this one. Both tasks must be in the same workspace,
+    a pair is linked once, and links can't form a loop. If a link change is
+    refused, the rest still applies and the result is
+    {"task": …, "errors": […]}.
 
     workspace is a workspace id or name from list_workspaces. Leave it out for Personal.
     act_as is one of your agents (id or name from list_agents). Leave it out to act as yourself.
@@ -616,9 +643,45 @@ def update_task(
             fields["custom_fields"] = custom_fields
         if field_reasons:
             fields["field_reasons"] = field_reasons
-        return _ok(client.update_task(id, **fields))
+        linking = add_blocked_by or remove_blocked_by or add_blocks or remove_blocks
+        if fields or not linking:
+            task = client.update_task(id, **fields)
+            if not linking:
+                return _ok(task)
+        return _with_links(
+            client, id,
+            add_blocked_by=add_blocked_by, remove_blocked_by=remove_blocked_by,
+            add_blocks=add_blocks, remove_blocks=remove_blocks,
+        )
     except VtodoAPIError as e:
         return _err(e)
+
+
+def _with_links(
+    client: VtodoClient,
+    task_id: int,
+    add_blocked_by: list[int] | None = None,
+    remove_blocked_by: list[int] | None = None,
+    add_blocks: list[int] | None = None,
+    remove_blocks: list[int] | None = None,
+) -> str:
+    """Apply dependency changes one by one, then return the task. A refused
+    change doesn't stop the others; its error comes back next to the task."""
+    errors = []
+    steps = [
+        (client.remove_dependency, "blocked-by", remove_blocked_by, "remove blocked by"),
+        (client.remove_dependency, "blocks", remove_blocks, "remove blocks"),
+        (client.add_dependency, "blocked-by", add_blocked_by, "blocked by"),
+        (client.add_dependency, "blocks", add_blocks, "blocks"),
+    ]
+    for call, direction, ids, what in steps:
+        for other in ids or []:
+            try:
+                call(task_id, direction, other)
+            except VtodoAPIError as e:
+                errors.append(f"{what} #{other}: {_err(e)}")
+    task = client.get_task(task_id)
+    return _ok({"task": task, "errors": errors} if errors else task)
 
 
 @_tool()

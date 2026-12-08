@@ -42,6 +42,8 @@ object VIcons {
         "M4 13l2.4-7.2A2 2 0 0 1 8.3 4.4h7.4a2 2 0 0 1 1.9 1.4L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z",
         "M4 13h4.5l1.5 2.5h4l1.5-2.5H20",
     )
+    // A circle struck through: blocked by a task that isn't done.
+    val Blocked = icon("M20.5 12a8.5 8.5 0 1 1-17 0a8.5 8.5 0 1 1 17 0z", "M6 6l12 12")
     val User = icon("M16 8a4 4 0 1 1-8 0a4 4 0 1 1 8 0z", "M4 20a8 8 0 0 1 16 0")
     val Calendar = icon("M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M3 10h18M8 3v4M16 3v4")
     val ChevronDown = icon("M6 9l6 6 6-6")

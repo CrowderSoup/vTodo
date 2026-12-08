@@ -339,9 +339,15 @@ def _task_render_context(user, task):
 def _task_panel_context(user, task):
     from apps.attachments import services as attachment_services
     from apps.attachments.selectors import task_attachments
+    from apps.tasks import dependencies
 
     context = _task_render_context(user, task)
     context.update({
+        "dependency_groups": [
+            {"direction": dependencies.BLOCKED_BY, "label": "Blocked by", "tasks": dependencies.blockers(task)},
+            {"direction": dependencies.BLOCKS, "label": "Blocks", "tasks": dependencies.blocking(task)},
+        ],
+        "dependency_candidates": dependencies.link_candidates(task),
         "attachments": task_attachments(task),
         "attachments_enabled": attachment_services.enabled(),
         "attachment_accept": attachment_services.ACCEPT,
@@ -1081,6 +1087,78 @@ class TaskPanelUpdateView(LoginRequiredMixin, View):
         _with_affected_lanes(after, touched)
         context.update(after)
         return render(request, "partials/task_panel_move_response.html", context)
+
+
+_TASK_REF = re.compile(r"^\s*#?(\d+)\b")
+
+
+def _posted_link_target(request, task):
+    """The other task a dependency form names: "#12", "12", "#12 Title" (the
+    picker's suggestions), or an exact title. None when there's no such
+    task in this workspace."""
+    from apps.tasks.dependencies import link_candidates
+
+    raw = request.POST.get("task", "").strip()
+    match = _TASK_REF.match(raw)
+    if match:
+        return visible_tasks_qs(request.user).filter(pk=int(match.group(1))).first()
+    if not raw:
+        return None
+    same_title = [t for t in link_candidates(task) if t.title.strip().lower() == raw.lower()]
+    return same_title[0] if len(same_title) == 1 else None
+
+
+class TaskDependencyView(LoginRequiredMixin, View):
+    """Add (op=add) or remove (op=remove) a link from the panel: the posted
+    task blocks this one (direction=blocked_by) or this one blocks it
+    (direction=blocks). Answers with the panel, and the page redrawn where
+    either task's card shows."""
+
+    def post(self, request, pk):
+        from apps.tasks import dependencies
+
+        ensure_can_write(request)
+        task = get_task_or_404(request.user, pk)
+        op = request.POST.get("op", "add")
+        direction = request.POST.get("direction", dependencies.BLOCKED_BY)
+        other = _posted_link_target(request, task)
+        error = ""
+        if other is None:
+            error = "Pick a task in this workspace, by its # or title."
+        else:
+            change = dependencies.unlink if op == "remove" else dependencies.link
+            try:
+                change(task, other, direction, actor=request.user, source=TaskActivity.SOURCE_WEB)
+            except dependencies.DependencyError as err:
+                error = err.message
+        task = get_task_or_404(request.user, pk)
+        if error:
+            context = _task_panel_context(request.user, task)
+            context.update({
+                "dependency_error": error,
+                "dependency_direction": direction,
+                "dependency_value": request.POST.get("task", "") if op == "add" else "",
+            })
+            return render(request, "partials/task_panel_content.html", context)
+        return _panel_and_page(request, task, touched_pks=[task.pk, other.pk])
+
+
+def _panel_and_page(request, task, touched_pks):
+    """The panel for `task`, with whichever page it was opened on redrawn
+    where the touched tasks show: lanes on the board, the whole list, My
+    work or the calendar."""
+    board = _board_for_task(task)
+    if is_my_work_page(request):
+        return render_my_work_update(request, task)
+    if _is_list_page(request):
+        return _render_list_update(request, board, task)
+    context = _task_panel_context(request.user, task)
+    if is_calendar_page(request):
+        return render_calendar_update(request, "partials/task_panel_calendar_response.html", context)
+    after = _build_board_context(request.user, board, request.session)
+    _with_affected_lanes(after, _lane_dom_ids_containing(after["lanes"], touched_pks))
+    context.update(after)
+    return render(request, "partials/task_panel_move_response.html", context)
 
 
 def _replace_task_checkbox(match):

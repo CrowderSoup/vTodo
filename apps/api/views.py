@@ -2,6 +2,7 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Prefetch
 from django.urls import reverse
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication, TokenHasScope
@@ -34,7 +35,7 @@ from apps.tasks.claims import (
     lease_from,
     release_task,
 )
-from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskStatus
+from apps.tasks.models import Project, Task, TaskActivity, TaskComment, TaskDependency, TaskStatus
 from apps.tasks.selectors import (
     InvalidStatusError,
     default_status_slug,
@@ -56,9 +57,11 @@ from .serializers import (
     TaskFieldSerializer,
     TaskActivitySerializer,
     TaskCommentSerializer,
+    TaskLinkSerializer,
     TaskSerializer,
     TaskStatusSerializer,
     WorkspaceMembershipSerializer,
+    task_link,
 )
 
 WORKSPACE_PERMISSIONS = [IsAuthenticated, OAuthTokenHasTasksScope, WorkspaceRolePermission]
@@ -259,6 +262,10 @@ class TaskViewSet(viewsets.ModelViewSet):
         qs = (
             visible_tasks_qs(self.request.user)
             .select_related("assignee", "claimed_by", "project")
+            .prefetch_related(
+                Prefetch("blocked_by_links", queryset=TaskDependency.objects.select_related("blocker")),
+                Prefetch("blocks_links", queryset=TaskDependency.objects.select_related("blocked")),
+            )
             .annotate(is_mine=ExpressionWrapper(mine_q(self.request.user, [workspace_id]), output_field=BooleanField()))
         )
         project = self.request.query_params.get("project", "").strip().lower()
@@ -684,6 +691,94 @@ class TaskViewSet(viewsets.ModelViewSet):
         return Response(
             AttachmentSerializer(attachment, context={"request": request}).data, status=status.HTTP_201_CREATED
         )
+
+    # ── Dependencies ─────────────────────────────────────────────────────
+    # /tasks/{id}/blocked-by/ is the tasks blocking this one; /blocks/ the
+    # tasks it blocks. POST {"task": id} adds one, DELETE …/{other id}/
+    # removes it. Both answer with this task. apps/tasks/dependencies.py
+    # holds the rules: same workspace, not itself, once, no cycles.
+
+    def _dependencies(self, request, pk, direction):
+        from apps.tasks import dependencies
+
+        task = self.get_object()
+        if request.method == "GET":
+            links = dependencies.blockers(task) if direction == dependencies.BLOCKED_BY else dependencies.blocking(task)
+            return Response(TaskLinkSerializer([task_link(t) for t in links], many=True).data)
+        other_id = request.data.get("task") if hasattr(request.data, "get") else None
+        if isinstance(other_id, str) and other_id.strip().lstrip("#").isdigit():
+            other_id = int(other_id.strip().lstrip("#"))
+        if not isinstance(other_id, int) or isinstance(other_id, bool):
+            raise ValidationError({"task": ["A task id."]})
+        other = self._other_task(other_id)
+        try:
+            dependencies.link(task, other, direction, actor=request.user, source=source_for_request(request))
+        except dependencies.DependencyError as err:
+            return Response({"detail": err.message}, status=err.status)
+        return Response(self._fresh(task), status=status.HTTP_201_CREATED)
+
+    def _undepend(self, request, pk, other_pk, direction):
+        from apps.tasks import dependencies
+
+        task = self.get_object()
+        other = self._other_task(int(other_pk))
+        try:
+            dependencies.unlink(task, other, direction, actor=request.user, source=source_for_request(request))
+        except dependencies.DependencyError as err:
+            return Response({"detail": err.message}, status=err.status)
+        return Response(self._fresh(task))
+
+    def _other_task(self, pk):
+        other = visible_tasks_qs(self.request.user).filter(pk=pk).first()
+        if other is None:
+            raise ValidationError({"task": [f"No task #{pk} in this workspace."]})
+        return other
+
+    def _fresh(self, task):
+        task = self.get_queryset().get(pk=task.pk)
+        return self.get_serializer(task).data
+
+    @extend_schema(
+        request={"application/json": {"type": "object", "properties": {"task": {"type": "integer"}}, "required": ["task"]}},
+        responses={200: TaskLinkSerializer(many=True), 201: TaskSerializer},
+    )
+    @action(detail=True, methods=["get", "post"], url_path="blocked-by", url_name="blocked-by")
+    def blocked_by(self, request, pk=None):
+        """GET: the tasks blocking this one. POST {"task": id}: that task
+        now blocks this one."""
+        from apps.tasks.dependencies import BLOCKED_BY
+
+        return self._dependencies(request, pk, BLOCKED_BY)
+
+    @extend_schema(request=None, responses={200: TaskSerializer})
+    @action(
+        detail=True, methods=["delete"], url_path=r"blocked-by/(?P<other_pk>\d+)", url_name="blocked-by-remove"
+    )
+    def remove_blocked_by(self, request, pk=None, other_pk=None):
+        """That task no longer blocks this one."""
+        from apps.tasks.dependencies import BLOCKED_BY
+
+        return self._undepend(request, pk, other_pk, BLOCKED_BY)
+
+    @extend_schema(
+        request={"application/json": {"type": "object", "properties": {"task": {"type": "integer"}}, "required": ["task"]}},
+        responses={200: TaskLinkSerializer(many=True), 201: TaskSerializer},
+    )
+    @action(detail=True, methods=["get", "post"], url_path="blocks", url_name="blocks")
+    def blocks(self, request, pk=None):
+        """GET: the tasks this one blocks. POST {"task": id}: this task now
+        blocks that one."""
+        from apps.tasks.dependencies import BLOCKS
+
+        return self._dependencies(request, pk, BLOCKS)
+
+    @extend_schema(request=None, responses={200: TaskSerializer})
+    @action(detail=True, methods=["delete"], url_path=r"blocks/(?P<other_pk>\d+)", url_name="blocks-remove")
+    def remove_blocks(self, request, pk=None, other_pk=None):
+        """This task no longer blocks that one."""
+        from apps.tasks.dependencies import BLOCKS
+
+        return self._undepend(request, pk, other_pk, BLOCKS)
 
     @extend_schema(responses={200: TaskActivitySerializer(many=True)})
     @action(detail=True, methods=["get"], url_path="activity", url_name="activity")

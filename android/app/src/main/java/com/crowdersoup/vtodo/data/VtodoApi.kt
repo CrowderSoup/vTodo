@@ -56,6 +56,20 @@ data class TaskDto(
     @SerialName("custom_fields") val customFields: Map<String, JsonElement> = emptyMap(),
     // Why a field that asks why (Waiting on) has its value.
     @SerialName("field_reasons") val fieldReasons: Map<String, String> = emptyMap(),
+    // Dependencies: the tasks that have to be done first, and the ones
+    // waiting on this one. is_blocked: one it waits on isn't done yet.
+    @SerialName("blocked_by") val blockedBy: List<TaskLinkDto> = emptyList(),
+    val blocks: List<TaskLinkDto> = emptyList(),
+    @SerialName("is_blocked") val isBlocked: Boolean = false,
+)
+
+/** The task on the other side of a dependency. Done includes archived. */
+@Serializable
+data class TaskLinkDto(
+    val id: Long,
+    val title: String = "",
+    val status: String = "",
+    @SerialName("is_done") val isDone: Boolean = false,
 )
 
 /** A workspace's custom field: Priority, Size, Waiting on. */
