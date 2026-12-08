@@ -119,22 +119,33 @@ private val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
+/**
+ * The app's shared objects. Made in Application.onCreate, so in every process
+ * start: opening the app, a widget tap, a reminder, a background sync. Nothing
+ * here may do slow work on the main thread. The session prefs open on their own
+ * thread (SessionStore), Room opens its database on its first query, which runs
+ * on Room's executor, and the HTTP client is built on the first request.
+ */
 class AppGraph(context: Application) {
     val sessionStore = SessionStore(context)
-    val database: VtodoDatabase = Room.databaseBuilder(
-        context,
-        VtodoDatabase::class.java,
-        "vtodo.db",
-    ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9,
-        MIGRATION_9_10,
-    ).build()
-    val repository = VtodoRepository(
-        database,
-        VtodoApi(),
-        sessionStore,
-        deviceName(),
-        requestSync = { SyncScheduler.enqueueSoon(context) },
-    )
+    val database: VtodoDatabase by lazy {
+        Room.databaseBuilder(
+            context,
+            VtodoDatabase::class.java,
+            "vtodo.db",
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9,
+            MIGRATION_9_10,
+        ).build()
+    }
+    val repository: VtodoRepository by lazy {
+        VtodoRepository(
+            database,
+            VtodoApi(),
+            sessionStore,
+            deviceName(),
+            requestSync = { SyncScheduler.enqueueSoon(context) },
+        )
+    }
 }
 
 private fun deviceName(): String {
@@ -151,12 +162,15 @@ class VtodoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // First, so a crash anywhere after this is reported.
         Telemetry.start(this)
-        createReminderChannel(this)
         graph = AppGraph(this)
-        if (graph.sessionStore.current() != null) {
-            SyncScheduler.onSignedIn(this)
-            scope.launch { refreshOnPhone(this@VtodoApp) }
-        }
+        // A binder call to the notification service, so off the main thread.
+        // showReminder makes sure of the channel too.
+        scope.launch { createReminderChannel(this@VtodoApp) }
+        // Nothing else here. This runs for a widget tap, a reminder, or a
+        // background sync too, and none of those should start a sync or
+        // reschedule every reminder. Opening the app does that
+        // (AppViewModel.onAppOpened).
     }
 }

@@ -122,6 +122,9 @@ internal suspend fun fireReminder(context: Context, taskId: Long, at: Instant) =
 @SuppressLint("MissingPermission") // canNotify checks it first
 internal fun showReminder(context: Context, reminder: Reminder, late: Boolean, error: String? = null) {
     if (!canNotify(context)) return
+    // VtodoApp makes the channel off the main thread at startup, so an alarm
+    // that starts the process can get here first. Making it again is a no-op.
+    createReminderChannel(context)
     val clock = reminder.at.atZone(ZoneId.systemDefault())
         .format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()))
     val due = if (late) "Was due $clock" else "Due $clock"
