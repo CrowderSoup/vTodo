@@ -40,7 +40,7 @@ def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", list_workspaces)
     monkeypatch.setattr(server.mcp, "_session_manager", None)
-    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    monkeypatch.setattr(server, "_token_is_valid", lambda token: True)
     server._whoami_cache.clear()
     server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
@@ -66,7 +66,7 @@ def test_a_bug_in_a_tool_is_reported(monkeypatch, sent):
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", broken)
     monkeypatch.setattr(server.mcp, "_session_manager", None)
-    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    monkeypatch.setattr(server, "_token_is_valid", lambda token: True)
     server._whoami_cache.clear()
     server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
