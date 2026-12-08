@@ -44,12 +44,12 @@ def visible_tasks_qs(user):
 
 def board_tasks_qs(board):
     """Tasks on this board's workspace."""
-    return Task.objects.filter(workspace_id=board.workspace_id).select_related("assignee", "project")
+    return Task.objects.filter(workspace_id=board.workspace_id).select_related("assignee", "project").with_blockers()
 
 
 def get_task_or_404(user, pk):
     # The panel shows its project and assignee: one query, not three.
-    return get_object_or_404(visible_tasks_qs(user).select_related("project", "assignee"), pk=pk)
+    return get_object_or_404(visible_tasks_qs(user).select_related("project", "assignee").with_blockers(), pk=pk)
 
 
 def known_tags_for_board(board):

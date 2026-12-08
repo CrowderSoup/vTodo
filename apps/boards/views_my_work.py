@@ -42,6 +42,7 @@ def my_work_tasks(user):
         Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True)
         .filter(mine_q(user, workspace_ids))
         .select_related("workspace", "assignee", "project")
+        .with_blockers()
     )
     writable = {m.workspace_id for m in memberships if m.can_write()}
     tasks = list(tasks)
@@ -94,8 +95,10 @@ def _mine_open(user):
     workspaces you can change."""
     memberships = memberships_for(user)
     workspace_ids = [m.workspace_id for m in memberships]
-    tasks = Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True).filter(
-        mine_q(user, workspace_ids)
+    tasks = (
+        Task.objects.filter(workspace_id__in=workspace_ids, is_archived=False, completed_at__isnull=True)
+        .filter(mine_q(user, workspace_ids))
+        .with_blockers()
     )
     return tasks, {m.workspace_id for m in memberships if m.can_write()}
 

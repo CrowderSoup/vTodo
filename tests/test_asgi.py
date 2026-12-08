@@ -160,3 +160,100 @@ def test_with_no_mcp_host_mcp_is_served_on_any_host(aaron):
     response = call_tool(token_for(aaron), "list_workspaces", host="localhost", mcp_hostname="")
 
     assert "Personal" in tool_text(response)
+
+
+def list_tools(token):
+    return request(
+        "POST",
+        "/mcp",
+        headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+    )
+
+
+@pytest.fixture
+def api_requests(monkeypatch):
+    """Every request mcp_server makes to the API, in-process or over the
+    network."""
+    import requests
+
+    from mcp_server import inprocess
+
+    seen = []
+    in_process_send = inprocess.DjangoAdapter.send
+    network_send = requests.adapters.HTTPAdapter.send
+
+    def record_in_process(self, request, *a, **kw):
+        seen.append(request.url)
+        return in_process_send(self, request, *a, **kw)
+
+    def record_network(self, request, *a, **kw):
+        seen.append(request.url)
+        return network_send(self, request, *a, **kw)
+
+    monkeypatch.setattr(inprocess.DjangoAdapter, "send", record_in_process)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", record_network)
+    return seen
+
+
+def test_checking_a_token_makes_no_request_to_whoami(aaron, api_requests):
+    """The token check calls django-oauth-toolkit directly, not the whoami
+    endpoint through Django's middleware (in-process or over the network)."""
+    response = list_tools(token_for(aaron))
+
+    assert response.status_code == 200, response.text
+    assert api_requests == []
+
+
+def test_a_tool_call_requests_only_the_api_it_uses(aaron, api_requests):
+    tool_text(call_tool(token_for(aaron), "list_workspaces"))
+
+    assert [url for url in api_requests if "/mcp/whoami/" in url] == []
+    assert len(api_requests) == 1
+
+
+def test_an_expired_token_is_refused(aaron):
+    token = token_for(aaron)
+    get_access_token_model().objects.filter(token=token).update(expires=timezone.now() - timedelta(seconds=1))
+
+    assert list_tools(token).status_code == 401
+
+
+def test_a_token_for_another_resource_is_refused(aaron):
+    token = token_for(aaron)
+    get_access_token_model().objects.filter(token=token).update(resource=["https://elsewhere.example.test/"])
+
+    assert list_tools(token).status_code == 401
+
+
+def test_a_revoked_token_stops_working_on_its_next_tool_call(aaron):
+    """The check is cached for a few seconds, but every tool call's API
+    request checks the token again. A 401 there drops it from the cache, so
+    the request after that is refused outright and the client re-auths."""
+    from mcp_server import server
+
+    token = token_for(aaron)
+    tool_text(call_tool(token, "list_workspaces"))
+    assert server._token_key(token) in server._whoami_cache
+
+    get_access_token_model().objects.get(token=token).revoke()
+
+    result = call_tool(token, "list_workspaces").json()["result"]
+    assert result["content"][0]["text"].startswith("Error 401")
+    assert server._token_key(token) not in server._whoami_cache
+    assert list_tools(token).status_code == 401
+
+
+def test_a_revoked_token_is_refused_once_its_check_expires(aaron, monkeypatch):
+    from mcp_server import server
+
+    now = [1000.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: now[0])
+    token = token_for(aaron)
+    assert list_tools(token).status_code == 200
+
+    get_access_token_model().objects.get(token=token).revoke()
+    assert list_tools(token).status_code == 200  # still within the TTL
+
+    now[0] += server._WHOAMI_CACHE_TTL_SECONDS + 1
+    assert list_tools(token).status_code == 401

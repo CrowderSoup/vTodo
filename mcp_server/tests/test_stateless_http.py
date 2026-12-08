@@ -22,7 +22,7 @@ def http(monkeypatch):
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", lambda self: [{"id": 1, "name": "Personal"}])
     # The session manager can only run once per instance, so build a fresh one.
     monkeypatch.setattr(server.mcp, "_session_manager", None)
-    monkeypatch.setattr(server, "_whoami_status", lambda token: 200)
+    monkeypatch.setattr(server, "_token_is_valid", lambda token: True)
     server._whoami_cache.clear()
     server._vtodo_clients.clear()
     with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as client:
