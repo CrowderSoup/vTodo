@@ -34,12 +34,14 @@ import com.crowdersoup.vtodo.today.parseDueInput
 import com.crowdersoup.vtodo.today.parseRecurrenceDays
 import com.crowdersoup.vtodo.refreshOnPhone
 import com.crowdersoup.vtodo.work.SyncScheduler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -106,6 +108,8 @@ data class FilesUi(
 )
 
 data class AppUiState(
+    // False until the phone has read whether it's signed in (SessionStore.loaded).
+    val loaded: Boolean = false,
     val signedIn: Boolean = false,
     val section: Section = Section.MyWork,
     val today: List<TodayTask> = emptyList(),
@@ -162,8 +166,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var launchIntentConsumed = false
 
     val state: StateFlow<AppUiState> = combine(
-        combine(graph.sessionStore.session, graph.sessionStore.signedOutReason) { session, reason ->
-            session to reason
+        combine(graph.sessionStore.session, graph.sessionStore.signedOutReason, graph.sessionStore.loaded) { session, reason, loaded ->
+            Triple(session, reason, loaded)
         },
         graph.repository.observeLists(),
         combine(section, screen, draft, newTask) { section, screen, draft, newTask ->
@@ -173,8 +177,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Activity(refreshing, saving, message, busy, notice)
         },
         combine(files, query) { files, query -> files to query },
-    ) { (session, signedOutReason), lists, chrome, activity, (files, query) ->
+    ) { (session, signedOutReason, loaded), lists, chrome, activity, (files, query) ->
         AppUiState(
+            loaded = loaded,
             signedIn = session != null,
             signedOutReason = signedOutReason,
             section = chrome.section,
@@ -197,10 +202,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5_000),
-        AppUiState(signedIn = graph.sessionStore.current() != null),
+        // Not current(): that waits for the session prefs, on the main thread.
+        AppUiState(loaded = graph.sessionStore.loaded.value, signedIn = graph.sessionStore.session.value != null),
     )
 
+    /** Whether the first frame can be drawn (MainActivity holds it until then). */
+    val loaded: StateFlow<Boolean> = graph.sessionStore.loaded
+
     init {
+        onAppOpened()
         // The repository signs the phone out by itself when the server rejects
         // the token, so the open task can belong to the old session.
         viewModelScope.launch {
@@ -212,6 +222,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     query.value = ListQuery()
                 }
             }
+        }
+    }
+
+    /**
+     * The app was opened: catch up with the server, and bring the widget and
+     * reminders up to date. This used to run in VtodoApp.onCreate, so a widget
+     * tap, a reminder or a background sync started a sync too.
+     */
+    private fun onAppOpened() {
+        viewModelScope.launch(Dispatchers.Default) {
+            if (graph.sessionStore.current() == null) return@launch
+            SyncScheduler.onSignedIn(getApplication())
+            refreshOnPhone(getApplication())
         }
     }
 
@@ -391,15 +414,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Process death delivers the same intent again. Drop the link so it
         // doesn't reopen the task over whatever the person had open.
         intent.data = null
-        when (val target = parseAppLink(link, graph.sessionStore.current()?.baseUrl)) {
-            is AppLink.Task -> showTask(target.id)
-            AppLink.Home -> showList()
+        viewModelScope.launch {
+            when (val target = parseAppLink(link, session()?.baseUrl)) {
+                is AppLink.Task -> showTask(target.id)
+                AppLink.Home -> showList()
+            }
         }
     }
 
+    /**
+     * The session, read off the main thread. A link or a notification can open
+     * the app before the session prefs are open (SessionStore), and the main
+     * thread mustn't wait for them.
+     */
+    private suspend fun session() = withContext(Dispatchers.Default) { graph.sessionStore.current() }
+
     fun showTask(id: Long) {
-        val session = graph.sessionStore.current() ?: return
         viewModelScope.launch {
+            val session = session() ?: return@launch
             val task = graph.repository.findTask(id)
             // A sign-out can land while the lookup is suspended. Writing the
             // task back would reopen the previous account on the next sign-in.

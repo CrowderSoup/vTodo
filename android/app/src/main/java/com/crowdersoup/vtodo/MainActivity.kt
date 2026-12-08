@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -39,6 +41,7 @@ class MainActivity : ComponentActivity() {
         if (viewModel.shouldApplyLaunchIntent(savedInstanceState != null)) {
             viewModel.openFromIntent(intent)
         }
+        holdFirstFrameUntilLoaded()
         setContent {
             VtodoTheme {
                 val state by viewModel.state.collectAsStateWithLifecycle()
@@ -57,6 +60,8 @@ class MainActivity : ComponentActivity() {
                 }
                 Surface(modifier = Modifier.fillMaxSize()) {
                     when {
+                        // Not drawn (holdFirstFrameUntilLoaded): the session is still opening.
+                        !state.loaded -> Unit
                         !state.signedIn -> SignInScreen(state, viewModel)
                         state.screen == Screen.List -> TaskListScreen(state, viewModel)
                         state.screen == Screen.Task -> TaskDetailScreen(state, viewModel)
@@ -65,6 +70,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * The session prefs open off the main thread (SessionStore), usually before
+     * the first frame. Until they have, keep the launch screen up rather than
+     * flash the sign-in screen at someone who is signed in.
+     */
+    private fun holdFirstFrameUntilLoaded() {
+        if (viewModel.loaded.value) return
+        val content = findViewById<View>(android.R.id.content)
+        content.viewTreeObserver.addOnPreDrawListener(
+            object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (!viewModel.loaded.value) return false
+                    content.viewTreeObserver.removeOnPreDrawListener(this)
+                    return true
+                }
+            },
+        )
     }
 
     /** Asks once, after the first sign-in. Settings can turn them on later. */
