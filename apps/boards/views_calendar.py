@@ -93,7 +93,7 @@ def calendar_queryset(user, scope="", everyone=False):
         tasks = tasks.filter(project_id=project)
     if not everyone:
         tasks = tasks.filter(mine_q(user, ids))
-    return tasks.select_related("workspace", "project", "assignee"), writable
+    return tasks.select_related("workspace", "project", "assignee").with_blockers(), writable
 
 
 def calendar_tasks(user, scope="", everyone=False, start=None, end=None):

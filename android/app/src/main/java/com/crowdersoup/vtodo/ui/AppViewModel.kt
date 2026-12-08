@@ -23,6 +23,7 @@ import com.crowdersoup.vtodo.today.ListQuery
 import com.crowdersoup.vtodo.today.OpenTask
 import com.crowdersoup.vtodo.today.ProjectScope
 import com.crowdersoup.vtodo.today.RECURRENCE_FROM_COMPLETION
+import com.crowdersoup.vtodo.today.TaskLink
 import com.crowdersoup.vtodo.today.StatusRecord
 import com.crowdersoup.vtodo.today.TodayTask
 import com.crowdersoup.vtodo.today.WorkspaceRecord
@@ -77,6 +78,10 @@ data class TaskDraft(
     // Null: nobody. The name is for showing someone the phone has no list for.
     val assigneeId: Long? = null,
     val assigneeName: String = "",
+    // Dependencies, shown on the task page. Changed on the website or over the API.
+    val blockedBy: List<TaskLink> = emptyList(),
+    val blocks: List<TaskLink> = emptyList(),
+    val isBlocked: Boolean = false,
     // The task as the phone last saw it when this draft was opened. Saving
     // sends only what differs from it.
     val baseline: TaskWrite,
@@ -701,6 +706,9 @@ private fun OpenTask.toDraft() = TaskDraft(
     currentReasons = fieldReasons,
     assigneeId = assigneeId,
     assigneeName = assigneeName,
+    blockedBy = blockedBy,
+    blocks = blocks,
+    isBlocked = isBlocked,
     baseline = TaskWrite(
         title = title,
         notes = notes,

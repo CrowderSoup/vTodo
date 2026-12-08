@@ -37,6 +37,18 @@ data class TaskRecord(
     val fieldReasons: Map<String, String> = emptyMap(),
     // The same, in the workspace's field order, for showing.
     val fields: List<FieldValue> = emptyList(),
+    // Dependencies, as the server last said.
+    val blockedBy: List<TaskLink> = emptyList(),
+    val blocks: List<TaskLink> = emptyList(),
+    val isBlocked: Boolean = false,
+)
+
+/** A task on the other side of a dependency. Done includes archived. */
+data class TaskLink(
+    val id: Long,
+    val title: String,
+    val status: String = "",
+    val isDone: Boolean = false,
 )
 
 data class StatusRecord(
@@ -73,6 +85,9 @@ data class OpenTask(
     override val fields: List<FieldValue> = emptyList(),
     val customFields: Map<String, String> = emptyMap(),
     val fieldReasons: Map<String, String> = emptyMap(),
+    val blockedBy: List<TaskLink> = emptyList(),
+    val blocks: List<TaskLink> = emptyList(),
+    val isBlocked: Boolean = false,
 ) : ListedTask
 
 data class TodayTask(
@@ -94,6 +109,7 @@ data class TodayTask(
     override val isMine: Boolean = true,
     val assigneeName: String = "",
     override val fields: List<FieldValue> = emptyList(),
+    val isBlocked: Boolean = false,
 ) : ListedTask
 
 /** The task's status in its own workspace, if this phone has it. */
@@ -146,6 +162,7 @@ object TodayTasks {
             isMine = task.isMine,
             assigneeName = task.assigneeName,
             fields = task.fields,
+            isBlocked = task.isBlocked,
         )
     }
 }
@@ -183,6 +200,9 @@ object OpenTasks {
             fields = task.fields,
             customFields = task.customFields,
             fieldReasons = task.fieldReasons,
+            blockedBy = task.blockedBy,
+            blocks = task.blocks,
+            isBlocked = task.isBlocked,
         )
     }
 

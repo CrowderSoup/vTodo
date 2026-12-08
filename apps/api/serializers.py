@@ -74,6 +74,35 @@ class TaskFieldSerializer(serializers.ModelSerializer):
         return [{"label": o["label"], "color": o.get("color", "")} for o in obj.options]
 
 
+class TaskLinkSerializer(serializers.Serializer):
+    """Another task on one side of a dependency."""
+
+    id = serializers.IntegerField()
+    title = serializers.CharField()
+    status = serializers.CharField()
+    # Done or archived: it no longer blocks anything.
+    is_done = serializers.BooleanField()
+
+
+def _links(task, related, other):
+    """task.<related> (TaskDependency rows) with the other task loaded: the
+    prefetched rows on a list (TaskViewSet), else one query, kept for the
+    rest of this serialization."""
+    prefetched = getattr(task, "_prefetched_objects_cache", {})
+    if related in prefetched:
+        return prefetched[related]
+    cache = task.__dict__.setdefault("_dependency_links", {})
+    if related not in cache:
+        cache[related] = list(getattr(task, related).select_related(other))
+    return cache[related]
+
+
+def task_link(task):
+    from apps.tasks.dependencies import is_open
+
+    return {"id": task.pk, "title": task.title, "status": task.status, "is_done": not is_open(task)}
+
+
 class TaskSerializer(serializers.ModelSerializer):
     # Read: {field name: value} for the fields this task has set (an
     # option's label, a person's name). Write: {field name: value}; null or
@@ -101,6 +130,12 @@ class TaskSerializer(serializers.ModelSerializer):
     claimed_by = serializers.SerializerMethodField()
     claimed_by_name = serializers.SerializerMethodField()
     claim_expires_at = serializers.SerializerMethodField()
+    # Dependencies, read-only here: change them with
+    # /tasks/{id}/blocked-by/ and /tasks/{id}/blocks/.
+    blocked_by = serializers.SerializerMethodField()
+    blocks = serializers.SerializerMethodField()
+    # Blocked by a task that isn't done or archived yet.
+    is_blocked = serializers.SerializerMethodField()
 
     class Meta:
         model = Task
@@ -123,6 +158,9 @@ class TaskSerializer(serializers.ModelSerializer):
             "claimed_by",
             "claimed_by_name",
             "claim_expires_at",
+            "blocked_by",
+            "blocks",
+            "is_blocked",
             "recurrence_days",
             "recurrence_from",
             "custom_fields",
@@ -185,6 +223,25 @@ class TaskSerializer(serializers.ModelSerializer):
 
     def get_assignee_name(self, obj) -> str | None:
         return _name(obj.assignee)
+
+    @extend_schema_field(TaskLinkSerializer(many=True))
+    def get_blocked_by(self, obj):
+        if obj.pk is None:
+            return []
+        return [task_link(d.blocker) for d in _links(obj, "blocked_by_links", "blocker")]
+
+    @extend_schema_field(TaskLinkSerializer(many=True))
+    def get_blocks(self, obj):
+        if obj.pk is None:
+            return []
+        return [task_link(d.blocked) for d in _links(obj, "blocks_links", "blocked")]
+
+    def get_is_blocked(self, obj) -> bool:
+        if obj.pk is None:
+            return False
+        from apps.tasks.dependencies import is_open
+
+        return any(is_open(d.blocker) for d in _links(obj, "blocked_by_links", "blocker"))
 
     def _live_claim(self, obj):
         return obj.active_claim_holder_id() is not None

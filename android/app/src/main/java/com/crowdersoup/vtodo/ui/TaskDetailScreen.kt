@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
@@ -46,6 +47,7 @@ import com.crowdersoup.vtodo.today.Destination
 import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.projectById
 import com.crowdersoup.vtodo.today.ChipFilter
+import com.crowdersoup.vtodo.today.TaskLink
 import com.crowdersoup.vtodo.today.dueChipLabel
 import com.crowdersoup.vtodo.today.fileSizeLabel
 import com.crowdersoup.vtodo.today.recurrenceLabel
@@ -93,6 +95,9 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
                     style = MaterialTheme.typography.labelLarge,
                     color = Vtodo.colors.inkSubtle,
                 )
+                if (draft.isBlocked) {
+                    Pill(text = stringResource(R.string.blocked), small = true, tone = ChipTone.Danger, icon = VIcons.Blocked)
+                }
             }
             Text(text = draft.title, style = MaterialTheme.typography.headlineMedium)
         }
@@ -147,6 +152,18 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
             FieldRows(shownFields) { value ->
                 viewModel.filterList(ChipFilter.Field(value.name, value.value, value.kind))
             }
+            if (draft.blockedBy.isNotEmpty()) {
+                RowDivider()
+                PropertyRow(VIcons.Blocked, stringResource(R.string.blocked_by)) {
+                    TaskLinks(draft.blockedBy, onOpen = viewModel::showTask)
+                }
+            }
+            if (draft.blocks.isNotEmpty()) {
+                RowDivider()
+                PropertyRow(VIcons.Layers, stringResource(R.string.blocks)) {
+                    TaskLinks(draft.blocks, onOpen = viewModel::showTask)
+                }
+            }
             if (draft.tags.isNotEmpty()) {
                 RowDivider()
                 PropertyRow(VIcons.Tag, stringResource(R.string.tags)) {
@@ -196,6 +213,32 @@ fun TaskDetailScreen(state: AppUiState, viewModel: AppViewModel) {
             enabled = draft.id !in state.busy && !state.saving,
             onRemove = viewModel::deleteTask,
         )
+    }
+}
+
+/**
+ * The tasks on one side of a dependency, one per line: "#12 Design the API".
+ * A done one is struck through. Tapping one opens it, when it's on this
+ * phone (open tasks are).
+ */
+@Composable
+private fun TaskLinks(links: List<TaskLink>, onOpen: (Long) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        links.forEach { link ->
+            val label = "${taskNumber(link.id)} ${link.title}"
+            Text(
+                text = if (link.isDone) stringResource(R.string.link_done, label) else label,
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    textDecoration = if (link.isDone) TextDecoration.LineThrough else null,
+                ),
+                color = if (link.isDone) Vtodo.colors.inkSubtle else MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .then(if (link.isDone) Modifier else Modifier.clickable { onOpen(link.id) }),
+            )
+        }
     }
 }
 
