@@ -181,17 +181,22 @@ private data class GoogleExchangeResponse(val token: String = "")
 @Serializable
 private data class ErrorBody(val detail: String? = null)
 
+internal fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .writeTimeout(30, TimeUnit.SECONDS)
+    // A span per API call, and the trace header for our own server
+    // (Telemetry.TRACE_TARGETS), so the request and the server's work
+    // are one trace in GlitchTip. Does nothing while Sentry is off.
+    .addInterceptor(SentryOkHttpInterceptor())
+    .build()
+
 class VtodoApi(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        // A span per API call, and the trace header for our own server
-        // (Telemetry.TRACE_TARGETS), so the request and the server's work
-        // are one trace in GlitchTip. Does nothing while Sentry is off.
-        .addInterceptor(SentryOkHttpInterceptor())
-        .build(),
+    // Built on the first request, on an IO thread, rather than when the app
+    // starts: building one loads the TLS trust store.
+    makeClient: () -> OkHttpClient = ::defaultClient,
 ) {
+    private val client: OkHttpClient by lazy(makeClient)
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -320,7 +325,7 @@ class VtodoApi(
             request(session, "/api/v1/auth/sign-out/")
                 .post("".toRequestBody(jsonMedia))
                 .build(),
-            client.newBuilder().callTimeout(5, TimeUnit.SECONDS).build(),
+            withContext(Dispatchers.IO) { client.newBuilder().callTimeout(5, TimeUnit.SECONDS).build() },
         )
     }
 
