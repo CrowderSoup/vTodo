@@ -7,26 +7,26 @@ from mcp_server.client import VtodoClient
 
 
 class FakeWhoami:
-    """Stands in for server._whoami_status; counts whoami checks. Set
+    """Stands in for server._token_is_valid; counts token checks. Set
     `error` to an exception to raise it instead of answering."""
 
     calls = 0
-    status_code = 200
+    valid = True
     error = None
 
     def __call__(self, token):
         type(self).calls += 1
         if type(self).error is not None:
             raise type(self).error
-        return type(self).status_code
+        return type(self).valid
 
 
 @pytest.fixture(autouse=True)
 def fake_whoami(monkeypatch):
     FakeWhoami.calls = 0
-    FakeWhoami.status_code = 200
+    FakeWhoami.valid = True
     FakeWhoami.error = None
-    monkeypatch.setattr(server, "_whoami_status", FakeWhoami())
+    monkeypatch.setattr(server, "_token_is_valid", FakeWhoami())
 
     async def no_sleep(_seconds):
         return None
@@ -50,7 +50,7 @@ def test_verified_token_carries_only_the_callers_own_token():
 
 
 def test_rejected_token_is_not_cached():
-    FakeWhoami.status_code = 401
+    FakeWhoami.valid = False
 
     assert verify("revoked") is None
     assert verify("revoked") is None
@@ -73,7 +73,7 @@ def test_cached_check_expires_after_ttl(monkeypatch):
     assert FakeWhoami.calls == 1
 
     now[0] += server._WHOAMI_CACHE_TTL_SECONDS + 1
-    FakeWhoami.status_code = 401
+    FakeWhoami.valid = False
     assert verify("oauth-token-c") is None
     assert FakeWhoami.calls == 2
 
@@ -101,17 +101,10 @@ def test_client_defaults_to_drf_token_scheme():
     assert client._session.headers["Authorization"] == "Token drf-token"
 
 
-def test_forbidden_token_is_rejected():
-    FakeWhoami.status_code = 403
-
-    assert verify("no-scope") is None
-
-
-@pytest.mark.parametrize("status_code", [500, 502, 503, 429])
-def test_whoami_errors_are_not_treated_as_a_bad_token(status_code):
+def test_whoami_errors_are_not_treated_as_a_bad_token():
     """A 401 here would make Claude refresh, and if that also failed, ask to
-    sign in again. Server errors during a deploy must not do that."""
-    FakeWhoami.status_code = status_code
+    sign in again. A database blip during a deploy must not do that."""
+    FakeWhoami.error = RuntimeError("connection pool exhausted")
 
     with pytest.raises(server.WhoamiUnavailable):
         verify("good-token")
@@ -132,10 +125,10 @@ def test_whoami_is_retried_once():
             type(self).calls += 1
             if type(self).calls == 1:
                 raise RuntimeError("blip")
-            return 200
+            return True
 
     Flaky.calls = 0
-    server._whoami_status = Flaky()
+    server._token_is_valid = Flaky()
 
     assert verify("good-token").token == "good-token"
     assert Flaky.calls == 2

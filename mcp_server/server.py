@@ -49,7 +49,10 @@ _stdio_client: VtodoClient | None = None
 # sha256(caller's OAuth access token) -> when its whoami check expires. Short
 # and bounded: a token revoked in vtodo stops working here within the TTL, and
 # a stream of distinct tokens can't grow the cache without limit. Only hashes
-# are kept, so the process never holds a pile of live tokens.
+# are kept, so the process never holds a pile of live tokens. A revoked token
+# can't read or change anything within the TTL either: the API checks the
+# token on every tool call, and a 401 there drops it from this cache
+# (_forget_token), so the caller's next request gets a 401.
 _WHOAMI_CACHE_TTL_SECONDS = 60
 _WHOAMI_CACHE_MAX_ENTRIES = 1024
 _whoami_cache: OrderedDict[str, float] = OrderedDict()
@@ -78,26 +81,46 @@ def _remember(cache: OrderedDict, key: str, value: Any, max_entries: int) -> Non
 
 
 class WhoamiUnavailable(Exception):
-    """vtodo couldn't say whether a token is valid: the check raised or
-    returned a server error. This is not a rejection of the token."""
+    """vtodo couldn't say whether a token is valid: the check raised. This
+    is not a rejection of the token."""
 
 
-def _whoami_status(token: str) -> int:
-    """The HTTP status Django's whoami endpoint (apps/api/views.py:WhoAmIView)
-    gives this token, asked in-process. Blocking: call it from a thread."""
-    with inprocess.session() as http:
-        return http.get(_settings.whoami_url, headers={"Authorization": f"Bearer {token}"}).status_code
+def _token_is_valid(token: str) -> bool:
+    """Whether the whoami endpoint (apps/api/views.py:WhoAmIView) would
+    accept this token: the same django-oauth-toolkit check its
+    OAuth2Authentication and TokenHasScope make (VtodoOAuth2Validator, the
+    "tasks" scope, expiry, and the RFC 8707 audience check against the
+    whoami URL), called directly. It used to be a GET to whoami through
+    Django's whole middleware stack (inprocess.py), which cost ~30 ms and a
+    trace of its own for every check. Blocking (the ORM is sync): call it
+    from a thread. Raises if the database can't answer."""
+    from django.db import close_old_connections
+    from oauth2_provider.oauth2_backends import get_oauthlib_core
+
+    try:
+        valid, _request = get_oauthlib_core().server.verify_request(
+            _settings.whoami_url,
+            "GET",
+            "",
+            {"Authorization": f"Bearer {token}"},
+            scopes=["tasks"],
+        )
+        return bool(valid)
+    finally:
+        # What request_finished did after the whoami GET: hand this worker
+        # thread's connection back to the pool.
+        close_old_connections()
 
 
 class _VtodoTokenVerifier:
-    """Checks a remote MCP client's OAuth access token by asking Django's
-    whoami endpoint whether it's valid. Tool calls then send that same token
-    to the vtodo API, which enforces scope and audience itself, so no
-    long-lived DRF token is involved.
+    """Checks a remote MCP client's OAuth access token the way Django's
+    whoami endpoint would (_token_is_valid). Tool calls then send that same
+    token to the vtodo API, which checks it again, with scope and audience,
+    on every call, so no long-lived DRF token is involved.
 
-    Only a 401 or 403 from whoami means the token is bad. That makes the SDK
-    answer 401, and the MCP client refreshes or asks the person to sign in
-    again. Any other failure raises WhoamiUnavailable, so the request fails
+    Only a rejection means the token is bad. That makes the SDK answer 401,
+    and the MCP client refreshes or asks the person to sign in again. If the
+    check itself fails, WhoamiUnavailable is raised, so the request fails
     with a server error and the token is left alone: answering 401 for those
     made Claude refresh, and ask for a new sign-in when the refresh failed
     too.
@@ -126,16 +149,11 @@ class _VtodoTokenVerifier:
             if attempt:
                 await asyncio.sleep(0.5)
             try:
-                # Off the event loop: Django's ORM is sync.
-                status = await anyio.to_thread.run_sync(_whoami_status, token)
+                with sentry_sdk.start_span(op="mcp.auth", name="verify token"):
+                    # Off the event loop: Django's ORM is sync.
+                    return await anyio.to_thread.run_sync(_token_is_valid, token)
             except Exception as e:
                 problem = f"{type(e).__name__}: {e}"
-                continue
-            if status == 200:
-                return True
-            if status in (401, 403):
-                return False
-            problem = f"HTTP {status}"
         logger.warning("whoami check failed, not treating the token as invalid: %s", problem)
         raise WhoamiUnavailable(problem)
 
