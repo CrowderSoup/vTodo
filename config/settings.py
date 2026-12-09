@@ -5,6 +5,7 @@ from django.conf import global_settings
 from django.utils.csp import CSP
 
 from apps.accounts.oidc import DEFAULT_NAME, DEFAULT_PROVIDER_ID, oidc_provider_settings
+from apps.api.device_codes import generate_user_code
 
 env = environ.Env(
     DEBUG=(bool, False),
@@ -126,14 +127,24 @@ SPECTACULAR_SETTINGS = {
     "VERSION": "1.0.0",
 }
 
+# vtodo's own public origin (also used by mcp_server and RFC 8628 verification URIs).
+VTODO_PUBLIC_URL = env("VTODO_API_URL", default="https://vtodo.crowdersoup.com").rstrip("/")
+
+# Only allowlisted first-party native clients may use the RFC 8628 device flow.
+# DCR is open for MCP clients, so without this allowlist anyone could register
+# a fake "vChat" client and phish users through /o/device/.
+VTODO_DEVICE_FLOW_CLIENT_IDS = {"vchat"}
+VTODO_DEVICE_CODE_EXPIRE_SECONDS = 600
+
 # OAuth 2.1 authorization server (django-oauth-toolkit) — lets remote MCP
-# clients (Claude Desktop/Code) authorize against a vtodo account instead of
-# using a shared static token. See mcp_server/server.py and
+# clients (Claude Desktop/Code) and native apps (RFC 8628 device flow, e.g.
+# vChat) authorize against a vtodo account instead of using a shared static
+# token. See mcp_server/server.py, apps/api/device_oauth.py, and
 # apps/api/views.py:WhoAmIView for the resource-server side of this.
 OAUTH2_PROVIDER = {
     "PKCE_REQUIRED": True,
     "SCOPES": {
-        "tasks": "Read and write your vtodo tasks, statuses, and comments",
+        "tasks": "Read and change your tasks, projects, and workspaces",
     },
     "DEFAULT_SCOPES": ["tasks"],
     "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
@@ -154,6 +165,10 @@ OAUTH2_PROVIDER = {
     # when one grant is refreshed several times in a row.
     "REFRESH_TOKEN_GRACE_PERIOD_SECONDS": 120,
     "OAUTH2_VALIDATOR_CLASS": "apps.api.oauth_validators.VtodoOAuth2Validator",
+    # RFC 8628 device authorization grant for native apps (e.g. vChat).
+    "OAUTH_DEVICE_VERIFICATION_URI": f"{VTODO_PUBLIC_URL}/o/device/",
+    "OAUTH_DEVICE_VERIFICATION_URI_COMPLETE": f"{VTODO_PUBLIC_URL}/o/device/?user_code={{user_code}}",
+    "OAUTH_DEVICE_USER_CODE_GENERATOR": generate_user_code,
     # Client secrets are long and random, so they skip the password hasher's
     # million rounds (apps/api/hashers.py).
     "CLIENT_SECRET_HASHER": "client_secret_pbkdf2_sha256",
@@ -346,6 +361,7 @@ RUN_PERIODIC_JOBS = env.bool("RUN_PERIODIC_JOBS", default=False)
 PERIODIC_JOBS = {
     "apps.integrations.tasks.sync_all_google_calendar_connections": 600,
     "apps.attachments.tasks.purge_vupload_deletions": 600,
+    "apps.api.tasks.purge_expired_device_grants": 3600,
 }
 # GlitchTip heartbeat monitors, pinged when a scheduled job finishes
 # (config/periodic.py). Empty URL: no ping. The URLs are secrets (the UUID is

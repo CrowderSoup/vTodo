@@ -7,6 +7,7 @@ from .views import (
     AssigneeViewSet,
     AttachmentViewSet,
     GoogleSignInView,
+    MeView,
     ProjectViewSet,
     SignOutView,
     TaskCommentViewSet,
@@ -28,6 +29,7 @@ router.register("assignees", AssigneeViewSet, basename="assignee")
 router.register("attachments", AttachmentViewSet, basename="attachment")
 
 urlpatterns = [
+    path("me/", MeView.as_view(), name="api-me"),
     path("auth/google/", GoogleSignInView.as_view(), name="google-sign-in"),
     path("auth/sign-out/", SignOutView.as_view(), name="sign-out"),
     path("mcp/whoami/", WhoAmIView.as_view(), name="mcp-whoami"),

@@ -47,7 +47,7 @@ from apps.attachments.models import Attachment
 from apps.workspaces.access import can_delete_comment, memberships_for
 
 from .models import DeviceToken
-from .permissions import OAuthTokenHasTasksScope, WorkspaceRolePermission
+from .permissions import OAuthTokenForMcp, OAuthTokenHasTasksScope, WorkspaceRolePermission
 from .serializers import (
     AssigneeSerializer,
     AttachmentFinishSerializer,
@@ -985,6 +985,35 @@ class SignOutView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+class MeView(APIView):
+    """The signed-in caller's own identity. Accepts any valid API credential
+    (API token, device token, OAuth bearer token including device-grant, or
+    session)."""
+
+    permission_classes = [IsAuthenticated, OAuthTokenHasTasksScope]
+
+    @extend_schema(
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "username": {"type": "string"},
+                    "display_name": {"type": "string"},
+                },
+            }
+        }
+    )
+    def get(self, request):
+        return Response(
+            {
+                "id": request.user.pk,
+                "username": request.user.username,
+                "display_name": request.user.display_name,
+            }
+        )
+
+
 class WhoAmIView(APIView):
     """Tells mcp_server which vtodo account an OAuth access token (from a
     remote MCP client) belongs to. mcp_server then calls the rest of this API
@@ -992,7 +1021,7 @@ class WhoAmIView(APIView):
     revocable OAuth grant must not turn into a permanent credential."""
 
     authentication_classes = [OAuth2Authentication]
-    permission_classes = [IsAuthenticated, TokenHasScope]
+    permission_classes = [IsAuthenticated, TokenHasScope, OAuthTokenForMcp]
     required_scopes = ["tasks"]
 
     def get(self, request):

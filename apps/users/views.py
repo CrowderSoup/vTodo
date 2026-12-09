@@ -19,6 +19,39 @@ class HomeView(LoginRequiredMixin, View):
         return redirect("my_work:home")
 
 
+def _active_oauth_apps(user):
+    """Connected OAuth applications with a live (non-revoked, non-expired) refresh token."""
+    from django.db.models import Max, Min
+    from django.utils import timezone
+    from oauth2_provider.models import get_refresh_token_model, refresh_token_expire_timedelta
+
+    RefreshToken = get_refresh_token_model()
+    qs = RefreshToken.objects.filter(
+        user=user,
+        revoked__isnull=True,
+        application__isnull=False,
+        access_token__isnull=False,
+    )
+    expire_delta = refresh_token_expire_timedelta()
+    if expire_delta is not None:
+        qs = qs.filter(access_token__expires__gt=timezone.now() - expire_delta)
+
+    rows = (
+        qs.values("application_id", "application__name", "application__client_id")
+        .annotate(created=Min("created"), updated=Max("updated"))
+        .order_by("-updated")
+    )
+    return [
+        {
+            "id": row["application_id"],
+            "name": row["application__name"] or row["application__client_id"],
+            "created": row["created"],
+            "updated": row["updated"],
+        }
+        for row in rows
+    ]
+
+
 class SettingsGeneralView(LoginRequiredMixin, View):
     def get(self, request):
         from apps.accounts.linking import settings_connection_context
@@ -28,6 +61,7 @@ class SettingsGeneralView(LoginRequiredMixin, View):
             "timezones": _available_timezones(),
             "signed_in_email": primary_email(request.user),
             "devices": request.user.device_tokens.all(),
+            "oauth_apps": _active_oauth_apps(request.user),
             "active_tab": "general",
         }
         context.update(settings_connection_context(request.user))
@@ -295,6 +329,41 @@ class DeviceTokenRevokeView(LoginRequiredMixin, View):
     def post(self, request, pk):
         request.user.device_tokens.filter(pk=pk).delete()
         return render(request, "users/_device_tokens.html", {"devices": request.user.device_tokens.all()})
+
+
+class OAuthAppRevokeView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from django.db import transaction
+        from oauth2_provider.models import (
+            get_access_token_model,
+            get_application_model,
+            get_device_grant_model,
+            get_refresh_token_model,
+        )
+
+        RefreshToken = get_refresh_token_model()
+        AccessToken = get_access_token_model()
+        DeviceGrant = get_device_grant_model()
+        Application = get_application_model()
+
+        with transaction.atomic():
+            refreshes = list(
+                RefreshToken.objects.filter(
+                    user=request.user, application_id=pk, revoked__isnull=True
+                )
+            )
+            for rt in refreshes:
+                rt.revoke()
+            AccessToken.objects.filter(user=request.user, application_id=pk).delete()
+            app = Application.objects.filter(pk=pk).only("client_id").first()
+            if app is not None:
+                DeviceGrant.objects.filter(user=request.user, client_id=app.client_id).delete()
+
+        return render(
+            request,
+            "users/_oauth_apps.html",
+            {"oauth_apps": _active_oauth_apps(request.user)},
+        )
 
 
 def _status_list_context(request):

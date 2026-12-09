@@ -46,6 +46,9 @@ def source_for_request(request):
     if auth is None:
         return TaskActivity.SOURCE_WEB
     if isinstance(auth, get_access_token_model()):
+        app = getattr(auth, "application", None)
+        if app is not None and app.authorization_grant_type == app.GRANT_DEVICE_CODE:
+            return TaskActivity.SOURCE_API
         return TaskActivity.SOURCE_MCP
     if request.headers.get("X-Vtodo-Client", "").lower() == "mcp":
         return TaskActivity.SOURCE_MCP

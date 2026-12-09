@@ -52,7 +52,23 @@ class ActAsMixin:
 
 
 class OAuth2ActAsAuthentication(ActAsMixin, OAuth2Authentication):
-    """Remote MCP clients' OAuth tokens, forwarded by mcp_server."""
+    """OAuth2 bearer tokens (remote MCP clients and device-flow native apps).
+
+    Device-grant tokens cannot use X-Vtodo-Act-As: they act only as the user
+    who approved the device.
+    """
+
+    def authenticate(self, request):
+        result = OAuth2Authentication.authenticate(self, request)
+        if result is None:
+            return None
+        user, auth = result
+        app = getattr(auth, "application", None)
+        if app is not None and app.authorization_grant_type == app.GRANT_DEVICE_CODE:
+            if request.headers.get(ACT_AS_HEADER, "").strip():
+                raise PermissionDenied("Device-authorized apps can't act as an agent.")
+            return user, auth
+        return act_as(request, user), auth
 
 
 class ApiTokenAuthentication(ActAsMixin, TokenAuthentication):
