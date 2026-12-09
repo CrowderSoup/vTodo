@@ -48,6 +48,7 @@ def test_the_configured_jobs_exist(settings):
     assert {j.name for j in periodic.jobs()} == {
         "apps.integrations.tasks.sync_all_google_calendar_connections",
         "apps.attachments.tasks.purge_vupload_deletions",
+        "apps.api.tasks.purge_expired_device_grants",
     }
 
 

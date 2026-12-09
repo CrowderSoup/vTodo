@@ -3,7 +3,7 @@ from django.db import migrations
 
 def register_vchat_client(apps, schema_editor):
     Application = apps.get_model("oauth2_provider", "Application")
-    Application.objects.get_or_create(
+    Application.objects.update_or_create(
         client_id="vchat",
         defaults={
             "name": "vChat",
@@ -17,6 +17,11 @@ def register_vchat_client(apps, schema_editor):
     )
 
 
+def unregister_vchat_client(apps, schema_editor):
+    Application = apps.get_model("oauth2_provider", "Application")
+    Application.objects.filter(client_id="vchat").delete()
+
+
 class Migration(migrations.Migration):
     dependencies = [
         ("api", "0001_device_token"),
@@ -24,5 +29,5 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunPython(register_vchat_client, migrations.RunPython.noop),
+        migrations.RunPython(register_vchat_client, unregister_vchat_client),
     ]

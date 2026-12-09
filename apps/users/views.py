@@ -20,53 +20,36 @@ class HomeView(LoginRequiredMixin, View):
 
 
 def _active_oauth_apps(user):
-    """Connected OAuth applications with an active refresh or access token for `user`."""
+    """Connected OAuth applications with a live (non-revoked, non-expired) refresh token."""
+    from django.db.models import Max, Min
     from django.utils import timezone
-    from oauth2_provider.models import get_access_token_model, get_refresh_token_model
+    from oauth2_provider.models import get_refresh_token_model, refresh_token_expire_timedelta
 
     RefreshToken = get_refresh_token_model()
-    AccessToken = get_access_token_model()
-    now = timezone.now()
+    qs = RefreshToken.objects.filter(
+        user=user,
+        revoked__isnull=True,
+        application__isnull=False,
+        access_token__isnull=False,
+    )
+    expire_delta = refresh_token_expire_timedelta()
+    if expire_delta is not None:
+        qs = qs.filter(access_token__expires__gt=timezone.now() - expire_delta)
 
-    apps_by_id = {}
-    refreshes = (
-        RefreshToken.objects.filter(user=user, revoked__isnull=True, application__isnull=False)
-        .select_related("application")
+    rows = (
+        qs.values("application_id", "application__name", "application__client_id")
+        .annotate(created=Min("created"), updated=Max("updated"))
         .order_by("-updated")
     )
-    for rt in refreshes:
-        entry = apps_by_id.setdefault(
-            rt.application_id,
-            {
-                "id": rt.application_id,
-                "name": rt.application.name or rt.application.client_id,
-                "created": rt.created,
-                "updated": rt.updated,
-            },
-        )
-        if rt.updated and (entry["updated"] is None or rt.updated > entry["updated"]):
-            entry["updated"] = rt.updated
-        if rt.created and (entry["created"] is None or rt.created < entry["created"]):
-            entry["created"] = rt.created
-
-    tokens = (
-        AccessToken.objects.filter(user=user, application__isnull=False, expires__gt=now)
-        .select_related("application")
-        .order_by("-updated")
-    )
-    for tok in tokens:
-        entry = apps_by_id.get(tok.application_id)
-        if entry is None:
-            apps_by_id[tok.application_id] = {
-                "id": tok.application_id,
-                "name": tok.application.name or tok.application.client_id,
-                "created": tok.created,
-                "updated": tok.updated,
-            }
-        elif tok.updated and (entry["updated"] is None or tok.updated > entry["updated"]):
-            entry["updated"] = tok.updated
-
-    return sorted(apps_by_id.values(), key=lambda a: a["updated"] or a["created"], reverse=True)
+    return [
+        {
+            "id": row["application_id"],
+            "name": row["application__name"] or row["application__client_id"],
+            "created": row["created"],
+            "updated": row["updated"],
+        }
+        for row in rows
+    ]
 
 
 class SettingsGeneralView(LoginRequiredMixin, View):

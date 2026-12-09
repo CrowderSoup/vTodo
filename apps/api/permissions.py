@@ -1,9 +1,37 @@
+from django.conf import settings
 from oauth2_provider.models import get_access_token_model
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 AccessToken = get_access_token_model()
 
 TASKS_SCOPE = "tasks"
+
+
+def is_valid_mcp_token(access_token) -> bool:
+    """Whether an OAuth access token may authenticate to the MCP server.
+
+    Device-grant tokens (native apps such as vChat) are never accepted on MCP.
+    When VTODO_MCP_RESOURCE_URL is configured, the token must also carry that
+    RFC 8707 audience so unrestricted tokens cannot reach the MCP server.
+    """
+    if access_token is None:
+        return False
+    app = getattr(access_token, "application", None)
+    if app is not None and app.authorization_grant_type == app.GRANT_DEVICE_CODE:
+        return False
+    mcp_resource = settings.VTODO_MCP_RESOURCE_URL
+    if mcp_resource and mcp_resource not in (access_token.resource or []):
+        return False
+    return True
+
+
+class OAuthTokenForMcp(BasePermission):
+    """Restrict MCP-only OAuth endpoints (e.g. WhoAmIView) to valid MCP tokens."""
+
+    def has_permission(self, request, view):
+        if isinstance(request.auth, AccessToken):
+            return is_valid_mcp_token(request.auth)
+        return False
 
 
 class OAuthTokenHasTasksScope(BasePermission):

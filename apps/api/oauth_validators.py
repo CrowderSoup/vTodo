@@ -9,7 +9,6 @@ from oauth2_provider.models import (
 )
 from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauth2_provider.settings import oauth2_settings
-from oauthlib.oauth2.rfc8628.grant_types.device_code import DeviceCodeGrant
 
 AccessToken = get_access_token_model()
 RefreshToken = get_refresh_token_model()
@@ -67,28 +66,13 @@ class VtodoOAuth2Validator(FastClientSecrets, OAuth2Validator):
     caller's next tool call fails even though it did nothing wrong.
     """
 
-    def validate_device_code(self, client_id, code, request, *args, **kwargs):
-        """Bridge oauthlib 4.0.1+ DeviceCodeGrant validator hooks when present."""
-        grant = (
-            DeviceGrant.objects.select_for_update()
-            .select_related("user")
-            .filter(device_code=code, client_id=client_id)
-            .first()
-        )
-        if grant is None:
-            return None
-        if grant.is_expired():
-            return getattr(DeviceCodeGrant, "DEVICE_CODE_EXPIRED", None)
-        if grant.status == grant.AUTHORIZATION_PENDING:
-            return getattr(DeviceCodeGrant, "DEVICE_CODE_PENDING", None)
-        if grant.status == grant.DENIED:
-            return getattr(DeviceCodeGrant, "DEVICE_CODE_DENIED", None)
-        if grant.status != grant.AUTHORIZED or grant.user is None or not grant.user.is_active:
-            return None
-        request.user = grant.user
-        request.scopes = grant.scope.split()
-        request._native_device_grant_id = grant.pk
-        return getattr(DeviceCodeGrant, "DEVICE_CODE_AUTHORIZED", True)
+    def rotate_refresh_token(self, request):
+        """Rotate refresh tokens for public native device-grant clients; keep
+        MCP (authorization_code) clients non-rotating."""
+        client = getattr(request, "client", None)
+        if client is not None and client.authorization_grant_type == client.GRANT_DEVICE_CODE:
+            return True
+        return super().rotate_refresh_token(request)
 
     def _save_bearer_token(self, token, request, *args, **kwargs):
         if self._reuse_fresh_access_token(token, request):
@@ -96,10 +80,7 @@ class VtodoOAuth2Validator(FastClientSecrets, OAuth2Validator):
         result = super()._save_bearer_token(token, request, *args, **kwargs)
         # Same transaction as token creation, while NativeTokenView holds its
         # row lock: an approved device code can issue tokens only once.
-        grant_id = getattr(request, "_native_device_grant_id", None)
-        if grant_id is not None:
-            DeviceGrant.objects.filter(pk=grant_id).delete()
-        elif request.grant_type == DEVICE_CODE_GRANT_TYPE:
+        if request.grant_type == DEVICE_CODE_GRANT_TYPE:
             device_code = getattr(request, "device_code", None)
             if device_code and getattr(request, "client", None) is not None:
                 DeviceGrant.objects.filter(

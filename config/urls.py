@@ -9,6 +9,9 @@ from apps.api.device_oauth import (
     DeviceVerificationView,
     NativeDeviceAuthorizationView,
     NativeTokenView,
+    VtodoDCRManagementView,
+    VtodoDCRView,
+    device_route_disabled,
 )
 from apps.users.views import HomeView
 from config import app_links
@@ -39,12 +42,17 @@ urlpatterns = [
         "",
         include((oauth2_metadata_urlpatterns, "oauth2_provider"), namespace="oauth2_metadata"),
     ),
-    # RFC 8628 device flow endpoints & verification page override DOT's defaults
-    # (apps/api/device_oauth.py); reverse('oauth2_provider:...') keeps working
-    # through the include below.
+    # RFC 8628 device flow endpoints, DCR guard, and verification page override
+    # DOT's defaults (apps/api/device_oauth.py); reverse('oauth2_provider:...')
+    # keeps working through the include below. DOT's separate device-confirm
+    # and device-grant-status routes are disabled (404).
     path("o/device-authorization/", NativeDeviceAuthorizationView.as_view()),
     path("o/token/", NativeTokenView.as_view()),
     path("o/device/", DeviceVerificationView.as_view()),
+    path("o/device-confirm/<slug:client_id>/<slug:user_code>", device_route_disabled),
+    path("o/device-grant-status/<slug:client_id>/<slug:user_code>", device_route_disabled),
+    path("o/register/", VtodoDCRView.as_view()),
+    path("o/register/<str:client_id>/", VtodoDCRManagementView.as_view()),
     path("o/", include("oauth2_provider.urls", namespace="oauth2_provider")),
     # REST API
     path("api/v1/", include("apps.api.urls")),

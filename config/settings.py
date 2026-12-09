@@ -130,6 +130,12 @@ SPECTACULAR_SETTINGS = {
 # vtodo's own public origin (also used by mcp_server and RFC 8628 verification URIs).
 VTODO_PUBLIC_URL = env("VTODO_API_URL", default="https://vtodo.crowdersoup.com").rstrip("/")
 
+# Only allowlisted first-party native clients may use the RFC 8628 device flow.
+# DCR is open for MCP clients, so without this allowlist anyone could register
+# a fake "vChat" client and phish users through /o/device/.
+VTODO_DEVICE_FLOW_CLIENT_IDS = {"vchat"}
+VTODO_DEVICE_CODE_EXPIRE_SECONDS = 600
+
 # OAuth 2.1 authorization server (django-oauth-toolkit) — lets remote MCP
 # clients (Claude Desktop/Code) and native apps (RFC 8628 device flow, e.g.
 # vChat) authorize against a vtodo account instead of using a shared static
@@ -138,7 +144,7 @@ VTODO_PUBLIC_URL = env("VTODO_API_URL", default="https://vtodo.crowdersoup.com")
 OAUTH2_PROVIDER = {
     "PKCE_REQUIRED": True,
     "SCOPES": {
-        "tasks": "Read and write your vtodo tasks, statuses, and comments",
+        "tasks": "Read and change your tasks, projects, and workspaces",
     },
     "DEFAULT_SCOPES": ["tasks"],
     "ACCESS_TOKEN_EXPIRE_SECONDS": 3600,
@@ -355,6 +361,7 @@ RUN_PERIODIC_JOBS = env.bool("RUN_PERIODIC_JOBS", default=False)
 PERIODIC_JOBS = {
     "apps.integrations.tasks.sync_all_google_calendar_connections": 600,
     "apps.attachments.tasks.purge_vupload_deletions": 600,
+    "apps.api.tasks.purge_expired_device_grants": 3600,
 }
 # GlitchTip heartbeat monitors, pinged when a scheduled job finishes
 # (config/periodic.py). Empty URL: no ping. The URLs are secrets (the UUID is

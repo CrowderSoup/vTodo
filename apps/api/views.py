@@ -47,7 +47,7 @@ from apps.attachments.models import Attachment
 from apps.workspaces.access import can_delete_comment, memberships_for
 
 from .models import DeviceToken
-from .permissions import OAuthTokenHasTasksScope, WorkspaceRolePermission
+from .permissions import OAuthTokenForMcp, OAuthTokenHasTasksScope, WorkspaceRolePermission
 from .serializers import (
     AssigneeSerializer,
     AttachmentFinishSerializer,
@@ -992,7 +992,7 @@ class WhoAmIView(APIView):
     revocable OAuth grant must not turn into a permanent credential."""
 
     authentication_classes = [OAuth2Authentication]
-    permission_classes = [IsAuthenticated, TokenHasScope]
+    permission_classes = [IsAuthenticated, TokenHasScope, OAuthTokenForMcp]
     required_scopes = ["tasks"]
 
     def get(self, request):
