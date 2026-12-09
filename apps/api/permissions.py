@@ -11,17 +11,21 @@ def is_valid_mcp_token(access_token) -> bool:
     """Whether an OAuth access token may authenticate to the MCP server.
 
     Device-grant tokens (native apps such as vChat) are never accepted on MCP.
-    When VTODO_MCP_RESOURCE_URL is configured, the token must also carry that
-    RFC 8707 audience so unrestricted tokens cannot reach the MCP server.
+    Existing authorization-code MCP tokens with no RFC 8707 resource indicator
+    continue to work so pre-existing connectors don't break; tokens that carry
+    a resource must include VTODO_MCP_RESOURCE_URL (rejecting tokens scoped to
+    another resource such as /api/v1/ or a third-party URL).
     """
     if access_token is None:
         return False
     app = getattr(access_token, "application", None)
     if app is not None and app.authorization_grant_type == app.GRANT_DEVICE_CODE:
         return False
-    mcp_resource = settings.VTODO_MCP_RESOURCE_URL
-    if mcp_resource and mcp_resource not in (access_token.resource or []):
-        return False
+    audiences = access_token.resource or []
+    if audiences:
+        mcp_resource = settings.VTODO_MCP_RESOURCE_URL
+        if not mcp_resource or mcp_resource not in audiences:
+            return False
     return True
 
 

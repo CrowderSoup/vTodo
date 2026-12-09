@@ -179,12 +179,25 @@ def test_full_device_flow_creates_task_calls_api_and_rotates_refresh_token(clien
     assert replay_resp.status_code == 400
     assert replay_resp.json()["error"] == "invalid_grant"
 
-    # 6. Bearer token can create tasks and read workspaces, projects, and assignees.
+    # 6. Bearer token can inspect /api/v1/me/, create tasks (assigning self), and read workspaces/projects/assignees.
     api = _bearer_client(tokens["access_token"])
 
-    create_resp = api.post(reverse("task-list"), {"title": "Buy milk from vChat"}, format="json")
+    me_resp = api.get(reverse("api-me"))
+    assert me_resp.status_code == 200
+    assert me_resp.data == {
+        "id": user.pk,
+        "username": "device-alice",
+        "display_name": "Alice",
+    }
+
+    create_resp = api.post(
+        reverse("task-list"),
+        {"title": "Buy milk from vChat", "assignee": me_resp.data["id"]},
+        format="json",
+    )
     assert create_resp.status_code == 201
     task = Task.objects.get(user=user, title="Buy milk from vChat")
+    assert task.assignee_id == user.pk
     activity = TaskActivity.objects.filter(task_pk=task.pk, action=TaskActivity.CREATED).first()
     assert activity is not None
     assert activity.source == TaskActivity.SOURCE_API
@@ -363,22 +376,36 @@ def test_device_token_cannot_use_act_as_or_access_mcp(client, settings, transact
 
     assert asyncio.run(mcp_list_tools(tokens["access_token"])).status_code == 401
 
-    # Unrestricted auth-code token (missing MCP audience) is also rejected by MCP.
+    # Existing MCP auth-code tokens without an RFC 8707 resource continue to work.
     mcp_app_model = Application.objects.create(
         user=user,
         name="Claude",
         client_type=Application.CLIENT_PUBLIC,
         authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
     )
-    unrestricted = AccessToken.objects.create(
+    legacy_mcp = AccessToken.objects.create(
         user=user,
         application=mcp_app_model,
-        token="unrestricted-auth-code-token",
+        token="legacy-mcp-no-resource-token",
         expires=timezone.now() + timedelta(hours=1),
         scope="tasks",
         resource=[],
     )
-    assert asyncio.run(mcp_list_tools(unrestricted.token)).status_code == 401
+    assert asyncio.run(mcp_list_tools(legacy_mcp.token)).status_code == 200
+    assert _bearer_client(legacy_mcp.token).get(reverse("mcp-whoami")).status_code == 200
+
+    # Tokens bound to a different, non-MCP resource (even the API's own /api/v1/
+    # prefix, which passes validate_resource_as_url_prefix on whoami) are rejected by MCP.
+    api_only = AccessToken.objects.create(
+        user=user,
+        application=mcp_app_model,
+        token="non-mcp-resource-token",
+        expires=timezone.now() + timedelta(hours=1),
+        scope="tasks",
+        resource=["http://testserver/api/v1/", "http://localhost:8000/api/v1/"],
+    )
+    assert asyncio.run(mcp_list_tools(api_only.token)).status_code == 401
+    assert _bearer_client(api_only.token).get(reverse("mcp-whoami")).status_code == 403
 
     # Properly audience-bound MCP token still works.
     mcp_token = AccessToken.objects.create(
@@ -390,6 +417,42 @@ def test_device_token_cannot_use_act_as_or_access_mcp(client, settings, transact
         resource=[mcp_resource],
     )
     assert asyncio.run(mcp_list_tools(mcp_token.token)).status_code == 200
+
+
+def test_api_me_accepts_api_tokens_and_requires_auth_and_tasks_scope(client):
+    from rest_framework.authtoken.models import Token
+
+    from apps.api.models import DeviceToken
+
+    user = User.objects.create_user(username="me-user", display_name="Grace")
+
+    # Anonymous rejected.
+    assert APIClient().get(reverse("api-me")).status_code == 401
+
+    # DRF API token works.
+    drf_token = Token.objects.create(user=user)
+    tok_api = APIClient()
+    tok_api.credentials(HTTP_AUTHORIZATION=f"Token {drf_token.key}")
+    resp = tok_api.get(reverse("api-me"))
+    assert resp.status_code == 200
+    assert resp.data == {"id": user.pk, "username": "me-user", "display_name": "Grace"}
+
+    # Android DeviceToken (vtd_) works.
+    _, raw_device = DeviceToken.issue(user, "Phone")
+    dev_api = APIClient()
+    dev_api.credentials(HTTP_AUTHORIZATION=f"Token {raw_device}")
+    assert dev_api.get(reverse("api-me")).status_code == 200
+
+    # OAuth token without `tasks` scope rejected with 403.
+    app = Application.objects.get(client_id="vchat")
+    no_scope = AccessToken.objects.create(
+        user=user,
+        application=app,
+        token="no-tasks-scope-token",
+        expires=timezone.now() + timedelta(hours=1),
+        scope="read",
+    )
+    assert _bearer_client(no_scope.token).get(reverse("api-me")).status_code == 403
 
 
 def test_manual_code_entry_normalizes_case_and_hyphens(client):
