@@ -97,15 +97,17 @@ def _token_is_valid(token: str) -> bool:
     from django.db import close_old_connections
     from oauth2_provider.oauth2_backends import get_oauthlib_core
 
+    from apps.api.permissions import is_valid_mcp_token
+
     try:
-        valid, _request = get_oauthlib_core().server.verify_request(
+        valid, oauth_request = get_oauthlib_core().server.verify_request(
             _settings.whoami_url,
             "GET",
             "",
             {"Authorization": f"Bearer {token}"},
             scopes=["tasks"],
         )
-        return bool(valid)
+        return bool(valid) and is_valid_mcp_token(getattr(oauth_request, "access_token", None))
     finally:
         # What request_finished did after the whoami GET: hand this worker
         # thread's connection back to the pool.
