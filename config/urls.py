@@ -5,6 +5,11 @@ from django.views.generic import RedirectView
 from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
 from oauth2_provider.urls import metadata_urlpatterns as oauth2_metadata_urlpatterns
 
+from apps.api.device_oauth import (
+    DeviceVerificationView,
+    NativeDeviceAuthorizationView,
+    NativeTokenView,
+)
 from apps.users.views import HomeView
 from config import app_links
 
@@ -34,6 +39,12 @@ urlpatterns = [
         "",
         include((oauth2_metadata_urlpatterns, "oauth2_provider"), namespace="oauth2_metadata"),
     ),
+    # RFC 8628 device flow endpoints & verification page override DOT's defaults
+    # (apps/api/device_oauth.py); reverse('oauth2_provider:...') keeps working
+    # through the include below.
+    path("o/device-authorization/", NativeDeviceAuthorizationView.as_view()),
+    path("o/token/", NativeTokenView.as_view()),
+    path("o/device/", DeviceVerificationView.as_view()),
     path("o/", include("oauth2_provider.urls", namespace="oauth2_provider")),
     # REST API
     path("api/v1/", include("apps.api.urls")),

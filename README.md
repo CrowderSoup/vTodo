@@ -135,6 +135,22 @@ With the default `OIDC_PROVIDER_ID` that is `/accounts/oidc/oidc/login/callback/
 
 Linking keeps a single user row. A first OpenID Connect login with a verified email attaches to the user who already has that email, including an account created with Google, so tasks, API tokens, Android device logins, and MCP access stay on that user. An unverified email (`email_verified: false`) is refused. Pocket ID, for one, reports a new account's email as unverified until an admin marks it verified or turns on **Emails Verified** in its application configuration. A brand-new verified email follows the same private and invite-only signup gate as Google. From Settings → General → Connected accounts, a signed-in user can connect the OpenID Connect provider to the account they are already using. If that identity, or its verified email, already belongs to a different user, connecting is refused and neither user is changed.
 
+### Native apps (OAuth 2.0 Device Authorization Grant)
+
+Native apps such as vChat can sign in with the OAuth 2.0 Device Authorization Grant (RFC 8628) without asking users to paste API tokens. A public OAuth client (`client_id`: `vchat`, no secret, scope `tasks`) is registered by migration.
+
+1. **Request a device code** — `POST /o/device-authorization/` (`application/x-www-form-urlencoded`):
+   - Form fields: `client_id=vchat&scope=tasks`
+   - Response (`200`): `device_code`, `user_code` (formatted `XXXX-XXXX`), `verification_uri` (`https://<VTODO_API_URL>/o/device/`), `verification_uri_complete`, `expires_in`, and `interval` (seconds).
+2. **User approves in the browser** — open `verification_uri_complete` (or visit `/o/device/` and enter `user_code`). The page requires a normal vTodo web login (Google or OpenID Connect / passkey), shows the requesting app name and verification code, and lets the user **Approve** or **Deny**.
+3. **Poll for tokens** — `POST /o/token/` (`application/x-www-form-urlencoded`):
+   - Form fields: `grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=<device_code>&client_id=vchat`
+   - While waiting, the endpoint returns `400` with `authorization_pending` (or `slow_down` if polled faster than `interval`), `access_denied` if denied, or `expired_token` if expired.
+   - Once approved, it returns `200` with `access_token` (1 hour), `refresh_token` (30 days idle expiry), `token_type: "Bearer"`, and `scope: "tasks"`. Each approved `device_code` is single-use.
+4. **Call the REST API** — send `Authorization: Bearer <access_token>` to `/api/v1/tasks/`, `/api/v1/workspaces/`, `/api/v1/projects/`, and `/api/v1/assignees/` (with optional `X-Workspace-Id` header to target a shared workspace). Refresh expired access tokens at `POST /o/token/` with `grant_type=refresh_token&refresh_token=<refresh_token>&client_id=vchat`.
+
+Connected apps are listed under **Settings → General → Connected apps**, where disconnecting an app revokes its access and refresh tokens immediately.
+
 ## Running tests
 
 ```bash

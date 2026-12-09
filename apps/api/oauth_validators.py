@@ -2,12 +2,20 @@ from datetime import timedelta
 
 from django.contrib.auth.hashers import get_hasher, identify_hasher, make_password
 from django.utils import timezone
-from oauth2_provider.models import get_access_token_model, get_refresh_token_model
+from oauth2_provider.models import (
+    get_access_token_model,
+    get_device_grant_model,
+    get_refresh_token_model,
+)
 from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauth2_provider.settings import oauth2_settings
+from oauthlib.oauth2.rfc8628.grant_types.device_code import DeviceCodeGrant
 
 AccessToken = get_access_token_model()
 RefreshToken = get_refresh_token_model()
+DeviceGrant = get_device_grant_model()
+
+DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
 
 class FastClientSecrets:
@@ -59,10 +67,46 @@ class VtodoOAuth2Validator(FastClientSecrets, OAuth2Validator):
     caller's next tool call fails even though it did nothing wrong.
     """
 
+    def validate_device_code(self, client_id, code, request, *args, **kwargs):
+        """Bridge oauthlib 4.0.1+ DeviceCodeGrant validator hooks when present."""
+        grant = (
+            DeviceGrant.objects.select_for_update()
+            .select_related("user")
+            .filter(device_code=code, client_id=client_id)
+            .first()
+        )
+        if grant is None:
+            return None
+        if grant.is_expired():
+            return getattr(DeviceCodeGrant, "DEVICE_CODE_EXPIRED", None)
+        if grant.status == grant.AUTHORIZATION_PENDING:
+            return getattr(DeviceCodeGrant, "DEVICE_CODE_PENDING", None)
+        if grant.status == grant.DENIED:
+            return getattr(DeviceCodeGrant, "DEVICE_CODE_DENIED", None)
+        if grant.status != grant.AUTHORIZED or grant.user is None or not grant.user.is_active:
+            return None
+        request.user = grant.user
+        request.scopes = grant.scope.split()
+        request._native_device_grant_id = grant.pk
+        return getattr(DeviceCodeGrant, "DEVICE_CODE_AUTHORIZED", True)
+
     def _save_bearer_token(self, token, request, *args, **kwargs):
         if self._reuse_fresh_access_token(token, request):
             return
-        super()._save_bearer_token(token, request, *args, **kwargs)
+        result = super()._save_bearer_token(token, request, *args, **kwargs)
+        # Same transaction as token creation, while NativeTokenView holds its
+        # row lock: an approved device code can issue tokens only once.
+        grant_id = getattr(request, "_native_device_grant_id", None)
+        if grant_id is not None:
+            DeviceGrant.objects.filter(pk=grant_id).delete()
+        elif request.grant_type == DEVICE_CODE_GRANT_TYPE:
+            device_code = getattr(request, "device_code", None)
+            if device_code and getattr(request, "client", None) is not None:
+                DeviceGrant.objects.filter(
+                    device_code=device_code,
+                    client_id=request.client.client_id,
+                ).delete()
+        return result
 
     def _reuse_fresh_access_token(self, token, request) -> bool:
         if request.grant_type != "refresh_token" or self.rotate_refresh_token(request):

@@ -19,6 +19,56 @@ class HomeView(LoginRequiredMixin, View):
         return redirect("my_work:home")
 
 
+def _active_oauth_apps(user):
+    """Connected OAuth applications with an active refresh or access token for `user`."""
+    from django.utils import timezone
+    from oauth2_provider.models import get_access_token_model, get_refresh_token_model
+
+    RefreshToken = get_refresh_token_model()
+    AccessToken = get_access_token_model()
+    now = timezone.now()
+
+    apps_by_id = {}
+    refreshes = (
+        RefreshToken.objects.filter(user=user, revoked__isnull=True, application__isnull=False)
+        .select_related("application")
+        .order_by("-updated")
+    )
+    for rt in refreshes:
+        entry = apps_by_id.setdefault(
+            rt.application_id,
+            {
+                "id": rt.application_id,
+                "name": rt.application.name or rt.application.client_id,
+                "created": rt.created,
+                "updated": rt.updated,
+            },
+        )
+        if rt.updated and (entry["updated"] is None or rt.updated > entry["updated"]):
+            entry["updated"] = rt.updated
+        if rt.created and (entry["created"] is None or rt.created < entry["created"]):
+            entry["created"] = rt.created
+
+    tokens = (
+        AccessToken.objects.filter(user=user, application__isnull=False, expires__gt=now)
+        .select_related("application")
+        .order_by("-updated")
+    )
+    for tok in tokens:
+        entry = apps_by_id.get(tok.application_id)
+        if entry is None:
+            apps_by_id[tok.application_id] = {
+                "id": tok.application_id,
+                "name": tok.application.name or tok.application.client_id,
+                "created": tok.created,
+                "updated": tok.updated,
+            }
+        elif tok.updated and (entry["updated"] is None or tok.updated > entry["updated"]):
+            entry["updated"] = tok.updated
+
+    return sorted(apps_by_id.values(), key=lambda a: a["updated"] or a["created"], reverse=True)
+
+
 class SettingsGeneralView(LoginRequiredMixin, View):
     def get(self, request):
         from apps.accounts.linking import settings_connection_context
@@ -28,6 +78,7 @@ class SettingsGeneralView(LoginRequiredMixin, View):
             "timezones": _available_timezones(),
             "signed_in_email": primary_email(request.user),
             "devices": request.user.device_tokens.all(),
+            "oauth_apps": _active_oauth_apps(request.user),
             "active_tab": "general",
         }
         context.update(settings_connection_context(request.user))
@@ -295,6 +346,41 @@ class DeviceTokenRevokeView(LoginRequiredMixin, View):
     def post(self, request, pk):
         request.user.device_tokens.filter(pk=pk).delete()
         return render(request, "users/_device_tokens.html", {"devices": request.user.device_tokens.all()})
+
+
+class OAuthAppRevokeView(LoginRequiredMixin, View):
+    def post(self, request, pk):
+        from django.db import transaction
+        from oauth2_provider.models import (
+            get_access_token_model,
+            get_application_model,
+            get_device_grant_model,
+            get_refresh_token_model,
+        )
+
+        RefreshToken = get_refresh_token_model()
+        AccessToken = get_access_token_model()
+        DeviceGrant = get_device_grant_model()
+        Application = get_application_model()
+
+        with transaction.atomic():
+            refreshes = list(
+                RefreshToken.objects.filter(
+                    user=request.user, application_id=pk, revoked__isnull=True
+                )
+            )
+            for rt in refreshes:
+                rt.revoke()
+            AccessToken.objects.filter(user=request.user, application_id=pk).delete()
+            app = Application.objects.filter(pk=pk).only("client_id").first()
+            if app is not None:
+                DeviceGrant.objects.filter(user=request.user, client_id=app.client_id).delete()
+
+        return render(
+            request,
+            "users/_oauth_apps.html",
+            {"oauth_apps": _active_oauth_apps(request.user)},
+        )
 
 
 def _status_list_context(request):
