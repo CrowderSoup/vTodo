@@ -250,7 +250,10 @@ class NativeTokenView(TokenView):
         DeviceGrant = get_device_grant_model()
         with transaction.atomic():
             grant = (
-                DeviceGrant.objects.select_for_update()
+                # Lock only the grant row: Postgres refuses FOR UPDATE on the
+                # nullable side of the outer join that select_related("user")
+                # adds (SQLite, which the tests use, doesn't care).
+                DeviceGrant.objects.select_for_update(of=("self",))
                 .select_related("user")
                 .filter(device_code=device_code, client_id=client_id)
                 .first()
