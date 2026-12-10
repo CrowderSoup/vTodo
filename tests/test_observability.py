@@ -22,9 +22,19 @@ from apps.users.models import User
 def sent():
     transport = MemoryTransport()
     assert observability.init("web", dsn="https://key@errors.example.test/1", transport=transport)
-    yield transport
+    # A real request gets an isolation scope of its own from the SDK's WSGI
+    # and ASGI wrappers, but the test client skips those, so UserMiddleware's
+    # event processors would pile up on one scope from test to test, and an
+    # earlier test's user would be the one an event names. (SQLite hid this:
+    # it hands a rolled-back user's id to the next test's user.)
+    with sentry_sdk.isolation_scope():
+        yield transport
     sentry_sdk.get_client().flush()
-    sentry_sdk.init()  # no DSN: back to sending nothing
+    # Off, as when there's no DSN. sentry_sdk.init() with no DSN would still
+    # count as initialized, so UserMiddleware would go on adding a processor
+    # to the shared scope on every later test's request, and each request's
+    # scope (forked from that one) would name those tests' users.
+    sentry_sdk.get_global_scope().set_client(None)
 
 
 # --- a tiny urlconf: a page that fails, an API view, and the health check ----
@@ -124,6 +134,20 @@ def wsgi_get(path, **headers):
     status = []
     body = b"".join(get_wsgi_application()(environ, lambda s, h, *a: status.append(s)))
     return int(status[0].split()[0]), body
+
+
+@pytest.mark.django_db(transaction=True)
+def test_each_request_names_only_its_own_user(urls, sent):
+    """UserMiddleware adds its event processor to the isolation scope, which
+    the SDK forks for every real request: one request's user never ends up
+    on the next request's errors."""
+    first, second = User.objects.create_user(username="first"), User.objects.create_user(username="second")
+    assert wsgi_get("/api/fail/", HTTP_X_TEST_USER=str(first.pk))[0] == 500
+    assert wsgi_get("/api/fail/", HTTP_X_TEST_USER=str(second.pk))[0] == 500
+    sentry_sdk.get_client().flush()
+
+    events = [e for e in sent.items("event") if e.get("exception")]
+    assert [e["user"]["id"] for e in events] == [str(first.pk), str(second.pk)]
 
 
 @pytest.mark.django_db(transaction=True)

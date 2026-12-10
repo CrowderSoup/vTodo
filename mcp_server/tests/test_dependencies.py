@@ -24,12 +24,28 @@ def avery(db):
 
 @pytest.fixture
 def tools(avery, monkeypatch):
+    from django.core.signals import request_finished, request_started
+    from django.db import close_old_connections
     from rest_framework.authtoken.models import Token
 
-    token, _ = Token.objects.get_or_create(user=avery)
-    client = VtodoClient("http://testserver", token.key, session=inprocess.session())
-    monkeypatch.setattr(server, "_current_client", lambda: client)
-    return server
+    # inprocess.py calls Django's real WSGI handler, which fires
+    # close_old_connections at the start and end of each request. In
+    # production that hands the tool thread's connection back to the pool;
+    # here the test runs inside a transaction on this same connection, and
+    # closing it mid-test throws the test's data away (Postgres refuses the
+    # next query: "Cannot open a new connection in an atomic block"; SQLite's
+    # in-memory database just never closes). Django's own test client
+    # disconnects these signals for the same reason.
+    request_started.disconnect(close_old_connections)
+    request_finished.disconnect(close_old_connections)
+    try:
+        token, _ = Token.objects.get_or_create(user=avery)
+        client = VtodoClient("http://testserver", token.key, session=inprocess.session())
+        monkeypatch.setattr(server, "_current_client", lambda: client)
+        yield server
+    finally:
+        request_started.connect(close_old_connections)
+        request_finished.connect(close_old_connections)
 
 
 def _task(user, title):
