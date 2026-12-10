@@ -27,7 +27,11 @@ def sent():
     observability.init("mcp", dsn="https://key@errors.example.test/1", transport=transport)
     yield transport
     sentry_sdk.get_client().flush()
-    sentry_sdk.init()
+    # Off, as when there's no DSN. sentry_sdk.init() with no DSN would still
+    # count as initialized, so UserMiddleware would go on adding a processor
+    # to the shared scope on every later test's request, and each request's
+    # scope (forked from that one) would name those tests' users.
+    sentry_sdk.get_global_scope().set_client(None)
 
 
 def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
