@@ -8,6 +8,7 @@ import sentry_sdk
 from starlette.testclient import TestClient
 
 import observability
+from config.asgi import make_mcp_app
 from mcp_server import server
 from mcp_server.client import VtodoAPIError
 from observability.testing import MemoryTransport
@@ -43,11 +44,10 @@ def test_a_tool_call_is_one_trace_with_the_api_call_in_it(monkeypatch, sent):
         return [{"id": 1, "name": "Personal"}]
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", list_workspaces)
-    monkeypatch.setattr(server.mcp, "_session_manager", None)
     monkeypatch.setattr(server, "_token_is_valid", lambda token: True)
     server._whoami_cache.clear()
     server._vtodo_clients.clear()
-    with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
+    with TestClient(make_mcp_app(), base_url="http://localhost") as http:
         r = http.post("/mcp", headers=HEADERS, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "list_workspaces", "arguments": {}},
@@ -69,19 +69,20 @@ def test_a_bug_in_a_tool_is_reported(monkeypatch, sent):
         raise RuntimeError("list_workspaces broke")
 
     monkeypatch.setattr(server.VtodoClient, "list_workspaces", broken)
-    monkeypatch.setattr(server.mcp, "_session_manager", None)
     monkeypatch.setattr(server, "_token_is_valid", lambda token: True)
     server._whoami_cache.clear()
     server._vtodo_clients.clear()
-    with TestClient(server.mcp.streamable_http_app(), base_url="http://localhost") as http:
+    with TestClient(make_mcp_app(), base_url="http://localhost") as http:
         r = http.post("/mcp", headers=HEADERS, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "list_workspaces", "arguments": {}},
         })
     assert r.json()["result"]["isError"]
     sentry_sdk.get_client().flush()
+    # Once: MCPServer logs it (logger.exception), and the tool wrapper
+    # doesn't report it again. The bug is the logged error's cause.
     (event,) = [e for e in sent.items("event") if e.get("exception")]
-    assert event["exception"]["values"][-1]["value"] == "list_workspaces broke"
+    assert "list_workspaces broke" in [v["value"] for v in event["exception"]["values"]]
 
 
 @pytest.mark.parametrize(("status", "level"), [(401, logging.WARNING), (500, logging.WARNING), (404, logging.INFO)])

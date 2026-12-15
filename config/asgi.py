@@ -29,6 +29,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 django_app = get_asgi_application()
 
 from django.conf import settings  # noqa: E402
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 
 from mcp_server.server import mcp  # noqa: E402
 
@@ -57,8 +58,24 @@ def mcp_host() -> str:
 def make_mcp_app():
     """A fresh MCP app. Its session manager starts once per instance, so
     tests build their own."""
-    mcp._session_manager = None
-    return mcp.streamable_http_app()
+    return mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        # No per-client sessions. Every tool call here is a separate request
+        # to the API, and nothing is pushed back to the client, so a session
+        # has nothing to hold. Stateful sessions lived in this process's
+        # memory. They ended after 30 idle minutes and on every deploy (each
+        # merge to main), and after that the client's session id got a 404
+        # and the connector broke mid-conversation. A deploy is also when new
+        # tools show up.
+        stateless_http=True,
+        # Each tool result is one JSON response instead of an SSE stream, so
+        # kamal-proxy has no long-lived stream to buffer or time out.
+        json_response=True,
+        # DNS-rebinding protection is for servers on localhost. This one is
+        # public behind kamal-proxy, which only routes vtodo's own hostnames
+        # here, and every request needs an OAuth token.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
 
 
 def _host(scope) -> str:

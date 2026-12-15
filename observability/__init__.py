@@ -103,7 +103,7 @@ def init(component: str, **overrides: Any) -> bool:
         # send_default_pii stays at its default (off): no cookies, auth
         # headers or IPs. UserMiddleware adds who the user was (user_info).
         "max_request_body_size": "never",
-        # The SDK's MCP integration patches FastMCP at init, but mcp_server
+        # The SDK's MCP integration patches the MCP SDK at init, but mcp_server
         # registers its tools at import, before init runs, so it would
         # record nothing. mcp_server's _tool makes the tool spans itself.
         "disabled_integrations": [MCPIntegration()],

@@ -29,9 +29,7 @@ import sentry_sdk
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.mcpserver import MCPServer
 
 from . import inprocess
 from .client import VtodoAPIError, VtodoClient
@@ -275,7 +273,7 @@ def _client(workspace: int | str | None = None, act_as: int | str | None = None)
     return client if workspace_id is None else client.in_workspace(workspace_id)
 
 
-mcp = FastMCP(
+mcp = MCPServer(
     "vtodo",
     # Only used over HTTP; stdio has no transport to authenticate.
     token_verifier=_VtodoTokenVerifier(),
@@ -288,21 +286,9 @@ mcp = FastMCP(
         # doesn't learn the token's resource, so the SDK can't also check it.
         validate_token_resource=False,
     ),
-    # No per-client sessions. Every tool call here is a separate request to
-    # the API, and nothing is pushed back to the client, so a session has
-    # nothing to hold. Stateful sessions lived in this process's memory. They
-    # ended after 30 idle minutes and on every deploy (each merge to main),
-    # and after that the client's session id got a 404 and the connector
-    # broke mid-conversation. A deploy is also when new tools show up.
-    stateless_http=True,
-    # Each tool result is one JSON response instead of an SSE stream, so
-    # kamal-proxy has no long-lived stream to buffer or time out.
-    json_response=True,
-    # DNS-rebinding protection is for servers on localhost. This one is public
-    # behind kamal-proxy, which only routes vtodo's own hostnames here, and
-    # every request needs an OAuth token.
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
+# The HTTP transport's options (stateless, JSON responses, no DNS-rebinding
+# check) are given where the app is built: config/asgi.py:make_mcp_app.
 
 
 def _profiled(fn: Callable[..., str], *a: Any, **kw: Any) -> str:
@@ -316,28 +302,24 @@ def _profiled(fn: Callable[..., str], *a: Any, **kw: Any) -> str:
 
 def _tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., str]], Callable[..., str]]:
     """@mcp.tool() for the sync tools below. They make blocking requests
-    calls to the API. FastMCP calls a sync tool on the event loop, so one
-    slow API call stopped every other request in this process, including
-    other people's token checks. This registers a coroutine that runs the
-    tool in a worker thread (contextvars, so get_access_token, come along)
-    and leaves the plain function in place for tests."""
+    calls to the API, so each runs in a worker thread, off the event loop: one
+    slow API call mustn't stop every other request in this process, other
+    people's token checks included. This registers a coroutine that does the
+    thread hop itself (contextvars, so get_access_token, come along), inside
+    the tool's span and profile label, and leaves the plain function in place
+    for tests."""
     register = mcp.tool(*args, **kwargs)
 
     def decorator(fn: Callable[..., str]) -> Callable[..., str]:
         @functools.wraps(fn)
         async def run(*a: Any, **kw: Any) -> str:
             # A span per tool call (observability/), around the thread hop,
-            # so the tool's API requests nest under it in the trace.
+            # so the tool's API requests nest under it in the trace. A bug
+            # (anything but a ToolError) needs no reporting here: MCPServer
+            # turns it into an error result and logs it with
+            # logger.exception, which GlitchTip records as an event.
             with sentry_sdk.start_span(op="mcp.tool", name=fn.__name__):
-                try:
-                    return await anyio.to_thread.run_sync(functools.partial(_profiled, fn, *a, **kw))
-                except ToolError:
-                    raise
-                except Exception:
-                    # A bug: FastMCP turns it into an error result without
-                    # logging it, so this is the only place it gets reported.
-                    sentry_sdk.capture_exception()
-                    raise
+                return await anyio.to_thread.run_sync(functools.partial(_profiled, fn, *a, **kw))
 
         register(run)
         return fn
