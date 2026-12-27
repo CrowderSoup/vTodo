@@ -184,6 +184,7 @@ def target_schema():
         parts.append(body[start:].strip())
         cols = []
         pk = None
+        auto = False
         refs = []
         self_refs = {}
         for part in parts:
@@ -194,17 +195,45 @@ def target_schema():
             cols.append(col)
             if re.search(r"PRIMARY KEY", part, re.I):
                 pk = col
+                if re.search(r"AUTOINCREMENT", part, re.I):
+                    auto = True
             rm = re.search(r'REFERENCES "([^"]+)"', part)
             if rm:
                 if rm.group(1) == name:
                     self_refs[col] = rm.group(1)
                 else:
                     refs.append(rm.group(1))
-        tables[name] = {"columns": cols, "pk": pk, "self_refs": self_refs}
+        tables[name] = {"columns": cols, "pk": pk, "auto": auto, "self_refs": self_refs}
         edges[name] = sorted(set(refs))
     # Include tables with no outgoing edges (isolated) for loading.
     order = topo_groups(tables.keys(), edges)
     return tables, order
+
+
+def table_sequence(connection, cursor, table, pk, columns, auto):
+    if not auto:
+        return None
+    if connection.vendor == "postgresql":
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        row = cursor.fetchone()
+        seq = row[0] if row else None
+        if seq:
+            quoted = '"' + seq.replace('"', '""') + '"'
+            cursor.execute(f"SELECT last_value, is_called FROM {quoted}")
+            lv, called = cursor.fetchone()
+            return {"last_value": str(int(lv)), "is_called": bool(called)}
+    elif connection.vendor == "sqlite":
+        try:
+            cursor.execute("SELECT seq FROM sqlite_sequence WHERE name = %s", [table])
+            row = cursor.fetchone()
+        except Exception:
+            row = None
+        if row is not None:
+            return {"last_value": str(int(row[0])), "is_called": True}
+    # Fallback for a table whose sequence was never touched: next id max+1.
+    cursor.execute(f'SELECT COALESCE(MAX("{pk}"), 0) FROM "{table}"')
+    max_id = int(cursor.fetchone()[0] or 0)
+    return {"last_value": str(max_id), "is_called": True}
 
 
 def topo_groups(names, edges):
@@ -283,7 +312,7 @@ def main():
         total_rows = 0
         for tname in [t for g in source_order for t in g]:
             if tname in new_tables:
-                manifest_tables.append({"name": tname, "pk": target[tname]["pk"], "columns": target[tname]["columns"], "count": 0, "rows": []})
+                manifest_tables.append({"name": tname, "pk": target[tname]["pk"], "columns": target[tname]["columns"], "count": 0, "rows": [], "sequence": None})
                 continue
             info = target[tname]
             cols = info["columns"]
@@ -336,6 +365,7 @@ def main():
                 for vals in rows:
                     fh.write(json.dumps(vals, ensure_ascii=False, separators=(",", ":")) + "\n")
                     row_manifest.append([pk_text(vals[pk_i]), row_hash(vals)])
+            seq = table_sequence(connection, cursor, tname, pk, cols, info.get("auto", False))
             total_rows += len(rows)
             manifest_tables.append({
                 "name": tname,
@@ -343,6 +373,7 @@ def main():
                 "columns": cols,
                 "count": len(rows),
                 "rows": row_manifest,
+                "sequence": seq,
             })
     manifest = {
         "format": "vtodo-move-v1",

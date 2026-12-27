@@ -241,6 +241,9 @@ def main():
     })
     insert(con, "waitlist_waitlistentry", {"id": 7, "email": "wait@example.com", "joined_at": TS})
     insert(con, "waitlist_waitlistentry", {"id": 9007199254740995, "email": "waiter+✨@example.com", "joined_at": TS2})
+    # Delete the newest row so the max id is below the Postgres/SQLite sequence value.
+    insert(con, "waitlist_waitlistentry", {"id": 9007199254740999, "email": "deleted-newest@example.com", "joined_at": TS2})
+    con.execute("DELETE FROM waitlist_waitlistentry WHERE id = 9007199254740999")
     insert(con, "siteadmin_sitesettings", {"id": 1, "signup_mode": "open"})
     insert(con, "siteadmin_siteinvite", {
         "id": 3000, "email": "invite+✨@example.com", "created_at": TS, "expires_at": TS2,

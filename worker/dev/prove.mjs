@@ -118,7 +118,9 @@ async function runT01() {
 			}
 		}
 		const expected = Object.fromEntries(manifest.tables.map((t) => [t.name, t.count]));
-		const fin = (await ctx.call("POST", "_load/finish", { run: runId, expected: JSON.stringify(expected) })).json;
+		const sequences = Object.fromEntries(manifest.tables.filter((t) => t.sequence).map((t) => [t.name, t.sequence]));
+		ok(sequences.waitlist_waitlistentry.last_value === "9007199254740999", `export sequence recorded deleted newest id: ${JSON.stringify(sequences.waitlist_waitlistentry)}`);
+		const fin = (await ctx.call("POST", "_load/finish", { run: runId, expected: JSON.stringify(expected), sequences: JSON.stringify(sequences) })).json;
 		ok(fin.ok === true && fin.tables === 45 && fin.rows === manifest.total_rows && fin.sequences === 42, `finish ${JSON.stringify(fin)}`);
 		// verify every table row by row
 		for (const t of manifest.tables) {
@@ -128,11 +130,11 @@ async function runT01() {
 		// ids after loading go above old max (big id with gaps)
 		const oldMax = 9007199254740995;
 		const next = (await ctx.call("POST", "_load/test/next", { email: "after-load@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "req-next-1" })).json;
-		ok(next.ok === true && BigInt(next.id) === 9007199254740996n && BigInt(next.id) > 9007199254740995n, `next id ${JSON.stringify(next)} > 9007199254740995`);
+		ok(next.ok === true && BigInt(next.id) === 9007199254741000n && BigInt(next.id) > 9007199254740999n, `next id ${JSON.stringify(next)} > sequence 9007199254740999`);
 		const nextReplay = (await ctx.call("POST", "_load/test/next", { email: "ignored@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "req-next-1" })).json;
 		ok(nextReplay.ok === true && nextReplay.id === next.id && nextReplay.error === "replayed", `receipt replay ${JSON.stringify(nextReplay)}`);
 		const extraVerify = (await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", expected: JSON.stringify(tables.get("waitlist_waitlistentry").rows) })).json;
-		ok(extraVerify.ok === false && extraVerify.extra.length === 1 && extraVerify.extra[0] === "9007199254740996", `one new row only ${JSON.stringify(extraVerify)}`);
+		ok(extraVerify.ok === false && extraVerify.extra.length === 1 && extraVerify.extra[0] === "9007199254741000", `one new row only ${JSON.stringify(extraVerify)}`);
 		// Worker request id generator: 32 hex, distinct.
 		const idA = (await ctx.call("GET", "_load/test/new-id")).json.answer;
 		const idB = (await ctx.call("GET", "_load/test/new-id")).json.answer;
@@ -141,11 +143,11 @@ async function runT01() {
 		const dropped = await ctx.call("POST", "_load/test/receipt", { id: "req-old", email: "receipt@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2020-01-01T00:00:00.000000Z", drop: true });
 		ok(dropped.status === 503, "simulated lost response after commit");
 		const r1 = (await ctx.call("POST", "_load/test/receipt", { id: "req-old", email: "receipt@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2020-01-01T00:00:00.000000Z" })).json;
-		ok(r1.ok === true && r1.replayed === true && r1.answer === "row:9007199254740997", `receipt retry after lost response ${JSON.stringify(r1)}`);
+		ok(r1.ok === true && r1.replayed === true && r1.answer === "row:9007199254741001", `receipt retry after lost response ${JSON.stringify(r1)}`);
 		const r2 = (await ctx.call("POST", "_load/test/receipt", { id: "req-old", email: "other@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2020-01-01T00:00:00.000000Z" })).json;
 		ok(r2.ok === true && r2.replayed === true && r2.answer === r1.answer && r2.loaded === 0, `receipt retry ${JSON.stringify(r2)}`);
 		const rowsAfterReceipt = (await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", expected: JSON.stringify(tables.get("waitlist_waitlistentry").rows) })).json;
-		ok(rowsAfterReceipt.extra.length === 2 && rowsAfterReceipt.extra[1] === "9007199254740997", `receipt applied once ${JSON.stringify(rowsAfterReceipt)}`);
+		ok(rowsAfterReceipt.extra.length === 2 && rowsAfterReceipt.extra[1] === "9007199254741001", `receipt applied once ${JSON.stringify(rowsAfterReceipt)}`);
 		const clean = (await ctx.call("POST", "_load/test/cleanup", { cutoff: "2021-01-01T00:00:00.000000Z" })).json;
 		ok(clean.ok === true && clean.id === 1, `cleanup old receipt ${JSON.stringify(clean)}`);
 		// corruption checks: changed, missing and extra row
@@ -157,7 +159,7 @@ async function runT01() {
 		ok(ver.ok === false, "verification notices corruption");
 		ok(JSON.stringify(ver.changed) === JSON.stringify(["7"]), `changed noticed: ${JSON.stringify(ver.changed)}`);
 		ok(JSON.stringify(ver.missing) === JSON.stringify(["9007199254740995"]), `missing noticed: ${JSON.stringify(ver.missing)}`);
-		ok(JSON.stringify(ver.extra) === JSON.stringify(["9007199254740996", "9007199254740997"]), `extra noticed: ${JSON.stringify(ver.extra)}`);
+		ok(JSON.stringify(ver.extra) === JSON.stringify(["9007199254741000", "9007199254741001"]), `extra noticed: ${JSON.stringify(ver.extra)}`);
 		// another table still verifies clean
 		const cleanTable = (await ctx.call("POST", "_load/verify", { table: "users_user", pk: "id", expected: JSON.stringify(tables.get("users_user").rows) })).json;
 		ok(cleanTable.ok === true, "unmodified table verifies clean");

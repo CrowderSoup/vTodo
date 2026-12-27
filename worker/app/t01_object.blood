@@ -216,7 +216,7 @@ pub service Data {
     fn t01_load_step(o: artery.Durable, run: str, table: str, cursor: i64, rows_json: str) -> T01Result fails { artery.BindingError };
 
     @artery.atomic
-    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str) -> T01Finish fails { artery.BindingError };
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str) -> T01Finish fails { artery.BindingError };
 
     fn t01_load_status(o: artery.Durable, run: str) -> str fails { artery.BindingError };
 
@@ -380,7 +380,7 @@ pub layer Data.Live: Data needs { artery.Storage } {
         T01Result { ok: true, table: table.clone(), cursor: cursor, loaded: new_loaded, inserted: inserted, replayed: false }
     }
 
-    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str) -> T01Finish fails { artery.BindingError } {
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str) -> T01Finish fails { artery.BindingError } {
         let current = o.get("load:run")? ?? ""
         if current.len() == 0 || current != run { return T01Finish { ok: false, error: "wrong or missing run" } }
         let .Some(doc) = t01_parse(expected_json) else { return T01Finish { ok: false, error: "expected counts are not JSON" } }
@@ -400,14 +400,27 @@ pub layer Data.Live: Data needs { artery.Storage } {
             rows += got
         }
         if problems.len() > 0 { return T01Finish { ok: false, error: "row count mismatch:${problems}", tables: tables, rows: rows } }
+        let seq_doc = std.json.Value.Null
+        if sequences_json.len() > 0 {
+            match t02_json_parse(sequences_json) { .Some(v) => seq_doc = v, .None => {} }
+        }
         let seqs: i64 = 0
         for table in t01_id_tables() {
             let maxrow = o.sql("SELECT CAST(COALESCE(MAX(\"id\"), 0) AS TEXT) AS m FROM \"${table}\"", [])?
             let max_txt: str = if maxrow.len() > 0 { maxrow[0].text("m") } else { "0" }
             let max_id: i64 = try { std.num.parse_i64(max_txt.clone())? } catch { _ => 0 }
+            let mut_floor: i64 = max_id
+            if t00_val_at(seq_doc.clone(), table.clone()) is .Some(v) {
+                let lv: i64 = t00_i64_arg(v.clone(), "last_value", 0)
+                let called: bool = match t00_val_at(v.clone(), "is_called") { .Some(b) => t00_value_bool(b) ?? true, .None => true }
+                let seq_next_floor: i64 = if called { lv } else { lv - 1 }
+                if seq_next_floor > mut_floor { mut_floor = seq_next_floor }
+            }
             let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [t(table.clone())])?
-            if max_id > 0 {
-                let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [t(table.clone()), t(max_txt.clone())])?
+            if mut_floor > 0 {
+                // sqlite_sequence.seq has no INTEGER affinity; embed the exact decimal literal
+                // (bound numbers above 2^53 would pass through JS Number and round).
+                let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES ('${table}', ${mut_floor})", [])?
             }
             seqs += 1
         }
