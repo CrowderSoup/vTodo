@@ -25,6 +25,28 @@ installOutboundFetch({
 	before: async (input, init, realFetch) => {
 		let url;
 		try { url = new URL(typeof input === "string" || input instanceof URL ? input : input.url); } catch { return undefined; }
+		if (url.hostname === "api.resend.com" && url.pathname === "/emails" && envSingleton?.RESEND_FAKE_URL) {
+			// Local tests point Resend at a loopback stand-in; never mail off the laptop.
+			const target = new URL(envSingleton.RESEND_FAKE_URL);
+			const raw = [];
+			let total = 0;
+			if (init?.body !== undefined && init.body !== null) {
+				if (typeof init.body === "string") raw.push(new TextEncoder().encode(init.body));
+				else if (init.body instanceof Uint8Array) raw.push(init.body);
+				else if (init.body instanceof ArrayBuffer) raw.push(new Uint8Array(init.body));
+				else {
+					const buf = new Uint8Array(await new Request("http://x", { method: "POST", body: init.body }).arrayBuffer());
+					raw.push(buf);
+				}
+			}
+			for (const part of raw) total += part.byteLength;
+			const body = new Uint8Array(total);
+			let at = 0;
+			for (const part of raw) { body.set(part, at); at += part.byteLength; }
+			const ms = Math.max(50, Number(envSingleton.RESEND_TIMEOUT_MS || 5000));
+			const signal = AbortSignal.timeout(ms);
+			return realFetch(target.href, { method: "POST", headers: init?.headers, body, redirect: "manual", signal });
+		}
 		if (url.hostname !== "vupload.internal") return undefined;
 		const req = typeof input === "string" || input instanceof URL ? new Request(`http://vupload${url.pathname}${url.search}`, init) : new Request(input, init);
 		// vUpload client timeout is 5 s; the service binding (or dev bridge) answers under that limit.

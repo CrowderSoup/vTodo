@@ -45,6 +45,12 @@ FIXED_SEC = int(FIXED.timestamp())
 PAGES = [
     ("board", "/board/"),
     ("list", "/list/"),
+    ("landing", "/"),
+    ("admin-panel", "/admin-panel/"),
+    ("settings", "/settings/"),
+    ("settings-board", "/settings/board/"),
+    ("settings-api", "/settings/api/"),
+    ("settings-calendar", "/settings/calendar/"),
 ]
 
 PUBLIC_PATHS = [
@@ -333,6 +339,17 @@ class _DT:
     def now(tz=None):
         return FIXED.astimezone(tz) if tz else FIXED.replace(tzinfo=None)
 dtt.datetime = _DT
+# Freeze django.utils.timesince as well (it uses datetime.datetime.now, not timezone.now).
+import django.utils.timesince as _ts
+_orig_timesince = _ts.timesince
+def _frozen_timesince(d, now=None, *a, **kw):
+    return _orig_timesince(d, FIXED if now is None else now, *a, **kw)
+import django.template.defaultfilters as _df
+_df.timesince = _frozen_timesince
+_df.register.filters["timesince"] = _frozen_timesince
+_ts.timesince = _frozen_timesince
+from apps.users.models import User
+User._meta.get_field("date_joined").default = lambda: FIXED
 from django.core.asgi import get_asgi_application
 application = get_asgi_application()
 '''
@@ -430,6 +447,7 @@ class Servers:
             "SECRET_KEY": "check-pages-secret-key-not-production-0123456789",
             "INTEGRATIONS_ENCRYPTION_KEY": "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
             "ADMIN_EMAILS": "owner@example.test",
+            "VTODO_API_URL": f"http://127.0.0.1:{self.worker_port}",
         })
         logf = open(self.work / "django.log", "w")
         args = [VENV_PY, "-m", "uvicorn", "freeze_asgi:application", "--host", "127.0.0.1", "--port", str(self.django_port), "--log-level", "warning"]
@@ -516,6 +534,7 @@ def main():
         else:
             raise RuntimeError("throwaway Postgres did not become ready")
 
+        servers = Servers(work=WORK, pg_name=pg_name, pg_port=pg_port)
         db_env = os.environ.copy()
         db_env.update({
             "DJANGO_SETTINGS_MODULE": "pages_settings",
@@ -526,6 +545,7 @@ def main():
             "SECRET_KEY": "check-pages-secret-key-not-production-0123456789",
             "INTEGRATIONS_ENCRYPTION_KEY": "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
             "ADMIN_EMAILS": "owner@example.test",
+            "VTODO_API_URL": f"http://127.0.0.1:{servers.worker_port}",
         })
         log("migrating Django, collecting static and seeding the fixture ...")
         for args in (["manage.py", "migrate", "--noinput"], ["manage.py", "collectstatic", "--noinput", "--clear", "-v", "0"]):
@@ -543,7 +563,6 @@ def main():
         if r.returncode:
             raise RuntimeError(f"export failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
 
-        servers = Servers(work=WORK, pg_name=pg_name, pg_port=pg_port)
         servers.start_django()
         servers.start_worker()
         log(f"Django 127.0.0.1:{servers.django_port} and Worker 127.0.0.1:{servers.worker_port} ready")

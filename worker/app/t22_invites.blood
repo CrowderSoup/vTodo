@@ -1,0 +1,257 @@
+/// T22: object-side rate counters, waitlist confirmation rows and site-admin invites.
+namespace vtodo
+
+pub struct T22Auth {
+    pub logged: bool = false,
+    pub admin: bool = false,
+    pub uid: i64 = 0,
+    pub key: str = "",
+    pub raw: str = "",
+    pub display: str = "",
+    pub username: str = "",
+}
+
+fn t22_sha(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))) }
+
+fn t22_admin_set(admin_emails: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in admin_emails.split(",") {
+        let t = vsuite.trim(part.clone())
+        if t.len() > 0 { out.push(std.text.ascii_lower_str(t)) }
+    }
+    out
+}
+
+pub fn t22_auth(o: artery.Durable, token: str, now_iso: str, admin_emails: str) -> T22Auth needs { artery.Storage } fails { artery.BindingError } {
+    if token.len() == 0 { return T22Auth {} }
+    let key = t22_sha(token)
+    let rows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ?", [t00_textv(key.clone())])?
+    if rows.len() == 0 { return T22Auth {} }
+    let inv = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS old", [t00_textv(rows[0].text("expire_date")), t00_textv(now_iso.clone())])?
+    if inv.len() > 0 && inv[0].int("old") != 0 { return T22Auth {} }
+    let raw = rows[0].text("session_data")
+    let .Some(sess) = t00_parse(raw.clone()) else { return T22Auth {} }
+    let uid = t00_i64_arg(sess, "user_id", 0)
+    if uid <= 0 { return T22Auth {} }
+    let urows = o.sql("SELECT id, username, display_name, is_active FROM users_user WHERE id = ?", [t00_value(uid)])?
+    if urows.len() == 0 || urows[0].int("is_active") == 0 { return T22Auth {} }
+    let username = urows[0].text("username")
+    let display = urows[0].text("display_name")
+    let admins = t22_admin_set(admin_emails)
+    let admin = false
+    if admins.len() > 0 {
+        let erows = o.sql("SELECT email FROM emailauth_emailidentity WHERE user_id = ? AND verified = 1", [t00_value(uid)])?
+        for er in erows {
+            let e = std.text.ascii_lower_str(er.text("email"))
+            for a in admins.clone() { if a == e { admin = true } }
+        }
+    }
+    T22Auth { logged: true, admin: admin, uid: uid, key: key, raw: raw, display: display, username: username }
+}
+
+pub fn t22_session_msg(o: artery.Durable, auth: T22Auth, msg: str, level: i64, tags: str) needs { artery.Storage } fails { artery.BindingError } {
+    if !auth.logged || auth.key.len() == 0 { return }
+    let .Some(sess) = t00_parse(auth.raw.clone()) else { return }
+    let items: Vec<str> = []
+    match t00_val_at(sess.clone(), "_messages") {
+        .Some(.List { items: old }) => {
+            for i in 0..old.len() { items.push(t02_json_encode_value(old[i].clone(), false)) }
+        },
+        _ => {},
+    }
+    items.push(t00_jobj([("message", t00_jstr(msg)), ("level", t00_jnum(level)), ("tags", t00_jstr(tags))]))
+    let next = t19_json_put(auth.raw.clone(), "_messages", t00_jarr(items))
+    let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(next), t00_textv(auth.key.clone())])?
+}
+
+fn t22_kv_count(o: artery.Durable, key: str, now_epoch: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let raw = o.get(key)? ?? ""
+    if raw.len() == 0 { return 0 }
+    let parts = raw.split(":")
+    if parts.len() != 2 { return 0 }
+    let end: i64 = try { std.num.parse_i64(parts[0].clone())? } catch { _ => return 0 }
+    let count: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => return 0 }
+    if now_epoch >= end { return 0 }
+    count
+}
+
+fn t22_kv_hit(o: artery.Durable, key: str, limit: i64, window: i64, now_epoch: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let raw = o.get(key.clone())? ?? ""
+    let mut_end: i64 = now_epoch + window
+    let mut_count: i64 = 1
+    if raw.len() > 0 {
+        let parts = raw.split(":")
+        if parts.len() == 2 {
+            let old_end: i64 = try { std.num.parse_i64(parts[0].clone())? } catch { _ => 0 }
+            let old_count: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => 0 }
+            if now_epoch < old_end {
+                mut_end = old_end.clone()
+                mut_count = old_count + 1
+            }
+        }
+    }
+    o.put(key, "${mut_end}:${mut_count}")?
+    mut_count <= limit
+}
+
+pub fn t22_waitlist_prepare(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let raw_email = t00_str_arg(args.clone(), "email", "")
+    let ip = t00_str_arg(args.clone(), "ip", "127.0.0.1")
+    let now_epoch = t00_i64_arg(args, "now_epoch", 0)
+    let email = vsuite.normalize_email(raw_email.clone())
+    if email.len() == 0 || email.len() > 254 || !vsuite.is_email(email.clone()) {
+        return t00_jobj([("ok", "false"), ("code", t00_jstr("invalid")), ("error", t00_jstr("Enter a valid email address."))])
+    }
+    if !t22_kv_hit(o, "t22:rate:waitlist_ip:${ip}", 8, 3600, now_epoch)? {
+        return t00_jobj([("ok", "false"), ("code", t00_jstr("rate")), ("error", t00_jstr("Too many tries. Give it a while, then try again."))])
+    }
+    if !t22_kv_hit(o, "t22:rate:waitlist_email:${email}", 3, 86400, now_epoch)? {
+        return t00_jobj([("ok", "false"), ("code", t00_jstr("rate")), ("error", t00_jstr("Too many tries. Give it a while, then try again."))])
+    }
+    let erows = o.sql("SELECT 1 AS y FROM emailauth_emailidentity WHERE lower(email) = lower(?) LIMIT 1", [t00_textv(email.clone())])?
+    let mut_kind = "new".clone()
+    if erows.len() > 0 { mut_kind = "account".clone() } else {
+        let wrows = o.sql("SELECT 1 AS y FROM waitlist_waitlistentry WHERE email = ? LIMIT 1", [t00_textv(email.clone())])?
+        if wrows.len() > 0 { mut_kind = "already".clone() }
+    }
+    t00_jobj([("ok", "true"), ("kind", t00_jstr(mut_kind)), ("email", t00_jstr(email))])
+}
+
+pub fn t22_waitlist_confirm(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let email = vsuite.normalize_email(t00_str_arg(args.clone(), "email", ""))
+    let now_iso = t00_str_arg(args, "now_iso", "")
+    if email.len() == 0 { return t00_err("bad_email") }
+    let _ = o.exec("INSERT OR IGNORE INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t00_textv(email.clone()), t00_textv(now_iso)])?
+    t00_ok([("email", t00_jstr(email))])
+}
+
+pub fn t22_signup_mode(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let admin_emails = t00_str_arg(args.clone(), "admin_emails", "")
+    let mode = vsuite.trim(t00_str_arg(args.clone(), "mode", ""))
+    let auth = t22_auth(o, token, now_iso, admin_emails)?
+    if !auth.logged { return t00_jobj([("ok", "false"), ("auth", "false")]) }
+    if !auth.admin { return t00_jobj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    if mode != "private" && mode != "invite_only" && mode != "open" {
+        t22_session_msg(o, auth, "Not a valid signup mode.".clone(), 40, "error".clone())?
+        return t00_ok([("auth", "true"), ("saved", "false")])
+    }
+    let _ = o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
+    let _ = o.exec("UPDATE siteadmin_sitesettings SET signup_mode = ? WHERE id = 1", [t00_textv(mode.clone())])?
+    t22_session_msg(o, auth, "Signup mode updated.".clone(), 25, "success".clone())?
+    t00_ok([("auth", "true"), ("saved", "true")])
+}
+
+pub fn t22_invite_prepare(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let now_epoch = t00_i64_arg(args.clone(), "now_epoch", 0)
+    let admin_emails = t00_str_arg(args.clone(), "admin_emails", "")
+    let email = std.text.ascii_lower_str(vsuite.trim(t00_str_arg(args.clone(), "email", "")))
+    let expires = t00_str_arg(args.clone(), "expires_iso", "")
+    let auth = t22_auth(o, token, now_iso, admin_emails)?
+    if !auth.logged { return t00_jobj([("ok", "false"), ("auth", "false")]) }
+    if !auth.admin { return t00_jobj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    if email.len() == 0 {
+        t22_session_msg(o, auth, "Enter an email address to invite.".clone(), 40, "error".clone())?
+        return t00_ok([("auth", "true"), ("sent", "false")])
+    }
+    let count = t22_kv_count(o, "t22:rate:invite:${email}", now_epoch)?
+    if count >= 5 {
+        t22_session_msg(o, auth, "Too many invites sent to that address. Try again later.".clone(), 40, "error".clone())?
+        return t00_ok([("auth", "true"), ("sent", "false")])
+    }
+    let _ = o.exec("INSERT INTO siteadmin_siteinvite (email, invited_by_id, created_at, expires_at, accepted_at) VALUES (?,?,?,?,NULL)", [t00_textv(email.clone()), t00_value(auth.uid), t00_textv(now_iso.clone()), t00_textv(expires.clone())])?
+    let id = t00_last_id(o)?
+    let inviter = if auth.display.len() > 0 { auth.display.clone() } else { auth.username.clone() }
+    t00_ok([("auth", "true"), ("sent", "true"), ("invite_id", t00_jnum(id)), ("email", t00_jstr(email)), ("inviter", t00_jstr(inviter))])
+}
+
+pub fn t22_invite_commit(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let now_epoch = t00_i64_arg(args.clone(), "now_epoch", 0)
+    let admin_emails = t00_str_arg(args.clone(), "admin_emails", "")
+    let email = std.text.ascii_lower_str(vsuite.trim(t00_str_arg(args.clone(), "email", "")))
+    let auth = t22_auth(o, token, now_iso, admin_emails)?
+    if !auth.logged || !auth.admin { return t00_ok([("auth", "false")]) }
+    let key = "t22:rate:invite:${email}"
+    let count = t22_kv_count(o, key.clone(), now_epoch)?
+    o.put(key, "${now_epoch + 3600}:${count + 1}")?
+    t22_session_msg(o, auth, "Invited ${email}.".clone(), 25, "success".clone())?
+    t00_ok([("auth", "true"), ("invited", t00_jstr(email))])
+}
+
+pub fn t22_invite_rollback(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let admin_emails = t00_str_arg(args.clone(), "admin_emails", "")
+    let invite_id = t00_i64_arg(args, "invite_id", 0)
+    let auth = t22_auth(o, token, now_iso, admin_emails)?
+    if !auth.logged || !auth.admin { return t00_ok([("auth", "false")]) }
+    if invite_id > 0 { let _ = o.exec("DELETE FROM siteadmin_siteinvite WHERE id = ?", [t00_value(invite_id)])? }
+    t22_session_msg(o, auth, "Failed to send invite email. Please try again later.".clone(), 40, "error".clone())?
+    t00_ok([("auth", "true"), ("deleted", t00_jbool(invite_id > 0))])
+}
+
+pub fn t22_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let admin_emails = t00_str_arg(args.clone(), "admin_emails", "")
+    let auth = t22_auth(o, token, now_iso.clone(), admin_emails)?
+    if !auth.logged { return t00_jobj([("ok", "false"), ("auth", "false")]) }
+    if !auth.admin { return t00_jobj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let base_raw = t19_web_page(o, args_json)?
+    let .Some(base) = t00_parse(base_raw.clone()) else { return t00_err("bad_page") }
+    if !(t00_value_bool(t00_at(base.clone(), "ok")) ?? false) { return base_raw.clone() }
+    let _ = o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
+    let srows = o.sql("SELECT signup_mode FROM siteadmin_sitesettings WHERE id = 1", [])?
+    let mode = if srows.len() > 0 { srows[0].text("signup_mode") } else { "open".clone() }
+    let inv_rows = o.sql("SELECT email, expires_at FROM siteadmin_siteinvite WHERE accepted_at IS NULL AND CAST(COALESCE(strftime('%s', expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) ORDER BY created_at DESC", [t00_textv(now_iso.clone())])?
+    let inv_items: Vec<str> = []
+    for r in inv_rows {
+        inv_items.push(t00_jobj([("email", t00_jstr(r.text("email"))), ("expires_at", t00_jstr(r.text("expires_at")))]))
+    }
+    let w_rows = o.sql("SELECT w.email AS email, w.joined_at AS joined_at, EXISTS (SELECT 1 FROM siteadmin_siteinvite i WHERE lower(i.email) = lower(w.email) AND i.accepted_at IS NULL AND CAST(COALESCE(strftime('%s', i.expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER)) AS invite_pending, EXISTS (SELECT 1 FROM siteadmin_siteinvite i WHERE lower(i.email) = lower(w.email)) AS invited_before FROM waitlist_waitlistentry w WHERE NOT EXISTS (SELECT 1 FROM emailauth_emailidentity e WHERE lower(e.email) = lower(w.email)) ORDER BY w.joined_at, w.id", [t00_textv(now_iso.clone())])?
+    let w_items: Vec<str> = []
+    for r in w_rows {
+        w_items.push(t00_jobj([
+            ("email", t00_jstr(r.text("email"))), ("joined_at", t00_jstr(r.text("joined_at"))),
+            ("invite_pending", t00_jbool(r.int("invite_pending") != 0)),
+            ("invited_before", t00_jbool(r.int("invited_before") != 0)),
+        ]))
+    }
+    let admin_json = t00_jobj([
+        ("signup_mode", t00_jstr(mode)),
+        ("pending_invites", t00_jarr(inv_items)),
+        ("waitlist", t00_jarr(w_items)),
+    ])
+    let shell_v = t00_at(base.clone(), "shell")
+    let shell_clean = t19_json_put(t02_json_encode_value(shell_v, false), "saved_filters", "[]".clone())
+    t00_jobj([
+        ("ok", "true"), ("auth", "true"),
+        ("session_changed", t00_jbool(t00_value_bool(t00_at(base.clone(), "session_changed")) ?? false)),
+        ("user", t02_json_encode_value(t00_at(base.clone(), "user"), false)),
+        ("shell", shell_clean),
+        ("admin", admin_json),
+    ])
+}
+
+pub fn t22_admin_check(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now_iso = t00_str_arg(args.clone(), "now_iso", "")
+    let admin_emails = t00_str_arg(args, "admin_emails", "")
+    let auth = t22_auth(o, token, now_iso, admin_emails)?
+    if !auth.logged { return t00_jobj([("ok", "false"), ("auth", "false")]) }
+    if !auth.admin { return t00_jobj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    t00_jobj([("ok", "true"), ("auth", "true")])
+}

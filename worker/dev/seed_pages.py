@@ -363,6 +363,106 @@ with connection.cursor() as cur:
             list(row),
         )
 
+    # T21/T22 fixture rows: devices, API tokens, social accounts, OAuth apps, calendar connections, waitlist.
+    from rest_framework.authtoken.models import Token
+    from allauth.socialaccount.models import SocialAccount
+    from oauth2_provider.models import Application, AccessToken, RefreshToken
+    from apps.api.models import DeviceToken
+    from apps.integrations.models import GoogleCalendarConnection
+    from apps.siteadmin.models import SiteSettings, SiteInvite
+    from apps.waitlist.models import WaitlistEntry
+
+    def sha(s):
+        return hashlib.sha256(s.encode()).hexdigest()
+
+    device_defs = [
+        (700, 1, "ZMARKDEVICE9911", ts(2025, 6, 1, 12, 0, 0, 123456), ts(2026, 10, 31, 23, 0, 0)),
+        (701, 1, "", ts(2024, 1, 1, 0, 0, 0, 500000), None),
+        (702, 2, "Member phone", ts(2026, 11, 1, 6, 50, 0), ts(2026, 11, 1, 7, 44, 30)),
+        (703, 5, "Agent token", ts(2025, 1, 1, 0, 0, 0), ts(2026, 9, 1, 10, 0, 0)),
+    ]
+    for did, uid, name, created, last_used in device_defs:
+        DeviceToken.objects.create(id=did, user_id=uid, name=name, key_hash=sha(f"device-{did}"), last_used_at=last_used)
+        DeviceToken.objects.filter(pk=did).update(created_at=created)
+
+    for uid, role in [(1, "owner"), (2, "member"), (4, "outsider")]:
+        key = (f"token-{role}-" + "a" * 40)[:40]
+        Token.objects.create(key=key, user_id=uid)
+        Token.objects.filter(key=key).update(created=ts(2024, 1, 1, 0, 0, 2, 345678))
+
+    sa_defs = [
+        (750, 1, "google", "google-owner-1"),
+        (751, 2, "google", "google-member-1"),
+        (752, 3, "oidc", "oidc-viewer-1"),
+        (753, 1, "pocket-id", "pocket-owner-1"),
+    ]
+    for sid, uid, provider, suid in sa_defs:
+        sa = SocialAccount.objects.create(id=sid, user_id=uid, provider=provider, uid=suid, extra_data={})
+        SocialAccount.objects.filter(pk=sid).update(last_login=ts(2024, 5, 1, 0, 0, 0), date_joined=ts(2024, 5, 1, 0, 0, 0))
+
+    app1 = Application.objects.create(
+        id=710, client_id="owner-mcp-client", name="ZMARKOAUTH7722", user_id=1,
+        client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris="https://client.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
+        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+    )
+    app2 = Application.objects.create(
+        id=711, client_id="owner-nameless-client", name="", user_id=1,
+        client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris="https://client2.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
+        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+    )
+    Application.objects.filter(id__in=[710, 711]).update(created=ts(2025, 1, 1), updated=ts(2025, 1, 1))
+    Application.objects.filter(pk=710).update(created=ts(2025, 1, 1), updated=ts(2026, 10, 20, 12, 0, 0))
+    Application.objects.filter(pk=711).update(created=ts(2025, 2, 1), updated=ts(2025, 2, 1))
+    app3 = Application.objects.create(
+        id=712, client_id="member-app-client", name="Member App", user_id=2,
+        client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+        redirect_uris="https://member.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
+        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+    )
+    Application.objects.filter(pk=712).update(created=ts(2025, 3, 1), updated=ts(2025, 3, 1))
+
+    at1 = AccessToken.objects.create(id=760, token="owner-at-1", application=app1, user_id=1, expires=ts(2027, 1, 1), scope="tasks", resource=[])
+    AccessToken.objects.filter(pk=760).update(created=ts(2025, 1, 1), updated=ts(2025, 1, 1))
+    rt1 = RefreshToken.objects.create(id=770, token="owner-rt-1", application=app1, user_id=1, access_token=at1, token_family="11111111-1111-4111-8111-111111111111", resource=[])
+    RefreshToken.objects.filter(pk=770).update(created=ts(2025, 1, 1), updated=ts(2026, 10, 20, 12, 0, 0))
+    at2 = AccessToken.objects.create(id=761, token="owner-at-2", application=app2, user_id=1, expires=ts(2027, 1, 1), scope="tasks", resource=[])
+    AccessToken.objects.filter(pk=761).update(created=ts(2025, 2, 1), updated=ts(2025, 2, 1))
+    rt2 = RefreshToken.objects.create(id=771, token="owner-rt-2", application=app2, user_id=1, access_token=at2, token_family="22222222-2222-4222-8222-222222222222", resource=[])
+    RefreshToken.objects.filter(pk=771).update(created=ts(2025, 2, 1), updated=ts(2025, 2, 1))
+    # Someone else's app/token to ensure revoke does not touch it.
+    at3 = AccessToken.objects.create(id=762, token="member-at-1", application=app3, user_id=2, expires=ts(2027, 1, 1), scope="tasks", resource=[])
+    AccessToken.objects.filter(pk=762).update(created=ts(2025, 3, 1), updated=ts(2025, 3, 1))
+    rt3 = RefreshToken.objects.create(id=772, token="member-rt-1", application=app3, user_id=2, access_token=at3, token_family="33333333-3333-4333-8333-333333333333", resource=[])
+    RefreshToken.objects.filter(pk=772).update(created=ts(2025, 3, 1), updated=ts(2025, 3, 1))
+
+    def gc(uid, cal, active, synced, err):
+        row = GoogleCalendarConnection.objects.create(user_id=uid, calendar_id=cal, refresh_token_encrypted="enc-" + cal, is_active=active, last_synced_at=synced, last_sync_error=err)
+        GoogleCalendarConnection.objects.filter(pk=row.pk).update(created_at=ts(2026, 1, 1))
+    gc(2, "cal-member", True, ts(2026, 10, 31, 23, 15, 0), "")
+    gc(3, "", True, None, "")
+    gc(4, "cal-old", False, None, "token was revoked by Google")
+
+    SiteSettings.objects.update_or_create(pk=1, defaults={"signup_mode": "invite_only"})
+    si1 = SiteInvite.objects.create(id=720, email="pending@example.test", invited_by_id=1, expires_at=ts(2026, 11, 6, 0, 0, 0))
+    SiteInvite.objects.filter(pk=720).update(created_at=ts(2026, 10, 30, 12, 0, 0))
+    si2 = SiteInvite.objects.create(id=721, email="expired@example.test", invited_by_id=1, expires_at=ts(2026, 10, 1, 0, 0, 0))
+    SiteInvite.objects.filter(pk=721).update(created_at=ts(2026, 9, 20, 12, 0, 0))
+    si3 = SiteInvite.objects.create(id=722, email="invited@example.test", invited_by_id=1, expires_at=ts(2026, 11, 6, 0, 0, 0))
+    SiteInvite.objects.filter(pk=722).update(created_at=ts(2026, 10, 29, 12, 0, 0))
+    si4 = SiteInvite.objects.create(id=723, email="before@example.test", invited_by_id=1, expires_at=ts(2026, 9, 1, 0, 0, 0), accepted_at=ts(2026, 8, 31, 0, 0, 0))
+    SiteInvite.objects.filter(pk=723).update(created_at=ts(2026, 8, 20, 12, 0, 0))
+    for wid, email, joined in [
+        (730, "zmarkwaitlist8811@example.test", ts(2026, 10, 27, 8, 0, 0)),
+        (731, "before@example.test", ts(2026, 10, 28, 9, 0, 0)),
+        (732, "waiting@example.test", ts(2026, 10, 29, 10, 0, 0)),
+        (733, "invited@example.test", ts(2026, 10, 30, 11, 0, 0)),
+        (734, "member@example.test", ts(2026, 10, 26, 7, 0, 0)),
+    ]:
+        WaitlistEntry.objects.create(id=wid, email=email, joined_at=joined)
+        WaitlistEntry.objects.filter(pk=wid).update(joined_at=joined)
+
     # Advance every serial sequence past seeded ids so export sequences match max ids.
     cur.execute("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' AND n.nspname='public'")
     tables = [r[0] for r in cur.fetchall()]
@@ -428,6 +528,9 @@ markers = [
     {"word": "ZMARKNOTES8899", "allowed": [], "where": "task notes (not rendered on board/list)"},
     {"word": "ZMARKSAVED6633", "allowed": [], "where": "saved view on owner's personal board, not active"},
     {"word": "ZMARKCOMMENT3311", "allowed": [], "where": "task comment (not rendered on board/list or partial requests)"},
+    {"word": "ZMARKDEVICE9911", "allowed": ["owner"], "where": "owner's device token name on general settings"},
+    {"word": "ZMARKOAUTH7722", "allowed": ["owner"], "where": "owner's connected OAuth app name on general settings"},
+    {"word": "zmarkwaitlist8811", "allowed": ["owner"], "where": "waitlist entry on admin panel"},
 ]
 
 meta = {
