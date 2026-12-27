@@ -207,6 +207,10 @@ fn t06_request_args(req: artery.Request, form: str, args_extra: Vec<(str, str)>)
     let mut_cid = t06_field(form.clone(), "client_id")
     let mut_sec = t06_field(form.clone(), "client_secret")
     if bid.len() > 0 { mut_cid = bid; mut_sec = bsec }
+    let code_present = t06_param_values(form.clone(), "code").len() > 0
+    let redirect_present = t06_param_values(form.clone(), "redirect_uri").len() > 0
+    let verifier_present = t06_param_values(form.clone(), "code_verifier").len() > 0
+    let refresh_present = t06_param_values(form.clone(), "refresh_token").len() > 0
     let pairs: Vec<(str, str)> = [
         ("client_id", t00_jstr(mut_cid)), ("client_secret", t00_jstr(mut_sec)),
         ("grant_type", t00_jstr(t06_field(form.clone(), "grant_type"))),
@@ -216,6 +220,10 @@ fn t06_request_args(req: artery.Request, form: str, args_extra: Vec<(str, str)>)
         ("refresh_token", t00_jstr(t06_field(form.clone(), "refresh_token"))),
         ("device_code", t00_jstr(t06_field(form.clone(), "device_code"))),
         ("resource", t00_jstr(t06_field(form.clone(), "resource"))),
+        ("code_present", t00_jbool(code_present)),
+        ("redirect_uri_present", t00_jbool(redirect_present)),
+        ("code_verifier_present", t00_jbool(verifier_present)),
+        ("refresh_token_present", t00_jbool(refresh_present)),
     ]
     let all: Vec<(str, str)> = []
     for p in pairs { all.push(p.clone()) }
@@ -646,15 +654,28 @@ pub fn t06_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         return t06_authorize_page(req, origin, method)?
     }
     if path == "/o/token/" || path == "/o/token" {
-        if method != "POST" {
-            let r = t06_result_error(405, "invalid_request", "Method not allowed.", true)
-            r.headers.set("allow", "POST")
-            return .Some(r)
-        }
+        if method != "POST" { return .Some(t06_empty_405("POST, OPTIONS")) }
         let allowed = artery.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"
         let args = t06_tokens_from_args(req, [("allowed_clients", t00_jstr(allowed))])
+        let args_v = t06_parse(args.clone())
+        let gt = t00_str_arg(args_v, "grant_type", "")
         let out = Data.t06_token(Data.named("vTodo"), args)?
-        return .Some(t06_oauth_result(out, true))
+        let v = t06_parse(out.clone())
+        if t00_value_bool(t00_at(v.clone(), "ok")) ?? false { return .Some(t06_oauth_result(out, true)) }
+        let st_i = t00_i64_arg(v.clone(), "status", 400)
+        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+        let err = t00_str_arg(v.clone(), "error", "invalid_request")
+        let desc = t00_str_arg(v, "error_description", "")
+        if err == "invalid_target" {
+            let r = t06_result_error(st_i, err, desc, false)
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return .Some(r)
+        }
+        let r = t06_result_error(st_i, err.clone(), desc, true)
+        if st == 401 && err == "invalid_client" && gt != "urn:ietf:params:oauth:grant-type:device_code" {
+            r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+        }
+        return .Some(r)
     }
     if path == "/o/revoke_token/" || path == "/o/revoke" {
         if method != "POST" { return .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false)) }

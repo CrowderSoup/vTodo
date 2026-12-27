@@ -404,6 +404,13 @@ def main():
         revoked=utc(2020, 1, 1), resource=["https://todo.crowder.cloud/mcp"],
     )
     RefreshToken.objects.filter(pk=801).update(created=utc(2019, 1, 1), updated=utc(2019, 1, 1))
+    mk_access(709, "oauth-refresh-probe", 600, 3, utc(2030, 1, 1), resource=[], created=utc(2025, 1, 1))
+    rt3 = RefreshToken.objects.create(
+        id=802, token="refresh-probe-active", application_id=600, user_id=3,
+        access_token_id=709, token_family="cccccccc-dddd-eeee-ffff-000000000000",
+        resource=[],
+    )
+    RefreshToken.objects.filter(pk=802).update(created=utc(2025, 1, 1), updated=utc(2025, 1, 1))
 
     grant = Grant.objects.create(
         id=900, code="seed-grant-code", application_id=601, user_id=1,

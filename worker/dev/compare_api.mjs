@@ -1277,6 +1277,11 @@ function normOAuth(v) {
 			if (["access_token", "refresh_token", "device_code", "user_code", "client_secret", "registration_access_token"].includes(k)) o[k] = `<${k}>`;
 			else if (k === "client_id") o[k] = v[k] === "vchat" ? "vchat" : "<client_id>";
 			else if (k === "client_id_issued_at") o[k] = "<now_epoch>";
+			else if (k === "expires_in" && typeof v[k] === "number") {
+				// Access/refresh lifetimes are wall-clock seconds; the two servers
+				// truncate at slightly different instants, so allow a few seconds.
+				o[k] = `<expires_in:${Math.round(v[k] / 10) * 10}>`;
+			}
 			else if (["exp", "iat"].includes(k) && typeof v[k] === "number") {
 				const delta = Math.round(v[k] - activeNow);
 				o[k] = delta >= -300 && delta <= 90000 ? `<now${delta >= 0 ? "+" : ""}${delta}>` : v[k];
@@ -1483,6 +1488,176 @@ async function runOAuthAuthorize() {
 	api.oauthAuthorize = { approveConf, approvePublic };
 }
 
+async function runOAuthToken() {
+	const g = group("oauth token");
+	const opts = { norm: normOAuth };
+	const basic = `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}`;
+	const badBasic = `Basic ${Buffer.from("conf-app:wrong-secret").toString("base64")}`;
+	const unknownBasic = `Basic ${Buffer.from("nope:whatever").toString("base64")}`;
+	const tokenCall = (label, formFn, headers) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/token/",
+		form: typeof formFn === "function" ? formFn(side) : formFn,
+		...(headers ? { headers: typeof headers === "function" ? headers(side) : headers } : {}),
+	}), opts);
+	const mint = async (label, overrides = {}) => {
+		const r = await authorizeCode(g, label, overrides);
+		return r.code;
+	};
+	const pubMint = { client_id: "public-app", redirect_uri: "https://public.example.test/cb" };
+	const sideCode = (c, side) => (side === "django" ? c.d : c.w);
+
+	const pubCode = await mint("mint public", pubMint);
+	const pub = await tokenCall("exchange public", (side) => ({
+		grant_type: "authorization_code", code: sideCode(pubCode, side),
+		redirect_uri: "https://public.example.test/cb", client_id: "public-app",
+		code_verifier: PKCE_VERIFIER,
+	}));
+	await tokenCall("reuse public code", (side) => ({
+		grant_type: "authorization_code", code: sideCode(pubCode, side),
+		redirect_uri: "https://public.example.test/cb", client_id: "public-app",
+		code_verifier: PKCE_VERIFIER,
+	}));
+	const confCode = await mint("mint conf");
+	const conf = await tokenCall("exchange conf basic", (side) => ({
+		grant_type: "authorization_code", code: sideCode(confCode, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+	}), { authorization: basic });
+	const confBodyCode = await mint("mint conf body auth");
+	await tokenCall("exchange conf body auth", (side) => ({
+		grant_type: "authorization_code", code: sideCode(confBodyCode, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+		client_id: "conf-app", client_secret: "compare-secret",
+	}));
+
+	// authorization_code error cases, each with a fresh grant where needed
+	const confMint = {};
+	const badVerifierCode = await mint("mint bad verifier");
+	await tokenCall("bad verifier", (side) => ({
+		grant_type: "authorization_code", code: sideCode(badVerifierCode, side),
+		redirect_uri: "https://public.example.test/cb", client_id: "public-app",
+		code_verifier: "wrong-verifier-0123456789abcdefghijklmnopqrstuvwxyz",
+	}), {});
+	const missingVerifierCode = await mint("mint missing verifier", pubMint);
+	await tokenCall("missing verifier", (side) => ({
+		grant_type: "authorization_code", code: sideCode(missingVerifierCode, side),
+		redirect_uri: "https://public.example.test/cb", client_id: "public-app",
+	}));
+	const wrongRedirectCode = await mint("mint wrong redirect");
+	await tokenCall("wrong redirect", (side) => ({
+		grant_type: "authorization_code", code: sideCode(wrongRedirectCode, side),
+		redirect_uri: "https://client.example.test/other", code_verifier: PKCE_VERIFIER,
+	}), { authorization: basic });
+	const wrongClientCode = await mint("mint wrong client code", pubMint);
+	await tokenCall("wrong client for code", (side) => ({
+		grant_type: "authorization_code", code: sideCode(wrongClientCode, side),
+		redirect_uri: "https://public.example.test/cb", code_verifier: PKCE_VERIFIER,
+	}), { authorization: basic });
+	await tokenCall("missing code", {
+		grant_type: "authorization_code", redirect_uri: "https://public.example.test/cb",
+		client_id: "public-app", code_verifier: PKCE_VERIFIER,
+	});
+	await tokenCall("unknown code", {
+		grant_type: "authorization_code", code: "no-such-code",
+		redirect_uri: "https://public.example.test/cb", client_id: "public-app",
+		code_verifier: PKCE_VERIFIER,
+	});
+	await tokenCall("missing redirect in token", (side) => ({
+		grant_type: "authorization_code", code: sideCode(missingVerifierCode, side),
+		client_id: "public-app", code_verifier: PKCE_VERIFIER,
+	}));
+	const noClientCode = await mint("mint no client", pubMint);
+	await tokenCall("missing client", (side) => ({
+		grant_type: "authorization_code", code: sideCode(noClientCode, side),
+		redirect_uri: "https://public.example.test/cb", code_verifier: PKCE_VERIFIER,
+	}));
+	await tokenCall("unknown client", {
+		grant_type: "authorization_code", code: "irrelevant",
+		redirect_uri: "https://public.example.test/cb", client_id: "nope",
+		code_verifier: PKCE_VERIFIER,
+	});
+	await tokenCall("conf wrong secret", (side) => ({
+		grant_type: "authorization_code", code: sideCode(noClientCode, side),
+		redirect_uri: "https://public.example.test/cb", code_verifier: PKCE_VERIFIER,
+	}), { authorization: badBasic });
+	await tokenCall("conf missing secret", (side) => ({
+		grant_type: "authorization_code", code: sideCode(noClientCode, side),
+		redirect_uri: "https://public.example.test/cb", code_verifier: PKCE_VERIFIER,
+		client_id: "conf-app",
+	}));
+	await tokenCall("unsupported grant", { grant_type: "client_credentials" }, { authorization: basic });
+	await tokenCall("unknown grant", { grant_type: "nonsense" });
+	await tokenCall("missing grant type", {});
+	await tokenCall("password grant", { grant_type: "password", username: "owner", password: "x" });
+	await compare(g, "token GET", { path: "/o/token/" }, opts);
+	await compare(g, "token PUT", { method: "PUT", path: "/o/token/", form: {} }, opts);
+
+	// resource indicators on the token exchange
+	const resCode = await mint("mint resource", { resource: "https://todo.crowder.cloud/mcp" });
+	await tokenCall("resource same", (side) => ({
+		grant_type: "authorization_code", code: sideCode(resCode, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+		resource: "https://todo.crowder.cloud/mcp",
+	}), { authorization: basic });
+	const resCode2 = await mint("mint resource narrow", { resource: "https://todo.crowder.cloud/mcp" });
+	await tokenCall("resource escalate", (side) => ({
+		grant_type: "authorization_code", code: sideCode(resCode2, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+		resource: "https://other.example/mcp",
+	}), { authorization: basic });
+	const plainCode = await mint("mint no resource");
+	await tokenCall("resource added", (side) => ({
+		grant_type: "authorization_code", code: sideCode(plainCode, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+		resource: "https://todo.crowder.cloud/mcp",
+	}), { authorization: basic });
+	const badResCode = await mint("mint bad resource", { resource: "https://todo.crowder.cloud/mcp" });
+	await tokenCall("resource invalid", (side) => ({
+		grant_type: "authorization_code", code: sideCode(badResCode, side),
+		redirect_uri: "https://client.example.test/cb", code_verifier: PKCE_VERIFIER,
+		resource: "not-a-url",
+	}), { authorization: basic });
+
+	// refresh tokens from the exchanges above
+	const pubAcc = { d: pub.d.json?.access_token, w: pub.w.json?.access_token };
+	const pubRef = { d: pub.d.json?.refresh_token, w: pub.w.json?.refresh_token };
+	const confRef = { d: conf.d.json?.refresh_token, w: conf.w.json?.refresh_token };
+	const sideTok = (o, side) => (side === "django" ? o.d : o.w);
+	await tokenCall("refresh public grace", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(pubRef, side), client_id: "public-app",
+	}));
+	await tokenCall("refresh conf grace", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(confRef, side),
+	}), { authorization: basic });
+	await tokenCall("refresh conf wrong secret", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(confRef, side),
+	}), { authorization: badBasic });
+	await tokenCall("refresh wrong client", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(pubRef, side),
+	}), { authorization: basic });
+	await tokenCall("refresh unknown token", {
+		grant_type: "refresh_token", refresh_token: "no-such-refresh", client_id: "public-app",
+	});
+	await tokenCall("refresh missing token", { grant_type: "refresh_token", client_id: "public-app" });
+	await tokenCall("refresh missing client", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(pubRef, side),
+	}));
+	await tokenCall("refresh revoked seed", {
+		grant_type: "refresh_token", refresh_token: "refresh-owner-revoked",
+	}, { authorization: basic });
+	const probe = await tokenCall("refresh seeded active", {
+		grant_type: "refresh_token", refresh_token: "refresh-probe-active",
+	}, { authorization: basic });
+	const probeRef = { d: probe.d.json?.refresh_token, w: probe.w.json?.refresh_token };
+	await tokenCall("refresh seeded grace", (side) => ({
+		grant_type: "refresh_token", refresh_token: sideTok(probeRef, side),
+	}), { authorization: basic });
+	await tokenCall("refresh unknown client auth", {
+		grant_type: "refresh_token", refresh_token: "refresh-owner-revoked",
+	}, { authorization: unknownBasic });
+	void confMint;
+	void pubAcc;
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1601,6 +1776,7 @@ async function main() {
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
 	if (want("oauthauth")) await runOAuthAuthorize();
+	if (want("oauthtoken")) await runOAuthToken();
 }
 
 let failed = false;

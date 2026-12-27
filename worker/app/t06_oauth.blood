@@ -369,8 +369,8 @@ pub fn t06_issue_pair(o: artery.Durable, app_id: i64, user_id: i64, scope: str, 
 
 fn t06_token_json(access: str, refresh: str, scope: str, expires_in: i64) -> str {
     t00_jobj([
-        ("ok", "true"), ("access_token", t00_jstr(access)), ("refresh_token", t00_jstr(refresh)),
-        ("token_type", t00_jstr("Bearer")), ("expires_in", t00_jnum(expires_in)), ("scope", t00_jstr(scope)),
+        ("ok", "true"), ("access_token", t00_jstr(access)), ("expires_in", t00_jnum(expires_in)),
+        ("token_type", t00_jstr("Bearer")), ("scope", t00_jstr(scope)), ("refresh_token", t00_jstr(refresh)),
     ])
 }
 
@@ -389,34 +389,82 @@ fn t06_rehash_if_old(o: artery.Durable, app_id: i64, stored: str, given: str, no
 }
 
 priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, now: str, now_epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let code_present = t00_value_bool(t00_at(args.clone(), "code_present")) ?? true
+    if !code_present { return t06_error(400, "invalid_request", "Missing code parameter.") }
     let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
-    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "Unknown client.") }
+    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
+    if app.text("client_type") == "confidential" && csec.len() == 0 {
+        return t06_error(401, "invalid_client", "")
+    }
+    if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+        return t06_error(401, "invalid_client", "")
+    }
     if app.text("client_type") == "confidential" {
-        if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
-            return t06_error(401, "invalid_client", "Client authentication failed.")
-        }
         t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let code = t00_str_arg(args.clone(), "code", "")
     let redirect_uri = t00_str_arg(args.clone(), "redirect_uri", "")
+    let redirect_present = t00_value_bool(t00_at(args.clone(), "redirect_uri_present")) ?? true
     let verifier = t00_str_arg(args.clone(), "code_verifier", "")
+    let verifier_present = t00_value_bool(t00_at(args.clone(), "code_verifier_present")) ?? true
     let rows = o.sql("SELECT id, expires, redirect_uri, scope, application_id, user_id, code_challenge, code_challenge_method, resource FROM oauth2_provider_grant WHERE code = ? AND application_id = ?", [t00_textv(code.clone()), t00_value(app.int("id"))])?
-    if rows.len() == 0 { return t06_error(400, "invalid_grant", "Invalid authorization code.") }
+    if rows.len() == 0 { return t06_error(400, "invalid_grant", "") }
     let g = rows[0].clone()
-    if t06_epoch(o, g.text("expires"))? <= now_epoch { return t06_error(400, "invalid_grant", "Authorization code expired.") }
-    if g.text("redirect_uri") != redirect_uri { return t06_error(400, "invalid_grant", "redirect_uri does not match.") }
-    if g.text("code_challenge_method") != "S256" || verifier.len() == 0 { return t06_error(400, "invalid_grant", "PKCE verification failed.") }
-    let digest = std.crypto.sha256(std.bytes.of_str(verifier.clone()))
-    let calc = std.enc.base64_str(digest, .UrlNoPad)
-    if !t06_eqstr(calc, g.text("code_challenge")) { return t06_error(400, "invalid_grant", "PKCE verification failed.") }
+    if t06_epoch(o, g.text("expires"))? <= now_epoch { return t06_error(400, "invalid_grant", "") }
+    let challenge = g.text("code_challenge")
+    if challenge.len() == 0 {
+        if !verifier_present { return t06_error(400, "invalid_request", "Code verifier required.") }
+        return t06_error(400, "invalid_grant", "Challenge not found")
+    }
+    if !verifier_present { return t06_error(400, "invalid_request", "Code verifier required.") }
+    let method = g.text("code_challenge_method")
+    if method.len() == 0 { return t06_error(400, "invalid_grant", "Challenge method not found") }
+    if method == "S256" {
+        let digest = std.crypto.sha256(std.bytes.of_str(verifier.clone()))
+        let calc = std.enc.base64_str(digest, .UrlNoPad)
+        if !t06_eqstr(calc, challenge.clone()) { return t06_error(400, "invalid_grant", "") }
+    } else if method == "plain" {
+        if !t06_eqstr(verifier.clone(), challenge.clone()) { return t06_error(400, "invalid_grant", "") }
+    } else {
+        return t06_error(400, "invalid_grant", "")
+    }
+    let mut_req_redirect = redirect_uri.clone()
+    if !redirect_present {
+        let regs: Vec<str> = []
+        for raw in app.text("redirect_uris").split(" ") {
+            let x = vsuite.trim(raw)
+            if x.len() > 0 { regs.push(x) }
+        }
+        if regs.len() != 1 { return t06_error(400, "invalid_request", "Missing redirect URI.") }
+        mut_req_redirect = regs[0].clone()
+    }
+    if mut_req_redirect != g.text("redirect_uri") {
+        return t06_error(400, "invalid_request", "Mismatching redirect URI.")
+    }
     let grant_rs = t06_resource_list(t00_parse(g.text("resource")) ?? std.json.Value.Null)
     let req_rs = t06_resource_list(t00_at(args.clone(), "resource"))
-    let mut_rs = grant_rs.clone()
-    if req_rs.len() > 0 {
-        if grant_rs.len() > 0 && !t06_resource_subset(req_rs.clone(), grant_rs.clone()) { return t06_error(400, "invalid_target", "Requested resource was not granted.") }
-        mut_rs = req_rs
+    for r in req_rs.clone() {
+        if !t06_valid_resource(r.clone()) {
+            return t06_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
+        }
     }
-    for r in mut_rs.clone() { if !t06_valid_resource(r.clone()) { return t06_error(400, "invalid_target", "Invalid resource.") } }
+    if req_rs.len() > 0 && grant_rs.len() > 0 {
+        for r in req_rs.clone() {
+            let mut_found = false
+            for a in grant_rs.clone() { if a == r { mut_found = true } }
+            if !mut_found {
+                return t06_error(400, "invalid_target", "The requested resource '${r}' is not allowed. Token request cannot escalate resource permissions beyond the original authorization grant")
+            }
+        }
+    }
+    if req_rs.len() == 0 && grant_rs.len() > 0 {
+        for r in grant_rs.clone() {
+            if !t06_valid_resource(r.clone()) {
+                return t06_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
+            }
+        }
+    }
+    let mut_rs = if req_rs.len() > 0 { req_rs } else { grant_rs }
     let _ = o.exec("DELETE FROM oauth2_provider_grant WHERE id = ?", [t00_value(g.int("id"))])?
     let (aid, rid, access, refresh) = t06_issue_pair(o, app.int("id"), g.int("user_id"), g.text("scope"), t06_resources_json(mut_rs), "", 0, now, now_epoch)?
     let _ = aid; let _ = rid
@@ -424,24 +472,28 @@ priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, no
 }
 
 priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now_epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let refresh_present = t00_value_bool(t00_at(args.clone(), "refresh_token_present")) ?? true
+    if !refresh_present { return t06_error(400, "invalid_request", "Missing refresh token parameter.") }
     let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
-    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "Unknown client.") }
+    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
+    if app.text("client_type") == "confidential" && csec.len() == 0 {
+        return t06_error(401, "invalid_client", "")
+    }
+    if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+        return t06_error(401, "invalid_client", "")
+    }
     if app.text("client_type") == "confidential" {
-        if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
-            return t06_error(401, "invalid_client", "Client authentication failed.")
-        }
         t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let raw = t00_str_arg(args.clone(), "refresh_token", "")
-    if raw.len() == 0 { return t06_error(400, "invalid_request", "Missing refresh_token.") }
     let checksum = t06_sha(raw.clone())
     let rows = o.sql("SELECT id, token, access_token_id, application_id, user_id, updated, revoked, token_family, resource FROM oauth2_provider_refreshtoken WHERE token_checksum = ? OR token = ? ORDER BY CASE WHEN revoked IS NULL THEN 0 ELSE 1 END, revoked DESC, id DESC LIMIT 1", [t00_textv(checksum.clone()), t00_textv(raw.clone())])?
-    if rows.len() == 0 { return t06_error(400, "invalid_grant", "Invalid refresh token.") }
+    if rows.len() == 0 { return t06_error(400, "invalid_grant", "") }
     let rt = rows[0].clone()
-    if rt.int("application_id") != app.int("id") { return t06_error(400, "invalid_grant", "Refresh token is for another client.") }
+    if rt.int("application_id") != app.int("id") { return t06_error(400, "invalid_grant", "") }
     let user_id = rt.int("user_id")
     let ur = o.sql("SELECT is_active FROM users_user WHERE id = ?", [t00_value(user_id)])?
-    if ur.len() == 0 || ur[0].int("is_active") == 0 { return t06_error(400, "invalid_grant", "User is inactive.") }
+    if ur.len() == 0 || ur[0].int("is_active") == 0 { return t06_error(400, "invalid_grant", "") }
     if !rt.is_null("revoked") && rt.text("revoked").len() > 0 {
         let revoked = rt.text("revoked")
         let rev_epoch = t06_epoch(o, revoked.clone())?
@@ -450,7 +502,7 @@ priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now
         let superseded = superseded_rows.len() > 0
         if grace_expired || !superseded {
             t06_revoke_family(o, rt.text("token_family"), now.clone())?
-            return t06_error(400, "invalid_grant", "Refresh token is no longer valid.")
+            return t06_error(400, "invalid_grant", "")
         }
         let prev_rows = o.sql("SELECT id, token, expires, scope, updated, resource FROM oauth2_provider_accesstoken WHERE source_refresh_token_id = ? LIMIT 1", [t00_value(rt.int("id"))])?
         if prev_rows.len() > 0 {
@@ -462,25 +514,16 @@ priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now
             let exp_in: i64 = if left < 1 { 1 } else { left }
             return t06_token_json(pa.text("token"), refreshtok, pa.text("scope"), exp_in)
         }
-        return t06_error(400, "invalid_grant", "Refresh token is no longer valid.")
+        return t06_error(400, "invalid_grant", "")
     }
     let aid = if rt.is_null("access_token_id") { 0 } else { rt.int("access_token_id") }
-    if aid <= 0 { return t06_error(400, "invalid_grant", "Refresh token has no access token.") }
+    if aid <= 0 { return t06_error(400, "invalid_grant", "") }
     let ar = o.sql("SELECT id, token, expires, scope, resource, updated FROM oauth2_provider_accesstoken WHERE id = ? LIMIT 1", [t00_value(aid)])?
-    if ar.len() == 0 { return t06_error(400, "invalid_grant", "Refresh token has no access token.") }
+    if ar.len() == 0 { return t06_error(400, "invalid_grant", "") }
     let access = ar[0].clone()
     let acc_exp = t06_epoch(o, access.text("expires"))?
-    if acc_exp + 2592000 <= now_epoch { return t06_error(400, "invalid_grant", "Refresh token expired.") }
+    if acc_exp + 2592000 <= now_epoch { return t06_error(400, "invalid_grant", "") }
     let rotate = app.text("authorization_grant_type") == "urn:ietf:params:oauth:grant-type:device_code"
-    let rt_resource = t06_resource_list(t00_parse(rt.text("resource")) ?? std.json.Value.Null)
-    let req_rs = t06_resource_list(t00_at(args.clone(), "resource"))
-    let mut_rs = rt_resource.clone()
-    if req_rs.len() > 0 {
-        if rt_resource.len() > 0 && !t06_resource_subset(req_rs.clone(), rt_resource.clone()) { return t06_error(400, "invalid_target", "Requested resource was not granted.") }
-        mut_rs = req_rs
-    }
-    for r in mut_rs.clone() { if !t06_valid_resource(r.clone()) { return t06_error(400, "invalid_target", "Invalid resource.") } }
-    let resource_json = t06_resources_json(mut_rs.clone())
     if !rotate {
         let acc_updated = t06_epoch(o, access.text("updated"))?
         if acc_exp > now_epoch && acc_updated >= now_epoch - 120 {
@@ -488,6 +531,39 @@ priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now
             let exp_in: i64 = if left < 1 { 1 } else { left }
             return t06_token_json(access.text("token"), rt.text("token"), access.text("scope"), exp_in)
         }
+    }
+    let rt_resource = t06_resource_list(t00_parse(rt.text("resource")) ?? std.json.Value.Null)
+    let req_rs = t06_resource_list(t00_at(args.clone(), "resource"))
+    for r in req_rs.clone() {
+        if !t06_valid_resource(r.clone()) {
+            return t06_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
+        }
+    }
+    if req_rs.len() > 0 && rt_resource.len() > 0 {
+        let mut_same = req_rs.len() == rt_resource.len()
+        if mut_same {
+            for i in 0..req_rs.len() { if req_rs[i] != rt_resource[i] { mut_same = false } }
+        }
+        if !mut_same {
+            for r in req_rs.clone() {
+                let mut_found = false
+                for a in rt_resource.clone() { if a == r { mut_found = true } }
+                if !mut_found {
+                    return t06_error(400, "invalid_target", "The requested resource '${r}' is not allowed. Token refresh cannot request resources beyond the original refresh token scope")
+                }
+            }
+        }
+    }
+    if req_rs.len() == 0 && rt_resource.len() > 0 {
+        for r in rt_resource.clone() {
+            if !t06_valid_resource(r.clone()) {
+                return t06_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
+            }
+        }
+    }
+    let mut_rs = if req_rs.len() > 0 { req_rs } else { rt_resource }
+    let resource_json = t06_resources_json(mut_rs.clone())
+    if !rotate {
         let new_access = t06_rand_hex(o, 32)?
         let expires = t06_time_at(o, now_epoch + 3600)?
         let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(access.int("id"))])?
@@ -520,6 +596,20 @@ pub fn t06_token(o: artery.Durable, args_json: str) -> str needs { artery.Storag
     let now_epoch = t00_i64_arg(args.clone(), "now_epoch", 0)
     if grant_type == "authorization_code" { return t06_token_authorization_code(o, args, now, now_epoch)? }
     if grant_type == "refresh_token" { return t06_token_refresh(o, args, now, now_epoch)? }
+    if grant_type == "password" || grant_type == "client_credentials" {
+        let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
+        let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
+        if app.text("client_type") == "confidential" && csec.len() == 0 {
+            return t06_error(401, "invalid_client", "")
+        }
+        if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+            return t06_error(401, "invalid_client", "")
+        }
+        if app.text("client_type") == "confidential" {
+            t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
+        }
+        return t06_error(400, "unauthorized_client", "")
+    }
     if grant_type == "urn:ietf:params:oauth:grant-type:device_code" { return t07_token_device(o, args, now, now_epoch)? }
     t06_error(400, "unsupported_grant_type", "")
 }
