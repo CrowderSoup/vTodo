@@ -342,8 +342,28 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     let mut_action_extra: Vec<(str, str)> = []
     let att_enabled = t00_value_bool(t00_at(args.clone(), "attachments_enabled")) ?? false
 
-    // ── filters / layout / saved views / lanes ─────────────────────────────
-    if action == "filter" || action == "filter_add_tag" || action == "filter_exclude_tag" || action == "layout" || action == "group_toggle" {
+    // ── comment files finished in Worker ────────────────────────────────────
+    if action == "comment_after_files" {
+        let task_id = t00_i64_arg(args.clone(), "task_id", 0)
+        let comment_id = t00_i64_arg(args.clone(), "comment_id", 0)
+        let body_raw = t00_str_arg(args.clone(), "body", "")
+        let comment_error = t00_str_arg(args.clone(), "comment_error", "")
+        let mut_cid = comment_id
+        if comment_error.len() > 0 && body_raw.len() == 0 {
+            let atts = o.sql("SELECT COUNT(*) AS n FROM attachments_attachment WHERE comment_id = ?", [t00_value(comment_id)])?
+            let n = if atts.len() > 0 { atts[0].int("n") } else { 0 }
+            if n == 0 {
+                let _ = o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
+                mut_cid = 0
+            }
+        }
+        let panel_ctx = t19_obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
+        mut_resp = t19_a_ok(200, t00_jobj([
+            ("kind", t00_jstr("comment_create")), ("task_id", t00_jnum(task_id)),
+            ("context", panel_ctx.clone()), ("comment_error", t00_jstr(comment_error.clone())),
+            ("http_status", t00_jnum(200)), ("session_changed", "false"), ("comment_id", t00_jnum(mut_cid)),
+        ]), "null".clone());
+    } else if action == "filter" || action == "filter_add_tag" || action == "filter_exclude_tag" || action == "layout" || action == "group_toggle" {
         let board_id = t19_parse_i(t19_p_get(params.clone(), "board_id"), 0)
         let (bws, found) = t19_board_of(o, board_id)?
         if !found || !t19_raw_member(o, uid, bws)? { return t19_a_err(404, "No such board.") }
@@ -1327,39 +1347,30 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
                     return t19_a_err(403, "You can't change this workspace.")
                 }
                 let cid = t19_jint(t00_at(v.clone(), "data"), "id")
-                let mut_errors: Vec<str> = []
-                for fi in 0..file_ids.len() {
-                    let fid = file_ids[fi].clone()
-                    let existing = o.sql("SELECT id, task_id FROM attachments_attachment WHERE file_id = ? LIMIT 1", [t00_textv(fid.clone())])?
-                    if existing.len() > 0 {
-                        if existing[0].int("task_id") != task_id {
-                            let msg = "That upload wasn't found.".clone()
-                            let mut_seen = false
-                            for e in mut_errors.clone() { if e == msg { mut_seen = true } }
-                            if !mut_seen { mut_errors.push(msg) }
-                        }
-                    } else {
-                        // Check the UUID shape first, like finish_upload.
-                        let mut_uuid_ok = fid.len() == 36
-                        if mut_uuid_ok {
-                            if fid.byte(8) != 45 || fid.byte(13) != 45 || fid.byte(18) != 45 || fid.byte(23) != 45 { mut_uuid_ok = false }
-                            for ci in 0..fid.len() {
-                                let c = fid.byte(ci)
-                                let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
-                                if !hex { mut_uuid_ok = false }
+                if file_ids.len() > 0 {
+                    let fids_json: Vec<str> = []
+                    let pre_errs: Vec<str> = []
+                    for x in file_ids.clone() {
+                        let ex = o.sql("SELECT task_id FROM attachments_attachment WHERE file_id = ? LIMIT 1", [t00_textv(x.clone())])?
+                        if ex.len() > 0 {
+                            if ex[0].int("task_id") != task_id {
+                                let mut_has = false
+                                for e in pre_errs.clone() { if e == "That upload wasn't found." { mut_has = true } }
+                                if !mut_has { let psh = t00_jstr("That upload wasn't found.".clone()); pre_errs.push(psh) }
                             }
+                        } else {
+                            fids_json.push(t00_jstr(x.clone()))
                         }
-                        let msg = if mut_uuid_ok { "Attachments aren't available right now." } else { "That upload wasn't found." }
-                        let mut_seen = false
-                        for e in mut_errors.clone() { if e == msg { mut_seen = true } }
-                        if !mut_seen { mut_errors.push(msg.clone()) }
                     }
-                }
-                let mut_sep = ""
-                for e in mut_errors.clone() { mut_comment_error = "${mut_comment_error}${mut_sep}${e}"; mut_sep = " " }
-                if mut_errors.len() > 0 && body.len() == 0 {
-                    // No file landed, and there is nothing to say: remove the empty comment.
-                    let _ = o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(cid)])?
+                    mut_resp = t19_a_ok(200, t00_jobj([
+                        ("kind", t00_jstr("comment_files_pending")), ("task_id", t00_jnum(task_id)),
+                        ("comment_id", t00_jnum(cid)), ("body", t00_jstr(body.clone())),
+                        ("file_ids", t00_jarr(fids_json)), ("pre_errors", t00_jarr(pre_errs)),
+                        ("user_id", t00_jnum(uid)), ("workspace_id", t00_jnum(ws)),
+                        ("http_status", t00_jnum(200)), ("session_changed", "false"),
+                    ]), "null".clone());
+                    // Skip the rest of this branch (handled by comment_after_files after Worker finishes uploads).
+                    return mut_resp
                 }
             }
             let panel_ctx = t19_obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
@@ -1706,7 +1717,7 @@ fn t19_act_dom_ids(v: T19View, pks: Vec<i64>) -> Vec<str> {
     out
 }
 
-fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str, method: str, action: str, params_json: str, view: str, allowed: str, raw_body: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Intl } fails { artery.BindingError } {
+fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str, method: str, action: str, params_json: str, view: str, allowed: str, raw_body: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Intl, artery.Fetch } fails { artery.BindingError } {
     let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
     let now_sec = t04_now_i64(req.clone())
     let now_iso = t04_now_iso(req.clone())
@@ -2019,6 +2030,105 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
         }
         let res = t19_html_response(200, html.clone(), origin.clone(), true)
         t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
+        return .Some(res)
+    }
+    if kind == "comment_files_pending" {
+        let task_id = t00_i64_arg(act.clone(), "task_id", 0)
+        let comment_id = t00_i64_arg(act.clone(), "comment_id", 0)
+        let uid = t00_i64_arg(act.clone(), "user_id", 0)
+        let ws = t00_i64_arg(act.clone(), "workspace_id", 0)
+        let body_raw = t00_str_arg(act.clone(), "body", "")
+        let fids = t00_list_items(t00_at(act.clone(), "file_ids"))
+        let mut_errors: Vec<str> = []
+        for pe in t00_list_items(t00_at(act.clone(), "pre_errors")) {
+            match pe { .Str { value } => mut_errors.push(value.clone()), _ => {} }
+        }
+        let auth_raw = t00_jobj([("id", t00_jnum(uid)), ("auth_type", t00_jstr("session"))])
+        let auth_val = t00_parse(auth_raw.clone()) ?? std.json.Value.Null
+        for fi in 0..fids.len() {
+            let fid = match fids[fi].clone() { .Str { value } => value, _ => "".clone() }
+            let mut_uuid_ok = fid.len() == 36
+            if mut_uuid_ok {
+                if fid.byte(8) != 45 || fid.byte(13) != 45 || fid.byte(18) != 45 || fid.byte(23) != 45 { mut_uuid_ok = false }
+                for ci in 0..fid.len() {
+                    let c = fid.byte(ci)
+                    let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
+                    if !hex { mut_uuid_ok = false }
+                }
+            }
+            let mut_msg = ""
+            if !mut_uuid_ok {
+                mut_msg = "That upload wasn't found.".clone()
+            } else {
+                let fh = artery.Headers.new()
+                fh.set("content-type", "application/json")
+                let nowh = req.header("x-vtodo-now") ?? ""
+                if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
+                let fbody = t00_jobj([("file_id", t00_jstr(fid.clone())), ("comment", t00_jnum(comment_id))])
+                let fq = artery.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
+                let mut_fres = try { t14_handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { artery.BindingError { .. } => .Some(t10_api_detail(503, "Attachments aren't available right now.".clone())) }
+                let fres = mut_fres ?? t10_api_detail(503, "Attachments aren't available right now.".clone())
+                if fres.status != 201 {
+                    let ftxt = std.text.from_utf8_lossy(fres.body.view_of())
+                    let fdoc = t00_parse(ftxt.clone()) ?? std.json.Value.Null
+                    let detail = t00_str_arg(fdoc.clone(), "detail", "")
+                    if detail == "Attachments aren't available on this server." { mut_msg = "Attachments aren't available right now.".clone() }
+                    else if detail.len() > 0 { mut_msg = detail.clone() }
+                    else if ftxt.contains("Must be a valid UUID") { mut_msg = "That upload wasn't found.".clone() }
+                    else if ftxt.contains("comment") { mut_msg = "That comment isn't on this task.".clone() }
+                    else if ftxt.contains("not found") { mut_msg = "That upload wasn't found.".clone() }
+                    else { mut_msg = "Attachments aren't available right now.".clone() }
+                }
+            }
+            if mut_msg.len() > 0 {
+                let mut_seen = false
+                for e in mut_errors.clone() { if e == mut_msg { mut_seen = true } }
+                if !mut_seen { mut_errors.push(mut_msg.clone()) }
+            }
+        }
+        let mut_err = ""
+        let mut_sep = ""
+        for e in mut_errors.clone() { mut_err = "${mut_err}${mut_sep}${e}"; mut_sep = " " }
+        let token_s = ctx.session_token.clone()
+        let now_sec2 = t04_now_i64(req.clone())
+        let now_iso2 = t04_now_iso(req.clone())
+        let next_args = t00_jobj([
+            ("token", t00_jstr(token_s.clone())), ("action", t00_jstr("comment_after_files")),
+            ("method", t00_jstr("POST")), ("allowed", t00_jstr("POST, OPTIONS")),
+            ("task_id", t00_jnum(task_id)), ("comment_id", t00_jnum(comment_id)),
+            ("body", t00_jstr(body_raw.clone())), ("comment_error", t00_jstr(mut_err.clone())),
+            ("now_iso", t00_jstr(now_iso2.clone())), ("now", t00_jstr(now_iso2.clone())),
+            ("now_epoch", t00_jnum(now_sec2)), ("local_date", t00_jstr(now_iso2.clone())), ("today", t00_jstr(now_iso2.clone())),
+            ("workspace_header", t00_jstr(req.header("x-workspace-id") ?? "")),
+            ("admin_emails", t00_jstr(artery.Vars.get("ADMIN_EMAILS") ?? "")),
+            ("hx_current_url", t00_jstr(req.header("hx-current-url") ?? "")),
+            ("hx_target", t00_jstr(req.header("hx-target") ?? "")),
+            ("attachments_enabled", if (artery.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (artery.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
+        ])
+        let mut_out2 = ""
+        for attempt in 0..3 {
+            let got = try { Data.t19_action(Data.named("vTodo"), next_args.clone())? } catch { _ => "".clone() }
+            if got.len() > 0 { mut_out2 = got; break }
+        }
+        if mut_out2.len() == 0 {
+            let res = artery.Response.text(503, "Service temporarily unavailable\n")
+            res.headers.set("content-type", "text/plain; charset=utf-8")
+            res.headers.set("retry-after", "30")
+            res.headers.set("cache-control", "no-store")
+            res.headers.set("content-length", "30")
+            t19_security_headers(mut res, origin.clone(), true)
+            return .Some(res)
+        }
+        let data2 = t19_json_err_out(mut_out2.clone())
+        let act2 = t00_at(data2, "action")
+        let cjson2 = t02_json_encode_value(t00_at(act2.clone(), "context"), false)
+        let doc2 = t00_parse(cjson2.clone()) ?? std.json.Value.Null
+        let err2 = t00_str_arg(act2.clone(), "comment_error", "")
+        let comments_html = t19_tpl_comments_body(doc2.clone(), err2)?
+        let activity_html = t19_tpl_activity_oob(cjson2)?
+        let html = "${comments_html}${activity_html}"
+        let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act2.clone(), html.clone(), token.clone())
         return .Some(res)
     }
     if kind == "comment_create" || kind == "comment_delete" {
