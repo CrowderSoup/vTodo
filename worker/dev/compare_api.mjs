@@ -3344,6 +3344,13 @@ async function runAccounts() {
 	await compare(g, "signout POST api token", { method: "POST", path: "/api/v1/auth/sign-out/", auth: owner });
 	await compare(g, "me after signout api token", { path: "/api/v1/me/", auth: owner });
 	await compare(g, "signout POST session", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner", "session") });
+	const rawSess = (u) => ({ kind: "rawcookie", django: `sessionid=${seed.users[u].session.django}`, port: `__Host-sessionid=${seed.users[u].session.port}` });
+	const csrfHeaders = { origin: "https://todo.crowder.cloud", referer: "https://todo.crowder.cloud/", "x-workspace-id": "14" };
+	await compare(g, "task create session cookie no csrf cookie", { method: "POST", path: "/api/v1/tasks/", auth: rawSess("member"), headers: csrfHeaders, body: { title: "csrf should refuse" } });
+	await compare(g, "task delete session cookie no csrf cookie", { method: "DELETE", path: "/api/v1/tasks/100/", auth: rawSess("owner"), headers: csrfHeaders });
+	const rawSessCsrf = (u) => ({ kind: "rawcookie", django: `csrftoken=comparecsrftoken0123456789abcdef; sessionid=${seed.users[u].session.django}`, port: `__Host-csrftoken=comparecsrftoken0123456789abcdef; __Host-sessionid=${seed.users[u].session.port}` });
+	await compare(g, "task create session cookie csrf cookie no token", { method: "POST", path: "/api/v1/tasks/", auth: rawSessCsrf("member"), headers: csrfHeaders, body: { title: "csrf should refuse" } });
+	await compare(g, "signout POST session no csrf", { method: "POST", path: "/api/v1/auth/sign-out/", auth: rawSess("owner"), headers: csrfHeaders });
 	await compare(g, "signout POST oauth", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner", "oauth") });
 	await compare(g, "me before device signout", { path: "/api/v1/me/", auth: makeAuth("owner-agent", "device") });
 	await compare(g, "signout POST device token", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner-agent", "device") });
