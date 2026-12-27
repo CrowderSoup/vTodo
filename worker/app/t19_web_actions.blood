@@ -691,6 +691,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
         }
         let tid = t19_jint(t00_at(v, "task"), "id")
         let _ = o.exec("UPDATE tasks_task SET \"order\" = 0 WHERE id = ?", [t00_value(tid)])?
+        let _ = t19_obj_fix_ical_uid(o, tid)?
         let ctx = t19_obj_task_card_ctx(o, uid, tid, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
         mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_create")), ("task_id", t00_jnum(tid)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
     } else if action == "task_update" {
@@ -887,26 +888,107 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     } else if action == "task_move" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
         let task_id = t19_parse_i(t19_p_get(params.clone(), "task_id"), 0)
-        let .Some(_t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
-        let new_status = vsuite.trim(t19_p_get(params.clone(), "new_status"))
-        let out = t10_task_move(o, t00_jobj([
-            ("task_id", t00_jnum(task_id)), ("actor_id", t00_jnum(uid)), ("user_id", t00_jnum(uid)), ("workspace_id", t00_jnum(ws)),
-            ("status", t00_jstr(new_status.clone())), ("new_status", t00_jstr(new_status.clone())), ("source", t00_jstr("web")),
-            ("now", t00_jstr(now.clone())), ("now_epoch", t00_jnum(now_epoch)), ("local_date", t00_jstr(local_date.clone())),
-        ]))?
-        let v = t00_parse(out.clone()) ?? std.json.Value.Null
-        if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
-            let err = t00_str_arg(v.clone(), "error", "")
-            if err == "forbidden" { return t19_a_err(403, "You can't change this workspace.") }
-            if err == "task_not_found" { return t19_a_err(404, "No Task matches the given query.") }
-            return t19_a_err(422, "Invalid status slug.");
+        let .Some(t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
+        let old_owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
+        let panel_target = hx_target_arg == "task-panel-content"
+        let new_status = t19_p_get(params.clone(), "new_status")
+        let mut_before_snap = "null".clone()
+        if view == "board" {
+            let snb = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_before_snap = t02_json_encode_value(snb, false)
         }
-        let sn = t19_snapshot(token.clone(), view.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone())?;
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_move")), ("task_id", t00_jnum(task_id))]), t02_json_encode_value(sn, false));
+        let mut_spawned: i64 = 0
+        let mut_field_error = false
+        let mut_field_err_msg = "".clone()
+        let field_lane_raw = t19_p_get(params.clone(), "field_lane")
+        let (fl_kind, fl_pk, fl_val) = t19_parse_lane_key(field_lane_raw.clone())
+        let mut_is_field = false
+        if fl_kind == "field" && (view == "board" || view == "calendar") {
+            mut_is_field = true
+            let fr = o.sql("SELECT id FROM tasks_taskfield WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(fl_pk), t00_value(ws)])?
+            if fr.len() == 0 { return t19_a_err(404, "No TaskField matches the given query.") }
+            let max_act_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_taskactivity", [])?
+            let max_act: i64 = if max_act_row.len() > 0 { max_act_row[0].int("m") } else { 0 }
+            let vals = t00_jobj([("f${fl_pk}", t00_jstr(fl_val.clone()))])
+            let fargs = t00_jobj([
+                ("task_id", t00_jnum(task_id)), ("values", vals), ("reasons", "{}".clone()),
+                ("actor_id", t00_jnum(uid)), ("source", t00_jstr("web")), ("now", t00_jstr(now.clone())), ("history", "true".clone()),
+            ])
+            let out = t09_set_task_fields(o, fargs)?
+            let v = t00_parse(out.clone()) ?? std.json.Value.Null
+            if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+                mut_field_error = true
+                mut_field_err_msg = t00_str_arg(v, "message", "")
+            } else if old_owner != uid {
+                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [t00_value(old_owner), t00_value(max_act), t00_value(uid)])?
+            }
+        } else {
+            let max_t_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
+            let max_t: i64 = if max_t_row.len() > 0 { max_t_row[0].int("m") } else { 0 }
+            let out = t10_task_move(o, t00_jobj([
+                ("task_id", t00_jnum(task_id)), ("actor_id", t00_jnum(uid)), ("user_id", t00_jnum(uid)), ("workspace_id", t00_jnum(ws)),
+                ("status", t00_jstr(new_status.clone())), ("new_status", t00_jstr(new_status.clone())), ("source", t00_jstr("web")),
+                ("now", t00_jstr(now.clone())), ("now_epoch", t00_jnum(now_epoch)), ("local_date", t00_jstr(local_date.clone())),
+            ]))?
+            let v = t00_parse(out.clone()) ?? std.json.Value.Null
+            if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+                let err = t00_str_arg(v.clone(), "error", "")
+                if err == "forbidden" { return t19_a_err(403, "You can't change this workspace.") }
+                if err == "task_not_found" { return t19_a_err(404, "No Task matches the given query.") }
+                return t19_a_err(422, "")
+            }
+            let max_t2_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
+            let max_t2: i64 = if max_t2_row.len() > 0 { max_t2_row[0].int("m") } else { 0 }
+            if max_t2 > max_t { mut_spawned = max_t2; let _ = t19_obj_fix_ical_uid(o, mut_spawned)? }
+        }
+        let _ = mut_is_field
+        if mut_field_error {
+            let msg = "${mut_field_err_msg} Open the task to set it."
+            let trig = t19_action_json_header([("vtodoToast", t02_json_quote(msg, true))])
+            mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("__empty_with_trigger")), ("trigger", t00_jstr(trig.clone())), ("http_status", t00_jnum(200)), ("session_changed", "false")]), "null".clone());
+        } else {
+            let mut_pairs2: Vec<(str, str)> = [
+                ("kind", t00_jstr("task_move")), ("task_id", t00_jnum(task_id)), ("view", t00_jstr(view.clone())),
+                ("panel_target", t00_jbool(panel_target)), ("http_status", t00_jnum(200)), ("session_changed", "false".clone()),
+            ]
+            let mut_include_panel = panel_target
+            let mut_snapshot = "null".clone()
+            if panel_target || view == "calendar" {
+                let panel_ctx = t19_obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
+                mut_pairs2.push(("context", panel_ctx.clone()))
+            }
+            if view == "my-work" {
+                let mw = t19_obj_mywork_json(o, uid, today.clone())?
+                mut_pairs2.push(("mywork", mw.clone()))
+            } else if view == "calendar" {
+                let cal = t19_obj_calendar_json(o, uid, hx_current_url_arg.clone(), today.clone(), ws, can_write)?
+                mut_pairs2.push(("calendar", cal.clone()))
+            } else if view == "list" {
+                let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = t02_json_encode_value(sn, false)
+            } else {
+                let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = t02_json_encode_value(sn, false)
+                mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
+                let mut_pks: Vec<str> = [t00_jnum(task_id)]
+                if mut_spawned > 0 { mut_pks.push(t00_jnum(mut_spawned)) }
+                mut_pairs2.push(("touched_pks", t00_jarr(mut_pks)))
+            }
+            let _ = mut_include_panel
+            mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), mut_snapshot);
+        }
     } else if action == "task_delete" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
         let task_id = t19_parse_i(t19_p_get(params.clone(), "task_id"), 0)
         let .Some(_t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
+        let mut_before_snap = "null".clone()
+        if view == "board" {
+            let snb = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_before_snap = t02_json_encode_value(snb, false)
+        }
+        let files_before = o.sql("SELECT file_id FROM attachments_attachment WHERE task_id = ? ORDER BY id DESC", [t00_value(task_id)])?
+        let mp_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM attachments_pendingdeletion", [])?
+        let max_pending: i64 = if mp_row.len() > 0 { mp_row[0].int("m") } else { 0 }
         let out = t10_task_delete(o, t00_jobj([("task_id", t00_jnum(task_id)), ("actor_id", t00_jnum(uid)), ("user_id", t00_jnum(uid)), ("workspace_id", t00_jnum(ws)), ("source", t00_jstr("web")), ("now", t00_jstr(now.clone()))]))?
         let v = t00_parse(out) ?? std.json.Value.Null
         if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
@@ -914,42 +996,154 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
             if err == "forbidden" { return t19_a_err(403, "You can't change this workspace.") }
             return t19_a_err(404, "No Task matches the given query.")
         }
-        let sn = t19_snapshot(token.clone(), view.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone())?;
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_delete")), ("task_id", t00_jnum(task_id))]), t02_json_encode_value(sn, false));
+        if files_before.len() > 0 {
+            let prows = o.sql("SELECT id FROM attachments_pendingdeletion WHERE id > ? ORDER BY id", [t00_value(max_pending)])?
+            for i in 0..prows.len() {
+                if i < files_before.len() {
+                    let _ = o.exec("UPDATE attachments_pendingdeletion SET target = ? WHERE id = ?", [t00_textv(files_before[i].text("file_id")), t00_value(prows[i].int("id"))])?
+                }
+            }
+        }
+        let mut_pairs2: Vec<(str, str)> = [
+            ("kind", t00_jstr("task_delete")), ("task_id", t00_jnum(task_id)), ("view", t00_jstr(view.clone())),
+            ("http_status", t00_jnum(200)), ("session_changed", "false".clone()),
+        ]
+        let mut_snapshot = "null".clone()
+        if view == "my-work" {
+            let mw = t19_obj_mywork_json(o, uid, today.clone())?
+            mut_pairs2.push(("mywork", mw.clone()))
+        } else if view == "list" {
+            let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_snapshot = t02_json_encode_value(sn, false)
+        } else if view == "board" {
+            let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_snapshot = t02_json_encode_value(sn, false)
+            mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
+        }
+        mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), mut_snapshot);
     } else if action == "task_workspace" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
         let task_id = t19_parse_i(t19_p_get(params.clone(), "task_id"), 0)
-        let .Some(_t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
-        let dest = { let a = t19_p_get(params.clone(), "destination"); if a.len() > 0 { a } else { t19_p_get(params.clone(), "workspace") } }
+        let .Some(t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
+        let here = ws
+        let mut_dest_raw = t19_p_get(params.clone(), "destination")
+        if mut_dest_raw.len() == 0 { mut_dest_raw = t19_p_get(params.clone(), "workspace") }
+        let raw = vsuite.trim(mut_dest_raw.clone())
+        let mut_kind = "inbox".clone()
+        let mut_pkstr = raw.clone()
+        let colon = raw.find(":") ?? raw.len()
+        if colon < raw.len() {
+            mut_kind = raw[0..colon].clone()
+            mut_pkstr = raw[colon + 1..raw.len()].clone()
+        }
+        let mut_move_error = "".clone()
+        let mut_move_status: i64 = 0
         let mut_target: i64 = 0
-        let mut_proj: i64 = 0
-        if dest.starts_with("project:") {
-            mut_proj = t19_parse_i(dest[8..dest.len()].clone(), 0)
-            let pr = o.sql("SELECT workspace_id, is_archived FROM tasks_project WHERE id = ?", [t00_value(mut_proj)])?
-            if pr.len() == 0 { return t19_a_err(404, "No such project.") }
-            if pr[0].int("is_archived") != 0 { return t19_a_err(404, "That project is archived.") }
-            mut_target = pr[0].int("workspace_id")
-        } else if dest.starts_with("inbox:") {
-            mut_target = t19_parse_i(dest[6..dest.len()].clone(), 0)
-        } else if t19_digits(dest.clone()) {
-            mut_target = t19_parse_i(dest, 0)
+        let mut_project: i64 = 0
+        let mut_project_name = "".clone()
+        if mut_kind == "inbox" {
+            let pk_trim = vsuite.trim(mut_pkstr.clone())
+            let mut_ok = pk_trim.len() > 0
+            if mut_ok {
+                for i in 0..pk_trim.len() {
+                    let c = pk_trim.byte(i)
+                    let allowed = (c >= 48 && c <= 57) || (i == 0 && (c == 45 || c == 43))
+                    if !allowed { mut_ok = false }
+                }
+            }
+            if !mut_ok {
+                mut_move_error = "Pick a workspace to move to.".clone()
+                mut_move_status = 400
+            } else {
+                let wid = t19_parse_i(pk_trim.clone(), 0)
+                let role = t10_membership_role(o, uid, wid)?
+                if role == "" {
+                    mut_move_error = "No such workspace.".clone(); mut_move_status = 404
+                } else if !t10_can_write(role) {
+                    mut_move_error = "You can't add tasks to that workspace.".clone(); mut_move_status = 403
+                } else { mut_target = wid }
+            }
+        } else if mut_kind == "project" && t19_digits(mut_pkstr.clone()) {
+            let pid = t19_parse_i(mut_pkstr.clone(), 0)
+            let pr = o.sql("SELECT workspace_id, name FROM tasks_project WHERE id = ? AND is_archived = 0 LIMIT 1", [t00_value(pid)])?
+            if pr.len() == 0 {
+                mut_move_error = "No such project.".clone(); mut_move_status = 404
+            } else {
+                let w = pr[0].int("workspace_id")
+                let role = t10_membership_role(o, uid, w)?
+                if role == "" {
+                    mut_move_error = "No such workspace.".clone(); mut_move_status = 404
+                } else if !t10_can_write(role) {
+                    mut_move_error = "You can't add tasks to that workspace.".clone(); mut_move_status = 403
+                } else {
+                    mut_target = w
+                    mut_project = pid
+                    mut_project_name = pr[0].text("name")
+                }
+            }
+        } else {
+            mut_move_error = "No such project.".clone(); mut_move_status = 404
         }
-        if mut_target <= 0 { return t19_a_err(404, "Pick a workspace or project.") }
-        let trole = t10_membership_role(o, uid, mut_target)?
-        if trole == "" { return t19_a_err(404, "No such workspace.") }
-        if !t10_can_write(trole) { return t19_a_err(403, "You can't add tasks to that workspace.") }
-        let out = t11_move_task(o, t00_jobj([
-            ("task_id", t00_jnum(task_id)), ("actor_id", t00_jnum(uid)), ("target_workspace_id", t00_jnum(mut_target)),
-            ("project_id", t00_jnum(mut_proj)), ("source", t00_jstr("web")), ("now", t00_jstr(now.clone())),
-        ]))?
-        let v = t00_parse(out) ?? std.json.Value.Null
-        if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
-            let err = t00_str_arg(v, "error", "")
-            if err == "forbidden" || err == "cannot_move_out" || err == "cannot_add" { return t19_a_err(403, "forbidden") }
-            return t19_a_err(404, "No such workspace.")
+        if mut_move_error.len() > 0 {
+            mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("__plain_error")), ("http_status", t00_jnum(mut_move_status)), ("body", t00_jstr(mut_move_error.clone())), ("session_changed", "false")]), "null".clone());
+        } else {
+            let mut_move_args: Vec<(str, str)> = [
+                ("actor_id", t00_jnum(uid)), ("target_workspace_id", t00_jnum(mut_target)),
+                ("source", t00_jstr("web")), ("now", t00_jstr(now.clone())), ("source_workspace_id", t00_jnum(here)),
+                ("task_ids", t00_jarr([t00_jnum(task_id)])),
+            ]
+            if mut_project > 0 { mut_move_args.push(("project_id", t00_jnum(mut_project))) }
+            let out = t11_move_tasks(o, t00_jobj(mut_move_args))?
+            let v = t00_parse(out.clone()) ?? std.json.Value.Null
+            if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+                let err = t00_str_arg(v.clone(), "error", "")
+                let mut_body = "Pick a workspace to move to.".clone()
+                let mut_st: i64 = 400
+                if err == "no_workspace" { mut_body = "No such workspace.".clone(); mut_st = 404 }
+                else if err == "no_project" { mut_body = "No such project.".clone(); mut_st = 404 }
+                else if err == "cannot_add" { mut_body = "You can't add tasks to that workspace.".clone(); mut_st = 403 }
+                else if err == "cannot_move_out" || err == "forbidden" { mut_body = "You can't move tasks out of that workspace.".clone(); mut_st = 403 }
+                mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("__plain_error")), ("http_status", t00_jnum(mut_st)), ("body", t00_jstr(mut_body.clone())), ("session_changed", "false")]), "null".clone());
+            } else {
+                let target_name = { let r = o.sql("SELECT name FROM workspaces_workspace WHERE id = ?", [t00_value(mut_target)])?; if r.len() > 0 { r[0].text("name") } else { "" } }
+                let place = if mut_project > 0 { mut_project_name.clone() } else { "Inbox".clone() }
+                let dest_name = if mut_target == here { place.clone() } else { "${target_name} · ${place}" }
+                let msg = "Moved 1 task to ${dest_name}."
+                let trig = t19_action_json_header([("vtodoToast", t02_json_quote(msg.clone(), true)), ("vtodoTaskMoved", "true".clone())])
+                let mut_pairs2: Vec<(str, str)> = [
+                    ("kind", t00_jstr("task_workspace")), ("task_id", t00_jnum(task_id)),
+                    ("trigger", t00_jstr(trig.clone())), ("http_status", t00_jnum(200)), ("session_changed", "false".clone()),
+                ]
+                let on_my_work = view == "my-work"
+                if on_my_work {
+                    mut_pairs2.push(("mode", t00_jstr(if mut_target == here { "my-work" } else { "my-work" })))
+                    let ctx = if mut_target == here {
+                        t19_obj_task_ctx(o, uid, task_id, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
+                    } else {
+                        t19_obj_task_ctx_any(o, uid, task_id, mut_target, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
+                    }
+                    mut_pairs2.push(("context", ctx.clone()))
+                    let mw = t19_obj_mywork_json(o, uid, today.clone())?
+                    mut_pairs2.push(("mywork", mw.clone()))
+                } else if mut_target == here {
+                    mut_pairs2.push(("mode", t00_jstr("panel")))
+                    let ctx = t19_obj_task_ctx(o, uid, task_id, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
+                    mut_pairs2.push(("context", ctx.clone()))
+                } else {
+                    mut_pairs2.push(("mode", t00_jstr("moved")))
+                    let tjson = t19_obj_task_json(o, task_id, mut_target, uid, now_iso.clone())?
+                    mut_pairs2.push(("task", tjson.clone()))
+                    mut_pairs2.push(("target_name", t00_jstr(target_name.clone())))
+                    mut_pairs2.push(("target_id", t00_jnum(mut_target)))
+                    mut_pairs2.push(("project_id", t00_jnum(mut_project)))
+                    mut_pairs2.push(("project_name", t00_jstr(mut_project_name.clone())))
+                    let mut_np = t19_hx_path(hx_current_url_arg.clone())
+                    if mut_np.len() == 0 { mut_np = "/".clone() }
+                    mut_pairs2.push(("next_path", t00_jstr(mut_np.clone())))
+                }
+                mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), "null".clone());
+            }
         }
-        let moved = if mut_target == ws { "0".clone() } else { "1".clone() };
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_workspace")), ("task_id", t00_jnum(task_id)), ("moved_away", t00_jstr(moved))]), "null".clone());
     } else if action == "dependency" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
         let task_id = t19_parse_i(t19_p_get(params.clone(), "task_id"), 0)
@@ -1417,6 +1611,112 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
             html = "${panel_html}\n${lanes}"
         }
         let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
+        return .Some(res)
+    }
+    if kind == "__empty_with_trigger" {
+        let html = ""
+        let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        let trig = t00_str_arg(act.clone(), "trigger", "")
+        if trig.len() > 0 { t19_hx_trigger(mut res, trig) }
+        t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
+        return .Some(res)
+    }
+    if kind == "task_move" {
+        let view_k = t00_str_arg(act.clone(), "view", sview.clone())
+        let panel_target = t19_jbool(act.clone(), "panel_target")
+        let cjson = t02_json_encode_value(t00_at(act.clone(), "context"), false)
+        let has_panel = !(t00_at(act.clone(), "context") is .Null)
+        let panel_html = if has_panel { t19_tpl_panel_content(ctx.clone(), cjson, "{}".clone())? } else { "".clone() }
+        let html = ""
+        if view_k == "my-work" {
+            let mw = t00_at(act.clone(), "mywork")
+            let mw_html = t19_tpl_mywork_update(mw)
+            if panel_target { html = "${panel_html}\n${mw_html}" } else { html = mw_html }
+        } else if view_k == "calendar" {
+            let cal = t00_at(act.clone(), "calendar")
+            let cal_html = t19_tpl_calendar_response(cal)
+            if panel_target { html = "${panel_html}\n${cal_html}" } else { html = cal_html }
+        } else if view_k == "list" {
+            let v = t19_build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
+            let lu = t19_html_list_update(ctx.clone(), v)
+            if panel_target { html = "${panel_html}\n${lu}" } else { html = lu }
+        } else {
+            let v = t19_build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
+            let before = t00_at(act.clone(), "before_snapshot")
+            let touch_vals = t00_at(act.clone(), "touched_pks")
+            let pks: Vec<i64> = []
+            match touch_vals {
+                .List { items } => { for i in 0..items.len() { match items[i].clone() { .Number { value } => pks.push(try { std.num.parse_i64(value.text)? } catch { _ => 0 }), _ => {} } } },
+                _ => {},
+            }
+            let mut_dom: Vec<str> = t19_act_dom_ids(v.clone(), pks.clone())
+            if !(before is .Null) {
+                let vb = t19_build_view(ctx.clone(), before, "board".clone(), ctx.now_ms)?
+                for d in t19_act_dom_ids(vb, pks.clone()) {
+                    let mut_seen = false
+                    for x in mut_dom.clone() { if x == d { mut_seen = true } }
+                    if !mut_seen { mut_dom.push(d.clone()) }
+                }
+            }
+            let lanes = t19_html_lane_updates(ctx.clone(), v, mut_dom)
+            if panel_target { html = "${panel_html}\n${lanes}" } else { html = lanes }
+        }
+        let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
+        return .Some(res)
+    }
+    if kind == "task_delete" {
+        let view_k = t00_str_arg(act.clone(), "view", sview.clone())
+        let tid = t19_jint(act.clone(), "task_id")
+        let html = ""
+        if view_k == "my-work" {
+            let mw = t00_at(act.clone(), "mywork")
+            html = t19_tpl_mywork_update(mw)
+        } else if view_k == "list" {
+            let v = t19_build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
+            html = t19_html_list_update(ctx.clone(), v)
+        } else if view_k == "calendar" {
+            html = t19_tpl_calendar_delete(tid)
+        } else {
+            let v = t19_build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
+            let before = t00_at(act.clone(), "before_snapshot")
+            let mut_dom: Vec<str> = []
+            if !(before is .Null) {
+                let vb = t19_build_view(ctx.clone(), before, "board".clone(), ctx.now_ms)?
+                mut_dom = t19_act_dom_ids(vb, [tid])
+            }
+            html = t19_html_lane_updates(ctx.clone(), v, mut_dom)
+        }
+        let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
+        return .Some(res)
+    }
+    if kind == "__plain_error" {
+        let body = t00_str_arg(act.clone(), "body", "")
+        let st_i = t00_i64_arg(act.clone(), "http_status", 400)
+        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+        let res = t19_html_response(st, body.clone(), origin.clone(), true)
+        return .Some(res)
+    }
+    if kind == "task_workspace" {
+        let mode = t00_str_arg(act.clone(), "mode", "panel")
+        let html = ""
+        if mode == "moved" {
+            let task_v = t00_at(act.clone(), "task")
+            html = t19_tpl_panel_moved(ctx.clone(), task_v, t00_str_arg(act.clone(), "target_name", ""), t00_i64_arg(act.clone(), "target_id", 0), t00_i64_arg(act.clone(), "project_id", 0), t00_str_arg(act.clone(), "project_name", ""), t00_str_arg(act.clone(), "next_path", "/"))
+        } else {
+            let cjson = t02_json_encode_value(t00_at(act.clone(), "context"), false)
+            let panel_html = t19_tpl_panel_content(ctx.clone(), cjson, "{}".clone())?
+            if mode == "my-work" {
+                let mw = t00_at(act.clone(), "mywork")
+                let mw_html = t19_tpl_mywork_update(mw)
+                html = "${panel_html}\n${mw_html}"
+            } else { html = panel_html }
+        }
+        let res = t19_html_response(200, html.clone(), origin.clone(), true)
+        let trig = t00_str_arg(act.clone(), "trigger", "")
+        if trig.len() > 0 { t19_hx_trigger(mut res, trig) }
         t19_action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
         return .Some(res)
     }

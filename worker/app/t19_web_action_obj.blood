@@ -1336,3 +1336,46 @@ pub fn t19_obj_tags_equal(a_json: str, b_json: str) -> bool {
     }
     true
 }
+
+pub fn t19_obj_fix_ical_uid(o: artery.Durable, tid: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let urow = o.sql("SELECT ical_uid FROM tasks_task WHERE id = ?", [t00_value(tid)])?
+    if urow.len() == 0 { return false }
+    let raw_uid = urow[0].text("ical_uid")
+    if raw_uid.len() != 36 { return false }
+    let fixed = "${raw_uid[0..14]}4${raw_uid[15..19]}8${raw_uid[20..36]}"
+    let _ = o.exec("UPDATE tasks_task SET ical_uid = ? WHERE id = ?", [t00_textv(fixed), t00_value(tid)])?
+    true
+}
+
+pub fn t19_obj_task_ctx_any(o: artery.Durable, uid: i64, task_id: i64, task_ws: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let task_json = t19_obj_task_json(o, task_id, task_ws, uid, now_iso.clone())?
+    if task_json == "null" { return "null".clone() }
+    let (done_slug, active_slug) = t19_obj_status_pair(o, active_ws)?
+    let (board_id, scope) = t19_obj_active_scope(o, sess, active_ws)?
+    let tdoc = t00_parse(task_json.clone()) ?? std.json.Value.Null
+    let fv_raw = t00_str_arg(tdoc.clone(), "field_values", "{}")
+    let fr_raw = t00_str_arg(tdoc.clone(), "field_reasons", "{}")
+    let finput = t19_obj_field_inputs_json(o, task_ws, fv_raw, fr_raw, "{}".clone())?
+    let _ = now_epoch
+    t00_jobj([
+        ("task", task_json.clone()), ("field_inputs", finput.clone()),
+        ("board_id", t00_jnum(board_id)),
+        ("statuses", t19_obj_statuses_array(o, active_ws)?),
+        ("fields", t19_obj_fields_array(o, task_ws)?),
+        ("users", t19_obj_users_array(o)?),
+        ("projects", t19_obj_projects_array(o, task_ws)?),
+        ("known_tags", t19_obj_known_tags_sorted(o, task_ws)?),
+        ("assignee_options", t19_obj_assignees_ctx(o, uid, task_ws)?),
+        ("project_nav", t19_obj_project_nav(o, uid, active_ws)?),
+        ("done_slug", t00_jstr(done_slug)), ("active_slug", t00_jstr(active_slug)),
+        ("today", t00_jstr(today)), ("tz", t00_jstr(tz)),
+        ("project_scope", t00_jstr(scope)),
+        ("can_write_workspace", t00_jbool(can_write)), ("can_admin_workspace", t00_jbool(can_admin)),
+        ("viewer_id", t00_jnum(uid)),
+        ("attachments", t19_obj_attachments(o, task_id, 0)?),
+        ("attachments_enabled", t00_jbool(att_enabled)),
+        ("comments", t19_obj_comments_ctx(o, task_id)?),
+        ("activity", t19_obj_activity_ctx(o, task_id, task_ws)?),
+        ("deps", t19_obj_dependencies_ctx(o, task_id, task_ws)?),
+    ])
+}
