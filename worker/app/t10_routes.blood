@@ -1,0 +1,342 @@
+/// T10/T11 REST API routes for tasks, claims, activity, dependencies and moving.
+namespace vtodo
+
+fn t10_api_json(status: u16, body: str) -> artery.Response {
+    let r = artery.Response.text(status, body)
+    r.headers.set("content-type", "application/json")
+    r
+}
+
+fn t10_api_detail(status: u16, detail: str) -> artery.Response {
+    t10_api_json(status, t00_jobj([("detail", t00_jstr(detail))]))
+}
+
+fn t10_api_no_content() -> artery.Response { artery.Response.text(204, "") }
+
+fn t10_empty_obj() -> std.json.Value { t00_parse("{}") ?? std.json.Value.Null }
+
+fn t10_json_body(req: artery.Request) -> std.json.Value {
+    let txt = req.text()
+    if vsuite.trim(txt.clone()).len() == 0 { return std.json.Value.Null }
+    t00_parse(txt) ?? std.json.Value.Null
+}
+
+fn t10_auth_obj(req: artery.Request, origin: str, path: str) -> Option<std.json.Value> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let raw = t04_auth_call(req, origin, path, "")?
+    let .Some(v) = t00_parse(raw) else { return .None }
+    if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) { return .None }
+    .Some(v)
+}
+
+fn t10_has_scope(v: std.json.Value) -> bool {
+    if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return true }
+    let scope = t00_str_arg(v, "scope", "")
+    for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
+    false
+}
+
+fn t10_source_of(req: artery.Request, v: std.json.Value) -> str needs { artery.RequestData } {
+    let at = t00_str_arg(v.clone(), "auth_type", "")
+    if at == "session" { return "web".clone() }
+    if at == "oauth" {
+        if t00_str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" { return "api".clone() }
+        return "mcp".clone()
+    }
+    let client = vsuite.lower(req.header("x-vtodo-client") ?? "")
+    if client == "mcp" { "mcp".clone() } else { "api".clone() }
+}
+
+fn t10_ws_header(req: artery.Request) -> (bool, i64) needs { artery.RequestData } {
+    let raw = req.header("x-workspace-id") ?? ""
+    let t = vsuite.trim(raw)
+    if t.len() == 0 { return (true, 0) }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 48 || c > 57 { return (false, 0) }
+    }
+    let n: i64 = try { std.num.parse_i64(t)? } catch { _ => return (false, 0) }
+    if n <= 0 { return (false, 0) }
+    (true, n)
+}
+
+fn t11_reserved_body_key(key: str) -> bool {
+    let reserved: Vec<str> = ["user_id", "actor_id", "workspace_id", "viewer_id", "task_id", "now", "now_epoch", "local_date", "timezone", "source", "created_by_id", "path", "token", "session"]
+    for r in reserved { if r == key { return true } }
+    false
+}
+
+fn t10_merge_body(body: std.json.Value, base: Vec<(str, str)>, map_project: bool, map_assignee: bool) -> str {
+    let pairs: Vec<(str, str)> = []
+    for p in base { pairs.push(p.clone()) }
+    if body is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "project" && map_project {
+                pairs.push(("project_id", t02_json_encode_value(values[i].clone(), false)))
+            } else if k == "assignee" && map_assignee {
+                pairs.push(("assignee_id", t02_json_encode_value(values[i].clone(), false)))
+            } else if k == "new_status" {
+                pairs.push(("status", t02_json_encode_value(values[i].clone(), false)))
+            } else if !t11_reserved_body_key(k.clone()) {
+                pairs.push((k, t02_json_encode_value(values[i].clone(), false)))
+            }
+        }
+    }
+    t00_jobj(pairs)
+}
+
+fn t10_base_pairs(req: artery.Request, v: std.json.Value, workspace_id: i64, task_id: i64) -> Vec<(str, str)> needs { artery.RequestData } {
+    let uid = t00_i64_arg(v.clone(), "id", 0)
+    let tz = t00_str_arg(v.clone(), "timezone", "UTC")
+    let src = t10_source_of(req.clone(), v)
+    let pairs: Vec<(str, str)> = [
+        ("user_id", t00_jnum(uid)), ("actor_id", t00_jnum(uid)), ("viewer_id", t00_jnum(uid)),
+        ("workspace_id", t00_jnum(workspace_id)), ("task_id", t00_jnum(task_id)),
+        ("now", t00_jstr(t04_now_iso(req.clone()))), ("now_epoch", t00_jnum(t04_now_i64(req))),
+        ("timezone", t00_jstr(tz)), ("source", t00_jstr(src)),
+    ]
+    pairs
+}
+
+fn t10_result_ok(out: str) -> (bool, std.json.Value) {
+    let v = t00_parse(out.clone()) ?? std.json.Value.Null
+    (t00_value_bool(t00_at(v.clone(), "ok")) ?? false, v)
+}
+
+fn t10_result_err(out: str) -> artery.Response {
+    let _ = out
+    t10_api_detail(400, "Validation failed.")
+}
+
+fn t10_map_domain_error(v: std.json.Value, action: str) -> artery.Response {
+    let err = t00_str_arg(v.clone(), "error", "")
+    if err == "task_not_found" || err == "workspace_not_found" || err == "not_found" { return t10_api_detail(404, "No such task.") }
+    if err == "forbidden" { return t10_api_detail(403, "You do not have permission to perform this action.") }
+    if err == "claimed" { return t10_api_detail(409, t00_str_arg(v.clone(), "detail", "Claimed by someone else.")) }
+    if err == "invalid_status" {
+        if action == "move" { return t10_api_detail(422, "Invalid status slug.") }
+        return t10_api_detail(400, "Invalid status slug.")
+    }
+    if err == "title_required" { return t10_api_json(400, t00_jobj([("title", t00_jarr([t00_jstr("This field may not be blank.")]))])) }
+    let detail = if err.len() > 0 { err.clone() } else { "Validation failed." }
+    t10_api_detail(400, detail)
+}
+
+fn t10_parse_int_seg(s: str) -> i64 {
+    if s.len() == 0 { return -1 }
+    for i in 0..s.len() { let c = s.byte(i); if c < 48 || c > 57 { return -1 } }
+    try { std.num.parse_i64(s)? } catch { _ => -1 }
+}
+
+fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
+    if norm != "/api/v1/tasks" && !norm.starts_with("/api/v1/tasks/") { return .None }
+    let authopt = t10_auth_obj(req.clone(), origin.clone(), path.clone())?
+    let .Some(auth) = authopt else { return .Some(t10_api_detail(401, "Authentication credentials were not provided.")) }
+    if !t10_has_scope(auth.clone()) { return .Some(t10_api_detail(403, "The token does not have the required scope.")) }
+    let (ws_ok, ws_hdr) = t10_ws_header(req.clone())
+    if !ws_ok { return .Some(t10_api_detail(404, "No such workspace.")) }
+    let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
+    let obj = Data.named("vTodo")
+    if rest.len() == 0 {
+        if method == "GET" || method == "HEAD" {
+            let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, 0), false, false)
+            let out = Data.t10_tasks_list(obj, args)?
+            if out.starts_with("[") { return .Some(t10_api_json(200, out)) }
+            let (_, v) = t10_result_ok(out)
+            return .Some(t10_map_domain_error(v, "list"))
+        }
+        if method == "POST" {
+            let body = t10_json_body(req.clone())
+            let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, 0), true, true)
+            let out = Data.t10_task_create(obj, args)?
+            let (ok, v) = t10_result_ok(out.clone())
+            if !ok { return .Some(t10_map_domain_error(v, "create")) }
+            let task = t00_at(v, "task")
+            return .Some(t10_api_json(201, t02_json_encode_value(task, false)))
+        }
+        return .Some(t10_api_detail(405, "Method not allowed."))
+    }
+    if rest == "claim-next" {
+        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let body = t10_json_body(req.clone())
+        let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, 0), false, false)
+        let out = Data.t10_claim_next(obj, args)?
+        let (ok, v) = t10_result_ok(out.clone())
+        if !ok { return .Some(t10_map_domain_error(v, "claim")) }
+        let task = t00_at(v, "task")
+        if task is .Null { return .Some(t10_api_no_content()) }
+        return .Some(t10_api_json(200, t02_json_encode_value(task, false)))
+    }
+    if rest == "move-workspace" {
+        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let body = t10_json_body(req.clone())
+        let ids = t00_list_items(t00_at(body.clone(), "ids"))
+        if ids.len() == 0 { return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))]))) }
+        let proj_val = t00_at(body.clone(), "project")
+        let wsv = t00_at(body.clone(), "workspace")
+        let mut_project: i64 = -1
+        let mut_target: i64 = 0
+        if !(proj_val is .Null) {
+            mut_project = t00_value_i64(proj_val) ?? 0
+            if mut_project <= 0 { return .Some(t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("A project id, or null for the Inbox.")]))]))) }
+            // target workspace is the project's workspace (resolved through object by moving with project and target unknown)
+            let _ = mut_target
+        } else if !(wsv is .Null) {
+            mut_target = t00_value_i64(wsv) ?? 0
+        } else {
+            return .Some(t10_api_json(400, t00_jobj([("workspace", t00_jarr([t00_jstr("Send a workspace, or a project.")]))])))
+        }
+        let pairs: Vec<(str, str)> = [
+            ("task_ids", t02_json_encode_value(t00_at(body.clone(), "ids"), false)),
+            ("actor_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))),
+            ("source", t00_jstr(t10_source_of(req.clone(), auth.clone()))),
+            ("now", t00_jstr(t04_now_iso(req.clone()))),
+        ]
+        let pairs2 = pairs.clone()
+        if mut_project >= 0 { pairs2.push(("project_id", t00_jnum(mut_project))) }
+        if mut_project < 0 { pairs2.push(("target_workspace_id", t00_jnum(mut_target))) }
+        if ws_hdr > 0 { pairs2.push(("source_workspace_id", t00_jnum(ws_hdr))) }
+        let out = Data.t11_move_tasks(obj, t00_jobj(pairs2))?
+        let (ok, v) = t10_result_ok(out.clone())
+        if !ok { return .Some(t10_map_domain_error(v, "move")) }
+        let moved = t00_at(v.clone(), "moved")
+        let actual_ws = t00_i64_arg(v.clone(), "workspace_id", mut_target)
+        let actual_proj = t00_i64_arg(v, "project_id", if mut_project > 0 { mut_project } else { 0 })
+        return .Some(t10_api_json(200, t00_jobj([
+            ("moved", t02_json_encode_value(moved, false)),
+            ("workspace", t00_jnum(actual_ws)),
+            ("project", if actual_proj > 0 { t00_jnum(actual_proj) } else { t00_jnull() }),
+        ])))
+    }
+    // /<pk>/<action...>
+    let first = rest.find("/") ?? rest.len()
+    let pk_txt = rest[0..first].clone()
+    let pk = t10_parse_int_seg(pk_txt.clone())
+    if pk <= 0 { return .Some(t10_api_detail(404, "Not found.")) }
+    let action = if first >= rest.len() { "".clone() } else { rest[first + 1..rest.len()].clone() }
+    if action.len() == 0 {
+        if method == "GET" || method == "HEAD" {
+            let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+            let out = Data.t10_task_get(obj, args)?
+            let (ok, v) = t10_result_ok(out.clone())
+            if !ok { return .Some(t10_map_domain_error(v, "get")) }
+            return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
+        }
+        if method == "PATCH" || method == "PUT" {
+            let body = t10_json_body(req.clone())
+            let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), true, true))
+            let out = Data.t10_task_update(obj, args)?
+            let (ok, v) = t10_result_ok(out.clone())
+            if !ok { return .Some(t10_map_domain_error(v, "update")) }
+            return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
+        }
+        if method == "DELETE" {
+            let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+            let out = Data.t10_task_delete(obj, args)?
+            let (ok, v) = t10_result_ok(out.clone())
+            if !ok { return .Some(t10_map_domain_error(v, "delete")) }
+            return .Some(t10_api_no_content())
+        }
+        return .Some(t10_api_detail(405, "Method not allowed."))
+    }
+    if action == "move" {
+        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let body = t10_json_body(req.clone())
+        let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false))
+        let out = Data.t10_task_move(obj, args)?
+        let (ok, v) = t10_result_ok(out.clone())
+        if !ok { return .Some(t10_map_domain_error(v, "move")) }
+        return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
+    }
+    if action == "claim" || action == "release" {
+        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let body = t10_json_body(req.clone())
+        let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+        let out = if action == "claim" { Data.t10_claim(obj, args)? } else { Data.t10_release(obj, args)? }
+        let (ok, v) = t10_result_ok(out.clone())
+        if !ok {
+            if t00_str_arg(v.clone(), "error", "") == "claimed" {
+                let get_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+                let fresh = Data.t10_task_get(obj, get_args)?
+                let (fok, fv) = t10_result_ok(fresh)
+                let task = if fok { t00_at(fv, "task") } else { std.json.Value.Null }
+                let body_json = t00_jobj([
+                    ("detail", t00_jstr(t00_str_arg(v.clone(), "detail", "Claimed by someone else."))),
+                    ("claimed_by", t00_jstr(t00_str_arg(task.clone(), "claimed_by", ""))),
+                    ("claim_expires_at", t00_jstr(t00_str_arg(task, "claim_expires_at", ""))),
+                ])
+                return .Some(t10_api_json(409, body_json))
+            }
+            return .Some(t10_map_domain_error(v, action))
+        }
+        return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
+    }
+    if action == "activity" {
+        if method != "GET" && method != "HEAD" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+        let out = Data.t10_task_activity(obj, args)?
+        if out.starts_with("[") { return .Some(t10_api_json(200, out)) }
+        let (_, v) = t10_result_ok(out)
+        return .Some(t10_map_domain_error(v, "activity"))
+    }
+    if action == "blocked-by" || action == "blocks" || action.starts_with("blocked-by/") || action.starts_with("blocks/") {
+        let is_blocked_by = action.starts_with("blocked-by")
+        let slash = action.find("/") ?? action.len()
+        let other_txt = if slash < action.len() { action[slash + 1..action.len()].clone() } else { "".clone() }
+        if other_txt.len() == 0 {
+            if method == "GET" || method == "HEAD" {
+                let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+                let out = Data.t10_task_get(obj, args)?
+                let (ok, v) = t10_result_ok(out)
+                if !ok { return .Some(t10_map_domain_error(v, "get")) }
+                let task = t00_at(v, "task")
+                let links = if is_blocked_by { t00_at(task, "blocked_by") } else { t00_at(task, "blocks") }
+                return .Some(t10_api_json(200, t02_json_encode_value(links, false)))
+            }
+            if method == "POST" {
+                let body = t10_json_body(req.clone())
+                let other = t00_value_i64(t00_at(body, "task")) ?? 0
+                if other <= 0 { return .Some(t10_api_json(400, t00_jobj([("task", t00_jarr([t00_jstr("A task id.")]))]))) }
+                let blocker = if is_blocked_by { other } else { pk }
+                let blocked = if is_blocked_by { pk } else { other }
+                let args = t00_jobj([
+                    ("blocker_id", t00_jnum(blocker)), ("blocked_id", t00_jnum(blocked)),
+                    ("actor_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))),
+                    ("source", t00_jstr(t10_source_of(req.clone(), auth.clone()))),
+                    ("now", t00_jstr(t04_now_iso(req.clone()))),
+                ])
+                let out = Data.t11_add_dependency(obj, args)?
+                let (ok, v) = t10_result_ok(out)
+                if !ok { return .Some(t10_map_domain_error(v, "dependency")) }
+                let get_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+                let fresh = Data.t10_task_get(obj, get_args)?
+                let (_, fv) = t10_result_ok(fresh)
+                return .Some(t10_api_json(201, t02_json_encode_value(t00_at(fv, "task"), false)))
+            }
+            return .Some(t10_api_detail(405, "Method not allowed."))
+        }
+        let other = t10_parse_int_seg(other_txt.clone())
+        if other <= 0 { return .Some(t10_api_detail(404, "Not found.")) }
+        if method != "DELETE" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        let blocker = if is_blocked_by { other } else { pk }
+        let blocked = if is_blocked_by { pk } else { other }
+        let args = t00_jobj([
+            ("blocker_id", t00_jnum(blocker)), ("blocked_id", t00_jnum(blocked)),
+            ("actor_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))),
+            ("source", t00_jstr(t10_source_of(req.clone(), auth.clone()))),
+            ("now", t00_jstr(t04_now_iso(req.clone()))),
+        ])
+        let out = Data.t11_remove_dependency(obj, args)?
+        let (ok, v) = t10_result_ok(out)
+        if !ok {
+            if t00_str_arg(v.clone(), "error", "") == "not_linked" { return .Some(t10_api_detail(404, "That dependency does not exist.")) }
+            return .Some(t10_map_domain_error(v, "dependency"))
+        }
+        let get_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false)
+        let fresh = Data.t10_task_get(obj, get_args)?
+        let (_, fv) = t10_result_ok(fresh)
+        return .Some(t10_api_json(200, t02_json_encode_value(t00_at(fv, "task"), false)))
+    }
+    .Some(t10_api_detail(404, "Not found."))
+}

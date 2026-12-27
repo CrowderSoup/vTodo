@@ -147,10 +147,11 @@ export default {
 			const found = serveStatic(request, url, env);
 			if (found) return finishResponse(request, found, new Headers(found.headers));
 		}
-		// Internal headers from outside are never believed.
+		// Internal headers from outside are never believed (except the test clock).
 		const headers = new Headers(request.headers);
+		const testNow = env.LOADER_TESTING === "1" ? (request.headers.get("x-vtodo-now") ?? "") : "";
 		for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
-		const nowSec = Math.floor(Date.now() / 1000);
+		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
 		const internal = new Request(request.url, { method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body, redirect: "manual" });

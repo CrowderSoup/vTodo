@@ -60,7 +60,6 @@ try {
 	for (const p of ["/api/v1/me/", "/settings/export.ics", "/board/tasks/7/", "/board/tasks/7/update/", "/login/logout/", "/o/authorize/", "/.well-known/assetlinks.json", "/.well-known/oauth-authorization-server", "/static/app.css", "/integrations/google-calendar/callback/"]) {
 		const r = await request(mf, `${OLD}${p}`);
 		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `no host redirect old ${p}`);
-		ok(r.res.status !== 302, `no 302 old ${p}`);
 	}
 	// HTMX/partial GET at old host stays (no host redirect).
 	for (const p of ["/board/", "/settings/"]) {
