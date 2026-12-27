@@ -35,8 +35,9 @@ The same Worker answers at **both** hostnames. Old addresses stay for years. Nam
 - `/workspaces/<int:pk>/`
 - `/workspaces/<int:pk>/inbox/`
 - `/workspaces/new/`
+- `/admin-panel/`
 
-Notes: `/waitlist/` POST (form) is answer-at-both, GET redirects (old `/waitlist/` 302 new `/waitlist/` 302 `/#waitlist`); `/login/` POST is 405 at both, GET redirects; `/settings/` and `/settings/import/` GET redirect, their POST forms answer at both; `/workspaces/new/` GET redirect, POST answer at both; `/home/`, `/projects/<pk>/`, `/workspaces/<pk>/`, `/workspaces/<pk>/inbox/` are redirecting navigation routes and redirect host first then keep their own 302/204 behavior on new; `GET /o/authorize/`, `/o/device/` and `/api/docs|redoc` are NOT in this group (OAuth/API endpoints answer at both; no redirect, preserving state/cookies and client expectations). `/admin-panel/` pages are removed (Django admin pages go per RULES; needed operations are laptop commands) and are in the removed/legacy list below, not redirects. Never redirect `HEAD`/`GET` program endpoints, `/.well-known/*`, `/up*`, `/static/*`, API, MCP or anything with Authorization/upload/stream.
+Notes: `/waitlist/` POST (form) is answer-at-both, GET redirects (old `/waitlist/` 302 new `/waitlist/` 302 `/#waitlist`); `/login/` POST is 405 at both, GET redirects; `/settings/` and `/settings/import/` GET redirect, their POST forms answer at both; `/workspaces/new/` GET redirect, POST answer at both; `/home/`, `/projects/<pk>/`, `/workspaces/<pk>/`, `/workspaces/<pk>/inbox/` are redirecting navigation routes and redirect host first then keep their own 302/204 behavior on new; `GET /o/authorize/`, `/o/device/` and `/api/docs|redoc` are NOT in this group (OAuth/API endpoints answer at both; no redirect, preserving state/cookies and client expectations). `/admin-panel/` is vTodo's own siteadmin page (sign-up mode, invites, waitlist), not Django admin, and stays exactly as today: GET redirects old→new; its POST forms `/admin-panel/signup-mode/` and `/admin-panel/invites/` answer at both. vTodo mounts no Django admin site, so no Django admin route is dropped. Never redirect `HEAD`/`GET` program endpoints, `/.well-known/*`, `/up*`, `/static/*`, API, MCP or anything with Authorization/upload/stream.
 
 ### 1.2 Answer at both old and new hosts, no redirect (program/API/OAuth/MCP/partials/forms/static/health)
 
@@ -174,6 +175,8 @@ Notes: `/waitlist/` POST (form) is answer-at-both, GET redirects (old `/waitlist
 - `/api/docs/`
 - `/api/redoc/`
 
+- `/admin-panel/signup-mode/`
+- `/admin-panel/invites/`
 Plus paths served outside Django's resolver (same Worker):
 - `GET /up/` and new-host `/up` (plain `OK`), old MCP host `/up` & `/up/`, `GET /.well-known/assetlinks.json` on **both** `vtodo.crowdersoup.com` and `todo.crowder.cloud` (no redirect; same JSON/fingerprints, cache 3600).
 - `GET /static/**` (all browser JS/CSS/fonts/landing images/video; Range requests for `/static/landing/blocked.mp4`) answer at both old and new origins with no redirect, same URLs/cache headers (cached old HTML/assets/Android/links keep working). `manifest.json` is relative; start_url `/` follows host.
@@ -181,7 +184,7 @@ Plus paths served outside Django's resolver (same Worker):
 - OAuth metadata/root/o paths: all `/.well-known/oauth-authorization-server*`, `/.well-known/oauth-protected-resource*`, `o/.well-known/*`, `/o/authorize/`, `/o/token/`, `/o/device-authorization/`, `/o/device/`, `/o/register/`, `/o/register/<client_id>/`, `/o/revoke_token/`, `/o/introspect/`, `/o/userinfo/`, `/o/logout/`, `/o/applications/*`, `/o/authorized_tokens/*`, device-confirm/device-grant-status disabled routes: answer both (see §2 for per-host issuer/resource).
 - API format suffixes (`.<format>` for all 31 DRF aliases) and `/api/schema/`, `/api/docs/`, `/api/redoc/`: answer both; JSON `download_url` and absolute URLs in responses are built from the host that was asked (old request → old absolute URL; new request → new absolute URL).
 - `GET /settings/export.ics`, API/MCP export/import, attachment start/finish/download/delete, `GET/POST /api/v1/auth/google/`, `/api/v1/auth/sign-out/`, `/api/v1/mcp/whoami/`, `/api/v1/me/`, all API: answer both, never redirect.
-- Legacy routes removed by owner decisions: old Google/Pocket ID/allauth web sign-in routes (Antigen decision) and `/admin-panel/*` Django admin pages (go; replaced by laptop commands). They answer identically at both hosts with 404/removed (never old→new host redirect):
+- Legacy routes removed by owner decisions: only the old web sign-in with Google/Pocket ID — the allauth web sign-in/account pages mounted for those provider flows, replaced by Antigen. `/admin-panel/*` is vTodo's own siteadmin page and stays. Removed routes answer identically at both hosts with 404/removed (never old→new host redirect):
 - `/accounts/login/`
 - `/accounts/logout/`
 - `/accounts/inactive/`
@@ -208,9 +211,6 @@ Plus paths served outside Django's resolver (same Worker):
 - `/accounts/google/login/`
 - `/accounts/google/login/callback/`
 - `/accounts/google/login/token/`
-- `/admin-panel/`
-- `/admin-panel/signup-mode/`
-- `/admin-panel/invites/`
   plus conditional OIDC routes `/accounts/oidc/<provider_id>/login/` and `/accounts/oidc/<provider_id>/login/callback/` when OIDC was configured. `/api/v1/auth/google/` (GET/POST) is NOT removed (installed Android until it moves to Antigen; see ADDRESSES.md §4/§5 and HARD-PARTS §10); the Google Calendar routes stay and answer both.
 
 ## 2. OAuth issuer, resource and metadata per host; tests for old tokens at both
@@ -266,7 +266,7 @@ Plus paths served outside Django's resolver (same Worker):
 | `oauth2_provider_accesstoken.token`, `refreshtoken.token`, `token_checksum`, `authtoken_token.key`, `api_devicetoken.key_hash`, `Application.client_secret` | Tokens/hashes have no host; all must survive unchanged at both hosts (§2 tests). |
 | `users_user.password`, `EmailIdentity`, `SocialAccount`/`SocialApp`/`django_site` | All rows survive; old allauth rows/provider settings may contain old provider URLs/external hosts—preserve; new Antigen uses `auth_account_links`; `django_site.domain` old value survives but new sign-in does not depend on it. |
 | `tasks_task.notes`, `taskcomment.body`, `taskfield` text values, `tags` | User-written text may contain absolute old vTodo URLs; it is content, not configuration—leave as written. Old links still work (pages redirect to new; program links answer both); do not rewrite user text. |
-| `siteadmin_siteinvite`, `django_session` | Invite emails already sent contain old login URLs; old `/login/` redirects to new; invite matching by email; session rows survive but websites re-login via Antigen per RULES. |
+| `siteadmin_siteinvite`, `siteadmin_sitesettings`, `waitlist_waitlistentry`, `admin-panel/*` | vTodo's own siteadmin page and waitlist/invites stay exactly as today (not Django admin); invite emails already sent contain old login URLs, old `/login/` redirects to new; invite matching by email; `SiteSettings` signup mode still gates genuinely new accounts; session rows survive but websites re-login via Antigen per RULES. |
 | `attachments_attachment` / `pendingdeletion` | `file_id`/`vupload_owner` have no host; vUpload URLs/signed links external bucket stay; `VUPLOAD_URL` service binding unchanged. |
 | App code/env constants | Update defaults/config for app hosts to new: `VTODO_PUBLIC_URL`/`VTODO_API_URL=https://todo.crowder.cloud`; `VTODO_MCP_PUBLIC_URL=https://todo.crowder.cloud/mcp`; authority/metadata computed per request host (old+new); `VJOURNAL_URL=https://journal.crowder.cloud/`; `ALLOWED_HOSTS` add new; `CSRF_TRUSTED_ORIGINS` both web origins; `VTODO_OLD_ORIGIN`/legacy MCP host accepted. External constants stay: Google auth/token/certs/Calendar API, `https://errors.crowder.cloud`, `https://git.crowdersoup.com/...` source links, `https://pages.crowder.cloud` (updated vPages dashboard link; personal `vpages.site` stays), `VUPLOAD_UPLOAD_ORIGIN`, Antigen `https://id.crowder.cloud`. `VTODO_MCP_PUBLIC_URL`/resource validator accepts old MCP resource as alias for new same app; `VTODO_API_URL` old issuer accepted alongside new. |
 | Templates/CSP/CORS/manifests/Android | Landing canonical/OG URLs use `VTODO_PUBLIC_URL` → new; source links ribbon stay git.crowdersoup.com; vJournal/vPages links new addresses; `static/manifest.json` relative/start_url `/` works on both hosts, icons relative; CSP `connect-src` bucket + errors.crowder.cloud unchanged, same header both hosts; MCP CORS `*` unchanged; OAuth CORS `allowed_origins` external unchanged; Android manifest app links add new host keep old; `assetlinks.json` served at both; Android telemetry trace targets both; Android new base URL new, accepts old; HARD-PARTS sign-in flow Antigen. |
