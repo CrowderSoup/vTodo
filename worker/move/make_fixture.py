@@ -5,6 +5,7 @@ This is test data only; it never touches production. Run with the vTodo Django e
 available (the project's .venv) and DATABASE_URL pointing at a throwaway SQLite file.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -195,11 +196,12 @@ def main():
 
     access_token = "access-✨"
     refresh_token = "refresh-✨"
+    public_secret_hash = "pbkdf2_sha256$600000$publicsalt$" + base64.b64encode(hashlib.pbkdf2_hmac("sha256", b"public-fixture-secret", b"publicsalt", 600000)).decode()
     insert(con, "oauth2_provider_application", {
         "id": 2200, "redirect_uris": "https://client.example/cb", "client_type": "public",
-        "authorization_grant_type": "authorization-code", "client_secret": "", "name": "Client ✨",
+        "authorization_grant_type": "authorization-code", "client_secret": public_secret_hash, "name": "Client ✨",
         "user_id": None, "skip_authorization": 0, "created": TS, "updated": TS, "algorithm": "",
-        "post_logout_redirect_uris": "", "hash_client_secret": 0, "allowed_origins": "https://client.example",
+        "post_logout_redirect_uris": "", "hash_client_secret": 1, "allowed_origins": "https://client.example",
         "registration_source": "dynamic", "cimd_expires_at": None, "client_id": "client-✨",
     })
     insert(con, "oauth2_provider_grant", {

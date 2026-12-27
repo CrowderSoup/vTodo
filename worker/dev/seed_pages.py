@@ -404,13 +404,13 @@ with connection.cursor() as cur:
         id=710, client_id="owner-mcp-client", name="ZMARKOAUTH7722", user_id=1,
         client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
         redirect_uris="https://client.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
-        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+        skip_authorization=False, registration_source="manual",
     )
     app2 = Application.objects.create(
         id=711, client_id="owner-nameless-client", name="", user_id=1,
         client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
         redirect_uris="https://client2.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
-        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+        skip_authorization=False, registration_source="manual",
     )
     Application.objects.filter(id__in=[710, 711]).update(created=ts(2025, 1, 1), updated=ts(2025, 1, 1))
     Application.objects.filter(pk=710).update(created=ts(2025, 1, 1), updated=ts(2026, 10, 20, 12, 0, 0))
@@ -419,7 +419,7 @@ with connection.cursor() as cur:
         id=712, client_id="member-app-client", name="Member App", user_id=2,
         client_type=Application.CLIENT_PUBLIC, authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
         redirect_uris="https://member.example.test/cb", post_logout_redirect_uris="", allowed_origins="",
-        client_secret="", hash_client_secret=False, skip_authorization=False, registration_source="manual",
+        skip_authorization=False, registration_source="manual",
     )
     Application.objects.filter(pk=712).update(created=ts(2025, 3, 1), updated=ts(2025, 3, 1))
 

@@ -57,6 +57,13 @@ fn t06_secret_ok(stored: str, hashed: bool, given: str) -> bool {
     t06_eqstr(stored, given)
 }
 
+fn t06_check_secret(app: artery.Row, csec: str, basic_used: bool) -> bool {
+    let conf = app.text("client_type") == "confidential"
+    if conf && csec.len() == 0 { return false }
+    if !conf && csec.len() == 0 && !basic_used { return true }
+    t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec)
+}
+
 fn t06_app(o: artery.Durable, client_id: str) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT id, client_id, name, client_type, authorization_grant_type, client_secret, hash_client_secret, redirect_uris, post_logout_redirect_uris, allowed_origins, skip_authorization, user_id, registration_source FROM oauth2_provider_application WHERE client_id = ?", [t00_textv(client_id)])?
     if rows.len() == 0 { return .None }
@@ -399,16 +406,14 @@ priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, no
     if !code_present { return t06_error(400, "invalid_request", "Missing code parameter.") }
     let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
     let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
-    if app.text("client_type") == "confidential" && csec.len() == 0 {
-        return t06_error(401, "invalid_client", "")
-    }
-    if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+    let basic_used = t00_value_bool(t00_at(args.clone(), "basic_used")) ?? false
+    if !t06_check_secret(app.clone(), csec.clone(), basic_used) {
         return t06_error(401, "invalid_client", "")
     }
     if t06_basic_mismatch(args.clone(), app.clone()) {
         return t06_error(400, "server_error", "Discrepency found between client identifier")
     }
-    if app.text("client_type") == "confidential" {
+    if app.text("client_type") == "confidential" && csec.len() > 0 {
         t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let code = t00_str_arg(args.clone(), "code", "")
@@ -485,16 +490,14 @@ priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now
     if !refresh_present { return t06_error(400, "invalid_request", "Missing refresh token parameter.") }
     let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
     let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
-    if app.text("client_type") == "confidential" && csec.len() == 0 {
-        return t06_error(401, "invalid_client", "")
-    }
-    if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+    let basic_used = t00_value_bool(t00_at(args.clone(), "basic_used")) ?? false
+    if !t06_check_secret(app.clone(), csec.clone(), basic_used) {
         return t06_error(401, "invalid_client", "")
     }
     if t06_basic_mismatch(args.clone(), app.clone()) {
         return t06_error(400, "server_error", "Discrepency found between client identifier")
     }
-    if app.text("client_type") == "confidential" {
+    if app.text("client_type") == "confidential" && csec.len() > 0 {
         t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let raw = t00_str_arg(args.clone(), "refresh_token", "")
@@ -611,16 +614,14 @@ pub fn t06_token(o: artery.Durable, args_json: str) -> str needs { artery.Storag
     if grant_type == "password" || grant_type == "client_credentials" {
         let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
         let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "") }
-        if app.text("client_type") == "confidential" && csec.len() == 0 {
-            return t06_error(401, "invalid_client", "")
-        }
-        if !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+        let basic_used = t00_value_bool(t00_at(args.clone(), "basic_used")) ?? false
+        if !t06_check_secret(app.clone(), csec.clone(), basic_used) {
             return t06_error(401, "invalid_client", "")
         }
         if t06_basic_mismatch(args.clone(), app.clone()) {
             return t06_error(400, "server_error", "Discrepency found between client identifier")
         }
-        if app.text("client_type") == "confidential" {
+        if app.text("client_type") == "confidential" && csec.len() > 0 {
             t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
         }
         return t06_error(400, "unauthorized_client", "")
@@ -717,10 +718,9 @@ pub fn t06_revoke(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     if apps.len() == 0 { return t06_error(401, "invalid_client", "") }
     let app = apps[0].clone()
     let stored = app.text("client_secret")
-    let hashed = app.int("hash_client_secret") != 0
-    if app.text("client_type") == "confidential" && csec.len() == 0 { return t06_error(401, "invalid_client", "") }
-    if !t06_secret_ok(stored.clone(), hashed, csec.clone()) { return t06_error(401, "invalid_client", "") }
-    if app.text("client_type") == "confidential" {
+    let basic_used = t00_value_bool(t00_at(args.clone(), "basic_used")) ?? false
+    if !t06_check_secret(app.clone(), csec.clone(), basic_used) { return t06_error(401, "invalid_client", "") }
+    if app.text("client_type") == "confidential" && csec.len() > 0 {
         t06_rehash_if_old(o, app.int("id"), stored, csec, now.clone())?
     }
     let app_id = app.int("id")

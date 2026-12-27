@@ -363,7 +363,6 @@ def main():
         authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
         redirect_uris="https://public.example.test/cb",
         post_logout_redirect_uris="", allowed_origins="",
-        client_secret="", hash_client_secret=False,
         skip_authorization=False, user_id=None, registration_source="manual",
     )
     Application.objects.filter(pk=601).update(created=utc(2024, 1, 1, 0, 0, 4, 567890),
