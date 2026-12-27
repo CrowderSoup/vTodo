@@ -76,4 +76,4 @@ All PASS:
 
 - Full `check_actions.py`: 386/386 PASS on `9ba0b0a`; after review fixes, targeted T1/comment-file/extra/UI/logout runs PASS; full 386 rerun still required.
 - `check_pages.py`: ALL CHECKS PASSED on `cc2bd4d` (12 address×person, 17 public/static, 60 screenshot pairs, 296 leak checks). Allowed screenshot antialias: max channel delta <=2 in <=16 edge pixels between separate Chromium launches.
-- `npm test`, `npm run prove`, `node dev/check_t03.mjs`: not rerun after these slices (see RESUME).
+- `npm test`: PASS (9 checks); `node dev/check_t03.mjs`: PASS (281 checks, 0 failed) at 09:12. `npm run prove` not run after these slices; full 386-case rerun pending.
