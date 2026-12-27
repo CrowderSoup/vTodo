@@ -129,6 +129,19 @@ pub fn t10_py_iso(s: str) -> str {
     s.clone()
 }
 
+fn t10_parse_py_int(raw: str) -> Option<i64> {
+    let s = vsuite.trim(raw.clone()).clone()
+    if s.len() == 0 { return .None }
+    let mut_i: u64 = 0
+    if s.byte(0) == 43 || s.byte(0) == 45 { mut_i = 1 }
+    if mut_i >= s.len() { return .None }
+    for i in mut_i..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
 fn t10_dep_task_id(v: std.json.Value) -> i64 {
     match v {
         .Number { value } => {
@@ -304,6 +317,12 @@ fn t10_map_domain_error(v: std.json.Value, action: str) -> artery.Response {
     if err == "bad_assignee" { return t10_api_json(400, t00_jobj([("assignee", t00_jarr([t00_jstr("Assign someone who can change this workspace's tasks, or one of their agents.")]))])) }
     if err == "bad_project" { return t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("Pick a project in this task's workspace.")]))])) }
     if err == "project_archived" { return t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("That project is archived.")]))])) }
+    if err == "no_project" { return t10_api_detail(404, "No such project.") }
+    if err == "no_workspace" { return t10_api_detail(404, "No such workspace.") }
+    if err == "cannot_add" { return t10_api_detail(403, "You can't add tasks to that workspace.") }
+    if err == "cannot_move_out" { return t10_api_detail(403, "You can't move tasks out of that workspace.") }
+    if err == "project_not_in_target" { return t10_api_detail(400, "That project isn't in the workspace you're moving to.") }
+    if err == "workspace_required" { return t10_api_detail(400, "Pick a workspace to move to.") }
     if err == "project_missing" { return t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr(t00_str_arg(v.clone(), "message", ""))]))])) }
     if err == "assignee_missing" { return t10_api_json(400, t00_jobj([("assignee", t00_jarr([t00_jstr(t00_str_arg(v.clone(), "message", ""))]))])) }
     if err == "bad_due_date" { return t10_api_json(400, t00_jobj([("due_date", t00_jarr([t00_jstr("Date has wrong format. Use one of these formats instead: YYYY-MM-DD.")]))])) }
@@ -375,39 +394,142 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
     }
     if rest == "move-workspace" {
         if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
+        let actor_id = t00_i64_arg(auth.clone(), "id", 0)
+        let wr_args = t00_jobj([("user_id", t00_jnum(actor_id)), ("workspace_id", t00_jnum(ws_hdr))])
+        let wr_out = Data.t10_check_write(obj, wr_args)?
+        let (wok, wv) = t10_result_ok(wr_out)
+        if !wok { return .Some(t10_map_domain_error(wv, "move")) }
+        let active_ws = t00_i64_arg(wv, "workspace_id", 0)
         let body = t10_json_body(req.clone())
-        let ids = t00_list_items(t00_at(body.clone(), "ids"))
-        if ids.len() == 0 { return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))]))) }
+        let raw_ids = t00_at(body.clone(), "ids")
+        let .List { items: id_items } = raw_ids.clone() else {
+            return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))])))
+        }
+        if id_items.len() == 0 { return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))]))) }
+        let norm_ids: Vec<i64> = []
+        let disp_ids: Vec<str> = []
+        for i in 0..id_items.len() {
+            let iv = id_items[i].clone()
+            let mut_ok: bool = false
+            let mut_id: i64 = 0
+            let disp = ""
+            match iv {
+                .Number { value } => {
+                    let t = value.text.clone()
+                    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+                        match t10_parse_py_int(t.clone()) {
+                            .Some(x) => { mut_ok = true; mut_id = x; disp = t.clone() },
+                            .None => {},
+                        }
+                    }
+                },
+                .Bool { value } => {
+                    mut_ok = true
+                    mut_id = if value { 1 } else { 0 }
+                    disp = if value { "True".clone() } else { "False".clone() }
+                },
+                _ => {},
+            }
+            if !mut_ok { return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))]))) }
+            let mut_seen: bool = false
+            for k in 0..norm_ids.len() { if norm_ids[k] == mut_id { mut_seen = true } }
+            if !mut_seen { norm_ids.push(mut_id); disp_ids.push(disp) }
+        }
+        // Missing/not-visible tasks are refused before destination validation (Django order).
+        let missing_idx: Vec<i64> = []
+        for k in 0..norm_ids.len() {
+            let tid = norm_ids[k]
+            let targs = t00_jobj([
+                ("task_id", t00_jnum(tid)),
+                ("workspace_id", t00_jnum(active_ws)),
+                ("viewer_id", t00_jnum(actor_id)),
+                ("now", t00_jstr(t04_now_iso(req.clone()))),
+            ])
+            let tout = Data.t10_task_get(obj, targs)?
+            let (tok, _) = t10_result_ok(tout)
+            if !tok { missing_idx.push(k.to_i64()) }
+        }
+        if missing_idx.len() > 0 {
+            // sort missing ids numerically, keeping the first display string
+            let remaining = missing_idx.clone()
+            let sorted_idx: Vec<i64> = []
+            for _ in 0..remaining.len() {
+                let mut_best: i64 = -1
+                let mut_best_id: i64 = 0
+                for k0 in 0..remaining.len() {
+                    let k = remaining[k0]
+                    let mut_used: bool = false
+                    for s in sorted_idx.clone() { if s == k { mut_used = true } }
+                    if mut_used { continue }
+                    let kid = norm_ids[k.to_u64()]
+                    if mut_best < 0 || kid < mut_best_id { mut_best = k; mut_best_id = kid }
+                }
+                sorted_idx.push(mut_best)
+            }
+            let names: Vec<str> = []
+            for k in sorted_idx { names.push(disp_ids[k.to_u64()].clone()) }
+            return .Some(t10_api_detail(404, "No such task in this workspace: ${std.text.join(names, ", ")}."))
+        }
         let proj_val = t00_at(body.clone(), "project")
-        let wsv = t00_at(body.clone(), "workspace")
         let mut_project: i64 = -1
         let mut_target: i64 = 0
         if !(proj_val is .Null) {
-            mut_project = t00_value_i64(proj_val) ?? 0
-            if mut_project <= 0 { return .Some(t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("A project id, or null for the Inbox.")]))]))) }
-            // target workspace is the project's workspace (resolved through object by moving with project and target unknown)
-            let _ = mut_target
-        } else if !(wsv is .Null) {
-            mut_target = t00_value_i64(wsv) ?? 0
+            match proj_val.clone() {
+                .Number { value } => {
+                    let t = value.text.clone()
+                    if t.contains(".") || t.contains("e") || t.contains("E") {
+                        return .Some(t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("A project id, or null for the Inbox.")]))])))
+                    }
+                    let pid = t10_parse_py_int(t.clone()) ?? -1
+                    mut_project = if pid > 0 { pid } else { 0 }
+                },
+                .Bool { value: _ } => { mut_project = 0 },
+                _ => {
+                    return .Some(t10_api_json(400, t00_jobj([("project", t00_jarr([t00_jstr("A project id, or null for the Inbox.")]))])))
+                },
+            }
         } else {
-            return .Some(t10_api_json(400, t00_jobj([("workspace", t00_jarr([t00_jstr("Send a workspace, or a project.")]))])))
+            let wsv = t00_at(body.clone(), "workspace")
+            if wsv is .Null {
+                return .Some(t10_api_json(400, t00_jobj([("workspace", t00_jarr([t00_jstr("Send a workspace, or a project.")]))])))
+            }
+            let mut_ws_ok: bool = false
+            let mut_ws_id: i64 = 0
+            match wsv.clone() {
+                .Number { value } => {
+                    let t = value.text.clone()
+                    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+                        if t10_parse_py_int(t.clone()) is .Some(x) { mut_ws_ok = true; mut_ws_id = x }
+                    }
+                },
+                .Str { value } => {
+                    let s = vsuite.trim(value.clone()).clone()
+                    if s.len() > 0 {
+                        if t10_parse_py_int(s.clone()) is .Some(x) { mut_ws_ok = true; mut_ws_id = x }
+                    }
+                },
+                _ => {},
+            }
+            if !mut_ws_ok { return .Some(t10_api_detail(400, "Pick a workspace to move to.")) }
+            mut_target = mut_ws_id
         }
+        let ids_json = t00_jarr({ let out: Vec<str> = []; for k in 0..norm_ids.len() { out.push(t00_jnum(norm_ids[k])) }; out })
         let pairs: Vec<(str, str)> = [
-            ("task_ids", t02_json_encode_value(t00_at(body.clone(), "ids"), false)),
-            ("actor_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))),
+            ("task_ids", ids_json),
+            ("actor_id", t00_jnum(actor_id)),
             ("source", t00_jstr(t10_source_of(req.clone(), auth.clone()))),
             ("now", t00_jstr(t04_now_iso(req.clone()))),
+            ("source_workspace_id", t00_jnum(active_ws)),
         ]
         let pairs2 = pairs.clone()
         if mut_project >= 0 { pairs2.push(("project_id", t00_jnum(mut_project))) }
         if mut_project < 0 { pairs2.push(("target_workspace_id", t00_jnum(mut_target))) }
-        if ws_hdr > 0 { pairs2.push(("source_workspace_id", t00_jnum(ws_hdr))) }
         let out = Data.t11_move_tasks(obj, t00_jobj(pairs2))?
         let (ok, v) = t10_result_ok(out.clone())
         if !ok { return .Some(t10_map_domain_error(v, "move")) }
         let moved = t00_at(v.clone(), "moved")
         let actual_ws = t00_i64_arg(v.clone(), "workspace_id", mut_target)
-        let actual_proj = t00_i64_arg(v, "project_id", if mut_project > 0 { mut_project } else { 0 })
+        let actual_proj = t00_i64_arg(v, "project_id", 0)
         return .Some(t10_api_json(200, t00_jobj([
             ("moved", t02_json_encode_value(moved, false)),
             ("workspace", t00_jnum(actual_ws)),

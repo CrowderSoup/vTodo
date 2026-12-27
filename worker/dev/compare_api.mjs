@@ -980,6 +980,134 @@ async function runDeps() {
 	await compare(g, "unlink POST method", { method: "POST", path: `/api/v1/tasks/${A}/blocked-by/${D}/`, auth: owner, headers: shared });
 }
 
+async function runMoveWs() {
+	const g = group("move-workspace");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const shared = { "x-workspace-id": "14" };
+	const personal = { "x-workspace-id": "10" };
+	const mk = async (label, body = {}, extra = {}) => {
+		const res = await compare(g, `make ${label}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body: { title: `MW ${label}`, ...body },
+		});
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const mv = (body, extra = {}) => ({
+		method: "POST", path: "/api/v1/tasks/move-workspace/",
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body,
+	});
+	const readTask = (g2, label, id, auth, headers) => compare(g2, label, { path: `/api/v1/tasks/${id}/`, auth, headers });
+	const readAct = (g2, label, id, auth, headers) => compare(g2, label, { path: `/api/v1/tasks/${id}/activity/`, auth, headers });
+
+	// main move with fields, claim, assignee dropped, cross-workspace deps
+	const T = await mk("main", {
+		project: 30, assignee: 2, status: "in_progress", notes: "move me",
+		tags: ["keep"], due_date: "2026-08-01", due_time: "09:30", recurrence_days: 4,
+		custom_fields: { Priority: "Normal", Size: "M", "Waiting on": 2, Notes: "x" },
+		field_reasons: { "Waiting on": "waiting" },
+	});
+	const U = await mk("blocker stays");
+	const V = await mk("blocked stays");
+	const W = await mk("moves too", { project: 30, assignee: 2 });
+	await compare(g, "U blocks T", { method: "POST", path: `/api/v1/tasks/${T}/blocked-by/`, auth: owner, headers: shared, body: { task: U } });
+	await compare(g, "T blocks V", { method: "POST", path: `/api/v1/tasks/${T}/blocks/`, auth: owner, headers: shared, body: { task: V } });
+	await compare(g, "T blocks W", { method: "POST", path: `/api/v1/tasks/${T}/blocks/`, auth: owner, headers: shared, body: { task: W } });
+	await compare(g, "owner claims T", { method: "POST", path: `/api/v1/tasks/${T}/claim/`, auth: owner, headers: shared, body: { lease_seconds: 120 } });
+	const moved = await compare(g, "move T to owner personal", mv({ ids: [T], workspace: 10 }));
+	await readTask(g, "T read in personal", T, owner, personal);
+	await readAct(g, "T activity in personal", T, owner, personal);
+	await readTask(g, "U read after T moved", U, owner, shared);
+	await readAct(g, "U activity after T moved", U, owner, shared);
+	await readTask(g, "V read after T moved", V, owner, shared);
+	await readAct(g, "V activity after T moved", V, owner, shared);
+	await compare(g, "T old workspace gone", { path: `/api/v1/tasks/${T}/`, auth: owner, headers: shared });
+	await compare(g, "list personal", { path: "/api/v1/tasks/", auth: owner, headers: personal });
+
+	// move T and W together? W still shared; move W to personal same project as T? T now personal
+	const moved2 = await compare(g, "move W to personal", mv({ ids: [W], workspace: 10 }));
+	await readTask(g, "W read personal", W, owner, personal);
+	await readAct(g, "W activity personal", W, owner, personal);
+	await readTask(g, "T read after W move", T, owner, personal);
+	await readAct(g, "T activity after W move", T, owner, personal);
+
+	// same workspace refile to project / inbox / same project
+	const R = await mk("refile", { project: 30 });
+	await compare(g, "refile R to inbox", mv({ ids: [R], workspace: 14 }));
+	await compare(g, "R read after inbox", { path: `/api/v1/tasks/${R}/`, auth: owner, headers: shared });
+	await compare(g, "R activity after inbox", { path: `/api/v1/tasks/${R}/activity/`, auth: owner, headers: shared });
+	await compare(g, "refile R to project", mv({ ids: [R], project: 30 }));
+	await compare(g, "refile R same project", mv({ ids: [R], project: 30 }));
+	await compare(g, "R read after same", { path: `/api/v1/tasks/${R}/`, auth: owner, headers: shared });
+	await compare(g, "R activity after same", { path: `/api/v1/tasks/${R}/activity/`, auth: owner, headers: shared });
+
+	// to project in another workspace, assignee kept, archived/missing project
+	const P = await mk("to project", { assignee: 1 });
+	await writeAndRead(g, "move P to owner project", mv({ ids: [P], project: 32 }), { list: true });
+	await readTask(g, "P read personal", P, owner, personal);
+	await readAct(g, "P activity personal", P, owner, personal);
+	const Q = await mk("query project");
+	for (const [label, bodyFn] of [
+		["archived project", (id) => ({ ids: [id], project: 31 })],
+		["missing project", (id) => ({ ids: [id], project: 9999 })],
+		["project zero", (id) => ({ ids: [id], project: 0 })],
+		["project string", (id) => ({ ids: [id], project: "30" })],
+		["project float", (id) => ({ ids: [id], project: 1.5 })],
+		["project bool", (id) => ({ ids: [id], project: true })],
+		["workspace string", (id) => ({ ids: [id], workspace: "10" })],
+		["workspace float", (id) => ({ ids: [id], workspace: 1.5 })],
+		["workspace bool", (id) => ({ ids: [id], workspace: true })],
+		["workspace nonexistent", (id) => ({ ids: [id], workspace: 9999 })],
+		["workspace other personal", (id) => ({ ids: [id], workspace: 11 })],
+		["workspace zero", (id) => ({ ids: [id], workspace: 0 })],
+		["workspace negative", (id) => ({ ids: [id], workspace: -1 })],
+		["workspace public shared target", (id) => ({ ids: [id], workspace: 14 })],
+	]) {
+		const q = await mk(`dest ${label}`, {}, { headers: shared });
+		await compare(g, `dest ${label}`, mv(bodyFn(q)));
+	}
+
+	// ids validation
+	for (const [label, body] of [
+		["missing ids", {}], ["ids null", { ids: null, workspace: 10 }],
+		["ids empty", { ids: [], workspace: 10 }], ["ids string", { ids: "1", workspace: 10 }],
+		["ids mixed", { ids: [Q, "1"], workspace: 10 }],
+		["ids float", { ids: [1.5], workspace: 10 }], ["ids bool", { ids: [true], workspace: 10 }],
+		["ids missing task", { ids: [Q, 999999], workspace: 10 }],
+		["ids other workspace task", { ids: [Q, 108], workspace: 10 }],
+		["both dest missing", { ids: [Q] }],
+		["project null and workspace null", { ids: [Q], project: null }],
+		["project null and workspace", { ids: [Q], project: null, workspace: 10 }],
+		["project and workspace both", { ids: [Q], project: 32, workspace: 14 }],
+	]) await compare(g, `ids ${label}`, mv(body));
+	await readTask(g, "Q untouched", Q, owner, shared);
+
+	// member moves between shared and member personal target; viewer target forbidden; viewer source forbidden
+	const M = await mk("member move", { assignee: 2, custom_fields: { Priority: "Low" }, project: 30 });
+	await compare(g, "member move to own personal", mv({ ids: [M], workspace: 11 }, { auth: member }));
+	await readTask(g, "M read member personal", M, member, { "x-workspace-id": "11" });
+	await readAct(g, "M activity member personal", M, member, { "x-workspace-id": "11" });
+	const V1 = await mk("viewer source", {});
+	await compare(g, "viewer cannot move from shared", mv({ ids: [V1], workspace: 12 }, { auth: makeAuth("viewer", "api") }));
+	const V2 = await mk("viewer target", {}, { auth: makeAuth("viewer", "api"), headers: { "x-workspace-id": "12" } });
+	await compare(g, "viewer cannot move to shared", mv({ ids: [V2], workspace: 14 }, { auth: makeAuth("viewer", "api"), headers: { "x-workspace-id": "12" } }));
+	await readTask(g, "V2 still personal", V2, makeAuth("viewer", "api"), { "x-workspace-id": "12" });
+
+	// outsider and auth errors
+	for (const [label, extra] of [
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["expired", { auth: makeAuth("owner", "oauth_expired") }],
+		["no auth", { auth: undefined }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["wrong workspace header", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace header", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace header", { headers: { "x-workspace-id": "abc" } }],
+	]) await compare(g, `auth ${label}`, mv({ ids: [Q], workspace: 10 }, extra));
+	await compare(g, "member move via session", mv({ ids: [V1], workspace: 11 }, { auth: makeAuth("member", "session") }));
+	await compare(g, "member move via oauth", mv({ ids: [V1], workspace: 11 }, { auth: makeAuth("owner", "oauth") }));
+	await compare(g, "move method GET", { method: "GET", path: "/api/v1/tasks/move-workspace/", auth: owner, headers: shared });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1093,6 +1221,7 @@ async function main() {
 	if (want("move")) await runMove();
 	if (want("claims")) await runClaims();
 	if (want("deps")) await runDeps();
+	if (want("movews")) await runMoveWs();
 }
 
 let failed = false;
