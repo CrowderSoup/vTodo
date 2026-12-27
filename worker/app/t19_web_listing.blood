@@ -1,0 +1,525 @@
+/// Ordering and grouping tasks for the Board and List, matching apps/boards/listing.py.
+namespace vtodo
+
+pub struct T19Lane {
+    pub kind: str = ""
+    pub pk: str = ""
+    pub dom_id: str = ""
+    pub label: str = ""
+    pub color: str = ""
+    pub subtitle: str = ""
+    pub tasks: Vec<T19Task> = []
+    pub default_status: str = ""
+    pub field: Option<T19Field> = .None
+    pub field_value: str = ""
+    pub collapsed: bool = false
+    pub hide_url: str = ""
+    pub sorted: bool = false
+}
+
+pub struct T19Group {
+    pub key: str = ""
+    pub dom_id: str = ""
+    pub label: str = ""
+    pub color: str = ""
+    pub tasks: Vec<T19Task> = []
+    pub collapsed: bool = false
+}
+
+fn t19_manual_before(a: T19Task, b: T19Task) -> bool {
+    if a.order != b.order { return a.order < b.order }
+    return t19_cmp_utf8(t19_ts_key(a.created_at.clone()), t19_ts_key(b.created_at.clone())) < 0
+}
+
+fn t19_sort_manual(tasks: Vec<T19Task>) -> Vec<T19Task> {
+    let n = tasks.len()
+    if n <= 1 { return tasks.clone() }
+    let arr = tasks.clone()
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<T19Task> = []
+        let i: u64 = 0
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2 < n { i + width * 2 } else { n }
+            let a: u64 = i
+            let b: u64 = mid
+            while a < mid || b < end {
+                let take_a = if a >= mid { false } else if b >= end { true } else { !t19_manual_before(arr[b], arr[a]) }
+                if take_a { out.push(arr[a].clone()); a += 1 } else { out.push(arr[b].clone()); b += 1 }
+            }
+            i = end
+        }
+        arr = out
+        width = width * 2
+    }
+    arr
+}
+
+fn t19_assignee_name(task: T19Task, users: Vec<T19User>) -> str {
+    if task.assignee_id <= 0 { return "".clone() }
+    t19_casefold_name(t19_user_name(users, task.assignee_id))
+}
+fn t19_casefold_name(s: str) -> str { t00_fold(s.clone()) }
+
+fn t19_sort_field(task: T19Task, fields: Vec<T19Field>, users: Vec<T19User>) -> Option<T19Field> {
+    let _ = (task, fields, users)
+    .None
+}
+
+fn t19_field_for_sort(sort: str, fields: Vec<T19Field>) -> Option<T19Field> {
+    if !sort.starts_with("field:") { return .None }
+    let pk_txt = sort["field:".len()..sort.len()].clone()
+    if !t19_is_digits(pk_txt.clone()) { return .None }
+    let pk: i64 = try { std.num.parse_i64(pk_txt)? } catch { _ => 0 }
+    t19_field_by_id(fields, pk)
+}
+
+fn t19_is_missing(task: T19Task, sort: str, field_opt: Option<T19Field>, statuses: Vec<T19Status>, users: Vec<T19User>) -> bool {
+    if sort == "due" { return task.due_date.len() == 0 }
+    if sort == "status" {
+        for s in statuses { if s.slug == task.status { return false } }
+        return true
+    }
+    if sort == "assignee" { return task.assignee_id <= 0 || t19_user_name(users, task.assignee_id).len() == 0 }
+    if sort == "title" || sort == "created" || sort == "updated" || sort == "manual" { return false }
+    match field_opt {
+        .Some(f) => {
+            let raw = t19_fv_get(task.clone(), "f${f.id}")
+            match raw {
+                .None | .Some(.Null) => return true,
+                _ => {},
+            }
+            if f.kind == "select" {
+                let v = t19_field_token(raw)
+                for o in f.options { if o.id == v { return false } }
+                return true
+            }
+            if f.kind == "person" {
+                let id = t19_raw_i64(raw)
+                let name = t19_user_name(users, id)
+                return name.len() == 0
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+fn t19_raw_i64(v: Option<std.json.Value>) -> i64 {
+    match v {
+        .Some(.Number { value }) => try { std.num.parse_i64(value.text)? } catch { _ => 0 },
+        .Some(.Str { value }) => try { std.num.parse_i64(value)? } catch { _ => 0 },
+        _ => 0,
+    }
+}
+
+fn t19_raw_f64(v: Option<std.json.Value>) -> f64 {
+    match v {
+        .Some(.Number { value }) => try { std.num.parse_f64(value.text)? } catch { _ => 0.0 },
+        .Some(.Str { value }) => try { std.num.parse_f64(value)? } catch { _ => 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn t19_cmp_i64(a: i64, b: i64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+fn t19_cmp_f64(a: f64, b: f64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+fn t19_cmp_task(a: T19Task, b: T19Task, sort: str, field_opt: Option<T19Field>, statuses: Vec<T19Status>, users: Vec<T19User>) -> i64 {
+    if sort == "manual" || sort == "" {
+        if a.order != b.order { return t19_cmp_i64(a.order, b.order) }
+        return t19_cmp_utf8(t19_ts_key(a.created_at.clone()), t19_ts_key(b.created_at.clone()))
+    }
+    if sort == "due" {
+        let c = t19_cmp_utf8(a.due_date.clone(), b.due_date.clone())
+        if c != 0 { return c }
+        let at = a.due_time.len() > 0
+        let bt = b.due_time.len() > 0
+        if at != bt { return if at { 1 } else { -1 } }
+        return t19_cmp_utf8(a.due_time.clone(), b.due_time.clone())
+    }
+    if sort == "status" {
+        let ar: i64 = 999999
+        let br: i64 = 999999
+        let mut_i: i64 = 0
+        for s in statuses.clone() {
+            if s.slug == a.status { ar = mut_i }
+            if s.slug == b.status { br = mut_i }
+            mut_i += 1
+        }
+        return t19_cmp_i64(ar, br)
+    }
+    if sort == "assignee" {
+        return t19_cmp_utf8(t19_assignee_name(a, users.clone()), t19_assignee_name(b, users))
+    }
+    if sort == "title" {
+        return t19_cmp_utf8(t19_casefold_name(a.title.clone()), t19_casefold_name(b.title.clone()))
+    }
+    if sort == "created" {
+        return t19_cmp_utf8(t19_ts_key(a.created_at.clone()), t19_ts_key(b.created_at.clone()))
+    }
+    if sort == "updated" {
+        return t19_cmp_utf8(t19_ts_key(a.updated_at.clone()), t19_ts_key(b.updated_at.clone()))
+    }
+    match field_opt {
+        .Some(f) => {
+            let av = t19_fv_get(a.clone(), "f${f.id}")
+            let bv = t19_fv_get(b.clone(), "f${f.id}")
+            if f.kind == "select" {
+                let at = t19_field_token(av)
+                let bt = t19_field_token(bv)
+                let mut_ai: i64 = 999999
+                let mut_bi: i64 = 999999
+                let mut_i: i64 = 0
+                for o in f.options.clone() {
+                    if o.id == at { mut_ai = mut_i }
+                    if o.id == bt { mut_bi = mut_i }
+                    mut_i += 1
+                }
+                return t19_cmp_i64(mut_ai, mut_bi)
+            }
+            if f.kind == "person" {
+                let an = t19_casefold_name(t19_user_name(users.clone(), t19_raw_i64(av)))
+                let bn = t19_casefold_name(t19_user_name(users, t19_raw_i64(bv)))
+                return t19_cmp_utf8(an, bn)
+            }
+            if f.kind == "number" {
+                return t19_cmp_f64(t19_raw_f64(av), t19_raw_f64(bv))
+            }
+            if f.kind == "checkbox" { return 0 }
+            return t19_cmp_utf8(t19_casefold_name(t19_json_pystr(av ?? .Null)), t19_casefold_name(t19_json_pystr(bv ?? .Null)))
+        },
+        .None => 0,
+    }
+}
+
+fn t19_sort_valued(tasks: Vec<T19Task>, sort: str, desc: bool, field_opt: Option<T19Field>, statuses: Vec<T19Status>, users: Vec<T19User>) -> Vec<T19Task> {
+    let n = tasks.len()
+    if n <= 1 { return tasks.clone() }
+    let arr = tasks.clone()
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<T19Task> = []
+        let i: u64 = 0
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2 < n { i + width * 2 } else { n }
+            let a: u64 = i
+            let b: u64 = mid
+            while a < mid || b < end {
+                let mut_take_a = false
+                if a >= mid { mut_take_a = false }
+                else if b >= end { mut_take_a = true }
+                else {
+                    let c = t19_cmp_task(arr[a].clone(), arr[b].clone(), sort.clone(), field_opt.clone(), statuses.clone(), users.clone())
+                    if desc { c = -c }
+                    mut_take_a = c <= 0
+                }
+                if mut_take_a { out.push(arr[a].clone()); a += 1 } else { out.push(arr[b].clone()); b += 1 }
+            }
+            i = end
+        }
+        arr = out
+        width = width * 2
+    }
+    arr
+}
+
+fn t19_sort_section(tasks: Vec<T19Task>, sort: str, desc: bool, field_opt: Option<T19Field>, statuses: Vec<T19Status>, users: Vec<T19User>) -> Vec<T19Task> {
+    let ordered = t19_sort_manual(tasks)
+    if sort == "manual" {
+        if desc {
+            // Python sorted(..., reverse=True) is stable; equal manual keys keep order.
+            return t19_sort_valued(ordered, "manual".clone(), true, .None, statuses, users)
+        }
+        return ordered
+    }
+    let valued: Vec<T19Task> = []
+    let missing: Vec<T19Task> = []
+    for t in ordered {
+        if t19_is_missing(t.clone(), sort.clone(), field_opt.clone(), statuses.clone(), users.clone()) { missing.push(t.clone()) }
+        else { valued.push(t.clone()) }
+    }
+    let sorted = t19_sort_valued(valued, sort, desc, field_opt, statuses, users)
+    for t in missing { sorted.push(t.clone()) }
+    sorted
+}
+
+pub fn t19_sort_tasks(tasks: Vec<T19Task>, sort_in: str, sort_dir: str, statuses: Vec<T19Status>, users: Vec<T19User>, fields: Vec<T19Field>) -> Vec<T19Task> {
+    let sort = sort_in.clone()
+    let field_opt: Option<T19Field> = .None
+    if sort.starts_with("field:") {
+        field_opt = t19_field_for_sort(sort.clone(), fields)
+        if field_opt is .None { sort = "manual".clone() }
+    }
+    let desc = sort_dir == "desc"
+    let open_tasks: Vec<T19Task> = []
+    let done_tasks: Vec<T19Task> = []
+    for t in tasks {
+        if t.completed { done_tasks.push(t.clone()) } else { open_tasks.push(t.clone()) }
+    }
+    let a = t19_sort_section(open_tasks, sort.clone(), desc, field_opt.clone(), statuses.clone(), users.clone())
+    let b = t19_sort_section(done_tasks, sort, desc, field_opt, statuses, users)
+    for t in b { a.push(t.clone()) }
+    a
+}
+
+fn t19_group_of(group: str, value: str, label: str, color: str, tasks: Vec<T19Task>) -> T19Group {
+    T19Group { key: "${group}:${value}", label: label.clone(), color: color.clone(), tasks: tasks.clone() }
+}
+
+fn t19_filter_empty_groups(groups: Vec<T19Group>) -> Vec<T19Group> {
+    let out: Vec<T19Group> = []
+    for g in groups { if g.tasks.len() > 0 { out.push(g.clone()) } }
+    out
+}
+
+fn t19_sort_strs_casefold(vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in vals {
+        let next: Vec<str> = []
+        let inserted = false
+        for j in 0..out.len() {
+            if !inserted && t19_cmp_utf8(t00_fold(item.clone()), t00_fold(out[j].clone())) < 0 {
+                next.push(item.clone()); inserted = true
+            }
+            next.push(out[j].clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        out = next
+    }
+    out
+}
+
+fn t19_group_field(group_key: str, f: T19Field, tasks: Vec<T19Task>, users: Vec<T19User>, viewer: i64) -> Vec<T19Group> {
+    let key = "f${f.id}"
+    let out: Vec<T19Group> = []
+    if f.kind == "select" {
+        for o in f.options.clone() {
+            let bucket: Vec<T19Task> = []
+            for t in tasks.clone() { if t19_task_token(t.clone(), key.clone()) == o.id { bucket.push(t.clone()) } }
+            out.push(T19Group { key: "${group_key}:${o.id}", label: o.label.clone(), color: o.color.clone(), tasks: bucket })
+        }
+    } else {
+        if f.kind == "person" {
+            let seen: Vec<(str, std.json.Value)> = []
+            for t in tasks.clone() {
+                match t19_fv_get(t.clone(), key.clone()) {
+                    .Some(.Null) | .None => {},
+                    .Some(raw) => {
+                        let tok = t19_field_token(.Some(raw.clone()))
+                        let mut_found = false
+                        for s in seen.clone() { if s.0 == tok { mut_found = true } }
+                        if !mut_found { seen.push((tok, raw)) }
+                    },
+                }
+            }
+            // sort by (raw id != viewer, name casefold)
+            let sorted: Vec<(str, std.json.Value)> = []
+            for item in seen {
+                let next: Vec<(str, std.json.Value)> = []
+                let inserted = false
+                for j in 0..sorted.len() {
+                    if !inserted {
+                        let a_raw = t19_raw_i64(.Some(item.1.clone()))
+                        let b_raw = t19_raw_i64(.Some(sorted[j].1.clone()))
+                        let af: i64 = if a_raw != viewer { 1 } else { 0 }
+                        let bf: i64 = if b_raw != viewer { 1 } else { 0 }
+                        let mut_before = false
+                        if af != bf { mut_before = af < bf }
+                        else {
+                            let an = t00_fold(t19_user_name(users.clone(), a_raw))
+                            let bn = t00_fold(t19_user_name(users.clone(), b_raw))
+                            mut_before = t19_cmp_utf8(an, bn) < 0
+                        }
+                        if mut_before { next.push(item.clone()); inserted = true }
+                    }
+                    next.push(sorted[j].clone())
+                }
+                if !inserted { next.push(item.clone()) }
+                sorted = next
+            }
+            for item in sorted {
+                let tok = item.0.clone();
+                let raw = item.1.clone();
+                let rid = t19_raw_i64(.Some(raw.clone()));
+                let mut_label = t19_field_display(f.clone(), raw.clone(), users.clone());
+                if f.kind == "person" && rid == viewer { mut_label = "Me".clone() }
+                if f.kind == "checkbox" { mut_label = f.name.clone() }
+                let bucket: Vec<T19Task> = []
+                for t in tasks.clone() { if t19_task_token(t.clone(), key.clone()) == tok { bucket.push(t.clone()) } }
+                out.push(T19Group { key: "${group_key}:${tok}", label: mut_label, color: "", tasks: bucket })
+            }
+        } else {
+            let seen: Vec<(str, std.json.Value)> = []
+            for t in tasks.clone() {
+                match t19_fv_get(t.clone(), key.clone()) {
+                    .Some(.Null) | .None => {},
+                    .Some(raw) => {
+                        let tok = t19_field_token(.Some(raw.clone()))
+                        let mut_found = false
+                        for s in seen.clone() { if s.0 == tok { mut_found = true } }
+                        if !mut_found { seen.push((tok, raw)) }
+                    },
+                }
+            }
+            let sorted: Vec<(str, std.json.Value)> = []
+            for item in seen {
+                let next: Vec<(str, std.json.Value)> = []
+                let inserted = false
+                for j in 0..sorted.len() {
+                    if !inserted {
+                        let an = t00_fold(t19_json_pystr(item.1.clone()))
+                        let bn = t00_fold(t19_json_pystr(sorted[j].1.clone()))
+                        if t19_cmp_utf8(an, bn) < 0 { next.push(item.clone()); inserted = true }
+                    }
+                    next.push(sorted[j].clone())
+                }
+                if !inserted { next.push(item.clone()) }
+                sorted = next
+            }
+            for item in sorted {
+                let tok = item.0.clone();
+                let raw = item.1.clone();
+                let mut_label = t19_field_display(f.clone(), raw.clone(), users.clone());
+                if f.kind == "checkbox" { mut_label = f.name.clone() }
+                let bucket: Vec<T19Task> = []
+                for t in tasks.clone() { if t19_task_token(t.clone(), key.clone()) == tok { bucket.push(t.clone()) } }
+                out.push(T19Group { key: "${group_key}:${tok}", label: mut_label, color: "", tasks: bucket })
+            }
+        }
+    }
+    let no_label = "No ${t19_lower(f.name.clone())}"
+    let none_bucket: Vec<T19Task> = []
+    for t in tasks.clone() { if t19_task_token(t, key.clone()) == "" { none_bucket.push(t.clone()) } }
+    out.push(T19Group { key: "${group_key}:", label: no_label, color: "", tasks: none_bucket })
+    t19_filter_empty_groups(out)
+}
+
+pub fn t19_group_tasks(tasks: Vec<T19Task>, group: str, statuses: Vec<T19Status>, users: Vec<T19User>, viewer: i64, today: str, fields: Vec<T19Field>) -> Vec<T19Group> {
+    let out: Vec<T19Group> = []
+    if group == "status" {
+        let known: Vec<str> = []
+        for s in statuses.clone() {
+            let bucket: Vec<T19Task> = []
+            for t in tasks.clone() { if t.status == s.slug { bucket.push(t.clone()) } }
+            out.push(t19_group_of("status".clone(), s.slug.clone(), s.name.clone(), s.color.clone(), bucket))
+            known.push(s.slug.clone())
+        }
+        let other: Vec<T19Task> = []
+        for t in tasks.clone() {
+            let mut_found = false
+            for k in known.clone() { if k == t.status { mut_found = true } }
+            if !mut_found { other.push(t.clone()) }
+        }
+        out.push(t19_group_of("status".clone(), "".clone(), "No status".clone(), "".clone(), other))
+        return t19_filter_empty_groups(out)
+    }
+    if group == "assignee" {
+        let people_ids: Vec<i64> = []
+        for t in tasks.clone() {
+            if t.assignee_id > 0 {
+                let mut_found = false
+                for id in people_ids.clone() { if id == t.assignee_id { mut_found = true } }
+                if !mut_found { people_ids.push(t.assignee_id) }
+            }
+        }
+        // sort people by (pk != viewer, casefold(name)), stable over first-seen
+        let sorted_ids: Vec<i64> = []
+        for id in people_ids {
+            let next: Vec<i64> = []
+            let inserted = false
+            for j in 0..sorted_ids.len() {
+                if !inserted {
+                    let af: i64 = if id != viewer { 1 } else { 0 }
+                    let bf: i64 = if sorted_ids[j] != viewer { 1 } else { 0 }
+                    let mut_before = false
+                    if af != bf { mut_before = af < bf }
+                    else {
+                        let an = t00_fold(t19_user_name(users.clone(), id))
+                        let bn = t00_fold(t19_user_name(users.clone(), sorted_ids[j]))
+                        mut_before = t19_cmp_utf8(an, bn) < 0
+                    }
+                    if mut_before { next.push(id.clone()); inserted = true }
+                }
+                next.push(sorted_ids[j])
+            }
+            if !inserted { next.push(id.clone()) }
+            sorted_ids = next
+        }
+        for id in sorted_ids {
+            let mut_label = t19_user_name(users.clone(), id)
+            if id == viewer { mut_label = "Me".clone() }
+            let bucket: Vec<T19Task> = []
+            for t in tasks.clone() { if t.assignee_id == id { bucket.push(t.clone()) } }
+            out.push(t19_group_of("assignee".clone(), "${id}", mut_label, "".clone(), bucket))
+        }
+        let unassigned: Vec<T19Task> = []
+        for t in tasks.clone() { if t.assignee_id <= 0 { unassigned.push(t.clone()) } }
+        out.push(t19_group_of("assignee".clone(), "".clone(), "Unassigned".clone(), "".clone(), unassigned))
+        return t19_filter_empty_groups(out)
+    }
+    if group == "due" {
+        let keys_due: Vec<(str, str)> = [
+            ("overdue".clone(), "Overdue".clone()), ("today".clone(), "Today".clone()),
+            ("this_week".clone(), "Next 7 days".clone()), ("later".clone(), "Later".clone()),
+            ("none".clone(), "No due date".clone()), ("done".clone(), "Done".clone()),
+        ]
+        let week_end = t19_date_add_days(today.clone(), 7)
+        for item in keys_due {
+            let bucket: Vec<T19Task> = []
+            for t in tasks.clone() {
+                let b = t19_due_bucket(t.clone(), today.clone(), week_end.clone())
+                if b == item.0 { bucket.push(t.clone()) }
+            }
+            out.push(t19_group_of("due".clone(), item.0, item.1, "".clone(), bucket))
+        }
+        return t19_filter_empty_groups(out)
+    }
+    if group == "tag" {
+        let mut_sorted: Vec<str> = []
+        for t in tasks.clone() {
+            for tag in t.tags.clone() {
+                let mut_found = false
+                for x in mut_sorted.clone() { if x == tag { mut_found = true } }
+                if !mut_found { mut_sorted.push(tag.clone()) }
+            }
+        }
+        let sorted_tags = t19_sort_strs_casefold(mut_sorted)
+        for tag in sorted_tags {
+            let bucket: Vec<T19Task> = []
+            for t in tasks.clone() {
+                let mut_has = false
+                for x in t.tags.clone() { if x == tag { mut_has = true } }
+                if mut_has { bucket.push(t.clone()) }
+            }
+            out.push(t19_group_of("tag".clone(), tag.clone(), tag, "".clone(), bucket))
+        }
+        let untagged: Vec<T19Task> = []
+        for t in tasks.clone() { if t.tags.len() == 0 { untagged.push(t.clone()) } }
+        out.push(t19_group_of("tag".clone(), "".clone(), "Untagged".clone(), "".clone(), untagged))
+        return t19_filter_empty_groups(out)
+    }
+    if group.starts_with("field:") {
+        let pk_txt = group["field:".len()..group.len()].clone()
+        if t19_is_digits(pk_txt.clone()) {
+            let pk: i64 = try { std.num.parse_i64(pk_txt)? } catch { _ => 0 }
+            match t19_field_by_id(fields, pk) {
+                .Some(f) => return t19_group_field(group, f, tasks, users, viewer),
+                .None => {},
+            }
+        }
+    }
+    let one: Vec<T19Group> = []
+    one.push(T19Group { key: "none:".clone(), label: "".clone(), color: "".clone(), tasks: tasks.clone() })
+    one
+}
+
+fn t19_due_bucket(task: T19Task, today: str, week_end: str) -> str {
+    if task.completed { return "done".clone() }
+    if task.due_date.len() == 0 { return "none".clone() }
+    if t19_cmp_utf8(task.due_date.clone(), today.clone()) < 0 { return "overdue".clone() }
+    if task.due_date == today { return "today".clone() }
+    if t19_cmp_utf8(task.due_date.clone(), week_end) <= 0 { return "this_week".clone() }
+    "later".clone()
+}
