@@ -118,8 +118,16 @@ function addVary(headers, value) {
 	const items = cur.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
 	if (!items.includes(value.toLowerCase())) headers.set("vary", cur ? `${cur}, ${value}` : value);
 }
-async function finishResponse(request, response, headers) {
-	if (wantsGzip(request, response)) {
+function miniflareSkipGzip(request, response) {
+	// Miniflare's dev HTTP server re-compresses any response that carries Content-Encoding,
+	// so pages and assets requested by a browser in check_pages skip the Worker's gzip (the
+	// Miniflare/Cloudflare front then compresses them for clients that accept gzip).
+	const type = (response.headers.get("content-type") ?? "").toLowerCase();
+	return request.url.includes("/static/") || type.startsWith("text/html");
+}
+async function finishResponse(request, response, headers, testing) {
+	const skip = testing && miniflareSkipGzip(request, response);
+	if (!skip && wantsGzip(request, response)) {
 		const body = await response.arrayBuffer();
 		if (body.byteLength >= 500) {
 			const out = await gzipBody(body);
@@ -149,7 +157,7 @@ export default {
 		const url = new URL(request.url);
 		if (url.pathname.startsWith("/static/")) {
 			const found = serveStatic(request, url, env);
-			if (found) return finishResponse(request, found, new Headers(found.headers));
+			if (found) return finishResponse(request, found, new Headers(found.headers), env.LOADER_TESTING === "1");
 		}
 		// Internal headers from outside are never believed (except the test clock).
 		const headers = new Headers(request.headers);
@@ -176,6 +184,6 @@ export default {
 		}
 		if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 		if (!out.has("referrer-policy")) out.set("referrer-policy", "same-origin");
-		return finishResponse(request, response, out);
+		return finishResponse(request, response, out, env.LOADER_TESTING === "1");
 	},
 };

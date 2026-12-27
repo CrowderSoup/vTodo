@@ -1,0 +1,51 @@
+// Local Worker HTTP server for check_pages.py: temporary Miniflare state, fixed clock and
+// optional static/PWA test routes. The fixture is loaded through /_load/* after start.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Miniflare } from "miniflare";
+import { manifest } from "./local.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name, fallback = "") => { const i = args.indexOf(name); return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback; };
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const port = Number(opt("--port", "8890"));
+const state = opt("--state", "") || fs.mkdtempSync("/tmp/opencode/vtodo-pages-state-");
+const publicUrl = opt("--public-url", `http://127.0.0.1:${port}`);
+const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
+const fixedNow = opt("--fixed-now", "");
+const readyPath = opt("--ready", path.join(state, "ready"));
+const env = {
+	LOADER_TOKEN: { type: "text", value: "test-loader-secret" },
+	LOADER_TESTING: { type: "text", value: "1" },
+	SECRET_KEY: { type: "text", value: opt("--secret-key", "pages-secret-key-not-production-0123456789") },
+	VTODO_PUBLIC_URL: { type: "text", value: publicUrl },
+	VTODO_OLD_ORIGIN: { type: "text", value: oldOrigin },
+	VTODO_MCP_PUBLIC_URL: { type: "text", value: `${publicUrl}/mcp` },
+	VTODO_OLD_MCP_ORIGIN: { type: "text", value: "http://mcp.vtodo.old.localhost" },
+	VJOURNAL_URL: { type: "text", value: opt("--vjournal-url", "https://journal.crowder.cloud/") },
+	TIME_ZONE: { type: "text", value: opt("--time-zone", "UTC") },
+	ADMIN_EMAILS: { type: "text", value: opt("--admin-emails", "owner@example.test") },
+	ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
+	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com" },
+	SENTRY_BROWSER_DSN: { type: "text", value: "" },
+	FIXED_UPSTREAM: { type: "text", value: fixedNow },
+};
+const mf = new Miniflare({
+	host: "127.0.0.1",
+	port,
+	resourcePersistencePath: state,
+	workers: [{ config: { name: "vtodo-blood", compatibilityDate: "2026-12-22", env, exports: { Data: { type: "durable-object", storage: "sqlite" } }, manifest: manifest() } }],
+});
+fs.mkdirSync(path.dirname(readyPath), { recursive: true });
+fs.writeFileSync(readyPath, "1");
+let stopping = false;
+async function stop() {
+	if (stopping) return;
+	stopping = true;
+	try { await mf.dispose(); } catch {}
+	process.exit(0);
+}
+process.on("SIGTERM", stop);
+process.on("SIGINT", stop);
+setInterval(() => {}, 1 << 30);
