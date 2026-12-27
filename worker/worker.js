@@ -201,7 +201,16 @@ export default {
 			headers.set("x-vtodo-real-method", "OPTIONS");
 		}
 		const internal = new Request(request.url, { method: appMethod, headers, body: ["GET", "HEAD"].includes(appMethod) ? undefined : request.body, redirect: "manual" });
-		const response = await app.fetch(internal, env, ctx);
+		let response;
+		try {
+			response = await app.fetch(internal, env, ctx);
+		} catch (err) {
+			// Storage/object trouble is an error (503), never a 500 or a sign-in redirect.
+			const headers = new Headers({ "content-type": "text/plain; charset=utf-8", "retry-after": "30", "cache-control": "no-store" });
+			secHeaders(headers, url, env, true);
+			if (benchWant) headers.set("x-bench-worker-ms", String(Date.now() - benchStart));
+			return new Response("Service temporarily unavailable\n", { status: 503, headers });
+		}
 		const { out, tasks } = cleanHeaders(response);
 		for (const task of tasks) {
 			if (task === "mail") ctx.waitUntil(Promise.resolve().catch(() => {}));
