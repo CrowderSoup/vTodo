@@ -216,8 +216,11 @@ function collectDiffs(a, b, p, out) {
 	if (JSON.stringify(ka) !== JSON.stringify(kb)) {
 		out.push({ path: p + ".keys", django: ka, worker: kb });
 	}
-	for (const k of ka) {
-		if (Object.prototype.hasOwnProperty.call(b, k)) collectDiffs(a[k], b[k], p ? `${p}.${k}` : k, out);
+	const allKeys = [...ka];
+	for (const k of kb) if (!allKeys.includes(k)) allKeys.push(k);
+	for (const k of allKeys) {
+		if (Object.prototype.hasOwnProperty.call(a, k) && Object.prototype.hasOwnProperty.call(b, k)) collectDiffs(a[k], b[k], p ? `${p}.${k}` : k, out);
+		else out.push({ path: p ? `${p}.${k}` : k, django: a[k], worker: b[k] });
 	}
 }
 
@@ -330,6 +333,7 @@ async function compare(g, label, spec, opts = {}) {
 	const wSpec = typeof spec === "function" ? spec("worker") : spec;
 	const [d, w] = await Promise.all([send(dBase, dSpec, "django"), send(wBase, wSpec, "worker")]);
 	g.cases++;
+	if (process.env.TRACE) log(`TRACE ${g.name} ${label}: django=${d.status} ${d.text.slice(0, 160)} | worker=${w.status} ${w.text.slice(0, 160)}`);
 	const diffs = [];
 	if (d.status !== w.status) diffs.push({ path: "status", django: d.status, worker: w.status });
 	if ((opts.checkContentType ?? true) && d.contentType !== w.contentType) diffs.push({ path: "content-type", django: d.contentType, worker: w.contentType });
@@ -403,7 +407,7 @@ async function runCreate() {
 	allow("create", "time without date*", "due_time without due_date is ignored", "port/BUGS.md #1");
 	const owner = makeAuth("owner", "api");
 	const shared = { "x-workspace-id": "14" };
-	const post = (body, extra = {}) => ({ method: "POST", path: "/api/v1/tasks/", auth: extra.auth ?? owner, headers: extra.headers ?? shared, body });
+	const post = (body, extra = {}) => ({ method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body });
 	await writeAndRead(g, "minimal", post({ title: "Create minimal" }), { list: true });
 	await writeAndRead(g, "full fields", post({
 		title: "Create full", notes: "note\r\nline", status: "in_progress",
@@ -494,7 +498,7 @@ async function runUpdate() {
 		const res = await compare(g, `make ${label}`, { method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared, body: { title: `Update ${label}`, ...body } });
 		return res.d?.json?.id ?? res.w?.json?.id;
 	};
-	const patch = (id, body, extra = {}) => ({ method: "PATCH", path: `/api/v1/tasks/${id}/`, auth: extra.auth ?? owner, headers: extra.headers ?? shared, body });
+	const patch = (id, body, extra = {}) => ({ method: "PATCH", path: `/api/v1/tasks/${id}/`, auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body });
 	const wpatch = async (label, id, body, extra = {}, opts = {}) => writeAndRead(g, label, patch(id, body, extra), opts);
 	const base = await mk("base");
 	await wpatch("title", base, { title: "Renamed task" }, {}, { list: true });
@@ -619,6 +623,59 @@ async function runUpdate() {
 	}
 }
 
+async function runDelete() {
+	const g = group("delete");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, extra = {}) => {
+		const res = await compare(g, `make ${label}`, { method: "POST", path: "/api/v1/tasks/", auth: extra.auth ?? owner, headers: extra.headers ?? shared, body: { title: `Delete ${label}` } });
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const del = (id, extra = {}) => ({ method: "DELETE", path: `/api/v1/tasks/${id}/`, auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared });
+
+	const one = await mk("one");
+	const res = await compare(g, "owner deletes", del(one));
+	await compare(g, "deleted read", { path: `/api/v1/tasks/${one}/`, auth: owner, headers: shared });
+	await compare(g, "deleted activity shared", { path: `/api/v1/tasks/${one}/activity/`, auth: owner, headers: shared });
+	await compare(g, "deleted activity default", { path: `/api/v1/tasks/${one}/activity/`, auth: owner });
+	await compare(g, "list after delete", { path: "/api/v1/tasks/", auth: owner, headers: shared });
+
+	const personal = await mk("personal", { headers: {} });
+	await compare(g, "delete personal", del(personal, { headers: {} }));
+	await compare(g, "personal deleted activity", { path: `/api/v1/tasks/${personal}/activity/`, auth: owner });
+	await compare(g, "personal deleted read", { path: `/api/v1/tasks/${personal}/`, auth: owner });
+
+	const memberT = await mk("member");
+	await compare(g, "member deletes", del(memberT, { auth: makeAuth("member", "api") }));
+	const agentT = await mk("agent");
+	await compare(g, "agent deletes", del(agentT, { auth: makeAuth("owner-agent", "api") }));
+	const sessT = await mk("session");
+	await compare(g, "session deletes", del(sessT, { auth: makeAuth("owner", "session") }));
+	const oauthT = await mk("oauth");
+	await compare(g, "oauth deletes", del(oauthT, { auth: makeAuth("owner", "oauth") }));
+	const devOauthT = await mk("device oauth");
+	await compare(g, "device oauth deletes", del(devOauthT, { auth: makeAuth("owner", "oauth_device") }));
+
+	const roles = await mk("roles");
+	await compare(g, "roles read shared", { path: `/api/v1/tasks/${roles}/`, auth: owner, headers: shared });
+	await compare(g, "roles read nonexistent workspace", { path: `/api/v1/tasks/${roles}/`, auth: owner, headers: { "x-workspace-id": "9999" } });
+	for (const [label, extra] of [
+		["viewer", { auth: makeAuth("viewer", "api") }],
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["expired oauth", { auth: makeAuth("owner", "oauth_expired") }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["no auth", { auth: undefined }],
+		["wrong workspace header", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace header", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace header", { headers: { "x-workspace-id": "abc" } }],
+	]) {
+		await compare(g, `delete ${label}`, del(roles, extra));
+	}
+	await compare(g, "roles still there", { path: `/api/v1/tasks/${roles}/`, auth: owner, headers: shared });
+	await compare(g, "delete missing", del(999999));
+	await compare(g, "delete non numeric", del("abc"));
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -728,6 +785,7 @@ async function main() {
 	if (want("reading")) await runReading();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
+	if (want("delete")) await runDelete();
 }
 
 let failed = false;
