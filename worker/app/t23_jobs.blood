@@ -135,6 +135,20 @@ pub fn t23_jobs_plan(o: artery.Durable, args_json: str) -> str needs { artery.St
     t00_ok([("now_ms", t00_jnum(mut_now)), ("jobs", t00_jarr(selected)), ("states", t00_jarr(states))])
 }
 
+fn t23_job_set_next(o: artery.Durable, job: str, next_ms: i64) needs { artery.Storage } fails { artery.BindingError } {
+    let raw = t23_job_state_json(o, job.clone())?
+    let .Some(prev) = t00_parse(raw) else { return }
+    let interval = t00_i64_arg(prev.clone(), "interval_ms", t23_job_interval(job.clone()))
+    let la = match t00_val_at(prev.clone(), "last_attempt_at") { .Some(.Str { value }) => value, _ => "" }
+    let ls = match t00_val_at(prev.clone(), "last_success_at") { .Some(.Str { value }) => value, _ => "" }
+    let lf = match t00_val_at(prev.clone(), "last_failure_at") { .Some(.Str { value }) => value, _ => "" }
+    let status = t00_i64_arg(prev.clone(), "last_status", 0)
+    let err = t00_str_arg(prev.clone(), "last_error", "")
+    let fails = t00_i64_arg(prev.clone(), "consecutive_failures", 0)
+    let result = t00_str_arg(prev, "last_result", "")
+    t23_job_put(o, job, interval, next_ms, la, ls, lf, status, err, fails, result)?
+}
+
 pub fn t23_job_claim(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let job = t00_str_arg(args.clone(), "job", "")
@@ -147,8 +161,9 @@ pub fn t23_job_claim(o: artery.Durable, args_json: str) -> str needs { artery.St
     if claim_until > mut_now {
         return t00_ok([("job", t00_jstr(job)), ("claimed", "false"), ("busy", "true"), ("claim_until_ms", t00_jnum(claim_until))])
     }
-    let lease_until = mut_now + 60000
+    let lease_until = mut_now + 480000
     o.put(t23_job_claim_key(job.clone()), "${lease_until}")?
+    t23_job_set_next(o, job.clone(), mut_now + t23_job_interval(job.clone()))?
     t00_ok([("job", t00_jstr(job)), ("claimed", "true"), ("busy", "false"), ("claim_until_ms", t00_jnum(lease_until)), ("state", t23_job_state_json(o, job)?)])
 }
 

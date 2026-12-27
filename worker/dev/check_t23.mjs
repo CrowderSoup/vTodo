@@ -141,7 +141,7 @@ try {
   ]);
 
   // ---- connect/callback: validation, failures, success, old-host redirect URIs ----
-  const cookie1 = { cookie: COOKIE("sess1"), "x-vtodo-now": String(NOW) };
+  const cookie1 = { cookie: COOKIE("sess1"), "x-vtodo-now": String(NOW), "x-vtodo-now-iso": "2027-01-15T08:00:00Z" };
   let r = await ctx.call("GET", "settings/calendar/", undefined, cookie1);
   ok(r.status === 200 && r.text.includes("Not connected") && r.text.includes("Connect Google Calendar"), "settings page not connected", r.text.slice(0, 300));
   r = await ctx.call("GET", "integrations/google-calendar/connect/", undefined, cookie1);
@@ -193,7 +193,7 @@ try {
   ok(decTok.json?.results?.[0] === "rt-123", "refresh token decrypts with existing key", decTok.text);
 
   // old host connect keeps old callback and same host callback works
-  const oldCookie = { cookie: COOKIE("sess1"), "x-vtodo-now": String(NOW) };
+  const oldCookie = { cookie: COOKIE("sess1"), "x-vtodo-now": String(NOW), "x-vtodo-now-iso": "2027-01-15T08:00:00Z" };
   r = await ctx.mf.dispatchFetch("https://vtodo.crowdersoup.com/integrations/google-calendar/connect/", { headers: oldCookie, redirect: "manual" });
   ok(r.status === 302, "old host connect answers without redirect");
   const oldUrl = new URL(r.headers.get("location"));
@@ -404,16 +404,20 @@ try {
   ok(pr.status === 200 && purgeJob.consecutive_failures === 0 && purgeJob.last_success_at > purgeSuccess && Date.parse(purgeJob.last_attempt_at) + 3600000 === purgeJob.next_run_ms, "purge recovers after success", purgeJob);
   ok(state.heartbeats.length === hbP + 1, "successful purge heartbeat only after success");
 
-  // ---- overlapping cron/alarm claims: only one runs ----
+  // ---- overlapping cron/alarm claims: lease outlasts a slow sync, claim moves next_run ----
   state.delayMs = 350;
   state.calls.length = 0;
-  const ovMs = NOW * 1000 + 500000;
-  const two = await Promise.all([sched({ action: "google", nowMs: ovMs }), sched({ action: "google", nowMs: ovMs })]);
+  const ovMs = NOW * 1000 + 700000;
+  const firstRun = sched({ action: "google", nowMs: ovMs });
+  await sleep(80);
+  const mid = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  const midJob = mid.jobs.find((j) => j.job === "google");
+  ok(midJob.next_run_ms === ovMs + 600000, "claim advances next_run_ms before finish", midJob);
+  const second = await sched({ action: "google", nowMs: ovMs + 61000 });
+  ok(second.status === 200 && (second.json.jobs?.[0]?.skipped === true || second.json.jobs?.[0]?.busy === true), "claim lease still held 61s later", second.text);
+  const first = await firstRun;
   state.delayMs = 0;
-  ok(two.every((x) => x.status === 200), "both overlapping ticks answer 200", two.map((x) => x.text));
-  const skipped = two.filter((x) => x.json.jobs?.[0]?.skipped === true || x.json.jobs?.[0]?.busy === true);
-  const ran = two.filter((x) => !x.json.jobs?.[0]?.skipped);
-  ok(skipped.length === 1 && ran.length === 1, "overlapping job claim lets one winner run", two.map((x) => x.text));
+  ok(first.status === 200 && !first.json.jobs?.[0]?.skipped && first.json.jobs?.[0]?.detail?.synced === 1, "first run wins and syncs", first.text);
   ok(callsTo("/oauth/token").length >= 1 && callsTo("/oauth/token").length <= 2, "overlap did not double-run Google calls", state.calls.map((c) => c.method + " " + c.url));
 
   // ---- SSE: auth, rights, reconnect replay, eviction-safe heartbeat ----
