@@ -16,7 +16,7 @@ compared, 0 differences**; `npm test` => **6 passed**. Proof starts at most one 
 time and disposes it in `finally`.
 
 - `app/t01_*` — the one SQLite Durable Object (`vtodo.Data`), 45-table schema, 84 explicit
-  indexes, no triggers/D1; protected repeatable load/verify, receipts, big-ID-safe SQL path.
+  indexes, no triggers/D1; protected repeatable load/verify, receipts (expire after 10 minutes), big-ID-safe SQL path.
 - `app/t02_*` — Worker-Intl time zones, pure-Blood AES-128-CBC/Fernet, PBKDF2/Django hashes,
   Django TimestampSigner/JSONSerializer, strict JSON. `move/README.md` states the Intl-vs-table
   decision and differences found.

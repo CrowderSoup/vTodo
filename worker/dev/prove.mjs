@@ -523,6 +523,24 @@ async function runFix4() {
 	console.log(`PASS Fix 4 finish checks schema completeness and foreign_key_check (${checks} checks so far)`);
 }
 
+async function runReceiptTtl() {
+	const ctx = await start();
+	try {
+		const iso = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString();
+		const old = await ctx.call("POST", "_load/test/receipt", { id: "ttl-old", email: "ttl-old@example.com", joined_at: iso(0), now: iso(11) });
+		ok(old.json && old.json.ok === true && old.json.replayed === false, "receipt ttl old inserted");
+		const fresh = await ctx.call("POST", "_load/test/receipt", { id: "ttl-new", email: "ttl-new@example.com", joined_at: iso(0), now: iso(9) });
+		ok(fresh.json && fresh.json.ok === true && fresh.json.replayed === false, "receipt ttl fresh inserted");
+		const clean = await ctx.call("POST", "_load/test/cleanup", {});
+		ok(clean.json && clean.json.ok === true && clean.json.id === 1, `receipt ttl cleanup removed only >10min: ${JSON.stringify(clean.json ?? clean.text)}`);
+		const counts = (await ctx.call("GET", "_load/schema")).json;
+		ok(counts.receipts === 1, `receipt ttl fresh kept (${counts.receipts})`);
+		const replayOld = await ctx.call("POST", "_load/test/receipt", { id: "ttl-old", email: "ttl-old2@example.com", joined_at: iso(0), now: iso(0) });
+		ok(replayOld.json && replayOld.json.ok === true && replayOld.json.replayed === false, "pruned receipt can run again as new");
+	} finally { await ctx.mf.dispose(); }
+	console.log(`PASS Receipts expire after ten minutes (${checks} checks so far)`);
+}
+
 async function runFix8() {
 	const routes = [
 		["POST", "_load/begin", { run: "x", manifest_hash: "h" }],
@@ -583,6 +601,7 @@ async function main() {
 		await runFix2();
 		await runFix4();
 		await runFix8();
+		await runReceiptTtl();
 		if (differences.length > 0) { failed = true; process.exitCode = 1; }
 	} finally {
 		fs.rmSync(work, { recursive: true, force: true });

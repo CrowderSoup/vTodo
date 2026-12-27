@@ -35,7 +35,7 @@ each other; self-referencing rows are ordered parent-first at export.
 
 Request receipts (RULES Storage): new writes store `(id, answer)` in `request_receipts` in the
 same transaction as their writes; same ID returns the stored answer, cleanup removes receipts older
-than a day. T00 has `t00_new_request_id()` (32 hex = 128 random bits) and the proof simulates a
+than ten minutes. T00 has `t00_new_request_id()` (32 hex = 128 random bits) and the proof simulates a
 response lost after commit and retries the same ID.
 
 ## T02 decisions
