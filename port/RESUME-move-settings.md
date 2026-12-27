@@ -65,3 +65,67 @@ exact names. Work dirs under `/tmp/opencode/vtodo-*` are disposable.
 
 For a full screenshot run on this laptop, run one test program at a time and stop
 before the hard stop; the fixture scripts clean their own containers in `finally`.
+
+---
+
+# Latest work — 2026-12-27 09:13 (review follow-ups; supersedes old "remaining" list)
+
+All work is committed locally on `blood`; nothing pushed/deployed. Hard stop 09:25.
+
+## Done since `138b445`
+
+- **Point 1** `08d43a1`: `t21_tags_to_fields` writes Django-identical
+  `tasks_taskactivity` rows (field rows then tags row, 255-char truncation).
+  `python3 dev/check_t21.py` PASS (557 responses, 10 sessions, 10x45 tables).
+- **Point 2** `d8328e7`: synchronous mail timeout compared with Django
+  (waitlist 400, invite rollback/delete). `python3 dev/check_t22.py` PASS
+  (194 responses, 12 sessions, 10x45 tables).
+- **Point 3** `5116378`: real web Antigen sign-in against local fake OIDC
+  (discovery/JWKS/authorize PKCE/token/userinfo) vs Django admission rules across
+  open/private/invite_only, pending/expired/accepted invites, waitlist-only,
+  existing/repeat/conflicting accounts, unverified email; also rejects unverified
+  new sign-ins. `python3 dev/check_t05_admission.py` PASS (75 checks, 45 tables).
+- **Point 4** `4429a0c`: deterministic API tokens for all roles and safe DOM sort;
+  full screenshot sweep 186 pairs ran (1 transient ~2/255 board delta, rerun PASS).
+- **S1** `29bfe13`: public OAuth clients with Django-style random hashed secrets
+  work without a secret; fixtures use real hashed secrets. OAuth token/introspect/
+  revoke comparisons PASS (115).
+- **S3** `073de91`: API session writes require `t19_csrf_check`; missing CSRF
+  refused with Django JSON detail. `ONLY=accounts` compare PASS (70).
+- **T4** `71168e9`: job claim lease 480s and `next_run_ms` advanced at claim; test
+  updated to check claim advances schedule and lease survives 61s. Old-metadata
+  first sync resends updates once by design/existing T23 test (not duplicate events).
+- **S7** `33c36f5`: Android Antigen endpoint requires a nonce; fake-Antigen test
+  has valid signed token without nonce refused 401.
+- **S?** `34899c2`: malformed Google ID token rejected 401 before indexed split.
+- **T9 (t09 part)** `cc1ffa7`: custom-field history `user_id` is task owner,
+  old/new truncated 255 chars + ellipsis, stored reasons capped 500 chars.
+- **T6** `250ee5b`: fold orders tasks by `order, created_at` and validates tags
+  before creating/writing.
+- **T12** `2a0ce8c`: recurrence copies filtered field values without field_reasons.
+- **T8** `2789f66`: SSE reconnect replay goes only to the connecting stream tag,
+  not every tab; moves, reorder, dependencies, claims, attachments and imports emit
+  live events. (SDK/Worker `sse.mjs` accepts extra socket tags; replay accepts
+  `reply_tag`.)
+
+## Open / not fully proven (report honestly)
+
+1. **T7 MED** API/MCP write receipts (HARD-PARTS §1.1) — not started; open.
+2. **T5 MED** slow loops (bulk move web/t11, ical import, reorder) — not started; open.
+3. `worker/dev/check_t23.mjs` currently fails at its first settings-page session
+   check on this tree before reaching the T4/T8 checks, so T4/T8 were built and
+   code-reviewed but their modified T23 script did not run end-to-end. Fix that
+   stale session/now fixture before relying on it.
+4. T6/T9/T12/T8/S? fixes have no dedicated new comparison test committed; they
+   build and `node dev/prove.mjs` passed (675 checks) but need focused regression
+   tests. S1 only OAuth route subset was compared; rerun full `npm run prove`
+   before cutover. S3 accounts compare passed.
+5. Full `check_pages.py` screenshot sweep completed before review edits; rerun on
+   final tree before cutover (do not start long runs near shutdown).
+6. `check_t21.py`/`check_t22.py`/`check_t05_admission.py` passed after their
+   changes; no long suites started after 09:12.
+
+## Cleanup / handoff
+
+Only local commits; own `/tmp/opencode` scratch removed; no own containers or
+background processes left. Screenshot sweep skipped today per owner instruction.

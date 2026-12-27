@@ -115,3 +115,16 @@ and `dev/check_closed.mjs` 1527 checks):
   - 452 rows: export 0.572s, load 0.091s, verify 0.659s, open 0.670s (max 17.2 ms)
   - 2k tasks / 8427 rows: 0.713s / 0.289s / 0.928s / 0.996s (max 16.2 ms)
   - 20k tasks / 80427 rows: 1.719s / 2.197s / 3.059s / 2.976s (max 16.9 ms)
+
+## Review follow-up additions (2026-12-27 09:13)
+
+Additional allowed differences/notes from the independent review fixes:
+
+- Antigen web sign-up creates `auth_account_links` rows only in Worker (the 45-table
+  compare checks expected links separately; Django's 43 tables plus empty new tables
+  are compared semantically).
+- SSE reconnect replay is delivered only to the connecting stream (unique socket tag);
+  other tabs still receive live events normally.
+- All other earlier allowed differences remain as listed above (BUGS #6 name length,
+  T13 local-timezone iCal DUE/DTSTART, random token/id/session normalization, session
+  storage representation, old-host waitlist CSRF 403, test-helper gate exemption).
