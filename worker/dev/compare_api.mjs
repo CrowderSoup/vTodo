@@ -373,7 +373,6 @@ function allow(groupName, label, reason, reasonRef) {
 }
 const notBuilt = [
 	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
-	"GET/POST /api/v1/workspaces/, /projects/, /statuses/, /fields/, /assignees/ catalogs (T15)",
 	"GET /api/v1/ and /api/v1/ (DRF root), format suffixes .json/.api, /api/schema/, /api/docs/, /api/redoc/ (T15)",
 	"web board/list/my-work/calendar/settings/workspaces/projects/admin-panel pages and HTMX partials (T19-T22)",
 	"waitlist, landing, assetlinks, static files (T03/T22; separate dev/check_t03.mjs covers T03)",
@@ -1202,6 +1201,233 @@ async function runComments() {
 	const cOauthRow = (list4.d?.json ?? []).find((c) => c.body === "delete me oauth");
 	if (cOauthRow) await compare(g, "owner oauth deletes own", { method: "DELETE", path: `/api/v1/comments/${cOauthRow.id}/`, auth: makeAuth("owner", "oauth"), headers: shared });
 	await readTask("final comments activity");
+}
+
+async function runCatalogs() {
+	const g = group("catalogs");
+	allow("catalogs", "status patch color *", "status PATCH validates colour as empty or #RRGGBB (400) instead of storing arbitrary strings", "port/BUGS.md #3");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const viewer = makeAuth("viewer", "api");
+	const shared = { "x-workspace-id": "14" };
+	// Workspaces catalog
+	const authSets = [
+		["owner api", owner, shared], ["member api", member, shared], ["viewer api", viewer, shared],
+		["outsider api", makeAuth("outsider", "api"), {}], ["agent api", makeAuth("owner-agent", "api"), {}],
+		["owner session", makeAuth("owner", "session"), {}], ["member session", makeAuth("member", "session"), shared],
+		["viewer session", makeAuth("viewer", "session"), shared], ["agent device", makeAuth("owner-agent", "device"), {}],
+		["owner oauth", makeAuth("owner", "oauth"), {}], ["device oauth", makeAuth("owner", "oauth_device"), {}],
+		["owner device token", makeAuth("owner", "device"), {}], ["no auth", undefined, {}],
+		["expired oauth", makeAuth("owner", "oauth_expired"), {}], ["wrong scope", makeAuth("owner", "oauth_wrong_scope"), {}],
+		["bad workspace", owner, { "x-workspace-id": "abc" }], ["missing workspace", owner, { "x-workspace-id": "9999" }],
+	];
+	for (const [label, auth, headers] of authSets) {
+		await compare(g, `workspaces ${label}`, { path: "/api/v1/workspaces/", auth, headers });
+	}
+	await compare(g, "workspaces act-as agent owner", { path: "/api/v1/workspaces/", auth: owner, headers: { "x-vtodo-act-as": "5" } });
+	await compare(g, "workspaces act-as agent session ignored", { path: "/api/v1/workspaces/", auth: makeAuth("owner", "session"), headers: { "x-vtodo-act-as": "5" } });
+	await compare(g, "workspaces act-as agent agent", { path: "/api/v1/workspaces/", auth: makeAuth("owner-agent", "api"), headers: { "x-vtodo-act-as": "5" } });
+	await compare(g, "workspaces act-as bad", { path: "/api/v1/workspaces/", auth: owner, headers: { "x-vtodo-act-as": "abc" } });
+	for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+		await compare(g, `workspaces ${m}`, { method: m, path: "/api/v1/workspaces/", auth: owner, body: { name: "Nope" } });
+	}
+	await compare(g, "workspaces detail root", { path: "/api/v1/workspaces/14/", auth: owner });
+	await compare(g, "workspaces no slash", { path: "/api/v1/workspaces", auth: owner });
+
+	// Projects list/read
+	for (const [label, auth, headers] of authSets) {
+		await compare(g, `projects list ${label}`, { path: "/api/v1/projects/", auth, headers });
+	}
+	for (const [label, params] of [
+		["archived 1", "?archived=1"], ["archived true", "?archived=true"], ["archived True wrong", "?archived=True"],
+		["archived yes", "?archived=yes"], ["archived 0", "?archived=0"], ["archived empty", "?archived="],
+		["archived repeated", "?archived=0&archived=1"],
+	]) await compare(g, `projects shared ${label}`, { path: `/api/v1/projects/${params}`, auth: owner, headers: shared });
+	for (const [label, auth, headers] of [
+		["member personal", member, {}], ["owner personal", owner, {}], ["viewer personal", viewer, {}],
+		["member shared", member, shared], ["viewer shared", viewer, shared], ["agent shared", makeAuth("owner-agent", "api"), shared],
+	]) await compare(g, `projects ${label}`, { path: "/api/v1/projects/", auth, headers });
+	for (const id of [30, 31, 32]) {
+		await compare(g, `project ${id} shared owner`, { path: `/api/v1/projects/${id}/`, auth: owner, headers: shared });
+		await compare(g, `project ${id} shared viewer`, { path: `/api/v1/projects/${id}/`, auth: viewer, headers: shared });
+	}
+	await compare(g, "project 32 wrong ws", { path: "/api/v1/projects/32/", auth: owner, headers: shared });
+	await compare(g, "project 30 personal", { path: "/api/v1/projects/30/", auth: owner });
+	await compare(g, "project missing", { path: "/api/v1/projects/999999/", auth: owner, headers: shared });
+	await compare(g, "project nonnumeric", { path: "/api/v1/projects/abc/", auth: owner, headers: shared });
+	for (const m of ["PUT"]) {
+		await compare(g, `project detail ${m}`, { method: m, path: "/api/v1/projects/30/", auth: owner, headers: shared, body: { name: "X" } });
+	}
+	await compare(g, "project root PATCH", { method: "PATCH", path: "/api/v1/projects/", auth: owner, headers: shared, body: {} });
+	await compare(g, "project root DELETE", { method: "DELETE", path: "/api/v1/projects/", auth: owner, headers: shared });
+
+	// Project create errors
+	const pbase = "/api/v1/projects/";
+	const pcreate = (label, body, extra = {}) => compare(g, label, {
+		method: "POST", path: pbase, auth: "auth" in extra ? extra.auth : owner,
+		headers: extra.headers ?? shared, body,
+	});
+	for (const [label, body, extra] of [
+		["missing name", {}],
+		["null name", { name: null }],
+		["blank name", { name: "   " }],
+		["long name", { name: "x".repeat(101) }],
+		["number name", { name: 123 }],
+		["list name", { name: ["a"] }],
+		["bool name", { name: true }],
+		["object name", { name: {} }],
+		["duplicate chores case", { name: " chores " }],
+		["duplicate unicode", { name: "CHORES" }],
+		["bad color neon", { name: "Neon", color: "neon" }],
+		["bad color number", { name: "Num", color: 3 }],
+		["bad color null", { name: "Null color", color: null }],
+		["color uppercase", { name: "Upper color", color: "TEAL" }],
+		["color empty", { name: "Empty color", color: "" }],
+		["viewer create", { name: "Viewer proj" }, { auth: viewer }],
+		["viewer session create", { name: "Viewer sess" }, { auth: makeAuth("viewer", "session") }],
+		["outsider create", { name: "Outsider proj" }, { auth: makeAuth("outsider", "api") }],
+		["no auth create", { name: "No auth" }, { auth: undefined }],
+		["expired create", { name: "Expired" }, { auth: makeAuth("owner", "oauth_expired") }],
+		["wrong scope create", { name: "Wrong scope" }, { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["bad ws create", { name: "Bad ws" }, { headers: { "x-workspace-id": "abc" } }],
+		["missing ws create", { name: "Missing ws" }, { headers: { "x-workspace-id": "9999" } }],
+		["other ws create", { name: "Chores" }, { headers: { "x-workspace-id": "10" } }],
+	]) await pcreate(`project create ${label}`, body, extra);
+	// valid create for owner/member/agent/session/oauth/device and unicode
+	await pcreate("project create valid", { name: "  API   Project  ", color: "rose" });
+	const createdProjRes = await pcreate("project create second", { name: "Équipe 🚀", color: "teal" });
+	const pid = createdProjRes.d?.json?.id ?? createdProjRes.w?.json?.id;
+	await pcreate("project create member", { name: "Member made" }, { auth: member });
+	await pcreate("project create agent", { name: "Agent made" }, { auth: makeAuth("owner-agent", "api") });
+	await pcreate("project create session", { name: "Session made" }, { auth: makeAuth("owner", "session") });
+	await pcreate("project create oauth", { name: "OAuth made" }, { auth: makeAuth("owner", "oauth") });
+	await pcreate("project create device oauth", { name: "Device OAuth made" }, { auth: makeAuth("owner", "oauth_device") });
+	await compare(g, "projects list after creates", { path: pbase, auth: owner, headers: shared });
+	await compare(g, "projects list archived after creates", { path: pbase + "?archived=1", auth: owner, headers: shared });
+	if (pid) {
+		// Project update
+		const pupdate = (label, body, extra = {}) => compare(g, label, {
+			method: "PATCH", path: `${pbase}${pid}/`, auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body,
+		});
+		await pupdate("project patch name", { name: "  Renamed   Project " });
+		await pupdate("project patch color", { color: "sky" });
+		await pupdate("project patch both", { name: "Renamed again", color: "sage" });
+		await pupdate("project patch ignore extra", { name: "Ignore extra", unknown: 1, open_tasks: 99, created_at: "2000-01-01T00:00:00Z" });
+		await pupdate("project patch blank name", { name: "   " });
+		await pupdate("project patch null name", { name: null });
+		await pupdate("project patch long name", { name: "y".repeat(101) });
+		await pupdate("project patch bad color", { color: "neon" });
+		await pupdate("project patch bad color upper", { color: "ROSE" });
+		await pupdate("project patch empty color", { color: "" });
+		await pupdate("project patch null color", { color: null });
+		await pupdate("project patch is_archived true", { is_archived: true });
+		await compare(g, "projects active after archive", { path: pbase, auth: owner, headers: shared });
+		await compare(g, "projects archived after archive", { path: pbase + "?archived=1", auth: owner, headers: shared });
+		await pupdate("project patch is_archived false", { is_archived: false });
+		await pupdate("project patch is_archived string", { is_archived: "true" });
+		await pupdate("project patch is_archived 1", { is_archived: 1 });
+		await pupdate("project patch is_archived 0", { is_archived: 0 });
+		await pupdate("project patch is_archived bad", { is_archived: "maybe" });
+		await pupdate("project patch duplicate chores", { name: "Chores" });
+		await pupdate("project patch duplicate unicode", { name: "équipe 🚀" });
+		for (const [label, extra] of [
+			["viewer", { auth: viewer }], ["viewer session", { auth: makeAuth("viewer", "session") }],
+			["member", { auth: member }], ["agent", { auth: makeAuth("owner-agent", "api") }],
+			["outsider", { auth: makeAuth("outsider", "api") }], ["no auth", { auth: undefined }],
+			["expired", { auth: makeAuth("owner", "oauth_expired") }],
+			["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+			["wrong ws", { headers: { "x-workspace-id": "10" } }],
+			["missing ws", { headers: { "x-workspace-id": "9999" } }],
+		]) await pupdate(`project patch ${label}`, { name: "Denied" }, extra);
+		await pupdate("project patch restore", { is_archived: false });
+		await compare(g, "project detail after patches", { path: `${pbase}${pid}/`, auth: owner, headers: shared });
+		await compare(g, "project patch missing", { method: "PATCH", path: "/api/v1/projects/999999/", auth: owner, headers: shared, body: { name: "X" } });
+	}
+	// restore conflict using seeded archived project 31 and a new active project with same name
+	const conflictProj = await pcreate("project create restore conflict", { name: "Old Project" });
+	await compare(g, "project restore conflict", { method: "PATCH", path: "/api/v1/projects/31/", auth: owner, headers: shared, body: { is_archived: false } });
+	// delete projects; delete with task moves to inbox
+	const delProj = await pcreate("project create for delete", { name: "To Delete" });
+	const dpid = delProj.d?.json?.id ?? delProj.w?.json?.id;
+	if (dpid) {
+		await compare(g, "project delete viewer", { method: "DELETE", path: `${pbase}${dpid}/`, auth: viewer, headers: shared });
+		await compare(g, "project delete outsider", { method: "DELETE", path: `${pbase}${dpid}/`, auth: makeAuth("outsider", "api"), headers: shared });
+		await compare(g, "project delete member", { method: "DELETE", path: `${pbase}${dpid}/`, auth: member, headers: shared });
+		await compare(g, "project delete missing", { method: "DELETE", path: "/api/v1/projects/999999/", auth: owner, headers: shared });
+	}
+	if (conflictProj.d?.json?.id) await compare(g, "cleanup conflict project", { method: "DELETE", path: `${pbase}${conflictProj.d.json.id}/`, auth: owner, headers: shared });
+	await compare(g, "projects list final", { path: pbase, auth: owner, headers: shared });
+
+	// Statuses
+	const sbase = "/api/v1/statuses/";
+	for (const [label, auth, headers] of authSets) {
+		await compare(g, `statuses list ${label}`, { path: sbase, auth, headers });
+	}
+	for (const slug of ["backlog", "todo", "in_progress", "done", "missing", "TODO"]) {
+		await compare(g, `status ${slug} owner`, { path: `${sbase}${slug}/`, auth: owner, headers: shared });
+		await compare(g, `status ${slug} viewer`, { path: `${sbase}${slug}/`, auth: viewer, headers: shared });
+	}
+	await compare(g, "status todo personal", { path: `${sbase}todo/`, auth: owner });
+	await compare(g, "status todo wrong ws", { path: `${sbase}todo/`, auth: owner, headers: { "x-workspace-id": "10" } });
+	await compare(g, "status todo missing ws", { path: `${sbase}todo/`, auth: owner, headers: { "x-workspace-id": "9999" } });
+	await compare(g, "statuses POST", { method: "POST", path: sbase, auth: owner, headers: shared, body: { name: "Blocked" } });
+	await compare(g, "statuses DELETE", { method: "DELETE", path: sbase, auth: owner, headers: shared });
+	await compare(g, "statuses PUT", { method: "PUT", path: `${sbase}todo/`, auth: owner, headers: shared, body: { color: "#111111" } });
+	await compare(g, "statuses DELETE detail", { method: "DELETE", path: `${sbase}todo/`, auth: owner, headers: shared });
+	await compare(g, "statuses DELETE detail member", { method: "DELETE", path: `${sbase}todo/`, auth: member, headers: shared });
+	await compare(g, "statuses POST detail", { method: "POST", path: `${sbase}todo/`, auth: owner, headers: shared });
+	const spatch = (label, slug, body, extra = {}) => compare(g, label, {
+		method: "PATCH", path: `${sbase}${slug}/`, auth: "auth" in extra ? extra.auth : owner,
+		headers: extra.headers ?? shared, body,
+	});
+	await spatch("status patch color valid", "todo", { color: "#ff0000" });
+	await spatch("status patch ignore read only", "todo", { name: "Next", is_done: true, order: 9, color: "#0a0B0c" });
+	await spatch("status patch color empty", "todo", { color: "" });
+	await spatch("status patch color white", "in_progress", { color: "#FFFFFF" });
+	await spatch("status patch color lower long", "in_progress", { color: "#abcdef" });
+	await spatch("status patch color red", "todo", { color: "red" });
+	await spatch("status patch color missing hash", "todo", { color: "112233" });
+	await spatch("status patch color short", "todo", { color: "#123" });
+	await spatch("status patch color 8", "todo", { color: "#12345678" });
+	await spatch("status patch color too long", "todo", { color: "x".repeat(80) });
+	await spatch("status patch color null", "todo", { color: null });
+	await spatch("status patch color number", "todo", { color: 123 });
+	await spatch("status patch member", "todo", { color: "#111111" }, { auth: member });
+	await spatch("status patch viewer", "todo", { color: "#111111" }, { auth: viewer });
+	await spatch("status patch viewer session", "todo", { color: "#111111" }, { auth: makeAuth("viewer", "session") });
+	await spatch("status patch agent", "todo", { color: "#111111" }, { auth: makeAuth("owner-agent", "api") });
+	await spatch("status patch outsider", "todo", { color: "#111111" }, { auth: makeAuth("outsider", "api") });
+	await spatch("status patch no auth", "todo", { color: "#111111" }, { auth: undefined });
+	await spatch("status patch expired", "todo", { color: "#111111" }, { auth: makeAuth("owner", "oauth_expired") });
+	await spatch("status patch wrong scope", "todo", { color: "#111111" }, { auth: makeAuth("owner", "oauth_wrong_scope") });
+	await spatch("status patch bad ws", "todo", { color: "#111111" }, { headers: { "x-workspace-id": "abc" } });
+	await spatch("status patch missing slug", "nope", { color: "#111111" });
+	await spatch("status patch owner session", "todo", { color: "#00ff00" }, { auth: makeAuth("owner", "session") });
+	await spatch("status patch owner oauth", "todo", { color: "#0000ff" }, { auth: makeAuth("owner", "oauth") });
+	await spatch("status patch reset color", "todo", { color: "" });
+	await compare(g, "statuses list after patches", { path: sbase, auth: owner, headers: shared });
+
+	// Fields and assignees catalogs
+	for (const [label, auth, headers] of authSets) {
+		await compare(g, `fields ${label}`, { path: "/api/v1/fields/", auth, headers });
+		await compare(g, `assignees ${label}`, { path: "/api/v1/assignees/", auth, headers });
+	}
+	for (const [label, auth, headers] of [
+		["owner personal", owner, {}], ["member personal", member, {}], ["viewer personal", viewer, {}],
+		["member shared", member, shared], ["viewer shared", viewer, shared], ["agent shared", makeAuth("owner-agent", "api"), shared],
+		["owner session shared", makeAuth("owner", "session"), shared], ["owner oauth shared", makeAuth("owner", "oauth"), shared],
+	]) {
+		await compare(g, `fields ${label}`, { path: "/api/v1/fields/", auth, headers });
+		await compare(g, `assignees ${label}`, { path: "/api/v1/assignees/", auth, headers });
+	}
+	await compare(g, "fields POST", { method: "POST", path: "/api/v1/fields/", auth: owner, headers: shared, body: { name: "New", kind: "text" } });
+	await compare(g, "fields detail", { path: "/api/v1/fields/10/", auth: owner, headers: shared });
+	await compare(g, "assignees POST", { method: "POST", path: "/api/v1/assignees/", auth: owner, headers: shared, body: {} });
+	await compare(g, "assignees detail", { path: "/api/v1/assignees/1/", auth: owner, headers: shared });
+	await compare(g, "fields no slash", { path: "/api/v1/fields", auth: owner, headers: shared });
+	// cleanup created projects from ws14
+	if (pid) await compare(g, "cleanup created project", { method: "DELETE", path: `${pbase}${pid}/`, auth: owner, headers: shared });
 }
 
 async function runCreate() {
@@ -2900,6 +3126,7 @@ async function main() {
 	if (want("export")) await runExport();
 	if (want("import")) await runImport();
 	if (want("comments")) await runComments();
+	if (want("catalogs")) await runCatalogs();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
