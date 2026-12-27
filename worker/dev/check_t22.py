@@ -449,7 +449,7 @@ def normalize_row(table, row):
         if str(row.get("password", "")).startswith("!"):
             row["password"] = "<unusable>"
         u = str(row.get("username", ""))
-        if re.fullmatch(r"[0-9a-f]{16}", u) and row.get("kind") == "agent":
+        if re.fullmatch(r"[0-9a-f]{16}", u):
             row["username"] = "<random>"
     elif table == "authtoken_token":
         row["key"] = "<token>"

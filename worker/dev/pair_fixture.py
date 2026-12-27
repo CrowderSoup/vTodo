@@ -220,12 +220,16 @@ application = get_asgi_application()
 
 
 class Servers:
-    def __init__(self, *, work: Path, pg_name: str, pg_port: int, resend_url: str = "", resend_timeout_ms: int = 5000):
+    def __init__(self, *, work: Path, pg_name: str, pg_port: int, resend_url: str = "", resend_timeout_ms: int = 5000,
+                 antigen_issuer: str = "", antigen_client_id: str = "vtodo-test-client", antigen_client_secret: str = "vtodo-test-secret"):
         self.work = work
         self.pg_name = pg_name
         self.pg_port = pg_port
         self.resend_url = resend_url
         self.resend_timeout_ms = resend_timeout_ms
+        self.antigen_issuer = antigen_issuer
+        self.antigen_client_id = antigen_client_id
+        self.antigen_client_secret = antigen_client_secret
         self.django_port = free_port()
         self.worker_port = free_port()
         self.django_proc = None
@@ -276,6 +280,9 @@ class Servers:
             "--fixed-now", str(FIXED_MS), "--ready", str(ready),
             "--resend-fake-url", self.resend_url,
             "--resend-timeout-ms", str(self.resend_timeout_ms),
+            "--antigen-issuer", self.antigen_issuer,
+            "--antigen-client-id", self.antigen_client_id,
+            "--antigen-client-secret", self.antigen_client_secret,
         ]
         logf = open(self.work / "worker.log", "w")
         self.worker_proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
@@ -309,10 +316,11 @@ class Servers:
 
 
 class Pair:
-    def __init__(self, *, seed_extra_env=None, resend_url="", resend_timeout_ms=5000):
+    def __init__(self, *, seed_extra_env=None, resend_url="", resend_timeout_ms=5000, antigen_issuer=""):
         self.seed_extra_env = seed_extra_env or {}
         self.resend_url = resend_url
         self.resend_timeout_ms = resend_timeout_ms
+        self.antigen_issuer = antigen_issuer
         self.work = WORK
         self.pg_name = None
         self.pg_port = None
@@ -350,7 +358,7 @@ class Pair:
             time.sleep(0.25)
         else:
             raise RuntimeError("throwaway Postgres did not become ready")
-        servers = Servers(work=self.work, pg_name=pg_name, pg_port=pg_port, resend_url=self.resend_url, resend_timeout_ms=self.resend_timeout_ms)
+        servers = Servers(work=self.work, pg_name=pg_name, pg_port=pg_port, resend_url=self.resend_url, resend_timeout_ms=self.resend_timeout_ms, antigen_issuer=self.antigen_issuer)
         self.servers = servers
         db_env = os.environ.copy()
         db_env.update({
@@ -365,6 +373,7 @@ class Pair:
             "VTODO_API_URL": f"http://127.0.0.1:{servers.worker_port}",
             "RESEND_FAKE_URL": self.resend_url,
             "RESEND_TIMEOUT_SEC": str(self.resend_timeout_ms / 1000.0),
+            "DB_POOL": "False",
             **self.seed_extra_env,
         })
         self.db_env = db_env
