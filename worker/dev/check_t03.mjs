@@ -88,12 +88,12 @@ try {
 			eq(d.issuer, `${want}/o`, `issuer ${host}${p}`);
 			eq(d.authorization_endpoint, `${want}/o/authorize/`, `authorize ${host}${p}`);
 			eq(d.token_endpoint, `${want}/o/token/`, `token ${host}${p}`);
-			eq(d.device_authorization_endpoint, `${want}/o/device-authorization/`, `device ${host}${p}`);
+			ok(!("device_authorization_endpoint" in d), `no device metadata ${host}${p}`);
 			eq(d.registration_endpoint, `${want}/o/register/`, `register ${host}${p}`);
 			eq(d.revocation_endpoint, `${want}/o/revoke_token/`, `revoke ${host}${p}`);
 			eq(d.introspection_endpoint, `${want}/o/introspect/`, `introspect ${host}${p}`);
-			eq(d.userinfo_endpoint, `${want}/o/userinfo/`, `userinfo ${host}${p}`);
-			eq(d.jwks_uri, `${want}/o/jwks.json`, `jwks ${host}${p}`);
+			ok(!("userinfo_endpoint" in d), `no userinfo metadata ${host}${p}`);
+			ok(!("jwks_uri" in d), `no jwks metadata ${host}${p}`);
 			ok(Array.isArray(d.scopes_supported) && d.scopes_supported.includes("tasks"), `scopes ${host}${p}`);
 			eq(JSON.stringify(d.response_types_supported), '["code"]', `response types ${host}${p}`);
 			ok(d.grant_types_supported.includes("authorization_code") && d.grant_types_supported.includes("refresh_token") && d.grant_types_supported.includes("urn:ietf:params:oauth:grant-type:device_code"), `grants ${host}${p}`);

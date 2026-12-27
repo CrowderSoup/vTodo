@@ -208,7 +208,7 @@ try {
 	let me = await req(mf, `${base}/api/v1/me/`, { headers: { authorization: "Bearer " + dr.json.access_token } });
 	eq(me.status, 401, "family revocation persisted after error answer");
 	// revoke endpoint
-	const rv = await req(mf, `${base}/o/revoke_token/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ token: refs[0].json.access_token }) });
+	const rv = await req(mf, `${base}/o/revoke_token/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ token: refs[0].json.access_token, client_id: app.client_id }) });
 	eq(rv.status, 200, "revoke endpoint 200");
 	me = await req(mf, `${base}/api/v1/me/`, { headers: { authorization: "Bearer " + refs[0].json.access_token } });
 	eq(me.status, 401, "revoked access token refused");

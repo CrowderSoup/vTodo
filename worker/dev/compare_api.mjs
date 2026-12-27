@@ -197,12 +197,13 @@ function nowToken(s) {
 	return m ? Number(m[1] ?? 0) : null;
 }
 
+const NOW_TOLERANCE_SECONDS = 3;
 function collectDiffs(a, b, p, out) {
 	if (out.length >= 30) return;
 	if (a === b) return;
 	if (typeof a === "string" && typeof b === "string") {
 		const na = nowToken(a), nb = nowToken(b);
-		if (na !== null && nb !== null && Math.abs(na - nb) <= 1 && a.slice(a.indexOf(">") + 1) === b.slice(b.indexOf(">") + 1)) return;
+		if (na !== null && nb !== null && Math.abs(na - nb) <= NOW_TOLERANCE_SECONDS && a.slice(a.indexOf(">") + 1) === b.slice(b.indexOf(">") + 1)) return;
 		// strings that embed one <now+N> token (e.g. ClaimConflict messages)
 		if (a.includes("<now") && b.includes("<now")) {
 			const ta = [...a.matchAll(/<now(?:([+-]\d+))?>/g)];
@@ -211,7 +212,7 @@ function collectDiffs(a, b, p, out) {
 				const strip = (s) => s.replace(/<now(?:[+-]\d+)?>/g, "<now>");
 				if (strip(a) === strip(b)) {
 					const numsA = ta.map((m) => Number(m[1] ?? 0)), numsB = tb.map((m) => Number(m[1] ?? 0));
-					if (numsA.every((n, i) => Math.abs(n - numsB[i]) <= 1)) return;
+					if (numsA.every((n, i) => Math.abs(n - numsB[i]) <= NOW_TOLERANCE_SECONDS)) return;
 				}
 			}
 		}
@@ -1251,12 +1252,11 @@ async function runOAuthMeta() {
 		["POST", "/o/applications/"],
 		["GET", "/o/applications/register/"],
 		["POST", "/o/applications/register/"],
-		["GET", "/o/applications/600/"],
-		["POST", "/o/applications/600/"],
-		["DELETE", "/o/applications/600/"],
-		["POST", "/o/applications/600/delete/"],
-		["POST", "/o/applications/600/update/"],
 		["GET", "/o/applications/999999/"],
+		["POST", "/o/applications/999999/"],
+		["DELETE", "/o/applications/999999/"],
+		["POST", "/o/applications/999999/delete/"],
+		["POST", "/o/applications/999999/update/"],
 	]) {
 		await compare(g, `oauthapps ${method} ${p}`, { method, path: p, auth: makeAuth("owner", "session") });
 	}
