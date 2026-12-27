@@ -294,20 +294,24 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
     let viewer = t00_i64_arg(args.clone(), "viewer_id", 0)
     let mut_ws = t00_i64_arg(args.clone(), "workspace_id", 0)
     if viewer <= 0 { return t00_err("workspace_not_found") }
-    if mut_ws == 0 { mut_ws = t10_personal_ws(o, viewer)? }
+    let mut_queries: i64 = 0
+    if mut_ws == 0 { mut_ws = t10_personal_ws(o, viewer)?; mut_queries += 1 }
     if mut_ws == 0 { return t00_err("workspace_not_found") }
     if t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("workspace_not_found") }
+    mut_queries += 2
     let now = t00_str_arg(args.clone(), "now", "1970-01-01T00:00:00Z")
-    let pairs = t12_query_pairs(t00_str_arg(args, "query", ""))
-    let fields = t09_fields_of(o, mut_ws)?
-    let users = o.sql("SELECT id, display_name, username FROM users_user", [])?
-    let projects = o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ?", [t00_value(mut_ws)])?
-    let status_rows = o.sql("SELECT slug, is_done FROM tasks_taskstatus WHERE workspace_id = ?", [t00_value(mut_ws)])?
-    let dep_rows = o.sql("SELECT d.blocker_id AS blocker_id, d.blocked_id AS blocked_id, bt.title AS b_title, bt.status AS b_status, bt.completed_at AS b_completed_at, bt.is_archived AS b_archived, dt.title AS d_title, dt.status AS d_status, dt.completed_at AS d_completed_at, dt.is_archived AS d_archived FROM tasks_taskdependency d JOIN tasks_task bt ON bt.id = d.blocker_id JOIN tasks_task dt ON dt.id = d.blocked_id WHERE (bt.workspace_id = ? OR dt.workspace_id = ?) ORDER BY d.created_at, d.id", [t00_value(mut_ws), t00_value(mut_ws)])?
-    let solo_rows = o.sql("SELECT count(*) AS n FROM workspaces_membership WHERE workspace_id = ?", [t00_value(mut_ws)])?
+    let query_raw = t00_str_arg(args.clone(), "query", "")
+    let trace_queries = t00_value_bool(t00_at(args, "trace_queries")) ?? false
+    let pairs = t12_query_pairs(query_raw)
+    let fields = t09_fields_of(o, mut_ws)?; mut_queries += 1
+    let users = o.sql("SELECT id, display_name, username FROM users_user", [])?; mut_queries += 1
+    let projects = o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ?", [t00_value(mut_ws)])?; mut_queries += 1
+    let status_rows = o.sql("SELECT slug, is_done FROM tasks_taskstatus WHERE workspace_id = ?", [t00_value(mut_ws)])?; mut_queries += 1
+    let dep_rows = o.sql("SELECT d.blocker_id AS blocker_id, d.blocked_id AS blocked_id, bt.title AS b_title, bt.status AS b_status, bt.completed_at AS b_completed_at, bt.is_archived AS b_archived, dt.title AS d_title, dt.status AS d_status, dt.completed_at AS d_completed_at, dt.is_archived AS d_archived FROM tasks_taskdependency d JOIN tasks_task bt ON bt.id = d.blocker_id JOIN tasks_task dt ON dt.id = d.blocked_id WHERE (bt.workspace_id = ? OR dt.workspace_id = ?) ORDER BY d.created_at, d.id", [t00_value(mut_ws), t00_value(mut_ws)])?; mut_queries += 1
+    let solo_rows = o.sql("SELECT count(*) AS n FROM workspaces_membership WHERE workspace_id = ?", [t00_value(mut_ws)])?; mut_queries += 1
     let solo = solo_rows.len() > 0 && solo_rows[0].int("n") == 1
 
-    let mut_rows = o.sql("SELECT id, user_id, workspace_id, project_id, title, notes, status, previous_status, \"order\", due_date, due_time, duration_minutes, tags, field_values, field_reasons, ical_uid, is_archived, assignee_id, claimed_by_id, claim_expires_at, recurrence_days, recurrence_from, created_at, updated_at, completed_at FROM tasks_task WHERE workspace_id = ? ORDER BY \"order\", created_at, id", [t00_value(mut_ws)])?
+    let mut_rows = o.sql("SELECT id, user_id, workspace_id, project_id, title, notes, status, previous_status, \"order\", due_date, due_time, duration_minutes, tags, field_values, field_reasons, ical_uid, is_archived, assignee_id, claimed_by_id, claim_expires_at, recurrence_days, recurrence_from, created_at, updated_at, completed_at FROM tasks_task WHERE workspace_id = ? ORDER BY \"order\", created_at, id", [t00_value(mut_ws)])?; mut_queries += 1
 
     // project filter
     let proj_raw = (t12_q_get(pairs.clone(), "project") ?? "").trim()
@@ -352,6 +356,7 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
             return t12_fail("field_filter", "No field called ${tn}. This workspace's fields: ${ns}.")
         }
         let raw_json = std.json.Value.Str { value: raw_val }
+        if f.kind == "person" { mut_queries += 1 }
         let (parsed_json, perr) = t09_parse_value(o, mut_ws, f.clone(), raw_json.clone())?
         if perr.len() > 0 {
             return t12_fail("field_filter", t09_parse_err_msg(f, perr, raw_json))
@@ -421,6 +426,9 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
     let items: Vec<str> = []
     for row in kept {
         items.push(t12_task_json(row, viewer, now.clone(), fields.clone(), users.clone(), projects.clone(), dep_rows.clone(), solo))
+    }
+    if trace_queries {
+        return t00_jobj([("ok", "true"), ("queries", t00_jnum(mut_queries)), ("tasks", t00_jnum(items.len().to_i64()))])
     }
     t00_jarr(items)
 }

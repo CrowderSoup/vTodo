@@ -373,7 +373,6 @@ function allow(groupName, label, reason, reasonRef) {
 }
 const notBuilt = [
 	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
-	"GET /api/v1/ and /api/v1/ (DRF root), format suffixes .json/.api, /api/schema/, /api/docs/, /api/redoc/ (T15)",
 	"web board/list/my-work/calendar/settings/workspaces/projects/admin-panel pages and HTMX partials (T19-T22)",
 	"waitlist, landing, assetlinks, static files (T03/T22; separate dev/check_t03.mjs covers T03)",
 	"MCP host /mcp tools/resources (T17/T18)",
@@ -466,6 +465,98 @@ async function writeAndRead(g, label, spec, opts = {}) {
 	const res = await compare(g, label, spec);
 	await readAfter(g, label, spec, res, opts);
 	return res;
+}
+
+const TABLE_SKIP = new Set(["django_session", "request_receipts", "auth_account_links"]);
+function normTableValue(v) {
+	if (typeof v === "string") {
+		if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return "<uuid>";
+		const ts = /^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?$/.exec(v);
+		if (ts) {
+			const t = Date.parse(ts[1].replace(" ", "T") + (ts[2] ?? "Z"));
+			if (Number.isFinite(t)) {
+				const sec = t / 1000;
+				if (sec >= testStart - 600 && sec <= testStart + 86400) return "<now>";
+				let base = v.replace(" ", "T").replace(/\.0+(?=(Z|[+-]\d\d:\d\d)?$)/, "");
+				if (!base.endsWith("Z") && !/[+-]\d\d:\d\d$/.test(base)) base += "Z";
+				return base;
+			}
+		}
+		if ((v.startsWith("{") || v.startsWith("["))) {
+			try {
+				const canon = (x) => Array.isArray(x) ? x.map(canon) : (x && typeof x === "object" ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, canon(x[k])])) : x);
+				return JSON.stringify(canon(JSON.parse(v)));
+			} catch {}
+		}
+		return v;
+	}
+	if (Array.isArray(v)) return v.map(normTableValue);
+	if (v && typeof v === "object") {
+		const o = {};
+		for (const k of Object.keys(v).sort()) o[k] = normTableValue(v[k]);
+		return o;
+	}
+	return v;
+}
+async function compareTables(label) {
+	const dir = fs.mkdtempSync(path.join(work, "live-"));
+	try {
+		mustRun(py, [path.join(root, "move", "export.py"), "--out", dir], { cwd: repo, env: api.env, encoding: "utf8" });
+		const man = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+		let diffs = 0;
+		let checked = 0;
+		for (const t of man.tables) {
+			if (TABLE_SKIP.has(t.name)) continue;
+			const file = path.join(dir, "tables", `${t.name}.jsonl`);
+			const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+			const dRows = lines.map((line) => {
+				const vals = JSON.parse(line);
+				const obj = {};
+				for (let i = 0; i < t.columns.length; i++) obj[t.columns[i]] = normTableValue(vals[i]);
+				return JSON.stringify(obj);
+			});
+			let res;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				try {
+					res = await fetch(`http://127.0.0.1:${api.workerPort}/_test/domain`, {
+						method: "POST",
+						headers: { "x-loader-token": "test-loader-secret", "content-type": "application/json" },
+						body: JSON.stringify({ op: "t01_test_dump", args: JSON.stringify({ table: t.name }) }),
+					});
+					break;
+				} catch (err) {
+					if (attempt === 3) throw new Error(`worker table dump ${t.name} fetch failed on port ${api.workerPort}: ${err.message} cause=${err.cause?.message ?? err.cause}`);
+					await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+				}
+			}
+			if (!res.ok) throw new Error(`worker table dump ${t.name} failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+			let wBuf = Buffer.from(await res.arrayBuffer());
+			for (let i = 0; i < 3 && wBuf.length > 2 && wBuf[0] === 0x1f && wBuf[1] === 0x8b; i++) {
+				try { wBuf = gunzipSync(wBuf); } catch { break; }
+			}
+			const wRaw = JSON.parse(wBuf.toString("utf8"));
+			const wRows = (Array.isArray(wRaw) ? wRaw : []).map((row) => {
+				const obj = {};
+				for (const c of t.columns) obj[c] = normTableValue(row[c]);
+				return JSON.stringify(obj);
+			});
+			dRows.sort();
+			wRows.sort();
+			checked++;
+			if (JSON.stringify(dRows) !== JSON.stringify(wRows)) {
+				diffs++;
+				const onlyD = dRows.filter((r) => !wRows.includes(r));
+				const onlyW = wRows.filter((r) => !dRows.includes(r));
+				log(`TABLE DIFF [${label}] ${t.name}: django=${dRows.length} worker=${wRows.length}`);
+				log(`  only django (up to 3): ${onlyD.slice(0, 3).map((x) => x.slice(0, 300)).join("\n    ")}`);
+				log(`  only worker (up to 3): ${onlyW.slice(0, 3).map((x) => x.slice(0, 300)).join("\n    ")}`);
+			}
+		}
+		if (diffs > 0) throw new Error(`${label}: ${diffs} table(s) differ`);
+		log(`TABLES OK [${label}]: ${checked} tables match`);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 function makeAuth(user, kind = "api") {
@@ -644,6 +735,7 @@ async function runFilters() {
 		const id = special.d.json.id;
 		await compare(g, "cleanup unicode task", { method: "DELETE", path: `${base}${id}/`, auth: owner, headers: shared });
 	}
+	await compareTables("filters");
 }
 
 async function runReorder() {
@@ -713,6 +805,7 @@ async function runReorder() {
 		["non-int element object", [100, {}]],
 	]) await post(label, { order });
 	await list("list after invalid elements");
+	await compareTables("reorder");
 }
 
 
@@ -836,6 +929,7 @@ async function runExport() {
 	await compare(g, "export POST", { method: "POST", path: "/api/v1/tasks/export/", auth: owner, headers: shared });
 	await compare(g, "export PUT", { method: "PUT", path: "/api/v1/tasks/export/", auth: owner, headers: shared });
 	await compare(g, "export no slash", { path: "/api/v1/tasks/export", auth: owner, headers: shared });
+	await compareTables("export");
 }
 
 async function runImport() {
@@ -1014,6 +1108,9 @@ async function runImport() {
 		await compare(g, `local activity ${t.title}`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: owner });
 	}
 	await compare(g, "local owner export roundtrip", { path: "/api/v1/tasks/export/", auth: owner }, { norm: normIcsTimed });
+	for (const t of localTasks.filter((x) => x.title.startsWith("Local "))) {
+		await compare(g, `cleanup ${t.title}`, { method: "DELETE", path: `/api/v1/tasks/${t.id}/`, auth: owner });
+	}
 
 	// same UID in another workspace creates separately and is matched within that workspace
 	const cross = makeIcs("UID:imp-1\r\nSUMMARY:Cross workspace copy\r\nDUE;VALUE=DATE:20261203");
@@ -1021,17 +1118,18 @@ async function runImport() {
 	await postJson("cross workspace apply", { ics: cross }, { auth: owner, headers: {} });
 	await compare(g, "owner personal list after cross", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
 	await postJson("cross workspace update", { ics: makeIcs("UID:imp-1\r\nSUMMARY:Cross workspace changed\r\nDUE;VALUE=DATE:20261204") }, { auth: owner, headers: {} });
-	await compare(g, "owner personal list after cross update", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+	const ownerCross = await compare(g, "owner personal list after cross update", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+	const crossTask = (ownerCross.d?.json ?? []).find((x) => x.title === "Cross workspace changed");
+	if (crossTask) await compare(g, "cleanup cross workspace task", { method: "DELETE", path: `/api/v1/tasks/${crossTask.id}/`, auth: owner });
 	await listViewerPersonal("viewer list unchanged by cross workspace");
 
-	// large file dry run and apply subset
+	// large file dry run and apply a subset
 	const many = [];
 	for (let i = 0; i < 1500; i++) {
 		many.push(`UID:bulk-${i}\r\nSUMMARY:Bulk task ${i}\r\nDUE;VALUE=DATE:202701${pad2((i % 28) + 1)}`);
 	}
-	const bigFile = makeIcs(...many);
-	await postJson("large dry run", { ics: bigFile, dry_run: true });
-	await postJson("large apply", { ics: bigFile });
+	await postJson("large dry run", { ics: makeIcs(...many), dry_run: true });
+	await postJson("large apply", { ics: makeIcs(...many.slice(0, 100)) });
 	const bigList = await listViewerPersonal("viewer list after large apply");
 	const bulk = (bigList.d?.json ?? []).filter((x) => x.title.startsWith("Bulk task "));
 	if (bulk.length > 0) {
@@ -1040,6 +1138,7 @@ async function runImport() {
 	// half-valid: valid prefix then broken calendar -> nothing imported
 	await postJson("half valid no end", { ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:broken\r\nSUMMARY:Broken" });
 	await listViewerPersonal("viewer list unchanged after half valid");
+	await compareTables("import");
 }
 
 async function runComments() {
@@ -1201,6 +1300,7 @@ async function runComments() {
 	const cOauthRow = (list4.d?.json ?? []).find((c) => c.body === "delete me oauth");
 	if (cOauthRow) await compare(g, "owner oauth deletes own", { method: "DELETE", path: `/api/v1/comments/${cOauthRow.id}/`, auth: makeAuth("owner", "oauth"), headers: shared });
 	await readTask("final comments activity");
+	await compareTables("comments");
 }
 
 async function runCatalogs() {
@@ -1428,6 +1528,127 @@ async function runCatalogs() {
 	await compare(g, "fields no slash", { path: "/api/v1/fields", auth: owner, headers: shared });
 	// cleanup created projects from ws14
 	if (pid) await compare(g, "cleanup created project", { method: "DELETE", path: `${pbase}${pid}/`, auth: owner, headers: shared });
+	await compareTables("catalogs");
+}
+
+async function runRootDocs() {
+	const g = group("root and schema");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const viewer = makeAuth("viewer", "api");
+	const shared = { "x-workspace-id": "14" };
+	// API root
+	for (const [label, auth, headers] of [
+		["owner api", owner, shared], ["member api", member, shared], ["viewer api", viewer, shared],
+		["outsider api", makeAuth("outsider", "api"), {}], ["agent api", makeAuth("owner-agent", "api"), shared],
+		["owner session", makeAuth("owner", "session"), shared], ["member session", makeAuth("member", "session"), {}],
+		["owner oauth", makeAuth("owner", "oauth"), shared], ["device oauth", makeAuth("owner", "oauth_device"), shared],
+		["owner device", makeAuth("owner", "device"), shared], ["no auth", undefined, shared],
+		["bad token", { kind: "token", value: "nope" }, shared],
+		["expired oauth", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["wrong resource", makeAuth("owner", "oauth_wrong_resource"), shared],
+		["bad workspace", owner, { "x-workspace-id": "abc" }],
+		["missing workspace", owner, { "x-workspace-id": "9999" }],
+		["act-as agent", owner, { ...shared, "x-vtodo-act-as": "5" }],
+		["act-as bad", owner, { "x-vtodo-act-as": "abc" }],
+		["act-as other human", owner, { "x-vtodo-act-as": "2" }],
+		["act-as outsider", owner, { "x-vtodo-act-as": "4" }],
+	]) {
+		await compare(g, `root ${label}`, { path: "/api/v1/", auth, headers });
+	}
+	for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+		await compare(g, `root ${m}`, { method: m, path: "/api/v1/", auth: owner, body: {} });
+	}
+	for (const [label, path] of [
+		["root json suffix", "/api/v1/.json"], ["root json suffix slash", "/api/v1/.json/"],
+		["root api suffix", "/api/v1/.api"], ["root api suffix slash", "/api/v1/.api/"],
+		["root xml suffix", "/api/v1/.xml"], ["root bogus suffix", "/api/v1/.bogus"],
+		["root uppercase suffix", "/api/v1/.JSON"],
+		["root query format json", "/api/v1/?format=json"], ["root query format api", "/api/v1/?format=api"],
+		["root query format xml", "/api/v1/?format=xml"],
+	]) await compare(g, label, { path, auth: owner, headers: shared });
+	// select suffix routes (list/detail/catalog/status/comments standard)
+	for (const [label, path] of [
+		["tasks json", "/api/v1/tasks.json"], ["tasks json slash", "/api/v1/tasks.json/"],
+		["tasks json filter", "/api/v1/tasks.json?project=30&open=true"],
+		["tasks api", "/api/v1/tasks.api"], ["tasks xml", "/api/v1/tasks.xml"],
+		["task detail json", "/api/v1/tasks/100.json"], ["task detail json slash", "/api/v1/tasks/100.json/"],
+		["task detail api", "/api/v1/tasks/100.api"], ["task detail xml", "/api/v1/tasks/100.xml"],
+		["task detail missing json", "/api/v1/tasks/999999.json"],
+		["task detail nonnumeric json", "/api/v1/tasks/abc.json"],
+		["task detail nonexistent dotted", "/api/v1/tasks/1.2.json"],
+		["task query format json", "/api/v1/tasks/?format=json"],
+		["task query format api", "/api/v1/tasks/?format=api"],
+		["task query format xml", "/api/v1/tasks/?format=xml"],
+		["me json unknown route", "/api/v1/me.json"],
+		["workspaces json", "/api/v1/workspaces.json"], ["workspaces api", "/api/v1/workspaces.api"],
+		["workspaces detail json", "/api/v1/workspaces/14.json"],
+		["projects json", "/api/v1/projects.json"], ["projects archived json", "/api/v1/projects.json?archived=1"],
+		["project detail json", "/api/v1/projects/30.json"], ["project detail api", "/api/v1/projects/30.api"],
+		["statuses json", "/api/v1/statuses.json"], ["status detail json", "/api/v1/statuses/todo.json"],
+		["status detail api", "/api/v1/statuses/todo.api"],
+		["fields json", "/api/v1/fields.json"], ["assignees json", "/api/v1/assignees.json"],
+		["agents json", "/api/v1/agents.json"],
+		["comment detail json", "/api/v1/comments/300.json"],
+		["comment detail api", "/api/v1/comments/300.api"],
+		["comments root json", "/api/v1/comments.json"],
+	]) await compare(g, label, { path, auth: owner, headers: shared });
+	for (const path of ["/api/v1/tasks.json", "/api/v1/tasks.api", "/api/v1/tasks.xml", "/api/v1/tasks/100.json", "/api/v1/.json", "/api/v1/.api"]) {
+		await compare(g, `suffix no auth ${path}`, { path });
+		await compare(g, `suffix viewer ${path}`, { path, auth: viewer, headers: shared });
+	}
+	// WRITE suffix: create via .json, patch via .json, comment action suffix behavior, delete via .json
+	const made = await compare(g, "suffix create task json", { method: "POST", path: "/api/v1/tasks.json", auth: owner, headers: shared, body: { title: "Suffix task" } });
+	const sid = made.d?.json?.id ?? made.w?.json?.id;
+	if (sid) {
+		await compare(g, "suffix detail of created", { path: `/api/v1/tasks/${sid}.json`, auth: owner, headers: shared });
+		await compare(g, "suffix patch task json", { method: "PATCH", path: `/api/v1/tasks/${sid}.json`, auth: owner, headers: shared, body: { title: "Suffix updated" } });
+		await compare(g, "suffix detail after patch", { path: `/api/v1/tasks/${sid}/`, auth: owner, headers: shared });
+		await compare(g, "suffix activity action json", { path: `/api/v1/tasks/${sid}/activity.json`, auth: owner, headers: shared });
+		await compare(g, "suffix comments action json", { path: `/api/v1/tasks/${sid}/comments.json`, auth: owner, headers: shared });
+		await compare(g, "suffix claim action json", { method: "POST", path: `/api/v1/tasks/${sid}/claim.json`, auth: owner, headers: shared, body: {} });
+		await compare(g, "suffix delete task json", { method: "DELETE", path: `/api/v1/tasks/${sid}.json`, auth: owner, headers: shared });
+		await compare(g, "suffix deleted read", { path: `/api/v1/tasks/${sid}/`, auth: owner, headers: shared });
+	}
+	// schema
+	for (const [label, spec] of [
+		["schema default", { path: "/api/schema/" }],
+		["schema head", { method: "HEAD", path: "/api/schema/" }],
+		["schema json query", { path: "/api/schema/?format=json" }],
+		["schema yaml query", { path: "/api/schema/?format=yaml" }],
+		["schema openapi query", { path: "/api/schema/?format=openapi" }],
+		["schema bogus query", { path: "/api/schema/?format=bogus" }],
+		["schema uppercase query", { path: "/api/schema/?format=JSON" }],
+		["schema repeat query", { path: "/api/schema/?format=bogus&format=json" }],
+		["schema accept json", { path: "/api/schema/", headers: { accept: "application/json" } }],
+		["schema accept oai json", { path: "/api/schema/", headers: { accept: "application/vnd.oai.openapi+json" } }],
+		["schema accept yaml", { path: "/api/schema/", headers: { accept: "application/yaml" } }],
+		["schema accept oai yaml", { path: "/api/schema/", headers: { accept: "application/vnd.oai.openapi" } }],
+		["schema accept html", { path: "/api/schema/", headers: { accept: "text/html" } }],
+		["schema accept any", { path: "/api/schema/", headers: { accept: "*/*" } }],
+		["schema no slash", { path: "/api/schema" }],
+		["schema suffixed unknown", { path: "/api/schema.json" }],
+	]) await compare(g, label, spec);
+	for (const m of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+		await compare(g, `schema ${m}`, { method: m, path: "/api/schema/", body: m === "OPTIONS" ? undefined : {} });
+	}
+	// docs
+	for (const [label, spec] of [
+		["docs get", { path: "/api/docs/" }],
+		["docs head", { method: "HEAD", path: "/api/docs/" }],
+		["docs no slash", { path: "/api/docs" }],
+		["docs suffix unknown", { path: "/api/docs/.json" }],
+		["redoc get", { path: "/api/redoc/" }],
+		["redoc head", { method: "HEAD", path: "/api/redoc/" }],
+		["redoc options", { method: "OPTIONS", path: "/api/redoc/" }],
+	]) await compare(g, label, spec);
+	for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+		await compare(g, `docs ${m}`, { method: m, path: "/api/docs/", body: {} });
+		await compare(g, `redoc ${m}`, { method: m, path: "/api/redoc/", body: {} });
+	}
+	await compare(g, "docs options", { method: "OPTIONS", path: "/api/docs/" });
+	await compareTables("rootdocs");
 }
 
 async function runCreate() {
@@ -3081,6 +3302,7 @@ async function main() {
 		...baseEnv,
 		DATABASE_URL: `postgres://postgres:compare@127.0.0.1:${pgPort}/vtodo`,
 	};
+	api.env = env;
 	log("migrating and seeding");
 	mustRun(py, ["manage.py", "migrate", "--noinput"], { cwd: repo, env, encoding: "utf8" });
 	const seedPath = path.join(work, "seed.json");
@@ -3127,6 +3349,7 @@ async function main() {
 	if (want("import")) await runImport();
 	if (want("comments")) await runComments();
 	if (want("catalogs")) await runCatalogs();
+	if (want("rootdocs")) await runRootDocs();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();

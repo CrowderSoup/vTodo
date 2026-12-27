@@ -159,7 +159,12 @@ export default {
 		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
-		const internal = new Request(request.url, { method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body, redirect: "manual" });
+		let appMethod = request.method;
+		if (request.method === "OPTIONS") {
+			appMethod = "POST";
+			headers.set("x-vtodo-real-method", "OPTIONS");
+		}
+		const internal = new Request(request.url, { method: appMethod, headers, body: ["GET", "HEAD"].includes(appMethod) ? undefined : request.body, redirect: "manual" });
 		const response = await app.fetch(internal, env, ctx);
 		const { out, tasks } = cleanHeaders(response);
 		for (const task of tasks) {

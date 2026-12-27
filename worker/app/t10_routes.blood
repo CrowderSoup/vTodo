@@ -166,7 +166,9 @@ fn t10_dep_task_id(v: std.json.Value) -> i64 {
 }
 
 fn t10_allow_for(path: str) -> str {
-    let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
+    let (fp, _fmt) = t15_format_path(path.clone())
+    let norm = if fp.ends_with("/") && fp != "/" { fp[0..fp.len() - 1].clone() } else { fp.clone() }
+    if norm == "/api/v1" { return "GET, HEAD, OPTIONS".clone() }
     if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS".clone() }
     if norm == "/api/v1/workspaces" { return "GET, HEAD, OPTIONS".clone() }
     if norm == "/api/v1/projects" { return "GET, POST, HEAD, OPTIONS".clone() }
@@ -373,21 +375,66 @@ fn t10_parse_int_seg(s: str) -> i64 {
     try { std.num.parse_i64(s)? } catch { _ => -1 }
 }
 
+fn t15_task_action_suffix_500(rest: str, method: str) -> bool {
+    if rest.len() == 0 { return false }
+    if rest == "export" { return true }
+    if rest == "import" || rest == "reorder" || rest == "claim-next" || rest == "move-workspace" {
+        return method == "POST" || method == "HEAD"
+    }
+    let first = rest.find("/") ?? rest.len()
+    if first >= rest.len() { return false }
+    let action = rest[first + 1..rest.len()].clone()
+    if action == "move" || action == "claim" || action == "release" { return method == "POST" || method == "HEAD" }
+    if action == "activity" { return method == "GET" || method == "HEAD" }
+    if action == "comments" { return method == "GET" || method == "POST" || method == "HEAD" }
+    if action == "blocked-by" || action == "blocks" { return method == "GET" || method == "POST" || method == "HEAD" }
+    false
+}
+
 fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
-    let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
+    let (eff_path, path_fmt) = t15_format_path(path.clone());
+    let norm = if eff_path.ends_with("/") && eff_path != "/" { eff_path[0..eff_path.len() - 1].clone() } else { eff_path.clone() }
+    let is_root = norm == "/api/v1";
     let is_comments = norm == "/api/v1/comments" || norm.starts_with("/api/v1/comments/");
     let is_catalog = norm == "/api/v1/workspaces" || norm.starts_with("/api/v1/workspaces/")
         || norm == "/api/v1/projects" || norm.starts_with("/api/v1/projects/")
         || norm == "/api/v1/statuses" || norm.starts_with("/api/v1/statuses/")
         || norm == "/api/v1/fields" || norm.starts_with("/api/v1/fields/")
         || norm == "/api/v1/assignees" || norm.starts_with("/api/v1/assignees/");
-    if norm != "/api/v1/tasks" && !norm.starts_with("/api/v1/tasks/") && !is_comments && !is_catalog { return .None }
-    let raw_auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+    let is_tasks = norm == "/api/v1/tasks" || norm.starts_with("/api/v1/tasks/");
+    if !is_root && !is_tasks && !is_comments && !is_catalog { return .None }
+    if path_fmt.len() == 0 && eff_path.contains(".") { return .None }
+    let q_fmt = t15_query_format(artery.Request.query_string(req.clone()))
+    let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt.clone() }
+    if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
+        return .Some(t10_api_detail(404, "Not found."))
+    }
+    let raw_auth = t04_auth_call(req.clone(), origin.clone(), eff_path.clone(), "")?
     let .Some(auth) = t00_parse(raw_auth.clone()) else { return .Some(t04_auth_fail_default(req.clone(), raw_auth)) }
     if !(t00_value_bool(t00_at(auth.clone(), "ok")) ?? false) { return .Some(t04_auth_fail_default(req.clone(), raw_auth)) }
     if !t10_has_scope(auth.clone()) { return .Some(t10_api_detail(403, "You do not have permission to perform this action.")) }
     let (ws_ok, ws_hdr) = t10_ws_header(req.clone())
-    if !ws_ok && norm != "/api/v1/workspaces" { return .Some(t10_api_detail(404, "No such workspace.")) }
+    if !ws_ok && norm != "/api/v1/workspaces" && !is_root { return .Some(t10_api_detail(404, "No such workspace.")) }
+    if is_root {
+        if method != "GET" && method != "HEAD" { return .Some(t10_method_not_allowed(method.clone())) }
+        let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "".clone() }
+        let base = "${origin}/api/v1/"
+        let keys: Vec<(str, str)> = [
+            ("tasks", "tasks".clone()), ("statuses", "statuses".clone()), ("workspaces", "workspaces".clone()),
+            ("projects", "projects".clone()), ("agents", "agents".clone()), ("fields", "fields".clone()),
+            ("assignees", "assignees".clone()),
+        ]
+        let qs = artery.Request.query_string(req.clone())
+        let qtail = if qs.len() > 0 { "?${qs}" } else { "".clone() }
+        let pairs: Vec<(str, str)> = []
+        for k in 0..keys.len() {
+            let kv = keys[k].clone()
+            let base_url = if suffix.len() > 0 { "${base}${kv.1}${suffix}" } else { "${base}${kv.1}/" }
+            let url = "${base_url}${qtail}"
+            pairs.push((kv.0, t00_jstr(url)))
+        }
+        return .Some(t10_api_json(200, t00_jobj(pairs)))
+    }
     if is_catalog {
         return t15_handle_catalog(req.clone(), auth.clone(), ws_hdr, method.clone(), norm.clone())?
     }
@@ -398,6 +445,10 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         return t16_handle_comment_delete(req.clone(), auth.clone(), ws_hdr, method.clone(), cre)?
     }
     let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
+    if is_tasks && path_fmt.len() > 0 && t15_task_action_suffix_500(rest.clone(), method.clone()) {
+        let body = "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Server Error (500)</title>\n</head>\n<body>\n  <h1>Server Error (500)</h1><p></p>\n</body>\n</html>\n"
+        return .Some(artery.Response.html(500, artery.SafeHtml.trusted(body)))
+    }
     let obj = Data.named("vTodo")
     if rest.len() == 0 {
         if method == "GET" || method == "HEAD" {

@@ -252,7 +252,10 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
     }
 
     // Django APPEND_SLASH: GET/HEAD under /api/ without a trailing slash redirects.
-    if (method == "GET" || method == "HEAD") && path.starts_with("/api/") && !path.ends_with("/") {
+    let mut_last_slash: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { mut_last_slash = i } }
+    let last_seg = if mut_last_slash + 1 <= path.len() { path[mut_last_slash + 1..path.len()].clone() } else { "".clone() }
+    if (method == "GET" || method == "HEAD") && path.starts_with("/api/") && !path.ends_with("/") && !last_seg.contains(".") {
         let qs = artery.Request.query_string(req.clone())
         let loc: str = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
         let r = artery.Response.text(301, "")
@@ -318,8 +321,17 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
         t03_sec(mut r, url)
         return r
     }
+    if t15_handle_schema(req.clone(), path.clone(), method.clone())? is .Some(res) {
+        let r = res
+        t03_sec(mut r, url)
+        return r
+    }
     if t10_task_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
-        let r = t10_localize_response(req.clone(), origin.clone(), path.clone(), move res)?
+        let fmt1 = t15_format_path(path.clone()).1
+        let fmt2 = t15_query_format(artery.Request.query_string(req.clone()))
+        let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+        let loc_res = t10_localize_response(req.clone(), origin.clone(), path.clone(), move res)?
+        let r = if want_api { t15_browsable(req.clone(), move loc_res) } else { loc_res }
         let allow = t10_allow_for(path.clone())
         if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
         if r.status == 401 { r.headers.set("www-authenticate", "Token") }
@@ -337,9 +349,12 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
         return r
     }
     if t04_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
-        let r = res
+        let fmt1 = t15_format_path(path.clone()).1
+        let fmt2 = t15_query_format(artery.Request.query_string(req.clone()))
+        let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+        let r = if want_api { t15_browsable(req.clone(), res) } else { res }
         let allow = t04_allow_for(path.clone())
-        if allow.len() > 0 { r.headers.set("allow", allow) }
+        if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
         t03_sec(mut r, url)
         return r
     }
