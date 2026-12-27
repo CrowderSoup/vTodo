@@ -1658,6 +1658,46 @@ async function runOAuthToken() {
 	void pubAcc;
 }
 
+async function runOAuthIntrospect() {
+	const g = group("oauth introspect");
+	const opts = { norm: normOAuth };
+	const basic = `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}`;
+	const badBasic = `Basic ${Buffer.from("conf-app:wrong-secret").toString("base64")}`;
+	const unknownBasic = `Basic ${Buffer.from("nope:whatever").toString("base64")}`;
+	const introspect = (label, form, headers) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/introspect/", form: typeof form === "function" ? form(side) : form,
+		...(headers ? { headers } : {}),
+	}), opts);
+
+	await introspect("active owner", { token: "oauth-owner-active" }, { authorization: basic });
+	await introspect("active owner body auth", { token: "oauth-owner-active", client_id: "conf-app", client_secret: "compare-secret" });
+	await introspect("active member", { token: "oauth-member-active" }, { authorization: basic });
+	await introspect("active viewer", { token: "oauth-viewer-active" }, { authorization: basic });
+	await introspect("device token", { token: "oauth-device-owner" }, { authorization: basic });
+	await introspect("wrong scope token", { token: "oauth-wrong-scope" }, { authorization: basic });
+	await introspect("wrong resource token", { token: "oauth-wrong-resource" }, { authorization: basic });
+	await introspect("expired token", { token: "oauth-owner-expired" }, { authorization: basic });
+	await introspect("unknown token", { token: "nope-not-a-token" }, { authorization: basic });
+	await introspect("refresh token is not access", { token: "refresh-owner-active" }, { authorization: basic });
+	await introspect("missing token", {}, { authorization: basic });
+	await introspect("empty token", { token: "" }, { authorization: basic });
+	await introspect("token_type_hint", { token: "oauth-owner-active", token_type_hint: "access_token" }, { authorization: basic });
+	await introspect("public client no secret", { token: "oauth-owner-active", client_id: "public-app" });
+	await introspect("public client body secret", { token: "oauth-owner-active", client_id: "public-app", client_secret: "x" });
+	await introspect("conf client id only", { token: "oauth-owner-active", client_id: "conf-app" });
+	await introspect("bad secret", { token: "oauth-owner-active" }, { authorization: badBasic });
+	await introspect("unknown client", { token: "oauth-owner-active" }, { authorization: unknownBasic });
+	await introspect("no auth", { token: "oauth-owner-active" });
+	await introspect("missing token no auth", {});
+	await introspect("missing token bad secret", {}, { authorization: badBasic });
+	await compare(g, "GET active", { path: "/o/introspect/?token=oauth-owner-active", headers: { authorization: basic } }, opts);
+	await compare(g, "GET missing token", { path: "/o/introspect/", headers: { authorization: basic } }, opts);
+	await compare(g, "GET no auth", { path: "/o/introspect/?token=oauth-owner-active" }, opts);
+	await compare(g, "PUT no auth", { method: "PUT", path: "/o/introspect/", form: { token: "oauth-owner-active" } }, opts);
+	await compare(g, "PUT auth", { method: "PUT", path: "/o/introspect/", headers: { authorization: basic }, form: { token: "oauth-owner-active" } }, opts);
+	await compare(g, "POST query token ignored", { method: "POST", path: "/o/introspect/?token=oauth-owner-active", headers: { authorization: basic }, form: {} }, opts);
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1777,6 +1817,7 @@ async function main() {
 	if (want("oauthdcr")) await runOAuthDcr();
 	if (want("oauthauth")) await runOAuthAuthorize();
 	if (want("oauthtoken")) await runOAuthToken();
+	if (want("oauthintrospect")) await runOAuthIntrospect();
 }
 
 let failed = false;
