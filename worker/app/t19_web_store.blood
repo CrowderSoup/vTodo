@@ -41,6 +41,39 @@ pub fn t19_json_put(text: str, key: str, value_json: str) -> str {
     }
 }
 
+/// Set one board's filter config in the session's board_filter map, keeping every other
+/// board and every unknown key. Returns the session text unchanged when nothing differs.
+pub fn t19_session_board_config(session_text: str, board_id: i64, config_json: str) -> str {
+    let .Some(doc) = t00_parse(session_text.clone()) else { return session_text.clone() }
+    let is_obj = match doc.clone() { .Object { .. } => true, _ => false }
+    if !is_obj { return session_text.clone() }
+    let old_all = match t00_val_at(doc.clone(), "board_filter") {
+        .Some(v) => t02_json_encode_value(v, false),
+        .None => "".clone(),
+    }
+    let old_cfg = match t00_val_at(doc.clone(), "board_filter") {
+        .Some(bf) => match t00_val_at(bf, "${board_id}") {
+            .Some(cfg) => t02_json_encode_value(cfg, false),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    if old_cfg == config_json { return session_text.clone() }
+    if old_cfg.len() > 0 && config_json.len() > 0 {
+        let .Some(oa) = t00_parse(old_cfg.clone()) else { return session_text.clone() }
+        let .Some(ob) = t00_parse(config_json.clone()) else { return session_text.clone() }
+        if t19_json_same(oa, ob) { return session_text.clone() }
+    }
+    let new_all = if old_all.len() > 0 { t19_json_put(old_all.clone(), "${board_id}", config_json) } else { t19_json_put("{}".clone(), "${board_id}", config_json) }
+    t19_json_put(session_text, "board_filter", new_all)
+}
+
+/// Django TaskFilter.save_board_filter: compare the whole normalized filter config and write
+/// nothing when it is identical.
+pub fn t19_session_save_filter(session_text: str, board_id: i64, config_json: str) -> str {
+    t19_session_board_config(session_text, board_id, config_json)
+}
+
 fn t19_json_get_str(text: str, key: str) -> str {
     let .Some(doc) = t00_parse(text.clone()) else { return "" }
     t00_str_arg(doc, key, "")
@@ -229,7 +262,8 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     }
     let mut_filter_cfg = bf_raw.clone()
     if page == "list" && query.len() >= 0 {
-        // ?q= searches this workspace's list and is saved in the session filter.
+        // ?q= searches this workspace's list and is saved in this board's session filter.
+        // Other boards' filters and unknown keys stay untouched; identical config writes nothing.
         let pairs = t12_query_pairs(query.clone())
         let mut_has_q = false
         let mut_q = ""
@@ -237,10 +271,13 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
             if p.key == "q" { mut_has_q = true; mut_q = vsuite.trim(p.val.clone()) }
         }
         if mut_has_q {
-            mut_filter_cfg = t19_json_put(mut_filter_cfg, "q", t00_jstr(mut_q))
-            let new_bf = t19_json_put("{}".clone(), "${board_id}", mut_filter_cfg.clone())
-            mut_sess = t19_json_put(mut_sess, "board_filter", new_bf)
-            let _ = new_bf
+            let old_filter = t19_filter_from_text(mut_filter_cfg.clone())
+            let new_filter = t19_filter_with_q(old_filter, mut_q)
+            let new_cfg = t19_filter_to_config(new_filter)
+            // Django saves the whole normalized config, not just q; only when it differs.
+            let old_sess = mut_sess.clone()
+            mut_sess = t19_session_board_config(mut_sess, board_id, new_cfg.clone())
+            if mut_sess != old_sess { mut_filter_cfg = new_cfg }
         }
     }
     // Board/List call remember_view; set when changed.
