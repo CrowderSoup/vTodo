@@ -308,6 +308,13 @@ async function runDomain() {
 		const p2 = await dom("t08_create_project", { workspace_id: ws, name: "Cars", color: "", created_by_id: 1002, now });
 		ok(p2.ok === true && p2.color === "teal", "second project gets next least-used color");
 		ok((await dom("t08_create_project", { workspace_id: ws, name: "Bad", color: "red", created_by_id: 1002, now })).error === "bad_color", "bad project color refused");
+		// Unicode case folding like Postgres (SQLite lower/LIKE only fold ASCII)
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "Équipe", created_by_id: 1002, now })).ok === true, "create Équipe");
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "équipe", created_by_id: 1002, now })).error === "project_exists", "É/é project duplicate refused");
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "España", created_by_id: 1002, now })).ok === true, "create España");
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "ESPAÑA", created_by_id: 1002, now })).error === "project_exists", "Ñ/ñ project duplicate refused");
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "Straße", created_by_id: 1002, now })).ok === true, "create Straße");
+		ok((await dom("t08_create_project", { workspace_id: ws, name: "STRASSE", created_by_id: 1002, now })).error === "project_exists", "ß/SS project duplicate refused");
 		ok((await dom("t08_update_project", { project_id: p2.project_id, name: "Autos", color: "copper" })).ok === true, "update project name and color");
 		ok((await dom("t08_update_project", { project_id: p1.project_id, is_archived: true })).ok === true, "archive project");
 		const p3 = await dom("t08_create_project", { workspace_id: ws, name: "Chores", created_by_id: 1002, now });
