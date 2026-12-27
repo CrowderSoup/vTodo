@@ -23,7 +23,8 @@ export async function openSse(request, stub, opts = {}) {
 	const headers = new Headers();
 	headers.set("upgrade", "websocket");
 	headers.set("x-artery-name", encodeURIComponent(name));
-	headers.set("x-artery-tags", encodeURIComponent(channel));
+	const tags = [channel, ...(opts.tags ?? [])].filter(Boolean).map((t) => encodeURIComponent(t)).join(",");
+	headers.set("x-artery-tags", tags);
 	let ws;
 	{
 		let resp;

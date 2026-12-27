@@ -164,7 +164,7 @@ fn t14_comment_on_task(o: artery.Durable, task_id: i64, comment_id: i64) -> (boo
     (rows.len() > 0, true)
 }
 
-pub fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let user = t00_i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -201,12 +201,13 @@ pub fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str needs { a
     ])?
     let aid = t00_last_id(o)?
     let owner_id: i64 = if tr.is_null("user_id") { 0 } else { tr.int("user_id") }
-    t10_activity(o, task_id, task_id, owner_id, active, actor, source, "attached", "", "", original_name, now)?
+    t10_activity(o, task_id, task_id, owner_id, active, actor, source, "attached", "", "", original_name, now.clone())?
+    let _ = t23_live_emit(o, active, "attachment".clone(), "created".clone(), aid, now)?
     let .Some(row) = t14_attachment_row_by_id(o, aid)? else { return t00_err("attachment_not_found") }
     t00_ok([("attachment", t14_attachment_json(row, origin)), ("created", "true")])
 }
 
-pub fn t14_attachment_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t14_attachment_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let user = t00_i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -226,8 +227,9 @@ pub fn t14_attachment_delete(o: artery.Durable, args_json: str) -> str needs { a
     let task_id = row.int("task_id")
     let task_owner: i64 = if tr[0].is_null("user_id") { 0 } else { tr[0].int("user_id") }
     t10_activity(o, task_id, task_id, task_owner, active, user, source, "attachment_deleted", "", row.text("original_name"), "", now.clone())?
-    let _ = o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [t00_textv("file"), t00_textv(row.text("file_id")), t00_textv(""), t00_textv(now)])?
+    let _ = o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [t00_textv("file"), t00_textv(row.text("file_id")), t00_textv(""), t00_textv(now.clone())])?
     let _ = o.exec("DELETE FROM attachments_attachment WHERE id = ?", [t00_value(att_id)])?
+    let _ = t23_live_emit(o, active, "attachment".clone(), "deleted".clone(), att_id, now)?
     t00_ok([("deleted", "true")])
 }
 

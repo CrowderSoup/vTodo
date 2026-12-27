@@ -396,13 +396,14 @@ export default {
 			const maxRaw = test ? Number(url.searchParams.get("max_ms") || 0) : 0;
 			const heartbeatMs = hbRaw >= 50 ? Math.min(hbRaw, 60000) : 10000;
 			const maxMs = maxRaw >= 500 ? Math.min(maxRaw, 30 * 60 * 1000) : 30 * 60 * 1000;
+			const streamTag = `live:${crypto.randomUUID()}`;
 			const sse = await openSse(request, stub, {
 				channel: `user:${info.uid}`, name: "vTodo", sseEvent: "change",
-				heartbeatMs, maxMs, retryMs: 5000,
+				heartbeatMs, maxMs, retryMs: 5000, tags: [streamTag],
 			});
 			let cursor = Number(request.headers.get("last-event-id") || url.searchParams.get("last_event_id") || 0);
 			if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
-			try { const argsLine = JSON.stringify(JSON.stringify({ user_id: Number(info.uid), cursor })); await stub.artery("t23_live_replay", argsLine, "vTodo"); } catch {}
+			try { const argsLine = JSON.stringify(JSON.stringify({ user_id: Number(info.uid), cursor, reply_tag: streamTag })); await stub.artery("t23_live_replay", argsLine, "vTodo"); } catch {}
 			const liveHeaders = new Headers(sse.headers);
 			liveHeaders.set("x-content-type-options", "nosniff");
 			liveHeaders.set("referrer-policy", "same-origin");

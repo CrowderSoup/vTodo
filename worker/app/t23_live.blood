@@ -52,13 +52,17 @@ pub fn t23_live_emit(o: artery.Durable, workspace_id: i64, kind: str, action: st
     seq
 }
 
-fn t23_live_replay_one(o: artery.Durable, uid: i64, ev: str) -> bool needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+fn t23_live_replay_one(o: artery.Durable, uid: i64, reply_tag: str, ev: str) -> bool needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(v) = t00_parse(ev.clone()) else { return false }
     let ws = t00_i64_arg(v.clone(), "workspace_id", 0)
     if !t23_live_access(o, ws, uid)? { return false }
     let seq = t00_i64_arg(v, "seq", 0)
     let wire = "${ev}\nid: ${seq}"
-    let _ = vsuite.live_publish(o, "user:${uid}", wire)?
+    if reply_tag.len() > 0 {
+        let _ = artery.Sockets.broadcast(o, wire, artery.Broadcast { tag: reply_tag.clone(), except: "" })?
+    } else {
+        let _ = vsuite.live_publish(o, "user:${uid}", wire)?
+    }
     true
 }
 
@@ -66,6 +70,7 @@ pub fn t23_live_replay(o: artery.Durable, args_json: str) -> str needs { artery.
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let uid = t00_i64_arg(args.clone(), "user_id", 0)
     let cursor = t00_i64_arg(args.clone(), "cursor", 0)
+    let reply_tag = t00_str_arg(args.clone(), "reply_tag", "")
     let mut_sent: i64 = 0
     let mut_latest: i64 = 0
     let list = o.list(artery.StorageList { prefix: "t23:live:event:", start: "", limit: 600 })?
@@ -74,7 +79,7 @@ pub fn t23_live_replay(o: artery.Durable, args_json: str) -> str needs { artery.
         let seq = t00_i64_arg(v.clone(), "seq", 0)
         if seq > mut_latest { mut_latest = seq }
         if seq <= cursor { continue }
-        if t23_live_replay_one(o, uid, st.value.clone())? { mut_sent += 1 }
+        if t23_live_replay_one(o, uid, reply_tag.clone(), st.value.clone())? { mut_sent += 1 }
     }
     t00_ok([("sent", t00_jnum(mut_sent)), ("latest", t00_jnum(mut_latest)), ("cursor", t00_jnum(cursor))])
 }

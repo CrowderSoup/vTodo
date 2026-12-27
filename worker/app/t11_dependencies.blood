@@ -74,7 +74,7 @@ fn t11_cycle(o: artery.Durable, ws: i64, blocker: i64, blocked: i64) -> bool nee
     false
 }
 
-pub fn t11_add_dependency(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t11_add_dependency(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let blocker_id = t00_i64_arg(args.clone(), "blocker_id", 0)
     let blocked_id = t00_i64_arg(args.clone(), "blocked_id", 0)
@@ -102,11 +102,13 @@ pub fn t11_add_dependency(o: artery.Durable, args_json: str) -> str needs { arte
     let b_label = t11_label(o, blocker_id)?
     let d_label = t11_label(o, blocked_id)?
     t11_act(o, blocked_id, owner_d, ws, actor_id, source.clone(), "linked", "blocked_by", "", b_label, now.clone())?
-    t11_act(o, blocker_id, owner_b, ws, actor_id, source, "linked", "blocks", "", d_label, now)?
+    t11_act(o, blocker_id, owner_b, ws, actor_id, source, "linked", "blocks", "", d_label, now.clone())?
+    let _ = t23_live_emit(o, ws, "task".clone(), "linked".clone(), blocked_id, now.clone())?
+    let _ = t23_live_emit(o, ws, "task".clone(), "linked".clone(), blocker_id, now)?
     t00_ok([("dependency_id", t00_jnum(dep_id))])
 }
 
-pub fn t11_remove_dependency(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t11_remove_dependency(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let blocker_id = t00_i64_arg(args.clone(), "blocker_id", 0)
     let blocked_id = t00_i64_arg(args.clone(), "blocked_id", 0)
@@ -129,7 +131,9 @@ pub fn t11_remove_dependency(o: artery.Durable, args_json: str) -> str needs { a
     let b_label = t11_label(o, blocker_id)?
     let d_label = t11_label(o, blocked_id)?
     t11_act(o, blocked_id, owner_d, ws, actor_id, source.clone(), "unlinked", "blocked_by", b_label, "", now.clone())?
-    t11_act(o, blocker_id, owner_b, ws, actor_id, source, "unlinked", "blocks", d_label, "", now)?
+    t11_act(o, blocker_id, owner_b, ws, actor_id, source, "unlinked", "blocks", d_label, "", now.clone())?
+    let _ = t23_live_emit(o, ws, "task".clone(), "unlinked".clone(), blocked_id, now.clone())?
+    let _ = t23_live_emit(o, ws, "task".clone(), "unlinked".clone(), blocker_id, now)?
     t00_ok([("removed", "true")])
 }
 
@@ -205,7 +209,7 @@ fn t11_carry(o: artery.Durable, old_ws: i64, new_ws: i64, fv_text: str, fr_text:
     (t00_jobj(vparts), t00_jobj(rparts))
 }
 
-fn t11_move_one(o: artery.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) -> (bool, str) needs { artery.Storage } fails { artery.BindingError } {
+fn t11_move_one(o: artery.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) -> (bool, str) needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(t) = t11_task_info(o, task_id)? else { return (false, "task_not_found") }
     let old_ws = t.int("workspace_id")
     let old_role = t11_role(o, actor_id, old_ws)?
@@ -225,7 +229,8 @@ fn t11_move_one(o: artery.Durable, task_id: i64, actor_id: i64, target_ws: i64, 
         let owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
         let opn = if old_p > 0 { { let r = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(old_p)])?; if r.len() > 0 { r[0].text("name") } else { "" } } } else { "" }
         let npn = if project_id > 0 { { let r = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(project_id)])?; if r.len() > 0 { r[0].text("name") } else { "" } } } else { "" }
-        t11_act(o, task_id, owner, target_ws, actor_id, source, "updated", "project", opn, npn, now)?
+        t11_act(o, task_id, owner, target_ws, actor_id, source, "updated", "project", opn, npn, now.clone())?
+        let _ = t23_live_emit(o, target_ws, "task".clone(), "moved".clone(), task_id, now)?
         return (true, "")
     }
     let trow = o.sql("SELECT id, name FROM workspaces_workspace WHERE id = ?", [t00_value(target_ws)])?
@@ -269,12 +274,13 @@ fn t11_move_one(o: artery.Durable, task_id: i64, actor_id: i64, target_ws: i64, 
     if mut_assignee != old_assignee {
         let urow = o.sql("SELECT display_name, username FROM users_user WHERE id = ?", [t00_value(old_assignee)])?
         let oname = if urow.len() > 0 { if urow[0].text("display_name").len() > 0 { urow[0].text("display_name") } else { urow[0].text("username") } } else { "" }
-        t11_act(o, task_id, owner, target_ws, actor_id, source, "updated", "assignee", oname, "", now)?
+        t11_act(o, task_id, owner, target_ws, actor_id, source, "updated", "assignee", oname, "", now.clone())?
     }
+    let _ = t23_live_emit(o, target_ws, "task".clone(), "moved".clone(), task_id, now)?
     (true, "")
 }
 
-pub fn t11_move_task(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t11_move_task(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let task_id = t00_i64_arg(args.clone(), "task_id", 0)
     let actor_id = t00_i64_arg(args.clone(), "actor_id", 0)
@@ -306,7 +312,7 @@ fn t11_drop_cross(o: artery.Durable, pks: Vec<i64>, actor_id: i64, source: str, 
     }
 }
 
-pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let actor_id = t00_i64_arg(args.clone(), "actor_id", 0)
     let mut_target = t00_i64_arg(args.clone(), "target_workspace_id", 0)
@@ -403,7 +409,7 @@ fn t11_slugify(raw: str) -> str {
     out
 }
 
-pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let actor_id = t00_i64_arg(args.clone(), "actor_id", t00_i64_arg(args.clone(), "user_id", 0))
     let source_ws = t00_i64_arg(args.clone(), "source_workspace_id", 0)
