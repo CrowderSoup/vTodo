@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     "apps.attachments.apps.AttachmentsConfig",
     "apps.integrations.apps.IntegrationsConfig",
     "apps.siteadmin.apps.SiteAdminConfig",
+    "apps.waitlist.apps.WaitlistConfig",
     # Django contrib
     "django.contrib.auth",
     "django.contrib.contenttypes",

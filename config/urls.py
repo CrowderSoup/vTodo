@@ -1,7 +1,6 @@
 from django.conf import settings
 from django.http import HttpResponse
 from django.urls import include, path
-from django.views.generic import RedirectView
 from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
 from oauth2_provider.urls import metadata_urlpatterns as oauth2_metadata_urlpatterns
 
@@ -19,7 +18,7 @@ from config import app_links
 urlpatterns = [
     path("up/", lambda request: HttpResponse("OK")),
     path(".well-known/assetlinks.json", app_links.assetlinks, name="assetlinks"),
-    path("", RedirectView.as_view(url="/login/", permanent=False)),
+    path("", include("apps.waitlist.urls", namespace="waitlist")),
     path("login/", include("apps.accounts.urls", namespace="accounts")),
     path("home/", HomeView.as_view(), name="home"),
     path("accounts/", include("allauth.urls")),

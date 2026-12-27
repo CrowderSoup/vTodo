@@ -1,10 +1,12 @@
 import pytest
 from django.core import mail
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.siteadmin.models import SiteInvite, SiteSettings
-from apps.siteadmin.views import INVITE_RATE_LIMIT
+from apps.siteadmin.services import INVITE_RATE_LIMIT
 from apps.users.models import User
+from apps.waitlist.models import WaitlistEntry
 
 
 @pytest.fixture
@@ -91,3 +93,37 @@ def test_invite_create_rate_limited(admin_client):
     response = client.post(reverse("siteadmin:invite-create"), {"email": "rate@example.com"})
     assert response.status_code == 302
     assert len(mail.outbox) == 0
+
+
+@pytest.mark.django_db
+def test_a_failed_invite_email_leaves_no_invite(admin_client, monkeypatch):
+    client, _ = admin_client
+
+    def fail(**kwargs):
+        raise OSError("no mail server")
+
+    monkeypatch.setattr("apps.siteadmin.services.send_mail", fail)
+    client.post(reverse("siteadmin:invite-create"), {"email": "new@example.com"})
+    assert not SiteInvite.objects.exists()
+
+
+@pytest.mark.django_db
+def test_waitlist_shows_who_is_waiting_and_invites_them(admin_client):
+    client, _ = admin_client
+    WaitlistEntry.objects.create(email="ada@example.com")
+    WaitlistEntry.objects.create(email="admin@example.com")  # already has an account
+    dashboard = reverse("siteadmin:dashboard")
+
+    response = client.get(dashboard)
+    assert [entry.email for entry in response.context["waitlist"]] == ["ada@example.com"]
+    assert "Invite ada@example.com" in response.content.decode()
+
+    client.post(reverse("siteadmin:invite-create"), {"email": "ada@example.com"})
+    assert mail.outbox[0].to == ["ada@example.com"]
+    entry = client.get(dashboard).context["waitlist"][0]
+    assert entry.invite_pending
+
+    SiteInvite.objects.update(expires_at=timezone.now())
+    response = client.get(dashboard)
+    assert not response.context["waitlist"][0].invite_pending
+    assert "Invite ada@example.com again" in response.content.decode()

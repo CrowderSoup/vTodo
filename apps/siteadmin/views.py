@@ -1,17 +1,14 @@
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
-from django.core.cache import cache
-from django.core.mail import send_mail
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views import View
 
 from apps.users.selectors import is_admin
+from apps.waitlist.services import waiting
 
 from .models import SiteInvite, SiteSettings
-
-INVITE_RATE_LIMIT = 5
-INVITE_RATE_WINDOW = 3600  # seconds (1 hour)
+from .services import InviteError, send_site_invite
 
 
 class AdminRequiredMixin(LoginRequiredMixin, UserPassesTestMixin):
@@ -27,6 +24,7 @@ class DashboardView(AdminRequiredMixin, View):
             "site_settings": site_settings,
             "mode_choices": SiteSettings.MODE_CHOICES,
             "pending_invites": pending_invites,
+            "waitlist": waiting(),
             "active_tab": "admin",
         }
         return render(request, "siteadmin/dashboard.html", context)
@@ -48,37 +46,14 @@ class SignupModeUpdateView(AdminRequiredMixin, View):
 
 
 class SiteInviteCreateView(AdminRequiredMixin, View):
+    """Invite an email address: one typed in, or one from the waitlist."""
+
     def post(self, request):
         email = request.POST.get("email", "").strip().lower()
-        if not email:
-            messages.error(request, "Enter an email address to invite.")
-            return redirect(reverse("siteadmin:dashboard"))
-
-        rate_key = f"site_invite_rate:{email}"
-        count = cache.get(rate_key, 0)
-        if count >= INVITE_RATE_LIMIT:
-            messages.error(request, "Too many invites sent to that address. Try again later.")
-            return redirect(reverse("siteadmin:dashboard"))
-
-        invite = SiteInvite.generate(email, request.user)
-
         try:
-            send_mail(
-                subject="You've been invited to vtodo",
-                message=(
-                    f"{request.user.display_name or request.user.username} invited you to join vtodo.\n\n"
-                    f"Log in at {request.build_absolute_uri(reverse('accounts:login'))} with this email "
-                    "address to create your account.\n\n"
-                    "This invite expires in 7 days."
-                ),
-                from_email=None,
-                recipient_list=[email],
-                fail_silently=False,
-            )
-        except Exception:
-            messages.error(request, "Failed to send invite email. Please try again later.")
-            return redirect(reverse("siteadmin:dashboard"))
-
-        cache.set(rate_key, count + 1, INVITE_RATE_WINDOW)
-        messages.success(request, f"Invited {email}.")
+            send_site_invite(email, request.user, request.build_absolute_uri(reverse("accounts:login")))
+        except InviteError as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, f"Invited {email}.")
         return redirect(reverse("siteadmin:dashboard"))

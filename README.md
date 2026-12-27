@@ -15,6 +15,7 @@ A personal kanban-style task manager built with Django. Log in with Google, or w
 - **Agents** — sub-accounts that work for you through the API (Settings → API → Agents). Assign them tasks; they poll `POST /api/v1/tasks/claim-next/` and hold each task with a renewable lease (`claim` / `release`), so two workers never pick up the same task. An agent acts in its owner's workspaces as a member at most. Your own token or OAuth sign-in can also act as one of your agents: send its id as `X-Vtodo-Act-As` (`GET /api/v1/agents/` lists them), or pass `act_as` to the MCP tools. Several Claude sessions can then share one connector, each recorded as its own agent.
 - **Sign-in** — Google via django-allauth, plus an optional OpenID Connect provider such as Pocket ID, Authentik, or Keycloak (authorization code with PKCE)
 - **HTMX-powered UI** — fast partial-page updates without a full JS framework
+- **Landing page and waitlist** — signed out, `/` is the landing page (`templates/landing/`). Joining the waitlist emails a signed link that works for two days, and opening it adds the address to the list. Admins see the list under Admin → Waitlist and invite people from there. Set the signup mode to invite-only for it to mean anything: while signups are open, anyone can just sign in
 - **Docker-ready** — single Dockerfile, configurable via environment variables
 
 ## Requirements
@@ -70,7 +71,7 @@ All configuration is through environment variables. Copy `.env.example` to `.env
 | `WEB_WORKERS` | uvicorn worker processes in the container | `1` |
 | `DB_POOL` | Postgres only: a connection pool per web process (`DB_POOL_MAX`, `DB_POOL_MIN`, `DB_POOL_TIMEOUT`, `DB_POOL_MAX_IDLE`). `False` keeps a persistent connection per thread instead (`CONN_MAX_AGE`) | `True` |
 | `VTODO_MCP_PUBLIC_URL` | The MCP endpoint's public URL. It's the OAuth audience of MCP tokens, and requests for its host go to the MCP server. Unset serves `/mcp` on any host | |
-| `VTODO_API_URL` | vtodo's own public URL: the MCP OAuth issuer is `<this>/o` | `http://localhost:8000` |
+| `VTODO_API_URL` | vtodo's own public URL: the MCP OAuth issuer is `<this>/o`, and waitlist emails link to it | `http://localhost:8000` |
 | `ALLOWED_HOSTS` | Comma-separated allowed hostnames | `localhost,127.0.0.1` |
 | `CSRF_TRUSTED_ORIGINS` | Comma-separated trusted origins | `http://localhost:8000` |
 | `GOOGLE_CLIENT_ID` | Web OAuth client ID from Google Cloud Console. The Android app uses this as the ID-token audience. | |
