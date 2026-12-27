@@ -411,6 +411,39 @@ async function runDomain() {
 		ok(clearFlag.ok === true && clearFlag.changed === 1, "checkbox no clears value");
 		ok(JSON.parse((await dom("t09_snapshot_task", { task_id: task })).field_values)[`f${flag.id}`] === undefined, "checkbox cleared");
 
+		// Fix 7: member removal matches Django: only the Membership row goes; assignments, claims,
+		// saved views, agents and personal fallback stay (Django's service deletes membership and
+		// its only signal clears the per-request memo; no DB rows for those are changed).
+		const eve = await dom("t08_create_human", { id: 1005, username: "eve", display_name: "Eve", timezone: "UTC", now });
+		const frank = await dom("t08_create_human", { id: 1006, username: "frank", display_name: "Frank", timezone: "UTC", now });
+		const teamW = await dom("t08_create_shared", { owner_id: 1006, name: "Team", now });
+		const teamWs = teamW.workspace_id;
+		await dom("t08_add_member", { workspace_id: teamWs, user_id: 1005, role: "member", now });
+		const agent = await dom("t08_probe_agent", { id: 1010, parent_id: 1005, username: "eve-agent", now });
+		ok(agent.ok === true, "fix7 agent created");
+		const assignedTask = await dom("t08_probe_task", { workspace_id: teamWs, title: "Assigned", user_id: 1006, assignee_id: 1005, claimed_by_id: 1005, claim_expires_at: "2026-01-01T00:15:00.000000Z", now, seq: "fix7" });
+		const saved = await dom("t08_probe_saved_filter", { workspace_id: teamWs, name: "Eve view", now });
+		ok(saved.ok === true, "fix7 saved view created");
+		const beforeMem = await dom("t08_effective_memberships", { user_id: 1005 });
+		const beforeAgent = await dom("t08_effective_memberships", { user_id: 1010 });
+		ok(beforeMem.memberships.some((m) => m.workspace_id === teamWs && m.role === "member"), "fix7 eve member before");
+		ok(beforeAgent.memberships.some((m) => m.workspace_id === teamWs && m.role === "member" && m.agent === true), "fix7 agent derives parent membership");
+		const beforeResolve = await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs });
+		ok(beforeResolve.workspace_id === teamWs && beforeResolve.fallback === false, "fix7 stored workspace resolves while member");
+		ok((await dom("t08_remove_member", { workspace_id: teamWs, user_id: 1005 })).ok === true, "fix7 remove member");
+		const snapAfter = await dom("t08_snapshot", { workspace_id: teamWs });
+		const taskAfter = snapAfter.tasks.find((t) => t.id === assignedTask.task_id);
+		ok(taskAfter.assignee_id === 1005 && taskAfter.claimed_by_id === 1005 && taskAfter.claim_expires_at === "2026-01-01T00:15:00.000000Z", "fix7 assignments and claims untouched like Django");
+		ok(snapAfter.saved_filters.some((f) => f.id === saved.saved_filter_id && f.name === "Eve view"), "fix7 saved views untouched like Django");
+		ok(snapAfter.members.every((m) => m.user_id !== 1005) && snapAfter.members.some((m) => m.user_id === 1006 && m.role === "owner"), "fix7 membership row gone, owner remains");
+		const afterMem = await dom("t08_effective_memberships", { user_id: 1005 });
+		const afterAgent = await dom("t08_effective_memberships", { user_id: 1010 });
+		ok(!afterMem.memberships.some((m) => m.workspace_id === teamWs) && afterMem.memberships.some((m) => m.workspace_id === eve.workspace_id), "fix7 removed member keeps personal workspace only");
+		ok(!afterAgent.memberships.some((m) => m.workspace_id === teamWs), "fix7 agent loses derived access without deleting agent");
+		ok((await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs })).workspace_id === eve.workspace_id, "fix7 active workspace falls back to Personal like Django");
+		const eveAgentRow = (await dom("t08_effective_memberships", { user_id: 1010 }));
+		ok(eveAgentRow.account_id === 1005, "fix7 agent account remains parented");
+
 		// handoff and workspace deletion outbox
 		const carol = await dom("t08_create_human", { id: 1003, username: "carol", display_name: "Carol", timezone: "UTC", now });
 		const dave = await dom("t08_create_human", { id: 1004, username: "dave", display_name: "Dave", timezone: "UTC", now });

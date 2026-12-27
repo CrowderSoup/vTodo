@@ -303,7 +303,13 @@ pub fn t08_probe_task(o: artery.Durable, args_json: str) -> str needs { artery.S
     let now = t00_str_arg(args.clone(), "now", "")
     let uid = "probe-${t00_str_arg(args.clone(), "seq", "0")}-${now}"
     let proj_v: artery.Value = if proj > 0 { t00_value(proj) } else { artery.Value.Null }
-    let _ = o.exec("INSERT INTO tasks_task (title,notes,status,\"order\",tags,created_at,updated_at,user_id,is_archived,recurrence_from,previous_status,workspace_id,ical_uid,project_id,field_reasons,field_values) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [t00_textv(title), t00_textv(""), t00_textv("todo"), artery.Value.Int { value: 0 }, t00_textv("[]"), t00_textv(now.clone()), t00_textv(now), t00_value(user), artery.Value.Int { value: 0 }, t00_textv("completion"), t00_textv(""), t00_value(ws), t00_textv(uid), proj_v, t00_textv("{}"), t00_textv("{}")])?
+    let assignee = t00_i64_arg(args.clone(), "assignee_id", 0)
+    let assignee_v: artery.Value = if assignee > 0 { t00_value(assignee) } else { artery.Value.Null }
+    let claimed = t00_i64_arg(args.clone(), "claimed_by_id", 0)
+    let claimed_v: artery.Value = if claimed > 0 { t00_value(claimed) } else { artery.Value.Null }
+    let claim_exp = t00_str_arg(args.clone(), "claim_expires_at", "")
+    let claim_exp_v: artery.Value = if claim_exp.len() > 0 { t00_textv(claim_exp) } else { artery.Value.Null }
+    let _ = o.exec("INSERT INTO tasks_task (title,notes,status,\"order\",tags,created_at,updated_at,user_id,is_archived,recurrence_from,previous_status,workspace_id,ical_uid,project_id,field_reasons,field_values,assignee_id,claimed_by_id,claim_expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [t00_textv(title), t00_textv(""), t00_textv("todo"), artery.Value.Int { value: 0 }, t00_textv("[]"), t00_textv(now.clone()), t00_textv(now), t00_value(user), artery.Value.Int { value: 0 }, t00_textv("completion"), t00_textv(""), t00_value(ws), t00_textv(uid), proj_v, t00_textv("{}"), t00_textv("{}"), assignee_v, claimed_v, claim_exp_v])?
     let id = t00_last_id(o)?
     t00_ok([("task_id", t00_jnum(id))])
 }
@@ -332,12 +338,24 @@ pub fn t08_snapshot(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     for r in f_rows {
         fs.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))), ("kind", t00_jstr(r.text("kind"))), ("options", r.text("options")), ("ask_reason", t00_jbool(r.int("ask_reason") != 0)), ("order", t00_jnum(r.int("order")))]))
     }
-    let tasks_rows = o.sql("SELECT count(*) AS n FROM tasks_task WHERE workspace_id = ?", [t00_value(ws)])?
-    let tn = if tasks_rows.len() > 0 { tasks_rows[0].int("n") } else { 0 }
+    let tasks_rows = o.sql("SELECT id, title, assignee_id, claimed_by_id, claim_expires_at, project_id FROM tasks_task WHERE workspace_id = ? ORDER BY id", [t00_value(ws)])?
+    let tasks: Vec<str> = []
+    for r in tasks_rows {
+        // build manually to keep optional nulls and exact ints
+        let obj_json = t00_jobj([("id", t00_jnum(r.int("id"))), ("title", t00_jstr(r.text("title"))),
+            ("assignee_id", if r.is_null("assignee_id") { "null".clone() } else { t00_jnum(r.int("assignee_id")) }),
+            ("claimed_by_id", if r.is_null("claimed_by_id") { "null".clone() } else { t00_jnum(r.int("claimed_by_id")) }),
+            ("claim_expires_at", if r.is_null("claim_expires_at") { "null".clone() } else { t00_jstr(r.text("claim_expires_at")) }),
+            ("project_id", if r.is_null("project_id") { "null".clone() } else { t00_jnum(r.int("project_id")) })])
+        tasks.push(obj_json)
+    }
+    let sf_rows = o.sql("SELECT sf.id, sf.name FROM boards_savedfilter sf JOIN boards_board b ON b.id = sf.board_id WHERE b.workspace_id = ? ORDER BY sf.id", [t00_value(ws)])?
+    let sfs: Vec<str> = []
+    for r in sf_rows { sfs.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name")))])) }
     t00_ok([
         ("workspace", t00_jobj([("id", t00_jnum(ws)), ("name", t00_jstr(wrow.text("name"))), ("kind", t00_jstr(wrow.text("kind")))])),
         ("members", t00_jarr(mem)), ("projects", t00_jarr(projs)), ("statuses", t00_jarr(sts)),
-        ("fields", t00_jarr(fs)), ("task_count", t00_jnum(tn)),
+        ("fields", t00_jarr(fs)), ("tasks", t00_jarr(tasks)), ("saved_filters", t00_jarr(sfs)), ("task_count", t00_jnum(tasks.len().to_i64())),
     ])
 }
 
@@ -360,4 +378,65 @@ pub fn t08_probe_attachment(o: artery.Durable, args_json: str) -> str needs { ar
     let now = t00_str_arg(args.clone(), "now", "")
     let _ = o.exec("INSERT INTO attachments_attachment (file_id, original_name, content_type, size, created_at, comment_id, task_id, uploaded_by_id, workspace_id, vupload_owner) VALUES (?,?,?,?,?,?,?,?,?,?)", [t00_textv(file_id), t00_textv("probe.txt"), t00_textv("text/plain"), artery.Value.Int { value: 5 }, t00_textv(now), artery.Value.Null, t00_value(task), artery.Value.Null, t00_value(ws), t00_textv(owner)])?
     t00_ok([("attachment_id", t00_jnum(t00_last_id(o)?))])
+}
+
+pub fn t08_probe_saved_filter(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let ws = t00_i64_arg(args.clone(), "workspace_id", 0)
+    let name = t00_str_arg(args.clone(), "name", "View")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let board = o.sql("SELECT id FROM boards_board WHERE workspace_id = ? LIMIT 1", [t00_value(ws)])?
+    if board.len() == 0 { return t00_err("board_not_found") }
+    let _ = o.exec("INSERT INTO boards_savedfilter (board_id, name, filter_config, created_at) VALUES (?,?,?,?)", [t00_value(board[0].int("id")), t00_textv(name), t00_textv("{}"), t00_textv(now)])?
+    t00_ok([("saved_filter_id", t00_jnum(t00_last_id(o)?))])
+}
+
+pub fn t08_probe_agent(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let id = t00_i64_arg(args.clone(), "id", 0)
+    let parent = t00_i64_arg(args.clone(), "parent_id", 0)
+    let username = t00_str_arg(args.clone(), "username", "agent")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let _ = o.exec("INSERT INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [t00_value(id), t00_textv(""), artery.Value.Null, artery.Value.Int { value: 0 }, t00_textv(username.clone()), t00_textv(username), t00_textv(""), artery.Value.Int { value: 1 }, artery.Value.Int { value: 0 }, t00_textv(now.clone()), t00_textv("UTC"), t00_textv("agent"), t00_value(parent)])?
+    t00_ok([("agent_id", t00_jnum(id))])
+}
+
+pub fn t08_effective_memberships(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user = t00_i64_arg(args.clone(), "user_id", 0)
+    let urows = o.sql("SELECT id, kind, parent_id, is_active FROM users_user WHERE id = ?", [t00_value(user)])?
+    if urows.len() == 0 { return t00_err("user_not_found") }
+    let is_agent = urows[0].text("kind") == "agent"
+    let account = if is_agent { urows[0].int("parent_id") } else { user }
+    let rows = o.sql("SELECT m.workspace_id, m.role, w.name, w.kind FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.kind, w.name, w.id", [t00_value(account)])?
+    let out: Vec<str> = []
+    for r in rows {
+        let mut_role = r.text("role")
+        if is_agent && mut_role == "owner" { mut_role = "member" }
+        out.push(t00_jobj([("workspace_id", t00_jnum(r.int("workspace_id"))), ("role", t00_jstr(mut_role)), ("name", t00_jstr(r.text("name"))), ("kind", t00_jstr(r.text("kind"))), ("agent", t00_jbool(is_agent))]))
+    }
+    t00_ok([("memberships", t00_jarr(out)), ("account_id", t00_jnum(account))])
+}
+
+pub fn t08_resolve_workspace(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user = t00_i64_arg(args.clone(), "user_id", 0)
+    let stored = t00_i64_arg(args.clone(), "stored_workspace_id", 0)
+    let urows = o.sql("SELECT id, kind, parent_id FROM users_user WHERE id = ?", [t00_value(user)])?
+    if urows.len() == 0 { return t00_err("user_not_found") }
+    let account = if urows[0].text("kind") == "agent" { urows[0].int("parent_id") } else { user }
+    if stored > 0 {
+        let m = o.sql("SELECT role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ?", [t00_value(stored), t00_value(account)])?
+        if m.len() > 0 {
+            let mut_role = m[0].text("role")
+            if urows[0].text("kind") == "agent" && mut_role == "owner" { mut_role = "member" }
+            return t00_ok([("workspace_id", t00_jnum(stored)), ("role", t00_jstr(mut_role)), ("fallback", "false")])
+        }
+    }
+    let personal = o.sql("SELECT id FROM workspaces_workspace WHERE owner_id = ? AND kind = 'personal' LIMIT 1", [t00_value(account)])?
+    if personal.len() == 0 { return t00_err("no_personal_workspace") }
+    let pid = personal[0].int("id")
+    let m2 = o.sql("SELECT role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ?", [t00_value(pid), t00_value(account)])?
+    let role = if m2.len() > 0 { m2[0].text("role") } else { "owner" }
+    t00_ok([("workspace_id", t00_jnum(pid)), ("role", t00_jstr(role)), ("fallback", "true")])
 }
