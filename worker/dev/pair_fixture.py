@@ -107,21 +107,24 @@ class FakeResend:
             def do_POST(self):
                 length = int(self.headers.get("content-length", "0"))
                 raw = self.rfile.read(length)
-                if outer.delay:
-                    time.sleep(outer.delay)
                 try:
                     outer.requests.append(json.loads(raw.decode("utf-8")))
                 except Exception:
                     outer.requests.append({"raw": raw.decode("utf-8", "replace")})
-                if outer.fail:
-                    self.send_response(500)
-                    self.end_headers()
-                    self.wfile.write(b'{"error":"test failure"}')
-                else:
-                    self.send_response(200)
-                    self.send_header("content-type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"id":"fake-email-id"}')
+                if outer.delay:
+                    time.sleep(outer.delay)
+                try:
+                    if outer.fail:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"test failure"}')
+                    else:
+                        self.send_response(200)
+                        self.send_header("content-type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"id":"fake-email-id"}')
+                except Exception:
+                    pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
@@ -174,7 +177,7 @@ class FakeResendBackend(BaseEmailBackend):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as r:
+                with urllib.request.urlopen(req, timeout=float(os.environ.get("RESEND_TIMEOUT_SEC", "5"))) as r:
                     if r.status < 200 or r.status >= 300:
                         raise RuntimeError(f"Resend answered {r.status}")
             except Exception:
@@ -217,11 +220,12 @@ application = get_asgi_application()
 
 
 class Servers:
-    def __init__(self, *, work: Path, pg_name: str, pg_port: int, resend_url: str = ""):
+    def __init__(self, *, work: Path, pg_name: str, pg_port: int, resend_url: str = "", resend_timeout_ms: int = 5000):
         self.work = work
         self.pg_name = pg_name
         self.pg_port = pg_port
         self.resend_url = resend_url
+        self.resend_timeout_ms = resend_timeout_ms
         self.django_port = free_port()
         self.worker_port = free_port()
         self.django_proc = None
@@ -240,6 +244,7 @@ class Servers:
             "ADMIN_EMAILS": "owner@example.test",
             "VTODO_API_URL": f"http://127.0.0.1:{self.worker_port}",
             "RESEND_FAKE_URL": self.resend_url,
+            "RESEND_TIMEOUT_SEC": str(self.resend_timeout_ms / 1000.0),
         })
         logf = open(self.work / "django.log", "w")
         args = [VENV_PY, "-m", "uvicorn", "freeze_asgi:application", "--host", "127.0.0.1", "--port", str(self.django_port), "--log-level", "warning"]
@@ -270,6 +275,7 @@ class Servers:
             "--time-zone", "UTC", "--admin-emails", "owner@example.test",
             "--fixed-now", str(FIXED_MS), "--ready", str(ready),
             "--resend-fake-url", self.resend_url,
+            "--resend-timeout-ms", str(self.resend_timeout_ms),
         ]
         logf = open(self.work / "worker.log", "w")
         self.worker_proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
@@ -303,9 +309,10 @@ class Servers:
 
 
 class Pair:
-    def __init__(self, *, seed_extra_env=None, resend_url=""):
+    def __init__(self, *, seed_extra_env=None, resend_url="", resend_timeout_ms=5000):
         self.seed_extra_env = seed_extra_env or {}
         self.resend_url = resend_url
+        self.resend_timeout_ms = resend_timeout_ms
         self.work = WORK
         self.pg_name = None
         self.pg_port = None
@@ -343,7 +350,7 @@ class Pair:
             time.sleep(0.25)
         else:
             raise RuntimeError("throwaway Postgres did not become ready")
-        servers = Servers(work=self.work, pg_name=pg_name, pg_port=pg_port, resend_url=self.resend_url)
+        servers = Servers(work=self.work, pg_name=pg_name, pg_port=pg_port, resend_url=self.resend_url, resend_timeout_ms=self.resend_timeout_ms)
         self.servers = servers
         db_env = os.environ.copy()
         db_env.update({
@@ -357,6 +364,7 @@ class Pair:
             "ADMIN_EMAILS": "owner@example.test",
             "VTODO_API_URL": f"http://127.0.0.1:{servers.worker_port}",
             "RESEND_FAKE_URL": self.resend_url,
+            "RESEND_TIMEOUT_SEC": str(self.resend_timeout_ms / 1000.0),
             **self.seed_extra_env,
         })
         self.db_env = db_env

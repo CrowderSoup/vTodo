@@ -542,7 +542,7 @@ def main():
     global CHECKS
     resend = FakeResend()
     try:
-        with Pair(resend_url=resend.url) as pair:
+        with Pair(resend_url=resend.url, resend_timeout_ms=1000) as pair:
             c = Checker(pair, resend)
             log(f"fixture: Django {pair.servers.django_port}, Worker {pair.servers.worker_port}, mail {resend.url}")
 
@@ -607,6 +607,18 @@ def main():
                 return c.post("worker", None, "/waitlist/", {"email": "waiting@example.test"}, anon=True, extra_headers={"x-forwarded-for": "10.0.0.17"})
             od, wd, dm, wm = c.mail_pair("waitlist already", d_already, w_already)
             c.compare("/waitlist/ [signed out] already on list", od, wd)
+
+            # mail timeout: fake Resend delays past the 1s client timeout on both sides.
+            resend.delay = 1.6
+            def d_to():
+                return c.post("django", None, "/waitlist/", {"email": "timeout@example.test"}, anon=True, extra_headers={"x-forwarded-for": "10.0.0.19"})
+            def w_to():
+                return c.post("worker", None, "/waitlist/", {"email": "timeout@example.test"}, anon=True, extra_headers={"x-forwarded-for": "10.0.0.19"})
+            od, wd, dm, wm = c.mail_pair("waitlist mail timeout", d_to, w_to)
+            resend.delay = 0.0
+            c.compare("/waitlist/ [signed out] mail timeout", od, wd)
+            c.check_sessions("after waitlist timeout")
+            c.compare_tables("after waitlist timeout")
 
             # mail failure gives the same 400 and sends nothing new
             resend.fail = True
@@ -673,6 +685,16 @@ def main():
 
             # ---- admin invite validation / mail / rollback / rate limit -----------------
             c.pair_post("/admin-panel/invites/", "owner", "/admin-panel/invites/", {"email": ""}, label="/admin-panel/invites/ [owner] empty")
+            resend.delay = 1.6
+            def d_inv_to():
+                return c.post("django", "owner", "/admin-panel/invites/", {"email": "invitetimeout@example.test"})
+            def w_inv_to():
+                return c.post("worker", "owner", "/admin-panel/invites/", {"email": "invitetimeout@example.test"})
+            od, wd, dm, wm = c.mail_pair("invite timeout", d_inv_to, w_inv_to)
+            resend.delay = 0.0
+            c.compare("/admin-panel/invites/ [owner] mail timeout rollback", od, wd)
+            c.check_sessions("after invite timeout rollback")
+            c.compare_tables("after invite timeout rollback")
             resend.fail = True
             def d_inv_fail():
                 return c.post("django", "owner", "/admin-panel/invites/", {"email": "invitefail@example.test"})
