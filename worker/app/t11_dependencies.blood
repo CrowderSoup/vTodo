@@ -424,6 +424,18 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
     if !(trole == "owner" || trole == "member") { return t00_err("target_forbidden") }
     let source_name = srows[0].text("name")
     // pick a free project name in target (case-insensitive)
+    let tasks = o.sql("SELECT t.id AS id, t.project_id AS pid, p.name AS pname, t.tags AS tags FROM tasks_task t LEFT JOIN tasks_project p ON p.id = t.project_id WHERE t.workspace_id = ? ORDER BY t.\"order\", t.created_at, t.id", [t00_value(source_ws)])?
+    for t in tasks.clone() {
+        if !t.is_null("pid") {
+            let pn = if t.is_null("pname") { "" } else { t.text("pname") }
+            let slug = t11_slugify(pn)
+            if slug.len() > 0 {
+                let tag_json = if t.is_null("tags") { "[]".clone() } else { t.text("tags") }
+                let .Some(tv) = t00_parse(tag_json) else { return t00_err("bad_tags") }
+                let .List { .. } = tv else { return t00_err("bad_tags") }
+            }
+        }
+    }
     let mut_name = source_name.clone()
     let exists = o.sql("SELECT name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(target_ws)])?
     let taken: Vec<str> = []
@@ -440,8 +452,7 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
     let .Some(pv) = t00_parse(prow) else { return t00_err("project_create_failed") }
     if !(t00_value_bool(t00_at(pv.clone(), "ok")) ?? false) { return t00_err(t00_str_arg(pv, "error", "project_create_failed")) }
     let project_id = t00_i64_arg(pv, "project_id", 0)
-    // Move every task in source (including done and archived).
-    let tasks = o.sql("SELECT t.id AS id, t.project_id AS pid, p.name AS pname, t.tags AS tags FROM tasks_task t LEFT JOIN tasks_project p ON p.id = t.project_id WHERE t.workspace_id = ?", [t00_value(source_ws)])?
+    // Move every task in source (including done and archived), in manual order.
     for t in tasks {
         let tid = t.int("id")
         if !t.is_null("pid") {
