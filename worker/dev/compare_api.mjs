@@ -676,6 +676,88 @@ async function runDelete() {
 	await compare(g, "delete non numeric", del("abc"));
 }
 
+async function runMove() {
+	const g = group("move and reschedule");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, body = {}, extra = {}) => {
+		const res = await compare(g, `make ${label}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body: { title: `Move ${label}`, ...body },
+		});
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const move = (id, body, extra = {}) => ({
+		method: "POST", path: `/api/v1/tasks/${id}/move/`,
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body,
+	});
+
+	const t = await mk("basic");
+	await writeAndRead(g, "move in progress", move(t, { new_status: "in_progress" }), { list: true });
+	await writeAndRead(g, "move done", move(t, { new_status: "done" }));
+	await writeAndRead(g, "move done same", move(t, { new_status: "done" }));
+	await writeAndRead(g, "move reopen", move(t, { new_status: "todo" }));
+	await writeAndRead(g, "move done again", move(t, { new_status: "done" }));
+	await compare(g, "move status key ignored", move(t, { status: "in_progress" }));
+	for (const [label, body] of [
+		["invalid status", { new_status: "nope" }],
+		["missing status", {}],
+		["null status", { new_status: null }],
+		["empty status", { new_status: "" }],
+	]) await compare(g, `move ${label}`, move(t, body));
+	await compare(g, "move GET method", { method: "GET", path: `/api/v1/tasks/${t}/move/`, auth: owner, headers: shared });
+	await compare(g, "move missing task", move(999999, { new_status: "done" }));
+	await compare(g, "move non numeric", move("abc", { new_status: "done" }));
+
+	// completing clears a claim
+	const claimed = await mk("claimed");
+	await compare(g, "claim before move", { method: "POST", path: `/api/v1/tasks/${claimed}/claim/`, auth: owner, headers: shared, body: { lease_seconds: 60 } });
+	await writeAndRead(g, "move claimed done", move(claimed, { new_status: "done" }));
+
+	// recurrence from completion / due_date and open-sibling guard
+	const recC = await mk("rec completion", { recurrence_days: 2, recurrence_from: "completion", due_date: "2026-07-01", due_time: "08:15" });
+	await writeAndRead(g, "recurring completion move", move(recC, { new_status: "done" }), { list: true });
+	const recD = await mk("rec due", { recurrence_days: 3, recurrence_from: "due_date", due_date: "2026-07-10" });
+	await writeAndRead(g, "recurring due move", move(recD, { new_status: "done" }), { list: true });
+	const twin = await mk("twin", { recurrence_days: 5, recurrence_from: "completion" }, { headers: shared });
+	const twin2 = await mk("twin second", { recurrence_days: 5, recurrence_from: "completion" });
+	await compare(g, "rename twin same", patchTask(twin, { title: "Same twin" }));
+	await compare(g, "rename twin2 same", patchTask(twin2, { title: "Same twin" }));
+	await writeAndRead(g, "twin complete no sibling spawn", move(twin2, { new_status: "done" }), { list: true });
+
+	// reschedule via PATCH keeps due_time, clears due_time when date null (Django 2nd part in known bugs group)
+	const rs = await mk("reschedule", { due_date: "2026-01-02", due_time: "09:00" });
+	await writeAndRead(g, "reschedule date", patchTask(rs, { due_date: "2026-02-03" }));
+	await writeAndRead(g, "reschedule date and time", patchTask(rs, { due_date: "2026-03-04", due_time: "05:06:07.000008" }));
+
+	// auth and roles
+	const roles = await mk("roles");
+	for (const [label, extra] of [
+		["member", { auth: makeAuth("member", "api") }],
+		["viewer", { auth: makeAuth("viewer", "api") }],
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["agent", { auth: makeAuth("owner-agent", "api") }],
+		["session", { auth: makeAuth("owner", "session") }],
+		["oauth", { auth: makeAuth("owner", "oauth") }],
+		["expired", { auth: makeAuth("owner", "oauth_expired") }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["no auth", { auth: undefined }],
+		["wrong workspace", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace", { headers: { "x-workspace-id": "9999" } }],
+	]) {
+		await compare(g, `move role ${label}`, move(roles, { new_status: "done" }, extra));
+	}
+	await compare(g, "roles after failures", { path: `/api/v1/tasks/${roles}/`, auth: owner, headers: shared });
+}
+
+function patchTask(id, body, extra = {}) {
+	return {
+		method: "PATCH", path: `/api/v1/tasks/${id}/`,
+		auth: "auth" in extra ? extra.auth : makeAuth("owner", "api"),
+		headers: extra.headers ?? { "x-workspace-id": "14" }, body,
+	};
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -786,6 +868,7 @@ async function main() {
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
+	if (want("move")) await runMove();
 }
 
 let failed = false;
