@@ -1,0 +1,224 @@
+diff -ruN '--exclude=.git' orig/artery/crypto.blood package/artery/crypto.blood
+--- orig/artery/crypto.blood	1969-12-31 17:00:00.000000000 -0700
++++ package/artery/crypto.blood	2026-12-26 20:54:33.517358848 -0700
+@@ -0,0 +1,77 @@
++/// The platform's WebCrypto as a service, for keys, signatures and randomness that shouldn't come
++/// from Blood's own crypto. On the Worker `artery.Crypto.Live` (artery_host) calls crypto.subtle.
++/// Keys are JWKs as JSON text. Algorithms: "ES256", "RS256".
++namespace artery
++
++pub service artery.Crypto {
++    /// One WebCrypto operation over byte strings; the functions below are the way in.
++    fn run(op: str, parts: Vec<Vec<u8>>) -> Vec<u8> fails { artery.BindingError };
++}
++
++/// `n` random bytes (1 to 1024).
++pub fn artery.random_bytes(n: u64) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("random", [std.bytes.of_str("$n")])?
++}
++
++pub fn artery.sha256_of(data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("sha256", [data.to_vec()])?
++}
++
++/// A new private key for `alg`, as JWK JSON.
++pub fn artery.new_signing_key(alg: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
++    std.text.from_utf8_lossy(artery.Crypto.run("generate", [std.bytes.of_str(alg)])?)
++}
++
++/// Only the public members of a JWK.
++pub fn artery.public_key_of(jwk: str) -> str needs { artery.Crypto } fails { artery.BindingError } {
++    std.text.from_utf8_lossy(artery.Crypto.run("public", [std.bytes.of_str(jwk)])?)
++}
++
++pub fn artery.sign(alg: str, jwk: str, data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("sign", [std.bytes.of_str(alg), std.bytes.of_str(jwk), data.to_vec()])?
++}
++
++/// Whether `sig` is `jwk`'s signature of `data`. A key that can't be used is a failure, not false.
++pub fn artery.verify(alg: str, jwk: str, sig: [u8], data: [u8]) -> bool needs { artery.Crypto } fails { artery.BindingError } {
++    let r: Vec<u8> = artery.Crypto.run("verify", [std.bytes.of_str(alg), std.bytes.of_str(jwk), sig.to_vec(), data.to_vec()])?
++    r.len() == 1 && r[0] == 1
++}
++
++/// HMAC-SHA-256 of `data`. The key has to be 32 bytes or longer.
++pub fn artery.hmac_of(key: [u8], data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("hmac", [key.to_vec(), data.to_vec()])?
++}
++
++/// Whether `mac` is `key`'s HMAC-SHA-256 of `data`, compared in constant time by the platform.
++pub fn artery.hmac_ok(key: [u8], mac: [u8], data: [u8]) -> bool needs { artery.Crypto } fails { artery.BindingError } {
++    let r: Vec<u8> = artery.Crypto.run("hmac_ok", [key.to_vec(), mac.to_vec(), data.to_vec()])?
++    r.len() == 1 && r[0] == 1
++}
++
++/// Constant-time equality of two byte strings (length mismatch is false).
++pub fn artery.equal(a: [u8], b: [u8]) -> bool needs { artery.Crypto } fails { artery.BindingError } {
++    let r: Vec<u8> = artery.Crypto.run("equal", [a.to_vec(), b.to_vec()])?
++    r.len() == 1 && r[0] == 1
++}
++
++/// AES-256-GCM: a fresh 12-byte nonce, then the ciphertext and tag. `about` is authenticated only.
++pub fn artery.seal(key: [u8], about: [u8], data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("seal", [key.to_vec(), about.to_vec(), data.to_vec()])?
++}
++
++pub fn artery.unseal(key: [u8], about: [u8], sealed: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
++    artery.Crypto.run("open", [key.to_vec(), about.to_vec(), sealed.to_vec()])?
++}
++
++/// An operation as the shim reads it: op, count, then each part, length-prefixed.
++pub fn artery.encode_crypto(op: str, parts: Vec<Vec<u8>>) -> std.bytes.Bytes {
++    let out: std.bytes.Bytes = std.bytes.Bytes.new()
++    out.push_u32_le(op.len().to_u32())
++    out.push_bytes(op)
++    out.push_u32_le(parts.len().to_u32())
++    for p in parts {
++        out.push_u32_le(p.len().to_u32())
++        out.push_bytes(p)
++    }
++    out
++}
+diff -ruN '--exclude=.git' orig/artery_host/host.blood package/artery_host/host.blood
+--- orig/artery_host/host.blood	1985-10-26 02:15:00.000000000 -0600
++++ package/artery_host/host.blood	2026-12-26 20:54:33.531634942 -0700
+@@ -16,6 +16,7 @@
+     fn pending() -> i32 = "artery_pending";
+     fn d1(binding: [u8], sql: [u8], params: [u8], rows: u32) -> i32 = "artery_d1";
+     fn fetch(req: [u8]) -> i32 = "artery_fetch";
++    fn crypto(req: [u8]) -> i32 = "artery_crypto";
+     fn r2_get(binding: [u8], key: [u8]) -> i32 = "artery_r2_get";
+     fn r2_head(binding: [u8], key: [u8]) -> i32 = "artery_r2_head";
+     fn r2_put(binding: [u8], key: [u8], body: [u8], content_type: [u8]) -> i32 = "artery_r2_put";
+@@ -186,6 +187,14 @@
+     }
+ }
+ 
++pub layer artery.Crypto.Live: artery.Crypto needs { artery.host.Sys } {
++    fn run(op: str, parts: Vec<Vec<u8>>) -> Vec<u8> fails { artery.BindingError } {
++        let n: i32 = artery.host.Sys.crypto(artery.encode_crypto(op, parts).view_of())
++        if n < 0 { fail failed("crypto", n) }
++        taken_bytes(n)
++    }
++}
++
+ pub layer artery.R2Host.Live: artery.R2Host needs { artery.host.Sys } {
+     fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError } {
+         let n: i32 = artery.host.Sys.r2_get(binding, key)
+@@ -387,7 +396,7 @@
+ /// The Worker's host layers, for the module's entry. The app's own binding services' `.Live`
+ /// layers sit beside it: `provide { artery.host.Worker, my.Notes.Live, my.App.Live }` (the
+ /// generated entry writes this).
+-pub bundle artery.host.Worker = { artery.host.Sys, artery.RequestData.Live, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
++pub bundle artery.host.Worker = { artery.host.Sys, artery.RequestData.Live, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.Crypto.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
+ 
+ /// The request the shim passed to the export: method, URL, the body when the route reads it,
+ /// and the handle `req.header` looks headers up by.
+diff -ruN '--exclude=.git' orig/artery_host/package.blood package/artery_host/package.blood
+--- orig/artery_host/package.blood	1985-10-26 02:15:00.000000000 -0600
++++ package/artery_host/package.blood	2026-12-26 20:54:33.531684109 -0700
+@@ -6,6 +6,6 @@
+     name: "artery_host"
+     deps: [Dep { name: "artery" }]
+     ffi: Ffi {
+-        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_go", "artery_log", "artery_req_header", "artery_req_headers", "artery_req_cf", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_size", "artery_st_rollback", "artery_st_cursor_open", "artery_st_cursor_next", "artery_st_cursor_close", "artery_st_delete_all", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_ws_broadcast", "artery_object_reply"]
++        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_crypto", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_go", "artery_log", "artery_req_header", "artery_req_headers", "artery_req_cf", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_size", "artery_st_rollback", "artery_st_cursor_open", "artery_st_cursor_next", "artery_st_cursor_close", "artery_st_delete_all", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_ws_broadcast", "artery_object_reply"]
+     }
+ }
+diff -ruN '--exclude=.git' orig/js/shim.mjs package/js/shim.mjs
+--- orig/js/shim.mjs	1985-10-26 02:15:00.000000000 -0600
++++ package/js/shim.mjs	2026-12-26 20:54:33.531833444 -0700
+@@ -295,6 +295,83 @@
+   return null;
+ }
+ 
++// WebCrypto for artery/crypto.blood. Every algorithm and size is fixed here; the module names one.
++const ALGS = {
++  ES256: { key: { name: "ECDSA", namedCurve: "P-256" }, use: { name: "ECDSA", hash: "SHA-256" }, jwk: { kty: "EC", crv: "P-256" }, pub: ["kty", "crv", "x", "y"] },
++  RS256: { key: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) }, use: { name: "RSASSA-PKCS1-v1_5" }, jwk: { kty: "RSA" }, pub: ["kty", "n", "e"] },
++};
++function algOf(name) {
++  if (!Object.hasOwn(ALGS, name)) throw new Error("unsupported algorithm");
++  return ALGS[name];
++}
++function publicJwk(jwk) {
++  const a = Object.values(ALGS).find((x) => x.jwk.kty === jwk.kty);
++  if (!a) throw new Error("unsupported key type");
++  return Object.fromEntries(a.pub.map((k) => [k, jwk[k]]));
++}
++function importJwk(a, jwk, usage) {
++  for (const [k, v] of Object.entries(a.jwk)) if (jwk[k] !== v) throw new Error("the key isn't for this algorithm");
++  return crypto.subtle.importKey("jwk", usage === "verify" ? publicJwk(jwk) : { ...publicJwk(jwk), ...Object.fromEntries(["d", "p", "q", "dp", "dq", "qi"].filter((k) => k in jwk).map((k) => [k, jwk[k]])) }, a.key, false, [usage]);
++}
++async function aesKey(raw, usage) {
++  if (raw.length !== 32) throw new Error("the key must be 32 bytes");
++  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [usage]);
++}
++async function hmacKey(raw, usage) {
++  if (raw.length < 32) throw new Error("the key must be 32 bytes or longer");
++  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, [usage]);
++}
++const CRYPTO = {
++  async random(n) {
++    const len = Number(dec.decode(n));
++    if (!Number.isInteger(len) || len < 1 || len > 1024) throw new Error("random: 1 to 1024 bytes");
++    return crypto.getRandomValues(new Uint8Array(len));
++  },
++  async sha256(data) { return crypto.subtle.digest("SHA-256", data); },
++  async generate(alg) {
++    const pair = await crypto.subtle.generateKey(algOf(dec.decode(alg)).key, true, ["sign", "verify"]);
++    const { key_ops, ext, ...jwk } = await crypto.subtle.exportKey("jwk", pair.privateKey);
++    return enc.encode(JSON.stringify(jwk));
++  },
++  async public(jwk) { return enc.encode(JSON.stringify(publicJwk(JSON.parse(dec.decode(jwk))))); },
++  async sign(alg, jwk, data) {
++    const a = algOf(dec.decode(alg));
++    return crypto.subtle.sign(a.use, await importJwk(a, JSON.parse(dec.decode(jwk)), "sign"), data);
++  },
++  async verify(alg, jwk, sig, data) {
++    const a = algOf(dec.decode(alg));
++    return new Uint8Array([(await crypto.subtle.verify(a.use, await importJwk(a, JSON.parse(dec.decode(jwk)), "verify"), sig, data)) ? 1 : 0]);
++  },
++  async hmac(key, data) { return crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), data); },
++  async hmac_ok(key, mac, data) { return new Uint8Array([(await crypto.subtle.verify("HMAC", await hmacKey(key, "verify"), mac, data)) ? 1 : 0]); },
++  async equal(a, b) {
++    let diff = a.length ^ b.length;
++    const n = Math.min(a.length, b.length);
++    for (let i = 0; i < n; i++) diff |= a[i] ^ b[i];
++    return new Uint8Array([diff === 0 ? 1 : 0]);
++  },
++  async seal(key, about, data) {
++    const iv = crypto.getRandomValues(new Uint8Array(12));
++    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "encrypt"), data));
++    const out = new Uint8Array(12 + ct.length);
++    out.set(iv); out.set(ct, 12);
++    return out;
++  },
++  async open(key, about, sealed) {
++    if (sealed.length < 28) throw new Error("too short to be sealed");
++    return crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12), additionalData: about }, await aesKey(key, "decrypt"), sealed.subarray(12));
++  },
++};
++async function runCrypto(b) {
++  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
++  let at = 0;
++  const bytes = () => { const n = v.getUint32(at, true); at += 4; const s = b.slice(at, at + n); at += n; return s; };
++  const op = dec.decode(bytes());
++  const parts = Array.from({ length: (at += 4, v.getUint32(at - 4, true)) }, bytes);
++  if (!Object.hasOwn(CRYPTO, op) || CRYPTO[op].length !== parts.length) throw new Error("no such operation");
++  return new Uint8Array(await CRYPTO[op](...parts));
++}
++
+ export function blood(module, options = {}) {
+   const pool = [];
+   const respondCache = new Map();
+@@ -385,6 +462,9 @@
+           return hold(encodeRun(r.meta?.changes ?? 0, r.meta?.last_row_id ?? 0));
+         } catch (e) { hold(String(e?.message ?? e)); return -2; }
+       }),
++      artery_crypto: io(async (rp, rn) => {
++        try { return hold(await runCrypto(read(rp, rn))); } catch (e) { hold(String(e?.message || e?.name || e)); return -2; }
++      }),
+       artery_fetch: io(async (rp, rn) => {
+         try {
+           const r = decodeRequest(read(rp, rn));
