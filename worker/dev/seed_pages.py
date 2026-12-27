@@ -272,10 +272,12 @@ with connection.cursor() as cur:
         task_row(id=207, user_id=4, workspace_id=13, project_id=None, title="Outsider backlog", status="backlog", order=1, created_at=ts(2024, 11, 8), updated_at=ts(2024, 11, 9)),
     ]
 
-    # 2,000 Team tasks in total: the 19 specific ones above plus generated ids 1000..2980.
+    # Team tasks in total: the 19 specific ones above plus generated ids 1000...;
+    # PAGES_TASKS sets the count (default 2000, benchmark uses 20000).
     # Keep a deterministic mix of statuses, projects, tags, due dates, times, fields and assignees.
+    total_team = int(os.environ.get("PAGES_TASKS", "2000"))
     titles_words = ["Review", "Prepare", "Water", "Email", "Clean", "Fix", "Plan", "Write", "Call", "Book"]
-    for i in range(1981):
+    for i in range(max(0, total_team - 19)):
         tid = 1000 + i
         k = i % 4
         status = ["backlog", "todo", "in_progress", "done"][k]

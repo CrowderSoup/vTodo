@@ -196,6 +196,18 @@ fn t19_field_lanes(f: T19Field, tasks: Vec<T19Task>, hidden_keys: Vec<str>, user
     lanes
 }
 
+/// A copy of the view without the large task collections, for per-row/card
+/// rendering: cloning a full view inside a 20,000-task loop was O(n^2).
+fn t19_view_light(v: T19View) -> T19View {
+    let out = v.clone()
+    out.tasks = []
+    out.all_tasks = []
+    out.groups = []
+    out.lanes = []
+    out.page = std.json.Value.Null
+    out
+}
+
 pub fn t19_build_view(ctx: T19Ctx, data: std.json.Value, kind: str, now_ms: i64) -> T19View needs { artery.Intl } fails { artery.BindingError } {
     let shell = t00_at(data.clone(), "shell")
     let user = t00_at(data.clone(), "user")
@@ -228,57 +240,67 @@ pub fn t19_build_view(ctx: T19Ctx, data: std.json.Value, kind: str, now_ms: i64)
             })
         }
     }
-    // all_tasks: project scope, non-archived (store already excludes archived), board/list order.
-    let all_tasks: Vec<T19Task> = []
-    for t in tasks_all.clone() {
-        if t19_filter_in_project(filter.clone(), t.clone()) { all_tasks.push(t.clone()) }
-    }
     let (done_slug, active_slug) = t19_status_context(statuses.clone())
     let is_list = kind == "list"
-    let filtered = t19_filter_apply(filter.clone(), all_tasks.clone(), today.clone())
-    let shown: Vec<T19Task> = []
-    if is_list {
-        for t in filtered.clone() {
-            if filter.show_done || !t.completed { shown.push(t.clone()) }
+    let precomputed = t19_jbool(page.clone(), "precomputed")
+    let mut_tasks: Vec<T19Task> = []
+    let mut_total_tasks: i64 = 0
+    let mut_done_tasks: i64 = 0
+    let scope_tags: Vec<str> = []
+    if precomputed {
+        // The object already filtered, sorted and omitted notes; use as-is.
+        mut_tasks = t19_mark_slugs(tasks_all.clone(), done_slug.clone(), active_slug.clone())
+        mut_total_tasks = t19_jint(page.clone(), "total_tasks")
+        mut_done_tasks = t19_jint(page.clone(), "done_tasks")
+        for item in t19_jlist(page.clone(), "scope_tags") {
+            match item { .Str { value } => scope_tags.push(value.clone()), _ => {} }
         }
     } else {
-        for t in filtered.clone() { shown.push(t.clone()) }
-    }
-    let marked = t19_mark_slugs(shown, done_slug.clone(), active_slug.clone())
-    let mut_tasks: Vec<T19Task> = []
-    if is_list {
-        mut_tasks = t19_sort_tasks(marked, filter.sort.clone(), filter.sort_dir.clone(), statuses.clone(), users.clone(), fields.clone())
-    } else {
-        if filter.sort != "manual" {
+        let all_tasks: Vec<T19Task> = []
+        for t in tasks_all.clone() { all_tasks.push(t.clone()) }
+        let filtered = t19_filter_apply(filter.clone(), all_tasks.clone(), today.clone())
+        let shown: Vec<T19Task> = []
+        if is_list {
+            for t in filtered.clone() { if filter.show_done || !t.completed { shown.push(t.clone()) } }
+        } else {
+            for t in filtered.clone() { shown.push(t.clone()) }
+        }
+        let marked = t19_mark_slugs(shown, done_slug.clone(), active_slug.clone())
+        if is_list {
             mut_tasks = t19_sort_tasks(marked, filter.sort.clone(), filter.sort_dir.clone(), statuses.clone(), users.clone(), fields.clone())
         } else {
-            mut_tasks = marked
+            if filter.sort != "manual" {
+                mut_tasks = t19_sort_tasks(marked, filter.sort.clone(), filter.sort_dir.clone(), statuses.clone(), users.clone(), fields.clone())
+            } else { mut_tasks = marked }
         }
+        mut_total_tasks = all_tasks.len().to_i64()
+        for t in all_tasks.clone() { if t.completed { mut_done_tasks += 1 } }
+        for t in all_tasks.clone() { for tag in t.tags.clone() { scope_tags.push(tag.clone()) } }
     }
     let ignores: Vec<str> = if is_list {
         let one: Vec<str> = []
+        one.push("hidden_lanes".clone())
         one.push("hidden_lanes".clone())
         one
     } else { t19_board_ignores() }
     let active_count = t19_active_count(filter.clone(), ignores.clone())
     let active_saved_name = t19_matching_saved_name(filter.clone(), saved.clone(), ignores)
     let include_due = true
-    let menu = t19_filter_menu(filter.clone(), fields.clone(), users.clone(), viewer_id, all_tasks.clone(), include_due)
-    let total_tasks = all_tasks.len().to_i64()
+    let menu = t19_filter_menu(filter.clone(), fields.clone(), users.clone(), viewer_id, scope_tags.clone(), include_due)
+    let total_tasks = mut_total_tasks
     let visible_tasks = mut_tasks.len().to_i64()
-    let mut_done_tasks: i64 = 0
-    for t in all_tasks.clone() { if t.completed { mut_done_tasks += 1 } }
+    let mut_done_count = mut_done_tasks
     let mut_view = T19View {
         shell: shell.clone(), user: user.clone(), page: page.clone(), kind: kind.clone(),
         filter: filter.clone(), fields: fields.clone(), statuses: statuses.clone(), users: users.clone(),
-        projects: projects, all_tasks: all_tasks.clone(), tasks: mut_tasks.clone(), today: today.clone(),
+        projects: projects, all_tasks: [], tasks: [], today: today.clone(),
         board_id: t19_jint(page.clone(), "board_id"),
         saved: saved, menu: menu, active_count: active_count, active_saved_name: active_saved_name,
         can_write: can_write, can_admin: can_admin, list_view: is_list,
         layout_sort: filter.sort.clone(), layout_sort_desc: filter.sort_dir == "desc",
         layout_group: filter.group.clone(), layout_show_done: filter.show_done,
         total_tasks: total_tasks, visible_tasks: visible_tasks,
-        hidden_tasks: total_tasks - visible_tasks, done_tasks: mut_done_tasks,
+        hidden_tasks: total_tasks - visible_tasks, done_tasks: mut_done_count,
         viewer_id: viewer_id, project_scope: project_scope, current_project: mut_current,
         active_workspace_name: t19_jstr(t00_at(shell.clone(), "active_workspace"), "name"),
         done_slug: done_slug.clone(), active_slug: active_slug,

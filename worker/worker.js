@@ -175,6 +175,8 @@ function cleanHeaders(response) {
 }
 export default {
 	async fetch(request, env, ctx) {
+		const benchStart = Date.now();
+		const benchWant = request.headers.get("x-bench") === "1";
 		envSingleton = env;
 		const url = new URL(request.url);
 		if (url.pathname.startsWith("/static/")) {
@@ -206,6 +208,7 @@ export default {
 		}
 		if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 		if (!out.has("referrer-policy")) out.set("referrer-policy", "same-origin");
+		if (benchWant) out.set("x-bench-worker-ms", String(Date.now() - benchStart));
 		return finishResponse(request, response, out, env.LOADER_TESTING === "1");
 	},
 };
