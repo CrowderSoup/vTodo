@@ -1,3 +1,5 @@
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -107,8 +109,15 @@ def move_task(user, task, new_status_slug, *, source="web"):
 
         task.spawned_recurrence = None
         if transition is lifecycle.Transition.COMPLETE:
+            try:
+                completed_on = timezone.localtime(
+                    task.completed_at,
+                    ZoneInfo(getattr(user, "timezone", "") or "UTC"),
+                ).date()
+            except (ZoneInfoNotFoundError, ValueError):
+                completed_on = timezone.localdate(task.completed_at)
             task.spawned_recurrence = task.spawn_recurrence(
-                completion_date=timezone.localdate(task.completed_at)
+                completion_date=completed_on
             )
             if task.spawned_recurrence is not None:
                 activity.record_created(
