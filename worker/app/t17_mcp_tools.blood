@@ -84,11 +84,784 @@ fn t17_api_ok(req: artery.Request, token: str, method: str, path: str, body_json
     .Ok(t17_py_pretty(resp.text.clone()))
 }
 
+fn t17_a_str(args: std.json.Value, key: str) -> Option<str> {
+    match t00_val_at(args, key) { .Some(.Str { value }) => .Some(value), _ => .None }
+}
+fn t17_a_int(args: std.json.Value, key: str) -> Option<i64> {
+    match t00_val_at(args, key) { .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(), _ => .None }
+}
+fn t17_a_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    match t00_val_at(args, key) { .Some(.Bool { value }) => value, _ => fallback }
+}
+fn t17_a_is_null(args: std.json.Value, key: str) -> bool {
+    t00_val_at(args, key) is .None || t00_val_at(args, key) is .Some(.Null)
+}
+fn t17_a_list_str(args: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t00_val_at(args, key) is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
+    }
+    out
+}
+fn t17_a_list_int(args: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if t00_val_at(args, key) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            match items[i] { .Number { value } => { if (try std.num.parse_i64(value.text.clone())).ok() is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} }
+        }
+    }
+    out
+}
+fn t17_a_has_value(args: std.json.Value, key: str) -> bool {
+    match t00_val_at(args, key) {
+        .Some(.Null) | .None => false,
+        .Some(.Str { value }) => value.len() > 0,
+        _ => true,
+    }
+}
+
+fn t17_py_lower(s: str) -> str { vsuite.lower(s.clone()) }
+
+fn t17_name_eq(a: str, b: str) -> bool { t17_py_lower(a) == t17_py_lower(b) }
+
+fn t17_resolve_agent(req: artery.Request, token: str, args: std.json.Value) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let v = t00_val_at(args.clone(), "act_as").unwrap_or(.Null)
+    match v.clone() {
+        .Null => return .Ok(0),
+        .Bool { .. } => return .Ok(0),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            let s = t.clone()
+            return t17_resolve_agent_text(req, token, s)?
+        },
+        .Str { value } => return t17_resolve_agent_text(req, token, value)?,
+        _ => return .Ok(0),
+    }
+}
+
+fn t17_resolve_agent_text(req: artery.Request, token: str, raw: str) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let text = vsuite.trim(raw.clone())
+    if text.len() == 0 { return .Ok(0) }
+    if t17_is_digits(text.clone()) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match t17_api_json(req, token, "GET", "/api/v1/agents/", "", 0, 0)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let nm = t00_str_arg(items[i].clone(), "name", "")
+            if t17_name_eq(nm, text.clone()) {
+                matches.push(t00_i64_arg(items[i].clone(), "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(T17Err { status: 404, detail: "You have no agent named ${t17_repr_str(text.clone())}. Call list_agents to see yours; add one in vtodo under Settings → API.".clone() })
+    }
+    .Err(T17Err { status: 400, detail: "More than one of your agents is named ${t17_repr_str(text)}. Pass its id instead.".clone() })
+}
+
+fn t17_resolve_workspace(req: artery.Request, token: str, args: std.json.Value, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let v = t00_val_at(args, "workspace").unwrap_or(.Null)
+    match v.clone() {
+        .Null | .Bool { .. } => return .Ok(0),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            return t17_resolve_workspace_text(req, token, t, act_as)?
+        },
+        .Str { value } => return t17_resolve_workspace_text(req, token, value, act_as)?,
+        _ => return .Ok(0),
+    }
+}
+
+fn t17_resolve_workspace_text(req: artery.Request, token: str, raw: str, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let text = vsuite.trim(raw.clone())
+    if text.len() == 0 { return .Ok(0) }
+    if t17_is_digits(text.clone()) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match t17_api_json(req, token, "GET", "/api/v1/workspaces/", "", 0, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if t17_name_eq(t00_str_arg(items[i].clone(), "name", ""), text.clone()) {
+                matches.push(t00_i64_arg(items[i].clone(), "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(T17Err { status: 404, detail: "No workspace named ${t17_repr_str(text.clone())}. Call list_workspaces to see yours.".clone() })
+    }
+    .Err(T17Err { status: 400, detail: "More than one workspace is named ${t17_repr_str(text)}. Pass its id instead.".clone() })
+}
+
+fn t17_resolve_project_value(req: artery.Request, token: str, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    match v.clone() {
+        .Null => .Ok(0),
+        .Bool { value } => t17_resolve_project_text(req, token, if value { "True".clone() } else { "False".clone() }, ws, act_as)?,
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            t17_resolve_project_text(req, token, t, ws, act_as)?
+        },
+        .Str { value } => t17_resolve_project_text(req, token, value, ws, act_as)?,
+        _ => t17_resolve_project_text(req, token, "", ws, act_as)?,
+    }
+}
+
+fn t17_resolve_project_text(req: artery.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let text = vsuite.trim(raw.clone())
+    let low = t17_py_lower(text.clone())
+    if low == "inbox" || low == "none" || low.len() == 0 { return .Ok(0) }
+    if t17_is_digits(text.clone()) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match t17_api_json(req, token, "GET", "/api/v1/projects/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if t17_name_eq(t00_str_arg(items[i].clone(), "name", ""), text.clone()) {
+                matches.push(t00_i64_arg(items[i].clone(), "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    .Err(T17Err { status: 404, detail: "No project named ${t17_repr_str(text)} here. Call list_projects to see them.".clone() })
+}
+
+fn t17_resolve_assignee(req: artery.Request, token: str, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    match v.clone() {
+        .Null => .Ok(0),
+        .Bool { value } => t17_resolve_assignee_text(req, token, if value { "True".clone() } else { "False".clone() }, ws, act_as)?,
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            t17_resolve_assignee_text(req, token, t, ws, act_as)?
+        },
+        .Str { value } => t17_resolve_assignee_text(req, token, value, ws, act_as)?,
+        _ => t17_resolve_assignee_text(req, token, "", ws, act_as)?,
+    }
+}
+
+fn t17_resolve_assignee_text(req: artery.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let text = vsuite.trim(raw.clone())
+    if t17_is_digits(text.clone()) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match t17_api_json(req, token, "GET", "/api/v1/assignees/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if t17_name_eq(t00_str_arg(items[i].clone(), "name", ""), text.clone()) {
+                matches.push(t00_i64_arg(items[i].clone(), "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(T17Err { status: 404, detail: "No one named ${t17_repr_str(text.clone())} can be assigned here. Call list_assignees.".clone() })
+    }
+    .Err(T17Err { status: 400, detail: "More than one assignee is named ${t17_repr_str(text)}. Pass their id instead.".clone() })
+}
+
+fn t17_json_nullable_str(v: std.json.Value) -> str { match v { .Str { value } => t00_jstr(value), _ => "null".clone() } }
+fn t17_json_nullable_int(args: std.json.Value, key: str) -> str {
+    match t00_val_at(args, key) { .Some(.Number { value }) => value.text.clone(), _ => "null".clone() }
+}
 fn t17_json_bool(b: bool) -> str { if b { "true".clone() } else { "false".clone() } }
+fn t17_json_list_str(xs: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(t00_jstr(x)) }
+    t00_jarr(parts)
+}
+fn t17_json_list_int(xs: Vec<i64>) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(t00_jnum(x)) }
+    t00_jarr(parts)
+}
+
+fn t17_client_ids(req: artery.Request, token: str, args: std.json.Value) -> Result<(i64, i64), T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let act_as = match t17_resolve_agent(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ws = match t17_resolve_workspace(req, token, args, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok((ws, act_as))
+}
+
+fn t17_task_path(id: i64, suffix: str) -> str { "/api/v1/tasks/${id}/${suffix}" }
+
+fn t17_json_pairs_set(pairs: Vec<(str, str)>, key: str, raw_val: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let mut_done: bool = false
+    for p in pairs {
+        if p.0 == key { out.push((key.clone(), raw_val.clone())); mut_done = true }
+        else { out.push(p.clone()) }
+    }
+    if !mut_done { out.push((key.clone(), raw_val.clone())) }
+    out
+}
+
 fn t17_json_pairs_to_obj(pairs: Vec<(str, str)>) -> str {
     let parts: Vec<str> = []
     for p in pairs { parts.push("${t00_jstr(p.0)}:${p.1}") }
     "{${std.text.join(parts, ",")}}"
+}
+
+fn t17_with_links(req: artery.Request, token: str, ws: i64, act_as: i64, task_id: i64, add_blocked_by: Vec<i64>, remove_blocked_by: Vec<i64>, add_blocks: Vec<i64>, remove_blocks: Vec<i64>) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let errors: Vec<str> = []
+    // remove blocked-by, remove blocks, add blocked-by, add blocks (server order)
+    let steps: Vec<(str, str, str, Vec<i64>)> = [
+        ("DELETE", "blocked-by", "remove blocked by", remove_blocked_by.clone()),
+        ("DELETE", "blocks", "remove blocks", remove_blocks.clone()),
+        ("POST", "blocked-by", "blocked by", add_blocked_by.clone()),
+        ("POST", "blocks", "blocks", add_blocks.clone()),
+    ]
+    for step in steps {
+        let method = step.0
+        let dir = step.1
+        let what = step.2
+        let ids = step.3
+        for other in ids {
+            let res = if method == "DELETE" {
+                t17_api(req.clone(), token.clone(), "DELETE", "/api/v1/tasks/${task_id}/${dir}/${other}/", "", ws, act_as)?
+            } else {
+                t17_api(req.clone(), token.clone(), "POST", "/api/v1/tasks/${task_id}/${dir}/", "{\"task\":${other}}", ws, act_as)?
+            }
+            if res.status >= 400 {
+                let e = t17_api_error(res)
+                errors.push("${what} #${other}: ${t17_err_text(e)}")
+            }
+        }
+    }
+    let task = match t17_api_json(req, token, "GET", "/api/v1/tasks/${task_id}/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if errors.len() == 0 { return .Ok(t17_py_pretty(t02_json_encode_value(task, false))) }
+    let err_parts: Vec<str> = []
+    for e in errors { err_parts.push(t00_jstr(e)) }
+    let combined = "{\"task\":${t02_json_encode_value(task, false)},\"errors\":${t00_jarr(err_parts)}}"
+    .Ok(t17_py_pretty(combined))
+}
+
+fn t17_tool_list_tasks(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mut_project: i64 = -1
+    match t00_val_at(args.clone(), "project") {
+        .Some(.Null) | .None => {},
+        .Some(v) => {
+            let pid = match t17_resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+            mut_project = if pid == 0 { -2 } else { pid }
+        },
+    }
+    let pairs: Vec<(str, str)> = []
+    match t00_val_at(args.clone(), "custom_fields") {
+        .Some(.Object { keys, values }) => {
+            if keys.len() > 0 {
+                for i in 0..keys.len() {
+                    let val_str = match values[i].clone() {
+                        .Null => "".clone(),
+                        .Str { value } => value,
+                        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+                        .Number { value } => value.text.clone(),
+                        other => t17_py_repr_full(other),
+                    }
+                    pairs.push(("field".clone(), "${keys[i]}=${val_str}"))
+                }
+            }
+        },
+        _ => {},
+    }
+    if mut_project != -1 {
+        if mut_project == -2 { pairs.push(("project".clone(), "inbox".clone())) }
+        else { pairs.push(("project".clone(), "${mut_project}")) }
+    }
+    if t17_a_str(args.clone(), "status") is .Some(st) { if st.len() > 0 { pairs.push(("status", st)) } }
+    let tags = t17_a_list_str(args.clone(), "tags")
+    if tags.len() > 0 { for t in tags { pairs.push(("tags", t.clone())) } }
+    let ex = t17_a_list_str(args.clone(), "exclude_tags")
+    if ex.len() > 0 { for t in ex { pairs.push(("exclude_tags", t.clone())) } }
+    if t17_a_str(args.clone(), "assignee") is .Some(a) { if a.len() > 0 { pairs.push(("assignee", a)) } }
+    if t17_a_bool(args.clone(), "claimable", false) { pairs.push(("claimable".clone(), "true".clone())) }
+    let q = t17_qs(pairs)
+    let path = if q.len() > 0 { "/api/v1/tasks/?${q}" } else { "/api/v1/tasks/".clone() }
+    let data = match t17_api_json(req.clone(), token.clone(), "GET", path, "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let include_archived = t17_a_bool(args.clone(), "include_archived", false)
+    let include_done = t17_a_bool(args.clone(), "include_done", false)
+    let status_arg = t17_a_str(args.clone(), "status").unwrap_or("".clone())
+    let mut_done_slugs: Vec<str> = []
+    if status_arg.len() == 0 && !include_done {
+        let statuses = match t17_api_json(req, token, "GET", "/api/v1/statuses/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if statuses is .List { items } {
+            for i in 0..items.len() {
+                if t00_value_bool(t00_at(items[i].clone(), "is_done")) ?? false {
+                    mut_done_slugs.push(t00_str_arg(items[i].clone(), "slug", ""))
+                }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if !include_archived && (t00_value_bool(t00_at(it.clone(), "is_archived")) ?? false) { continue }
+            if status_arg.len() == 0 && !include_done {
+                let st = t00_str_arg(it.clone(), "status", "")
+                let mut_is_done = false
+                for s in mut_done_slugs.clone() { if s == st { mut_is_done = true } }
+                if mut_is_done { continue }
+            }
+            kept.push(t02_json_encode_value(it, false))
+        }
+    }
+    .Ok(t17_py_pretty(t00_jarr(kept)))
+}
+
+fn t17_tool_create_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mut_assignee: Option<i64> = .None
+    if !t17_a_is_null(args.clone(), "assignee".clone()) {
+        let v = t00_at(args.clone(), "assignee")
+        match t17_resolve_assignee(req.clone(), token.clone(), v, ws, act_as)? { .Ok(a) => mut_assignee = .Some(a), .Err(e) => return .Err(e) }
+    }
+    let mut_project: Option<i64> = .None
+    if !t17_a_is_null(args.clone(), "project".clone()) {
+        let v = t00_at(args.clone(), "project")
+        match t17_resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? {
+            .Ok(p) => if p != 0 { mut_project = .Some(p) },
+            .Err(e) => return .Err(e),
+        }
+    }
+    let mut_pairs: Vec<(str, str)> = [("title", t00_jstr(t17_a_str(args.clone(), "title").unwrap_or("".clone())))]
+    // client payload order: title, custom_fields, field_reasons, project, notes, status, due_date, due_time, duration, tags, recurrence...
+    match t00_val_at(args.clone(), "custom_fields") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { mut_pairs.push(("custom_fields", t02_json_encode_value(t00_at(args.clone(), "custom_fields"), false))) },
+        _ => {},
+    }
+    match t00_val_at(args.clone(), "field_reasons") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { mut_pairs.push(("field_reasons", t02_json_encode_value(t00_at(args.clone(), "field_reasons"), false))) },
+        _ => {},
+    }
+    if mut_project is .Some(p) { mut_pairs.push(("project", t00_jnum(p))) }
+    if t17_a_str(args.clone(), "notes") is .Some(s) { mut_pairs.push(("notes", t00_jstr(s))) }
+    if t17_a_str(args.clone(), "status") is .Some(s) { mut_pairs.push(("status", t00_jstr(s))) }
+    if t17_a_str(args.clone(), "due_date") is .Some(s) { mut_pairs.push(("due_date", t00_jstr(s))) }
+    if t17_a_str(args.clone(), "due_time") is .Some(s) { mut_pairs.push(("due_time", t00_jstr(s))) }
+    if t17_a_int(args.clone(), "duration_minutes") is .Some(n) { mut_pairs.push(("duration_minutes", t00_jnum(n))) }
+    match t00_val_at(args.clone(), "tags") {
+        .Some(.List { .. }) => mut_pairs.push(("tags", t02_json_encode_value(t00_at(args.clone(), "tags"), false))),
+        _ => {},
+    }
+    if t17_a_int(args.clone(), "recurrence_days") is .Some(n) { mut_pairs.push(("recurrence_days", t00_jnum(n))) }
+    if t17_a_str(args.clone(), "recurrence_from") is .Some(s) { mut_pairs.push(("recurrence_from", t00_jstr(s))) }
+    if mut_assignee is .Some(a) { mut_pairs.push(("assignee", t00_jnum(a))) }
+    let body = t17_json_pairs_to_obj(mut_pairs)
+    let task = match t17_api_json(req.clone(), token.clone(), "POST", "/api/v1/tasks/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let blocked_by = t17_a_list_int(args.clone(), "blocked_by")
+    let blocks = t17_a_list_int(args.clone(), "blocks")
+    if blocked_by.len() == 0 && blocks.len() == 0 {
+        return .Ok(t17_py_pretty(t02_json_encode_value(task, false)))
+    }
+    let task_id = t00_i64_arg(task, "id", 0)
+    t17_with_links(req, token, ws, act_as, task_id, blocked_by, [], blocks, [])?
+}
+
+fn t17_tool_update_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let task_id = t17_a_int(args.clone(), "id").unwrap_or(0)
+    let fields: Vec<(str, str)> = []
+    if t17_a_str(args.clone(), "title") is .Some(s) { fields = t17_json_pairs_set(fields, "title".clone(), t00_jstr(s)) }
+    if t17_a_bool(args.clone(), "clear_notes", false) { fields = t17_json_pairs_set(fields, "notes".clone(), t00_jstr("")) }
+    else if t17_a_str(args.clone(), "notes") is .Some(s) { fields = t17_json_pairs_set(fields, "notes".clone(), t00_jstr(s)) }
+    if t17_a_str(args.clone(), "status") is .Some(s) { fields = t17_json_pairs_set(fields, "status".clone(), t00_jstr(s)) }
+    let clear_due_date = t17_a_bool(args.clone(), "clear_due_date", false)
+    if clear_due_date { fields = t17_json_pairs_set(fields, "due_date".clone(), "null".clone()) }
+    else if t17_a_str(args.clone(), "due_date") is .Some(s) { fields = t17_json_pairs_set(fields, "due_date".clone(), t00_jstr(s)) }
+    if t17_a_bool(args.clone(), "clear_due_time", false) { fields = t17_json_pairs_set(fields, "due_time".clone(), "null".clone()) }
+    else if t17_a_str(args.clone(), "due_time") is .Some(s) { fields = t17_json_pairs_set(fields, "due_time".clone(), t00_jstr(s)) }
+    // clear_due_date wins over explicit due_time in same call
+    if clear_due_date { fields = t17_json_pairs_set(fields, "due_time".clone(), "null".clone()) }
+    if t17_a_bool(args.clone(), "clear_duration", false) { fields = t17_json_pairs_set(fields, "duration_minutes".clone(), "null".clone()) }
+    else if t17_a_int(args.clone(), "duration_minutes") is .Some(n) { fields = t17_json_pairs_set(fields, "duration_minutes".clone(), t00_jnum(n)) }
+    match t00_val_at(args.clone(), "tags") {
+        .Some(.List { .. }) => fields = t17_json_pairs_set(fields, "tags".clone(), t02_json_encode_value(t00_at(args.clone(), "tags"), false)),
+        _ => {},
+    }
+    match t00_val_at(args.clone(), "archived") {
+        .Some(.Bool { value }) => fields = t17_json_pairs_set(fields, "is_archived".clone(), t17_json_bool(value)),
+        _ => {},
+    }
+    if t17_a_bool(args.clone(), "clear_recurrence", false) { fields = t17_json_pairs_set(fields, "recurrence_days".clone(), "null".clone()) }
+    else if t17_a_int(args.clone(), "recurrence_days") is .Some(n) { fields = t17_json_pairs_set(fields, "recurrence_days".clone(), t00_jnum(n)) }
+    if t17_a_str(args.clone(), "recurrence_from") is .Some(s) { fields = t17_json_pairs_set(fields, "recurrence_from".clone(), t00_jstr(s)) }
+    if t17_a_bool(args.clone(), "clear_assignee", false) { fields = t17_json_pairs_set(fields, "assignee".clone(), "null".clone()) }
+    else if !t17_a_is_null(args.clone(), "assignee".clone()) {
+        let v = t00_at(args.clone(), "assignee")
+        match t17_resolve_assignee(req.clone(), token.clone(), v, ws, act_as)? { .Ok(a) => fields = t17_json_pairs_set(fields, "assignee".clone(), t00_jnum(a)), .Err(e) => return .Err(e) }
+    }
+    if !t17_a_is_null(args.clone(), "project".clone()) {
+        let v = t00_at(args.clone(), "project")
+        match t17_resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? { .Ok(p) => fields = t17_json_pairs_set(fields, "project".clone(), if p > 0 { t00_jnum(p) } else { "null".clone() }), .Err(e) => return .Err(e) }
+    }
+    match t00_val_at(args.clone(), "custom_fields") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = t17_json_pairs_set(fields, "custom_fields".clone(), t02_json_encode_value(t00_at(args.clone(), "custom_fields"), false)) },
+        _ => {},
+    }
+    match t00_val_at(args.clone(), "field_reasons") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = t17_json_pairs_set(fields, "field_reasons".clone(), t02_json_encode_value(t00_at(args.clone(), "field_reasons"), false)) },
+        _ => {},
+    }
+    let add_blocked = t17_a_list_int(args.clone(), "add_blocked_by")
+    let rem_blocked = t17_a_list_int(args.clone(), "remove_blocked_by")
+    let add_blocks = t17_a_list_int(args.clone(), "add_blocks")
+    let rem_blocks = t17_a_list_int(args.clone(), "remove_blocks")
+    let linking = add_blocked.len() > 0 || rem_blocked.len() > 0 || add_blocks.len() > 0 || rem_blocks.len() > 0
+    if fields.len() > 0 || !linking {
+        let body = t17_json_pairs_to_obj(fields.clone())
+        let task = match t17_api_json(req.clone(), token.clone(), "PATCH", "/api/v1/tasks/${task_id}/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !linking { return .Ok(t17_py_pretty(t02_json_encode_value(task, false))) }
+    }
+    t17_with_links(req, token, ws, act_as, task_id, add_blocked, rem_blocked, add_blocks, rem_blocks)?
+}
+
+fn t17_tool_get_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "id").unwrap_or(0)
+    t17_api_ok(req, token, "GET", "/api/v1/tasks/${id}/", "", ws, act_as)?
+}
+
+fn t17_tool_delete_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "id").unwrap_or(0)
+    let r = t17_api(req, token, "DELETE", "/api/v1/tasks/${id}/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok("Task ${id} deleted.".clone())
+}
+
+fn t17_tool_move_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args.clone(), "id").unwrap_or(0)
+    let st = t17_a_str(args, "new_status").unwrap_or("".clone())
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/${id}/move/", t00_jobj([("new_status", t00_jstr(st))]), ws, act_as)?
+}
+
+fn t17_first_personal_workspace(req: artery.Request, token: str, ws: i64, act_as: i64) -> Result<i64, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let data = match t17_api_json(req, token, "GET", "/api/v1/workspaces/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if t00_str_arg(items[i].clone(), "kind", "") == "personal" { return .Ok(t00_i64_arg(items[i].clone(), "id", 0)) }
+        }
+    }
+    .Err(T17Err { status: 500, detail: "No personal workspace found.".clone() })
+}
+
+fn t17_tool_move_to_workspace(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let to_v = t00_at(args.clone(), "to")
+    let wargs = t00_parse(t00_jobj([("workspace", t02_json_encode_value(to_v, false))])) ?? std.json.Value.Null
+    let mut_target = match t17_resolve_workspace(req.clone(), token.clone(), wargs, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if mut_target == 0 {
+        mut_target = match t17_first_personal_workspace(req.clone(), token.clone(), ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let mut_project: i64 = -1
+    if !t17_a_is_null(args.clone(), "project".clone()) {
+        let pv = t00_at(args.clone(), "project")
+        match t17_resolve_project_value(req.clone(), token.clone(), pv, mut_target, act_as)? { .Ok(p) => mut_project = p, .Err(e) => return .Err(e) }
+    }
+    let ids = t17_a_list_int(args, "ids")
+    let mut_pairs: Vec<(str, str)> = [("ids", t17_json_list_int(ids.clone())), ("workspace", t00_jnum(mut_target))]
+    if mut_project != -1 { mut_pairs.push(("project", t00_jnum(mut_project))) }
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/move-workspace/", t17_json_pairs_to_obj(mut_pairs), ws, act_as)?
+}
+
+fn t17_tool_list_workspaces(req: artery.Request, token: str) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    t17_api_ok(req, token, "GET", "/api/v1/workspaces/", "", 0, 0)?
+}
+fn t17_tool_list_agents(req: artery.Request, token: str) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    t17_api_ok(req, token, "GET", "/api/v1/agents/", "", 0, 0)?
+}
+fn t17_tool_list_projects(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let path = if t17_a_bool(args, "include_archived", false) { "/api/v1/projects/?archived=true".clone() } else { "/api/v1/projects/".clone() }
+    t17_api_ok(req, token, "GET", path, "", ws, act_as)?
+}
+fn t17_tool_create_project(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let name = t17_a_str(args.clone(), "name").unwrap_or("".clone())
+    let mut_pairs: Vec<(str, str)> = [("name", t00_jstr(name))]
+    if t17_a_str(args.clone(), "color") is .Some(c) { if c.len() > 0 { mut_pairs.push(("color", t00_jstr(c))) } }
+    t17_api_ok(req, token, "POST", "/api/v1/projects/", t17_json_pairs_to_obj(mut_pairs), ws, act_as)?
+}
+fn t17_tool_update_project(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid = match t17_resolve_project_value(req.clone(), token.clone(), t00_at(args.clone(), "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if pid == 0 { return .Err(T17Err { status: 400, detail: "The Inbox isn't a project.".clone() }) }
+    let fields: Vec<(str, str)> = []
+    if t17_a_str(args.clone(), "name") is .Some(s) { fields.push(("name", t00_jstr(s))) }
+    if t17_a_str(args.clone(), "color") is .Some(s) { fields.push(("color", t00_jstr(s))) }
+    if let_colon_archived(args.clone(), fields) is .Some(f2) { fields = f2 }
+    t17_api_ok(req, token, "PATCH", "/api/v1/projects/${pid}/", t17_json_pairs_to_obj(fields), ws, act_as)?
+}
+fn let_colon_archived(args: std.json.Value, fields: Vec<(str, str)>) -> Option<Vec<(str, str)>> {
+    match t00_val_at(args, "archived") {
+        .Some(.Bool { value }) => { let out = fields.clone(); out.push(("is_archived", t17_json_bool(value))); .Some(out) },
+        _ => .None,
+    }
+}
+fn t17_tool_delete_project(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid = match t17_resolve_project_value(req.clone(), token.clone(), t00_at(args, "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if pid == 0 { return .Err(T17Err { status: 400, detail: "The Inbox isn't a project.".clone() }) }
+    let r = t17_api(req, token, "DELETE", "/api/v1/projects/${pid}/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok("Project ${pid} deleted. Its tasks are in the Inbox.".clone())
+}
+fn t17_tool_reorder_tasks(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ids = t17_a_list_int(args, "ids")
+    let body = t00_jobj([("order", t17_json_list_int(ids.clone()))])
+    let r = t17_api(req, token, "POST", "/api/v1/tasks/reorder/", body, ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok("Reordered ${ids.len().to_i64()} task(s).".clone())
+}
+fn t17_tool_export_tasks(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let r = t17_api(req, token, "GET", "/api/v1/tasks/export/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok(r.text)
+}
+fn t17_tool_import_tasks(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ics = t17_a_str(args.clone(), "ics").unwrap_or("".clone())
+    let dry = t17_a_bool(args, "dry_run", true)
+    let body = t00_jobj([("ics", t00_jstr(ics)), ("dry_run", t17_json_bool(dry))])
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/import/", body, ws, act_as)?
+}
+fn t17_tool_list_fields(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    t17_api_ok(req, token, "GET", "/api/v1/fields/", "", ws, act_as)?
+}
+fn t17_tool_list_assignees(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    t17_api_ok(req, token, "GET", "/api/v1/assignees/", "", ws, act_as)?
+}
+fn t17_tool_claim_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args.clone(), "id").unwrap_or(0)
+    let body = match t17_a_int(args, "lease_seconds") { .Some(n) => t00_jobj([("lease_seconds", t00_jnum(n))]), .None => "{}".clone() }
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/${id}/claim/", body, ws, act_as)?
+}
+fn t17_tool_release_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "id").unwrap_or(0)
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/${id}/release/", "", ws, act_as)?
+}
+fn t17_tool_claim_next_task(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let body = match t17_a_int(args, "lease_seconds") { .Some(n) => t00_jobj([("lease_seconds", t00_jnum(n))]), .None => "{}".clone() }
+    let r = t17_api(req, token, "POST", "/api/v1/tasks/claim-next/", body, ws, act_as)?
+    if r.status == 204 { return .Ok("No assigned tasks are waiting.".clone()) }
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok(t17_py_pretty(r.text))
+}
+fn t17_tool_list_comments(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args, "task_id").unwrap_or(0)
+    t17_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/comments/", "", ws, act_as)?
+}
+fn t17_tool_add_comment(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args.clone(), "task_id").unwrap_or(0)
+    let body = t17_a_str(args, "body").unwrap_or("".clone())
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/${tid}/comments/", t00_jobj([("body", t00_jstr(body))]), ws, act_as)?
+}
+fn t17_tool_delete_comment(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "comment_id").unwrap_or(0)
+    let r = t17_api(req, token, "DELETE", "/api/v1/comments/${id}/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok("Comment ${id} deleted.".clone())
+}
+fn t17_tool_list_activity(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args, "task_id").unwrap_or(0)
+    t17_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/activity/", "", ws, act_as)?
+}
+fn t17_tool_list_statuses(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    t17_api_ok(req, token, "GET", "/api/v1/statuses/", "", ws, act_as)?
+}
+fn t17_tool_update_status(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let slug = t17_a_str(args.clone(), "slug").unwrap_or("".clone())
+    let color = t17_a_str(args, "color").unwrap_or("".clone())
+    t17_api_ok(req, token, "PATCH", "/api/v1/statuses/${slug}/", t00_jobj([("color", t00_jstr(color))]), ws, act_as)?
+}
+
+fn t17_tool_list_attachments(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args, "task_id").unwrap_or(0)
+    t17_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/attachments/", "", ws, act_as)?
+}
+
+fn t17_attachment_link(req: artery.Request, token: str, id: i64, ws: i64, act_as: i64) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let data = match t17_api_json(req, token, "GET", "/api/v1/attachments/${id}/download/?redirect=false", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match t00_val_at(data, "url") { .Some(.Str { value }) => .Ok(value), _ => .Err(T17Err { status: 500, detail: "No url".clone() }) }
+}
+
+fn t17_fetch_bytes(url: str, max_bytes: i64) -> Result<Vec<u8>, T17Err> needs { artery.Fetch } fails { artery.BindingError } {
+    let h = artery.Headers.new()
+    h.set("accept-encoding", "identity")
+    let res = try { artery.Fetch.send(artery.Request { method: "GET", url: url.clone(), headers: h })? } catch { artery.BindingError { .. } => return .Err(T17Err { status: 503, detail: "Couldn't reach storage.".clone() }) }
+    let st = res.status.to_i64()
+    if st >= 400 {
+        let text = res.text_body()
+        let detail: str = match t00_parse(text.clone()) {
+            .Some(v) => match t00_val_at(v.clone(), "detail") {
+                .Some(d) => match d { .Str { value } => value, other => t17_py_repr_full(other) },
+                .None => t17_py_repr_full(v),
+            },
+            .None => text,
+        }
+        return .Err(T17Err { status: st, detail: detail })
+    }
+    let data = res.body.into_vec()
+    if data.len().to_i64() > max_bytes { return .Err(T17Err { status: 413, detail: "The file is over ${max_bytes} bytes.".clone() }) }
+    .Ok(data)
+}
+
+fn t17_tool_get_attachment(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "id").unwrap_or(0)
+    let info = match t17_api_json(req.clone(), token.clone(), "GET", "/api/v1/attachments/${id}/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pairs: Vec<(str, str)> = []
+    if info is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "download_url" { continue }
+            pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false)))
+        }
+    }
+    let ct = t00_str_arg(info.clone(), "content_type", "")
+    let size = t00_i64_arg(info.clone(), "size", 0)
+    let is_text = ct == "text/plain" || ct == "text/markdown" || ct == "text/csv"
+    if is_text && size <= 262144 {
+        let url = match t17_attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
+        let data = match t17_fetch_bytes(url, 262144)? { .Ok(d) => d, .Err(e) => return .Err(e) }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        pairs.push(("text".clone(), t00_jstr(text)))
+    } else {
+        let url = match t17_attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
+        pairs.push(("link".clone(), t00_jstr(url)))
+    }
+    .Ok(t17_py_pretty(t17_json_pairs_to_obj(pairs)))
+}
+
+fn t17_upload_headers_ctype(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "Content-Type" { if values[i] is .Str { value } { return value.clone() } }
+        }
+    }
+    "".clone()
+}
+
+fn t17_tool_create_attachment_upload(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args.clone(), "task_id").unwrap_or(0)
+    let filename = t17_a_str(args.clone(), "filename").unwrap_or("".clone())
+    let size = t17_a_int(args.clone(), "size").unwrap_or(0)
+    let ct = t17_a_str(args.clone(), "content_type").unwrap_or("".clone())
+    let body = t00_jobj([("filename", t00_jstr(filename.clone())), ("content_type", t00_jstr(ct)), ("size", t00_jnum(size))])
+    let up = match t17_api_json(req.clone(), token.clone(), "POST", "/api/v1/tasks/${tid}/attachments/start/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let upload_id = t00_str_arg(up.clone(), "file_id", "")
+    let upload_url = t00_str_arg(up.clone(), "upload_url", "")
+    let headers_v = t00_at(up.clone(), "upload_headers")
+    let ctype = t17_upload_headers_ctype(headers_v.clone())
+    let expires = t00_str_arg(up, "expires_at", "")
+    let curl = "curl -sS --fail -T <path-to-${filename}> -H 'Content-Type: ${ctype}' '${upload_url}'"
+    let next = "attach(task_id=${tid}, upload_id=\"${upload_id}\")"
+    let out = t00_jobj([
+        ("upload_id", t00_jstr(upload_id.clone())), ("upload_url", t00_jstr(upload_url)),
+        ("upload_headers", t02_json_encode_value(headers_v, false)), ("expires_at", t00_jstr(expires)),
+        ("curl", t00_jstr(curl)), ("next", t00_jstr(next)),
+    ])
+    .Ok(t17_py_pretty(out))
+}
+
+fn t17_tool_attach(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args.clone(), "task_id").unwrap_or(0)
+    let upload_id = t17_a_str(args.clone(), "upload_id").unwrap_or("".clone())
+    let mut_pairs: Vec<(str, str)> = [("file_id", t00_jstr(upload_id))]
+    if t17_a_int(args, "comment_id") is .Some(c) { mut_pairs.push(("comment", t00_jnum(c))) }
+    t17_api_ok(req, token, "POST", "/api/v1/tasks/${tid}/attachments/finish/", t17_json_pairs_to_obj(mut_pairs), ws, act_as)?
+}
+
+fn t17_b64_valid(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return true }
+    if n % 4 != 0 { return false }
+    let mut_pad: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47
+        if c == 61 {
+            if i < n - 2 { return false }
+            mut_pad += 1
+        } else if mut_pad > 0 { return false }
+        else if !ok { return false }
+    }
+    true
+}
+
+fn t17_tool_add_attachment(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = t17_a_int(args.clone(), "task_id").unwrap_or(0)
+    let filename = t17_a_str(args.clone(), "filename").unwrap_or("".clone())
+    let b64 = t17_a_str(args.clone(), "content_base64").unwrap_or("".clone())
+    let ct = t17_a_str(args.clone(), "content_type").unwrap_or("".clone())
+    let comment_id = t17_a_int(args, "comment_id")
+    if std.text.char_count(b64.clone()) > (1048576 * 4) / 3 + 8 {
+        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.".clone())
+    }
+    if !t17_b64_valid(b64.clone()) {
+        return .Ok("Error 400: content_base64 isn't valid base64.".clone())
+    }
+    let data = match try { std.enc.base64_decode_vec(b64.clone(), .Standard)? } catch { _ => return .Ok("Error 400: content_base64 isn't valid base64.".clone()) } { v => v }
+    if data.len().to_i64() > 1048576 {
+        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.".clone())
+    }
+    let boundary = "----vtodoMcpBoundary7MA4YWxkTrZu0gW"
+    let body = std.bytes.Bytes.new()
+    if comment_id is .Some(c) {
+        body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n${c}\r\n")
+    }
+    let ctype = if ct.len() > 0 { ct } else { "application/octet-stream".clone() }
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: ${ctype}\r\n\r\n")
+    body.push_bytes(data.clone())
+    body.push_str("\r\n--${boundary}--\r\n")
+    let resp = t17_route_inner(req, token, "POST", "/api/v1/tasks/${tid}/attachments/", body.into_vec(), "multipart/form-data; boundary=${boundary}".clone(), ws, act_as)?
+    if resp.status >= 400 { return .Err(t17_api_error(resp)) }
+    .Ok(t17_py_pretty(resp.text))
+}
+
+fn t17_tool_delete_attachment(req: artery.Request, token: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (ws, act_as) = match t17_client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = t17_a_int(args, "id").unwrap_or(0)
+    let r = t17_api(req, token, "DELETE", "/api/v1/attachments/${id}/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(t17_api_error(r)) }
+    .Ok("Attachment ${id} deleted.".clone())
 }
 
 pub fn t17_account_tz(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -140,16 +913,48 @@ fn t17_resource_tasks(req: artery.Request, token: str, actor_id: i64, overdue: b
     .Ok(t17_py_pretty(t00_jarr(kept)))
 }
 
-fn t17_dispatch_tool_stub(req: artery.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
-    let _ = args
+fn t17_dispatch_tool_inner(req: artery.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> Result<str, T17Err> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    if name == "list_workspaces" { return t17_tool_list_workspaces(req, token)? }
+    if name == "list_tasks" { return t17_tool_list_tasks(req, token, args)? }
+    if name == "get_task" { return t17_tool_get_task(req, token, args)? }
+    if name == "create_task" { return t17_tool_create_task(req, token, args)? }
+    if name == "update_task" { return t17_tool_update_task(req, token, args)? }
+    if name == "delete_task" { return t17_tool_delete_task(req, token, args)? }
+    if name == "move_task" { return t17_tool_move_task(req, token, args)? }
+    if name == "move_to_workspace" { return t17_tool_move_to_workspace(req, token, args)? }
+    if name == "list_projects" { return t17_tool_list_projects(req, token, args)? }
+    if name == "create_project" { return t17_tool_create_project(req, token, args)? }
+    if name == "update_project" { return t17_tool_update_project(req, token, args)? }
+    if name == "delete_project" { return t17_tool_delete_project(req, token, args)? }
+    if name == "reorder_tasks" { return t17_tool_reorder_tasks(req, token, args)? }
+    if name == "export_tasks" { return t17_tool_export_tasks(req, token, args)? }
+    if name == "import_tasks" { return t17_tool_import_tasks(req, token, args)? }
+    if name == "list_agents" { return t17_tool_list_agents(req, token)? }
+    if name == "list_fields" { return t17_tool_list_fields(req, token, args)? }
+    if name == "list_assignees" { return t17_tool_list_assignees(req, token, args)? }
+    if name == "claim_task" { return t17_tool_claim_task(req, token, args)? }
+    if name == "release_task" { return t17_tool_release_task(req, token, args)? }
+    if name == "claim_next_task" { return t17_tool_claim_next_task(req, token, args)? }
+    if name == "list_comments" { return t17_tool_list_comments(req, token, args)? }
+    if name == "add_comment" { return t17_tool_add_comment(req, token, args)? }
+    if name == "delete_comment" { return t17_tool_delete_comment(req, token, args)? }
+    if name == "list_attachments" { return t17_tool_list_attachments(req, token, args)? }
+    if name == "get_attachment" { return t17_tool_get_attachment(req, token, args)? }
+    if name == "create_attachment_upload" { return t17_tool_create_attachment_upload(req, token, args)? }
+    if name == "attach" { return t17_tool_attach(req, token, args)? }
+    if name == "add_attachment" { return t17_tool_add_attachment(req, token, args)? }
+    if name == "delete_attachment" { return t17_tool_delete_attachment(req, token, args)? }
+    if name == "list_activity" { return t17_tool_list_activity(req, token, args)? }
+    if name == "list_statuses" { return t17_tool_list_statuses(req, token, args)? }
+    if name == "update_status" { return t17_tool_update_status(req, token, args)? }
     if name == "resource_statuses" { return t17_resource_statuses(req, token)? }
     if name == "resource_tasks_today" { return t17_resource_tasks(req, token, actor_id, false)? }
     if name == "resource_tasks_overdue" { return t17_resource_tasks(req, token, actor_id, true)? }
-    .Err(T17Err { status: 0, detail: "MCP tool dispatch is added in T18" })
+    .Err(T17Err { status: 0, detail: "unknown tool" })
 }
 
 pub fn t17_dispatch_tool(req: artery.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> McpToolOut needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
-    match t17_dispatch_tool_stub(req, token, actor_id, name, args)? {
+    match t17_dispatch_tool_inner(req, token, actor_id, name, args)? {
         .Ok(s) => McpToolOut { ok: true, result: s, error: "" },
         .Err(e) => McpToolOut { ok: true, result: t17_err_text(e), error: "" },
     }

@@ -79,6 +79,7 @@ const baseEnv = {
 
 let containerStarted = false;
 let djangoChild = null;
+let djangoAsgiChild = null;
 let mf = null;
 let cleanupDone = false;
 
@@ -86,6 +87,7 @@ async function cleanup() {
 	if (cleanupDone) return;
 	cleanupDone = true;
 	try { if (djangoChild) { djangoChild.kill("SIGTERM"); await new Promise((r) => { djangoChild.once("exit", r); setTimeout(r, 2000); }); } } catch {}
+	try { if (djangoAsgiChild) { djangoAsgiChild.kill("SIGTERM"); await new Promise((r) => { djangoAsgiChild.once("exit", r); setTimeout(r, 2000); }); } } catch {}
 	try { if (mf) await mf.dispose(); } catch {}
 	try { if (vup.server) await new Promise((r) => vup.server.close(r)); } catch {}
 	try { if (containerStarted) { run("docker", ["rm", "-f", pgName]); containerStarted = false; } } catch {}
@@ -97,6 +99,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 }
 process.on("exit", () => {
 	try { if (djangoChild) djangoChild.kill("SIGKILL"); } catch {}
+	try { if (djangoAsgiChild) djangoAsgiChild.kill("SIGKILL"); } catch {}
 	try { if (containerStarted) run("docker", ["rm", "-f", pgName]); } catch {}
 });
 
@@ -134,6 +137,24 @@ async function startDjango(port, env) {
 		await new Promise((r) => setTimeout(r, 500));
 	}
 	throw new Error(`Django did not become ready:\n${err}`);
+}
+
+async function startDjangoAsgi(port, env) {
+	let err = "";
+	const child = spawn(py, ["-m", "uvicorn", "config.asgi:application", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"], {
+		cwd: repo, env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"],
+	});
+	djangoAsgiChild = child;
+	child.stderr.on("data", (d) => { err = (err + d.toString()).slice(-12000); api.asgiErr = err; });
+	for (let i = 0; i < 120; i++) {
+		if (child.exitCode !== null) throw new Error(`Django ASGI exited early (${child.exitCode}):\n${err}`);
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/up/`, { headers: { host: "todo.crowder.cloud" } });
+			if (res.status === 200) { await res.text(); return child; }
+		} catch {}
+		await new Promise((r) => setTimeout(r, 500));
+	}
+	throw new Error(`Django ASGI did not become ready:\n${err}`);
 }
 
 async function startWorker(port) {
@@ -187,6 +208,13 @@ async function startFakeVUpload() {
 		const u = new URL(req.url, "http://127.0.0.1");
 		if (u.pathname.startsWith("/bucket/vtodo/")) {
 			const id = u.pathname.slice("/bucket/vtodo/".length);
+			if (req.method === "GET" || req.method === "HEAD") {
+				const obj = vup.objects.get(id);
+				if (!obj) { vupJson(res, 404, { error: { code: "not_found", message: "no such object" } }); return; }
+				const ct = obj.content_type || "application/octet-stream";
+				res.writeHead(200, { "content-type": ct, "content-length": String(obj.data.length) });
+				res.end(req.method === "HEAD" ? undefined : obj.data); return;
+			}
 			if (req.method !== "PUT") { vupJson(res, 405, {}); return; }
 			const body = await vupRead(req);
 			vup.objects.set(id, { data: body, content_type: req.headers["content-type"] ?? "" });
@@ -241,7 +269,7 @@ async function startFakeVUpload() {
 				let disp = u.searchParams.get("disposition") || "attachment";
 				const inlineOk = ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(f.content_type);
 				if (disp !== "inline" || !inlineOk) disp = "attachment";
-				vupJson(res, 200, { url: `https://bucket.test/vtodo/${id}?get=1&disposition=${disp}`, disposition: disp, expires_at: "2026-01-01T00:05:00Z" });
+				vupJson(res, 200, { url: `http://127.0.0.1:${vup.port}/bucket/vtodo/${id}?get=1&disposition=${disp}`, disposition: disp, expires_at: "2026-01-01T00:05:00Z" });
 				return;
 			}
 			if (!fm[2] && req.method === "DELETE") {
@@ -485,7 +513,6 @@ function allow(groupName, label, reason, reasonRef) {
 const notBuilt = [
 	"web board/list/my-work/calendar/settings/workspaces/projects/admin-panel pages and HTMX partials (T19-T22)",
 	"waitlist, landing, assetlinks, static files (T03/T22; separate dev/check_t03.mjs covers T03)",
-	"MCP host /mcp tools/resources (T17/T18)",
 	"calendar/web reschedule POST /calendar/tasks/<id>/reschedule/ and web task forms (T20)",
 	"GET/POST /o/applications/* management UI (dropped by owner decision; 404 in port)",
 ];
@@ -507,10 +534,11 @@ function matchAllowed(groupName, label) {
 }
 
 async function compare(g, label, spec, opts = {}) {
-	const dBase = `http://127.0.0.1:${api.djangoPort}`;
-	const wBase = `http://127.0.0.1:${api.workerPort}`;
 	const dSpec = typeof spec === "function" ? spec("django") : spec;
 	const wSpec = typeof spec === "function" ? spec("worker") : spec;
+	const asgi = dSpec.asgi === true || wSpec.asgi === true;
+	const dBase = `http://127.0.0.1:${asgi ? api.djangoAsgiPort : api.djangoPort}`;
+	const wBase = `http://127.0.0.1:${api.workerPort}`;
 	activeNow = Date.now() / 1000;
 	const [d, w] = await Promise.all([send(dBase, dSpec, "django"), send(wBase, wSpec, "worker")]);
 	g.cases++;
@@ -2522,6 +2550,7 @@ async function runOAuthMeta() {
 	allow("oauth meta", "GET /.well-known/oauth-protected-resource", "root protected-resource metadata names this host's MCP resource", "ADDRESSES.md section 2 (MCP resource <new>/mcp)");
 	allow("oauth meta", "POST /.well-known/oauth-authorization-server", "metadata is GET only in the port (405); Django CSRF rejects before the view", "CONTRACT section 4 / dev/check_t03.mjs metadata GET only");
 	allow("oauth meta", "POST /.well-known/oauth-protected-resource", "metadata is GET only in the port (405); Django CSRF rejects before the view", "CONTRACT section 4 / dev/check_t03.mjs metadata GET only");
+	allow("oauth meta", "GET /.well-known/oauth-protected-resource/mcp", "MCP metadata sets Cache-Control public,max-age=3600 like FastMCP does on the ASGI MCP host; the WSGI comparison server omits it", "CONTRACT / Django FastMCP metadata cache header");
 	for (const p of [
 		"/.well-known/oauth-authorization-server",
 		"/o/.well-known/oauth-authorization-server",
@@ -3704,13 +3733,500 @@ async function runAttachments() {
 	await compareTables("attachments");
 }
 
+
+// ── MCP host /mcp (T17/T18) ─────────────────────────────────────────────────
+function mcpHeaders(extra = {}) {
+	return { accept: "application/json, text/event-stream", "content-type": "application/json", ...extra };
+}
+function rpcBody(method, params, id = 1, extra = {}) {
+	return JSON.stringify({ jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}), ...extra });
+}
+async function mcpReq(g, label, req, opts = {}) {
+	if (!djangoAsgiChild) await startDjangoAsgi(api.djangoAsgiPort, api.env);
+	const build = (side) => {
+		const r = typeof req === "function" ? req(side) : req;
+		const spec = {
+			asgi: true,
+			method: r.method ?? "POST",
+			path: r.path ?? "/mcp",
+			headers: mcpHeaders(r.headers ?? {}),
+			auth: r.token ? { kind: "bearer", value: r.token } : undefined,
+			body: r.body,
+		};
+		if (r.rawBody !== undefined) spec.body = r.rawBody;
+		if (r.noAuth) spec.auth = undefined;
+		return spec;
+	};
+	return compare(g, label, typeof req === "function" ? build : build("django"), opts);
+}
+function toolCallBody(name, args = {}, id = 1) {
+	return rpcBody("tools/call", { name, arguments: args }, id);
+}
+const MCP_OWNER = "oauth-owner-active";
+const MCP_MEMBER = "oauth-member-active";
+const MCP_VIEWER = "oauth-viewer-active";
+const MCP_OUTSIDER = "oauth-outsider-active";
+const MCP_AGENT = "oauth-agent-active";
+
+async function runMcp() {
+	const g = group("mcp");
+	allow("mcp", "metadata root*", "root protected-resource metadata is served on every host in the port; Django FastMCP mounts only the /mcp metadata path", "ADDRESSES.md section 1/2");
+	allow("mcp", "export_tasks shared*", "timed DUE/DTSTART use TZID in the caller's zone (local due_time)", "RULES.md: vTodo time of day is the person's local time everywhere");
+	allow("mcp", "schema empty export_tasks", "timed DUE/DTSTART use TZID in the caller's zone (local due_time)", "RULES.md: vTodo time of day is the person's local time everywhere");
+	const owner = { token: MCP_OWNER };
+	const call = (label, name, args = {}, extra = {}) => mcpReq(g, label, {
+		...owner, ...extra,
+		body: toolCallBody(name, args, extra.id ?? 1),
+	}, extra.opts ?? {});
+	const tools = async (label, body, extra = {}) => mcpReq(g, label, { ...owner, ...extra, body }, extra.opts ?? {});
+
+	// ── protocol / host / auth ───────────────────────────────────────────
+	await mcpReq(g, "unauthenticated POST", { noAuth: true, body: rpcBody("tools/list") });
+	await mcpReq(g, "bad token", { token: "nope", body: rpcBody("tools/list") });
+	await mcpReq(g, "expired token", { token: "oauth-owner-expired", body: rpcBody("tools/list") });
+	await mcpReq(g, "wrong scope token", { token: "oauth-wrong-scope", body: rpcBody("tools/list") });
+	await mcpReq(g, "wrong resource token", { token: "oauth-wrong-resource", body: rpcBody("tools/list") });
+	allow("mcp", "old resource token new host", "old and new MCP resources are accepted as aliases for the same vTodo app in the port", "ADDRESSES.md section 2.3");
+	await mcpReq(g, "old resource token new host", { token: "oauth-owner-old", body: rpcBody("tools/list") });
+	await mcpReq(g, "device oauth token", { token: "oauth-device-owner", body: rpcBody("tools/list") });
+	await mcpReq(g, "session auth not bearer", { noAuth: true, headers: { cookie: `sessionid=${seed.users.owner.session.django}` }, body: rpcBody("tools/list") });
+	await mcpReq(g, "GET mcp no sse", { method: "GET", headers: { accept: "application/json" } });
+	await mcpReq(g, "GET mcp sse", { method: "GET", headers: { accept: "text/event-stream" }});
+	await mcpReq(g, "DELETE mcp", { method: "DELETE" });
+	await mcpReq(g, "PUT mcp", { method: "PUT", body: "{}" });
+	await mcpReq(g, "PATCH mcp", { method: "PATCH", body: "{}" });
+	await mcpReq(g, "OPTIONS mcp", { method: "OPTIONS", headers: { } });
+	await mcpReq(g, "metadata root", { method: "GET", path: "/.well-known/oauth-protected-resource", headers: { accept: "*/*" }, noAuth: true });
+	await mcpReq(g, "metadata mcp", { method: "GET", path: "/.well-known/oauth-protected-resource/mcp", headers: { accept: "*/*" }, noAuth: true });
+	await mcpReq(g, "metadata POST", { method: "POST", path: "/.well-known/oauth-protected-resource/mcp", noAuth: true }, { norm: (v) => typeof v === "string" && /^[A-Z, ]+$/.test(v) && v.includes(",") ? v.split(", ").sort().join(", ") : v });
+	await mcpReq(g, "metadata OPTIONS", { method: "OPTIONS", path: "/.well-known/oauth-protected-resource/mcp", noAuth: true });
+
+	await mcpReq(g, "content type text", { headers: { "content-type": "text/plain" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "content type missing", { headers: { "content-type": "" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "content type charset", { headers: { "content-type": "application/json; charset=utf-8" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "content type json second in list", { headers: { "content-type": "text/plain, application/json; charset=utf-8" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "content type json first in list", { headers: { "content-type": "application/json, text/plain" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "accept wildcard", { headers: { accept: "*/*" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "accept missing", { headers: { accept: "" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "accept only json", { headers: { accept: "application/json" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "accept only sse", { headers: { accept: "text/event-stream" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "accept json with q", { headers: { accept: "application/json; q=0.9" }, body: rpcBody("tools/list") });
+	await mcpReq(g, "slash redirect POST", { path: "/mcp/", body: rpcBody("tools/list") });
+	await mcpReq(g, "slash redirect query", { path: "/mcp/?x=1", method: "GET", headers: { accept: "text/event-stream" } });
+	const hugePad = "x".repeat(4 * 1024 * 1024 + 1);
+	await mcpReq(g, "body too large", { rawBody: `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"${hugePad}"}` });
+	await mcpReq(g, "bogus protocol header", { headers: { "mcp-protocol-version": "2020-01-01" }, body: rpcBody("tools/list") });
+	for (const v of ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", ""]) {
+		await mcpReq(g, `protocol header ${v || "empty"}`, { headers: { "mcp-protocol-version": v }, body: rpcBody("tools/list") });
+	}
+	await mcpReq(g, "empty body", { headers: { "content-type": "application/json" }, body: undefined });
+	await mcpReq(g, "bad json", { body: "{bad" });
+	for (const bad of ["{", "[", "{\"a\":}", "{\"a\":1,}", "{\"a\":1} trailing", "{}", "not json", "{\"a\" 1}", "\"unterminated", "[1,]", "{\"a\":1,,\"b\":2}"]) {
+		await mcpReq(g, `parse ${bad}`, { rawBody: bad });
+	}
+	await mcpReq(g, "empty string json", { rawBody: "" });
+	await mcpReq(g, "json null", { rawBody: "null" });
+	await mcpReq(g, "json array", { rawBody: "[]" });
+	await mcpReq(g, "json string", { rawBody: "\"x\"" });
+	await mcpReq(g, "json number", { rawBody: "3" });
+	await mcpReq(g, "batch array", { rawBody: `[${rpcBody("ping", undefined, 1)}]` });
+
+	// ── initialize / ping / lists ────────────────────────────────────────
+	for (const v of ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "bogus"]) {
+		await tools(`initialize ${v}`, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v, capabilities: {}, clientInfo: { name: "probe", version: "1.0" } } }));
+	}
+	await tools("initialize missing params", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }));
+	await tools("initialize bad capabilities", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: "x", clientInfo: { name: "p", version: "1" } } }));
+	await tools("ping", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+	await tools("ping params obj", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: {} }));
+	await tools("ping params list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: [] }));
+	await tools("notifications initialized", JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+	await tools("notification no id", JSON.stringify({ jsonrpc: "2.0", method: "ping" }));
+	await tools("response posted", JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+	await tools("error posted", JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: 1, message: "x" } }));
+	for (const id of ["abc", 5, -2, 1.5, true, null]) {
+		await tools(`id ${JSON.stringify(id)}`, JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }));
+	}
+	await tools("missing jsonrpc", JSON.stringify({ id: 1, method: "ping" }));
+	await tools("bad jsonrpc literal", JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }));
+	await tools("missing method", JSON.stringify({ jsonrpc: "2.0", id: 1 }));
+	await tools("method number", JSON.stringify({ jsonrpc: "2.0", id: 1, method: 4 }));
+	await tools("orphan notification missing method", JSON.stringify({ jsonrpc: "2.0" }));
+	await tools("orphan response missing result", JSON.stringify({ jsonrpc: "2.0", id: 1 }));
+	await tools("unknown method", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "bogus/method" }));
+	await tools("valid completion no handler", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "completion/complete", params: { ref: { type: "ref/prompt", name: "x" }, argument: { name: "a", value: "b" } } }));
+	await tools("valid subscribe no handler", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/subscribe", params: { uri: "vtodo://statuses" } }));
+	await tools("valid unsubscribe no handler", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/unsubscribe", params: { uri: "vtodo://statuses" } }));
+	await tools("prompts/get unknown", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "prompts/get", params: { name: "nope" } }));
+	const tl = await tools("tools/list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }));
+	if (tl.d?.text !== tl.w?.text) {
+		let i = 0;
+		while (i < tl.d.text.length && i < tl.w.text.length && tl.d.text[i] === tl.w.text[i]) i++;
+		throw new Error(`tools/list text is not byte-exact at ${i}: django=${JSON.stringify(tl.d.text.slice(Math.max(0, i - 40), i + 80))} worker=${JSON.stringify(tl.w.text.slice(Math.max(0, i - 40), i + 80))}`);
+	}
+	// Generated schema validation matrix: empty args and one wrong-typed argument per property.
+	const toolSchemas = tl.d.json.result.tools;
+	function badFor(prop) {
+		let p = prop;
+		if (Array.isArray(p.anyOf)) {
+			const nonNull = p.anyOf.filter((x) => x.type !== "null");
+			if (nonNull.some((x) => x.type === "integer") && nonNull.some((x) => x.type === "string")) return [];
+			if (nonNull.length === 1) p = nonNull[0];
+			else return [];
+		}
+		if (p.type === "string") return 123;
+		if (p.type === "integer") return "abc";
+		if (p.type === "boolean") return "maybe";
+		if (p.type === "array") return p.items?.type === "integer" ? ["x"] : [5];
+		if (p.type === "object" || p.additionalProperties) return "notadict";
+		return [];
+	}
+	for (const t of toolSchemas) {
+		await call(`schema empty ${t.name}`, t.name, {});
+		for (const [arg, prop] of Object.entries(t.inputSchema.properties ?? {})) {
+			await call(`schema bad ${t.name}.${arg}`, t.name, { [arg]: badFor(prop) });
+		}
+	}
+	await call("schema dict str value", "create_task", { title: "x", field_reasons: { a: 5 } });
+	await call("schema json list string", "reorder_tasks", { ids: "[100,101]", workspace: 14 });
+	await call("schema json dict valid", "list_tasks", { custom_fields: "{\"Priority\":\"Critical\"}", workspace: 14 });
+	await tools("tools/list empty params", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }));
+	await tools("tools/list cursor", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { cursor: "x" } }));
+	await tools("tools/list cursor number", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { cursor: 3 } }));
+	const rl = await tools("resources/list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/list" }));
+	if (rl.d?.text !== rl.w?.text) throw new Error("resources/list text is not byte-exact between Django and Worker");
+	await tools("resources/templates/list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/templates/list" }));
+	await tools("prompts/list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "prompts/list" }));
+	await tools("logging/setLevel", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "logging/setLevel", params: { level: "info" } }));
+	await tools("completion/complete", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "completion/complete", params: {} }));
+
+	// ── resources ────────────────────────────────────────────────────────
+	for (const uri of ["vtodo://statuses", "vtodo://tasks/today", "vtodo://tasks/overdue", "vtodo://missing"]) {
+		await tools(`resource read ${uri}`, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri } }));
+	}
+	await tools("resource read missing uri", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: {} }));
+	// Resource today/overdue: caller account timezone (Django uses server local date; port follows BUGS #10).
+	const localDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+	const dateInZone = (zone) => {
+		const parts = new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+		const get = (t) => parts.find((p) => p.type === t).value;
+		return `${get("year")}-${get("month")}-${get("day")}`;
+	};
+	const serverToday = localDate(new Date());
+	const tzChoices = [
+		{ name: "plus", zone: "Pacific/Kiritimati", token: seed.mcp_extra.tzplus },
+		{ name: "minus", zone: "Pacific/Pago_Pago", token: seed.mcp_extra.tzminus },
+	];
+	const tzChoice = tzChoices.find((c) => dateInZone(c.zone) !== serverToday) ?? tzChoices[0];
+	const tzLocalToday = dateInZone(tzChoice.zone);
+	const tzDue = tzLocalToday > serverToday ? serverToday : tzLocalToday;
+	await mcpReq(g, `create tz task (${tzChoice.name})`, { token: tzChoice.token, body: toolCallBody("create_task", { title: "Timezone due task", due_date: tzDue }, 1) });
+	allow("mcp", "resource read tz today", "MCP today resource uses the caller account timezone; Django uses the server date", "port/BUGS.md #10");
+	allow("mcp", "resource read tz overdue", "MCP overdue resource uses the caller account timezone; Django uses the server date", "port/BUGS.md #10");
+	await mcpReq(g, "resource read tz today", { token: tzChoice.token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "vtodo://tasks/today" } }) });
+	await mcpReq(g, "resource read tz overdue", { token: tzChoice.token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "vtodo://tasks/overdue" } }) });
+
+	// ── tool schema validation / unknown ─────────────────────────────────
+	await call("unknown tool", "does_not_exist");
+	await call("list_workspaces", "list_workspaces");
+	await tools("arguments null", toolCallBody("list_workspaces", null));
+	await tools("arguments omitted", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_workspaces" } }));
+	await tools("arguments array", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_workspaces", arguments: [] } }));
+	await tools("tools/call missing name", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { arguments: {} } }));
+	await call("missing required", "get_task", {});
+	await call("bad int", "get_task", { id: "abc" });
+	await call("float int", "get_task", { id: 1.5 });
+	await call("string int", "get_task", { id: "100" });
+	await call("bool int", "get_task", { id: true });
+	await call("json string list", "reorder_tasks", { ids: "[100,101]" });
+	await call("bad list elem", "reorder_tasks", { ids: [100, "x"] });
+	await call("bad union", "list_projects", { workspace: [1] });
+	await call("dict field", "list_tasks", { custom_fields: "{\"Priority\":\"Critical\"}" });
+	await call("bad dict value", "create_task", { title: "x", field_reasons: { "Waiting on": 5 } });
+	await call("bool parse", "list_tasks", { include_done: "yes" });
+	await call("bool bad", "list_tasks", { include_done: "maybe" });
+	await call("extra args ignored", "list_workspaces", { wat: 1 }, { body: toolCallBody("list_workspaces", { wat: 1 }) });
+	await call("unicode args", "create_task", { title: "café 🚀 \u0001" });
+	await call("emoji list_tasks", "list_tasks", { tags: ["🔥", "café"] });
+
+	// ── basic tools read/list/errors ────────────────────────────────────
+	await call("list_workspaces owner", "list_workspaces", {}, { token: MCP_OWNER });
+	await call("list_workspaces member", "list_workspaces", {}, { token: MCP_MEMBER });
+	await call("list_workspaces viewer", "list_workspaces", {}, { token: MCP_VIEWER });
+	await call("list_workspaces outsider", "list_workspaces", {}, { token: MCP_OUTSIDER });
+	await call("list_workspaces agent", "list_workspaces", {}, { token: MCP_AGENT });
+	await call("list_agents", "list_agents");
+	await call("list_fields personal", "list_fields");
+	await call("list_fields shared", "list_fields", { workspace: 14 });
+	await call("list_fields shared name", "list_fields", { workspace: "team" });
+	await call("list_fields unknown ws", "list_fields", { workspace: "Nope" });
+	await call("list_assignees shared", "list_assignees", { workspace: 14 });
+	await call("list_statuses", "list_statuses");
+	await call("list_statuses shared", "list_statuses", { workspace: "Team" });
+	await call("list_projects personal", "list_projects");
+	await call("list_projects shared", "list_projects", { workspace: 14 });
+	await call("list_projects shared archived", "list_projects", { workspace: 14, include_archived: true });
+	await call("list_tasks personal", "list_tasks");
+	await call("list_tasks shared", "list_tasks", { workspace: 14 });
+	await call("list_tasks shared archived", "list_tasks", { workspace: 14, include_archived: true });
+	await call("list_tasks shared include_done", "list_tasks", { workspace: 14, include_done: true });
+	await call("list_tasks shared status done", "list_tasks", { workspace: 14, status: "done" });
+	await call("list_tasks shared status empty", "list_tasks", { workspace: 14, status: "" });
+	await call("list_tasks tags", "list_tasks", { workspace: 14, tags: ["home", "urgent"] });
+	await call("list_tasks exclude tags", "list_tasks", { workspace: 14, exclude_tags: ["home", "old"] });
+	await call("list_tasks project inbox", "list_tasks", { workspace: 14, project: "inbox" });
+	await call("list_tasks project name", "list_tasks", { workspace: 14, project: "chores" });
+	await call("list_tasks project none", "list_tasks", { workspace: 14, project: "none" });
+	await call("list_tasks project unknown", "list_tasks", { workspace: 14, project: "Nope" });
+	await call("list_tasks custom fields", "list_tasks", { workspace: 14, custom_fields: { Priority: "Critical", "Waiting on": null } });
+	await call("list_tasks assignee me", "list_tasks", { workspace: 14, assignee: "me" });
+	await call("list_tasks assignee none", "list_tasks", { workspace: 14, assignee: "none" });
+	await call("list_tasks claimable", "list_tasks", { workspace: 14, claimable: true });
+	await call("list_tasks act_as agent", "list_tasks", { workspace: 14, act_as: "Owner Agent" });
+	await call("get_task shared", "get_task", { id: 100, workspace: 14 });
+	await call("get_task shared viewer", "get_task", { id: 100, workspace: 14 }, { token: MCP_VIEWER });
+	await call("get_task outsider shared", "get_task", { id: 100, workspace: 14 }, { token: MCP_OUTSIDER });
+	await call("get_task personal missing", "get_task", { id: 100 });
+	await call("get_task unknown id", "get_task", { id: 99999, workspace: 14 });
+	await call("list_comments", "list_comments", { task_id: 100, workspace: 14 });
+	await call("list_activity", "list_activity", { task_id: 100, workspace: 14 });
+	await call("list_attachments", "list_attachments", { task_id: 100, workspace: 14 });
+	await call("export_tasks shared", "export_tasks", { workspace: 14 });
+	await call("import_tasks dry", "import_tasks", { ics: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nEND:VCALENDAR\r\n", workspace: 14 });
+	await call("import_tasks bad", "import_tasks", { ics: "not ics", workspace: 14 });
+
+	// ── statuses / projects / comments / tasks writes ─────────────────────
+	await call("update_status viewer", "update_status", { slug: "todo", color: "#112233", workspace: 14 }, { token: MCP_VIEWER });
+	await call("update_status member", "update_status", { slug: "todo", color: "#112233", workspace: 14 }, { token: MCP_MEMBER });
+	await call("update_status owner", "update_status", { slug: "todo", color: "#112233", workspace: 14 });
+	await call("update_status owner reset", "update_status", { slug: "todo", color: "", workspace: 14 });
+
+	await call("create_project shared", "create_project", { name: "MCP Project", color: "teal", workspace: 14 });
+	await call("create_project duplicate", "create_project", { name: "MCP Project", workspace: 14 });
+	await call("create_project viewer", "create_project", { name: "No", workspace: 14 }, { token: MCP_VIEWER });
+	await call("update_project by name", "update_project", { project: "mcp project", name: "MCP Renamed", workspace: 14 });
+	await call("update_project inbox", "update_project", { project: "inbox", workspace: 14 });
+	const created = await call("create_task shared full", "create_task", { title: "MCP Task", notes: "note\nline", status: "todo", due_date: "2026-12-31", due_time: "09:30", duration_minutes: 45, tags: ["a", "b"], recurrence_days: 7, recurrence_from: "due_date", assignee: "Member", project: "Chores", custom_fields: { Priority: "Critical", Size: "M", "Waiting on": 2 }, field_reasons: { "Waiting on": "because" }, workspace: 14 });
+	const createdId = created.d?.json?.result?.structuredContent?.result ? JSON.parse(created.d.json.result.structuredContent.result).id : 0;
+	await call("create_task viewer", "create_task", { title: "No", workspace: 14 }, { token: MCP_VIEWER });
+	await call("create_task bad due date", "create_task", { title: "Bad", due_date: "not-a-date", workspace: 14 });
+	await call("create_task bad field reason", "create_task", { title: "Bad", custom_fields: { "Waiting on": 2 }, workspace: 14 });
+	await call("update_task fields", "update_task", { id: createdId, title: "MCP Updated", notes: "n2", status: "in_progress", due_date: "2027-01-02", due_time: "10:15", duration_minutes: 30, tags: ["c"], archived: false, recurrence_days: 3, recurrence_from: "completion", clear_assignee: true, project: "inbox", custom_fields: { Priority: "Low", Size: null }, field_reasons: { "Waiting on": "again" }, workspace: 14 });
+	await call("update_task clear due date", "update_task", { id: createdId, clear_due_date: true, workspace: 14 });
+	await call("update_task clear notes", "update_task", { id: createdId, clear_notes: true, clear_duration: true, clear_recurrence: true, workspace: 14 });
+	await call("update_task archive", "update_task", { id: createdId, archived: true, workspace: 14 });
+	await call("update_task unarchive", "update_task", { id: createdId, archived: false, workspace: 14 });
+	await call("update_task viewer", "update_task", { id: createdId, title: "No", workspace: 14 }, { token: MCP_VIEWER });
+	await call("move_task", "move_task", { id: createdId, new_status: "done", workspace: 14 });
+	await call("move_task bad status", "move_task", { id: createdId, new_status: "nope", workspace: 14 });
+	await call("update_task move back", "update_task", { id: createdId, status: "todo", workspace: 14 });
+	await call("reorder_tasks", "reorder_tasks", { ids: [103, 100, createdId], workspace: 14 });
+	await call("add_comment", "add_comment", { task_id: createdId, body: "hi 👋", workspace: 14 });
+	await call("list_comments after", "list_comments", { task_id: createdId, workspace: 14 });
+	await call("add_comment empty", "add_comment", { task_id: createdId, body: " ", workspace: 14 });
+	const comments = await call("list_comments find id", "list_comments", { task_id: createdId, workspace: 14 });
+	const commentId = comments.d?.json?.result?.structuredContent?.result ? (JSON.parse(comments.d.json.result.structuredContent.result)[0]?.id ?? 0) : 0;
+	await call("delete_comment viewer", "delete_comment", { comment_id: commentId, workspace: 14 }, { token: MCP_VIEWER });
+	await call("delete_comment", "delete_comment", { comment_id: commentId, workspace: 14 });
+	await call("delete_comment again", "delete_comment", { comment_id: commentId, workspace: 14 });
+	await call("list_activity created", "list_activity", { task_id: createdId, workspace: 14 });
+	await call("move_to_workspace", "move_to_workspace", { ids: [createdId], to: "Personal", project: "Mine", workspace: 14 });
+	await call("get_task moved", "get_task", { id: createdId });
+	await call("delete_task moved", "delete_task", { id: createdId });
+	await call("get_task deleted", "get_task", { id: createdId });
+	await call("delete_project by name", "delete_project", { project: "MCP Renamed", workspace: 14 });
+	await call("delete_project inbox", "delete_project", { project: "inbox", workspace: 14 });
+
+	// claims and dependencies on seeded tasks
+	await call("claim_task viewer", "claim_task", { id: 100, workspace: 14 }, { token: MCP_VIEWER });
+	await call("claim_task owner", "claim_task", { id: 100, lease_seconds: 600, workspace: 14 });
+	await call("claim_task conflict", "claim_task", { id: 100, workspace: 14 }, { token: MCP_MEMBER });
+	await call("release_task agent conflict", "release_task", { id: 100, workspace: 14 }, { token: MCP_AGENT });
+	await call("release_task owner", "release_task", { id: 100, workspace: 14 });
+	await call("claim_next_task none", "claim_next_task", { workspace: 14 });
+	await call("claim_next_task agent", "claim_next_task", { workspace: 14, act_as: "Owner Agent" });
+	await call("update_task links", "update_task", { id: 101, add_blocked_by: [100], add_blocks: [105], workspace: 14 });
+	await call("update_task links conflict", "update_task", { id: 105, add_blocks: [100], workspace: 14 });
+	await call("update_task remove links", "update_task", { id: 101, remove_blocked_by: [100], remove_blocks: [105], workspace: 14 });
+	await call("create_task with links", "create_task", { title: "Linked", blocked_by: [99999], blocks: [100], workspace: 14 });
+
+	// ── roles, outside-workspace hiding, agents / act-as ─────────────────
+	for (const [label, token] of [["outsider", MCP_OUTSIDER], ["viewer", MCP_VIEWER]]) {
+		for (const [name, args] of [
+			["list_tasks", { workspace: 14 }], ["list_projects", { workspace: 14 }],
+			["list_statuses", { workspace: 14 }], ["list_fields", { workspace: 14 }],
+			["list_assignees", { workspace: 14 }], ["get_task", { id: 100, workspace: 14 }],
+			["list_comments", { task_id: 100, workspace: 14 }], ["list_activity", { task_id: 100, workspace: 14 }],
+			["list_attachments", { task_id: 100, workspace: 14 }],
+		]) await call(`${label} shared ${name}`, name, args, { token });
+	}
+	for (const [label, name, args] of [
+		["create_task", "create_task", { title: "No", workspace: 14 }],
+		["update_task", "update_task", { id: 100, title: "No", workspace: 14 }],
+		["delete_task", "delete_task", { id: 100, workspace: 14 }],
+		["move_task", "move_task", { id: 100, new_status: "done", workspace: 14 }],
+		["add_comment", "add_comment", { task_id: 100, body: "No", workspace: 14 }],
+		["delete_comment", "delete_comment", { comment_id: 300, workspace: 14 }],
+		["create_project", "create_project", { name: "No", workspace: 14 }],
+		["update_project", "update_project", { project: 30, name: "No", workspace: 14 }],
+		["delete_project", "delete_project", { project: 30, workspace: 14 }],
+		["reorder_tasks", "reorder_tasks", { ids: [100], workspace: 14 }],
+		["claim_task", "claim_task", { id: 100, workspace: 14 }],
+		["release_task", "release_task", { id: 100, workspace: 14 }],
+		["claim_next_task", "claim_next_task", { workspace: 14 }],
+		["update_status", "update_status", { slug: "todo", color: "#123456", workspace: 14 }],
+		["add_attachment", "add_attachment", { task_id: 100, filename: "no.txt", content_base64: "aGk=", workspace: 14 }],
+		["delete_attachment", "delete_attachment", { id: 999999, workspace: 14 }],
+		["create_attachment_upload", "create_attachment_upload", { task_id: 100, filename: "no.txt", size: 2, workspace: 14 }],
+		["move_to_workspace", "move_to_workspace", { ids: [100], to: 10, workspace: 14 }],
+	]) {
+		await call(`outsider shared ${label}`, name, args, { token: MCP_OUTSIDER });
+		await call(`viewer shared ${label}`, name, args, { token: MCP_VIEWER });
+	}
+	// act_as: by name/id, non-owner role, wrong owner, agent token itself, agent cannot act as another/owner-only.
+	await call("act_as list_tasks name", "list_tasks", { workspace: 14, act_as: "owner agent" });
+	await call("act_as list_tasks id", "list_tasks", { workspace: 14, act_as: 5 });
+	await call("act_as create_task and source", "create_task", { title: "Agent made", workspace: 14, act_as: "Owner Agent" });
+	await call("act_as update_task", "update_task", { id: 100, title: "Plan the week", workspace: 14, act_as: 5 });
+	await call("act_as add_comment", "add_comment", { task_id: 100, body: "agent note", workspace: 14, act_as: "Owner Agent" });
+	await call("act_as unknown name", "list_tasks", { workspace: 14, act_as: "Nobody" });
+	await call("act_as bad type", "list_tasks", { workspace: 14, act_as: [] });
+	await call("act_as member no such agent", "list_tasks", { workspace: 14, act_as: 5 }, { token: MCP_MEMBER });
+	await call("act_as agent cannot act as agent", "list_tasks", { workspace: 14, act_as: 5 }, { token: MCP_AGENT });
+	await call("agent token workspace", "list_tasks", { workspace: 14 }, { token: MCP_AGENT });
+	await call("agent token update_status", "update_status", { slug: "todo", color: "#112233", workspace: 14 }, { token: MCP_AGENT });
+	// unicode/emoji through mutating tools and comments
+	await call("unicode create project", "create_project", { name: "Café 🚀 Projékt", workspace: 14 });
+	await call("unicode update project", "update_project", { project: "Café 🚀 Projékt", color: "plum", workspace: 14 });
+	await call("unicode delete project", "delete_project", { project: "Café 🚀 Projékt", workspace: 14 });
+	await call("unicode create task", "create_task", { title: "Écrire 🚀 résumé", notes: "ligne 1 🌟", tags: ["café", "🚀"], workspace: 14 });
+	await call("unicode list task tags", "list_tasks", { tags: ["café", "🚀"], workspace: 14 });
+	await call("unicode add comment", "add_comment", { task_id: 100, body: "déjà vu ✨", workspace: 14 });
+
+	// ── attachments ──────────────────────────────────────────────────────
+	const optUuid = { norm: (v) => normUuids(normCurTime(v)) };
+	const start = await call("create_attachment_upload", "create_attachment_upload", { task_id: 100, filename: "hello.txt", size: 5, content_type: "text/plain", workspace: 14 }, { opts: optUuid });
+	const upId = {
+		django: start.d?.json?.result?.structuredContent?.result ? JSON.parse(start.d.json.result.structuredContent.result).upload_id : "",
+		worker: start.w?.json?.result?.structuredContent?.result ? JSON.parse(start.w.json.result.structuredContent.result).upload_id : "",
+	};
+	if (!upId.django || !upId.worker) throw new Error("attachment upload start did not return ids");
+	for (const side of ["django", "worker"]) {
+		const key = side === "django" ? "d" : "w";
+		const info = JSON.parse(start[key].json.result.structuredContent.result);
+		const put = await fetch(info.upload_url, { method: "PUT", headers: { "content-type": "text/plain" }, body: "hello" });
+		if (put.status !== 200) throw new Error(`fake upload PUT ${side} failed ${put.status}`);
+	}
+	await mcpReq(g, "attach", (side) => ({ token: MCP_OWNER, body: toolCallBody("attach", { task_id: 100, upload_id: upId[side], workspace: 14 }, 1) }), optUuid);
+	await call("list_attachments after attach", "list_attachments", { task_id: 100, workspace: 14 });
+	const listAtt = await call("list_attachments find", "list_attachments", { task_id: 100, workspace: 14 });
+	const attId = listAtt.d?.json?.result?.structuredContent?.result ? (JSON.parse(listAtt.d.json.result.structuredContent.result).find((a) => a.filename === "hello.txt")?.id ?? 0) : 0;
+	await call("get_attachment text", "get_attachment", { id: attId, workspace: 14 }, { opts: optUuid });
+	await call("get_attachment unknown", "get_attachment", { id: 999999, workspace: 14 });
+	await call("create_attachment_upload bad size", "create_attachment_upload", { task_id: 100, filename: "x.txt", size: -1, content_type: "text/plain", workspace: 14 });
+	await call("add_attachment bad base64", "add_attachment", { task_id: 100, filename: "x.txt", content_base64: "not base64!", workspace: 14 });
+	await call("add_attachment too big", "add_attachment", { task_id: 100, filename: "x.txt", content_base64: Buffer.alloc(1024 * 1024 + 1).toString("base64"), workspace: 14 });
+	const added = await call("add_attachment inline", "add_attachment", { task_id: 100, filename: "inline.txt", content_base64: Buffer.from("inline body 👋").toString("base64"), content_type: "text/plain", workspace: 14 }, { opts: optUuid });
+	const addedId = added.d?.json?.result?.structuredContent?.result ? JSON.parse(added.d.json.result.structuredContent.result).id : 0;
+	await call("get_attachment inline text", "get_attachment", { id: addedId, workspace: 14 }, { opts: optUuid });
+	await call("delete_attachment viewer", "delete_attachment", { id: addedId, workspace: 14 }, { token: MCP_VIEWER });
+	await call("delete_attachment", "delete_attachment", { id: addedId, workspace: 14 });
+	await call("delete_attachment again", "delete_attachment", { id: addedId, workspace: 14 });
+	// an image attachment returns a link, not text
+	const imgB64 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png-bytes")]).toString("base64");
+	const imgAdded = await call("add_attachment image", "add_attachment", { task_id: 100, filename: "pic.png", content_base64: imgB64, content_type: "image/png", workspace: 14 }, { opts: optUuid });
+	const imgId = imgAdded.d?.json?.result?.structuredContent?.result ? JSON.parse(imgAdded.d.json.result.structuredContent.result).id : 0;
+	await call("get_attachment image link", "get_attachment", { id: imgId, workspace: 14 }, { opts: optUuid });
+	await call("delete_attachment image", "delete_attachment", { id: imgId, workspace: 14 });
+
+	// ── tables after MCP mutations ───────────────────────────────────────
+	await compareTables("mcp");
+
+	// Concurrent claim race through the MCP endpoint on both sides: exactly one caller wins.
+	{
+		const race = await call("race task create", "create_task", { title: "Race claim", workspace: 14 });
+		const raceId = race.d?.json?.result?.structuredContent?.result ? JSON.parse(race.d.json.result.structuredContent.result).id : 0;
+		async function rawRpc(side, token, bodyObj) {
+			const headers = { ...mcpHeaders(), authorization: `Bearer ${token}` };
+			if (side === "django") {
+				headers.host = "todo.crowder.cloud";
+				headers["x-forwarded-proto"] = "https";
+				const res = await rawHttp(`http://127.0.0.1:${api.djangoAsgiPort}`, { path: "/mcp" }, headers, JSON.stringify(bodyObj), "POST");
+				let raw = Buffer.from(await res.arrayBuffer());
+				return { status: res.status, json: JSON.parse(raw.toString("utf8")) };
+			}
+			const res = await fetch(`http://127.0.0.1:${api.workerPort}/mcp`, { method: "POST", headers, body: JSON.stringify(bodyObj) });
+			let raw = Buffer.from(await res.arrayBuffer());
+			for (let i = 0; i < 3 && raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b; i++) { try { raw = gunzipSync(raw); } catch { break; } }
+			return { status: res.status, json: JSON.parse(raw.toString("utf8")) };
+		}
+		for (const side of ["django", "worker"]) {
+			const bodyA = toolCallBody("claim_task", { id: raceId, workspace: 14 }, 11);
+			const bodyB = toolCallBody("claim_task", { id: raceId, workspace: 14 }, 12);
+			const [a, b] = await Promise.all([rawRpc(side, MCP_OWNER, JSON.parse(bodyA)), rawRpc(side, MCP_MEMBER, JSON.parse(bodyB))]);
+			const texts = [a, b].map((x) => x.json?.result?.content?.[0]?.text ?? "");
+			const ok = texts.filter((x) => !x.startsWith("Error "));
+			const conflict = texts.filter((x) => x.startsWith("Error 409: Claimed by "));
+			if (a.status !== 200 || b.status !== 200 || ok.length !== 1 || conflict.length !== 1) {
+				throw new Error(`concurrent claim race ${side} failed: ${JSON.stringify({ a: a.json, b: b.json }).slice(0, 800)}`);
+			}
+			const winner = JSON.parse(ok[0]);
+			if (winner.id !== raceId || winner.claimed_by == null) throw new Error(`concurrent claim winner invalid on ${side}: ${ok[0].slice(0, 300)}`);
+		}
+	}
+
+	// Worker-only checks for the old MCP hostname (same Worker serves old and new addresses).
+	const mfHeader = { accept: "application/json, text/event-stream", "content-type": "application/json", "accept-encoding": "identity" };
+	async function mfMcp(uri, token) {
+		const r = await mf.dispatchFetch(uri, {
+			method: "POST",
+			headers: { ...mfHeader, authorization: `Bearer ${token}` },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_workspaces", arguments: {} } }),
+		});
+		let raw = Buffer.from(await r.arrayBuffer());
+		for (let i = 0; i < 3 && raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b; i++) { try { raw = gunzipSync(raw); } catch { break; } }
+		return { status: r.status, text: raw.toString("utf8"), headers: r.headers };
+	}
+	for (const [label, token] of [["old resource", seed.mcp_extra.owner_old], ["new resource", MCP_OWNER]]) {
+		const r = await mfMcp("https://mcp.vtodo.crowdersoup.com/mcp", token);
+		if (r.status !== 200 || !r.text.includes("Personal")) throw new Error(`old MCP host rejected ${label} token: ${r.status} ${r.text.slice(0, 200)}`);
+		const rn = await mfMcp("https://todo.crowder.cloud/mcp", token);
+		if (rn.status !== 200 || !rn.text.includes("Personal")) throw new Error(`new main host rejected ${label} token: ${rn.status} ${rn.text.slice(0, 200)}`);
+	}
+	{
+		const meta = await mf.dispatchFetch("https://mcp.vtodo.crowdersoup.com/.well-known/oauth-protected-resource/mcp");
+		const d = await meta.json();
+		if (meta.status !== 200 || d.resource !== "https://mcp.vtodo.crowdersoup.com/mcp" || JSON.stringify(d.authorization_servers) !== JSON.stringify(["https://vtodo.crowdersoup.com/o"])) throw new Error(`old MCP metadata mismatch: ${meta.status} ${JSON.stringify(d)}`);
+		const up = await mf.dispatchFetch("https://mcp.vtodo.crowdersoup.com/up");
+		if (up.status !== 200 || (await up.text()) !== "OK") throw new Error("old MCP health failed");
+		const oldMain = await mf.dispatchFetch("https://vtodo.crowdersoup.com/mcp", { method: "POST", headers: mfHeader, body: rpcBody("tools/list") });
+		if (oldMain.status !== 404) throw new Error(`old main host /mcp expected 404, got ${oldMain.status}`);
+	}
+}
+
+
+async function runMcpBugs() {
+	const kb = group("mcp known bugs");
+	allow("mcp known bugs", "update_status owner bad color", "status PATCH validates colour as empty or #RRGGBB (400) instead of storing arbitrary strings", "port/BUGS.md #3");
+	allow("mcp known bugs", "create_task bad status", "invalid status on create is rejected 400; Django creates an orphaned task", "port/BUGS.md #2");
+	const owner = { token: MCP_OWNER };
+	const kbCall = (label, name, args = {}, extra = {}) => mcpReq(kb, label, { ...owner, ...extra, body: toolCallBody(name, args, 1) }, extra.opts ?? {});
+	await kbCall("update_status owner bad color", "update_status", { slug: "todo", color: "red", workspace: 14 });
+	const badCreated = await kbCall("create_task bad status", "create_task", { title: "Bad", status: "nope", workspace: 14 });
+	if (!String(badCreated.w?.json?.result?.content?.[0]?.text ?? "").startsWith("Error 400:")) throw new Error("Worker did not reject invalid status via MCP");
+}
+
 async function main() {
 	waitMemory();
 	const pgPort = await freePort();
 	const djangoPort = await freePort();
+	const asgiPort = await freePort();
 	const workerPort = await freePort();
 	api.djangoPort = djangoPort;
+	api.djangoAsgiPort = asgiPort;
 	api.workerPort = workerPort;
+	const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
+	const want = (name) => only.length === 0 || only.includes(name);
 	await startFakeVUpload();
 	log(`fake vUpload on ${vup.port}`);
 	log(`starting throwaway Postgres ${pgName} on ${pgPort}`);
@@ -3760,8 +4276,6 @@ async function main() {
 		if (!res.ok) throw new Error(`adding Worker session rows failed: ${res.status} ${await res.text()}`);
 	}
 
-	const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
-	const want = (name) => only.length === 0 || only.includes(name);
 	if (want("reading")) await runReading();
 	if (want("filters")) await runFilters();
 	if (want("reorder")) await runReorder();
@@ -3779,6 +4293,7 @@ async function main() {
 	if (want("deps")) await runDeps();
 	if (want("movews")) await runMoveWs();
 	if (want("activity")) await runActivity();
+	if (want("mcp")) await runMcp();
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
 	if (want("oauthauth")) await runOAuthAuthorize();
@@ -3788,6 +4303,7 @@ async function main() {
 	if (want("oauthdevice")) await runOAuthDevice();
 	if (want("accounts")) await runAccounts();
 	if (want("knownbugs")) await runKnownBugs();
+	if (want("mcp")) await runMcpBugs();
 }
 
 let failed = false;
