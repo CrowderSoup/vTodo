@@ -87,6 +87,7 @@ async function cleanup() {
 	cleanupDone = true;
 	try { if (djangoChild) { djangoChild.kill("SIGTERM"); await new Promise((r) => { djangoChild.once("exit", r); setTimeout(r, 2000); }); } } catch {}
 	try { if (mf) await mf.dispose(); } catch {}
+	try { if (vup.server) await new Promise((r) => vup.server.close(r)); } catch {}
 	try { if (containerStarted) { run("docker", ["rm", "-f", pgName]); containerStarted = false; } } catch {}
 	try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
 }
@@ -150,6 +151,9 @@ async function startWorker(port) {
 					SECRET_KEY: { type: "text", value: baseEnv.SECRET_KEY },
 					ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
 					VTODO_PUBLIC_URL: { type: "text", value: "https://todo.crowder.cloud" },
+					VUPLOAD_URL: { type: "text", value: "https://vupload.internal" },
+					VUPLOAD_APP_KEY: { type: "text", value: "dev-vupload-key" },
+					VUPLOAD_FAKE_URL: { type: "text", value: `http://127.0.0.1:${vup.port}` },
 				},
 				exports: { Data: { type: "durable-object", storage: "sqlite" } },
 			},
@@ -163,6 +167,106 @@ async function startWorker(port) {
 		await new Promise((r) => setTimeout(r, 250));
 	}
 	throw new Error("Miniflare worker did not become ready");
+}
+
+// ── fake vUpload HTTP service shared by Django and the Worker ───────────────
+const vup = { server: null, port: 0, files: new Map(), objects: new Map(), deletedOwners: [], down: false, downMode: "", delayMs: 0, ownerLimit: 1024 * 1024 * 1024, dropDelete: new Set(), dropComplete: new Set(), calls: [] };
+function vupJson(res, status, body) {
+	const data = Buffer.from(JSON.stringify(body));
+	res.writeHead(status, { "content-type": "application/json", "content-length": String(data.length), "cache-control": "no-store" });
+	res.end(data);
+}
+function vupErr(res, status, code, message) { vupJson(res, status, { error: { code, message } }); }
+function vupRead(req) {
+	return new Promise((resolve) => { const chunks = []; req.on("data", (c) => chunks.push(c)); req.on("end", () => resolve(Buffer.concat(chunks))); });
+}
+async function startFakeVUpload() {
+	vup.server = http.createServer(async (req, res) => {
+		if (vup.downMode === "close") { req.socket.destroy(); return; }
+		if (vup.delayMs > 0) await new Promise((r) => setTimeout(r, vup.delayMs));
+		const u = new URL(req.url, "http://127.0.0.1");
+		if (u.pathname.startsWith("/bucket/vtodo/")) {
+			const id = u.pathname.slice("/bucket/vtodo/".length);
+			if (req.method !== "PUT") { vupJson(res, 405, {}); return; }
+			const body = await vupRead(req);
+			vup.objects.set(id, { data: body, content_type: req.headers["content-type"] ?? "" });
+			res.writeHead(200, { "content-length": "0" }); res.end(); return;
+		}
+		if (vup.down) { vupErr(res, 503, "unavailable", "vUpload is down"); return; }
+		if (vup.downMode === "503") { vupErr(res, 503, "unavailable", "vUpload is down"); return; }
+		const auth = req.headers.authorization ?? "";
+		if (auth !== "Bearer dev-vupload-key") { vupErr(res, 401, "unauthorized", "missing app key"); return; }
+		const bodyBuf = await vupRead(req);
+		let body = {};
+		if (bodyBuf.length && req.method !== "DELETE") { try { body = JSON.parse(bodyBuf.toString("utf8")); } catch { vupErr(res, 400, "invalid_request", "invalid JSON body"); return; } }
+		vup.calls.push({ method: req.method, path: u.pathname, body });
+		const cleanName = (raw) => Array.from(String(raw ?? "").trim().replace(/[\x00-\x1f\x7f\u2028\u2029\ufffd]/g, "").replace(/[/\\]/g, "_")).slice(0, 255).join("");
+		const normCt = (raw) => String(raw ?? "").split(";")[0].trim().toLowerCase();
+		const fileOut = (f) => ({ id: f.id, owner: f.owner, filename: f.filename, content_type: f.content_type, size: f.size, status: f.status, created_at: f.created_at, completed_at: f.completed_at });
+		if (req.method === "POST" && u.pathname === "/v1/uploads") {
+			const owner = String(body.owner ?? "");
+			const filename = cleanName(body.filename);
+			const content_type = normCt(body.content_type);
+			const size = Number(body.size);
+			if (!/^[A-Za-z0-9:._@-]{1,200}$/.test(owner) || !filename || filename === "." || filename === ".." || !Number.isInteger(size) || size < 0) { vupErr(res, 400, "invalid_request", "bad upload request"); return; }
+			let used = 0;
+			for (const f of vup.files.values()) if (f.owner === owner) used += f.size;
+			if (used + size > vup.ownerLimit) { vupErr(res, 409, "quota_exceeded", "limit"); return; }
+			const id = crypto.randomUUID();
+			const f = { id, owner, filename, content_type, size, status: "pending", created_at: "2026-01-01T00:00:00Z", completed_at: null };
+			vup.files.set(id, f);
+			vupJson(res, 201, { file: fileOut(f), upload_url: `http://127.0.0.1:${vup.port}/bucket/vtodo/${id}?sig=1`, upload_method: "PUT", upload_headers: { "Content-Type": content_type }, expires_at: "2026-01-01T00:15:00Z" });
+			return;
+		}
+		const fm = /^\/v1\/files\/([^/]+)(\/complete|\/url)?$/.exec(u.pathname);
+		if (fm) {
+			const id = fm[1].toLowerCase();
+			const f = vup.files.get(id);
+			if (!f) { vupErr(res, 404, "not_found", "no such file"); return; }
+			if (fm[2] === "/complete" && req.method === "POST") {
+				if (f.status === "ready") { if (vup.dropComplete.has(id)) { vup.dropComplete.delete(id); req.socket.destroy(); return; } vupJson(res, 200, fileOut(f)); return; }
+				const obj = vup.objects.get(id);
+				if (!obj) { vupErr(res, 409, "upload_missing", "nothing uploaded"); return; }
+				if (obj.data.length !== f.size || normCt(obj.content_type) !== f.content_type || obj.data.subarray(0, 2).toString("latin1") === "MZ") {
+					vup.files.delete(id); vup.objects.delete(id);
+					vupErr(res, 422, "upload_rejected", "mismatch"); return;
+				}
+				f.status = "ready"; f.completed_at = "2026-01-01T00:00:04Z";
+				if (vup.dropComplete.has(id)) { vup.dropComplete.delete(id); req.socket.destroy(); return; }
+				vupJson(res, 200, fileOut(f)); return;
+			}
+			if (!fm[2] && req.method === "GET") { vupJson(res, 200, fileOut(f)); return; }
+			if (fm[2] === "/url" && req.method === "GET") {
+				if (f.status !== "ready") { vupErr(res, 409, "not_ready", "pending"); return; }
+				let disp = u.searchParams.get("disposition") || "attachment";
+				const inlineOk = ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(f.content_type);
+				if (disp !== "inline" || !inlineOk) disp = "attachment";
+				vupJson(res, 200, { url: `https://bucket.test/vtodo/${id}?get=1&disposition=${disp}`, disposition: disp, expires_at: "2026-01-01T00:05:00Z" });
+				return;
+			}
+			if (!fm[2] && req.method === "DELETE") {
+				vup.files.delete(id); vup.objects.delete(id);
+				if (vup.dropDelete.has(id)) { vup.dropDelete.delete(id); req.socket.destroy(); return; }
+				res.writeHead(204, { "content-length": "0" }); res.end(); return;
+			}
+		}
+		const om = /^\/v1\/owners\/([^/]+)(?:\/usage)?$/.exec(u.pathname);
+		if (om && req.method === "DELETE" && !u.pathname.endsWith("/usage")) {
+			const owner = om[1];
+			let n = 0;
+			for (const [id, f] of [...vup.files.entries()]) if (f.owner === owner) { vup.files.delete(id); vup.objects.delete(id); n++; }
+			vup.deletedOwners.push(owner);
+			vupJson(res, 200, { deleted: n }); return;
+		}
+		if (om && req.method === "GET" && u.pathname.endsWith("/usage")) {
+			const owner = om[1]; let bytes = 0, files = 0;
+			for (const f of vup.files.values()) if (f.owner === owner) { bytes += f.size; if (f.status === "ready") files++; }
+			vupJson(res, 200, { bytes, files, limit_bytes: vup.ownerLimit }); return;
+		}
+		vupErr(res, 404, "not_found", "no such endpoint");
+	});
+	await new Promise((resolve) => vup.server.listen(0, "127.0.0.1", resolve));
+	vup.port = vup.server.address().port;
 }
 
 // ── Request/compare plumbing ────────────────────────────────────────────────
@@ -195,6 +299,13 @@ function normCurTime(v) {
 function nowToken(s) {
 	const m = /^<now(?:([+-]\d+))?>/.exec(s);
 	return m ? Number(m[1] ?? 0) : null;
+}
+
+function normUuids(v) {
+	if (typeof v === "string") return v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>");
+	if (Array.isArray(v)) return v.map(normUuids);
+	if (v && typeof v === "object") { const o = {}; for (const k of Object.keys(v)) o[k] = normUuids(v[k]); return o; }
+	return v;
 }
 
 const NOW_TOLERANCE_SECONDS = 3;
@@ -372,7 +483,6 @@ function allow(groupName, label, reason, reasonRef) {
 	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
 }
 const notBuilt = [
-	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
 	"web board/list/my-work/calendar/settings/workspaces/projects/admin-panel pages and HTMX partials (T19-T22)",
 	"waitlist, landing, assetlinks, static files (T03/T22; separate dev/check_t03.mjs covers T03)",
 	"MCP host /mcp tools/resources (T17/T18)",
@@ -470,6 +580,7 @@ async function writeAndRead(g, label, spec, opts = {}) {
 const TABLE_SKIP = new Set(["django_session", "request_receipts", "auth_account_links"]);
 function normTableValue(v) {
 	if (typeof v === "string") {
+		if (v.startsWith("0 unreachable:")) return "0 unreachable:<network>";
 		if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return "<uuid>";
 		const ts = /^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?$/.exec(v);
 		if (ts) {
@@ -3288,6 +3399,311 @@ async function runReading() {
 	}
 }
 
+
+let djangoOutboxDebug = "";
+function runAsync(cmd, args, opts) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(cmd, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
+		let out = "", err = "";
+		child.stdout.on("data", (d) => { out += d.toString(); });
+		child.stderr.on("data", (d) => { err += d.toString(); });
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code === 0) resolve(out);
+			else reject(new Error(`${cmd} ${args.join(" ")} failed (${code})\n${out}\n${err}`));
+		});
+	});
+}
+async function djangoProcessOutbox() {
+	const script = "import os; os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings'); import django; django.setup(); from apps.attachments.models import PendingDeletion; from apps.attachments.services import process_pending_deletions; print('BEFORE', PendingDeletion.objects.count(), list(PendingDeletion.objects.values_list('kind','target','attempts','last_error'))); n=process_pending_deletions(); print('PROCESSED', n)";
+	const out = await runAsync(py, ["-c", script], { cwd: repo, env: api.env, encoding: "utf8" });
+	djangoOutboxDebug = out;
+	const m = /PROCESSED (\d+)/.exec(out);
+	return m ? Number(m[1]) : -1;
+}
+async function runAttachments() {
+	const g = group("attachments");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const viewer = makeAuth("viewer", "api");
+	const outsider = makeAuth("outsider", "api");
+	const agent = makeAuth("owner-agent", "api");
+	const shared = { "x-workspace-id": "14" };
+	const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png-bytes-1234567890")]);
+	const TXT = Buffer.from("hello attachment\n", "utf8");
+	const createTask = async (label, headers, auth = owner) => {
+		const res = await compare(g, label, { method: "POST", path: "/api/v1/tasks/", auth, headers, body: { title: label } });
+		return { django: res.d.json?.id, worker: res.w.json?.id };
+	};
+	const T1 = await createTask("Attachments shared A", shared);
+	const T2 = await createTask("Attachments personal", undefined);
+	const T3 = await createTask("Attachments shared B", shared);
+	const T4 = await createTask("Attachments shared C", shared);
+	const T5 = await createTask("Attachments shared comments", shared);
+	const T6 = await createTask("Attachments shared move", shared);
+	const taskPath = (tid, suffix) => (side) => `/api/v1/tasks/${tid[side]}/${suffix}`;
+	const putFake = async (id, data, ct) => {
+		const res = await fetch(`http://127.0.0.1:${vup.port}/bucket/vtodo/${id}?sig=1`, { method: "PUT", headers: { "content-type": ct }, body: data });
+		return res.status;
+	};
+	const startUpload = async (label, tid, body, { auth = owner, headers = shared, opts = {} } = {}) => {
+		const res = await compare(g, label, (side) => ({ method: "POST", path: `/api/v1/tasks/${tid[side]}/attachments/start/`, auth, headers, body }), { norm: normUuids, ...opts });
+		return { res, ids: { django: res.d.json?.file_id, worker: res.w.json?.file_id }, uploadHeaders: { django: res.d.json?.upload_headers?.["Content-Type"], worker: res.w.json?.upload_headers?.["Content-Type"] } };
+	};
+	const finishUpload = async (label, tid, ids, extra = {}, { auth = owner, headers = shared } = {}) => {
+		const res = await compare(g, label, (side) => ({ method: "POST", path: `/api/v1/tasks/${tid[side]}/attachments/finish/`, auth, headers, body: { file_id: ids[side], ...extra } }), { norm: normUuids });
+		return { res, ids: { django: res.d.json?.id, worker: res.w.json?.id } };
+	};
+	const directAttach = async (label, tid, filename, ctype, data, { auth = owner, headers = shared, finishExtra = {} } = {}) => {
+		const st = await startUpload(`${label} start`, tid, { filename, content_type: ctype, size: data.length }, { auth, headers });
+		if (!st.ids.django || !st.ids.worker) return { st };
+		for (const side of ["django", "worker"]) {
+			await putFake(st.ids[side], data, st.uploadHeaders[side] ?? ctype);
+		}
+		const fin = await finishUpload(`${label} finish`, tid, st.ids, finishExtra, { auth, headers });
+		return { st, fin, fileIds: st.ids, attIds: fin.ids };
+	};
+	const listAtts = (label, tid, { auth = owner, headers = shared } = {}) => compare(g, label, (side) => ({ path: `/api/v1/tasks/${tid[side]}/attachments/`, auth, headers }));
+	const getAtt = (label, attIds, { auth = owner, headers = shared, suffix = "" } = {}) => compare(g, label, (side) => ({ path: `/api/v1/attachments/${attIds[side]}/${suffix}`, auth, headers }), { norm: normUuids });
+
+	// ---- start validation and wrong types / missing values ----
+	await compare(g, "start missing body", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/start/`, auth: owner, headers: shared }));
+	const startCases = [
+		["start empty object", {}],
+		["start array", []],
+		["start string", "x"],
+		["start number", 5],
+		["start null", null],
+		["start empty filename", { filename: "", content_type: "image/png", size: 3 }],
+		["start blank filename", { filename: "   ", content_type: "image/png", size: 3 }],
+		["start missing filename", { content_type: "image/png", size: 3 }],
+		["start null filename", { filename: null, content_type: "image/png", size: 3 }],
+		["start bool filename", { filename: true, content_type: "image/png", size: 3 }],
+		["start number filename", { filename: 123, content_type: "image/png", size: 3 }],
+		["start list filename", { filename: ["a"], content_type: "image/png", size: 3 }],
+		["start object filename", { filename: { a: 1 }, content_type: "image/png", size: 3 }],
+		["start long filename", { filename: "x".repeat(256), content_type: "image/png", size: 3 }],
+		["start max filename", { filename: "x".repeat(255), content_type: "image/png", size: 3 }],
+		["start null content type", { filename: "a.png", content_type: null, size: 3 }],
+		["start number content type", { filename: "a.png", content_type: 5, size: 3 }],
+		["start bool content type", { filename: "a.png", content_type: false, size: 3 }],
+		["start long content type", { filename: "a.png", content_type: "x".repeat(128), size: 3 }],
+		["start missing size", { filename: "a.png", content_type: "image/png" }],
+		["start null size", { filename: "a.png", content_type: "image/png", size: null }],
+		["start negative size", { filename: "a.png", content_type: "image/png", size: -1 }],
+		["start string size", { filename: "a.png", content_type: "image/png", size: "3" }],
+		["start float size", { filename: "a.png", content_type: "image/png", size: 3.5 }],
+		["start bool size", { filename: "a.png", content_type: "image/png", size: true }],
+		["start list size", { filename: "a.png", content_type: "image/png", size: [3] }],
+		["start text size", { filename: "a.png", content_type: "image/png", size: "abc" }],
+		["start too large", { filename: "a.png", content_type: "image/png", size: 25 * 1024 * 1024 + 1 }],
+		["start unsupported zip", { filename: "a.zip", content_type: "application/zip", size: 10 }],
+		["start unsupported svg", { filename: "a.svg", content_type: "image/svg+xml", size: 10 }],
+		["start docm extension", { filename: "a.docm", content_type: "", size: 10 }],
+		["start octet stream md guessed", { filename: "Notes.MD", content_type: "application/octet-stream", size: 3 }],
+		["start empty content type png", { filename: "emptyct.png", content_type: "", size: 3 }],
+		["start accents emoji filename", { filename: "Café 🚀 résumé.pdf", content_type: "application/pdf", size: 4 }],
+		["start extra field ignored", { filename: "ok.txt", content_type: "text/plain", size: 1, extra: "ignored" }],
+	];
+	for (const [label, body] of startCases) await startUpload(label, T1, body);
+	await compare(g, "start malformed json", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/start/`, auth: owner, headers: shared, body: "{bad" }), { norm: normUuids });
+	// quota message from vUpload
+	vup.ownerLimit = 0;
+	await startUpload("start quota exceeded", T1, { filename: "q.png", content_type: "image/png", size: 5 });
+	vup.ownerLimit = 1024 * 1024 * 1024;
+
+	// ---- happy path direct upload, idempotent finish, list/get/download ----
+	const A1 = await directAttach("notes direct", T1, "notes.md", "", TXT);
+	await finishUpload("notes finish twice", T1, A1.fileIds);
+	await listAtts("list after notes", T1);
+	await getAtt("get notes", A1.attIds);
+	await getAtt("notes download", A1.attIds, { suffix: "download/" });
+	await getAtt("notes download inline", A1.attIds, { suffix: "download/?inline=1" });
+	await getAtt("notes download inline true", A1.attIds, { suffix: "download/?inline=true" });
+	await getAtt("notes download redirect false", A1.attIds, { suffix: "download/?redirect=false" });
+	await getAtt("notes download redirect zero", A1.attIds, { suffix: "download/?redirect=0" });
+	await getAtt("notes download inline and redirect false", A1.attIds, { suffix: "download/?inline=1&redirect=false" });
+	const A2 = await directAttach("png direct", T1, "Café 🚀 cat.png", "image/png", PNG);
+	await listAtts("list after png", T1);
+	await getAtt("png download inline", A2.attIds, { suffix: "download/?inline=1" });
+	await getAtt("png download attachment", A2.attIds, { suffix: "download/" });
+	await getAtt("png download false", A2.attIds, { suffix: "download/?redirect=false" });
+	await getAtt("png download uppercase inline ignored", A2.attIds, { suffix: "download/?inline=True" });
+	await getAtt("png download redirect TRUE ignored", A2.attIds, { suffix: "download/?redirect=false&inline=1" });
+
+	// ---- finish validation, wrong values, upload errors ----
+	const badStart = await startUpload("finish bad uuid start", T1, { filename: "x.txt", content_type: "text/plain", size: 2 });
+	await putFake(badStart.ids.django, Buffer.from("hi"), "text/plain");
+	await putFake(badStart.ids.worker, Buffer.from("hi"), "text/plain");
+	const finishCases = [
+		["finish missing body", {}],
+		["finish missing file id", {}],
+		["finish null file id", { file_id: null }],
+		["finish number file id", { file_id: 5 }],
+		["finish bad uuid", { file_id: "not-a-uuid" }],
+		["finish short uuid", { file_id: "1234" }],
+		["finish null comment", { file_id: badStart.ids.django, comment: null }],
+		["finish number comment wrong task", { file_id: badStart.ids.django, comment: 999999 }],
+		["finish string comment wrong task", { file_id: badStart.ids.django, comment: "999999" }],
+		["finish bad comment type", { file_id: badStart.ids.django, comment: "abc" }],
+		["finish bool comment", { file_id: badStart.ids.django, comment: true }],
+	];
+	for (const [label, body] of finishCases) {
+		await compare(g, label, (side) => {
+			const b = { ...body };
+			if (typeof b.file_id === "string" && b.file_id === badStart.ids.django) b.file_id = side === "django" ? badStart.ids.django : badStart.ids.worker;
+			return { method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/finish/`, auth: owner, headers: shared, body: b };
+		}, { norm: normUuids });
+	}
+	// unknown / malformed / missing uploads
+	await finishUpload("finish malformed uuid", T1, { django: "nope", worker: "nope" });
+	await finishUpload("finish unknown uuid", T1, { django: "00000000-0000-4000-8000-000000000000", worker: "00000000-0000-4000-8000-000000000000" });
+	const never = await startUpload("finish never uploaded start", T1, { filename: "never.txt", content_type: "text/plain", size: 2 });
+	await finishUpload("finish never uploaded", T1, never.ids);
+	const reject = await startUpload("finish rejected start", T1, { filename: "evil.png", content_type: "image/png", size: 41 });
+	await putFake(reject.ids.django, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(39, 0x78)]), "image/png");
+	await putFake(reject.ids.worker, Buffer.concat([Buffer.from("MZ"), Buffer.alloc(39, 0x78)]), "image/png");
+	await finishUpload("finish rejected wrong content", T1, reject.ids);
+	const wrongLen = await startUpload("finish wrong size start", T1, { filename: "len.png", content_type: "image/png", size: PNG.length });
+	await putFake(wrongLen.ids.django, PNG, "image/png");
+	await putFake(wrongLen.ids.worker, PNG, "image/png");
+	const extraPut = Buffer.concat([PNG, Buffer.from("extra")]);
+	await putFake(wrongLen.ids.django, extraPut, "image/png");
+	await putFake(wrongLen.ids.worker, extraPut, "image/png");
+	await finishUpload("finish rejected wrong size", T1, wrongLen.ids);
+	// upload by another workspace cannot be claimed
+	const otherWs = await startUpload("other workspace upload start", T1, { filename: "mine.txt", content_type: "text/plain", size: 2 });
+	await putFake(otherWs.ids.django, Buffer.from("hi"), "text/plain");
+	await putFake(otherWs.ids.worker, Buffer.from("hi"), "text/plain");
+	await compare(g, "finish upload in other workspace", (side) => ({ method: "POST", path: `/api/v1/tasks/${T2[side]}/attachments/finish/`, auth: owner, headers: {}, body: { file_id: otherWs.ids[side] } }), { norm: normUuids });
+	// already attached file onto another task
+	await compare(g, "finish attached file other task", (side) => ({ method: "POST", path: `/api/v1/tasks/${T3[side]}/attachments/finish/`, auth: owner, headers: shared, body: { file_id: A1.fileIds[side] } }), { norm: normUuids });
+	// lost answer on complete: retry after the connection drops still finishes once
+	const lostComplete = await startUpload("lost complete start", T1, { filename: "lost.txt", content_type: "text/plain", size: 3 });
+	await putFake(lostComplete.ids.django, Buffer.from("abc"), "text/plain");
+	await putFake(lostComplete.ids.worker, Buffer.from("abc"), "text/plain");
+	vup.dropNextComplete = false;
+	for (const side of ["django", "worker"]) vup.dropComplete.add(lostComplete.ids[side]);
+	await finishUpload("lost complete finish", T1, lostComplete.ids);
+
+	// ---- multipart upload ----
+	await compare(g, "upload multipart png", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: {}, files: [{ name: "file", filename: "multipart.png", contentType: "image/png", data: PNG }] } }), { norm: normUuids });
+	await compare(g, "upload multipart text comment", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: { comment: "notanid" }, files: [{ name: "file", filename: "a.txt", contentType: "text/plain", data: "hello" }] } }));
+	await compare(g, "upload multipart missing file", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: { other: "x" }, files: [] } }));
+	await compare(g, "upload multipart rejected bytes", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: {}, files: [{ name: "file", filename: "bad.png", contentType: "image/png", data: "MZxxxxxxxx" }] } }));
+	await compare(g, "upload multipart unsupported type", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: {}, files: [{ name: "file", filename: "a.zip", contentType: "application/zip", data: "PK" }] } }));
+	await compare(g, "upload multipart accents emoji", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, multipart: { fields: {}, files: [{ name: "file", filename: "Crème 🎉.txt", contentType: "text/plain", data: "héllo" }] } }), { norm: normUuids });
+	await compare(g, "upload json no file", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared, body: { comment: null } }));
+
+	// ---- roles, isolation, another person's file ----
+	await listAtts("list as member", T1, { auth: member });
+	await listAtts("list as viewer", T1, { auth: viewer });
+	await listAtts("list as outsider shared", T1, { auth: outsider });
+	await getAtt("get as member", A1.attIds, { auth: member });
+	await getAtt("get as viewer", A1.attIds, { auth: viewer });
+	await getAtt("get as outsider shared", A1.attIds, { auth: outsider });
+	await getAtt("get as owner personal workspace", A1.attIds, { auth: owner, headers: {} });
+	await getAtt("download as owner personal workspace", A1.attIds, { auth: owner, headers: {}, suffix: "download/" });
+	await getAtt("get as outsider personal", A1.attIds, { auth: outsider, headers: {} });
+	await getAtt("get unknown attachment", { django: 999999, worker: 999999 });
+	await getAtt("get nonnumeric attachment", { django: "abc", worker: "abc" });
+	await startUpload("start as viewer", T1, { filename: "v.png", content_type: "image/png", size: 3 }, { auth: viewer });
+	await finishUpload("finish as viewer", T1, A1.fileIds, {}, { auth: viewer });
+	await compare(g, "upload multipart as viewer", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: viewer, headers: shared, multipart: { fields: {}, files: [{ name: "file", filename: "v.txt", contentType: "text/plain", data: "hi" }] } }));
+	await startUpload("start as outsider", T1, { filename: "o.png", content_type: "image/png", size: 3 }, { auth: outsider });
+	await compare(g, "start as agent", (side) => ({ method: "POST", path: `/api/v1/tasks/${T1[side]}/attachments/start/`, auth: agent, headers: shared, body: { filename: "agent.txt", content_type: "text/plain", size: 2 } }), { norm: normUuids });
+	const M1 = await directAttach("member uploads", T1, "member.txt", "text/plain", Buffer.from("mine"), { auth: member });
+	await getAtt("member delete own file", M1.attIds, { auth: member, suffix: "" });
+	await compare(g, "member delete others file", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${A1.attIds[side]}/`, auth: member, headers: shared }));
+	await compare(g, "member delete own file DELETE", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${M1.attIds[side]}/`, auth: member, headers: shared }));
+	await getAtt("member file gone", M1.attIds, { auth: owner });
+	// owner can delete another member's upload
+	const M2 = await directAttach("member uploads 2", T1, "member2.txt", "text/plain", Buffer.from("mine2"), { auth: member });
+	await compare(g, "owner deletes member file", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${M2.attIds[side]}/`, auth: owner, headers: shared }));
+	// viewer cannot delete even own upload attempt impossible; delete nonexistent as viewer checks role first
+	await compare(g, "viewer delete attachment", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${A1.attIds[side]}/`, auth: viewer, headers: shared }));
+	await compare(g, "viewer delete unknown attachment", (side) => ({ method: "DELETE", path: `/api/v1/attachments/999999/`, auth: viewer, headers: shared }));
+
+	// ---- delete, outbox down, retry, lost delete answer ----
+	const D1 = await directAttach("delete me direct", T1, "delete-me.txt", "text/plain", Buffer.from("bye"));
+	await compare(g, "delete attachment", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${D1.attIds[side]}/`, auth: owner, headers: shared }));
+	await getAtt("deleted attachment gone", D1.attIds);
+	await compare(g, "delete attachment again", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${D1.attIds[side]}/`, auth: owner, headers: shared }));
+	await compare(g, "delete attachment wrong method", (side) => ({ method: "PUT", path: `/api/v1/attachments/${A1.attIds[side]}/`, auth: owner, headers: shared, body: {} }));
+	// down: row + pending deletion in one atomic step, immediate attempt fails
+	const D2 = await directAttach("down delete direct", T1, "down-me.txt", "text/plain", Buffer.from("down"));
+	vup.down = true;
+	await compare(g, "delete while vupload down", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${D2.attIds[side]}/`, auth: owner, headers: shared }));
+	vup.down = false;
+	const pendingBefore = await compare(g, "list after down delete", (side) => ({ path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared }));
+	const wout = await fetch(`http://127.0.0.1:${api.workerPort}/_test/outbox`, { method: "POST", headers: { "x-loader-token": "test-loader-secret" } });
+	const woutJson = await wout.json();
+	const doutN = await djangoProcessOutbox();
+	if (doutN !== 1 || woutJson.processed !== 1) throw new Error(`outbox retry counts django=${doutN} worker=${JSON.stringify(woutJson)} djangoOut=${djangoOutboxDebug}`);
+	await compare(g, "list after outbox retry", (side) => ({ path: `/api/v1/tasks/${T1[side]}/attachments/`, auth: owner, headers: shared }));
+	// lost delete answer at vUpload: first delete happens but ack dropped, retry gets 404 (ok)
+	const D3 = await directAttach("lost delete ack direct", T1, "lost-delete.txt", "text/plain", Buffer.from("ld"));
+	for (const side of ["django", "worker"]) vup.dropDelete.add(D3.fileIds[side]);
+	await compare(g, "delete attachment lost ack", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${D3.attIds[side]}/`, auth: owner, headers: shared }));
+	for (const side of ["django", "worker"]) if (vup.files.has(D3.fileIds[side])) throw new Error(`lost delete ack file still in fake ${side}`);
+	// slow vUpload -> 5s timeout 503
+	vup.delayMs = 5200;
+	await startUpload("start slow vupload", T1, { filename: "slow.txt", content_type: "text/plain", size: 1 });
+	vup.delayMs = 0;
+	// connection refused/away (socket closes)
+	vup.downMode = "close";
+	await startUpload("start vupload closed", T1, { filename: "away.txt", content_type: "text/plain", size: 1 });
+	vup.downMode = "";
+
+	// ---- comments with attachments ----
+	const T5h = shared;
+	await compare(g, "comment multipart file", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, multipart: { fields: { body: "see file" }, files: [{ name: "files", filename: "c.txt", contentType: "text/plain", data: "comment file" }] } }), { norm: normUuids });
+	await compare(g, "comment only file", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, multipart: { fields: {}, files: [{ name: "files", filename: "only.png", contentType: "image/png", data: PNG }] } }), { norm: normUuids });
+	await compare(g, "comment json bad file id", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, body: { body: "bad file", file_ids: ["nope"] } }));
+	await compare(g, "comment only bad file id", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, body: { body: "", file_ids: ["nope"] } }));
+	await compare(g, "comment multipart bad file only", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, multipart: { fields: {}, files: [{ name: "files", filename: "evil.png", contentType: "image/png", data: "MZbad" }] } }));
+	const tooManyFiles = [];
+	for (let i = 0; i < 11; i++) tooManyFiles.push({ name: "files", filename: `f${i}.txt`, contentType: "text/plain", data: "x" });
+	await compare(g, "comment too many files", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, multipart: { fields: { body: "too many" }, files: tooManyFiles } }));
+	const cmStart = await startUpload("comment file id start", T5, { filename: "byid.md", content_type: "", size: 4 });
+	await putFake(cmStart.ids.django, Buffer.from("# hi"), "text/markdown");
+	await putFake(cmStart.ids.worker, Buffer.from("# hi"), "text/markdown");
+	await compare(g, "comment json file_ids", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, body: { body: "see by id", file_ids: [cmStart.ids[side]] } }), { norm: normUuids });
+	await compare(g, "comments list", (side) => ({ path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h }));
+	await compare(g, "comments task attachments", (side) => ({ path: `/api/v1/tasks/${T5[side]}/attachments/`, auth: owner, headers: T5h }));
+	// delete comment with attachment -> queued + processed
+	const cmFile = await startUpload("comment delete file start", T5, { filename: "cascade.txt", content_type: "text/plain", size: 4 });
+	await putFake(cmFile.ids.django, Buffer.from("casc"), "text/plain");
+	await putFake(cmFile.ids.worker, Buffer.from("casc"), "text/plain");
+	const comWithFile = await compare(g, "comment with file for delete", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, body: { body: "delete my file comment", file_ids: [cmFile.ids[side]] } }), { norm: normUuids });
+	const comIds = { django: comWithFile.d.json?.id, worker: comWithFile.w.json?.id };
+	await compare(g, "delete comment with file", (side) => ({ method: "DELETE", path: `/api/v1/comments/${comIds[side]}/`, auth: owner, headers: T5h }));
+	for (const side of ["django", "worker"]) if (vup.files.has(cmFile.ids[side])) throw new Error(`comment delete file still in fake ${side}`);
+	const comRes = await compare(g, "comment for delete", (side) => ({ method: "POST", path: `/api/v1/tasks/${T5[side]}/comments/`, auth: owner, headers: T5h, body: { body: "delete my comment" } }));
+	const comIds2 = { django: comRes.d.json?.id, worker: comRes.w.json?.id };
+	await compare(g, "delete comment", (side) => ({ method: "DELETE", path: `/api/v1/comments/${comIds2[side]}/`, auth: owner, headers: T5h }));
+
+	// ---- task delete cascades files and comments ----
+	const TD = await directAttach("task delete attach", T4, "task-file.txt", "text/plain", Buffer.from("taskdelete"));
+	await compare(g, "task delete with file", (side) => ({ method: "DELETE", path: `/api/v1/tasks/${T4[side]}/`, auth: owner, headers: shared }));
+	await listAtts("task deleted attachments gone", T4);
+	for (const side of ["django", "worker"]) if (vup.files.has(TD.fileIds[side])) throw new Error(`task delete file still in fake ${side}`);
+
+	// ---- move task with files to another workspace ----
+	const TM = await directAttach("move task attach", T6, "move-me.txt", "text/plain", Buffer.from("move"));
+	await getAtt("move attach before", TM.attIds);
+	const moveRes = await compare(g, "move task with file", (side) => ({ method: "POST", path: "/api/v1/tasks/move-workspace/", auth: owner, headers: shared, body: { ids: [T6[side]], workspace: 10 } }));
+	await listAtts("moved task attachments in personal", T6, { headers: {} });
+	await listAtts("moved task attachments in shared", T6, { headers: shared });
+	await getAtt("moved attachment in personal", TM.attIds, { headers: {} });
+	await getAtt("moved attachment in shared", TM.attIds, { headers: shared });
+	await getAtt("moved attachment download personal", TM.attIds, { headers: {}, suffix: "download/?redirect=false" });
+	await compare(g, "delete moved task file", (side) => ({ method: "DELETE", path: `/api/v1/attachments/${TM.attIds[side]}/`, auth: owner, headers: {} }));
+
+	// ---- tables match after all mutations ----
+	await compareTables("attachments");
+}
+
 async function main() {
 	waitMemory();
 	const pgPort = await freePort();
@@ -3295,12 +3711,16 @@ async function main() {
 	const workerPort = await freePort();
 	api.djangoPort = djangoPort;
 	api.workerPort = workerPort;
+	await startFakeVUpload();
+	log(`fake vUpload on ${vup.port}`);
 	log(`starting throwaway Postgres ${pgName} on ${pgPort}`);
 	await startPostgres(pgPort);
 	const env = {
 		...process.env,
 		...baseEnv,
 		DATABASE_URL: `postgres://postgres:compare@127.0.0.1:${pgPort}/vtodo`,
+		VUPLOAD_URL: `http://127.0.0.1:${vup.port}`,
+		VUPLOAD_APP_KEY: "dev-vupload-key",
 	};
 	api.env = env;
 	log("migrating and seeding");
@@ -3348,6 +3768,7 @@ async function main() {
 	if (want("export")) await runExport();
 	if (want("import")) await runImport();
 	if (want("comments")) await runComments();
+	if (want("attachments")) await runAttachments();
 	if (want("catalogs")) await runCatalogs();
 	if (want("rootdocs")) await runRootDocs();
 	if (want("create")) await runCreate();

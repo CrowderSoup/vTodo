@@ -8,7 +8,28 @@ import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 export { Data } from "./build/worker.js";
 
 // Shared vSuite rule: outbound fetch never follows redirects and always times out.
-installOutboundFetch();
+let envSingleton = null;
+installOutboundFetch({
+	timeoutMs: 10000,
+	before: async (input, init, realFetch) => {
+		let url;
+		try { url = new URL(typeof input === "string" || input instanceof URL ? input : input.url); } catch { return undefined; }
+		if (url.hostname !== "vupload.internal") return undefined;
+		const req = typeof input === "string" || input instanceof URL ? new Request(`http://vupload${url.pathname}${url.search}`, init) : new Request(input, init);
+		// vUpload client timeout is 5 s; the service binding (or dev bridge) answers under that limit.
+		const signal = AbortSignal.timeout(5000);
+		if (envSingleton?.VUPLOAD && typeof envSingleton.VUPLOAD.fetch === "function") {
+			return envSingleton.VUPLOAD.fetch(new Request(req, { signal }));
+		}
+		if (envSingleton?.VUPLOAD_FAKE_URL) {
+			const target = new URL(envSingleton.VUPLOAD_FAKE_URL);
+			target.pathname = url.pathname; target.search = url.search;
+			const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+			return realFetch(target.href, { method: req.method, headers: req.headers, body, redirect: "manual", signal });
+		}
+		throw new TypeError("vUpload is not bound");
+	},
+});
 
 const OWN = "x-vtodo-";
 const CSP = (env) => {
@@ -142,6 +163,7 @@ function cleanHeaders(response) {
 }
 export default {
 	async fetch(request, env, ctx) {
+		envSingleton = env;
 		const url = new URL(request.url);
 		if (url.pathname.startsWith("/static/")) {
 			const found = serveStatic(request, url, env);
