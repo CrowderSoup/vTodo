@@ -47,6 +47,7 @@ pub struct T01Seq {
 pub struct T01Count {
     pub ok: bool,
     pub error: str = "",
+    pub migrations: Vec<str> = [],
     pub tables: i64 = 0,
     pub indexed: i64 = 0,
     pub triggers: i64 = 0,
@@ -187,9 +188,25 @@ priv fn t01_json_pk_text(v: std.json.Value) -> str {
     }
 }
 
+pub fn t01_apply_migrations(o: artery.Durable, migrations: Vec<T01Migration>) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let mut_last: str = ""
+    for m in migrations {
+        let key = "schema:applied:${m.version}"
+        if o.get(key.clone())? is .None {
+            for stmt in m.statements {
+                let _ = o.exec(stmt, [])? // no catch: a failed migration stops init loudly
+            }
+            o.put(key, m.name.clone())?
+            mut_last = "${m.version}:${m.name}"
+        }
+    }
+    mut_last
+}
+
 /// The object schema and operations.
 @derive(artery.DurableObject) @artery.binding("DATA")
 pub service Data {
+    @artery.atomic
     fn init(o: artery.Durable) fails { artery.BindingError };
 
     @artery.atomic
@@ -218,6 +235,9 @@ pub service Data {
 
     @artery.atomic
     fn t01_test_change_email(o: artery.Durable, id: i64, email: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError };
 
     @artery.atomic
     fn t01_test_delete_waitlist(o: artery.Durable, id: i64) -> T01Result fails { artery.BindingError };
@@ -269,14 +289,24 @@ pub service Data {
 
 pub layer Data.Live: Data needs { artery.Storage } {
     fn init(o: artery.Durable) fails { artery.BindingError } {
-        try { let _ = o.exec("PRAGMA foreign_keys = ON", [])? } catch { artery.BindingError { .. } => {} }
-        let i: i64 = 0
-        for stmt in t01_schema_statements() {
-            try { let _ = o.exec(stmt, [])? } catch { artery.BindingError { binding, reason } => {
-                let _ = o.put("init:error", "${i}:${reason}")?
-            } }
-            i += 1
+        let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+        let _ = t01_apply_migrations(o, t01_migrations())?
+    }
+
+    fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError } {
+        let .Some(doc) = t02_json_parse(migrations_json) else { return t00_err("bad_json") }
+        let .List { items } = doc else { return t00_err("bad_migrations") }
+        let migs: Vec<T01Migration> = []
+        let item_vec: Vec<std.json.Value> = []
+        for i in 0..items.len() { item_vec.push(items[i].clone()) }
+        for item in item_vec {
+            let version = t00_i64_arg(item.clone(), "version", 0)
+            let name = t00_str_arg(item.clone(), "name", "test")
+            let stmts: Vec<str> = t00_str_list(item, "statements")
+            migs.push(T01Migration { version: version, name: name, statements: stmts })
         }
+        let out = t01_apply_migrations(o, migs)?
+        t00_ok([("last", t00_jstr(out))])
     }
 
     fn t01_load_begin(o: artery.Durable, run: str, manifest_hash: str) -> T01Result fails { artery.BindingError } {
@@ -466,10 +496,14 @@ pub layer Data.Live: Data needs { artery.Storage } {
     }
 
     fn t01_schema_counts(o: artery.Durable) -> T01Count fails { artery.BindingError } {
-        let tables = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [])?
+        let tables = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta'", [])?
         let indexes = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL", [])?
         let triggers = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'", [])?
         let receipts = o.sql("SELECT count(*) AS n FROM request_receipts", [])?
+        let migs: Vec<str> = []
+        for st in o.list(artery.StorageList { prefix: "schema:applied:", start: "", limit: 0 })? {
+            migs.push(st.value.clone())
+        }
         T01Count {
             ok: true,
             tables: if tables.len() > 0 { tables[0].int("n") } else { 0 },
@@ -478,7 +512,8 @@ pub layer Data.Live: Data needs { artery.Storage } {
             integrity: "skipped-pragma",
             foreign_key_check: 0,
             receipts: if receipts.len() > 0 { receipts[0].int("n") } else { 0 },
-            error: o.get("init:error")? ?? "",
+            error: "",
+            migrations: migs,
         }
     }
 

@@ -76,6 +76,7 @@ async function runT01() {
 		const schema = (await ctx.call("GET", "_load/schema")).json;
 		ok(schema.tables === 45 && schema.indexed === 84 && schema.triggers === 0, `schema counts ${JSON.stringify(schema)}`);
 		ok(schema.error === "", `init no error: ${schema.error}`);
+		ok(Array.isArray(schema.migrations) && schema.migrations.length === 1 && schema.migrations[0] === "t01_init", `numbered migration recorded once: ${JSON.stringify(schema.migrations)}`);
 		const begin = (await ctx.call("POST", "_load/begin", { run: runId, manifest_hash: manifest.sha256 })).json;
 		ok(begin.ok === true, "load begin");
 		// cursor mismatch refused
@@ -101,6 +102,8 @@ async function runT01() {
 	try {
 		const st = JSON.parse((await ctx.call("GET", `_load/status?run=${runId}`)).text);
 		ok(st.matches === true && st.finished === false, "status after restart shows half-loaded run");
+		const schemaAfterRestart = (await ctx.call("GET", "_load/schema")).json;
+		ok(schemaAfterRestart.migrations.length === 1 && schemaAfterRestart.tables === 45, "migration not rerun on restart");
 		// replay pre-restart step after restart still idempotent
 		const lastStep = flat[9];
 		const replay = (await ctx.call("POST", "_load/step", { run: runId, ...lastStep })).json;
@@ -421,6 +424,34 @@ async function runFix1() {
 	console.log(`PASS Fix 1 atomic error rollback (${checks} checks so far)`);
 }
 
+async function runFix2() {
+	const ctx = await start();
+	try {
+		const before = (await ctx.call("GET", "_load/schema")).json;
+		ok(before.migrations.length === 1 && before.migrations[0] === "t01_init" && before.tables === 45, "fix2 initial migration recorded");
+		const bad = {
+			migrations: JSON.stringify([
+				{ version: 9001, name: "bad_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)", "THIS IS NOT VALID SQL"] },
+			]),
+		};
+		const res = await ctx.call("POST", "_load/test/migration", bad);
+		ok(res.status === 500, `fix2 failed migration fails loudly (status ${res.status})`);
+		const after = (await ctx.call("GET", "_load/schema")).json;
+		ok(after.tables === 45, `fix2 failed migration rolled back its table (tables ${after.tables})`);
+		ok(!after.migrations.includes("bad_test_migration") && after.migrations.length === 1, `fix2 failed migration not recorded: ${JSON.stringify(after.migrations)}`);
+		// a later valid migration still applies once, version recorded
+		const good = await ctx.call("POST", "_load/test/migration", {
+			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)"] }]),
+		});
+		ok(good.status === 200 && good.json.ok === true, "fix2 valid migration applies");
+		const goodAgain = await ctx.call("POST", "_load/test/migration", {
+			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)"] }]),
+		});
+		ok(goodAgain.status === 200 && goodAgain.json.ok === true && goodAgain.json.last === "", "fix2 migration runs once");
+	} finally { await ctx.mf.dispose(); }
+	console.log(`PASS Fix 2 numbered migrations, loud failure (${checks} checks so far)`);
+}
+
 async function main() {
 	try {
 		build();
@@ -428,6 +459,7 @@ async function main() {
 		await runT02();
 		await runDomain();
 		await runFix1();
+		await runFix2();
 		if (differences.length > 0) { failed = true; process.exitCode = 1; }
 	} finally {
 		fs.rmSync(work, { recursive: true, force: true });
