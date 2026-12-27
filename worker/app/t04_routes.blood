@@ -41,7 +41,8 @@ pub fn t04_auth_call(req: artery.Request, origin: str, path: str, extra: str) ->
     let mcp_old = "${old_mcp}/mcp"
     let act_as = req.header("x-vtodo-act-as") ?? ""
     let ws_hdr = req.header("x-workspace-id") ?? ""
-    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)},\"path\":${t00_jstr(path)},\"act_as\":${t00_jstr(act_as)},\"workspace_header\":${t00_jstr(ws_hdr)},\"api_old\":${t00_jstr("${old}/api/v1/")},\"api_new\":${t00_jstr("${pub}/api/v1/")},\"mcp_old\":${t00_jstr(mcp_old)},\"mcp_new\":${t00_jstr(mcp_new)}$extra_part}"
+    let skip_act_as = path == "/api/v1/mcp/whoami/"
+    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)},\"path\":${t00_jstr(path)},\"act_as\":${t00_jstr(act_as)},\"workspace_header\":${t00_jstr(ws_hdr)},\"api_old\":${t00_jstr("${old}/api/v1/")},\"api_new\":${t00_jstr("${pub}/api/v1/")},\"mcp_old\":${t00_jstr(mcp_old)},\"mcp_new\":${t00_jstr(mcp_new)},\"skip_act_as\":${t00_jbool(skip_act_as)}$extra_part}"
     Data.t04_auth_api(Data.named("vTodo"), args)?
 }
 
@@ -50,9 +51,66 @@ fn t04_auth_ok(res_json: str) -> bool {
     t00_value_bool(t00_at(v, "ok")) ?? false
 }
 
+fn t04_auth_error_code(res_json: str) -> str {
+    let .Some(v) = t00_parse(res_json) else { return "invalid_token" }
+    if t00_value_bool(t00_at(v.clone(), "ok")) ?? false { return "" }
+    t00_str_arg(v, "error", "")
+}
+
 fn t04_auth_unauth() -> artery.Response {
     let r = t04_json_error(401, "Authentication credentials were not provided.")
     r.headers.set("www-authenticate", "Token")
+    r
+}
+
+fn t04_forbidden() -> artery.Response {
+    t04_json_error(403, "You do not have permission to perform this action.")
+}
+
+fn t04_method_not_allowed(method: str) -> artery.Response {
+    t04_json_error(405, "Method \"${method}\" not allowed.")
+}
+
+fn t04_allow_for(path: str) -> str {
+    if path == "/api/v1/me/" || path == "/api/v1/mcp/whoami/" || path == "/api/v1/agents/" { return "GET, HEAD, OPTIONS".clone() }
+    if path == "/api/v1/auth/sign-out/" { return "POST, OPTIONS".clone() }
+    if path == "/api/v1/auth/google/" { return "GET, POST, HEAD, OPTIONS".clone() }
+    "".clone()
+}
+
+fn t04_auth_fail_default(req: artery.Request, auth_json: str) -> artery.Response needs { artery.RequestData } {
+    let code = t04_auth_error_code(auth_json.clone())
+    if code == "bad_act_as" { return t04_json_error(400, "X-Vtodo-Act-As must be an agent's id.") }
+    if code == "agent_act_as_forbidden" { return t04_json_error(403, "An agent can't act as another agent.") }
+    if code == "device_act_as_forbidden" { return t04_json_error(403, "Device-authorized apps can't act as an agent.") }
+    if code == "no_agent" {
+        let raw = vsuite.trim(req.header("x-vtodo-act-as") ?? "")
+        return t04_json_error(403, "You have no agent with id ${raw}.")
+    }
+    if code == "invalid_token" {
+        let h = vsuite.lower(req.header("authorization") ?? "")
+        if h.starts_with("token ") {
+            let r = t04_json_error(401, "Invalid token.")
+            r.headers.set("www-authenticate", "Token")
+            return r
+        }
+    }
+    t04_auth_unauth()
+}
+
+fn t04_whoami_unauth(req: artery.Request, auth_json: str) -> artery.Response needs { artery.RequestData } {
+    let code = t04_auth_error_code(auth_json.clone())
+    let h = vsuite.lower(req.header("authorization") ?? "")
+    let mut_www = "Bearer realm=\"api\"".clone()
+    if code == "expired_token" {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\"".clone()
+    } else if code == "invalid_resource" {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\"".clone()
+    } else if code == "invalid_token" && h.starts_with("bearer ") {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\"".clone()
+    }
+    let r = t04_json_error(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", mut_www)
     r
 }
 
@@ -127,12 +185,10 @@ fn t04_has_tasks_scope(auth_json: str) -> bool {
 
 pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
     if path == "/api/v1/me/" {
-        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
         let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
-        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
-        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
-        let .Some(v) = t00_parse(auth.clone()) else { return .Some(t04_auth_unauth()) }
-        let _ = v;
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         let r = t04_json_resp(200, t00_jobj([
             ("id", t00_jnum(t00_i64_arg(v.clone(), "id", 0))),
@@ -142,31 +198,32 @@ pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         return .Some(r)
     }
     if path == "/api/v1/auth/sign-out/" {
-        if method != "POST" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "POST"); return .Some(r) }
         let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
-        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "POST" { return .Some(t04_method_not_allowed(method.clone())) }
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         if t00_str_arg(v.clone(), "auth_type", "") == "device" {
             let did = t00_i64_arg(v, "device_token_id", 0)
             let args = t00_jobj([("device_token_id", t00_jnum(did))])
             let _ = Data.t04_sign_out(Data.named("vTodo"), args)?
         }
-        let r = artery.Response.text(204, "")
+        let r = artery.Response { status: 204, headers: artery.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
         return .Some(r)
     }
     if path == "/api/v1/mcp/whoami/" {
-        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
         let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
-        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
-        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
-        if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return .Some(t04_auth_unauth()) }
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_whoami_unauth(req.clone(), auth)) }
+        let .Some(v) = t00_parse(auth.clone()) else { return .Some(t04_whoami_unauth(req.clone(), auth)) }
+        if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return .Some(t04_whoami_unauth(req.clone(), auth)) }
         if t00_str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" {
-            return .Some(t04_json_error(403, "Device-authorized apps can't access MCP."))
+            return .Some(t04_forbidden())
         }
         let scope = t00_str_arg(v.clone(), "scope", "")
         let mut_has: bool = false
         for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { mut_has = true } }
-        if !mut_has { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
+        if !mut_has { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
         let r = t04_json_resp(200, t00_jobj([
             ("user_id", t00_jnum(t00_i64_arg(v.clone(), "user_id", 0))),
             ("username", t00_jstr(t00_str_arg(v, "username", ""))),
@@ -174,10 +231,10 @@ pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         return .Some(r)
     }
     if path == "/api/v1/agents/" {
-        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
         let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
-        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
-        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         let args = t00_jobj([("account_id", t00_jnum(t00_i64_arg(v, "account_id", 0)))])
         let body = Data.t04_agents(Data.named("vTodo"), args)?
@@ -189,7 +246,7 @@ pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Op
             if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
             return .Some(t04_json_resp(200, t00_jobj([("client_id", t00_jstr(client_id))])))
         }
-        if method != "POST" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET, POST"); return .Some(r) }
+        if method != "POST" { return .Some(t04_method_not_allowed(method.clone())) }
         if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
         let .Some(body) = t00_parse(req.text()) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
         let raw = vsuite.trim(t00_str_arg(body.clone(), "id_token", ""))

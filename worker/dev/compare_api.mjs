@@ -424,7 +424,7 @@ async function compare(g, label, spec, opts = {}) {
 		} else {
 			g.diffs++;
 			g.details.push({ label, spec: { method: dSpec.method ?? "GET", path: dSpec.path }, diffs });
-			if (g.diffs <= 30) {
+			if (g.diffs <= (process.env.FULL_DIFF ? 500 : 30)) {
 				log(`DIFF [${g.name}] ${label} ${dSpec.method ?? "GET"} ${dSpec.path}`);
 				for (const x of diffs.slice(0, 12)) log(`  ${x.path}: django=${JSON.stringify(x.django)} worker=${JSON.stringify(x.worker)}`);
 			}
@@ -1929,6 +1929,107 @@ async function runOAuthDevice() {
 	}
 }
 
+async function runAccounts() {
+	const g = group("accounts");
+	const owner = makeAuth("owner", "api");
+	const agentAct = { "x-vtodo-act-as": "5" };
+	const auths = [
+		["owner api token", makeAuth("owner", "api")],
+		["owner device token", makeAuth("owner", "device")],
+		["owner session", makeAuth("owner", "session")],
+		["owner oauth", makeAuth("owner", "oauth")],
+		["owner device oauth", makeAuth("owner", "oauth_device")],
+		["owner expired oauth", makeAuth("owner", "oauth_expired")],
+		["owner wrong scope", makeAuth("owner", "oauth_wrong_scope")],
+		["owner wrong resource", makeAuth("owner", "oauth_wrong_resource")],
+		["member api token", makeAuth("member", "api")],
+		["member oauth", makeAuth("member", "oauth")],
+		["viewer session", makeAuth("viewer", "session")],
+		["owner-agent device", makeAuth("owner-agent", "device")],
+		["no auth", undefined],
+		["bad token header", "Token not-a-token"],
+		["bad bearer header", "Bearer not-a-token"],
+	];
+	for (const [label, auth] of auths) {
+		let authSpec = auth;
+		if (typeof auth === "string") authSpec = { kind: "auth_header", value: auth };
+		const spec = { path: "/api/v1/me/" };
+		if (authSpec) spec.auth = authSpec;
+		if (authSpec && authSpec.kind === "auth_header") {
+			spec.headers = { authorization: authSpec.value };
+			delete spec.auth;
+		}
+		await compare(g, `me ${label}`, spec);
+	}
+	await compare(g, "me act-as owner token", { path: "/api/v1/me/", auth: owner, headers: agentAct });
+	await compare(g, "me act-as owner device token", { path: "/api/v1/me/", auth: makeAuth("owner", "device"), headers: agentAct });
+	await compare(g, "me act-as owner agent device", { path: "/api/v1/me/", auth: makeAuth("owner-agent", "device"), headers: agentAct });
+	await compare(g, "me act-as owner oauth", { path: "/api/v1/me/", auth: makeAuth("owner", "oauth"), headers: agentAct });
+	await compare(g, "me act-as owner device oauth", { path: "/api/v1/me/", auth: makeAuth("owner", "oauth_device"), headers: agentAct });
+	await compare(g, "me act-as session", { path: "/api/v1/me/", auth: makeAuth("owner", "session"), headers: agentAct });
+	await compare(g, "me act-as bad id", { path: "/api/v1/me/", auth: owner, headers: { "x-vtodo-act-as": "abc" } });
+	await compare(g, "me act-as other human", { path: "/api/v1/me/", auth: owner, headers: { "x-vtodo-act-as": "2" } });
+	await compare(g, "me act-as outsider", { path: "/api/v1/me/", auth: owner, headers: { "x-vtodo-act-as": "4" } });
+	await compare(g, "me act-as nonexistent", { path: "/api/v1/me/", auth: owner, headers: { "x-vtodo-act-as": "9999" } });
+	await compare(g, "me act-as zero", { path: "/api/v1/me/", auth: owner, headers: { "x-vtodo-act-as": "0" } });
+	await compare(g, "me POST auth", { method: "POST", path: "/api/v1/me/", auth: owner });
+	await compare(g, "me POST no auth", { method: "POST", path: "/api/v1/me/" });
+
+	// MCP whoami: OAuth-only, MCP audience
+	for (const [label, auth] of [
+		["owner oauth", makeAuth("owner", "oauth")],
+		["member oauth", makeAuth("member", "oauth")],
+		["agent oauth", makeAuth("owner-agent", "oauth")],
+		["device oauth", makeAuth("owner", "oauth_device")],
+		["expired oauth", makeAuth("owner", "oauth_expired")],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope")],
+		["wrong resource", makeAuth("owner", "oauth_wrong_resource")],
+		["api token", makeAuth("owner", "api")],
+		["session", makeAuth("owner", "session")],
+		["no auth", undefined],
+	]) {
+		await compare(g, `whoami ${label}`, { path: "/api/v1/mcp/whoami/", auth });
+	}
+	await compare(g, "whoami oauth act-as", { path: "/api/v1/mcp/whoami/", auth: makeAuth("owner", "oauth"), headers: agentAct });
+	await compare(g, "whoami POST oauth", { method: "POST", path: "/api/v1/mcp/whoami/", auth: makeAuth("owner", "oauth") });
+	await compare(g, "whoami POST no auth", { method: "POST", path: "/api/v1/mcp/whoami/" });
+
+	// Agents list
+	for (const [label, auth, headers] of [
+		["owner api", makeAuth("owner", "api")],
+		["member api", makeAuth("member", "api")],
+		["viewer session", makeAuth("viewer", "session")],
+		["owner session", makeAuth("owner", "session")],
+		["owner oauth", makeAuth("owner", "oauth")],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope")],
+		["expired", makeAuth("owner", "oauth_expired")],
+		["act-as agent", makeAuth("owner", "api"), agentAct],
+		["no auth", undefined],
+	]) {
+		await compare(g, `agents ${label}`, { path: "/api/v1/agents/", auth, headers });
+	}
+	await compare(g, "agents POST", { method: "POST", path: "/api/v1/agents/", auth: owner });
+	await compare(g, "agents POST no auth", { method: "POST", path: "/api/v1/agents/" });
+
+	// Sign out
+	await compare(g, "signout GET", { path: "/api/v1/auth/sign-out/", auth: owner });
+	await compare(g, "signout POST no auth", { method: "POST", path: "/api/v1/auth/sign-out/" });
+	await compare(g, "signout POST bad token", { method: "POST", path: "/api/v1/auth/sign-out/", headers: { authorization: "Token nope" } });
+	await compare(g, "signout POST api token", { method: "POST", path: "/api/v1/auth/sign-out/", auth: owner });
+	await compare(g, "me after signout api token", { path: "/api/v1/me/", auth: owner });
+	await compare(g, "signout POST session", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner", "session") });
+	await compare(g, "signout POST oauth", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner", "oauth") });
+	await compare(g, "me before device signout", { path: "/api/v1/me/", auth: makeAuth("owner-agent", "device") });
+	await compare(g, "signout POST device token", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner-agent", "device") });
+	await compare(g, "me after device signout", { path: "/api/v1/me/", auth: makeAuth("owner-agent", "device") });
+
+	// Android Google sign-in endpoint (not configured in compare env)
+	await compare(g, "google GET", { path: "/api/v1/auth/google/" });
+	await compare(g, "google POST empty", { method: "POST", path: "/api/v1/auth/google/", body: {} });
+	await compare(g, "google POST id_token", { method: "POST", path: "/api/v1/auth/google/", body: { id_token: "nope" } });
+	await compare(g, "google PUT", { method: "PUT", path: "/api/v1/auth/google/" });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -2051,6 +2152,7 @@ async function main() {
 	if (want("oauthintrospect")) await runOAuthIntrospect();
 	if (want("oauthrevoke")) await runOAuthRevoke();
 	if (want("oauthdevice")) await runOAuthDevice();
+	if (want("accounts")) await runAccounts();
 }
 
 let failed = false;
