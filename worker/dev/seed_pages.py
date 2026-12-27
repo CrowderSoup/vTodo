@@ -344,6 +344,12 @@ with connection.cursor() as cur:
             [did, created, blocked, blocker, by],
         )
 
+    # Comment with a marker: comments are not part of the Board/List pages (panel partials later).
+    cur.execute(
+        "INSERT INTO tasks_taskcomment (id,body,created_at,task_id,author_id) VALUES (%s,%s,%s,%s,%s)",
+        [600, "Comment ZMARKCOMMENT3311 on a task panel", ts(2024, 2, 5, 1, 2, 3, 111111), 100, 2],
+    )
+
     # Attachments (counts on cards/rows)
     atts = [
         (500, "11111111-1111-4111-8111-111111111111", "brief.txt", "text/plain", 120, ts(2024, 2, 4, 1, 2, 3, 111111), None, 100, 1, 14, "workspace:14"),
@@ -421,6 +427,7 @@ markers = [
     {"word": "ZMARKARCHIVED7788", "allowed": [], "where": "archived task title"},
     {"word": "ZMARKNOTES8899", "allowed": [], "where": "task notes (not rendered on board/list)"},
     {"word": "ZMARKSAVED6633", "allowed": [], "where": "saved view on owner's personal board, not active"},
+    {"word": "ZMARKCOMMENT3311", "allowed": [], "where": "task comment (not rendered on board/list or partial requests)"},
 ]
 
 meta = {
