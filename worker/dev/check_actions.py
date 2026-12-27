@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""Compare vTodo's Board/List/action addresses against Django.
+
+Starts its own throwaway PostgreSQL container (--rm, unique name, tmpfs), a local
+Django server and a local Worker, seeds the shared check_pages fixture, loads it
+into the Worker, snapshots both sides, and for every case sends the same request
+to Django and the Worker. Compares status, headers (including HTMX headers and
+Location), HTML (Django DOM-normalized; random CSRF tokens and random UUIDs
+masked), session contents, and every table afterwards.
+
+Runs at most one container/server pair, only stops its own container by exact
+name, removes its own /tmp work directory, and never touches production.
+"""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+APP = os.path.dirname(ROOT)
+sys.path.insert(0, HERE)
+import check_pages as cp  # noqa: E402
+
+WORK = Path("/tmp/opencode/vtodo-actions-check")
+FIXED = cp.FIXED
+FIXED_MS = cp.FIXED_MS
+FIXED_SEC = cp.FIXED_SEC
+VENV_PY = cp.VENV_PY
+CSRF_TOKEN = "a" * 32 + "b" * 32
+WRONG_CSRF_TOKEN = "c" * 64
+
+SETTINGS_PY = cp.SETTINGS_PY + '\nSESSION_ENGINE = "django.contrib.sessions.backends.db"\n'
+FREEZE_ASGI_PY = cp.FREEZE_ASGI_PY.replace('os.environ.setdefault("DJANGO_SETTINGS_MODULE", "pages_settings")', 'os.environ["DJANGO_SETTINGS_MODULE"] = "actions_settings"')
+
+PG_HELPER = r'''
+import json, os, sys
+APP = os.environ["VTODO_APP"]
+sys.path.insert(0, APP)
+sys.path.insert(0, os.path.join(APP, "worker", "move"))
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "actions_settings")
+import django
+django.setup()
+from django.apps import apps
+from django.db import connection, connections
+import psycopg
+import export as move_export
+
+target, order = move_export.target_schema()
+json_cols = set()
+temp_cols = set(move_export.EXTRA_DATETIME)
+for model in apps.get_models(include_auto_created=True):
+    table = model._meta.db_table
+    for field in model._meta.local_fields:
+        cls = field.__class__.__name__
+        if cls == "JSONField":
+            json_cols.add((table, field.column))
+        if cls in ("DateTimeField", "DateField", "TimeField"):
+            temp_cols.add((table, field.column))
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        cmd = json.loads(line)
+        kind = cmd["cmd"]
+        if kind == "meta":
+            emit({
+                "json_cols": sorted([t, c] for t, c in json_cols),
+                "temp_cols": sorted([t, c] for t, c in temp_cols),
+                "tables": {t: {"columns": info["columns"], "pk": info["pk"]} for t, info in target.items()},
+                "order": order,
+            })
+        elif kind == "reset":
+            connections.close_all()
+            with psycopg.connect(cmd["admin_dsn"], autocommit=True) as c:
+                c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'vtodo' AND pid <> pg_backend_pid()")
+                c.execute("DROP DATABASE IF EXISTS vtodo WITH (FORCE)")
+                c.execute("CREATE DATABASE vtodo TEMPLATE vtodo_base")
+            connections.close_all()
+            emit({"ok": True})
+        elif kind == "dump":
+            tables = {}
+            with connection.cursor() as cur:
+                cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
+                present = {r[0] for r in cur.fetchall()}
+                for tname in sorted(target):
+                    if tname in ("request_receipts", "auth_account_links", "django_session") or tname not in present:
+                        continue
+                    info = target[tname]
+                    cols = info["columns"]
+                    pk = info["pk"]
+                    sel = ", ".join('"%s"' % c for c in cols)
+                    cur.execute('SELECT %s FROM "%s" ORDER BY "%s"' % (sel, tname, pk))
+                    rows = []
+                    for raw in cur.fetchall():
+                        rows.append([
+                            move_export.normalize(tname, cols[i], raw[i], json_cols, temp_cols)
+                            for i in range(len(cols))
+                        ])
+                    tables[tname] = {"columns": cols, "rows": rows}
+                cur.execute("SELECT session_key, session_data FROM django_session ORDER BY session_key")
+                from django.contrib.sessions.backends.db import SessionStore
+                sessions = {}
+                for k, v in cur.fetchall():
+                    try:
+                        sessions[k] = SessionStore().decode(v) if v else None
+                    except Exception:
+                        sessions[k] = v
+            emit({"ok": True, "tables": tables, "sessions": sessions})
+        else:
+            emit({"ok": False, "error": "unknown command"})
+    except Exception as e:
+        emit({"ok": False, "error": repr(e)})
+'''
+
+OWN_HEADERS_SKIP = {"date", "server"}
+MULTI_HEADERS = {"set-cookie"}
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+class PgHelper:
+    def __init__(self, env, admin_dsn):
+        self.env = env
+        self.admin_dsn = admin_dsn
+        self.proc = subprocess.Popen(
+            [VENV_PY, "-c", PG_HELPER],
+            cwd=APP,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def call(self, cmd):
+        assert self.proc.stdin and self.proc.stdout
+        msg = dict(cmd)
+        msg.setdefault("admin_dsn", self.admin_dsn)
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            err = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"pg helper died: {err[-2000:]}")
+        out = json.loads(line)
+        if not out.get("ok") and "error" in out:
+            raise RuntimeError(f"pg helper {cmd.get('cmd')} failed: {out}")
+        return out
+
+    def stop(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+
+
+class ActionsServers(cp.Servers):
+    pass
+
+
+def fetch_raw(port, method, path, headers, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+    h = {"host": f"127.0.0.1:{port}"}
+    h.update(headers)
+    if body is not None:
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+    c.request(method, path, body=body, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    raw_headers = r.getheaders()
+    status = r.status
+    c.close()
+    if len(data) > 2 and data[0] == 0x1F and data[1] == 0x8B:
+        try:
+            import zlib
+            data = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+        except Exception:
+            pass
+    if not any(k.lower() == "content-length" for k, _ in raw_headers):
+        raw_headers.append(("content-length", str(len(data))))
+    if any(k.lower() == "content-encoding" for k, _ in raw_headers):
+        raw_headers = [(k, v) for k, v in raw_headers if k.lower() != "content-encoding"]
+    return {"status": status, "headers": raw_headers, "body": data}
+
+
+def header_values(resp, name):
+    return [v for k, v in resp["headers"] if k.lower() == name]
+
+
+def norm_headers(resp, *, html):
+    out = {}
+    for k, v in resp["headers"]:
+        lk = k.lower()
+        if lk in OWN_HEADERS_SKIP:
+            continue
+        if lk == "set-cookie":
+            v = cp.norm_cookie(v)
+        if lk == "content-length" and html:
+            continue
+        out.setdefault(lk, []).append(v)
+    for k in out:
+        if k == "set-cookie":
+            out[k] = sorted(out[k])
+    return out
+
+
+def content_kind(resp):
+    ct = ""
+    for k, v in resp["headers"]:
+        if k.lower() == "content-type":
+            ct = v.lower()
+    if "text/html" in ct:
+        return "html"
+    if "json" in ct:
+        return "json"
+    return "bytes"
+
+
+def compare_response(old, new):
+    probs = []
+    if old["status"] != new["status"]:
+        probs.append(f"status: django={old['status']} worker={new['status']}")
+    okind, nkind = content_kind(old), content_kind(new)
+    if okind != nkind:
+        probs.append(f"content-type kind: django={okind} worker={nkind}")
+    ho = norm_headers(old, html=okind == "html")
+    hn = norm_headers(new, html=okind == "html")
+    for k in sorted(set(ho) | set(hn)):
+        if ho.get(k) != hn.get(k):
+            probs.append(f"header {k}: django={ho.get(k)} worker={hn.get(k)}")
+    bprobs = cp.compare_body(old, new, is_html=(okind == "html"))
+    probs.extend(bprobs)
+    return probs
+
+
+def dump_worker(worker_port):
+    r = fetch_raw(worker_port, "GET", "/__test/t19/dump", {"x-loader-token": "test-loader-secret"})
+    if r["status"] != 200:
+        raise RuntimeError(f"worker dump failed {r['status']}: {r['body'][:300]!r}")
+    return json.loads(r["body"])
+
+
+def restore_worker(worker_port):
+    r = fetch_raw(worker_port, "POST", "/__test/t19/restore", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+    if r["status"] != 200:
+        raise RuntimeError(f"worker restore failed {r['status']}: {r['body'][:300]!r}")
+    return json.loads(r["body"])
+
+
+def snapshot_worker(worker_port):
+    r = fetch_raw(worker_port, "POST", "/__test/t19/snapshot", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+    if r["status"] != 200:
+        raise RuntimeError(f"worker snapshot failed {r['status']}: {r['body'][:300]!r}")
+    return json.loads(r["body"])
+
+
+def is_random_uuid(v):
+    if not isinstance(v, str):
+        return False
+    try:
+        u = uuid.UUID(v)
+    except Exception:
+        return False
+    return u.version == 4 and str(u).lower() == v.lower()
+
+
+def normalize_worker_tables(raw_dump, schema, move_export, json_cols_set):
+    tables = raw_dump["tables"]
+    out = {}
+    for tname, info in schema["tables"].items():
+        if tname in ("request_receipts", "django_session"):
+            continue
+        cols = info["columns"]
+        raw_rows = tables.get(tname, [])
+        rows = []
+        for raw in raw_rows:
+            vals = [move_export.normalize(tname, cols[i], raw[i], json_cols_set, schema["temp_cols_set"]) for i in range(len(cols))]
+            for i, c in enumerate(cols):
+                if (tname, c) in json_cols_set:
+                    v = vals[i]
+                    if isinstance(v, str):
+                        try:
+                            vals[i] = json.loads(v)
+                        except Exception:
+                            pass
+                if tname == "tasks_task" and c == "ical_uid" and is_random_uuid(vals[i]):
+                    vals[i] = "<uuid4>"
+            rows.append(vals)
+        out[tname] = rows
+    return out
+
+
+def normalize_django_tables(dump, json_cols_set):
+    out = {}
+    for tname, info in dump["tables"].items():
+        cols = info["columns"]
+        rows = []
+        for raw in info["rows"]:
+            vals = []
+            for i, v in enumerate(raw):
+                if (tname, cols[i]) in json_cols_set and isinstance(v, str):
+                    try:
+                        v = json.loads(v)
+                    except Exception:
+                        pass
+                if tname == "tasks_task" and cols[i] == "ical_uid" and is_random_uuid(v):
+                    v = "<uuid4>"
+                vals.append(v)
+            rows.append(vals)
+        out[tname] = rows
+    return out
+
+
+def compare_tables(django_dump, worker_dump, schema, move_export, json_cols_set):
+    probs = []
+    dt = normalize_django_tables(django_dump, json_cols_set)
+    wt = normalize_worker_tables(worker_dump, schema, move_export, json_cols_set)
+    for tname in sorted(set(dt) | set(wt)):
+        if tname in ("request_receipts", "django_session"):
+            continue
+        a, b = dt.get(tname, []), wt.get(tname, [])
+        cols = schema["tables"].get(tname, {}).get("columns", [])
+        if a == b:
+            continue
+        if len(a) != len(b):
+            probs.append(f"table {tname}: django {len(a)} rows worker {len(b)} rows")
+        else:
+            probs.append(f"table {tname}: rows differ")
+        n = min(len(a), len(b))
+        pk = schema["tables"].get(tname, {}).get("pk", "id")
+        pk_i = cols.index(pk) if pk in cols else 0
+        for i in range(n):
+            if a[i] != b[i]:
+                diffs = []
+                for j, c in enumerate(cols):
+                    if j < len(a[i]) and j < len(b[i]) and a[i][j] != b[i][j]:
+                        diffs.append(f"{c}: django={a[i][j]!r} worker={b[i][j]!r}")
+                probs.append(f"table {tname} row pk={a[i][pk_i] if pk_i < len(a[i]) else '?'}: " + "; ".join(diffs[:12]))
+                break
+        if len(probs) > 8:
+            break
+    return probs
+
+
+def norm_session_data(d, *, worker):
+    if not isinstance(d, dict):
+        return d
+    out = dict(d)
+    if worker:
+        uid = out.get("user_id")
+        if uid is not None:
+            out["user_id"] = int(uid) if str(uid).isdigit() else uid
+    else:
+        uid = out.pop("_auth_user_id", None)
+        out.pop("_auth_user_backend", None)
+        out.pop("_auth_user_hash", None)
+        if uid is not None:
+            out["user_id"] = int(uid) if str(uid).isdigit() else uid
+    msgs = out.get("_messages")
+    if msgs is not None:
+        if isinstance(msgs, str):
+            try:
+                msgs = json.loads(msgs)
+            except Exception:
+                pass
+        normed = []
+        if isinstance(msgs, list):
+            for item in msgs:
+                if isinstance(item, dict):
+                    normed.append((item.get("level"), item.get("message")))
+                elif isinstance(item, (list, tuple)) and len(item) >= 4:
+                    normed.append((item[2], item[3]))
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    normed.append((None, item[1]))
+                else:
+                    normed.append((None, item))
+        out["_messages"] = normed
+    return out
+
+
+def compare_sessions(django_dump, worker_dump, meta):
+    probs = []
+    dsessions = django_dump["sessions"]
+    wcols = None
+    wrows = []
+    raw = worker_dump
+    wcols = raw.get("columns", {}).get("django_session") if isinstance(raw, dict) else None
+    wrows = raw.get("tables", {}).get("django_session", [])
+    if wcols is None:
+        # schema columns known from t01
+        wcols = ["session_key", "session_data", "expire_date"]
+    widx = {c: i for i, c in enumerate(wcols)}
+    wby = {}
+    for row in wrows:
+        wby[row[widx["session_key"]]] = row[widx["session_data"]]
+    for role, info in meta["sessions"].items():
+        dkey = info["django"]
+        dval = dsessions.get(dkey)
+        wkey = hashlib.sha256(info["port"].encode("utf-8")).hexdigest()
+        wval = wby.get(wkey)
+        if dval is None and wval is None:
+            continue
+        if dval is None or wval is None:
+            probs.append(f"session {role}: django={'present' if dval is not None else 'absent'} worker={'present' if wval is not None else 'absent'}")
+            continue
+        dj = norm_session_data(dval, worker=False)
+        try:
+            wj = json.loads(wval)
+        except Exception:
+            wj = wval
+        wj = norm_session_data(wj, worker=True)
+        if dj != wj:
+            probs.append(f"session {role}: django={dj!r} worker={wj!r}")
+    return probs
+
+
+def build_request(case, role, meta, *, side):
+    sess = meta["sessions"].get(role) if role else None
+    cookie_parts = []
+    if sess:
+        cookie_parts.append("sessionid=" + sess[side])
+    mode = case.get("csrf", "ok")
+    hdr = {}
+    if mode in ("ok", "form", "wrong", "no_token"):
+        cookie_parts.append("csrftoken=" + CSRF_TOKEN)
+    if mode in ("ok", "wrong", "no_cookie"):
+        hdr["x-csrftoken"] = CSRF_TOKEN if mode != "wrong" else WRONG_CSRF_TOKEN
+    if cookie_parts:
+        hdr["cookie"] = "; ".join(cookie_parts)
+    body = None
+    ct = None
+    if case.get("json") is not None:
+        body = json.dumps(case["json"], separators=(",", ":"))
+        ct = "application/json"
+    elif case.get("body") is not None:
+        body = case["body"]
+        ct = case.get("content_type", "application/x-www-form-urlencoded")
+    elif "form" in case:
+        form = case["form"]
+        if isinstance(form, dict):
+            pairs = []
+            for k, v in form.items():
+                if isinstance(v, list):
+                    for x in v:
+                        pairs.append((k, x))
+                else:
+                    pairs.append((k, v))
+        else:
+            pairs = list(form)
+        if mode == "form":
+            pairs.append(("csrfmiddlewaretoken", CSRF_TOKEN))
+        body = urllib.parse.urlencode(pairs, doseq=True)
+        ct = "application/x-www-form-urlencoded"
+    for k in ("hx-request", "hx-current-url", "hx-target", "hx-target-", "x-workspace-id"):
+        if case.get("hx-request") and k == "hx-request":
+            hdr["hx-request"] = "true"
+        if case.get("hx_current_url") and k == "hx-current-url":
+            hdr["hx-current-url"] = case["hx_current_url"]
+        if case.get("hx_target") and k == "hx-target":
+            hdr["hx-target"] = case["hx_target"]
+        if case.get("workspace_header") and k == "x-workspace-id":
+            hdr["x-workspace-id"] = str(case["workspace_header"])
+    if case.get("headers"):
+        hdr.update(case["headers"])
+    if ct:
+        hdr["content-type"] = ct
+    return hdr, body
+
+
+CASES = [
+    {"name": "board-filter-owner", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("q", "plan")], "hx-request": True, "hx_current_url": "http://127.0.0.1/board/"},
+    {"name": "board-filter-member-nohx", "path": "/board/filter/", "role": "member",
+     "form": [("board_id", "14"), ("tags", ["home", "urgent"])]},
+    {"name": "board-filter-viewer-list", "path": "/board/filter/", "role": "viewer",
+     "form": [("board_id", "14"), ("show_done", ["0"]), ("q", "")], "hx-request": True, "hx_current_url": "http://127.0.0.1/list/"},
+    {"name": "board-filter-outsider", "path": "/board/filter/", "role": "outsider",
+     "form": [("board_id", "14"), ("q", "plan")], "hx-request": True, "hx_current_url": "http://127.0.0.1/board/"},
+    {"name": "board-filter-agent", "path": "/board/filter/", "role": "agent",
+     "form": [("board_id", "14"), ("q", "plan")], "hx-request": True, "hx_current_url": "http://127.0.0.1/board/"},
+    {"name": "board-filter-signedout", "path": "/board/filter/", "role": None,
+     "form": [("board_id", "14"), ("q", "plan")]},
+    {"name": "board-filter-csrf-missing", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("q", "plan")], "csrf": "no_cookie"},
+    {"name": "board-filter-csrf-wrong", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("q", "plan")], "csrf": "wrong"},
+    {"name": "board-filter-csrf-no-token", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("q", "plan")], "csrf": "no_token"},
+    {"name": "board-filter-csrf-form", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("q", "plan")], "csrf": "form"},
+    {"name": "board-filter-bad-board", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "nope"), ("q", "plan")]},
+    {"name": "board-filter-other-board", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "10"), ("q", "plan")], "hx-request": True, "hx_current_url": "http://127.0.0.1/board/"},
+    {"name": "board-filter-bad-due-fields", "path": "/board/filter/", "role": "owner",
+     "form": [("board_id", "14"), ("due", ["today", "bogus"]), ("field_f10", ["opt-critical", "opt-normal"]), ("q", "")]},
+]
+
+def _c(name, path, role, **kw):
+    d = {"name": name, "path": path, "role": role}
+    d.update(kw)
+    CASES.append(d)
+
+# ---- filter add-tag / exclude-tag ----
+for role in ("owner", "member", "viewer", "outsider", "agent", None):
+    _c(f"add-tag-{role}", "/board/filter/add-tag/", role,
+       form=[("board_id", "14"), ("tag", "bug")], **({"hx-request": True, "hx_current_url": "http://127.0.0.1/board/"} if role else {}))
+_c("add-tag-removes-exclude", "/board/filter/add-tag/", "member", form=[("board_id", "14"), ("tag", "old")])
+_c("add-tag-empty", "/board/filter/add-tag/", "owner", form=[("board_id", "14"), ("tag", "  ")])
+_c("add-tag-list", "/board/filter/add-tag/", "viewer", form=[("board_id", "14"), ("tag", "home")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("add-tag-csrf", "/board/filter/add-tag/", "owner", form=[("board_id", "14"), ("tag", "x")], csrf="no_token")
+_c("add-tag-bad-board", "/board/filter/add-tag/", "owner", form=[("board_id", "999"), ("tag", "x")])
+_c("exclude-tag-owner", "/board/filter/exclude-tag/", "owner", form=[("board_id", "14"), ("tag", "old")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/board/"})
+_c("exclude-tag-removes-include", "/board/filter/exclude-tag/", "member", form=[("board_id", "14"), ("tag", "home")])
+_c("exclude-tag-list", "/board/filter/exclude-tag/", "viewer", form=[("board_id", "14"), ("tag", "urgent")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("exclude-tag-agent", "/board/filter/exclude-tag/", "agent", form=[("board_id", "14"), ("tag", "x")])
+
+# ---- saved filters save/load/delete ----
+_c("filter-save-owner", "/board/filters/save/", "owner", form=[("board_id", "14"), ("name", "Release bugs")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/board/"})
+_c("filter-save-update-existing", "/board/filters/save/", "owner", form=[("board_id", "14"), ("name", "Everything")])
+_c("filter-save-member-403", "/board/filters/save/", "member", form=[("board_id", "14"), ("name", "Nope")])
+_c("filter-save-viewer-403", "/board/filters/save/", "viewer", form=[("board_id", "14"), ("name", "Nope")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("filter-save-outsider-404", "/board/filters/save/", "outsider", form=[("board_id", "14"), ("name", "Nope")])
+_c("filter-save-agent-404", "/board/filters/save/", "agent", form=[("board_id", "14"), ("name", "Nope")])
+_c("filter-save-signedout", "/board/filters/save/", None, form=[("board_id", "14"), ("name", "Nope")])
+_c("filter-save-empty-name", "/board/filters/save/", "owner", form=[("board_id", "14"), ("name", "   ")])
+_c("filter-save-csrf", "/board/filters/save/", "owner", form=[("board_id", "14"), ("name", "X")], csrf="wrong")
+_c("filter-load-owner", "/board/filters/31/load/", "owner", form=[], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/board/"})
+_c("filter-load-member-list", "/board/filters/31/load/", "member", form=[], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("filter-load-viewer", "/board/filters/30/load/", "viewer", form=[])
+_c("filter-load-outsider-404", "/board/filters/31/load/", "outsider", form=[])
+_c("filter-load-agent-404", "/board/filters/31/load/", "agent", form=[])
+_c("filter-load-missing-404", "/board/filters/9999/load/", "owner", form=[])
+_c("filter-load-signedout", "/board/filters/31/load/", None, form=[])
+_c("filter-delete-owner", "/board/filters/31/delete/", "owner", form=[], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("filter-delete-member-403", "/board/filters/31/delete/", "member", form=[])
+_c("filter-delete-viewer-403", "/board/filters/30/delete/", "viewer", form=[])
+_c("filter-delete-outsider-404", "/board/filters/31/delete/", "outsider", form=[])
+_c("filter-delete-agent-404", "/board/filters/31/delete/", "agent", form=[])
+_c("filter-delete-missing-404", "/board/filters/9999/delete/", "owner", form=[])
+_c("filter-delete-csrf", "/board/filters/31/delete/", "owner", form=[], csrf="no_cookie")
+
+# ---- lane hide ----
+for role in ("owner", "member", "viewer", "outsider", "agent", None):
+    _c(f"lane-hide-status-{role}", "/board/lanes/status:17/hide/", role, form=[],
+       **({"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"} if role == "viewer" else {}))
+_c("lane-hide-field", "/board/lanes/field:10:opt-low/hide/", "member", form=[])
+_c("lane-hide-bad-key", "/board/lanes/status:nope/hide/", "owner", form=[])
+_c("lane-hide-bad-pk", "/board/lanes/status:9999/hide/", "owner", form=[])
+_c("lane-hide-csrf", "/board/lanes/field:10:/hide/", "owner", form=[], csrf="no_token")
+
+# ---- archive done ----
+for role in ("owner", "member", "viewer", "outsider", "agent", None):
+    _c(f"archive-done-{role}", "/board/archive-done/", role, form=[("board_id", "14")],
+       **({"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"} if role == "member" else {}))
+_c("archive-done-bad-board", "/board/archive-done/", "owner", form=[("board_id", "nope")])
+_c("archive-done-csrf", "/board/archive-done/", "owner", form=[("board_id", "14")], csrf="wrong")
+
+# ---- layout ----
+_c("layout-list-sort-group", "/list/layout/", "owner", form=[("board_id", "14"), ("sort", "due"), ("sort_dir", "desc"), ("group", "tag")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("layout-board-sort", "/list/layout/", "owner", form=[("board_id", "14"), ("sort", "title"), ("sort_dir", "asc")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/board/"})
+_c("layout-props", "/list/layout/", "member", form=[("board_id", "14"), ("props_form", "1"), ("shown_props", ["id", "due", "assignee", "fields", "files"])], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("layout-columns", "/list/layout/", "owner", form=[("board_id", "14"), ("columns", "field:10")], **{"hx-current-url": "http://127.0.0.1/board/"})
+_c("layout-invalid", "/list/layout/", "owner", form=[("board_id", "14"), ("sort", "nonsense"), ("sort_dir", "up"), ("group", "nope"), ("columns", "bad")])
+_c("layout-viewer", "/list/layout/", "viewer", form=[("board_id", "14"), ("sort", "title")], **{"hx_current_url": "http://127.0.0.1/list/"})
+_c("layout-outsider", "/list/layout/", "outsider", form=[("board_id", "14")])
+_c("layout-agent", "/list/layout/", "agent", form=[("board_id", "14")])
+_c("layout-csrf", "/list/layout/", "owner", form=[("board_id", "14")], csrf="missing")
+_c("layout-signedout", "/list/layout/", None, form=[("board_id", "14")])
+
+# ---- group toggle ----
+_c("group-toggle-collapse", "/list/groups/toggle/", "owner", form=[("board_id", "14"), ("key", "status:done")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("group-toggle-expand", "/list/groups/toggle/", "viewer", form=[("board_id", "14"), ("key", "status:19")], **{"hx-request": True, "hx_current_url": "http://127.0.0.1/list/"})
+_c("group-toggle-invalid", "/list/groups/toggle/", "owner", form=[("board_id", "14"), ("key", "nope")])
+_c("group-toggle-toolong", "/list/groups/toggle/", "owner", form=[("board_id", "14"), ("key", "x:" + "a" * 300)])
+_c("group-toggle-outsider", "/list/groups/toggle/", "outsider", form=[("board_id", "14"), ("key", "status:17")])
+_c("group-toggle-agent", "/list/groups/toggle/", "agent", form=[("board_id", "14"), ("key", "status:17")])
+_c("group-toggle-signedout", "/list/groups/toggle/", None, form=[("board_id", "14"), ("key", "status:17")])
+
+
+def main():
+    cp.wait_memory(3.0)
+    args = sys.argv[1:]
+    no_build = "--no-build" in args
+    keep = "--keep" in args
+    only = []
+    for i, a in enumerate(args):
+        if a == "--only" and i + 1 < len(args):
+            only.append(args[i + 1])
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True)
+    failed = []
+    pg_name = f"vtodo-actions-pg-{os.getpid()}-{os.urandom(2).hex()}"
+    pg_port = cp.free_port()
+    servers = None
+    helper = None
+    started_container = False
+    try:
+        if not no_build:
+            log("building worker static bundle and wasm ...")
+            env = os.environ.copy()
+            env["PATH"] = os.path.expanduser("~/.blood/bin") + os.pathsep + env.get("PATH", "")
+            r = cp.run(["node", "tools/static.mjs"], cwd=ROOT, env=env)
+            if r.returncode:
+                raise RuntimeError(f"static build failed:\n{r.stdout}\n{r.stderr}")
+            r = cp.run(["npx", "artery", "build"], cwd=ROOT, env=env)
+            if r.returncode:
+                raise RuntimeError(f"artery build failed:\n{r.stdout}\n{r.stderr}")
+        (WORK / "actions_settings.py").write_text(SETTINGS_PY)
+        (WORK / "freeze_asgi.py").write_text(FREEZE_ASGI_PY)
+        image = cp.run(["docker", "image", "inspect", "postgres:17"])
+        if image.returncode != 0:
+            raise RuntimeError("docker image postgres:17 is not present locally")
+        log(f"starting throwaway Postgres {pg_name} on 127.0.0.1:{pg_port} (--rm)")
+        r = cp.run([
+            "docker", "run", "-d", "--rm", "--name", pg_name, "--memory=512m", "--cpus=2",
+            "--tmpfs", "/var/lib/postgresql/data:rw",
+            "-p", f"127.0.0.1:{pg_port}:5432", "-e", "POSTGRES_PASSWORD=pages", "-e", "POSTGRES_DB=vtodo", "postgres:17",
+        ])
+        if r.returncode != 0:
+            raise RuntimeError(f"could not start Postgres:\n{r.stderr}")
+        started_container = True
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if cp.run(["docker", "exec", pg_name, "pg_isready", "-U", "postgres"]).returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("throwaway Postgres did not become ready")
+        db_env = os.environ.copy()
+        db_env.update({
+            "DJANGO_SETTINGS_MODULE": "actions_settings",
+            "CHECK_PAGES_WORK": str(WORK),
+            "FIXED_NOW_MS": str(FIXED_MS),
+            "PYTHONPATH": f"{WORK}:{APP}",
+            "DATABASE_URL": f"postgres://postgres:pages@127.0.0.1:{pg_port}/vtodo",
+            "SECRET_KEY": "check-pages-secret-key-not-production-0123456789",
+            "INTEGRATIONS_ENCRYPTION_KEY": "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
+            "ADMIN_EMAILS": "owner@example.test",
+            "VTODO_APP": APP,
+        })
+        log("migrating Django, collecting static and seeding the fixture ...")
+        for sub in (["manage.py", "migrate", "--noinput"], ["manage.py", "collectstatic", "--noinput", "--clear", "-v", "0"]):
+            r = cp.run([VENV_PY, *sub], cwd=APP, env=db_env)
+            if r.returncode:
+                raise RuntimeError(f"Django {' '.join(sub)} failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
+        r = cp.run([VENV_PY, os.path.join(HERE, "seed_pages.py")], cwd=APP, env=db_env)
+        if r.returncode:
+            raise RuntimeError(f"seed failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}")
+        log(r.stdout.strip())
+        meta = json.loads((WORK / "meta.json").read_text())
+        dump = WORK / "dump"
+        r = cp.run([VENV_PY, os.path.join(ROOT, "move", "export.py"), "--out", str(dump)], cwd=APP, env=db_env)
+        if r.returncode:
+            raise RuntimeError(f"export failed:\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
+        r = cp.run(["docker", "exec", pg_name, "createdb", "-U", "postgres", "-T", "vtodo", "vtodo_base"])
+        if r.returncode:
+            raise RuntimeError(f"createdb template failed:\n{r.stdout}\n{r.stderr}")
+        servers = ActionsServers(work=WORK, pg_name=pg_name, pg_port=pg_port)
+        servers.start_django()
+        servers.start_worker()
+        log(f"Django 127.0.0.1:{servers.django_port} and Worker 127.0.0.1:{servers.worker_port} ready")
+        r = cp.run([
+            VENV_PY, os.path.join(ROOT, "move", "load.py"), "--url", f"http://127.0.0.1:{servers.worker_port}",
+            "--dump", str(dump), "--token", "test-loader-secret", "--run", f"actions-{os.getpid()}", "--batch", "40",
+        ], cwd=APP, env=db_env)
+        if r.returncode:
+            raise RuntimeError(f"load failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+        log(r.stdout.strip())
+        stmts = []
+        for ws in meta["worker_sessions"]:
+            data = ws["data"].replace("'", "''")
+            stmts.append(f"INSERT OR REPLACE INTO django_session (session_key, session_data, expire_date) VALUES ('{ws['key']}', '{data}', '{ws['expires']}')")
+        r = fetch_raw(servers.worker_port, "POST", "/_load/test/migration", {
+            "content-type": "application/json", "x-loader-token": "test-loader-secret", "x-vtodo-now": str(FIXED_SEC),
+        }, body=json.dumps({"migrations": json.dumps([{"version": 100101, "name": "pages_sessions", "statements": stmts}])}))
+        if r["status"] != 200:
+            raise RuntimeError(f"worker sessions failed {r['status']}: {r['body'][:400]!r}")
+
+        admin_dsn = f"postgres://postgres:pages@127.0.0.1:{pg_port}/postgres"
+        helper = PgHelper(db_env, admin_dsn)
+        schema_meta = helper.call({"cmd": "meta"})
+        json_cols_set = {tuple(x) for x in schema_meta["json_cols"]}
+        schema_meta["temp_cols_set"] = {tuple(x) for x in schema_meta["temp_cols"]}
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vtodo_move_export", os.path.join(ROOT, "move", "export.py"))
+        move_export = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(move_export)
+        snapshot_worker(servers.worker_port)
+        base_django = helper.call({"cmd": "dump"})
+
+        cases = [c for c in CASES if not only or any(o in c["name"] or o in c["path"] for o in only)]
+        rows = []
+        for idx, case in enumerate(cases):
+            role = case.get("role")
+            role_label = role or "signed out"
+            # Reset both sides to the seeded baseline (Django template DB + Worker snapshot).
+            helper.call({"cmd": "reset"})
+            restore_worker(servers.worker_port)
+            hd, bd = build_request(case, role, meta, side="django")
+            hw, bw = build_request(case, role, meta, side="port")
+            hw["x-vtodo-now"] = str(FIXED_SEC)
+            old = fetch_raw(servers.django_port, case.get("method", "POST"), case["path"], hd, bd)
+            new = fetch_raw(servers.worker_port, case.get("method", "POST"), case["path"], hw, bw)
+            probs = compare_response(old, new)
+            dd = helper.call({"cmd": "dump"})
+            wd = dump_worker(servers.worker_port)
+            spar = compare_sessions(dd, wd, meta)
+            probs.extend(spar)
+            tprobs = compare_tables(dd, wd, schema_meta, move_export, json_cols_set)
+            probs.extend(tprobs)
+            label = f"{case['name']} [{role_label}]"
+            log(f"{'PASS' if not probs else 'FAIL'} {label}" + (f" -> {old['status']}/{new['status']}" if probs else ""))
+            if probs:
+                failed.append(label)
+                for p in probs[:14]:
+                    log(f"    {p}")
+            rows.append((label, probs))
+
+        log("")
+        log(f"action comparisons: {len(cases)} cases, {len(cases) - len(failed)} passed, {len(failed)} failed")
+        if failed:
+            log("FAILURES: " + ", ".join(failed[:40]))
+            return 1
+        log("ALL ACTION CHECKS PASSED")
+        return 0
+    finally:
+        if helper:
+            helper.stop()
+        if servers:
+            servers.stop()
+        if started_container:
+            cp.run(["docker", "rm", "-f", pg_name])
+        if not keep:
+            try:
+                shutil.rmtree(WORK)
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        code = main()
+    except Exception as e:
+        print(f"ERROR: {e}", flush=True)
+        import traceback
+        traceback.print_exc()
+        code = 1
+    raise SystemExit(code)

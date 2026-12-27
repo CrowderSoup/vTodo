@@ -177,7 +177,7 @@ fn t19_task_from_row(r: artery.Row) -> T19Task {
     let fv = r.text("field_values")
     let fr = r.text("field_reasons")
     T19Task {
-        id: r.int("id"), title: r.text("title"), notes: "", status: r.text("status"),
+        id: r.int("id"), title: r.text("title"), notes: r.text("notes"), status: r.text("status"),
         order: r.int("ord"), due_date: due_date, due_time: due_time,
         tags: t19_parse_tags(r.text("tags")),
         created_at: r.text("created_at"), updated_at: r.text("updated_at"),
@@ -310,7 +310,7 @@ fn t19_query_tasks(o: artery.Durable, ws: i64, filter: T19Filter, today: str, is
             params.push(t00_textv(pat.clone()))
         }
     }
-    let sql = "SELECT t.id AS id, t.title AS title, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM tasks_task t LEFT JOIN (SELECT d.blocked_id AS id, COUNT(*) AS c FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE b.workspace_id = ? AND b.is_archived = 0 AND b.completed_at IS NULL GROUP BY d.blocked_id) dep ON dep.id = t.id LEFT JOIN (SELECT a.task_id AS id, COUNT(*) AS c FROM attachments_attachment a JOIN tasks_task ta ON ta.id = a.task_id WHERE ta.workspace_id = ? GROUP BY a.task_id) att ON att.id = t.id WHERE ${mut_where} ORDER BY t.\"order\", t.created_at, t.id"
+    let sql = "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM tasks_task t LEFT JOIN (SELECT d.blocked_id AS id, COUNT(*) AS c FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE b.workspace_id = ? AND b.is_archived = 0 AND b.completed_at IS NULL GROUP BY d.blocked_id) dep ON dep.id = t.id LEFT JOIN (SELECT a.task_id AS id, COUNT(*) AS c FROM attachments_attachment a JOIN tasks_task ta ON ta.id = a.task_id WHERE ta.workspace_id = ? GROUP BY a.task_id) att ON att.id = t.id WHERE ${mut_where} ORDER BY t.\"order\", t.created_at, t.id"
     let all_params: Vec<artery.Value> = [t00_value(ws), t00_value(ws)]
     for p in params { all_params.push(p.clone()) }
     let rows = o.sql(sql, all_params)?
@@ -358,14 +358,24 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
     let active = t10_resolve_active(o, uid, ws_header.clone(), stored)?
     if !active.found || active.ws_id <= 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
+    let snapshot = t00_value_bool(t00_at(args.clone(), "snapshot")) ?? false
+    let target_ws = t00_i64_arg(args.clone(), "target_workspace_id", 0)
     let mut_active = active.ws_id
     let mut_role = active.role.clone()
     let mut_can_write = active.can_write
     let mut_can_admin = active.can_admin
     let active_ws_name = active.name.clone()
     let active_kind = active.kind.clone()
+    if target_ws > 0 && target_ws != active.ws_id {
+        for sp in sorted_spaces.clone() {
+            if sp.ws_id == target_ws {
+                mut_active = sp.ws_id
+                mut_role = sp.role.clone()
+            }
+        }
+    }
     if active.changed && ws_header.len() == 0 {
-        mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(mut_active))
+        mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(active.ws_id))
     }
 
     let brows = o.sql("SELECT id, name FROM boards_board WHERE workspace_id = ? LIMIT 1", [t00_value(mut_active)])?
@@ -407,7 +417,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     }
     // Board/List call remember_view; set when changed.
     let last_view = t00_str_arg(sess_doc.clone(), "vtodo_last_view", "")
-    if page == "board" || page == "list" {
+    if !snapshot && (page == "board" || page == "list") {
         if last_view != page {
             mut_sess = t19_json_put(mut_sess, "vtodo_last_view", t00_jstr(page.clone()))
         }
@@ -424,7 +434,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         },
         _ => {},
     }
-    if mut_messages.len() > 0 { mut_sess = t19_json_put(mut_sess, "_messages", "[]".clone()) }
+    if !snapshot && mut_messages.len() > 0 { mut_sess = t19_json_put(mut_sess, "_messages", "[]".clone()) }
 
     // Persist session only if changed.
     let session_changed = mut_sess != sess_raw
@@ -515,7 +525,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     }
 
     // Statuses, custom fields and people.
-    let strows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(mut_active)])?
+    let strows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(active.ws_id)])?
     let st_parts: Vec<str> = []
     let st_typed: Vec<T19Status> = []
     for i in 0..strows.len() {
