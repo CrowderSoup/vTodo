@@ -355,7 +355,6 @@ function allow(groupName, label, reason, reasonRef) {
 	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
 }
 const notBuilt = [
-	"GET /api/v1/tasks/ filters: project, assignee, claimable, open, status, tags, exclude_tags, field (T12/T16)",
 	"POST /api/v1/tasks/reorder/ (T16)",
 	"GET /api/v1/tasks/export/ and POST /api/v1/tasks/import/ (T13/T16)",
 	"GET/POST /api/v1/tasks/<id>/comments/ and DELETE /api/v1/comments/<id>/ (T16)",
@@ -464,6 +463,170 @@ function makeAuth(user, kind = "api") {
 	if (kind === "oauth_wrong_scope") return { kind: "bearer", value: u.oauth_wrong_scope };
 	if (kind === "oauth_wrong_resource") return { kind: "bearer", value: u.oauth_wrong_resource };
 	throw new Error(`unknown auth kind ${kind}`);
+}
+
+async function runFilters() {
+	const g = group("filters");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const qpath = (params) => {
+		const parts = [];
+		for (const [k, v] of params) parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+		return "/api/v1/tasks/" + (parts.length ? "?" + parts.join("&") : "");
+	};
+	const get = (label, params, extra = {}) => compare(g, label, {
+		path: qpath(params), auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared,
+	});
+	const base = "/api/v1/tasks/";
+	const cases = [
+		["no filters", []],
+		["empty project", [["project", ""]]],
+		["project inbox", [["project", "inbox"]]],
+		["project INBOX spaced", [["project", "  InBoX  "]]],
+		["project 30", [["project", "30"]]],
+		["project 30 spaced", [["project", " 30 "]]],
+		["project 31 archived", [["project", "31"]]],
+		["project 32 other ws", [["project", "32"]]],
+		["project 33 other ws", [["project", "33"]]],
+		["project 0", [["project", "0"]]],
+		["project 9999", [["project", "9999"]]],
+		["project negative", [["project", "-1"]]],
+		["project text", [["project", "abc"]]],
+		["project repeated", [["project", "30"], ["project", "inbox"]]],
+		["assignee me", [["assignee", "me"]]],
+		["assignee ME spaced", [["assignee", " Me "]]],
+		["assignee none", [["assignee", "none"]]],
+		["assignee 1", [["assignee", "1"]]],
+		["assignee 2", [["assignee", "2"]]],
+		["assignee 5 agent", [["assignee", "5"]]],
+		["assignee 4 outsider", [["assignee", "4"]]],
+		["assignee 9999", [["assignee", "9999"]]],
+		["assignee negative", [["assignee", "-1"]]],
+		["assignee text", [["assignee", "abc"]]],
+		["assignee repeated", [["assignee", "me"], ["assignee", "none"]]],
+		["claimable 1", [["claimable", "1"]]],
+		["claimable true", [["claimable", "true"]]],
+		["claimable True wrong case", [["claimable", "True"]]],
+		["claimable 0", [["claimable", "0"]]],
+		["claimable spaced", [["claimable", " true "]]],
+		["open 1", [["open", "1"]]],
+		["open true", [["open", "true"]]],
+		["open True wrong case", [["open", "True"]]],
+		["open 0", [["open", "0"]]],
+		["open yes", [["open", "yes"]]],
+		["status todo", [["status", "todo"]]],
+		["status done", [["status", "done"]]],
+		["status backlog", [["status", "backlog"]]],
+		["status in_progress", [["status", "in_progress"]]],
+		["status empty", [["status", ""]]],
+		["status missing", [["status", "none"]]],
+		["status case", [["status", "TODO"]]],
+		["tags home", [["tags", "home"]]],
+		["tags urgent", [["tags", "urgent"]]],
+		["tags both", [["tags", "home"], ["tags", "urgent"]]],
+		["tags comma in one", [["tags", "home,urgent"]]],
+		["tags empty", [["tags", ""]]],
+		["tags spaced", [["tags", " home "]]],
+		["tags missing", [["tags", "nope"]]],
+		["exclude_tags home", [["exclude_tags", "home"]]],
+		["exclude_tags repeat", [["exclude_tags", "home"], ["exclude_tags", "held"]]],
+		["exclude_tags comma", [["exclude_tags", "home,held"]]],
+		["exclude_tags empty", [["exclude_tags", ""]]],
+		["field Priority Critical", [["field", "Priority=Critical"]]],
+		["field Priority critical", [["field", "Priority=critical"]]],
+		["field Priority option id", [["field", "Priority=opt-critical"]]],
+		["field Priority Normal", [["field", "Priority=Normal"]]],
+		["field Priority missing", [["field", "Priority="]]],
+		["field Priority bogus", [["field", "Priority=Bogus"]]],
+		["field id form", [["field", "10=Critical"]]],
+		["field key form", [["field", "f10=Critical"]]],
+		["field Size M", [["field", "Size=M"]]],
+		["field Waiting on Member", [["field", "Waiting on=Member"]]],
+		["field Waiting on id", [["field", "Waiting on=2"]]],
+		["field Waiting on missing", [["field", "Waiting on="]]],
+		["field Score 3.5", [["field", "Score=3.5"]]],
+		["field Score 3.50", [["field", "Score=3.50"]]],
+		["field Score whole", [["field", "Score=3"]]],
+		["field Score bad", [["field", "Score=abc"]]],
+		["field Flag yes", [["field", "Flag=yes"]]],
+		["field Flag no", [["field", "Flag=no"]]],
+		["field Flag true", [["field", "Flag=TRUE"]]],
+		["field Flag maybe", [["field", "Flag=maybe"]]],
+		["field When date", [["field", "When=2026-02-01"]]],
+		["field When bad", [["field", "When=2026-02-30"]]],
+		["field Notes hello", [["field", "Notes=hello"]]],
+		["field Notes missing", [["field", "Notes="]]],
+		["field Notes equals", [["field", "Notes=a=b"]]],
+		["field unknown", [["field", "NoSuch=x"]]],
+		["field no equals", [["field", "Priority"]]],
+		["field empty spec", [["field", ""]]],
+		["field repeat AND", [["field", "Priority=Critical"], ["field", "Size=M"]]],
+		["field repeat conflict", [["field", "Priority=Critical"], ["field", "Priority=Normal"]]],
+		["combined project tags assignee open", [["project", "30"], ["tags", "home"], ["assignee", "me"], ["open", "true"]]],
+		["combined inbox claimable open status", [["project", "inbox"], ["claimable", "1"], ["open", "1"], ["status", "todo"]]],
+		["combined exclude and field", [["exclude_tags", "home"], ["field", "Priority=Normal"]]],
+		["combined claimable open tags", [["claimable", "true"], ["open", "true"], ["tags", "urgent"]]],
+		["combined project inbox assignee none", [["project", "inbox"], ["assignee", "none"]]],
+		["search q ignored", [["q", "milk"]]],
+		["search search ignored", [["search", "milk"]]],
+		["ordering ignored", [["ordering", "-created_at"]]],
+		["order_by ignored", [["order_by", "title"]]],
+		["page ignored", [["page", "2"]]],
+		["page size ignored", [["page_size", "2"]]],
+		["limit offset ignored", [["limit", "2"], ["offset", "1"]]],
+		["format ignored", [["format", "json"]]],
+	];
+	for (const [label, params] of cases) await get(label, params);
+
+	// no query trailing slash / no slash
+	await compare(g, "list query trailing slash", { path: "/api/v1/tasks/?project=30", auth: owner, headers: shared });
+	await compare(g, "list no slash query", { path: "/api/v1/tasks?project=30", auth: owner, headers: shared });
+
+	// auth matrix with a filter
+	for (const [label, auth, headers] of [
+		["member api", makeAuth("member", "api"), shared],
+		["member session", makeAuth("member", "session"), shared],
+		["viewer api", makeAuth("viewer", "api"), shared],
+		["viewer session", makeAuth("viewer", "session"), shared],
+		["agent api", makeAuth("owner-agent", "api"), shared],
+		["agent device", makeAuth("owner-agent", "device"), shared],
+		["agent session", makeAuth("owner-agent", "session"), shared],
+		["owner device", makeAuth("owner", "device"), shared],
+		["owner oauth", makeAuth("owner", "oauth"), shared],
+		["owner device oauth", makeAuth("owner", "oauth_device"), shared],
+		["outsider api", makeAuth("outsider", "api"), shared],
+		["outsider session", makeAuth("outsider", "session"), shared],
+		["outsider personal", makeAuth("outsider", "api"), undefined],
+		["no auth", undefined, shared],
+		["expired oauth", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope oauth", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["personal default", owner, undefined],
+		["owner header 10", owner, { "x-workspace-id": "10" }],
+		["owner header bad", owner, { "x-workspace-id": "abc" }],
+		["owner header 9999", owner, { "x-workspace-id": "9999" }],
+	]) {
+		await compare(g, `auth ${label}`, { path: "/api/v1/tasks/?project=inbox&open=true", auth, headers });
+		await compare(g, `auth ${label} bad project`, { path: "/api/v1/tasks/?project=abc", auth, headers });
+		await compare(g, `auth ${label} bad field`, { path: "/api/v1/tasks/?field=NoSuch%3Dx", auth, headers });
+	}
+
+	// accents, emoji and long values in filters: create via API first then read both sides
+	const special = await compare(g, "make unicode task", {
+		method: "POST", path: base, auth: owner, headers: shared,
+		body: { title: "Café 🚀 " + "é".repeat(30), notes: "naïve", tags: ["café", "🚀", "x".repeat(120)], custom_fields: { Notes: "é" + "z".repeat(600) } },
+	});
+	if (special.d?.json?.id) {
+		for (const [label, params] of [
+			["unicode tags", [["tags", "café"]]],
+			["emoji tags", [["tags", "🚀"]]],
+			["long tag", [["tags", "x".repeat(120)]]],
+			["unicode field text prefix", [["field", "Notes=é" + "z".repeat(499)]]],
+			["unicode field text full", [["field", "Notes=é" + "z".repeat(600)]]],
+			["unicode exclude", [["exclude_tags", "café"]]],
+		]) await get(label, params);
+		const id = special.d.json.id;
+		await compare(g, "cleanup unicode task", { method: "DELETE", path: `${base}${id}/`, auth: owner, headers: shared });
+	}
 }
 
 async function runCreate() {
@@ -2157,6 +2320,7 @@ async function main() {
 	const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
 	const want = (name) => only.length === 0 || only.includes(name);
 	if (want("reading")) await runReading();
+	if (want("filters")) await runFilters();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
