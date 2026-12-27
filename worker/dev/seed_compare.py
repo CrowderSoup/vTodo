@@ -378,15 +378,19 @@ def main():
     mk_access(701, "oauth-owner-expired", 600, 1, utc(2020, 1, 1),
               resource=["https://todo.crowder.cloud/mcp"], created=utc(2019, 1, 1))
     mk_access(702, "oauth-member-active", 600, 2, utc(2030, 1, 1),
-              resource=["https://todo.crowder.cloud/api/v1/"], created=utc(2025, 1, 1))
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
     mk_access(703, "oauth-wrong-scope", 600, 1, utc(2030, 1, 1), scope="read",
-              resource=["https://todo.crowder.cloud/api/v1/"], created=utc(2025, 1, 1))
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
     mk_access(704, "oauth-device-owner", vchat.id, 1, utc(2030, 1, 1),
               resource=[], created=utc(2025, 1, 1))
     mk_access(705, "oauth-viewer-active", 600, 3, utc(2030, 1, 1),
-              resource=["https://todo.crowder.cloud/api/v1/"], created=utc(2025, 1, 1))
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
     mk_access(706, "oauth-wrong-resource", 600, 1, utc(2030, 1, 1),
               resource=["https://other.example/mcp"], created=utc(2025, 1, 1))
+    mk_access(707, "oauth-outsider-active", 600, 4, utc(2030, 1, 1),
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
+    mk_access(708, "oauth-agent-active", 600, 5, utc(2030, 1, 1),
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
 
     family = "11111111-2222-3333-4444-555555555555"
     rt = RefreshToken.objects.create(
@@ -415,6 +419,11 @@ def main():
         last_checked=utc(2020, 1, 1), user_id=None, scope="tasks",
     )
     DeviceGrant.objects.filter(pk=950).update(last_checked=utc(2020, 1, 1))
+    DeviceGrant.objects.create(
+        id=951, device_code="expired-device-code", user_code="WXYZ-ABCD", interval=5,
+        expires=utc(2020, 1, 1), status="authorization-pending", client_id="vchat",
+        last_checked=utc(2019, 12, 31), user_id=None, scope="tasks",
+    )
 
     # ── Sessions for Django and for the Worker ───────────────────────────────
     session_users = [1, 2, 3, 4, 5]
@@ -438,8 +447,13 @@ def main():
         # Also keep an extra OAuth-owned token lookup map
         seed["users"]["owner"]["oauth"] = "oauth-owner-active"
         seed["users"]["owner"]["oauth_expired"] = "oauth-owner-expired"
+        seed["users"]["owner"]["oauth_device"] = "oauth-device-owner"
+        seed["users"]["owner"]["oauth_wrong_scope"] = "oauth-wrong-scope"
+        seed["users"]["owner"]["oauth_wrong_resource"] = "oauth-wrong-resource"
         seed["users"]["member"]["oauth"] = "oauth-member-active"
         seed["users"]["viewer"]["oauth"] = "oauth-viewer-active"
+        seed["users"]["outsider"]["oauth"] = "oauth-outsider-active"
+        seed["users"]["owner-agent"]["oauth"] = "oauth-agent-active"
 
     # ── Sequences: advance every serial id sequence past seeded ids ──────────
     with connection.cursor() as cur:

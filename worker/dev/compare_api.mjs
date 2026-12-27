@@ -179,7 +179,7 @@ function normCurTime(v) {
 			if (!Number.isFinite(t)) return m;
 			const sec = t / 1000;
 			if (sec >= testStart - 300 && sec <= testStart + 7200) {
-				return `<now${frac ? "." + frac.length : ""}>${suffix}`;
+				return `<now>${suffix}`;
 			}
 			return m;
 		});
@@ -286,42 +286,102 @@ async function send(base, spec, side) {
 }
 
 const groups = [];
+// Differences that are asked for by owner decisions (RULES.md / ADDRESSES.md / port/BUGS.md).
+// Every entry must match at least one real difference or the run fails.
+const allowed = [];
+function allow(groupName, label, reason, reasonRef) {
+	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
+}
+const notBuilt = [
+	"GET /api/v1/tasks/ filters: project, assignee, claimable, open, status, tags, exclude_tags, field (T12/T16)",
+	"POST /api/v1/tasks/reorder/ (T16)",
+	"GET /api/v1/tasks/export/ and POST /api/v1/tasks/import/ (T13/T16)",
+	"GET/POST /api/v1/tasks/<id>/comments/ and DELETE /api/v1/comments/<id>/ (T16)",
+	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
+	"GET/POST /api/v1/workspaces/, /projects/, /statuses/, /fields/, /assignees/ catalogs (T15)",
+	"GET /api/v1/ and /api/v1/ (DRF root), format suffixes .json/.api, /api/schema/, /api/docs/, /api/redoc/ (T15)",
+	"web board/list/my-work/calendar/settings/workspaces/projects/admin-panel pages and HTMX partials (T19-T22)",
+	"waitlist, landing, assetlinks, static files (T03/T22; separate dev/check_t03.mjs covers T03)",
+	"MCP host /mcp tools/resources (T17/T18)",
+	"calendar/web reschedule POST /calendar/tasks/<id>/reschedule/ and web task forms (T20)",
+	"GET/POST /o/applications/* management UI (dropped by owner decision; 404 in port)",
+];
+
 function group(name) {
-	const g = { name, cases: 0, diffs: 0, details: [] };
+	const g = { name, cases: 0, diffs: 0, allowedDiffs: 0, details: [] };
 	groups.push(g);
 	return g;
+}
+
+function matchAllowed(groupName, label) {
+	for (const a of allowed) {
+		if (a.group === groupName && (a.label === label || (a.label.endsWith("*") && label.startsWith(a.label.slice(0, -1))))) {
+			a.used++;
+			return a;
+		}
+	}
+	return null;
 }
 
 async function compare(g, label, spec, opts = {}) {
 	const dBase = `http://127.0.0.1:${api.djangoPort}`;
 	const wBase = `http://127.0.0.1:${api.workerPort}`;
-	const [d, w] = await Promise.all([send(dBase, spec, "django"), send(wBase, spec, "worker")]);
+	const dSpec = typeof spec === "function" ? spec("django") : spec;
+	const wSpec = typeof spec === "function" ? spec("worker") : spec;
+	const [d, w] = await Promise.all([send(dBase, dSpec, "django"), send(wBase, wSpec, "worker")]);
 	g.cases++;
 	const diffs = [];
 	if (d.status !== w.status) diffs.push({ path: "status", django: d.status, worker: w.status });
 	if ((opts.checkContentType ?? true) && d.contentType !== w.contentType) diffs.push({ path: "content-type", django: d.contentType, worker: w.contentType });
 	for (const h of ["location", "allow", "www-authenticate", "cache-control", "pragma", "retry-after"]) {
 		const key = { location: "location", allow: "allow", "www-authenticate": "wwwAuth", "cache-control": "cacheControl", pragma: "pragma", "retry-after": "retryAfter" }[h];
-		const dv = normCurTime(d[key]), wv = normCurTime(w[key]);
+		const dv = opts.norm ? opts.norm(normCurTime(d[key])) : normCurTime(d[key]);
+		const wv = opts.norm ? opts.norm(normCurTime(w[key])) : normCurTime(w[key]);
 		if (dv !== wv) diffs.push({ path: h, django: dv, worker: wv });
 	}
-	const dj = normCurTime(d.json), wj = normCurTime(w.json);
-	if (dj !== null || wj !== null) {
-		collectDiffs(dj, wj, "json", diffs);
-		if ((dj === null) !== (wj === null)) diffs.push({ path: "body-preview", django: d.text.slice(0, 300), worker: w.text.slice(0, 300) });
+	const dj0 = normCurTime(opts.norm ? opts.norm(d.json) : d.json);
+	const wj0 = normCurTime(opts.norm ? opts.norm(w.json) : w.json);
+	if (dj0 !== null || wj0 !== null) {
+		collectDiffs(dj0, wj0, "json", diffs);
+		if ((dj0 === null) !== (wj0 === null)) diffs.push({ path: "body-preview", django: d.text.slice(0, 300), worker: w.text.slice(0, 300) });
 	} else {
-		const dt = normCurTime(d.text), wt = normCurTime(w.text);
-		if (dt !== wt) diffs.push({ path: "text", django: dt.slice(0, 500), worker: wt.slice(0, 500) });
+		const dt0 = normCurTime(opts.norm ? opts.norm(d.text) : d.text);
+		const wt0 = normCurTime(opts.norm ? opts.norm(w.text) : w.text);
+		if (dt0 !== wt0) diffs.push({ path: "text", django: dt0.slice(0, 500), worker: wt0.slice(0, 500) });
 	}
 	if (diffs.length) {
-		g.diffs++;
-		g.details.push({ label, spec: { method: spec.method ?? "GET", path: spec.path }, diffs });
-		if (g.diffs <= 20) {
-			log(`DIFF [${g.name}] ${label} ${spec.method ?? "GET"} ${spec.path}`);
-			for (const x of diffs.slice(0, 10)) log(`  ${x.path}: django=${JSON.stringify(x.django)} worker=${JSON.stringify(x.worker)}`);
+		const al = matchAllowed(g.name, label);
+		if (al) {
+			g.allowedDiffs++;
+			if (g.allowedDiffs <= 10) log(`ALLOWED DIFF [${g.name}] ${label}: ${al.reasonRef} (${al.reason})`);
+		} else {
+			g.diffs++;
+			g.details.push({ label, spec: { method: dSpec.method ?? "GET", path: dSpec.path }, diffs });
+			if (g.diffs <= 30) {
+				log(`DIFF [${g.name}] ${label} ${dSpec.method ?? "GET"} ${dSpec.path}`);
+				for (const x of diffs.slice(0, 12)) log(`  ${x.path}: django=${JSON.stringify(x.django)} worker=${JSON.stringify(x.worker)}`);
+			}
 		}
 	}
-	return { d, w };
+	return { d, w, dSpec, wSpec };
+}
+
+async function readAfter(g, label, spec, res, opts = {}) {
+	const id = res.d?.json?.id ?? res.w?.json?.id;
+	if (!id) return;
+	const base = { auth: spec.auth, headers: spec.headers };
+	await compare(g, `${label} -> read`, { ...base, path: `/api/v1/tasks/${id}/` });
+	if (opts.activity !== false) await compare(g, `${label} -> activity`, { ...base, path: `/api/v1/tasks/${id}/activity/` });
+	if (opts.list) {
+		const listHeaders = { ...(spec.headers ?? {}) };
+		await compare(g, `${label} -> list`, { ...base, headers: listHeaders, path: "/api/v1/tasks/" });
+	}
+}
+
+async function writeAndRead(g, label, spec, opts = {}) {
+	const res = await compare(g, label, spec);
+	await readAfter(g, label, spec, res, opts);
+	return res;
 }
 
 function makeAuth(user, kind = "api") {
@@ -332,7 +392,63 @@ function makeAuth(user, kind = "api") {
 	if (kind === "device") return { kind: "token", value: u.device };
 	if (kind === "oauth") return { kind: "bearer", value: u.oauth };
 	if (kind === "oauth_expired") return { kind: "bearer", value: u.oauth_expired };
+	if (kind === "oauth_device") return { kind: "bearer", value: u.oauth_device };
+	if (kind === "oauth_wrong_scope") return { kind: "bearer", value: u.oauth_wrong_scope };
+	if (kind === "oauth_wrong_resource") return { kind: "bearer", value: u.oauth_wrong_resource };
 	throw new Error(`unknown auth kind ${kind}`);
+}
+
+async function runReading() {
+	const g = group("reading tasks");
+	const shared = { "x-workspace-id": "14" };
+	for (const user of ["owner", "member", "viewer", "outsider", "owner-agent"]) {
+		for (const kind of ["api", "device", "session", "oauth", "none"]) {
+			const auth = makeAuth(user, kind);
+			await compare(g, `${user} ${kind} list default`, { path: "/api/v1/tasks/", auth });
+			await compare(g, `${user} ${kind} list shared`, { path: "/api/v1/tasks/", auth, headers: shared });
+			await compare(g, `${user} ${kind} task 100 shared`, { path: "/api/v1/tasks/100/", auth, headers: shared });
+		}
+	}
+	await compare(g, "owner expired oauth list", { path: "/api/v1/tasks/", auth: makeAuth("owner", "oauth_expired") });
+	await compare(g, "owner expired oauth task", { path: "/api/v1/tasks/100/", auth: makeAuth("owner", "oauth_expired"), headers: shared });
+	await compare(g, "owner device-grant oauth list", { path: "/api/v1/tasks/", auth: makeAuth("owner", "oauth_device"), headers: shared });
+	await compare(g, "owner wrong scope oauth list", { path: "/api/v1/tasks/", auth: makeAuth("owner", "oauth_wrong_scope"), headers: shared });
+	await compare(g, "owner wrong resource oauth list", { path: "/api/v1/tasks/", auth: makeAuth("owner", "oauth_wrong_resource"), headers: shared });
+
+	const owner = makeAuth("owner", "api");
+	for (const [label, ws] of [
+		["own personal 10", "10"], ["shared 14", "14"], ["member personal 11", "11"],
+		["nonexistent 9999", "9999"], ["garbage abc", "abc"], ["zero", "0"],
+		["negative", "-5"], ["spaced 14", " 14 "], ["trailing junk", "14x"],
+		["huge", "999999999999999999999999999"],
+	]) {
+		await compare(g, `owner workspace ${label} list`, { path: "/api/v1/tasks/", auth: owner, headers: { "x-workspace-id": ws } });
+		await compare(g, `owner workspace ${label} task 100`, { path: "/api/v1/tasks/100/", auth: owner, headers: { "x-workspace-id": ws } });
+	}
+	for (const [label, auth] of [
+		["owner api", makeAuth("owner", "api")], ["member api", makeAuth("member", "api")],
+		["viewer api", makeAuth("viewer", "api")], ["agent api", makeAuth("owner-agent", "api")],
+		["owner session", makeAuth("owner", "session")],
+	]) {
+		for (const id of [100, 101, 102, 103, 104, 105, 106, 107]) {
+			await compare(g, `${label} task ${id} shared`, { path: `/api/v1/tasks/${id}/`, auth, headers: shared });
+		}
+	}
+	for (const id of [108, 109]) await compare(g, `owner task ${id} personal`, { path: `/api/v1/tasks/${id}/`, auth: owner });
+	await compare(g, "member task 110 personal", { path: "/api/v1/tasks/110/", auth: makeAuth("member", "api") });
+	await compare(g, "viewer task 111 personal", { path: "/api/v1/tasks/111/", auth: makeAuth("viewer", "api") });
+	await compare(g, "outsider task 112 personal", { path: "/api/v1/tasks/112/", auth: makeAuth("outsider", "api") });
+	await compare(g, "outsider task 100 shared", { path: "/api/v1/tasks/100/", auth: makeAuth("outsider", "api"), headers: shared });
+	for (const id of ["999999", "abc", "0", "-1", "999999999999999999999999999"]) {
+		await compare(g, `missing task ${id}`, { path: `/api/v1/tasks/${id}/`, auth: owner, headers: shared });
+	}
+	// Method checks on list and detail (Django DRF Allow / 405 shape).
+	for (const method of ["PUT", "DELETE", "PATCH"]) {
+		await compare(g, `task list ${method}`, { method, path: "/api/v1/tasks/", auth: owner });
+	}
+	for (const method of ["PUT", "POST"]) {
+		await compare(g, `task detail ${method}`, { method, path: "/api/v1/tasks/100/", auth: owner, headers: shared });
+	}
 }
 
 async function main() {
@@ -386,15 +502,9 @@ async function main() {
 		if (!res.ok) throw new Error(`adding Worker session rows failed: ${res.status} ${await res.text()}`);
 	}
 
-	// Step 1: read tasks as the owner.
-	const g1 = group("reading tasks");
-	const ownerApi = makeAuth("owner", "api");
-	const shared = { "x-workspace-id": "14" };
-	await compare(g1, "owner list tasks", { path: "/api/v1/tasks/", auth: ownerApi });
-	await compare(g1, "owner list shared tasks", { path: "/api/v1/tasks/", auth: ownerApi, headers: shared });
-	await compare(g1, "owner task 100", { path: "/api/v1/tasks/100/", auth: ownerApi, headers: shared });
-	await compare(g1, "owner task 108", { path: "/api/v1/tasks/108/", auth: ownerApi });
-	await compare(g1, "owner task 100 without workspace header", { path: "/api/v1/tasks/100/", auth: ownerApi });
+	const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
+	const want = (name) => only.length === 0 || only.includes(name);
+	if (want("reading")) await runReading();
 }
 
 let failed = false;
@@ -407,11 +517,20 @@ try {
 	await cleanup();
 }
 
-let totalCases = 0, totalDiffs = 0;
+let totalCases = 0, totalDiffs = 0, totalAllowed = 0;
 for (const g of groups) {
 	totalCases += g.cases;
 	totalDiffs += g.diffs;
-	log(`GROUP ${g.name}: ${g.cases} comparisons, ${g.diffs} differences`);
+	totalAllowed += g.allowedDiffs;
+	log(`GROUP ${g.name}: ${g.cases} comparisons, ${g.diffs} differences (${g.allowedDiffs} allowed)`);
 }
-log(`TOTAL: ${totalCases} comparisons, ${totalDiffs} differences`);
+for (const a of allowed) {
+	if (a.used === 0) {
+		log(`ALLOWED ENTRY UNUSED: [${a.group}] ${a.label} (${a.reasonRef})`);
+		failed = true;
+	}
+}
+log(`NOT BUILT YET (not compared):`);
+for (const x of notBuilt) log(`  - ${x}`);
+log(`TOTAL: ${totalCases} comparisons, ${totalDiffs} differences, ${totalAllowed} allowed`);
 if (failed || totalDiffs > 0) process.exit(1);

@@ -11,6 +11,119 @@ fn t10_api_detail(status: u16, detail: str) -> artery.Response {
     t10_api_json(status, t00_jobj([("detail", t00_jstr(detail))]))
 }
 
+fn t10_method_not_allowed(method: str) -> artery.Response {
+    t10_api_detail(405, "Method \"${method}\" not allowed.")
+}
+
+fn t10r_iso_epoch(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let y: i64 = try { std.num.parse_i64(s[0..4].clone())? } catch { _ => return 0 }
+    let mo: i64 = try { std.num.parse_i64(s[5..7].clone())? } catch { _ => return 0 }
+    let d: i64 = try { std.num.parse_i64(s[8..10].clone())? } catch { _ => return 0 }
+    let h: i64 = try { std.num.parse_i64(s[11..13].clone())? } catch { _ => return 0 }
+    let mi: i64 = try { std.num.parse_i64(s[14..16].clone())? } catch { _ => return 0 }
+    let se: i64 = try { std.num.parse_i64(s[17..19].clone())? } catch { _ => return 0 }
+    let mut_days: i64 = 0
+    if y >= 1970 {
+        for yy in 1970..y {
+            let leap = (yy % 4 == 0 && yy % 100 != 0) || (yy % 400 == 0)
+            mut_days += if leap { 366 } else { 365 }
+        }
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    for m in 1..mo {
+        let mm: i64 = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+        mut_days += mm
+    }
+    mut_days += d - 1
+    mut_days * 86400 + h * 3600 + mi * 60 + se
+}
+
+fn t10r_pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "$n" }
+}
+
+fn t10r_localize_ts(s: str, tz: str) -> str needs { artery.Intl } fails { artery.BindingError } {
+    if s.len() < 20 || !s.ends_with("Z") || s.byte(10) != 'T' { return s.clone() }
+    let epoch = t10r_iso_epoch(s.clone())
+    let wall = t02_epoch_to_wall(tz, epoch)?
+    let off = t02_offset_seconds(tz, epoch)?
+    let mut_frac = ""
+    if s.len() > 20 && s.byte(19) == '.' {
+        let fend = s.len() - 1
+        let frac = s[20..fend].clone()
+        let mut_nonzero: bool = false
+        for i in 0..frac.len() { if frac.byte(i) != 48 { mut_nonzero = true } }
+        if mut_nonzero { mut_frac = ".${frac}" }
+    }
+    let suffix: str = if off == 0 { "Z".clone() } else {
+        let sign = if off < 0 { "-".clone() } else { "+".clone() }
+        let ab = if off < 0 { -off } else { off }
+        let hh = ab / 3600
+        let mm = (ab % 3600) / 60
+        "${sign}${t10r_pad2(hh)}:${t10r_pad2(mm)}"
+    }
+    "${wall}${mut_frac}${suffix}"
+}
+
+fn t10r_localize_any(v: std.json.Value, tz: str) -> str needs { artery.Intl } fails { artery.BindingError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let val = values[i].clone()
+                let is_ts = k == "created_at" || k == "updated_at" || k == "completed_at" || k == "claim_expires_at"
+                let encoded: str = if is_ts {
+                    match val.clone() {
+                        std.json.Value.Str { value } => t00_jstr(t10r_localize_ts(value, tz.clone())?),
+                        _ => t10r_localize_any(val, tz.clone())?,
+                    }
+                } else {
+                    t10r_localize_any(val, tz.clone())?
+                }
+                parts.push("${t02_json_quote(k, false)}:${encoded}")
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        std.json.Value.List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(t10r_localize_any(items[i].clone(), tz.clone())?) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        std.json.Value.Str { value } => t00_jstr(value),
+        _ => t02_json_encode_value(v, false),
+    }
+}
+
+pub fn t10_localize_response(req: artery.Request, origin: str, path: str, move res: artery.Response) -> artery.Response needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    if (req.header("authorization") ?? "").len() > 0 { return res }
+    let raw = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+    let .Some(v) = t00_parse(raw) else { return res }
+    if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) { return res }
+    if t00_str_arg(v.clone(), "auth_type", "") != "session" { return res }
+    let tz = t00_str_arg(v, "timezone", "").clone()
+    if tz.len() == 0 || tz == "UTC" { return res }
+    let out_opt: Option<str> = {
+        let text = std.text.from_utf8_lossy(res.body.view_of())
+        if text.len() == 0 { .None } else {
+            match t00_parse(text) {
+                .Some(doc) => try { .Some(t10r_localize_any(doc, tz)?) } catch { _ => .None },
+                .None => .None,
+            }
+        }
+    }
+    match out_opt {
+        .Some(out) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(out)
+            res.body = b
+        },
+        .None => {},
+    }
+    res
+}
+
 pub fn t10_allow_for(path: str) -> str {
     let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
     if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS".clone() }
@@ -176,7 +289,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
     if norm != "/api/v1/tasks" && !norm.starts_with("/api/v1/tasks/") { return .None }
     let authopt = t10_auth_obj(req.clone(), origin.clone(), path.clone())?
     let .Some(auth) = authopt else { return .Some(t10_api_detail(401, "Authentication credentials were not provided.")) }
-    if !t10_has_scope(auth.clone()) { return .Some(t10_api_detail(403, "The token does not have the required scope.")) }
+    if !t10_has_scope(auth.clone()) { return .Some(t10_api_detail(403, "You do not have permission to perform this action.")) }
     let (ws_ok, ws_hdr) = t10_ws_header(req.clone())
     if !ws_ok { return .Some(t10_api_detail(404, "No such workspace.")) }
     let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
@@ -198,10 +311,10 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
             let task = t00_at(v, "task")
             return .Some(t10_api_json(201, t02_json_encode_value(task, false)))
         }
-        return .Some(t10_api_detail(405, "Method not allowed."))
+        return .Some(t10_method_not_allowed(method.clone()))
     }
     if rest == "claim-next" {
-        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, 0), false, false, ["lease_seconds"])
         let out = Data.t10_claim_next(obj, args)?
@@ -212,7 +325,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         return .Some(t10_api_json(200, t02_json_encode_value(task, false)))
     }
     if rest == "move-workspace" {
-        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let ids = t00_list_items(t00_at(body.clone(), "ids"))
         if ids.len() == 0 { return .Some(t10_api_json(400, t00_jobj([("ids", t00_jarr([t00_jstr("A list of task ids.")]))]))) }
@@ -256,7 +369,15 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
     let first = rest.find("/") ?? rest.len()
     let pk_txt = rest[0..first].clone()
     let pk = t10_parse_int_seg(pk_txt.clone())
-    if pk <= 0 { return .Some(t10_api_detail(404, "Not found.")) }
+    if pk <= 0 {
+        let mut_numeric: bool = pk_txt.len() > 0
+        for i in 0..pk_txt.len() {
+            let c = pk_txt.byte(i)
+            if !(c >= 48 && c <= 57) && !(i == 0 && c == 45) { mut_numeric = false }
+        }
+        if mut_numeric { return .Some(t10_api_detail(404, "No Task matches the given query.")) }
+        return .Some(t10_api_detail(404, "Not found."))
+    }
     let action = if first >= rest.len() { "".clone() } else { rest[first + 1..rest.len()].clone() }
     if action.len() == 0 {
         if method == "GET" || method == "HEAD" {
@@ -266,7 +387,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
             if !ok { return .Some(t10_map_domain_error(v, "get")) }
             return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
         }
-        if method == "PATCH" || method == "PUT" {
+        if method == "PATCH" {
             let body = t10_json_body(req.clone())
             let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
             let out = Data.t10_task_update(obj, args)?
@@ -281,10 +402,10 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
             if !ok { return .Some(t10_map_domain_error(v, "delete")) }
             return .Some(t10_api_no_content())
         }
-        return .Some(t10_api_detail(405, "Method not allowed."))
+        return .Some(t10_method_not_allowed(method.clone()))
     }
     if action == "move" {
-        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"]))
         let out = Data.t10_task_move(obj, args)?
@@ -293,7 +414,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
     }
     if action == "claim" || action == "release" {
-        if method != "POST" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
         let out = if action == "claim" { Data.t10_claim(obj, args)? } else { Data.t10_release(obj, args)? }
@@ -316,7 +437,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
     }
     if action == "activity" {
-        if method != "GET" && method != "HEAD" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "GET" && method != "HEAD" { return .Some(t10_method_not_allowed(method.clone())) }
         let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
         let out = Data.t10_task_activity(obj, args)?
         if out.starts_with("[") { return .Some(t10_api_json(200, out)) }
@@ -357,11 +478,11 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
                 let (_, fv) = t10_result_ok(fresh)
                 return .Some(t10_api_json(201, t02_json_encode_value(t00_at(fv, "task"), false)))
             }
-            return .Some(t10_api_detail(405, "Method not allowed."))
+            return .Some(t10_method_not_allowed(method.clone()))
         }
         let other = t10_parse_int_seg(other_txt.clone())
         if other <= 0 { return .Some(t10_api_detail(404, "Not found.")) }
-        if method != "DELETE" { return .Some(t10_api_detail(405, "Method not allowed.")) }
+        if method != "DELETE" { return .Some(t10_method_not_allowed(method.clone())) }
         let blocker = if is_blocked_by { other } else { pk }
         let blocked = if is_blocked_by { pk } else { other }
         let args = t00_jobj([
