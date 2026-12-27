@@ -91,15 +91,41 @@ def main():
     if args.verify:
         failed = 0
         for t in manifest["tables"]:
-            out = call(args.url, token, "POST", "_load/verify", {
-                "table": t["name"], "pk": t["pk"], "expected": json.dumps(t["rows"], separators=(",", ":")),
-            })
-            if not out.get("ok"):
+            exp = {str(k): str(h) for k, h in t["rows"]}
+            seen = set()
+            changed, extra = [], []
+            after = ""
+            pages = 0
+            total = 0
+            while True:
+                page = call(args.url, token, "POST", "_load/verify", {
+                    "table": t["name"], "pk": t["pk"], "after": after, "max_bytes": 4 * 1024 * 1024,
+                })
+                if not page.get("ok"):
+                    raise SystemExit(f"verify refused {t['name']}: {page}")
+                pages += 1
+                for pk, h in zip(page["pks"], page["hashes"]):
+                    pk = str(pk)
+                    total += 1
+                    if pk in exp:
+                        seen.add(pk)
+                        if exp[pk] != str(h):
+                            changed.append(pk)
+                    else:
+                        extra.append(pk)
+                if page.get("done"):
+                    break
+                nxt = page.get("next_after", "")
+                if not nxt or nxt == after:
+                    raise SystemExit(f"verify page cursor stuck on {t['name']}")
+                after = nxt
+            missing = [k for k in exp if k not in seen]
+            if missing or changed or extra:
                 failed += 1
-                print(f"verify FAILED {t['name']}: {out}")
+                print(f"verify FAILED {t['name']}: missing={missing[:5]} changed={changed[:5]} extra={extra[:5]}")
         if failed:
             raise SystemExit(f"verify: {failed} table(s) differed")
-        print(f"verified row by row: {len(manifest['tables'])} tables")
+        print(f"verified row by row in bounded pages: {len(manifest['tables'])} tables")
 
 
 if __name__ == "__main__":

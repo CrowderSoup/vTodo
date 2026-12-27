@@ -24,15 +24,16 @@ pub struct T01Finish {
 }
 
 @derive(std.Json)
-pub struct T01Verify {
+pub struct T01VerifyPage {
     pub ok: bool,
     pub error: str = "",
     pub table: str = "",
-    pub expected: i64 = 0,
-    pub actual: i64 = 0,
-    pub missing: Vec<str> = [],
-    pub extra: Vec<str> = [],
-    pub changed: Vec<str> = [],
+    pub after: str = "",
+    pub next_after: str = "",
+    pub done: bool = false,
+    pub pks: Vec<str> = [],
+    pub hashes: Vec<str> = [],
+    pub bytes: i64 = 0,
 }
 
 @derive(std.Json)
@@ -220,7 +221,7 @@ pub service Data {
 
     fn t01_load_status(o: artery.Durable, run: str) -> str fails { artery.BindingError };
 
-    fn t01_verify_table(o: artery.Durable, table: str, pk: str, expected_json: str) -> T01Verify fails { artery.BindingError };
+    fn t01_verify_table(o: artery.Durable, table: str, pk: str, after: str, max_bytes: i64) -> T01VerifyPage fails { artery.BindingError };
 
     fn t01_schema_counts(o: artery.Durable) -> T01Count fails { artery.BindingError };
 
@@ -457,74 +458,54 @@ pub layer Data.Live: Data needs { artery.Storage } {
         std.json.encode<std.json.Value>(out.finish())
     }
 
-    fn t01_verify_table(o: artery.Durable, table: str, pk: str, expected_json: str) -> T01Verify fails { artery.BindingError } {
-        if !t01_safe_name(table) || !t01_table_exists(o, table)? { return T01Verify { ok: false, error: "unknown table", table: table.clone() } }
-        if !t01_safe_name(pk) { return T01Verify { ok: false, error: "bad pk", table: table.clone() } }
+    fn t01_verify_table(o: artery.Durable, table: str, pk: str, after: str, max_bytes: i64) -> T01VerifyPage fails { artery.BindingError } {
+        if !t01_safe_name(table) || !t01_table_exists(o, table)? { return T01VerifyPage { ok: false, error: "unknown table", table: table.clone(), after: after.clone() } }
+        if !t01_safe_name(pk) { return T01VerifyPage { ok: false, error: "bad pk", table: table.clone(), after: after.clone() } }
         let cols = t01_columns(o, table)?
-        let mut_has_pk: bool = false
-        for c in cols { if c == pk { mut_has_pk = true } }
-        if !mut_has_pk { return T01Verify { ok: false, error: "no such pk column", table: table.clone() } }
-        let .Some(doc) = t01_parse(expected_json) else { return T01Verify { ok: false, error: "expected rows are not JSON", table: table.clone() } }
-        let .List { items } = doc else { return T01Verify { ok: false, error: "expected rows must be a list", table: table.clone() } }
-        let exp_rows: Vec<std.json.Value> = []
-        for i in 0..items.len() { exp_rows.push(items[i].clone()) }
-        let exp: Vec<Vec<str>> = []
-        for rowval in exp_rows {
-            let .List { items: cells } = rowval else { return T01Verify { ok: false, error: "expected row must be [pk, hash]", table: table.clone() } }
-            if cells.len() != 2 { return T01Verify { ok: false, error: "expected row must be [pk, hash]", table: table.clone() } }
-            let a = match cells[0] { std.json.Value.Str { value } => value.clone(), std.json.Value.Number { value } => value.text.clone(), _ => "" }
-            let b = match cells[1] { std.json.Value.Str { value } => value.clone(), _ => "" }
-            exp.push([a, b])
-        }
+        let mut_pk_idx: i64 = -1
         let col_sql: Vec<str> = []
-        let mut_pk_index: i64 = -1
         for i in 0..cols.len() {
             col_sql.push("\"${cols[i]}\"")
-            if cols[i] == pk { mut_pk_index = i.to_i64() }
+            if cols[i] == pk { mut_pk_idx = i.to_i64() }
         }
-        let actual_rows = o.sql("SELECT json_array(${std.text.join(col_sql, ", ")}) AS j FROM \"${table}\" ORDER BY \"${pk}\"", [])?
-        let actual_pks: Vec<str> = []
-        let actual_hashes: Vec<str> = []
-        for row in actual_rows {
-            let jtxt = row.text("j")
-            let .Some(doc) = t01_parse(jtxt) else { return T01Verify { ok: false, error: "row JSON could not be parsed", table: table.clone() } }
-            let .List { items } = doc else { return T01Verify { ok: false, error: "row JSON is not a list", table: table.clone() } }
+        if mut_pk_idx < 0 { return T01VerifyPage { ok: false, error: "no such pk column", table: table.clone(), after: after.clone() } }
+        let cap: i64 = 4 * 1024 * 1024
+        let limit_bytes: i64 = if max_bytes <= 0 || max_bytes > cap { cap } else { max_bytes }
+        let fetch_limit: i64 = 500
+        let pk_select = "\"${pk}\""
+        let rows: Vec<artery.Row> = []
+        if after.len() == 0 {
+            rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" ORDER BY ${pk_select} LIMIT ?", [artery.Value.Int { value: fetch_limit }])?
+        } else {
+            rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" WHERE ${pk_select} > ? ORDER BY ${pk_select} LIMIT ?", [t(after.clone()), artery.Value.Int { value: fetch_limit }])?
+        }
+        let pks: Vec<str> = []
+        let hashes: Vec<str> = []
+        let mut_bytes: i64 = 0
+        let mut_next: str = after.clone()
+        let mut_done: bool = rows.len().to_i64() < fetch_limit
+        for row in rows {
+            let jtxt = row.text("__j")
+            let pk_txt = row.text("__pk")
+            let est: i64 = jtxt.len().to_i64() + pk_txt.len().to_i64() + 80
+            if pks.len() > 0 && mut_bytes + est > limit_bytes { mut_done = false; break }
+            let .Some(doc) = t01_parse(jtxt.clone()) else { return T01VerifyPage { ok: false, error: "row JSON could not be parsed", table: table.clone(), after: after.clone() } }
+            let .List { items } = doc else { return T01VerifyPage { ok: false, error: "row JSON is not a list", table: table.clone(), after: after.clone() } }
             let canon: str = ""
             let mut_row_pk: str = ""
             for i in 0..items.len() {
                 let cv = items[i].clone()
                 canon = "${canon}${t01_json_cell_canonical(cv.clone())}"
-                if i.to_i64() == mut_pk_index { mut_row_pk = t01_json_pk_text(cv) }
+                if i.to_i64() == mut_pk_idx { mut_row_pk = t01_json_pk_text(cv) }
             }
-            actual_pks.push(mut_row_pk)
-            actual_hashes.push(t01_sha256_hex(canon))
+            pks.push(mut_row_pk.clone())
+            hashes.push(t01_sha256_hex(canon))
+            mut_next = mut_row_pk
+            mut_bytes += est
         }
-        let missing: Vec<str> = []
-        let changed: Vec<str> = []
-        let extra: Vec<str> = []
-        for k in 0..exp.len() {
-            let epk = exp[k][0].clone()
-            let eh = exp[k][1].clone()
-            let mut_found: bool = false
-            for j in 0..actual_pks.len() {
-                if actual_pks[j] == epk {
-                    mut_found = true
-                    if actual_hashes[j] != eh { changed.push(epk.clone()) }
-                    break
-                }
-            }
-            if !mut_found { missing.push(epk.clone()) }
-        }
-        for j in 0..actual_pks.len() {
-            let apk = actual_pks[j].clone()
-            let mut_expected: bool = false
-            for k in 0..exp.len() {
-                if exp[k][0] == apk { mut_expected = true; break }
-            }
-            if !mut_expected { extra.push(apk.clone()) }
-        }
-        let ok = missing.len() == 0 && changed.len() == 0 && extra.len() == 0
-        T01Verify { ok: ok, table: table.clone(), expected: exp.len().to_i64(), actual: actual_rows.len().to_i64(), missing: missing, extra: extra, changed: changed }
+        if pks.len().to_i64() < fetch_limit && mut_done { mut_done = true }
+        let next_after = if mut_done { "".clone() } else { mut_next.clone() }
+        T01VerifyPage { ok: true, table: table.clone(), after: after.clone(), next_after: next_after, done: mut_done, pks: pks, hashes: hashes, bytes: mut_bytes }
     }
 
     fn t01_schema_counts(o: artery.Durable) -> T01Count fails { artery.BindingError } {

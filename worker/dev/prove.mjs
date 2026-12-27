@@ -42,6 +42,39 @@ const env = {
 	INTEGRATIONS_ENCRYPTION_KEY: "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
 };
 
+async function verifyTable(ctx, table, pk, expectedRows, maxBytes = 4 * 1024 * 1024) {
+	const exp = new Map(expectedRows.map(([k, h]) => [String(k), String(h)]));
+	const seen = new Set();
+	const changed = [];
+	const extra = [];
+	let after = "";
+	let pages = 0;
+	let actual = 0;
+	for (;;) {
+		const res = await ctx.call("POST", "_load/verify", { table, pk, after, max_bytes: maxBytes });
+		if (res.status !== 200 || !res.json) return { ok: false, table, error: res.text.slice(0, 200), pages, expected: exp.size, actual, missing: [...exp.keys()], extra, changed };
+		const page = res.json;
+		if (!page.ok) return { ok: false, table, error: page.error, pages, expected: exp.size, actual, missing: [...exp.keys()], extra, changed };
+		pages++;
+		for (let i = 0; i < page.pks.length; i++) {
+			const apk = String(page.pks[i]);
+			const ah = String(page.hashes[i]);
+			actual++;
+			if (exp.has(apk)) {
+				seen.add(apk);
+				if (exp.get(apk) !== ah) changed.push(apk);
+			} else {
+				extra.push(apk);
+			}
+		}
+		if (page.done) break;
+		if (!page.next_after || page.next_after === after) return { ok: false, table, error: "page cursor did not advance", pages, expected: exp.size, actual, missing: [...exp.keys()], extra, changed };
+		after = page.next_after;
+	}
+	const missing = [...exp.keys()].filter((k) => !seen.has(k));
+	return { ok: missing.length === 0 && changed.length === 0 && extra.length === 0, table, expected: exp.size, actual, missing, extra, changed, pages };
+}
+
 async function runT01() {
 	const source = path.join(work, "source.sqlite3");
 	const dump = path.join(work, "dump");
@@ -124,8 +157,9 @@ async function runT01() {
 		ok(fin.ok === true && fin.tables === 45 && fin.rows === manifest.total_rows && fin.sequences === 42, `finish ${JSON.stringify(fin)}`);
 		// verify every table row by row
 		for (const t of manifest.tables) {
-			const out = (await ctx.call("POST", "_load/verify", { table: t.name, pk: t.pk, expected: JSON.stringify(t.rows) })).json;
+			const out = await verifyTable(ctx, t.name, t.pk, t.rows, 4096);
 			ok(out.ok === true && out.expected === t.count && out.actual === t.count, `verify ${t.name}: ${JSON.stringify(out)}`);
+			if (t.count > 100) ok(out.pages > 1, `verify ${t.name} used bounded pages (${out.pages})`);
 		}
 		// ids after loading go above old max (big id with gaps)
 		const oldMax = 9007199254740995;
@@ -133,8 +167,8 @@ async function runT01() {
 		ok(next.ok === true && BigInt(next.id) === 9007199254741000n && BigInt(next.id) > 9007199254740999n, `next id ${JSON.stringify(next)} > sequence 9007199254740999`);
 		const nextReplay = (await ctx.call("POST", "_load/test/next", { email: "ignored@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "req-next-1" })).json;
 		ok(nextReplay.ok === true && nextReplay.id === next.id && nextReplay.error === "replayed", `receipt replay ${JSON.stringify(nextReplay)}`);
-		const extraVerify = (await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", expected: JSON.stringify(tables.get("waitlist_waitlistentry").rows) })).json;
-		ok(extraVerify.ok === false && extraVerify.extra.length === 1 && extraVerify.extra[0] === "9007199254741000", `one new row only ${JSON.stringify(extraVerify)}`);
+		const extraVerify = await verifyTable(ctx, "waitlist_waitlistentry", "id", tables.get("waitlist_waitlistentry").rows, 120);
+		ok(extraVerify.ok === false && extraVerify.pages > 1 && extraVerify.extra.length === 1 && extraVerify.extra[0] === "9007199254741000", `one new row only ${JSON.stringify(extraVerify)}`);
 		// Worker request id generator: 32 hex, distinct.
 		const idA = (await ctx.call("GET", "_load/test/new-id")).json.answer;
 		const idB = (await ctx.call("GET", "_load/test/new-id")).json.answer;
@@ -146,7 +180,7 @@ async function runT01() {
 		ok(r1.ok === true && r1.replayed === true && r1.answer === "row:9007199254741001", `receipt retry after lost response ${JSON.stringify(r1)}`);
 		const r2 = (await ctx.call("POST", "_load/test/receipt", { id: "req-old", email: "other@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2020-01-01T00:00:00.000000Z" })).json;
 		ok(r2.ok === true && r2.replayed === true && r2.answer === r1.answer && r2.loaded === 0, `receipt retry ${JSON.stringify(r2)}`);
-		const rowsAfterReceipt = (await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", expected: JSON.stringify(tables.get("waitlist_waitlistentry").rows) })).json;
+		const rowsAfterReceipt = await verifyTable(ctx, "waitlist_waitlistentry", "id", tables.get("waitlist_waitlistentry").rows, 120);
 		ok(rowsAfterReceipt.extra.length === 2 && rowsAfterReceipt.extra[1] === "9007199254741001", `receipt applied once ${JSON.stringify(rowsAfterReceipt)}`);
 		const clean = (await ctx.call("POST", "_load/test/cleanup", { cutoff: "2021-01-01T00:00:00.000000Z" })).json;
 		ok(clean.ok === true && clean.id === 1, `cleanup old receipt ${JSON.stringify(clean)}`);
@@ -155,13 +189,13 @@ async function runT01() {
 		ok(ch.ok === true && ch.loaded === 1, `change row ${JSON.stringify(ch)}`);
 		const del = (await ctx.call("POST", "_load/test/delete", { id: "9007199254740995" })).json;
 		ok(del.ok === true && del.loaded === 1, `delete row ${JSON.stringify(del)}`);
-		const ver = (await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", expected: JSON.stringify(tables.get("waitlist_waitlistentry").rows) })).json;
-		ok(ver.ok === false, "verification notices corruption");
+		const ver = await verifyTable(ctx, "waitlist_waitlistentry", "id", tables.get("waitlist_waitlistentry").rows, 120);
+		ok(ver.ok === false && ver.pages > 1, "verification notices corruption after paging");
 		ok(JSON.stringify(ver.changed) === JSON.stringify(["7"]), `changed noticed: ${JSON.stringify(ver.changed)}`);
 		ok(JSON.stringify(ver.missing) === JSON.stringify(["9007199254740995"]), `missing noticed: ${JSON.stringify(ver.missing)}`);
 		ok(JSON.stringify(ver.extra) === JSON.stringify(["9007199254741000", "9007199254741001"]), `extra noticed: ${JSON.stringify(ver.extra)}`);
 		// another table still verifies clean
-		const cleanTable = (await ctx.call("POST", "_load/verify", { table: "users_user", pk: "id", expected: JSON.stringify(tables.get("users_user").rows) })).json;
+		const cleanTable = await verifyTable(ctx, "users_user", "id", tables.get("users_user").rows, 120);
 		ok(cleanTable.ok === true, "unmodified table verifies clean");
 	} finally { await ctx.mf.dispose(); }
 
