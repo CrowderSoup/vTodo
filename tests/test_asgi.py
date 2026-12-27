@@ -257,3 +257,31 @@ def test_a_revoked_token_is_refused_once_its_check_expires(aaron, monkeypatch):
 
     now[0] += server._WHOAMI_CACHE_TTL_SECONDS + 1
     assert list_tools(token).status_code == 401
+
+
+@pytest.fixture
+def video(settings, tmp_path):
+    (tmp_path / "landing").mkdir()
+    (tmp_path / "landing" / "film.mp4").write_bytes(bytes(range(256)) * 4)
+    settings.STATIC_ROOT = tmp_path
+    return "/static/landing/film.mp4"
+
+
+def test_videos_are_streamed_with_ranges(video):
+    whole = request("GET", video, host="vtodo.example.test")
+    assert whole.status_code == 200
+    assert whole.headers["content-type"] == "video/mp4"
+    assert "immutable" in whole.headers["cache-control"]
+    assert len(whole.content) == 1024
+
+    part = request("GET", video, host="vtodo.example.test", headers={"Range": "bytes=2-5"})
+    assert part.status_code == 206
+    assert part.headers["content-range"] == "bytes 2-5/1024"
+    assert part.content == bytes([2, 3, 4, 5])
+
+
+@pytest.mark.parametrize("path", ["/static/landing/nope.mp4", "/static/%2e%2e/%2e%2e/secret.mp4"])
+def test_a_missing_video_is_a_404(video, path):
+    response = request("GET", path, host="vtodo.example.test")
+    assert response.status_code == 404
+    assert "cache-control" not in response.headers

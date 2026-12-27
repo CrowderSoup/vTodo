@@ -12,6 +12,10 @@ are already signed in carry on. With no VTODO_MCP_PUBLIC_URL (local runs),
 Lifespan events go to the MCP app, which needs them to start its session
 manager; Django doesn't take them.
 
+Videos under /static/ (the landing page's) are streamed from disk here rather
+than by WhiteNoise: under ASGI, Django reads a whole static file into memory
+for each response, which is fine for a stylesheet and not for a video.
+
 The scheduled jobs (Google Calendar sync, the vUpload delete retry) run on a
 thread in this process when RUN_PERIODIC_JOBS is on (config/periodic.py).
 
@@ -29,6 +33,8 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 django_app = get_asgi_application()
 
 from django.conf import settings  # noqa: E402
+from starlette.exceptions import HTTPException  # noqa: E402
+from starlette.staticfiles import StaticFiles  # noqa: E402
 
 from mcp_server.server import mcp  # noqa: E402
 
@@ -73,6 +79,28 @@ def _is_mcp_path(path: str) -> bool:
     return path in MCP_PATHS or path.startswith(MCP_PREFIXES)
 
 
+def _is_video(path: str) -> bool:
+    return path.startswith(settings.STATIC_URL) and path.endswith(".mp4")
+
+
+async def _serve_video(scope, receive, send):
+    """A video from STATIC_ROOT, in chunks, with Range support (Safari won't
+    play one without it). Its name has a content hash, so it caches for good."""
+
+    async def send_cached(message):
+        if message["type"] == "http.response.start" and message["status"] in (200, 206, 304):
+            headers = [*message.get("headers", []), (b"cache-control", b"public, max-age=31536000, immutable")]
+            message = {**message, "headers": headers}
+        await send(message)
+
+    files = StaticFiles(directory=settings.STATIC_ROOT, check_dir=False)
+    path = scope["path"].removeprefix(settings.STATIC_URL.rstrip("/"))
+    try:
+        await files({**scope, "path": path, "root_path": ""}, receive, send_cached)
+    except HTTPException as exc:
+        await _plain(send, exc.status_code, exc.detail.encode())
+
+
 def build(mcp_app, mcp_hostname: str | None = None):
     """The app. mcp_hostname defaults to VTODO_MCP_PUBLIC_URL's host."""
     hostname = mcp_host() if mcp_hostname is None else mcp_hostname.lower()
@@ -95,6 +123,9 @@ def build(mcp_app, mcp_hostname: str | None = None):
             return
         if not hostname and _is_mcp_path(path):
             await _serve_mcp(mcp_app, scope, receive, send)
+            return
+        if _is_video(path):
+            await _serve_video(scope, receive, send)
             return
         await _serve_django(scope, receive, send)
 

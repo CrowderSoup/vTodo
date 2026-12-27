@@ -18,7 +18,6 @@ from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.core.cache import cache
 from django.db import transaction
 from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseNotFound, JsonResponse
 from django.shortcuts import redirect, render
@@ -40,6 +39,8 @@ from oauth2_provider.views.dynamic_client_registration import (
     DynamicClientRegistrationView,
 )
 from oauthlib.oauth2 import DeviceApplicationServer
+
+from config.ratelimit import client_ip, within_rate_limit
 
 from .device_codes import normalize_user_code
 
@@ -73,29 +74,6 @@ def _is_allowed_device_client(client_id: str) -> bool:
     return bool(client_id) and client_id in allowlist
 
 
-def _client_ip(request) -> str:
-    """Caller IP, matching DRF's NUM_PROXIES handling for kamal-proxy."""
-    xff = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    num_proxies = getattr(settings, "REST_FRAMEWORK", {}).get("NUM_PROXIES")
-    if xff and num_proxies:
-        hops = [h.strip() for h in xff.split(",") if h.strip()]
-        if hops:
-            return hops[-min(num_proxies, len(hops))]
-    return request.META.get("REMOTE_ADDR", "unknown")
-
-
-def _within_rate_limit(key: str, limit: int, window_seconds: int) -> bool:
-    """Increment a fixed-window cache counter and return True if within limit."""
-    if cache.add(key, 1, window_seconds):
-        return True
-    try:
-        count = cache.incr(key)
-    except ValueError:
-        cache.set(key, 1, window_seconds)
-        return True
-    return count <= limit
-
-
 def _device_code_expire_seconds() -> int:
     return int(getattr(settings, "VTODO_DEVICE_CODE_EXPIRE_SECONDS", 600))
 
@@ -123,7 +101,7 @@ class NativeDeviceAuthorizationView(DeviceAuthorizationView):
     def post(self, request, *args, **kwargs):
         auth_limit = getattr(settings, "DEVICE_AUTH_RATE_LIMIT", DEFAULT_DEVICE_AUTH_RATE_LIMIT)
         auth_window = getattr(settings, "DEVICE_AUTH_RATE_WINDOW", DEFAULT_DEVICE_AUTH_RATE_WINDOW)
-        if not _within_rate_limit(f"device_auth_ip:{_client_ip(request)}", auth_limit, auth_window):
+        if not within_rate_limit(f"device_auth_ip:{client_ip(request)}", auth_limit, auth_window):
             return _no_store_json(
                 {
                     "error": "slow_down",
@@ -401,8 +379,8 @@ class DeviceVerificationView(LoginRequiredMixin, View):
         window = getattr(
             settings, "DEVICE_VERIFY_RATE_WINDOW", DEFAULT_DEVICE_VERIFY_RATE_WINDOW
         )
-        user_ok = _within_rate_limit(f"device_verify_user:{request.user.pk}", user_limit, window)
-        ip_ok = _within_rate_limit(f"device_verify_ip:{_client_ip(request)}", ip_limit, window)
+        user_ok = within_rate_limit(f"device_verify_user:{request.user.pk}", user_limit, window)
+        ip_ok = within_rate_limit(f"device_verify_ip:{client_ip(request)}", ip_limit, window)
         if not user_ok or not ip_ok:
             return render(
                 request,
