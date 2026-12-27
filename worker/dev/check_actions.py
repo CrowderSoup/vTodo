@@ -601,6 +601,147 @@ _c("group-toggle-agent", "/list/groups/toggle/", "agent", form=[("board_id", "14
 _c("group-toggle-signedout", "/list/groups/toggle/", None, form=[("board_id", "14"), ("key", "status:17")])
 
 
+# ---- GET task detail / edit / panel / create / panel edit ----
+for label, role, path in [
+    ("detail-owner", "owner", "/board/tasks/100/"),
+    ("detail-deps", "owner", "/board/tasks/109/"),
+    ("detail-viewer", "viewer", "/board/tasks/100/"),
+    ("detail-outsider", "outsider", "/board/tasks/100/"),
+    ("detail-agent", "agent", "/board/tasks/100/"),
+    ("detail-signedout", None, "/board/tasks/100/"),
+    ("detail-missing", "owner", "/board/tasks/9999/"),
+    ("detail-other-ws", "owner", "/board/tasks/200/"),
+    ("detail-ws-header", "owner", "/board/tasks/200/"),
+    ("detail-post-405", "owner", "/board/tasks/100/"),
+    ("edit-owner", "owner", "/board/tasks/100/edit/"),
+    ("edit-member", "member", "/board/tasks/106/edit/"),
+    ("edit-viewer", "viewer", "/board/tasks/100/edit/"),
+    ("edit-outsider", "outsider", "/board/tasks/100/edit/"),
+    ("edit-signedout", None, "/board/tasks/100/edit/"),
+    ("edit-post-405", "owner", "/board/tasks/100/edit/"),
+    ("panel-owner", "owner", "/board/tasks/100/panel/"),
+    ("panel-deps", "owner", "/board/tasks/109/panel/"),
+    ("panel-claim", "owner", "/board/tasks/102/panel/"),
+    ("panel-completed", "owner", "/board/tasks/101/panel/"),
+    ("panel-member", "member", "/board/tasks/106/panel/"),
+    ("panel-viewer", "viewer", "/board/tasks/100/panel/"),
+    ("panel-outsider", "outsider", "/board/tasks/100/panel/"),
+    ("panel-agent", "agent", "/board/tasks/100/panel/"),
+    ("panel-signedout", None, "/board/tasks/100/panel/"),
+    ("panel-missing", "owner", "/board/tasks/9999/panel/"),
+    ("panel-post-405", "owner", "/board/tasks/100/panel/"),
+    ("panel-edit-owner", "owner", "/board/tasks/100/panel/edit/"),
+    ("panel-edit-member", "member", "/board/tasks/106/panel/edit/"),
+    ("panel-edit-viewer", "viewer", "/board/tasks/100/panel/edit/"),
+    ("panel-edit-outsider", "outsider", "/board/tasks/100/panel/edit/"),
+    ("panel-edit-signedout", None, "/board/tasks/100/panel/edit/"),
+    ("panel-create-get-owner", "owner", "/board/tasks/panel/create/"),
+    ("panel-create-get-lane", "owner", "/board/tasks/panel/create/?lane=status:18"),
+    ("panel-create-get-due", "owner", "/board/tasks/panel/create/?due_date=2026-11-05"),
+    ("panel-create-get-fieldlane", "owner", "/board/tasks/panel/create/?lane=field:10:opt-low"),
+    ("panel-create-get-member-mywork", "member", "/board/tasks/panel/create/"),
+    ("panel-create-get-cal", "owner", "/board/tasks/panel/create/"),
+    ("panel-create-get-viewer", "viewer", "/board/tasks/panel/create/"),
+    ("panel-create-get-outsider", "outsider", "/board/tasks/panel/create/"),
+    ("panel-create-get-signedout", None, "/board/tasks/panel/create/"),
+]:
+    kw = {}
+    method = "GET"
+    if label in ("detail-post-405", "edit-post-405", "panel-post-405"):
+        method = "POST"
+        kw["form"] = []
+    if "mywork" in label:
+        kw["hx_current_url"] = "http://127.0.0.1/my-work/"
+    if label == "panel-create-get-cal":
+        kw["hx_current_url"] = "http://127.0.0.1/calendar/"
+    if label == "detail-ws-header":
+        kw["workspace_header"] = "10"
+    _c(label, path, role, method=method, **kw)
+
+
+# ---- task create / update ----
+for role in ("owner", "member", "viewer", "outsider", "agent", None):
+    _c(f"task-create-{role}", "/board/tasks/create/", role, form=[("title", "New web task")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("task-create-done", "/board/tasks/create/", "owner", form=[("title", "Done creation"), ("status", "done")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("task-create-backlog", "/board/tasks/create/", "member", form=[("title", "Backlog creation"), ("status", "backlog")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("task-create-badstatus", "/board/tasks/create/", "owner", form=[("title", "Bad status creation"), ("status", "nope")])
+_c("task-create-blank-title", "/board/tasks/create/", "owner", form=[("title", "   ")])
+_c("task-create-no-title", "/board/tasks/create/", "owner", form=[])
+_c("task-create-csrf", "/board/tasks/create/", "owner", form=[("title", "X")], csrf="no_token")
+_c("task-create-ws-header", "/board/tasks/create/", "owner", form=[("title", "Personal create")], workspace_header="10", hx_request=True, hx_current_url="http://127.0.0.1/board/")
+
+_c("task-update-owner", "/board/tasks/100/update/", "owner", form=[("title", "Plan the week v2"), ("notes", "line1\nline2 changed"), ("due_date", "2026-11-03"), ("tags", "home, urgent, new"), ("recurrence_days", "5"), ("recurrence_from", "due_date")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("task-update-member", "/board/tasks/106/update/", "member", form=[("title", "Recurring weekly edited"), ("notes", "note"), ("due_date", ""), ("tags", "a, b"), ("recurrence_days", ""), ("recurrence_from", "bogus")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("task-update-empty-title", "/board/tasks/100/update/", "owner", form=[("title", "   "), ("notes", "keep title"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", "0"), ("recurrence_from", "completion")])
+_c("task-update-bad-due", "/board/tasks/100/update/", "owner", form=[("title", "X"), ("due_date", "nope")])
+_c("task-update-viewer", "/board/tasks/100/update/", "viewer", form=[("title", "Nope")])
+_c("task-update-outsider", "/board/tasks/100/update/", "outsider", form=[("title", "Nope")])
+_c("task-update-agent", "/board/tasks/100/update/", "agent", form=[("title", "Agent edit"), ("notes", "agent notes"), ("due_date", "2026-11-04"), ("tags", "agent"), ("recurrence_days", "3"), ("recurrence_from", "completion")])
+_c("task-update-signedout", "/board/tasks/100/update/", None, form=[("title", "X")])
+_c("task-update-csrf", "/board/tasks/100/update/", "owner", form=[("title", "X")], csrf="wrong")
+_c("task-update-missing", "/board/tasks/9999/update/", "owner", form=[("title", "X")])
+_c("task-update-bad-rec", "/board/tasks/100/update/", "owner", form=[("title", "X"), ("recurrence_days", "99999")])
+
+
+# ---- panel create POST ----
+_c("pc-basic-board", "/board/tasks/panel/create/", "owner", form=[("title", "Panel created"), ("lane", "status:17")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-full-board", "/board/tasks/panel/create/", "owner", form=[("title", "  Full panel task  "), ("notes", " line1\nline2  "), ("tags", "home, urgent, home"), ("due_date", "2026-11-05"), ("recurrence_days", "7"), ("recurrence_from", "due_date"), ("assignee", "2"), ("project", "30"), ("lane", "status:18"), ("field_f10", "opt-normal"), ("field_f12", "2"), ("field_reason_f12", "waiting on the draft"), ("field_f14", ""), ("field_f14", "yes"), ("field_f16", "text value")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-done-lane", "/board/tasks/panel/create/", "member", form=[("title", "Created done"), ("lane", "status:20")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("pc-list", "/board/tasks/panel/create/", "member", form=[("title", "From list panel"), ("lane", "status:17")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("pc-mywork", "/board/tasks/panel/create/", "member", form=[("title", "From my work"), ("due_date", "2026-11-01")], hx_request=True, hx_current_url="http://127.0.0.1/my-work/")
+_c("pc-calendar", "/board/tasks/panel/create/", "owner", form=[("title", "From calendar"), ("due_date", "2026-11-01")], hx_request=True, hx_current_url="http://127.0.0.1/calendar/?year=2026&month=11")
+_c("pc-viewer", "/board/tasks/panel/create/", "viewer", form=[("title", "No")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-outsider", "/board/tasks/panel/create/", "outsider", form=[("title", "Own space")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-agent", "/board/tasks/panel/create/", "agent", form=[("title", "Agent panel"), ("lane", "status:17")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-signedout", "/board/tasks/panel/create/", None, form=[("title", "No")])
+_c("pc-no-title", "/board/tasks/panel/create/", "owner", form=[("notes", "keep me"), ("lane", "status:18")])
+_c("pc-blank-title", "/board/tasks/panel/create/", "owner", form=[("title", "   "), ("notes", "keep me")])
+_c("pc-bad-assignee", "/board/tasks/panel/create/", "owner", form=[("title", "Bad assignee"), ("assignee", "3"), ("notes", "keep")])
+_c("pc-bad-assignee-str", "/board/tasks/panel/create/", "owner", form=[("title", "Bad assignee"), ("assignee", "who")])
+_c("pc-bad-project-archived", "/board/tasks/panel/create/", "owner", form=[("title", "Bad proj"), ("project", "31")])
+_c("pc-bad-project-missing", "/board/tasks/panel/create/", "owner", form=[("title", "Bad proj"), ("project", "999")])
+_c("pc-bad-project-str", "/board/tasks/panel/create/", "owner", form=[("title", "Bad proj"), ("project", "abc")])
+_c("pc-field-missing-reason", "/board/tasks/panel/create/", "owner", form=[("title", "Field err"), ("assignee", "2"), ("project", "30"), ("field_f12", "2")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-field-bad-value", "/board/tasks/panel/create/", "owner", form=[("title", "Field err"), ("field_f10", "nope"), ("field_f13", "abc")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pc-csrf", "/board/tasks/panel/create/", "owner", form=[("title", "X")], csrf="no_token")
+
+_c("pcx-notes", "/board/tasks/panel/create/", "owner", form=[("title", "N"), ("notes", " line1\nline2  "), ("tags", "home, urgent, home")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-assign", "/board/tasks/panel/create/", "owner", form=[("title", "A"), ("assignee", "2"), ("project", "30")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-rec", "/board/tasks/panel/create/", "owner", form=[("title", "R"), ("due_date", "2026-11-05"), ("recurrence_days", "7"), ("recurrence_from", "due_date")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-f10", "/board/tasks/panel/create/", "owner", form=[("title", "F10"), ("field_f10", "opt-normal")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-f12", "/board/tasks/panel/create/", "owner", form=[("title", "F12"), ("field_f12", "2"), ("field_reason_f12", "waiting on the draft")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-f14", "/board/tasks/panel/create/", "owner", form=[("title", "F14"), ("field_f14", ""), ("field_f14", "yes")], hx_current_url="http://127.0.0.1/board/")
+_c("pcx-f16", "/board/tasks/panel/create/", "owner", form=[("title", "F16"), ("field_f16", "text value")], hx_current_url="http://127.0.0.1/board/")
+
+
+# ---- panel update POST ----
+_c("pu-full-board", "/board/tasks/100/panel/update/", "owner", form=[("title", "Plan the week v3"), ("notes", " updated\nnotes  "), ("due_date", "2026-11-04"), ("tags", "home, urgent, zed"), ("recurrence_days", "5"), ("recurrence_from", "due_date"), ("assignee", "1"), ("project", "32"), ("field_f10", "opt-low"), ("field_f12", "3"), ("field_reason_f12", "waiting for the plan"), ("field_f16", "new text")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("pu-list", "/board/tasks/100/panel/update/", "owner", form=[("title", "List updated"), ("notes", "note"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("pu-mywork", "/board/tasks/100/panel/update/", "owner", form=[("title", "My work updated"), ("notes", "note"), ("due_date", "2026-11-01"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/my-work/")
+_c("pu-calendar", "/board/tasks/100/panel/update/", "owner", form=[("title", "Calendar updated"), ("notes", "note"), ("due_date", "2026-11-05"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/calendar/?year=2026&month=11")
+_c("pu-member", "/board/tasks/106/update/", "member", form=[("title", "Member task card"), ("notes", "keep"), ("due_date", "2026-11-09"), ("tags", "repeat, x"), ("recurrence_days", "1"), ("recurrence_from", "completion")])
+_c("pu-blank-title", "/board/tasks/100/panel/update/", "owner", form=[("title", "  "), ("notes", "keep title"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")])
+_c("pu-preserve-assignee", "/board/tasks/100/panel/update/", "owner", form=[("title", "Keep assignee"), ("notes", "keep"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")])
+_c("pu-unassign", "/board/tasks/100/panel/update/", "owner", form=[("title", "Unassign"), ("notes", "keep"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion"), ("assignee", "")])
+_c("pu-inbox", "/board/tasks/100/panel/update/", "owner", form=[("title", "Inbox it"), ("notes", "keep"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion"), ("project", "")])
+_c("pu-archived-keep", "/board/tasks/104/panel/update/", "owner", form=[("title", "Keep archived project"), ("notes", "keep"), ("due_date", "2026-10-31"), ("tags", "old"), ("recurrence_days", ""), ("recurrence_from", "completion"), ("project", "31")], hx_current_url="http://127.0.0.1/board/")
+_c("pu-archived-new", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad archived"), ("project", "31")])
+_c("pu-bad-assignee", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad assignee"), ("assignee", "3")])
+_c("pu-bad-assignee-str", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad assignee"), ("assignee", "nope")])
+_c("pu-bad-project", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad proj"), ("project", "999")])
+_c("pu-bad-project-str", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad proj"), ("project", "nope")])
+_c("pu-bad-due", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad due"), ("due_date", "2026-13-40")])
+_c("pu-viewer", "/board/tasks/100/panel/update/", "viewer", form=[("title", "Nope")])
+_c("pu-outsider", "/board/tasks/100/panel/update/", "outsider", form=[("title", "Nope")])
+_c("pu-agent", "/board/tasks/100/panel/update/", "agent", form=[("title", "Agent panel update"), ("notes", "agent note"), ("due_date", "2026-11-02"), ("tags", "agent"), ("recurrence_days", "2"), ("recurrence_from", "completion"), ("assignee", "5")])
+_c("pu-signedout", "/board/tasks/100/panel/update/", None, form=[("title", "X")])
+_c("pu-csrf", "/board/tasks/100/panel/update/", "owner", form=[("title", "X")], csrf="wrong")
+_c("pu-missing", "/board/tasks/9999/panel/update/", "owner", form=[("title", "X")])
+_c("pu-field-error", "/board/tasks/100/panel/update/", "owner", form=[("title", "Field error task"), ("notes", "edited notes"), ("due_date", "2026-11-06"), ("tags", "home, urgent"), ("recurrence_days", "4"), ("recurrence_from", "due_date"), ("assignee", "1"), ("project", "32"), ("field_f12", "3")], hx_current_url="http://127.0.0.1/board/")
+_c("pu-field-bad", "/board/tasks/100/panel/update/", "owner", form=[("title", "Field bad task"), ("notes", "edited notes"), ("due_date", "2026-11-06"), ("tags", "home, urgent"), ("recurrence_days", ""), ("recurrence_from", "completion"), ("field_f10", "nope")], hx_current_url="http://127.0.0.1/board/")
+_c("pu-field-clear", "/board/tasks/100/panel/update/", "owner", form=[("title", "Clear field"), ("notes", "edited notes"), ("due_date", "2026-11-06"), ("tags", "home, urgent"), ("recurrence_days", ""), ("recurrence_from", "completion"), ("field_f10", "")], hx_current_url="http://127.0.0.1/board/")
+
+
 def main():
     cp.wait_memory(3.0)
     args = sys.argv[1:]

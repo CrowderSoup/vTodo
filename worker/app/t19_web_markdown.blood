@@ -1,0 +1,636 @@
+/// Markdown rendering for task notes and comments: the subset Python-Markdown emits with
+/// fenced_code + tables, task checkbox wrapping, and nh3-style allowlist sanitizing.
+namespace vtodo
+
+fn t19_md_clen(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 1 }
+    let b = s.byte(i)
+    let n: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if i + n > s.len() { s.len() - i } else { n }
+}
+
+fn t19_md_esc_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38 { out.push("&amp;"); i += 1 }
+        else if c == 60 { out.push("&lt;"); i += 1 }
+        else if c == 62 { out.push("&gt;"); i += 1 }
+        else { let n = t19_md_clen(s.clone(), i); out.push(s[i..i + n].clone()); i += n }
+    }
+    out
+}
+
+fn t19_md_attr_esc(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 38 { out.push("&amp;"); i += 1 }
+        else if c == 60 { out.push("&lt;"); i += 1 }
+        else if c == 62 { out.push("&gt;"); i += 1 }
+        else if c == 34 { out.push("&quot;"); i += 1 }
+        else { let n = t19_md_clen(s.clone(), i); out.push(s[i..i + n].clone()); i += n }
+    }
+    out
+}
+
+fn t19_md_url_ok(u: str) -> bool {
+    let t = vsuite.trim(u.clone())
+    let low = std.text.ascii_lower_str(t.clone())
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") { return true }
+    let colon = low.find(":") ?? low.len()
+    let slash = low.find("/") ?? low.len()
+    let hash = low.find("#") ?? low.len()
+    let q = low.find("?") ?? low.len()
+    let first = if slash < colon { slash } else { colon }
+    let first2 = if hash < first { hash } else { first }
+    let first3 = if q < first2 { q } else { first2 }
+    first3 >= low.len()
+}
+
+fn t19_md_tag_name(raw: str) -> str {
+    // raw includes leading '<' and optional '/'; returns lowercase name
+    let t = vsuite.trim(raw.clone())
+    let mut_i: u64 = 0
+    if t.starts_with("<") { mut_i = 1 }
+    if mut_i < t.len() && t.byte(mut_i) == 47 { mut_i += 1 }
+    let start = mut_i
+    while mut_i < t.len() {
+        let c = t.byte(mut_i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+        if !ok { break }
+        mut_i += 1
+    }
+    if mut_i <= start { return "".clone() }
+    std.text.ascii_lower_str(t[start..mut_i].clone())
+}
+
+fn t19_md_allowed_tag(n: str) -> bool {
+    for x in ["a", "abbr", "b", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "li", "ol", "p", "pre", "s", "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "ul"] {
+        if x == n { return true }
+    }
+    false
+}
+
+fn t19_md_void_tag(n: str) -> bool {
+    n == "br" || n == "img" || n == "hr"
+}
+
+fn t19_md_class_ok(tag: str, val: str) -> bool {
+    let t = vsuite.trim(val.clone())
+    if t.len() == 0 { return false }
+    if tag == "code" {
+        return t.starts_with("language-") && t.len() <= 80
+    }
+    for part in t.split(" ") {
+        let p = vsuite.trim(part.clone())
+        if p.len() == 0 { continue }
+        if p != "rendered-checkbox" && p != "rendered-checkbox-label" && p != "rendered-checkbox-line" && p != "rendered-checkbox-line--checked" { return false }
+    }
+    true
+}
+
+/// Sanitize one raw HTML tag the way nh3.clean with vTodo's allowlist does.
+fn t19_md_sanitize_tag(raw_in: str) -> str {
+    let raw = vsuite.trim(raw_in.clone())
+    if raw.len() < 2 { return "".clone() }
+    // comments and doctype dropped
+    if raw.starts_with("<!--") { return "".clone() }
+    let name = t19_md_tag_name(raw.clone())
+    if name.len() == 0 { return "".clone() }
+    let closing = raw.len() > 1 && raw.byte(1) == 47
+    if !t19_md_allowed_tag(name.clone()) { return "".clone() }
+    if closing {
+        if t19_md_void_tag(name.clone()) { return "".clone() }
+        return "</${name}>".clone()
+    }
+    let selfclose = raw.ends_with("/>")
+    // parse attributes from after name
+    let mut_i: u64 = 1
+    while mut_i < raw.len() {
+        let cc = raw.byte(mut_i)
+        let a2 = (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc == 45
+        if !a2 { break }
+        mut_i += 1
+    }
+    let attrs: Vec<(str, str)> = []
+    let pos = mut_i
+    while pos < raw.len() {
+        // skip whitespace and trailing '/'
+        while pos < raw.len() && (raw.byte(pos) == 32 || raw.byte(pos) == 9 || raw.byte(pos) == 10 || raw.byte(pos) == 13 || raw.byte(pos) == 47) { pos += 1 }
+        if pos >= raw.len() { break }
+        if raw.byte(pos) == 62 { break }
+        let kstart = pos
+        while pos < raw.len() {
+            let c = raw.byte(pos)
+            let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 58
+            if !ok { break }
+            pos += 1
+        }
+        if pos == kstart { pos += 1; continue }
+        let key = std.text.ascii_lower_str(raw[kstart..pos].clone())
+        while pos < raw.len() && (raw.byte(pos) == 32 || raw.byte(pos) == 9 || raw.byte(pos) == 10 || raw.byte(pos) == 13) { pos += 1 }
+        let val = ""
+        if pos < raw.len() && raw.byte(pos) == 61 {
+            pos += 1
+            while pos < raw.len() && (raw.byte(pos) == 32 || raw.byte(pos) == 9 || raw.byte(pos) == 10 || raw.byte(pos) == 13) { pos += 1 }
+            if pos < raw.len() && (raw.byte(pos) == 34 || raw.byte(pos) == 39) {
+                let qch = raw.byte(pos)
+                pos += 1
+                let vstart = pos
+                while pos < raw.len() && raw.byte(pos) != qch { pos += 1 }
+                val = raw[vstart..pos].clone()
+                if pos < raw.len() { pos += 1 }
+            } else {
+                let vstart = pos
+                while pos < raw.len() && raw.byte(pos) != 32 && raw.byte(pos) != 9 && raw.byte(pos) != 10 && raw.byte(pos) != 13 && raw.byte(pos) != 62 { pos += 1 }
+                val = raw[vstart..pos].clone()
+            }
+        }
+        attrs.push((key, val))
+    }
+    let out_attrs: Vec<(str, str)> = []
+    if name == "a" {
+        for a in attrs.clone() {
+            if a.0 == "href" && t19_md_url_ok(a.1.clone()) { out_attrs.push(("href", t19_md_attr_esc(a.1))) }
+            else if a.0 == "title" { out_attrs.push(("title", t19_md_attr_esc(a.1))) }
+        }
+        out_attrs.push(("rel", "noopener noreferrer".clone()))
+    } else if name == "abbr" {
+        for a in attrs.clone() { if a.0 == "title" { out_attrs.push(("title", t19_md_attr_esc(a.1))) } }
+    } else if name == "img" {
+        for a in attrs.clone() {
+            if a.0 == "src" && t19_md_url_ok(a.1.clone()) { out_attrs.push(("src", t19_md_attr_esc(a.1))) }
+            else if a.0 == "alt" { out_attrs.push(("alt", t19_md_attr_esc(a.1))) }
+            else if a.0 == "title" { out_attrs.push(("title", t19_md_attr_esc(a.1))) }
+        }
+    } else if name == "td" || name == "th" {
+        for a in attrs.clone() { if a.0 == "align" { out_attrs.push(("align", t19_md_attr_esc(a.1))) } }
+    } else if name == "li" || name == "p" || name == "span" || name == "code" {
+        for a in attrs.clone() {
+            if a.0 == "class" && t19_md_class_ok(name.clone(), a.1.clone()) { out_attrs.push(("class", t19_md_attr_esc(a.1))) }
+            else if a.0 == "aria-hidden" && a.1 == "true" && name == "span" { out_attrs.push(("aria-hidden", "true".clone())) }
+        }
+    }
+    let s = "<${name}"
+    for a in out_attrs { s.push(" ${a.0}=\"${a.1}\"") }
+    if selfclose && t19_md_void_tag(name.clone()) { s.push(">") } else { s.push(">") }
+    s
+}
+
+fn t19_md_safe_url(u: str) -> str {
+    if !t19_md_url_ok(u.clone()) { return "".clone() }
+    t19_md_attr_esc(vsuite.trim(u.clone()))
+}
+
+fn t19_md_inline_em(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 42 || c == 95 {
+            let marker = s[i..i + 1].clone()
+            let mut_j = i + 1
+            let mut_close: i64 = -1
+            while mut_j < s.len() {
+                if s.byte(mut_j) == c {
+                    // skip if escaped
+                    mut_close = mut_j.to_i64()
+                    break
+                }
+                mut_j += 1
+            }
+            if mut_close > i.to_i64() + 1 {
+                let inner = s[i + 1..mut_close.to_u64()].clone()
+                out.push("<em>")
+                out.push(t19_md_esc_text(inner))
+                out.push("</em>")
+                i = mut_close.to_u64() + 1
+                continue
+            }
+        }
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 92 && i + 1 < s.len() { let n = t19_md_clen(s.clone(), i + 1); out.push(t19_md_esc_text(s[i + 1..i + 1 + n].clone())); i += 1 + n; continue }
+        else if c >= 128 { let n = t19_md_clen(s.clone(), i); out.push(s[i..i + n].clone()); i += n; continue }
+        else { out.push(s[i..i + 1].clone()) }
+        i += 1
+    }
+    out
+}
+
+fn t19_md_inline(s_in: str) -> str {
+    let s = s_in.clone()
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        // backslash escape
+        if c == 92 && i + 1 < s.len() {
+            let n = t19_md_clen(s.clone(), i + 1)
+            out.push(t19_md_esc_text(s[i + 1..i + 1 + n].clone()))
+            i += 1 + n
+            continue
+        }
+        // code span
+        if c == 96 {
+            let mut_j = i + 1
+            while mut_j < s.len() && s.byte(mut_j) != 96 { mut_j += 1 }
+            if mut_j < s.len() {
+                let inner = s[i + 1..mut_j].clone()
+                out.push("<code>${t19_md_esc_text(inner)}</code>")
+                i = mut_j + 1
+                continue
+            }
+        }
+        // image or link
+        if c == 33 && i + 1 < s.len() && s.byte(i + 1) == 91 {
+            // ![alt](url)
+            let mut_j = i + 2
+            while mut_j < s.len() && s.byte(mut_j) != 93 { mut_j += 1 }
+            if mut_j + 1 < s.len() && s.byte(mut_j) == 93 && s.byte(mut_j + 1) == 40 {
+                let alt = s[i + 2..mut_j].clone()
+                let mut_k = mut_j + 2
+                let urlstart = mut_k
+                while mut_k < s.len() && s.byte(mut_k) != 41 { mut_k += 1 }
+                if mut_k < s.len() {
+                    let dest = s[urlstart..mut_k].clone()
+                    let html = t19_md_render_link(alt, dest, true)
+                    if html.len() > 0 { out.push(html) } else { out.push(t19_md_inline_em(s[i..mut_k + 1].clone())) }
+                    i = mut_k + 1
+                    continue
+                }
+            }
+        }
+        if c == 91 {
+            let mut_j = i + 1
+            while mut_j < s.len() && s.byte(mut_j) != 93 { mut_j += 1 }
+            if mut_j + 1 < s.len() && s.byte(mut_j) == 93 && s.byte(mut_j + 1) == 40 {
+                let txt = s[i + 1..mut_j].clone()
+                let mut_k = mut_j + 2
+                let urlstart = mut_k
+                while mut_k < s.len() && s.byte(mut_k) != 41 { mut_k += 1 }
+                if mut_k < s.len() {
+                    let dest = s[urlstart..mut_k].clone()
+                    let html = t19_md_render_link(txt, dest, false)
+                    if html.len() > 0 { out.push(html) } else { out.push(t19_md_inline_em(s[i..mut_k + 1].clone())) }
+                    i = mut_k + 1
+                    continue
+                }
+            }
+        }
+        // strong
+        if (c == 42 || c == 95) && i + 1 < s.len() && s.byte(i + 1) == c {
+            let marker = s[i..i + 2].clone()
+            let mut_j = i + 2
+            let mut_close: i64 = -1
+            while mut_j + 1 < s.len() {
+                if s.byte(mut_j) == c && s.byte(mut_j + 1) == c { mut_close = mut_j.to_i64(); break }
+                mut_j += 1
+            }
+            if mut_close >= 0 {
+                let inner = s[i + 2..mut_close.to_u64()].clone()
+                out.push("<strong>${t19_md_inline_em(inner)}</strong>")
+                i = mut_close.to_u64() + 2
+                continue
+            }
+        }
+        // emphasis
+        if c == 42 || c == 95 {
+            let mut_j = i + 1
+            let mut_close: i64 = -1
+            while mut_j < s.len() {
+                if s.byte(mut_j) == c && !(mut_j + 1 < s.len() && s.byte(mut_j + 1) == c) { mut_close = mut_j.to_i64(); break }
+                mut_j += 1
+            }
+            if mut_close > i.to_i64() + 1 {
+                let inner = s[i + 1..mut_close.to_u64()].clone()
+                out.push("<em>${t19_md_inline_em(inner)}</em>")
+                i = mut_close.to_u64() + 1
+                continue
+            }
+        }
+        // raw HTML tag
+        if c == 60 {
+            let mut_j = i + 1
+            while mut_j < s.len() && s.byte(mut_j) != 62 { mut_j += 1 }
+            if mut_j < s.len() {
+                let rawtag = s[i..mut_j + 1].clone()
+                let name = t19_md_tag_name(rawtag.clone())
+                if name == "script" || name == "style" || name == "iframe" || name == "svg" || name == "math" || name == "object" {
+                    // drop tag and its content to matching close
+                    let close = "</${name}>".clone()
+                    let low = std.text.ascii_lower_str(s.clone())
+                    let after = i + mut_j - i + 1
+                    let cpos = low.find_from(close.clone(), after) ?? s.len()
+                    if cpos < s.len() { i = cpos + close.len() } else { i = s.len() }
+                    continue
+                }
+                let san = t19_md_sanitize_tag(rawtag)
+                if san.len() > 0 { out.push(san) }
+                i = mut_j + 1
+                continue
+            }
+        }
+        if c == 38 { out.push("&amp;"); i += 1 }
+        else if c == 62 { out.push("&gt;"); i += 1 }
+        else if c == 60 { out.push("&lt;"); i += 1 }
+        else if c >= 128 { let n = t19_md_clen(s.clone(), i); out.push(s[i..i + n].clone()); i += n }
+        else { out.push(s[i..i + 1].clone()); i += 1 }
+    }
+    out
+}
+
+fn t19_md_render_link(txt: str, dest_raw: str, image: bool) -> str {
+    let d = vsuite.trim(dest_raw.clone())
+    // split optional title in "url \"title\""
+    let mut_url = d.clone()
+    let mut_title = "".clone()
+    let space = d.find(" ") ?? d.len()
+    if space < d.len() {
+        mut_url = d[0..space].clone()
+        let rest = vsuite.trim(d[space + 1..d.len()].clone())
+        if rest.len() >= 2 && (rest.starts_with("\"") || rest.starts_with("'")) && rest.ends_with("\"") || rest.len() >= 2 && rest.ends_with("'") {
+            mut_title = rest[1..rest.len() - 1].clone()
+            if mut_title.len() > 0 {
+                let lastc = mut_title[mut_title.len() - 1..mut_title.len()].clone()
+                let q = rest[0..1].clone()
+                if lastc == q { mut_title = mut_title[0..mut_title.len() - 1].clone() }
+            }
+        }
+    }
+    let safe = t19_md_safe_url(mut_url.clone())
+    if image {
+        let alt = t19_md_inline_em(txt.clone())
+        let s = "<img"
+        if safe.len() > 0 { s.push(" src=\"${safe}\"") }
+        s.push(" alt=\"${alt}\"")
+        if mut_title.len() > 0 { s.push(" title=\"${t19_md_attr_esc(mut_title.clone())}\"") }
+        s.push(">")
+        return s
+    }
+    let inner = t19_md_inline_em(txt.clone())
+    let s = "<a"
+    if safe.len() > 0 { s.push(" href=\"${safe}\"") }
+    if mut_title.len() > 0 { s.push(" title=\"${t19_md_attr_esc(mut_title.clone())}\"") }
+    s.push(" rel=\"noopener noreferrer\">")
+    s.push(inner)
+    s.push("</a>")
+    s
+}
+
+fn t19_md_checkbox_wrap(tag: str, inner: str) -> str {
+    // caller checks inner starts with [x]/[ ] etc
+    let state = inner[1..2].clone()
+    let checked = state == "x" || state == "X"
+    let cls = if checked { "rendered-checkbox-line rendered-checkbox-line--checked" } else { "rendered-checkbox-line" }
+    let rest = vsuite.trim(inner[3..inner.len()].clone())
+    "<${tag} class=\"${cls}\"><span class=\"rendered-checkbox\" aria-hidden=\"true\"></span><span class=\"rendered-checkbox-label\">${rest}</span></${tag}>"
+}
+
+fn t19_md_starts_cb(inner: str) -> bool {
+    if inner.len() >= 3 && inner.byte(0) == 91 && inner.byte(2) == 93 {
+        let st = inner.byte(1)
+        return st == 32 || st == 120 || st == 88
+    }
+    false
+}
+
+fn t19_md_is_hr(line: str) -> bool {
+    let t = vsuite.trim(line.clone())
+    if t.len() < 3 { return false }
+    let ch = t.byte(0)
+    if ch != 45 && ch != 42 && ch != 95 { return false }
+    for i in 0..t.len() { let c = t.byte(i); if c != ch && c != 32 { return false } }
+    true
+}
+
+fn t19_md_heading_level(line: str) -> i64 {
+    let _ = line
+    let t = vsuite.trim(line.clone())
+    if t.len() == 0 || t.byte(0) != 35 { return 0 }
+    let mut_n: i64 = 0
+    while mut_n < t.len().to_i64() && mut_n < 6 && t.byte(mut_n.to_u64()) == 35 { mut_n += 1 }
+    if mut_n < t.len().to_i64() && t.byte(mut_n.to_u64()) != 32 { return 0 }
+    mut_n
+}
+
+fn t19_md_is_ul(line: str) -> bool {
+    let t = line.clone()
+    if t.len() >= 2 && (t.byte(0) == 45 || t.byte(0) == 42 || t.byte(0) == 43) && t.byte(1) == 32 { return true }
+    false
+}
+
+fn t19_md_ol_num(line: str) -> i64 {
+    let t = line.clone()
+    let mut_i: u64 = 0
+    while mut_i < t.len() && t.byte(mut_i) >= 48 && t.byte(mut_i) <= 57 { mut_i += 1 }
+    if mut_i > 0 && mut_i + 1 < t.len() && t.byte(mut_i) == 46 && t.byte(mut_i + 1) == 32 {
+        let n: i64 = t19_parse_i(t[0..mut_i].clone(), 0)
+        return n
+    }
+    0
+}
+
+fn t19_md_split_cells(line: str) -> Vec<str> {
+    let t = vsuite.trim(line.clone())
+    let mut_a = t.clone()
+    if mut_a.starts_with("|") { mut_a = mut_a[1..mut_a.len()].clone() }
+    if mut_a.ends_with("|") { mut_a = mut_a[0..mut_a.len() - 1].clone() }
+    let out: Vec<str> = []
+    for part in mut_a.split("|") { out.push(vsuite.trim(part.clone())) }
+    out
+}
+
+fn t19_md_is_table_sep(line: str) -> bool {
+    let cells = t19_md_split_cells(line)
+    if cells.len() == 0 { return false }
+    let mut_dash = false
+    let mut_ok = true
+    for c in cells {
+        let t = vsuite.trim(c.clone())
+        if t.len() == 0 { return false }
+        for i in 0..t.len() {
+            let ch = t.byte(i)
+            if ch == 45 { mut_dash = true }
+            else if ch != 58 && ch != 32 { mut_ok = false }
+        }
+    }
+    mut_ok && mut_dash
+}
+
+fn t19_md_has_pipe(line: str) -> bool {
+    for i in 0..line.len() { if line.byte(i) == 124 { return true } }
+    false
+}
+
+fn t19_md_blocks(text: str) -> str {
+    let lines: Vec<str> = []
+    for part in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") { lines.push(part.clone()) }
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i].clone()
+        let trim = vsuite.trim(line.clone())
+        if trim.len() == 0 { i += 1; continue }
+        // fenced code
+        if trim.starts_with("```") {
+            let lang = vsuite.trim(trim[3..trim.len()].clone())
+            let content: Vec<str> = []
+            i += 1
+            while i < n && !vsuite.trim(lines[i].clone()).starts_with("```") {
+                content.push(lines[i].clone())
+                i += 1
+            }
+            if i < n { i += 1 }
+            let code = t19_md_esc_text(std.text.join(content, "\n"))
+            if lang.len() > 0 && t19_md_class_ok("code".clone(), "language-${lang}".clone()) {
+                out.push("<pre><code class=\"language-${lang}\">${code}\n</code></pre>")
+            } else {
+                out.push("<pre><code>${code}\n</code></pre>")
+            }
+            continue
+        }
+        // ATX heading
+        let hl = t19_md_heading_level(line.clone())
+        if hl > 0 {
+            let start = hl.to_u64() + 1
+            let inner = t19_md_inline(vsuite.trim(line[start..line.len()].clone()))
+            out.push("<h${hl}>${inner}</h${hl}>")
+            i += 1
+            continue
+        }
+        // hr
+        if t19_md_is_hr(line.clone()) {
+            out.push("<hr>".clone())
+            i += 1
+            continue
+        }
+        // blockquote
+        if trim.starts_with(">") {
+            let inner_lines: Vec<str> = []
+            while i < n && vsuite.trim(lines[i].clone()).starts_with(">") {
+                let l = vsuite.trim(lines[i].clone())
+                let rest = if l.len() > 1 { l[1..l.len()].clone() } else { "".clone() }
+                let rest2 = if rest.starts_with(" ") { rest[1..rest.len()].clone() } else { rest }
+                inner_lines.push(rest2)
+                i += 1
+            }
+            let inner_txt = std.text.join(inner_lines, "\n")
+            out.push("<blockquote>\n${t19_md_blocks(inner_txt)}\n</blockquote>")
+            continue
+        }
+        // unordered list
+        if t19_md_is_ul(line.clone()) {
+            let items: Vec<str> = []
+            while i < n && t19_md_is_ul(lines[i].clone()) {
+                let l = lines[i].clone()
+                let narr = t19_md_inline(l[2..l.len()].clone())
+                if t19_md_starts_cb(narr.clone()) { items.push(t19_md_checkbox_wrap("li".clone(), narr)) } else { items.push("<li>${narr}</li>") }
+                i += 1
+            }
+            out.push("<ul>\n${std.text.join(items, "\n")}\n</ul>")
+            continue
+        }
+        // ordered list
+        if t19_md_ol_num(line.clone()) > 0 {
+            let start_n = t19_md_ol_num(line.clone())
+            let items: Vec<str> = []
+            while i < n && t19_md_ol_num(lines[i].clone()) > 0 {
+                let l = lines[i].clone()
+                let mut_k: u64 = 0
+                while mut_k < l.len() && l.byte(mut_k) >= 48 && l.byte(mut_k) <= 57 { mut_k += 1 }
+                let body = l[mut_k + 2..l.len()].clone()
+                let narr = t19_md_inline(body)
+                if t19_md_starts_cb(narr.clone()) { items.push(t19_md_checkbox_wrap("li".clone(), narr)) } else { items.push("<li>${narr}</li>") }
+                i += 1
+            }
+            let tag = if start_n != 1 { "<ol start=\"${start_n}\">" } else { "<ol>" }
+            out.push("${tag}\n${std.text.join(items, "\n")}\n</ol>")
+            continue
+        }
+        // table
+        if i + 1 < n && t19_md_has_pipe(line.clone()) && t19_md_is_table_sep(lines[i + 1].clone()) {
+            let hdr = t19_md_split_cells(line.clone())
+            let sep = t19_md_split_cells(lines[i + 1].clone())
+            let aligns: Vec<str> = []
+            for j in 0..hdr.len() {
+                let s = if j < sep.len() { sep[j].clone() } else { "---".clone() }
+                let l = s.starts_with(":")
+                let r = s.ends_with(":")
+                if l && r { aligns.push("center".clone()) }
+                else if l { aligns.push("left".clone()) }
+                else if r { aligns.push("right".clone()) }
+                else { aligns.push("".clone()) }
+            }
+            i += 2
+            let rows: Vec<Vec<str>> = []
+            while i < n && t19_md_has_pipe(lines[i].clone()) && vsuite.trim(lines[i].clone()).len() > 0 {
+                rows.push(t19_md_split_cells(lines[i].clone()))
+                i += 1
+            }
+            let s = "<table>\n<thead>\n<tr>\n"
+            for j in 0..hdr.len() {
+                let a = aligns[j].clone()
+                if a.len() > 0 { s.push("<th align=\"${a}\">${t19_md_inline(hdr[j].clone())}</th>\n") }
+                else { s.push("<th>${t19_md_inline(hdr[j].clone())}</th>\n") }
+            }
+            s.push("</tr>\n</thead>\n<tbody>\n")
+            for row in rows {
+                s.push("<tr>\n")
+                for j in 0..hdr.len() {
+                    let cell = if j < row.len() { row[j].clone() } else { "".clone() }
+                    let a = aligns[j].clone()
+                    if a.len() > 0 { s.push("<td align=\"${a}\">${t19_md_inline(cell)}</td>\n") }
+                    else { s.push("<td>${t19_md_inline(cell)}</td>\n") }
+                }
+                s.push("</tr>\n")
+            }
+            s.push("</tbody>\n</table>")
+            out.push(s)
+            continue
+        }
+        // paragraph: gather until blank or block start
+        let para: Vec<str> = []
+        while i < n {
+            let l = lines[i].clone()
+            let t = vsuite.trim(l.clone())
+            if t.len() == 0 { break }
+            if para.len() > 0 {
+                if t.starts_with("```") || t19_md_heading_level(l.clone()) > 0 || t19_md_is_hr(l.clone()) || t19_md_is_ul(l.clone()) || t19_md_ol_num(l.clone()) > 0 || t.starts_with(">") { break }
+                if i + 1 < n && t19_md_has_pipe(l.clone()) && t19_md_is_table_sep(lines[i + 1].clone()) { break }
+            }
+            para.push(l.clone())
+            i += 1
+        }
+        // inline each line, honoring trailing two spaces as <br>
+        let rendered: Vec<str> = []
+        let mut_j: i64 = 0
+        let para_n = para.len().to_i64()
+        for pl in para {
+            let mut_txt = pl.clone()
+            let mut_br = false
+            if mut_txt.ends_with("  ") { mut_br = true; mut_txt = mut_txt[0..mut_txt.len() - 2].clone() }
+            let mut_in = t19_md_inline(mut_txt)
+            if mut_br && mut_j + 1 < para_n { mut_in = "${mut_in}<br>\n".clone() }
+            rendered.push(mut_in.clone())
+            mut_j += 1
+        }
+        let inner = std.text.join(rendered, "\n")
+        if t19_md_starts_cb(inner.clone()) {
+            out.push(t19_md_checkbox_wrap("p".clone(), inner))
+        } else {
+            out.push("<p>${inner}</p>")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn t19_md_render(text: str) -> str {
+    if text.len() == 0 { return "".clone() }
+    t19_md_blocks(text)
+}
