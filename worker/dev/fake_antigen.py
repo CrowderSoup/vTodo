@@ -28,6 +28,12 @@ def int_to_b64u(n: int) -> str:
 
 
 class FakeAntigen:
+    def sign_payload(self, payload: dict) -> str:
+        header = {"alg": "RS256", "kid": self.kid, "typ": "JWT"}
+        signing_input = b64u(json.dumps(header, separators=(",", ":")).encode()) + "." + b64u(json.dumps(payload, separators=(",", ":")).encode())
+        sig = self.private_key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
+        return signing_input + "." + b64u(sig)
+
     def __init__(self, fixed_epoch: int, client_id: str = "vtodo-test-client", client_secret: str = "vtodo-test-secret"):
         self.fixed_epoch = fixed_epoch
         self.client_id = client_id
@@ -121,16 +127,12 @@ class FakeAntigen:
                     return
                 outer.codes.pop(code, None)
                 ident = rec["identity"]
-                now = outer.fixed_epoch
-                header = {"alg": "RS256", "kid": outer.kid, "typ": "JWT"}
                 payload = {
-                    "iss": outer.issuer, "aud": outer.client_id, "iat": now, "exp": now + 600,
+                    "iss": outer.issuer, "aud": outer.client_id, "iat": outer.fixed_epoch, "exp": outer.fixed_epoch + 600,
                     "nonce": rec["nonce"],
                 }
                 payload.update(ident)
-                signing_input = b64u(json.dumps(header, separators=(",", ":")).encode()) + "." + b64u(json.dumps(payload, separators=(",", ":")).encode())
-                sig = outer.private_key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
-                id_token = signing_input + "." + b64u(sig)
+                id_token = outer.sign_payload(payload)
                 access = secrets.token_urlsafe(32)
                 info = dict(ident)
                 info["sub"] = info.get("sub", "")

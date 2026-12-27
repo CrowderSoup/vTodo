@@ -275,6 +275,17 @@ def main():
                 "sub": "sub-unverified", "email": "unverified@example.test", "email_verified": False,
                 "name": "Unverified Person"}, expect_ok=False, expect_message="Your account's email isn't verified.")
 
+            # Android Antigen endpoint must require and check a nonce.
+            import datetime as _dt
+            now_iso = _dt.datetime.fromtimestamp(FIXED_SEC, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            android_token = fake.sign_payload({
+                "iss": issuer, "aud": "vtodo-test-client", "iat": FIXED_SEC, "exp": FIXED_SEC + 600,
+                "sub": "sub-member-1", "email": "member@example.test", "email_verified": True, "name": "Member",
+            })
+            ar = base.fetch(pair.servers.worker_port, "/api/v1/auth/antigen/", method="POST",
+                headers={"content-type": "application/json", "x-vtodo-now-iso": now_iso},
+                body=json.dumps({"id_token": android_token, "device_name": "No nonce"}))
+            ok(ar["status"] == 401, f"android sign-in without nonce refused (status={ar['status']})")
             c.compare_all_tables("after all T05 admission scenarios", expected_links, session_count)
             log("")
             log(f"T05 admission scenarios: {CHECKS} checks, {len(FAILS)} failures; expected links={len(expected_links)}, worker sessions added={session_count}")
