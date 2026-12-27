@@ -369,22 +369,46 @@ def main():
             else:
                 log("ok   admin mapping-apply idempotent")
 
-            # add field-like tags to one task, run tags_to_fields dry then apply+remove-tags.
-            base.worker_post(f"http://127.0.0.1:{pair.servers.worker_port}", "test-loader-secret", "/_load/test/migration", {
-                "migrations": json.dumps([{"version": 990201, "name": "t21_tags", "statements": ["UPDATE tasks_task SET tags='[\"priority-critical\",\"size-m\"]' WHERE id=101"]}])
+            # add field-like tags to task 101 in BOTH stores, then compare Django's
+            # management command with the protected Worker admin command (fields, tags,
+            # updated_at AND exact activity rows + ids).
+            r_sql = base.run(["docker", "exec", pair.pg_name, "psql", "-U", "postgres", "-d", "vtodo", "-v", "ON_ERROR_STOP=1", "-c",
+                              "UPDATE tasks_task SET tags = '[\"priority-critical\",\"size-m\"]'::jsonb WHERE id = 101"])
+            if r_sql.returncode:
+                raise RuntimeError(r_sql.stderr)
+            ms, mv = base.worker_post(f"http://127.0.0.1:{pair.servers.worker_port}", "test-loader-secret", "/_load/test/migration", {
+                "migrations": json.dumps([{"version": 990201, "name": "t21_tags", "statements": ["DELETE FROM auth_account_links", "UPDATE tasks_task SET tags='[\"priority-critical\",\"size-m\"]' WHERE id=101"]}])
             })
+            if ms != 200:
+                raise RuntimeError(f"worker tags seed migration failed: {ms} {mv}")
             dry = admin_json("/_load/admin/tags-to-fields", {"workspace": 14, "apply": False, "remove_tags": False, "now": "2026-11-01T07:45:00Z"})
             if dry.get("ok") is not True or dry.get("changed_tasks") != 1:
                 FAILS.append(f"admin tags-to-fields dry: {dry}")
                 log("FAIL admin tags-to-fields dry")
             else:
                 log("ok   admin tags-to-fields dry run")
+            # Django management command in a frozen-clock subprocess
+            dj_script = """
+import os, datetime, django
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'pages_settings')
+django.setup()
+from django.utils import timezone
+FIXED = datetime.datetime.fromtimestamp(int(os.environ['FIXED_NOW_MS']) / 1000, datetime.timezone.utc)
+timezone.now = lambda: FIXED
+from django.core.management import call_command
+call_command('tags_to_fields', workspace=14, apply=True, remove_tags=True, verbosity=0)
+"""
+            r_cmd = base.run([base.VENV_PY, "-c", dj_script], cwd=base.APP, env=pair.db_env)
+            if r_cmd.returncode:
+                FAILS.append(f"django tags_to_fields command failed: {r_cmd.stderr[-500:]}")
+                log("FAIL django tags_to_fields command")
             applied = admin_json("/_load/admin/tags-to-fields", {"workspace": 14, "apply": True, "remove_tags": True, "now": "2026-11-01T07:45:00Z"})
             if applied.get("ok") is not True or applied.get("changed_tasks") != 1:
                 FAILS.append(f"admin tags-to-fields apply: {applied}")
                 log("FAIL admin tags-to-fields apply")
             else:
                 log("ok   admin tags-to-fields apply + remove tags")
+            c.compare_tables("after tags_to_fields (activity rows + ids)")
 
             jobs = admin_json("/_load/admin/runjobs", {"action": "purge", "nowMs": base.FIXED_MS})
             if jobs.get("ok") is not True or "jobs" not in jobs:

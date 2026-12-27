@@ -470,6 +470,13 @@ def normalize_row(table, row):
                 row[k] = json.loads(v)
             except Exception:
                 pass
+    if table == "tasks_task" and isinstance(row.get("field_values"), dict):
+        fv = {}
+        for k, v in row["field_values"].items():
+            # New select fields/options use random 8-hex ids per side; compare presence,
+            # while the option labels are compared in activity new_value and field chips.
+            fv[k] = "<optid>" if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8}", v) else v
+        row["field_values"] = fv
     return row
 
 

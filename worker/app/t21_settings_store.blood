@@ -884,15 +884,16 @@ pub fn t21_tags_to_fields(o: artery.Durable, args_json: str) -> str needs { arte
         o.sql("SELECT id, workspace_id, name, options FROM tasks_taskfield WHERE kind = 'select' ORDER BY workspace_id, id", [])?
     }
     let tasks = if ws_filter > 0 {
-        o.sql("SELECT id, workspace_id, tags, field_values FROM tasks_task WHERE workspace_id = ? AND tags IS NOT NULL AND tags <> '[]' ORDER BY workspace_id, id", [t00_value(ws_filter)])?
+        o.sql("SELECT id, workspace_id, user_id, tags, field_values FROM tasks_task WHERE workspace_id = ? AND tags IS NOT NULL AND tags <> '[]' ORDER BY workspace_id, id", [t00_value(ws_filter)])?
     } else {
-        o.sql("SELECT id, workspace_id, tags, field_values FROM tasks_task WHERE tags IS NOT NULL AND tags <> '[]' ORDER BY workspace_id, id", [])?
+        o.sql("SELECT id, workspace_id, user_id, tags, field_values FROM tasks_task WHERE tags IS NOT NULL AND tags <> '[]' ORDER BY workspace_id, id", [])?
     }
     let mut_changed: i64 = 0
     let lines: Vec<str> = []
     for t in tasks {
         let tid = t.int("id")
         let tws = t.int("workspace_id")
+        let tuser: Option<i64> = if t.is_null("user_id") { .None } else { .Some(t.int("user_id")) }
         let tags_val = t00_parse(t.text("tags")) ?? std.json.Value.Null
         let .List { items: tag_items } = tags_val else { continue }
         let mut_fv = t.text("field_values")
@@ -922,7 +923,7 @@ pub fn t21_tags_to_fields(o: artery.Durable, args_json: str) -> str needs { arte
                     let mut_hit = key == tag_l
                     if prefix == "priority" && key == "priority-low" && tag_l == "priority-polish" { mut_hit = true }
                     if prefix == "priority" && key == "priority-critical" && tag_l == "priority-high" { mut_hit = true }
-                    if mut_hit && mut_best_field == 0 {
+                    if mut_hit {
                         mut_best_field = fr.int("id")
                         mut_best_opt = oid
                         mut_best_fname = fname.clone()
@@ -954,18 +955,37 @@ pub fn t21_tags_to_fields(o: artery.Durable, args_json: str) -> str needs { arte
                 let key = "f${fid}"
                 mut_fv = t09_json_obj_set(mut_fv, key, t00_jstr(oid))
             }
+            let _ = o.exec("UPDATE tasks_task SET field_values = ?, updated_at = ? WHERE id = ?", [t00_textv(mut_fv.clone()), t00_textv(now.clone()), t00_value(tid)])?
+            let actor_v: artery.Value = artery.Value.Null
+            let user_v: artery.Value = match tuser { .Some(uid) => t00_value(uid), .None => artery.Value.Null }
+            for (fid, _oid, _fname, label) in chosen.clone() {
+                let new_disp = if std.text.char_count(label.clone()) > 255 { "${t09_head_chars(label.clone(), 254)}…" } else { label.clone() }
+                let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+                    t00_value(tid), t00_textv("system"), t00_textv("updated"), t00_textv("field:${fid}"),
+                    t00_textv(""), t00_textv(new_disp), t00_textv(now.clone()), actor_v.clone(), t00_value(tid), t00_value(tws), user_v.clone(),
+                ])?
+            }
             if remove_tags {
+                let old_labels: Vec<str> = []
                 let remaining: Vec<str> = []
+                let remaining_labels: Vec<str> = []
                 for ti in 0..tag_items.len() {
                     let tag = match tag_items[ti].clone() { .Str { value } => value, _ => continue }
+                    old_labels.push(tag.clone())
                     let mut_used = false
                     for u in used.clone() { if u == tag { mut_used = true } }
-                    if !mut_used { remaining.push(t00_jstr(tag)) }
+                    if !mut_used { remaining.push(t00_jstr(tag.clone())); remaining_labels.push(tag) }
                 }
                 let new_tags = t00_jarr(remaining)
-                let _ = o.exec("UPDATE tasks_task SET field_values = ?, tags = ?, updated_at = ? WHERE id = ?", [t00_textv(mut_fv.clone()), t00_textv(new_tags), t00_textv(now.clone()), t00_value(tid)])?
-            } else {
-                let _ = o.exec("UPDATE tasks_task SET field_values = ?, updated_at = ? WHERE id = ?", [t00_textv(mut_fv.clone()), t00_textv(now.clone()), t00_value(tid)])?
+                let _ = o.exec("UPDATE tasks_task SET tags = ?, updated_at = ? WHERE id = ?", [t00_textv(new_tags), t00_textv(now.clone()), t00_value(tid)])?
+                let old_joined = std.text.join(old_labels, ", ")
+                let new_joined = std.text.join(remaining_labels, ", ")
+                let old_disp = if std.text.char_count(old_joined.clone()) > 255 { "${t09_head_chars(old_joined.clone(), 254)}…" } else { old_joined }
+                let new_disp = if std.text.char_count(new_joined.clone()) > 255 { "${t09_head_chars(new_joined.clone(), 254)}…" } else { new_joined }
+                let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+                    t00_value(tid), t00_textv("system"), t00_textv("updated"), t00_textv("tags"),
+                    t00_textv(old_disp), t00_textv(new_disp), t00_textv(now.clone()), actor_v.clone(), t00_value(tid), t00_value(tws), user_v,
+                ])?
             }
         }
     }
