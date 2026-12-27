@@ -372,7 +372,6 @@ function allow(groupName, label, reason, reasonRef) {
 	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
 }
 const notBuilt = [
-	"GET/POST /api/v1/tasks/<id>/comments/ and DELETE /api/v1/comments/<id>/ (T16)",
 	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
 	"GET/POST /api/v1/workspaces/, /projects/, /statuses/, /fields/, /assignees/ catalogs (T15)",
 	"GET /api/v1/ and /api/v1/ (DRF root), format suffixes .json/.api, /api/schema/, /api/docs/, /api/redoc/ (T15)",
@@ -1042,6 +1041,167 @@ async function runImport() {
 	// half-valid: valid prefix then broken calendar -> nothing imported
 	await postJson("half valid no end", { ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:broken\r\nSUMMARY:Broken" });
 	await listViewerPersonal("viewer list unchanged after half valid");
+}
+
+async function runComments() {
+	const g = group("comments");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const viewer = makeAuth("viewer", "api");
+	const shared = { "x-workspace-id": "14" };
+	// read seeded comment on task 100
+	const readCases = [
+		["seeded owner", owner, shared, "/api/v1/tasks/100/comments/"],
+		["seeded member", member, shared, "/api/v1/tasks/100/comments/"],
+		["seeded viewer", viewer, shared, "/api/v1/tasks/100/comments/"],
+		["seeded agent", makeAuth("owner-agent", "api"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded owner session", makeAuth("owner", "session"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded member session", makeAuth("member", "session"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded owner oauth", makeAuth("owner", "oauth"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded device oauth", makeAuth("owner", "oauth_device"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded owner device token", makeAuth("owner", "device"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded outsider", makeAuth("outsider", "api"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded no auth", undefined, shared, "/api/v1/tasks/100/comments/"],
+		["seeded expired oauth", makeAuth("owner", "oauth_expired"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded wrong scope", makeAuth("owner", "oauth_wrong_scope"), shared, "/api/v1/tasks/100/comments/"],
+		["seeded bad workspace", owner, { "x-workspace-id": "abc" }, "/api/v1/tasks/100/comments/"],
+		["seeded missing workspace", owner, { "x-workspace-id": "9999" }, "/api/v1/tasks/100/comments/"],
+		["seeded personal", owner, {}, "/api/v1/tasks/100/comments/"],
+		["empty comments", owner, shared, "/api/v1/tasks/101/comments/"],
+		["missing task", owner, shared, "/api/v1/tasks/999999/comments/"],
+		["non numeric task", owner, shared, "/api/v1/tasks/abc/comments/"],
+	];
+	for (const [label, auth, headers, path] of readCases) await compare(g, label, { path, auth, headers });
+	for (const m of ["PUT", "PATCH", "DELETE"]) {
+		await compare(g, `comments ${m}`, { method: m, path: "/api/v1/tasks/100/comments/", auth: owner, headers: shared });
+	}
+	// dedicated task in shared workspace
+	const made = await compare(g, "make task", { method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared, body: { title: "Comment task" } });
+	const tid = made.d?.json?.id ?? made.w?.json?.id;
+	const cpath = `/api/v1/tasks/${tid}/comments/`;
+	const post = (label, spec) => compare(g, label, {
+		method: "POST", path: spec.path ?? cpath,
+		auth: "auth" in spec ? spec.auth : owner, headers: spec.headers ?? shared,
+		...(spec.body !== undefined ? { body: spec.body } : {}),
+		...(spec.form !== undefined ? { form: spec.form } : {}),
+		...(spec.multipart !== undefined ? { multipart: spec.multipart } : {}),
+		...(spec.raw !== undefined ? { body: spec.raw } : {}),
+		...(spec.ctype ? { headers: { ...(spec.headers ?? shared), "content-type": spec.ctype } } : {}),
+	});
+	const readTask = async (label) => {
+		await compare(g, `${label} list`, { path: cpath, auth: owner, headers: shared });
+		await compare(g, `${label} activity`, { path: `/api/v1/tasks/${tid}/activity/`, auth: owner, headers: shared });
+	};
+	await post("create owner", { body: { body: "Hello comment" } });
+	await readTask("after owner create");
+	await post("create member", { auth: member, body: { body: "Member says 👋 café" } });
+	await readTask("after member create");
+	// auth and roles for create
+	for (const [label, auth, headers] of [
+		["viewer create", viewer, shared],
+		["viewer session create", makeAuth("viewer", "session"), shared],
+		["outsider create", makeAuth("outsider", "api"), shared],
+		["no auth create", undefined, shared],
+		["expired create", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope create", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["agent create", makeAuth("owner-agent", "api"), shared],
+		["owner session create", makeAuth("owner", "session"), shared],
+		["owner oauth create", makeAuth("owner", "oauth"), shared],
+		["device oauth create", makeAuth("owner", "oauth_device"), shared],
+		["owner device create", makeAuth("owner", "device"), shared],
+	]) {
+		await post(`create ${label}`, { auth, headers, body: { body: `Role ${label}` } });
+	}
+	// bad bodies and wrong types
+	for (const [label, body] of [
+		["missing body", {}],
+		["empty body", { body: "" }],
+		["blank body", { body: "   \n\t " }],
+		["null body", { body: null }],
+		["number zero", { body: 0 }],
+		["number one", { body: 1 }],
+		["float body", { body: 1.5 }],
+		["bool false", { body: false }],
+		["bool true", { body: true }],
+		["empty list", { body: [] }],
+		["list body", { body: ["x"] }],
+		["empty object", { body: {} }],
+		["object body", { body: { a: 1 } }],
+		["author ignored", { body: "Author test", author: 2 }],
+		["task ignored", { body: "Task test", task: 999 }],
+		["extra ignored", { body: "Extra test", whatever: 1 }],
+		["padded body", { body: "  padded comment  " }],
+		["newlines", { body: "line1\r\nline2\nline3" }],
+		["long unicode", { body: "é🚀" + " x".repeat(2000) }],
+	]) await post(`body ${label}`, { body });
+	await readTask("after body tests");
+	// form and multipart bodies
+	await compare(g, "form body", { method: "POST", path: cpath, auth: owner, headers: shared, form: { body: "Form comment" } });
+	await post("multipart body field", { multipart: { fields: { body: "Multipart field comment" }, files: [] } });
+	await post("multipart file attachments off", { multipart: { fields: { body: "with file" }, files: [{ name: "files", filename: "a.txt", contentType: "text/plain", data: "hi" }] } });
+	await post("multipart file no body", { multipart: { fields: {}, files: [{ name: "files", filename: "a.txt", contentType: "text/plain", data: "hi" }] } });
+	await post("multipart other file ignored", { multipart: { fields: { body: "other file" }, files: [{ name: "other", filename: "a.txt", contentType: "text/plain", data: "hi" }] } });
+	for (const [label, body] of [
+		["file_ids empty list", { body: "f1", file_ids: [] }],
+		["file_ids empty strings", { body: "f2", file_ids: ["", " , "] }],
+		["file_ids one", { body: "f3", file_ids: ["abc"] }],
+		["file_ids string", { body: "f4", file_ids: "a,b" }],
+		["file_ids comma string", { body: "f5", file_ids: "a,b" }],
+		["file_ids many", { body: "f6", file_ids: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] }],
+		["file_ids only no body", { file_ids: ["abc"] }],
+		["file_ids null", { body: "f7", file_ids: null }],
+		["file_ids blank string", { body: "f8", file_ids: " , " }],
+	]) await post(`body ${label}`, { body });
+	await compare(g, "form file_ids", { method: "POST", path: cpath, auth: owner, headers: shared, form: { body: "ff", file_ids: "a,b" } });
+	await compare(g, "form file_ids empty", { method: "POST", path: cpath, auth: owner, headers: shared, form: { body: "ff2", file_ids: "" } });
+	await readTask("after form body tests");
+	await compare(g, "comments root GET", { path: "/api/v1/comments/", auth: owner, headers: shared });
+	await compare(g, "comments root DELETE", { method: "DELETE", path: "/api/v1/comments/", auth: owner, headers: shared });
+	// detail comment methods and errors
+	const commentList = await compare(g, "comment list before deletes", { path: cpath, auth: owner, headers: shared });
+	const comments = commentList.d?.json ?? [];
+	for (const m of ["GET", "POST", "PUT", "PATCH"]) {
+		if (comments[0]) await compare(g, `comment detail ${m}`, { method: m, path: `/api/v1/comments/${comments[0].id}/`, auth: owner, headers: shared });
+	}
+	for (const [label, auth, headers, id] of [
+		["owner delete member comment", owner, shared, comments.find((c) => c.author === 2)?.id],
+		["member delete owner comment forbidden", member, shared, comments.find((c) => c.author === 1)?.id],
+		["viewer delete forbidden", viewer, shared, comments[0]?.id],
+		["viewer session delete forbidden", makeAuth("viewer", "session"), shared, comments[0]?.id],
+		["outsider delete", makeAuth("outsider", "api"), shared, comments[0]?.id],
+		["no auth delete", undefined, shared, comments[0]?.id],
+		["expired delete", makeAuth("owner", "oauth_expired"), shared, comments[0]?.id],
+		["wrong scope delete", makeAuth("owner", "oauth_wrong_scope"), shared, comments[0]?.id],
+		["missing comment", owner, shared, 999999],
+		["non numeric comment", owner, shared, "abc"],
+		["zero comment", owner, shared, 0],
+		["wrong workspace comment", owner, { "x-workspace-id": "10" }, comments[0]?.id],
+	]) {
+		if (id === undefined) continue;
+		await compare(g, label, { method: "DELETE", path: `/api/v1/comments/${id}/`, auth, headers });
+	}
+	await readTask("after delete tests");
+	// member deletes own comment; agent deletes own; agent cannot delete parent's
+	const ownMember = await post("member own for delete", { auth: member, body: { body: "delete me member" } });
+	const ownAgent = await post("agent own for delete", { auth: makeAuth("owner-agent", "api"), body: { body: "delete me agent" } });
+	const list2 = await compare(g, "comment list before own deletes", { path: cpath, auth: owner, headers: shared });
+	const all2 = list2.d?.json ?? [];
+	const cMember = all2.find((c) => c.body === "delete me member");
+	const cAgent = all2.find((c) => c.body === "delete me agent");
+	const cParent = all2.find((c) => c.body === "Hello comment");
+	if (cMember) await compare(g, "member deletes own", { method: "DELETE", path: `/api/v1/comments/${cMember.id}/`, auth: member, headers: shared });
+	if (cAgent) await compare(g, "agent deletes own", { method: "DELETE", path: `/api/v1/comments/${cAgent.id}/`, auth: makeAuth("owner-agent", "api"), headers: shared });
+	if (cParent) await compare(g, "agent cannot delete parent", { method: "DELETE", path: `/api/v1/comments/${cParent.id}/`, auth: makeAuth("owner-agent", "api"), headers: shared });
+	// owner session deletes; device/oauth sources
+	const cSess = await post("session comment for delete", { auth: makeAuth("owner", "session"), body: { body: "delete me session" } });
+	const list3 = await compare(g, "comment list before session delete", { path: cpath, auth: owner, headers: shared });
+	const cSessRow = (list3.d?.json ?? []).find((c) => c.body === "delete me session");
+	if (cSessRow) await compare(g, "owner session deletes own", { method: "DELETE", path: `/api/v1/comments/${cSessRow.id}/`, auth: makeAuth("owner", "session"), headers: shared });
+	const cOauth = await post("oauth comment for delete", { auth: makeAuth("owner", "oauth"), body: { body: "delete me oauth" } });
+	const list4 = await compare(g, "comment list before oauth delete", { path: cpath, auth: owner, headers: shared });
+	const cOauthRow = (list4.d?.json ?? []).find((c) => c.body === "delete me oauth");
+	if (cOauthRow) await compare(g, "owner oauth deletes own", { method: "DELETE", path: `/api/v1/comments/${cOauthRow.id}/`, auth: makeAuth("owner", "oauth"), headers: shared });
+	await readTask("final comments activity");
 }
 
 async function runCreate() {
@@ -2739,6 +2899,7 @@ async function main() {
 	if (want("reorder")) await runReorder();
 	if (want("export")) await runExport();
 	if (want("import")) await runImport();
+	if (want("comments")) await runComments();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
