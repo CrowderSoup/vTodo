@@ -355,7 +355,6 @@ function allow(groupName, label, reason, reasonRef) {
 	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
 }
 const notBuilt = [
-	"POST /api/v1/tasks/reorder/ (T16)",
 	"GET /api/v1/tasks/export/ and POST /api/v1/tasks/import/ (T13/T16)",
 	"GET/POST /api/v1/tasks/<id>/comments/ and DELETE /api/v1/comments/<id>/ (T16)",
 	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
@@ -627,6 +626,75 @@ async function runFilters() {
 		const id = special.d.json.id;
 		await compare(g, "cleanup unicode task", { method: "DELETE", path: `${base}${id}/`, auth: owner, headers: shared });
 	}
+}
+
+async function runReorder() {
+	const g = group("reorder");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const path = "/api/v1/tasks/reorder/";
+	const post = (label, body, extra = {}) => compare(g, label, {
+		method: "POST", path, auth: "auth" in extra ? extra.auth : owner,
+		headers: extra.headers ?? shared, body,
+	});
+	const list = (label) => compare(g, label, { path: "/api/v1/tasks/", auth: owner, headers: shared });
+	allow("reorder", "non-int element*", "reorder validates list[int] and returns 400 instead of DB error/no-op", "port/BUGS.md #12");
+	// wrong types / missing body before changing anything
+	await post("missing body", undefined);
+	await post("empty object", {});
+	await post("order null", { order: null });
+	await post("order string", { order: "100,101" });
+	await post("order number", { order: 100 });
+	await post("order object", { order: { "100": 0 } });
+	await post("order empty list", { order: [] });
+	await post("order wrong field", { ids: [100, 101] });
+	await compare(g, "reorder GET", { path, auth: owner, headers: shared });
+	await compare(g, "reorder PUT", { method: "PUT", path, auth: owner, headers: shared, body: { order: [100] } });
+	// auth and workspace matrix
+	for (const [label, auth, headers] of [
+		["viewer api", makeAuth("viewer", "api"), shared],
+		["viewer session", makeAuth("viewer", "session"), shared],
+		["member api", makeAuth("member", "api"), shared],
+		["member session", makeAuth("member", "session"), shared],
+		["agent api", makeAuth("owner-agent", "api"), shared],
+		["owner session", makeAuth("owner", "session"), shared],
+		["owner oauth", makeAuth("owner", "oauth"), shared],
+		["owner device oauth", makeAuth("owner", "oauth_device"), shared],
+		["outsider api", makeAuth("outsider", "api"), shared],
+		["outsider session", makeAuth("outsider", "session"), shared],
+		["no auth", undefined, shared],
+		["expired oauth", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["bad workspace", owner, { "x-workspace-id": "abc" }],
+		["missing workspace", owner, { "x-workspace-id": "9999" }],
+		["other workspace", owner, { "x-workspace-id": "10" }],
+	]) {
+		await post(`auth ${label}`, { order: [100] }, { auth, headers });
+	}
+	// valid reorder: subset, duplicates, invisible tasks and cross-workspace ids ignored
+	await post("reorder subset", { order: [103, 100, 102, 108, 999999] });
+	await list("list after subset");
+	await compare(g, "task 100 after reorder", { path: "/api/v1/tasks/100/", auth: owner, headers: shared });
+	await compare(g, "task 103 after reorder", { path: "/api/v1/tasks/103/", auth: owner, headers: shared });
+	await post("reorder duplicate", { order: [101, 100, 101] });
+	await list("list after duplicate");
+	await post("reorder restore", { order: [100, 101, 102, 103, 104, 105, 106, 107] });
+	await list("list after restore");
+	// acentos/emoji unaffected: reorder still 204
+	await post("non-int element unicode string", { order: ["Café 🚀"] });
+	await post("non-int element numeric strings", { order: ["100", "103"] });
+	await list("list after numeric strings");
+	await post("restore after numeric strings", { order: [100, 101, 102, 103, 104, 105, 106, 107] });
+	await list("list final");
+	// non-integer elements (BUGS #12: port validates 400)
+	for (const [label, order] of [
+		["non-int element abc", [100, "abc"]],
+		["non-int element float", [100.5, 101]],
+		["non-int element bool", [true, false]],
+		["non-int element null", [100, null]],
+		["non-int element object", [100, {}]],
+	]) await post(label, { order });
+	await list("list after invalid elements");
 }
 
 async function runCreate() {
@@ -2321,6 +2389,7 @@ async function main() {
 	const want = (name) => only.length === 0 || only.includes(name);
 	if (want("reading")) await runReading();
 	if (want("filters")) await runFilters();
+	if (want("reorder")) await runReorder();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
