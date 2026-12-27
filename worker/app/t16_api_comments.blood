@@ -82,7 +82,8 @@ pub fn t16_comment_delete(o: artery.Durable, args_json: str) -> str needs { arte
     if role != "owner" && author != actor { return t00_err("comment_forbidden") }
     let task_id = row.int("task_id")
     let task_owner = if row.is_null("task_user_id") { 0 } else { row.int("task_user_id") }
-    t10_activity(o, task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now)?
+    t10_activity(o, task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now.clone())?
+    t14_queue_comment_attachments(o, comment_id, now.clone())?
     let _ = o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
     t00_ok([("deleted", "true")])
 }
@@ -119,7 +120,41 @@ fn t16_list_param_present_str(raw: str) -> bool {
     false
 }
 
-pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64) -> Option<artery.Response> needs { Data, artery.RequestData } fails { artery.BindingError } {
+fn t16_py_item_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Null => "None".clone(),
+        _ => t02_json_encode_value(v, false),
+    }
+}
+
+fn t16_add_ids_from_str(raw: str, mut out: Vec<str>) {
+    for part in raw.split(",") {
+        let t = vsuite.trim(part.clone())
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+}
+
+fn t16_add_ids_from_json(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Null => {},
+        .Str { value } => t16_add_ids_from_str(value, mut out),
+        .List { items } => {
+            for i in 0..items.len() {
+                let s = t16_py_item_str(items[i].clone())
+                t16_add_ids_from_str(s, mut out)
+            }
+        },
+        other => {
+            let s = t16_py_item_str(other)
+            t16_add_ids_from_str(s, mut out)
+        },
+    }
+}
+
+pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, origin: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let obj = Data.named("vTodo")
     let user_id = t00_i64_arg(auth.clone(), "id", 0)
     if method == "GET" || method == "HEAD" {
@@ -142,15 +177,17 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
     let mut_body = ""
     let mut_body_is_str = true
     let mut_body_present = false
+    let mut_files: Vec<T14Part> = []
+    let mut_file_ids: Vec<str> = []
     let mut_attachments = false
     if ct.starts_with("multipart/form-data") {
-        let boundary = t13_ct_param(ct_raw.clone(), "boundary".clone())
-        let body = req.text()
-        let parts = t13_multipart_parts(body, boundary)
-        for p in parts.clone() {
-            if p.is_file && p.name == "files" { mut_attachments = true }
+        let parts = t14_multipart_parts(req.body.clone(), ct_raw.clone())
+        for p in parts {
+            if p.is_file && p.name == "files" { mut_files.push(p.clone()); mut_attachments = true }
             if !p.is_file && p.name == "file_ids" {
-                if t16_list_param_present_str(p.text.clone()) { mut_attachments = true }
+                let before = mut_file_ids.len()
+                t16_add_ids_from_str(p.text.clone(), mut mut_file_ids)
+                if mut_file_ids.len() > before { mut_attachments = true }
             }
             if !p.is_file && p.name == "body" {
                 mut_body = p.text.clone()
@@ -175,7 +212,9 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
                 .Object { keys, values } => { if keys.len() == 0 { mut_body = ""; mut_body_present = true } else { mut_body_is_str = false; mut_body_present = true } },
             }
             let fv = t00_at(doc, "file_ids")
-            if t16_list_param_present(fv) { mut_attachments = true }
+            let before = mut_file_ids.len()
+            t16_add_ids_from_json(fv, mut mut_file_ids)
+            if mut_file_ids.len() > before { mut_attachments = true }
         } else {
             // Django raises AttributeError on request.data.get for a non-dict
             return .Some(artery.Response.html(500, artery.SafeHtml.trusted("<!doctype html><html><body><h1>Server Error (500)</h1></body></html>")))
@@ -185,7 +224,9 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         for p in parts {
             if p.name == "body" { mut_body = p.text.clone(); mut_body_present = true }
             if p.name == "file_ids" {
-                if t16_list_param_present_str(p.text.clone()) { mut_attachments = true }
+                let before = mut_file_ids.len()
+                t16_add_ids_from_str(p.text.clone(), mut mut_file_ids)
+                if mut_file_ids.len() > before { mut_attachments = true }
             }
         }
     } else {
@@ -193,19 +234,23 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         return .Some(t10_api_json(415, t00_jobj([("detail", t00_jstr("Unsupported media type \"${mt}\" in request."))])))
     }
     if mut_attachments {
-        return .Some(t10_api_detail(400, "Attachments aren't available on this server."))
+        if !t14_enabled() { return .Some(t10_api_detail(400, "Attachments aren't available on this server.")) }
+    }
+    if mut_files.len().to_i64() + mut_file_ids.len().to_i64() > 10 {
+        return .Some(t10_api_json(400, t00_jobj([("files", t00_jarr([t00_jstr("Up to 10 files per comment.")]))])))
     }
     if !mut_body_is_str {
         return .Some(artery.Response.html(500, artery.SafeHtml.trusted("<!doctype html><html><body><h1>Server Error (500)</h1></body></html>")))
     }
     let trimmed = vsuite.trim(mut_body.clone())
-    if trimmed.len() == 0 {
+    if trimmed.len() == 0 && !mut_attachments {
         return .Some(t10_api_json(400, t00_jobj([("body", t00_jarr([t00_jstr("Write something or attach a file.")]))])))
     }
-    let source = t10_source_of(req.clone(), auth)
+    let source = t10_source_of(req.clone(), auth.clone())
+    let now = t04_now_iso(req.clone())
     let args = t00_jobj([
         ("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(active_ws)), ("task_id", t00_jnum(task_id)),
-        ("body", t00_jstr(trimmed)), ("source", t00_jstr(source)), ("now", t00_jstr(t04_now_iso(req))),
+        ("body", t00_jstr(trimmed.clone())), ("source", t00_jstr(source)), ("now", t00_jstr(now.clone())),
     ])
     let out = Data.t16_comment_create(obj, args)?
     let .Some(v) = t00_parse(out.clone()) else { return .Some(t10_api_detail(400, "Validation failed.")) }
@@ -213,10 +258,47 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         return .Some(t10_map_domain_error(v, "comments"))
     }
     let data = t00_at(v, "data")
-    .Some(t10_api_json(201, t02_json_encode_value(data, false)))
+    if !mut_attachments {
+        return .Some(t10_api_json(201, t02_json_encode_value(data, false)))
+    }
+    let comment_id = t00_i64_arg(data.clone(), "id", 0)
+    // Attach multipart files in order, then direct-upload file_ids.
+    for fpart in mut_files {
+        let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload".clone() }
+        let (ok, res) = t14_upload_bytes(req.clone(), auth.clone(), ws_hdr, task_id, fname, fpart.content_type.clone(), fpart.data.clone(), comment_id, origin.clone())?
+        if !ok {
+            if trimmed.len() == 0 {
+                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+            }
+            return .Some(res)
+        }
+    }
+    for raw_id in mut_file_ids {
+        let canonical = match t14_uuid_canon(raw_id) { .Some(c) => c, .None => {
+            if trimmed.len() == 0 {
+                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+            }
+            return .Some(t10_api_detail(404, "That upload wasn't found."))
+        } }
+        let (ok, res) = t14_do_finish(req.clone(), auth.clone(), ws_hdr, task_id, canonical, comment_id, origin.clone())?
+        if !ok {
+            if trimmed.len() == 0 {
+                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+            }
+            return .Some(res)
+        }
+    }
+    let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+    let base = t02_json_encode_value(data, false)
+    let marker = ",\"attachments\":[]}"
+    let replaced: str = if base.ends_with(marker.clone()) { "${base[0..base.len() - marker.len()]},\"attachments\":${atts}}" } else { base }
+    .Some(t10_api_json(201, replaced))
 }
 
-pub fn t16_handle_comment_delete(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk_txt: str) -> Option<artery.Response> needs { Data, artery.RequestData } fails { artery.BindingError } {
+pub fn t16_handle_comment_delete(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk_txt: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     if method != "DELETE" { return .Some(t10_method_not_allowed(method.clone())) }
     let obj = Data.named("vTodo")
     let t = pk_txt.trim()
@@ -237,5 +319,6 @@ pub fn t16_handle_comment_delete(req: artery.Request, auth: std.json.Value, ws_h
     let out = Data.t16_comment_delete(obj, args)?
     let (ok, v) = t10_result_ok(out)
     if !ok { return .Some(t10_map_domain_error(v, "comment_delete")) }
+    let _ = t14_process_outbox()?
     .Some(t10_api_no_content())
 }

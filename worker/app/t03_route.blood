@@ -89,6 +89,30 @@ fn t03_sec(mut res: artery.Response, url: str) needs { artery.Vars } {
     t19_security_headers(mut res, origin, true)
 }
 
+fn t03_mcp_cors(res: artery.Response) -> artery.Response {
+    let out = res.clone()
+    out.headers.set("access-control-allow-origin", "*")
+    out.headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+    out.headers.set("access-control-allow-headers", "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+    out.headers.set("access-control-expose-headers", "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version")
+    out
+}
+
+fn t03_mcp_preflight() -> artery.Response {
+    let h = artery.Headers.new()
+    h.set("content-length", "0")
+    let res = artery.Response { status: 200, headers: h, body: std.bytes.Bytes.new() }
+    t03_mcp_cors(res)
+}
+
+fn t03_is_mcp_path(path: str) -> bool {
+    path == "/mcp" || path == "/mcp/" || path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn t03_is_mcp_meta(path: str) -> bool {
+    path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
 fn t03_json(body: str) -> artery.Response {
     let res = artery.Response.text(200, body)
     res.headers.set("content-type", "application/json")
@@ -206,26 +230,53 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
 
     // The old MCP hostname only serves a small program surface; all else is a plain 404.
     if host == old_mcp_host {
+        if method == "OPTIONS" && t03_is_mcp_path(path.clone()) {
+            let mut_r = t03_mcp_preflight()
+            t03_sec(mut mut_r, url)
+            return mut_r
+        }
         if path == "/up" || path == "/up/" {
             let r = t03_plain(200, "OK")
             t03_sec(mut r, url)
             return r
         }
-        if path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") {
-            if method == "GET" {
-                let r = t03_json(t03_meta_resource(path.clone(), t03_old_main(), host.clone()))
-                r.headers.set("access-control-allow-origin", "*")
-                t03_sec(mut r, url)
-                return r
+        if path == "/mcp" || path == "/mcp/" {
+            let ep = t17_mcp_endpoint(req.clone(), method.clone(), t03_old_mcp(), path.clone())?; let mut_r = t03_mcp_cors(ep)
+            t03_sec(mut mut_r, url)
+            return mut_r
+        }
+        if t03_is_mcp_meta(path.clone()) {
+            if method == "GET" || method == "HEAD" {
+                let body = if method == "HEAD" { "".clone() } else { t03_meta_resource(path.clone(), t03_old_main(), host.clone()) }
+                let r = t03_json(body)
+                r.headers.set("cache-control", "public, max-age=3600")
+                let mut_r = t03_mcp_cors(r)
+                t03_sec(mut mut_r, url)
+                return mut_r
             }
-            let r = t03_plain(405, "Method Not Allowed\n")
-            r.headers.set("allow", "GET")
-            t03_sec(mut r, url)
-            return r
+            let r = artery.Response.text(405, "Method Not Allowed")
+            r.headers.set("content-type", "text/plain; charset=utf-8")
+            r.headers.set("allow", "HEAD, OPTIONS, GET")
+            let mut_r = t03_mcp_cors(r)
+            t03_sec(mut mut_r, url)
+            return mut_r
         }
         let r = t03_plain(404, "Not Found\n")
         t03_sec(mut r, url)
         return r
+    }
+
+    // MCP path on the new main host (and local dev host).
+    if host != old_main_host && (path == "/mcp" || path == "/mcp/") {
+        if method == "OPTIONS" {
+            let mut_r = t03_mcp_preflight()
+            t03_sec(mut mut_r, url)
+            return mut_r
+        }
+        let mcp_origin = if dev_host { t03_new_main() } else { origin.clone() }
+        let ep = t17_mcp_endpoint(req.clone(), method.clone(), mcp_origin, path.clone())?; let mut_r = t03_mcp_cors(ep)
+        t03_sec(mut mut_r, url)
+        return mut_r
     }
 
     // Removed allauth/web sign-in and Django admin routes are 404 at both addresses.
@@ -301,14 +352,22 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
     }
     let pr_paths = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") || path == "/o/.well-known/oauth-protected-resource" || path.starts_with("/o/.well-known/oauth-protected-resource/")
     if pr_paths {
+        if method == "OPTIONS" && t03_is_mcp_meta(path.clone()) {
+            let mut_r = t03_mcp_preflight()
+            t03_sec(mut mut_r, url)
+            return mut_r
+        }
         if method != "GET" {
-            let r = t03_plain(405, "Method Not Allowed\n")
-            r.headers.set("allow", "GET")
+            let r = artery.Response.text(405, "Method Not Allowed")
+            r.headers.set("content-type", "text/plain; charset=utf-8")
+            r.headers.set("allow", if t03_is_mcp_meta(path.clone()) { "HEAD, OPTIONS, GET".clone() } else { "OPTIONS, GET, HEAD" })
+            if t03_is_mcp_meta(path.clone()) { let mut_r = t03_mcp_cors(r); t03_sec(mut mut_r, url); return mut_r }
             t03_sec(mut r, url)
             return r
         }
         let r = t03_json(t03_meta_resource(path.clone(), origin.clone(), host.clone()))
         r.headers.set("access-control-allow-origin", "*")
+        if t03_is_mcp_meta(path.clone()) { r.headers.set("cache-control", "public, max-age=3600"); let mut_r = t03_mcp_cors(r); t03_sec(mut mut_r, url); return mut_r }
         t03_sec(mut r, url)
         return r
     }

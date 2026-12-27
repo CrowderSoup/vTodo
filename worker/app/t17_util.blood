@@ -1,0 +1,175 @@
+/// T17: Python-compatible repr/pretty JSON and small helpers for MCP.
+namespace vtodo
+
+pub fn t17_py_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType".clone(),
+        .Bool { .. } => "bool".clone(),
+        .Number { value } => if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { "float".clone() } else { "int".clone() },
+        .Str { .. } => "str".clone(),
+        .List { .. } => "list".clone(),
+        .Object { .. } => "dict".clone(),
+    }
+}
+
+fn t17_nibble(n: u64) -> u32 {
+    if n < 10 { (48 + n).to_u32() } else { (87 + n).to_u32() }
+}
+
+pub fn t17_repr_str(s: str) -> str {
+    let has_single = false
+    let has_double = false
+    for c in s.chars() {
+        if c == '\'' { has_single = true }
+        if c == '"' { has_double = true }
+    }
+    let quote = if has_single && !has_double { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32 || c == 127 {
+            let v = c.to_u64()
+            out.push("\\x")
+            out.push_scalar(t17_nibble((v >> 4) & 15))
+            out.push_scalar(t17_nibble(v & 15))
+        }
+        else if quote == "'" && c == '\'' { out.push("\\'") }
+        else if quote == "\"" && c == '"' { out.push("\\\"") }
+        else { out.push_scalar(c) }
+    }
+    out.push(quote)
+    out
+}
+
+pub fn t17_trunc_repr(s: str) -> str {
+    let n = s.len()
+    if n <= 50 { return s.clone() }
+    let a0: u64 = 25
+    let a = if std.text.is_char_boundary(s.clone(), a0) { a0 } else {
+        let mut_x = a0
+        while mut_x > 0 && !std.text.is_char_boundary(s.clone(), mut_x) { mut_x -= 1 }
+        mut_x
+    }
+    let b0 = n - 24
+    let b = if std.text.is_char_boundary(s.clone(), b0) { b0 } else {
+        let mut_x = b0
+        while mut_x < n && !std.text.is_char_boundary(s.clone(), mut_x) { mut_x += 1 }
+        mut_x
+    }
+    "${s[0..a]}...${s[b..n]}"
+}
+
+pub fn t17_py_repr_full(v: std.json.Value) -> str {
+    match v {
+        .Null => "None".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => t17_repr_str(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(t17_py_repr_full(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                out.push(t17_repr_str(keys[i].clone()))
+                out.push(": ")
+                out.push(t17_py_repr_full(values[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+pub fn t17_py_repr(v: std.json.Value) -> str { t17_trunc_repr(t17_py_repr_full(v)) }
+
+fn t17_indent(mut out: str, n: i64) {
+    let mut_i: i64 = 0
+    while mut_i < n { out.push("  "); mut_i += 1 }
+}
+
+/// Python json.dumps(v, indent=2, ensure_ascii=True) preserving key order.
+pub fn t17_py_dumps_indent(v: std.json.Value, level: i64) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => t02_json_quote(value, true),
+        .List { items } => {
+            if items.len() == 0 { return "[]".clone() }
+            let out: str = "[\n"
+            for i in 0..items.len() {
+                t17_indent(mut out, level + 1)
+                out.push(t17_py_dumps_indent(items[i].clone(), level + 1))
+                if i + 1 < items.len() { out.push(",\n") } else { out.push("\n") }
+            }
+            t17_indent(mut out, level)
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 { return "{}".clone() }
+            let out: str = "{\n"
+            for i in 0..keys.len() {
+                t17_indent(mut out, level + 1)
+                out.push(t02_json_quote(keys[i].clone(), true))
+                out.push(": ")
+                out.push(t17_py_dumps_indent(values[i].clone(), level + 1))
+                if i + 1 < keys.len() { out.push(",\n") } else { out.push("\n") }
+            }
+            t17_indent(mut out, level)
+            out.push("}")
+            out
+        },
+    }
+}
+
+pub fn t17_py_pretty(compact: str) -> str {
+    let .Some(v) = t00_parse(compact) else { return compact.clone() }
+    t17_py_dumps_indent(v, 0)
+}
+
+pub fn t17_is_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+fn t17_q_hex(n: u64) -> str {
+    let d = "0123456789ABCDEF"
+    let hi = (n >> 4) & 15
+    let lo = n & 15
+    "%${d[hi..hi + 1]}${d[lo..lo + 1]}"
+}
+
+/// application/x-www-form-urlencoded encoding as requests/urllib does.
+pub fn t17_quote_plus(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let un = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+        if un { out.push(s[i..i + 1].clone()) }
+        else if c == 32 { out.push("+") }
+        else { out.push(t17_q_hex(c.to_u64())) }
+    }
+    out
+}
+
+pub fn t17_qs(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for p in pairs { parts.push("${t17_quote_plus(p.0)}=${t17_quote_plus(p.1)}") }
+    std.text.join(parts, "&")
+}

@@ -56,6 +56,8 @@ def main():
         (3, "viewer", "Viewer", "UTC", "human", None),
         (4, "outsider", "Outsider", "UTC", "human", None),
         (5, "owner-agent", "Owner Agent", "America/Denver", "agent", 1),
+        (6, "tzplus", "TZ Plus", "Pacific/Kiritimati", "human", None),
+        (7, "tzminus", "TZ Minus", "Pacific/Pago_Pago", "human", None),
     ]
     # Raw inserts: a normal User post_save creates a personal workspace, board,
     # statuses and fields with auto ids, which would collide with the fixed ids below.
@@ -82,6 +84,8 @@ def main():
         (12, "Personal", "personal", 3, utc(2024, 1, 1)),
         (13, "Personal", "personal", 4, utc(2024, 1, 1)),
         (14, "Team", "shared", None, utc(2024, 1, 2, 3, 4, 5, 654321)),
+        (15, "Personal", "personal", 6, utc(2024, 1, 1)),
+        (16, "Personal", "personal", 7, utc(2024, 1, 1)),
     ]
     for wid, name, kind, owner, created in ws_rows:
         Workspace.objects.create(id=wid, name=name, kind=kind, owner_id=owner)
@@ -92,6 +96,7 @@ def main():
     memberships = [
         (1, 10, 1, "owner"), (2, 11, 2, "owner"), (3, 12, 3, "owner"), (4, 13, 4, "owner"),
         (5, 14, 1, "owner"), (6, 14, 2, "member"), (7, 14, 3, "viewer"),
+        (8, 15, 6, "owner"), (9, 16, 7, "owner"),
     ]
     for mid, wid, uid, role in memberships:
         Membership.objects.create(id=mid, workspace_id=wid, user_id=uid, role=role)
@@ -391,6 +396,12 @@ def main():
               resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
     mk_access(708, "oauth-agent-active", 600, 5, utc(2030, 1, 1),
               resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
+    mk_access(710, "oauth-tzplus-active", 600, 6, utc(2030, 1, 1),
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
+    mk_access(711, "oauth-tzminus-active", 600, 7, utc(2030, 1, 1),
+              resource=["https://todo.crowder.cloud/mcp"], created=utc(2025, 1, 1))
+    mk_access(712, "oauth-owner-old", 600, 1, utc(2030, 1, 1),
+              resource=["https://mcp.vtodo.crowdersoup.com/mcp"], created=utc(2025, 1, 1))
 
     family = "11111111-2222-3333-4444-555555555555"
     rt = RefreshToken.objects.create(
@@ -461,6 +472,11 @@ def main():
         seed["users"]["viewer"]["oauth"] = "oauth-viewer-active"
         seed["users"]["outsider"]["oauth"] = "oauth-outsider-active"
         seed["users"]["owner-agent"]["oauth"] = "oauth-agent-active"
+        seed["mcp_extra"] = {
+            "tzplus": "oauth-tzplus-active",
+            "tzminus": "oauth-tzminus-active",
+            "owner_old": "oauth-owner-old",
+        }
 
     # ── Sequences: advance every serial id sequence past seeded ids ──────────
     with connection.cursor() as cur:
