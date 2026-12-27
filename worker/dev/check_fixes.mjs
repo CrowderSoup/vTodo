@@ -31,7 +31,7 @@ const dom = async (mf, op, args, h = {}) => (await req(mf, "http://localhost/_te
 	} finally { await mf.dispose(); }
 }
 
-const { mf } = await start({ env: { SECRET_KEY: "test-secret-key" } });
+const { mf } = await start({ autoOpen: false, env: { SECRET_KEY: "test-secret-key" } });
 const base = "http://localhost";
 try {
 	// fix 8: loader sequences: missing and lower than MAX are refused.
@@ -51,6 +51,7 @@ try {
 	const exp2 = { ...emptyExpected, waitlist_waitlistentry: 1 };
 	fin = (await req(mf, `${base}/_load/finish`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ run: "seq-test", expected: JSON.stringify(exp2), sequences: JSON.stringify(seqs) }) })).json;
 	ok(fin.ok === false && String(fin.error).includes("sequence lower than max id"), `low sequence refused: ${JSON.stringify(fin)}`);
+	await req(mf, `${base}/_load/open`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ test_open: true }) });
 
 	// Setup four people and shared workspace.
 	const h1 = await dom(mf, "t08_create_human", { id: 1, username: "u1", display_name: "Owner", timezone: "UTC", now: "2026-01-01T00:00:00Z" });

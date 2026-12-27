@@ -311,7 +311,6 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
     let solo_rows = o.sql("SELECT count(*) AS n FROM workspaces_membership WHERE workspace_id = ?", [t00_value(mut_ws)])?; mut_queries += 1
     let solo = solo_rows.len() > 0 && solo_rows[0].int("n") == 1
 
-    let mut_rows = o.sql("SELECT id, user_id, workspace_id, project_id, title, notes, status, previous_status, \"order\", due_date, due_time, duration_minutes, tags, field_values, field_reasons, ical_uid, is_archived, assignee_id, claimed_by_id, claim_expires_at, recurrence_days, recurrence_from, created_at, updated_at, completed_at FROM tasks_task WHERE workspace_id = ? ORDER BY \"order\", created_at, id", [t00_value(mut_ws)])?; mut_queries += 1
 
     // project filter
     let proj_raw = (t12_q_get(pairs.clone(), "project") ?? "").trim()
@@ -368,6 +367,35 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
             ff.push(T12FieldFilter { key: "f${f.id}", want: wv, missing: false })
         }
     }
+
+    let mut_sql = "SELECT t.id, t.user_id, t.workspace_id, t.project_id, t.title, t.notes, t.status, t.previous_status, t.\"order\", t.due_date, t.due_time, t.duration_minutes, t.tags, t.field_values, t.field_reasons, t.ical_uid, t.is_archived, t.assignee_id, t.claimed_by_id, t.claim_expires_at, t.recurrence_days, t.recurrence_from, t.created_at, t.updated_at, t.completed_at FROM tasks_task t WHERE t.workspace_id = ?"
+    let sql_params: Vec<artery.Value> = [t00_value(mut_ws)]
+    if proj_mode == "inbox" { mut_sql.push(" AND t.project_id IS NULL") }
+    else if proj_mode == "id" { mut_sql.push(" AND t.project_id = ?"); sql_params.push(t00_value(proj_id)) }
+    if ass_mode == "me" { mut_sql.push(" AND t.assignee_id = ?"); sql_params.push(t00_value(viewer)) }
+    else if ass_mode == "none" { mut_sql.push(" AND t.assignee_id IS NULL") }
+    else if ass_mode == "id" { mut_sql.push(" AND t.assignee_id = ?"); sql_params.push(t00_value(ass_id)) }
+    if claimable_on {
+        mut_sql.push(" AND (t.claimed_by_id IS NULL OR t.claimed_by_id = 0 OR t.claim_expires_at IS NULL OR t.claim_expires_at = '' OR CAST(COALESCE(strftime('%s', t.claim_expires_at), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER))")
+        sql_params.push(t00_textv(now.clone()))
+    }
+    if open_on {
+        mut_sql.push(" AND t.is_archived = 0 AND t.completed_at IS NULL AND t.status NOT IN (SELECT s.slug FROM tasks_taskstatus s WHERE s.workspace_id = ? AND s.is_done = 1)")
+        sql_params.push(t00_value(mut_ws))
+    }
+    if status_filter.len() > 0 { mut_sql.push(" AND t.status = ?"); sql_params.push(t00_textv(status_filter.clone())) }
+    if sql_params.len().to_i64() + tags.len().to_i64() + exclude_tags.len().to_i64() <= 90 {
+        for tag in tags.clone() {
+            mut_sql.push(" AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END) je WHERE CAST(je.value AS TEXT) = ?)")
+            sql_params.push(t00_textv(tag))
+        }
+        for tag in exclude_tags.clone() {
+            mut_sql.push(" AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.tags) THEN t.tags ELSE '[]' END) je WHERE CAST(je.value AS TEXT) = ?)")
+            sql_params.push(t00_textv(tag))
+        }
+    }
+    mut_sql.push(" ORDER BY t.\"order\", t.created_at, t.id")
+    let mut_rows = o.sql(mut_sql, sql_params)?; mut_queries += 1
 
     let kept: Vec<artery.Row> = []
     for row in mut_rows {
