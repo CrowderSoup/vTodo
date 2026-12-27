@@ -678,24 +678,42 @@ pub fn t06_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         return .Some(r)
     }
     if path == "/o/revoke_token/" || path == "/o/revoke" {
-        if method != "POST" { return .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false)) }
+        if method != "POST" { return .Some(t06_empty_405("POST, OPTIONS")) }
+        let qs = artery.Request.query_string(req.clone())
+        if qs.len() > 0 { return .Some(t06_result_error(400, "invalid_request", "URL query parameters are not allowed", true)) }
         let form = req.text()
         let tok = t06_field(form.clone(), "token")
-        if tok.len() == 0 {
-            let r = t06_result_error(400, "invalid_request", "Missing token parameter.", false)
-            r.headers.set("cache-control", "no-store")
-            r.headers.set("pragma", "no-cache")
-            return .Some(r)
+        if tok.len() == 0 { return .Some(t06_result_error(400, "invalid_request", "Missing token parameter.", true)) }
+        let (bid, bsec) = t06_basic(req.clone())
+        let mut_cid = bid
+        let mut_sec = bsec
+        if mut_cid.len() == 0 {
+            mut_cid = t06_field(form.clone(), "client_id")
+            mut_sec = t06_field(form.clone(), "client_secret")
         }
         let args = t00_jobj([
             ("token", t00_jstr(tok)),
+            ("client_id", t00_jstr(mut_cid)),
+            ("client_secret", t00_jstr(mut_sec)),
+            ("token_type_hint", t00_jstr(t06_field(form, "token_type_hint"))),
             ("now", t00_jstr(t04_now_iso(req.clone()))),
             ("now_epoch", t00_jnum(t04_now_i64(req))),
         ])
-        let _ = Data.t06_revoke(Data.named("vTodo"), args)?
+        let out = Data.t06_revoke(Data.named("vTodo"), args)?
+        let v = t06_parse(out.clone())
+        if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+            let st_i = t00_i64_arg(v.clone(), "status", 400)
+            let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+            let err = t00_str_arg(v.clone(), "error", "invalid_request")
+            let desc = t00_str_arg(v, "error_description", "")
+            let r = t06_result_error(st_i, err.clone(), desc, true)
+            if st == 401 && err == "invalid_client" {
+                r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+            }
+            return .Some(r)
+        }
         let r = artery.Response.text(200, "")
-        r.headers.set("cache-control", "no-store")
-        r.headers.set("pragma", "no-cache")
+        r.headers.set("content-type", "text/html; charset=utf-8")
         return .Some(r)
     }
     if path == "/o/introspect/" || path == "/o/introspect" {

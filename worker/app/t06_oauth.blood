@@ -663,28 +663,72 @@ pub fn t06_introspect(o: artery.Durable, args_json: str) -> str needs { artery.S
     t00_jobj([("ok", "true"), ("status", t00_jnum(200)), ("body", t00_jobj(pairs))])
 }
 
+fn t06_revoke_refresh_rows(o: artery.Durable, rows: Vec<artery.Row>, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let already = !r.is_null("revoked") && r.text("revoked").len() > 0
+        if already { continue }
+        if !r.is_null("access_token_id") {
+            let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(r.int("access_token_id"))])?
+        }
+        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = ?, access_token_id = NULL WHERE id = ?", [t00_textv(now.clone()), t00_value(r.int("id"))])?
+    }
+}
+
+fn t06_revoke_access_rows(o: artery.Durable, rows: Vec<artery.Row>, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    for i in 0..rows.len() {
+        let a = rows[i].clone()
+        let aid = a.int("id")
+        let bound = o.sql("SELECT id FROM oauth2_provider_refreshtoken WHERE access_token_id = ? LIMIT 1", [t00_value(aid)])?
+        if bound.len() > 0 {
+            let rid = bound[0].int("id")
+            let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(aid)])?
+            let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = COALESCE(revoked, ?), access_token_id = NULL WHERE id = ?", [t00_textv(now.clone()), t00_value(rid)])?
+        } else {
+            let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(aid)])?
+        }
+    }
+}
+
 pub fn t06_revoke(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
+    let cid = t00_str_arg(args.clone(), "client_id", "")
+    let csec = t00_str_arg(args.clone(), "client_secret", "")
+    let hint_raw = t00_str_arg(args.clone(), "token_type_hint", "")
     let now = t00_str_arg(args.clone(), "now", "")
-    if token.len() == 0 { return t00_ok([("revoked", "0")]) }
-    let ar = o.sql("SELECT id, application_id FROM oauth2_provider_accesstoken WHERE token = ? LIMIT 1", [t00_textv(token.clone())])?
-    let rr = o.sql("SELECT id, application_id, token_family, access_token_id FROM oauth2_provider_refreshtoken WHERE token_checksum = ? OR token = ? LIMIT 1", [t00_textv(t06_sha(token.clone())), t00_textv(token.clone())])?
-    if rr.len() > 0 {
-        let r = rr[0].clone()
-        if !r.is_null("access_token_id") { let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(r.int("access_token_id"))])? }
-        if r.text("token_family").len() > 0 {
-            let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE source_refresh_token_id IN (SELECT id FROM oauth2_provider_refreshtoken WHERE token_family = ?)", [t00_textv(r.text("token_family"))])?
+    if cid.len() == 0 { return t06_error(401, "invalid_client", "") }
+    let apps = o.sql("SELECT id, client_type, client_secret, hash_client_secret FROM oauth2_provider_application WHERE client_id = ? LIMIT 1", [t00_textv(cid.clone())])?
+    if apps.len() == 0 { return t06_error(401, "invalid_client", "") }
+    let app = apps[0].clone()
+    let stored = app.text("client_secret")
+    let hashed = app.int("hash_client_secret") != 0
+    if app.text("client_type") == "confidential" && csec.len() == 0 { return t06_error(401, "invalid_client", "") }
+    if !t06_secret_ok(stored.clone(), hashed, csec.clone()) { return t06_error(401, "invalid_client", "") }
+    if app.text("client_type") == "confidential" {
+        t06_rehash_if_old(o, app.int("id"), stored, csec, now.clone())?
+    }
+    let app_id = app.int("id")
+    let checksum = t06_sha(token.clone())
+    let hint = if hint_raw == "access_token" || hint_raw == "refresh_token" { hint_raw.clone() } else { "".clone() }
+    if hint == "refresh_token" {
+        let rr = o.sql("SELECT id, access_token_id, revoked FROM oauth2_provider_refreshtoken WHERE application_id = ? AND (token_checksum = ? OR token = ?)", [t00_value(app_id), t00_textv(checksum.clone()), t00_textv(token.clone())])?
+        if rr.len() > 0 {
+            t06_revoke_refresh_rows(o, rr, now.clone())?
+            return t00_ok([])
         }
-        t06_revoke_family(o, r.text("token_family"), now.clone())?
-        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = COALESCE(revoked, ?), access_token_id = NULL WHERE id = ?", [t00_textv(now), t00_value(r.int("id"))])?
+        let ar = o.sql("SELECT id FROM oauth2_provider_accesstoken WHERE application_id = ? AND (token_checksum = ? OR token = ?)", [t00_value(app_id), t00_textv(checksum.clone()), t00_textv(token.clone())])?
+        if ar.len() > 0 { t06_revoke_access_rows(o, ar, now.clone())? }
+        return t00_ok([])
     }
+    let ar = o.sql("SELECT id FROM oauth2_provider_accesstoken WHERE application_id = ? AND (token_checksum = ? OR token = ?)", [t00_value(app_id), t00_textv(checksum.clone()), t00_textv(token.clone())])?
     if ar.len() > 0 {
-        let a = ar[0].clone()
-        let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(a.int("id"))])?
-        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET access_token_id = NULL WHERE access_token_id = ?", [t00_value(a.int("id"))])?
+        t06_revoke_access_rows(o, ar, now.clone())?
+        return t00_ok([])
     }
-    t00_ok([("revoked", "1")])
+    let rr = o.sql("SELECT id, access_token_id, revoked FROM oauth2_provider_refreshtoken WHERE application_id = ? AND (token_checksum = ? OR token = ?)", [t00_value(app_id), t00_textv(checksum.clone()), t00_textv(token.clone())])?
+    if rr.len() > 0 { t06_revoke_refresh_rows(o, rr, now)? }
+    t00_ok([])
 }
 
 fn t06_str_arr_json(items: Vec<str>) -> str {

@@ -1698,6 +1698,90 @@ async function runOAuthIntrospect() {
 	await compare(g, "POST query token ignored", { method: "POST", path: "/o/introspect/?token=oauth-owner-active", headers: { authorization: basic }, form: {} }, opts);
 }
 
+async function runOAuthRevoke() {
+	const g = group("oauth revoke");
+	const opts = { norm: normOAuth };
+	const basic = `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}`;
+	const badBasic = `Basic ${Buffer.from("conf-app:wrong-secret").toString("base64")}`;
+	const unknownBasic = `Basic ${Buffer.from("nope:whatever").toString("base64")}`;
+	const sideOf = (o, side) => (side === "django" ? o.d : o.w);
+	const mint = async (label, app = "conf") => {
+		const overrides = app === "public"
+			? { client_id: "public-app", redirect_uri: "https://public.example.test/cb" }
+			: {};
+		const c = await authorizeCode(g, `mint ${label}`, overrides);
+		const redir = app === "public" ? "https://public.example.test/cb" : "https://client.example.test/cb";
+		const res = await compare(g, `issue ${label}`, (side) => ({
+			method: "POST", path: "/o/token/",
+			form: {
+				grant_type: "authorization_code", code: sideOf(c.code, side), redirect_uri: redir,
+				code_verifier: PKCE_VERIFIER, ...(app === "public" ? { client_id: "public-app" } : {}),
+			},
+			...(app === "conf" ? { headers: { authorization: basic } } : {}),
+		}), opts);
+		return {
+			access: { d: res.d.json?.access_token, w: res.w.json?.access_token },
+			refresh: { d: res.d.json?.refresh_token, w: res.w.json?.refresh_token },
+		};
+	};
+	const introspect = (label, tokObj) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/introspect/",
+		form: { token: sideOf(tokObj, side) }, headers: { authorization: basic },
+	}), opts);
+	const revoke = (label, tok, headers, extra = {}) => compare(g, label, (side) => {
+		const form = { ...(extra.form ?? {}) };
+		if (tok !== undefined) form.token = typeof tok === "function" ? tok(side) : (tok && typeof tok === "object" && "d" in tok ? sideOf(tok, side) : tok);
+		return {
+			method: "POST", path: `/o/revoke_token/${extra.path ?? ""}`, form,
+			...(headers ? { headers } : {}),
+		};
+	}, opts);
+	const refreshTry = (label, refObj) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/token/", headers: { authorization: basic },
+		form: { grant_type: "refresh_token", refresh_token: sideOf(refObj, side) },
+	}), opts);
+
+	const A = await mint("A conf");
+	await revoke("missing token", undefined, { authorization: basic });
+	await revoke("missing token no auth", undefined);
+	await revoke("empty token", "", { authorization: basic });
+	await revoke("query params", A.access, { authorization: basic }, { path: "?x=1" });
+	await compare(g, "GET revoke", { path: "/o/revoke_token/" }, opts);
+	await compare(g, "PUT revoke", { method: "PUT", path: "/o/revoke_token/", form: { token: "x" } }, opts);
+	await revoke("bad secret", A.access, { authorization: badBasic });
+	await revoke("unknown client", A.access, { authorization: unknownBasic });
+	await revoke("no auth", A.access);
+	await revoke("conf id only", A.access, {}, { form: { client_id: "conf-app" } });
+	await revoke("public wrong owner", A.access, {}, { form: { client_id: "public-app" } });
+	await introspect("A still active after wrong owner", A.access);
+	await revoke("unknown token", "no-such-token", { authorization: basic });
+	await revoke("A revoke body auth", A.access, {}, { form: { client_id: "conf-app", client_secret: "compare-secret" } });
+	await introspect("A inactive after revoke", A.access);
+	await refreshTry("A refresh after access revoke", A.refresh);
+	await revoke("A revoke again", A.access, { authorization: basic });
+
+	const B = await mint("B conf");
+	await revoke("B revoke with refresh hint fallback", B.access, { authorization: basic }, { form: { token_type_hint: "refresh_token" } });
+	await introspect("B inactive", B.access);
+	await refreshTry("B refresh after access revoke", B.refresh);
+
+	const C = await mint("C conf");
+	await revoke("C revoke refresh with access hint fallback", C.refresh, { authorization: basic }, { form: { token_type_hint: "access_token" } });
+	await introspect("C access inactive after refresh revoke", C.access);
+	await refreshTry("C refresh after refresh revoke", C.refresh);
+
+	const D = await mint("D public", "public");
+	await revoke("D wrong owner conf", D.access, { authorization: basic });
+	await introspect("D still active after wrong owner", D.access);
+	await revoke("D public revoke", D.access, {}, { form: { client_id: "public-app" } });
+	await introspect("D inactive", D.access);
+	await refreshTry("D refresh after public revoke", D.refresh);
+
+	const E = await mint("E conf");
+	await revoke("E bogus hint access", E.access, { authorization: basic }, { form: { token_type_hint: "bogus" } });
+	await introspect("E inactive", E.access);
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1818,6 +1902,7 @@ async function main() {
 	if (want("oauthauth")) await runOAuthAuthorize();
 	if (want("oauthtoken")) await runOAuthToken();
 	if (want("oauthintrospect")) await runOAuthIntrospect();
+	if (want("oauthrevoke")) await runOAuthRevoke();
 }
 
 let failed = false;
