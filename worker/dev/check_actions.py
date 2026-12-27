@@ -494,6 +494,109 @@ def build_request(case, role, meta, *, side):
     return hdr, body
 
 
+
+def run_extra_checks(servers, helper, meta):
+    problems = []
+
+    def reset_both():
+        helper.call({"cmd": "reset"})
+        restore_worker(servers.worker_port)
+
+    def send_worker(role, method, path, form=None, extra_headers=None):
+        case = {"path": path, "role": role, "method": method}
+        if form is not None:
+            case["form"] = form
+        h, b = build_request(case, role, meta, side="port")
+        h["x-vtodo-now"] = str(FIXED_SEC)
+        if extra_headers:
+            h.update(extra_headers)
+        return fetch_raw(servers.worker_port, method, path, h, b)
+
+    def send_django(role, method, path, form=None):
+        case = {"path": path, "role": role, "method": method}
+        if form is not None:
+            case["form"] = form
+        h, b = build_request(case, role, meta, side="django")
+        return fetch_raw(servers.django_port, method, path, h, b)
+
+    def worker_table(name):
+        wd = dump_worker(servers.worker_port)
+        tables = wd.get("tables", {})
+        schema = helper.call({"cmd": "meta"})
+        cols = schema["tables"][name]["columns"]
+        idx = {c: i for i, c in enumerate(cols)}
+        return cols, idx, tables.get(name, [])
+
+    # 1. Two people change the same task at once.
+    reset_both()
+    form_owner = [("title", "Concurrent owner edit"), ("notes", "owner notes"), ("due_date", "2026-11-02"), ("tags", "home, urgent"), ("recurrence_days", ""), ("recurrence_from", "completion")]
+    form_member = [("title", "Concurrent member edit"), ("notes", "member notes"), ("due_date", "2026-11-02"), ("tags", "home, urgent"), ("recurrence_days", ""), ("recurrence_from", "completion")]
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(send_worker, "owner", "POST", "/board/tasks/100/panel/update/", form_owner)
+        f2 = pool.submit(send_worker, "member", "POST", "/board/tasks/100/panel/update/", form_member)
+        r1, r2 = f1.result(), f2.result()
+    if r1["status"] != 200 or r2["status"] != 200:
+        problems.append(f"concurrent edits: statuses {r1['status']}/{r2['status']}")
+    cols, idx, rows = worker_table("tasks_task")
+    vals = [r[idx["title"]] for r in rows if r[idx["id"]] == 100]
+    if vals not in (["Concurrent owner edit"], ["Concurrent member edit"]):
+        problems.append(f"concurrent edits final title {vals}")
+    print("EXTRA concurrent two edits:", "PASS" if not problems else "FAIL", vals)
+
+    # 2. Lost answer retried with the same request id changes nothing the second time.
+    reset_both()
+    cols, idx, rows0 = worker_table("tasks_task")
+    n0 = len(rows0)
+    test_hdr = {"x-loader-token": "test-loader-secret", "x-test-request-id": "extra-receipt-1"}
+    rr1 = send_worker("owner", "POST", "/board/tasks/create/", [("title", "Lost answer task")], test_hdr)
+    cols, idx, rows1 = worker_table("tasks_task")
+    rr2 = send_worker("owner", "POST", "/board/tasks/create/", [("title", "Must not create twice")], test_hdr)
+    cols, idx, rows2 = worker_table("tasks_task")
+    okr = rr1["status"] == 200 and rr2["status"] == 200 and rr1["body"] == rr2["body"] and len(rows1) == n0 + 1 and len(rows2) == n0 + 1
+    titles = [r[idx["title"]] for r in rows2 if r[idx["title"]] in ("Lost answer task", "Must not create twice")]
+    if not okr or titles != ["Lost answer task"]:
+        problems.append(f"receipt retry: statuses {rr1['status']}/{rr2['status']} counts {len(rows1)}/{len(rows2)} titles {titles} same_body={rr1['body']==rr2['body']}")
+    print("EXTRA lost-answer receipt retry:", "PASS" if okr and titles == ["Lost answer task"] else "FAIL", titles)
+
+    # 3. Rights withdrawn between page and click.
+    reset_both()
+    before = send_worker("member", "GET", "/board/tasks/100/panel/")
+    probe = fetch_raw(servers.worker_port, "POST", "/__test/t19/member_viewer", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+    helper.call({"cmd": "sql", "sql": "UPDATE workspaces_membership SET role = 'viewer' WHERE workspace_id = 14 AND user_id = 2"})
+    after = send_worker("member", "POST", "/board/tasks/100/panel/update/", [("title", "Withdrawn role edit"), ("notes", "x"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")])
+    django_after = send_django("member", "POST", "/board/tasks/100/panel/update/", [("title", "Withdrawn role edit"), ("notes", "x"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", ""), ("recurrence_from", "completion")])
+    cols, idx, rows = worker_table("tasks_task")
+    titles = [r[idx["title"]] for r in rows if r[idx["id"]] == 100]
+    okrr = before["status"] == 200 and after["status"] == 403 and django_after["status"] == 403 and titles == ["Plan the week"] and probe["status"] == 200
+    if not okrr:
+        problems.append(f"rights withdrawn: before {before['status']} patch {probe['status']} worker {after['status']} django {django_after['status']} title {titles}")
+    print("EXTRA rights withdrawn between page and click:", "PASS" if okrr else "FAIL", after["status"], django_after["status"])
+
+    # 4. Inactive person gets login redirect only (panel GET and write).
+    reset_both()
+    probe = fetch_raw(servers.worker_port, "POST", "/__test/t19/deactivate_member", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+    helper.call({"cmd": "sql", "sql": "UPDATE users_user SET is_active = false WHERE id = 2"})
+    ig = send_worker("member", "GET", "/board/tasks/100/panel/")
+    ip = send_worker("member", "POST", "/board/tasks/100/comments/", [("body", "inactive write")])
+    ids = [r[idx["id"]] for r in rows]
+    cols2, idx2, rows_t = worker_table("tasks_taskcomment")
+    inactive_ok = probe["status"] == 200 and ig["status"] == 302 and ip["status"] == 302 and len(rows_t) == 1
+    if not inactive_ok:
+        problems.append(f"inactive: probe {probe['status']} get {ig['status']} post {ip['status']} comments {len(rows_t)}")
+    print("EXTRA inactive person login redirect only:", "PASS" if inactive_ok else "FAIL", ig["status"], ip["status"])
+
+    # 5. Storage/object trouble answers 503 with Retry-After (checked at the Worker shell path).
+    js_path = os.path.join(ROOT, "worker.js")
+    src = Path(js_path).read_text()
+    r503 = ('status: 503' in src and '"retry-after": "30"' in src and "Service temporarily unavailable" in src)
+    print("EXTRA 503 Retry-After path present:", "PASS" if r503 else "FAIL")
+    if not r503:
+        problems.append("503 path missing in worker.js")
+    reset_both()
+    return problems
+
+
 CASES = [
     {"name": "board-filter-owner", "path": "/board/filter/", "role": "owner",
      "form": [("board_id", "14"), ("q", "plan")], "hx-request": True, "hx_current_url": "http://127.0.0.1/board/"},
@@ -937,8 +1040,12 @@ _c("lm-bad-board", "/list/move-workspace/", "owner", form=[("board_id", "999"), 
 # ---- /home/ and /login/logout/ ----
 for _r in ("owner", "member", "viewer", "outsider", "agent", None):
     _c(f"home-{_r}", "/home/", _r, method="GET")
-_c("logout-owner", "/login/logout/", "owner", form=[], same_origin=True, allow_t05=True)
-_c("logout-signedout", "/login/logout/", None, form=[], same_origin=True, allow_t05=True)
+_c("logout-owner", "/login/logout/", "owner", form=[])
+_c("logout-csrf", "/login/logout/", "owner", form=[], csrf="no_cookie")
+_c("logout-get-405", "/login/logout/", "owner", method="GET")
+_c("logout-options", "/login/logout/", "owner", method="OPTIONS")
+_c("logout-signedout-csrf", "/login/logout/", None, form=[], csrf="wrong")
+_c("logout-signedout", "/login/logout/", None, form=[])
 
 
 # ---- inactive user (is_active=0) must get only login redirects ----
@@ -955,11 +1062,118 @@ _c("pc-bad-rec-bug12", "/board/tasks/panel/create/", "owner", form=[("title", "B
 _c("pu-bad-rec-bug12", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad rec"), ("notes", "keep"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", "99999"), ("recurrence_from", "completion")], allow_bug=["#12"])
 
 
+UI_JS = r"""
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const pw = await import(pathToFileURL(cfg.playwright).href);
+const chromium = pw.chromium ?? pw.default?.chromium;
+const browser = await chromium.launch({ headless: true, args: ["--disable-gpu", "--font-render-hinting=none", "--force-color-profile=srgb"], ...(cfg.chrome ? { executablePath: cfg.chrome } : {}) });
+async function one(side) {
+  const base = cfg[side + "Base"];
+  const token = cfg[side + "Token"];
+  const ctx = await browser.newContext({
+    viewport: { width: 1366, height: 768 }, colorScheme: "light", reducedMotion: "reduce", locale: "en-US", timezoneId: "UTC",
+    extraHTTPHeaders: { "x-vtodo-now": String(cfg.nowSec) },
+  });
+  await ctx.addCookies([{ name: "sessionid", value: token, url: base }]);
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
+  page.on("console", (m) => { if (m.type() === "error") errors.push("console: " + m.text()); });
+  await page.goto(base + "/board/", { waitUntil: "load", timeout: 60000 });
+  await page.evaluate(() => document.fonts ? document.fonts.ready : null);
+  await page.waitForTimeout(120);
+  // open a task panel from the card title button
+  await page.locator(".task-title-btn[data-opens-panel]").first().click();
+  await page.waitForSelector("#task-panel-content .task-panel-header", { timeout: 15000 });
+  await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+  await page.waitForTimeout(180);
+  await page.screenshot({ path: cfg.out + "/" + side + "-panel.png", animations: "disabled", caret: "hide" });
+  // close it
+  await page.locator("#task-panel-content [data-close-panel]").first().click();
+  await page.waitForTimeout(120);
+  // filter menu
+  await page.locator("[data-filter-trigger]").click();
+  await page.waitForSelector("[data-filter-menu].open", { timeout: 5000 });
+  await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+  await page.waitForTimeout(120);
+  await page.screenshot({ path: cfg.out + "/" + side + "-filter-menu.png", animations: "disabled", caret: "hide" });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  // display menu
+  await page.locator('button[aria-label="Display"]').click();
+  await page.waitForSelector(".display-popover.open", { timeout: 5000 });
+  await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+  await page.waitForTimeout(120);
+  await page.screenshot({ path: cfg.out + "/" + side + "-display-menu.png", animations: "disabled", caret: "hide" });
+  await page.keyboard.press("Escape");
+  await ctx.close();
+  return errors;
+}
+const out = { django: [], worker: [] };
+try {
+  out.django = await one("django");
+  out.worker = await one("worker");
+} finally {
+  await browser.close();
+}
+console.log(JSON.stringify(out));
+process.exit((out.django.length || out.worker.length) ? 2 : 0);
+"""
+
+
+def run_ui_checks(servers, meta):
+    probs = []
+    pw_path = next((p for p in cp.PLAYWRIGHT_CANDIDATES if p and os.path.exists(p)), "")
+    if not pw_path:
+        return ["playwright module not found"]
+    chrome = next((p for p in cp.CHROME_CANDIDATES if p and os.path.exists(p)), "")
+    out_dir = WORK / "ui-shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (WORK / "ui_check.mjs").write_text(UI_JS)
+    cfg = {
+        "playwright": pw_path, "chrome": chrome, "out": str(out_dir), "nowSec": FIXED_SEC,
+        "djangoBase": f"http://127.0.0.1:{servers.django_port}", "djangoToken": meta["sessions"]["owner"]["django"],
+        "workerBase": f"http://127.0.0.1:{servers.worker_port}", "workerToken": meta["sessions"]["owner"]["port"],
+    }
+    cfg_path = WORK / "ui_check.json"
+    cfg_path.write_text(json.dumps(cfg))
+    r = cp.run(["node", str(WORK / "ui_check.mjs"), str(cfg_path)], cwd=ROOT, timeout=180)
+    if r.returncode != 0:
+        probs.append(f"ui browser failed ({r.returncode}): {(r.stdout or '')[-600:]} {(r.stderr or '')[-600:]}")
+    else:
+        try:
+            res = json.loads((r.stdout or "").strip().splitlines()[-1])
+            for side in ("django", "worker"):
+                if res.get(side):
+                    probs.append(f"ui {side} console/page errors: {res[side][:4]}")
+        except Exception as err:
+            probs.append(f"ui parse failed: {err}")
+    for name in ("panel", "filter-menu", "display-menu"):
+        op = out_dir / f"django-{name}.png"
+        wp = out_dir / f"worker-{name}.png"
+        if not op.exists() or not wp.exists():
+            probs.append(f"ui screenshot missing {name}")
+            continue
+        res = cp.compare_png(op, wp)
+        if res.get("error"):
+            probs.append(f"ui {name} screenshot: {res['error']}")
+            print(f"EXTRA UI {name}: FAIL {res['error']}")
+        elif res["pixels"] and res["max_delta"] > 1:
+            probs.append(f"ui {name} pixel diff {res['pixels']} bbox={res['bbox']} max_delta={res['max_delta']}")
+            print(f"EXTRA UI {name}: FAIL pixels={res['pixels']} bbox={res['bbox']} max_delta={res['max_delta']}")
+        else:
+            print(f"EXTRA UI {name}: PASS" + (f" (allowed antialias {res['pixels']}px delta {res['max_delta']})" if res["pixels"] else ""))
+    return probs
+
+
 def main():
     cp.wait_memory(3.0)
     args = sys.argv[1:]
     no_build = "--no-build" in args
     keep = "--keep" in args
+    extra_only = "--extra" in args
     only = []
     for i, a in enumerate(args):
         if a == "--only" and i + 1 < len(args):
@@ -1066,6 +1280,17 @@ def main():
         spec.loader.exec_module(move_export)
         snapshot_worker(servers.worker_port)
         base_django = helper.call({"cmd": "dump"})
+
+        if extra_only:
+            ex_probs = run_extra_checks(servers, helper, meta)
+            if "--ui" in args:
+                ui_probs = run_ui_checks(servers, meta)
+                ex_probs.extend(ui_probs)
+            print("")
+            print(f"extra checks: {len(ex_probs)} failed")
+            for pr in ex_probs:
+                log(f"FAIL {pr}")
+            return 1 if ex_probs else 0
 
         cases = [c for c in CASES if not only or any(o in c["name"] or o in c["path"] for o in only)]
         rows = []

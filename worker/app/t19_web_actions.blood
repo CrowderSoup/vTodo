@@ -265,6 +265,10 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
         let _ = o.exec("UPDATE users_user SET is_active = 0 WHERE id = 2", [])?
         return t00_ok([("deactivated", "true")])
     }
+    if test_action == "__test_member_viewer" {
+        let _ = o.exec("UPDATE workspaces_membership SET role = 'viewer' WHERE workspace_id = 14 AND user_id = 2", [])?
+        return t00_ok([("changed", "true")])
+    }
     let request_id = t00_str_arg(args.clone(), "request_id", "")
     if request_id.len() > 0 {
         let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(request_id.clone())])?
@@ -1732,7 +1736,15 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
     let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
     let now_sec = t04_now_i64(req.clone())
     let now_iso = t04_now_iso(req.clone())
-    let request_id = t00_new_request_id()?
+    let mut_request_id = t00_new_request_id()?
+    if t00_loader_testing() {
+        let want_tok = t00_loader_token()
+        if want_tok.len() > 0 && req.header("x-loader-token") == .Some(want_tok.clone()) {
+            let give = req.header("x-test-request-id") ?? ""
+            if give.len() > 0 { mut_request_id = give }
+        }
+    }
+    let request_id = mut_request_id
     let q = artery.Request.query_string(req.clone())
     let pairs: Vec<(str, str)> = [
         ("token", t00_jstr(token.clone())), ("action", t00_jstr(action.clone())),
@@ -1758,6 +1770,7 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
         let res = artery.Response.text(503, "Service temporarily unavailable\n")
         res.headers.set("content-type", "text/plain; charset=utf-8")
         res.headers.set("retry-after", "30")
+        res.headers.set("cache-control", "no-store")
         res.headers.set("content-length", "30")
         t19_security_headers(mut res, origin.clone(), true)
         return .Some(res)
@@ -2162,6 +2175,31 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
     let actual_method = {
         let m = std.text.ascii_lower_str(req.method.clone())
         if m == "head" { "HEAD".clone() } else if m == "options" { "OPTIONS".clone() } else { method.clone() }
+    }
+    if path == "/login/logout/" {
+        if actual_method == "POST" {
+            let (ok, no_cookie, no_referer) = t19_csrf_check(req.clone(), origin.clone())?
+            if !ok { return .Some(t19_csrf_forbidden(origin.clone(), no_cookie, no_referer)) }
+            let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+            if token.len() > 0 {
+                let _ = Data.t04_logout(Data.named("vTodo"), t00_jobj([("token", t00_jstr(token.clone()))]))?
+            }
+            let res = t19_redirect("/login/".clone(), origin.clone())
+            if token.len() > 0 {
+                let cname = vsuite.session_cookie_name(origin.clone())
+                let secure = if origin.starts_with("https://") { "; Secure" } else { "" }
+                res.headers.add("set-cookie", "${cname}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; SameSite=Lax${secure}")
+            }
+            return .Some(res)
+        }
+        if actual_method == "OPTIONS" {
+            let res = t19_html_response(200, "".clone(), origin.clone(), true)
+            res.headers.set("allow", "POST, OPTIONS")
+            return .Some(res)
+        }
+        let res = t19_html_response(405, "".clone(), origin.clone(), true)
+        res.headers.set("allow", "POST, OPTIONS")
+        return .Some(res)
     }
     let segs = t19_path_segs(path.clone())
     let action = ""
