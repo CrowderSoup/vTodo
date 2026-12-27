@@ -18,7 +18,22 @@ CROWDER = os.path.dirname(APP)
 VENV_PY = os.path.join(APP, ".venv", "bin", "python")
 COMMON_DEV = os.path.join(CROWDER, "vSuite-blood", "common", "dev")
 sys.path.insert(0, COMMON_DEV)
-from compare import norm_cookie, norm_html  # noqa: E402
+from compare import norm_cookie, NormHtml  # noqa: E402
+def norm_html(raw: str):
+    p = NormHtml()
+    try:
+        p.feed(raw)
+    except Exception:
+        return re.sub(r"\s+", " ", raw)
+    out = []
+    for kind, a, attrs, _ in p.out:
+        if kind == "text":
+            out.append(a)
+        elif kind == "<":
+            out.append("<" + a + "".join(f" {k}={v}" for k, v in sorted(attrs, key=lambda kv: (kv[0] or "", "" if kv[1] is None else str(kv[1])))) + ">")
+        elif kind == "</":
+            out.append("</" + a + ">")
+    return " ".join(out)
 
 import base64
 import datetime

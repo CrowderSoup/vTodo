@@ -385,7 +385,7 @@ with connection.cursor() as cur:
         DeviceToken.objects.create(id=did, user_id=uid, name=name, key_hash=sha(f"device-{did}"), last_used_at=last_used)
         DeviceToken.objects.filter(pk=did).update(created_at=created)
 
-    for uid, role in [(1, "owner"), (2, "member"), (4, "outsider")]:
+    for uid, role in [(1, "owner"), (2, "member"), (3, "viewer"), (4, "outsider"), (5, "agent")]:
         key = (f"token-{role}-" + "a" * 40)[:40]
         Token.objects.create(key=key, user_id=uid)
         Token.objects.filter(key=key).update(created=ts(2024, 1, 1, 0, 0, 2, 345678))
