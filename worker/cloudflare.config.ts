@@ -39,6 +39,7 @@ export default defineConfig({
 			LOADER_TOKEN: bindings.secret(),
 			LOADER_TESTING: bindings.text(process.env.LOADER_TESTING || ""),
 			TEST_MODE: bindings.text(process.env.TEST_MODE || "0"),
+			EXPORTS: bindings.r2({ name: process.env.VTODO_FILES_BUCKET || "vtodo-files" }),
 			VJOURNAL_URL: bindings.text(process.env.VJOURNAL_URL || "https://journal.crowder.cloud/"),
 			TIME_ZONE: bindings.text(process.env.TIME_ZONE || "UTC"),
 			ADMIN_EMAILS: bindings.text(process.env.ADMIN_EMAILS || ""),

@@ -211,7 +211,7 @@ async function closedGate(url, env, ctx) {
 		return null;
 	}
 }
-const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state|dump|sequences)$/;
+const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state|dump|sequences|restore)$/;
 export default {
 	async scheduled(event, env, ctx) {
 		const nowMs = Number(event?.scheduledTime ?? Date.now());

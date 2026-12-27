@@ -25,7 +25,7 @@ export function manifest() {
 }
 
 export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false, autoOpen = true } = {}) {
-	const envMap = { TEST_MODE: "1", ...env };
+	const envMap = { EXPORTS: { type: "r2", name: "vtodo-test-files" }, TEST_MODE: "1", ...env };
 	const mf = new Miniflare({
 		...(https ? { https: true } : {}),
 		...(persist ? { resourcePersistencePath: persist } : {}),
@@ -34,7 +34,7 @@ export async function start({ persist, loader = "test-loader-secret", omitLoader
 				name: "vtodo-blood",
 				compatibilityDate,
 				manifest: manifest(),
-				env: { ...(omitLoader ? {} : { LOADER_TOKEN: { type: "text", value: loader } }), LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(envMap).map(([k, v]) => [k, { type: "text", value: v }])) },
+				env: { ...(omitLoader ? {} : { LOADER_TOKEN: { type: "text", value: loader } }), LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(envMap).map(([k, v]) => [k, v && typeof v === "object" && "type" in v ? v : { type: "text", value: v }])) },
 				exports: { Data: { type: "durable-object", storage: "sqlite" } },
 			},
 		}],

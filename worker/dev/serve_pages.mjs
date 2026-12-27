@@ -16,6 +16,7 @@ const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
 const fixedNow = opt("--fixed-now", "");
 const readyPath = opt("--ready", path.join(state, "ready"));
 const env = {
+	EXPORTS: { type: "r2", name: "vtodo-pages-exports" },
 	LOADER_TOKEN: { type: "text", value: opt("--loader-token", "test-loader-secret") },
 	LOADER_TESTING: { type: "text", value: "1" },
 	TEST_MODE: { type: "text", value: "1" },
