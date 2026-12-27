@@ -124,11 +124,17 @@ pub fn t10_localize_response(req: artery.Request, origin: str, path: str, move r
     res
 }
 
-pub fn t10_allow_for(path: str) -> str {
+pub fn t10_py_iso(s: str) -> str {
+    if s.ends_with("Z") { return "${s[0..s.len() - 1]}+00:00" }
+    s.clone()
+}
+
+fn t10_allow_for(path: str) -> str {
     let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
     if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS".clone() }
     if !norm.starts_with("/api/v1/tasks/") { return "".clone() }
     let rest = norm["/api/v1/tasks/".len()..norm.len()].clone()
+    if rest == "claim-next" || rest == "move-workspace" { return "POST, OPTIONS".clone() }
     let first = rest.find("/") ?? rest.len()
     let pk_txt = rest[0..first].clone()
     let action = if first >= rest.len() { "".clone() } else { rest[first + 1..rest.len()].clone() }
@@ -443,10 +449,17 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
                 let fresh = Data.t10_task_get(obj, get_args)?
                 let (fok, fv) = t10_result_ok(fresh)
                 let task = if fok { t00_at(fv, "task") } else { std.json.Value.Null }
+                let holder_name = t00_str_arg(task.clone(), "claimed_by_name", "")
+                let exp_s = t00_str_arg(task.clone(), "claim_expires_at", "")
+                let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
+                    "Claimed by ${holder_name} until ${t10_py_iso(exp_s.clone())}."
+                } else {
+                    t00_str_arg(v.clone(), "detail", "Claimed by someone else.")
+                }
                 let body_json = t00_jobj([
-                    ("detail", t00_jstr(t00_str_arg(v.clone(), "detail", "Claimed by someone else."))),
-                    ("claimed_by", t00_jstr(t00_str_arg(task.clone(), "claimed_by", ""))),
-                    ("claim_expires_at", t00_jstr(t00_str_arg(task, "claim_expires_at", ""))),
+                    ("detail", t00_jstr(detail)),
+                    ("claimed_by", t02_json_encode_value(t00_at(task.clone(), "claimed_by"), false)),
+                    ("claim_expires_at", t02_json_encode_value(t00_at(task, "claim_expires_at"), false)),
                 ])
                 return .Some(t10_api_json(409, body_json))
             }

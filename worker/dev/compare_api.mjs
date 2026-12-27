@@ -164,13 +164,8 @@ async function startWorker(port) {
 
 // ── Request/compare plumbing ────────────────────────────────────────────────
 const testStart = Date.now() / 1000;
+let activeNow = testStart;
 const ISO_RE = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.(\d+))?(Z|[+-]\d\d:\d\d)/g;
-
-function nowIso() {
-	const d = new Date();
-	const p = (n, w = 2) => String(n).padStart(w, "0");
-	return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}T${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}.${p(d.getUTCMilliseconds(), 3)}000Z`;
-}
 
 function normCurTime(v) {
 	if (typeof v === "string") {
@@ -178,8 +173,9 @@ function normCurTime(v) {
 			const t = Date.parse(m);
 			if (!Number.isFinite(t)) return m;
 			const sec = t / 1000;
-			if (sec >= testStart - 300 && sec <= testStart + 7200) {
-				return `<now>${suffix}`;
+			if (sec >= activeNow - 300 && sec <= activeNow + 90000) {
+				const delta = Math.round(sec - activeNow);
+				return delta === 0 ? `<now>${suffix}` : `<now${delta > 0 ? "+" : ""}${delta}>${suffix}`;
 			}
 			return m;
 		});
@@ -193,9 +189,30 @@ function normCurTime(v) {
 	return v;
 }
 
+function nowToken(s) {
+	const m = /^<now(?:([+-]\d+))?>/.exec(s);
+	return m ? Number(m[1] ?? 0) : null;
+}
+
 function collectDiffs(a, b, p, out) {
 	if (out.length >= 30) return;
 	if (a === b) return;
+	if (typeof a === "string" && typeof b === "string") {
+		const na = nowToken(a), nb = nowToken(b);
+		if (na !== null && nb !== null && Math.abs(na - nb) <= 1 && a.slice(a.indexOf(">") + 1) === b.slice(b.indexOf(">") + 1)) return;
+		// strings that embed one <now+N> token (e.g. ClaimConflict messages)
+		if (a.includes("<now") && b.includes("<now")) {
+			const ta = [...a.matchAll(/<now(?:([+-]\d+))?>/g)];
+			const tb = [...b.matchAll(/<now(?:([+-]\d+))?>/g)];
+			if (ta.length === tb.length && ta.length > 0) {
+				const strip = (s) => s.replace(/<now(?:[+-]\d+)?>/g, "<now>");
+				if (strip(a) === strip(b)) {
+					const numsA = ta.map((m) => Number(m[1] ?? 0)), numsB = tb.map((m) => Number(m[1] ?? 0));
+					if (numsA.every((n, i) => Math.abs(n - numsB[i]) <= 1)) return;
+				}
+			}
+		}
+	}
 	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
 		out.push({ path: p, django: a, worker: b });
 		return;
@@ -248,8 +265,9 @@ async function send(base, spec, side) {
 		}
 	}
 	if (side === "worker") {
-		headers["x-vtodo-now"] = String(Math.floor(Date.now() / 1000));
-		headers["x-vtodo-now-iso"] = nowIso();
+		const sec = Math.floor(activeNow);
+		headers["x-vtodo-now"] = String(sec);
+		headers["x-vtodo-now-iso"] = new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 	}
 	if (spec.body !== undefined) {
 		if (spec.form !== undefined) {
@@ -331,6 +349,7 @@ async function compare(g, label, spec, opts = {}) {
 	const wBase = `http://127.0.0.1:${api.workerPort}`;
 	const dSpec = typeof spec === "function" ? spec("django") : spec;
 	const wSpec = typeof spec === "function" ? spec("worker") : spec;
+	activeNow = Date.now() / 1000;
 	const [d, w] = await Promise.all([send(dBase, dSpec, "django"), send(wBase, wSpec, "worker")]);
 	g.cases++;
 	if (process.env.TRACE) log(`TRACE ${g.name} ${label}: django=${d.status} ${d.text.slice(0, 160)} | worker=${w.status} ${w.text.slice(0, 160)}`);
@@ -758,6 +777,113 @@ function patchTask(id, body, extra = {}) {
 	};
 }
 
+async function runClaims() {
+	const g = group("claim, release, claim-next");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, body = {}, extra = {}) => {
+		const res = await compare(g, `make ${label}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body: { title: `Claim ${label}`, ...body },
+		});
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const claim = (id, body = {}, extra = {}) => ({
+		method: "POST", path: `/api/v1/tasks/${id}/claim/`,
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body,
+	});
+	const release = (id, body = {}, extra = {}) => ({
+		method: "POST", path: `/api/v1/tasks/${id}/release/`,
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body,
+	});
+
+	const c = await mk("basic");
+	await writeAndRead(g, "claim default lease", claim(c, {}), { list: true });
+	await writeAndRead(g, "renew lease 60", claim(c, { lease_seconds: 60 }));
+	await compare(g, "member claim conflict", claim(c, {}, { auth: member }), {});
+	await writeAndRead(g, "release own", release(c));
+	await writeAndRead(g, "claim again", claim(c, { lease_seconds: 120 }));
+	await writeAndRead(g, "member releases other person", release(c, {}, { auth: member }));
+	await writeAndRead(g, "claim for agent release", claim(c, { lease_seconds: 120 }));
+
+	const agent = await mk("agent release", {}, { auth: owner });
+	await compare(g, "owner claims agent task", claim(agent, { lease_seconds: 120 }));
+	await writeAndRead(g, "agent release conflict", release(agent, {}, { auth: makeAuth("owner-agent", "api") }));
+
+	// leases
+	const leases = await mk("leases");
+	for (const [label, val] of [
+		["one second", 1], ["thirty", 30], ["sixty string", "60"], ["empty", ""],
+		["null", null], ["max", 86400], ["huge", 100000], ["zero", 0],
+	]) {
+		await writeAndRead(g, `lease ${label}`, claim(leases, { lease_seconds: val }));
+		await compare(g, `lease ${label} read`, { path: `/api/v1/tasks/${leases}/`, auth: owner, headers: shared });
+	}
+	for (const [label, val] of [["float", 1.5], ["true", true], ["text", "abc"], ["list", []], ["object", {}]]) {
+		await compare(g, `lease bad ${label}`, claim(leases, { lease_seconds: val }));
+	}
+
+	// lapsed claim on seeded task 103
+	await compare(g, "lapsed read before", { path: "/api/v1/tasks/103/", auth: member, headers: shared });
+	await writeAndRead(g, "claim lapsed task", claim(103, { lease_seconds: 60 }, { auth: member }));
+	await writeAndRead(g, "release lapsed task after claim", release(103, {}, { auth: member }));
+
+	// role and workspace errors
+	const roles = await mk("roles");
+	for (const [label, extra] of [
+		["viewer claim", { auth: makeAuth("viewer", "api") }],
+		["viewer release", { auth: makeAuth("viewer", "api") }],
+		["outsider claim", { auth: makeAuth("outsider", "api") }],
+		["outsider release", { auth: makeAuth("outsider", "api") }],
+		["expired claim", { auth: makeAuth("owner", "oauth_expired") }],
+		["no auth claim", { auth: undefined }],
+		["wrong scope claim", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["wrong workspace claim", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace claim", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace claim", { headers: { "x-workspace-id": "abc" } }],
+	]) {
+		await compare(g, label, claim(roles, {}, extra));
+		if (label !== "viewer claim") await compare(g, label.replace("claim", "release"), release(roles, {}, extra));
+	}
+	await compare(g, "claim missing", claim(999999));
+	await compare(g, "release missing", release(999999));
+	await compare(g, "claim non numeric", claim("abc"));
+	await compare(g, "claim GET", { method: "GET", path: `/api/v1/tasks/${roles}/claim/`, auth: owner, headers: shared });
+	await compare(g, "release GET", { method: "GET", path: `/api/v1/tasks/${roles}/release/`, auth: owner, headers: shared });
+
+	// claim-next in member personal workspace
+	const pA = await mk("personal A", { assignee: 2 }, { auth: member, headers: {} });
+	const pB = await mk("personal B", { assignee: 2 }, { auth: member, headers: {} });
+	const cn = (extra = {}) => ({
+		method: "POST", path: "/api/v1/tasks/claim-next/",
+		auth: "auth" in extra ? extra.auth : member, headers: extra.headers ?? {}, body: extra.body ?? {},
+	});
+	await writeAndRead(g, "claim-next first", cn({ body: { lease_seconds: 60 } }));
+	await writeAndRead(g, "claim-next second", cn({ body: { lease_seconds: 60 } }));
+	await compare(g, "claim-next empty", cn());
+	const pC = await mk("personal C", { assignee: 2 }, { auth: member, headers: {} });
+	await compare(g, "claim personal C manually", { method: "POST", path: `/api/v1/tasks/${pC}/claim/`, auth: member, headers: {}, body: { lease_seconds: 60 } });
+	const pD = await mk("personal D", { assignee: 2 }, { auth: member, headers: {} });
+	await writeAndRead(g, "claim-next skips held", cn({ body: { lease_seconds: 45 } }));
+	for (const [label, body] of [["true", { lease_seconds: true }], ["float", { lease_seconds: 1.5 }], ["text", { lease_seconds: "abc" }]]) {
+		await compare(g, `claim-next bad lease ${label}`, cn({ body }));
+	}
+	await compare(g, "claim-next viewer", cn({ auth: makeAuth("viewer", "api"), headers: shared }));
+	await compare(g, "claim-next outsider", cn({ auth: makeAuth("outsider", "api"), headers: shared }));
+	await compare(g, "claim-next no auth", cn({ auth: undefined, headers: shared }));
+	await compare(g, "claim-next expired", cn({ auth: makeAuth("owner", "oauth_expired"), headers: shared }));
+	await compare(g, "claim-next wrong workspace", cn({ headers: { "x-workspace-id": "9999" } }));
+	await compare(g, "claim-next device oauth", {
+		method: "POST", path: "/api/v1/tasks/claim-next/", auth: makeAuth("owner", "oauth_device"),
+		headers: shared, body: { lease_seconds: 30 },
+	});
+	// agent claim-next in owner personal workspace
+	const agTask = await mk("for agent next", { assignee: 5 }, { headers: {} });
+	await writeAndRead(g, "agent claim-next", cn({ auth: makeAuth("owner-agent", "api"), headers: {}, body: { lease_seconds: 30 } }));
+	await compare(g, "claim-next method GET", { method: "GET", path: "/api/v1/tasks/claim-next/", auth: member, headers: {} });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -869,6 +995,7 @@ async function main() {
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
 	if (want("move")) await runMove();
+	if (want("claims")) await runClaims();
 }
 
 let failed = false;
