@@ -312,7 +312,8 @@ def main():
         total_rows = 0
         for tname in [t for g in source_order for t in g]:
             if tname in new_tables:
-                manifest_tables.append({"name": tname, "pk": target[tname]["pk"], "columns": target[tname]["columns"], "count": 0, "rows": [], "sequence": None})
+                seq = {"last_value": "1", "is_called": False} if tname == "auth_account_links" else None
+                manifest_tables.append({"name": tname, "pk": target[tname]["pk"], "columns": target[tname]["columns"], "count": 0, "rows": [], "sequence": seq})
                 continue
             info = target[tname]
             cols = info["columns"]
