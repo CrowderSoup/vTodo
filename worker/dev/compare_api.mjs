@@ -301,7 +301,24 @@ async function send(base, spec, side) {
 		headers["x-vtodo-now-iso"] = new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 	}
 	let bodyStr;
-	if (spec.form !== undefined) {
+	let bodyBuf;
+	if (spec.multipart !== undefined) {
+		const boundary = "----vtodoCompareBoundary7MA4YWxkTrZu0gW";
+		const chunks = [];
+		for (const [k, v] of Object.entries(spec.multipart.fields ?? {})) {
+			if (v === undefined) continue;
+			chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+		}
+		for (const f of spec.multipart.files ?? []) {
+			chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${f.name}"; filename="${f.filename}"\r\nContent-Type: ${f.contentType ?? "application/octet-stream"}\r\n\r\n`));
+			chunks.push(Buffer.isBuffer(f.data) ? f.data : Buffer.from(f.data, f.encoding ?? "utf8"));
+			chunks.push(Buffer.from("\r\n"));
+		}
+		chunks.push(Buffer.from(`--${boundary}--\r\n`));
+		bodyBuf = Buffer.concat(chunks);
+		headers["content-type"] = `multipart/form-data; boundary=${boundary}`;
+		opts.body = bodyBuf;
+	} else if (spec.form !== undefined) {
 		headers["content-type"] = "application/x-www-form-urlencoded";
 		bodyStr = new URLSearchParams(spec.form).toString();
 		opts.body = bodyStr;
@@ -318,7 +335,7 @@ async function send(base, spec, side) {
 	if (side === "django") {
 		headers.host = "todo.crowder.cloud";
 		headers["x-forwarded-proto"] = "https";
-		res = await rawHttp(base, spec, headers, bodyStr, opts.method);
+		res = await rawHttp(base, spec, headers, bodyBuf ?? bodyStr, opts.method);
 	} else {
 		res = await fetch(base + spec.path, opts);
 	}
@@ -355,7 +372,6 @@ function allow(groupName, label, reason, reasonRef) {
 	allowed.push({ group: groupName, label, reason, reasonRef, used: 0 });
 }
 const notBuilt = [
-	"GET /api/v1/tasks/export/ and POST /api/v1/tasks/import/ (T13/T16)",
 	"GET/POST /api/v1/tasks/<id>/comments/ and DELETE /api/v1/comments/<id>/ (T16)",
 	"all /api/v1/tasks/<id>/attachments* and /api/v1/attachments* routes (T14/T16)",
 	"GET/POST /api/v1/workspaces/, /projects/, /statuses/, /fields/, /assignees/ catalogs (T15)",
@@ -402,16 +418,20 @@ async function compare(g, label, spec, opts = {}) {
 		const wv = opts.norm ? opts.norm(normCurTime(w[key])) : normCurTime(w[key]);
 		if (dv !== wv) diffs.push({ path: h, django: dv, worker: wv });
 	}
-	const dj0 = normCurTime(opts.norm ? opts.norm(d.json) : d.json);
-	const wj0 = normCurTime(opts.norm ? opts.norm(w.json) : w.json);
+	const djInput = opts.mapD ? opts.mapD(d.json) : d.json;
+	const wjInput = opts.mapW ? opts.mapW(w.json) : w.json;
+	const dj0 = normCurTime(opts.norm ? opts.norm(djInput) : djInput);
+	const wj0 = normCurTime(opts.norm ? opts.norm(wjInput) : wjInput);
 	if (dj0 !== null || wj0 !== null) {
 		collectDiffs(dj0, wj0, "json", diffs);
 		if ((dj0 === null) !== (wj0 === null)) diffs.push({ path: "body-preview", django: d.text.slice(0, 300), worker: w.text.slice(0, 300) });
 	} else {
 		const bothHtml = d.contentType.startsWith("text/html") && w.contentType.startsWith("text/html");
 		if (!bothHtml || opts.checkHtml) {
-			const dt0 = normCurTime(opts.norm ? opts.norm(d.text) : d.text);
-			const wt0 = normCurTime(opts.norm ? opts.norm(w.text) : w.text);
+			const dtInput = opts.mapDText ? opts.mapDText(d.text) : d.text;
+			const wtInput = opts.mapWText ? opts.mapWText(w.text) : w.text;
+			const dt0 = normCurTime(opts.norm ? opts.norm(dtInput) : dtInput);
+			const wt0 = normCurTime(opts.norm ? opts.norm(wtInput) : wtInput);
 			if (dt0 !== wt0) diffs.push({ path: "text", django: dt0.slice(0, 500), worker: wt0.slice(0, 500) });
 		}
 	}
@@ -695,6 +715,333 @@ async function runReorder() {
 		["non-int element object", [100, {}]],
 	]) await post(label, { order });
 	await list("list after invalid elements");
+}
+
+
+function tzWallParts(epochSec, zone) {
+	const dt = new Date(Math.floor(epochSec) * 1000);
+	const parts = new Intl.DateTimeFormat("en-CA", {
+		timeZone: zone, hour12: false, year: "numeric", month: "2-digit", day: "2-digit",
+		hour: "2-digit", minute: "2-digit", second: "2-digit",
+	}).formatToParts(dt);
+	const get = (t) => Number(parts.find((p) => p.type === t).value);
+	let hour = get("hour"); if (hour === 24) hour = 0;
+	return { y: get("year"), mo: get("month"), d: get("day"), h: hour, mi: get("minute"), s: get("second") };
+}
+function wallToUtcEpoch(zone, y, mo, d, h, mi, s) {
+	const target = Date.UTC(y, mo - 1, d, h, mi, s) / 1000;
+	let guess = target;
+	for (let i = 0; i < 4; i++) {
+		const p = tzWallParts(guess, zone);
+		const asUtc = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s) / 1000;
+		guess += target - asUtc;
+	}
+	return guess;
+}
+const pad2 = (n) => String(n).padStart(2, "0");
+function fmtIcsUtc(epochSec) {
+	const d = new Date(Math.floor(epochSec) * 1000);
+	return `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}${pad2(d.getUTCSeconds())}Z`;
+}
+function mapJsonTimesToLocal(j, zone) {
+	if (Array.isArray(j)) return j.map((x) => mapJsonTimesToLocal(x, zone));
+	if (j && typeof j === "object") {
+		const o = {};
+		for (const [k, v] of Object.entries(j)) o[k] = mapJsonTimesToLocal(v, zone);
+		if (typeof o.due_date === "string" && typeof o.due_time === "string" && o.due_time.length >= 8) {
+			const [y, mo, d] = o.due_date.split("-").map(Number);
+			const [h, mi, s] = o.due_time.slice(0, 8).split(":").map(Number);
+			const f = /\.(\d+)/.exec(o.due_time)?.[1] ?? "";
+			const epoch = wallToUtcEpoch("UTC", y, mo, d, h, mi, s);
+			const p = tzWallParts(epoch, zone);
+			o.due_date = `${p.y}-${pad2(p.mo)}-${pad2(p.d)}`;
+			o.due_time = `${pad2(p.h)}:${pad2(p.mi)}:${pad2(p.s)}${f ? "." + f : ""}`;
+		}
+		return o;
+	}
+	return j;
+}
+function normIcsNow(text) {
+	if (typeof text !== "string") return text;
+	return text.replace(/(DTSTAMP|COMPLETED):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z/g, (m, name, y, mo, d, h, mi, s) => {
+		const sec = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s) / 1000;
+		if (sec >= activeNow - 300 && sec <= activeNow + 90000) return `${name}:<now>Z`;
+		return m;
+	});
+}
+function normIcsRandomUids(text) {
+	if (typeof text !== "string") return text;
+	return text.replace(/(^|\r\n)UID:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\r\n)/g, "$1UID:<uuid>");
+}
+function normIcsTimed(text) {
+	if (typeof text !== "string") return text;
+	const unfolded = text.replace(/\r\n /g, "");
+	const lines = unfolded.split(/\r\n|\n/).map((line) => {
+		let m = /^(DUE|DTSTART)(;TZID=[^:]+)?(:(\d{8}T\d{6}Z?))$/.exec(line);
+		if (m) return `${m[1]}:<timed>`;
+		m = /^(DTSTAMP|COMPLETED):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(line);
+		if (m) {
+			const sec = Date.UTC(+m[2], +m[3] - 1, +m[4], +m[5], +m[6], +m[7]) / 1000;
+			if (sec >= activeNow - 300 && sec <= activeNow + 90000) return `${m[1]}:<now>Z`;
+		}
+		return line;
+	});
+	return lines.join("\n");
+}
+function makeIcs(...todos) {
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n" +
+		todos.map((t) => `BEGIN:VTODO\r\n${t}\r\nEND:VTODO\r\n`).join("") + "END:VCALENDAR\r\n";
+}
+
+async function runExport() {
+	const g = group("export");
+	allow("export", "raw timed shared*", "timed DUE/DTSTART use TZID in the caller's zone (local due_time)", "RULES.md: vTodo time of day is the person's local time everywhere");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const optsTimed = { norm: normIcsTimed };
+	const optsNow = { norm: normIcsNow };
+	// exact byte-for-byte exports without due_time tasks
+	await compare(g, "owner personal", { path: "/api/v1/tasks/export/", auth: owner }, optsNow);
+	await compare(g, "member personal", { path: "/api/v1/tasks/export/", auth: makeAuth("member", "api") }, optsNow);
+	await compare(g, "viewer personal", { path: "/api/v1/tasks/export/", auth: makeAuth("viewer", "api") }, optsNow);
+	await compare(g, "outsider personal", { path: "/api/v1/tasks/export/", auth: makeAuth("outsider", "api") }, optsNow);
+	// shared workspace has timed tasks: normalize intentional local TZID lines to UTC
+	const ownerExport = await compare(g, "shared owner token", { path: "/api/v1/tasks/export/", auth: owner, headers: shared }, optsTimed);
+	if (ownerExport.w?.text && !ownerExport.w.text.includes("DUE;TZID=America/Denver:20260115T091530")) throw new Error("owner export lacks Denver TZID wall due time");
+	if (ownerExport.w?.text && !ownerExport.w.text.includes("DTSTART;TZID=America/Denver:20260105T080000")) throw new Error("owner export lacks Denver TZID DTSTART");
+	const memberExport = await compare(g, "shared member token", { path: "/api/v1/tasks/export/", auth: makeAuth("member", "api"), headers: shared }, optsTimed);
+	if (memberExport.w?.text && !memberExport.w.text.includes("DUE;TZID=Europe/Berlin:20260115T091530")) throw new Error("member export lacks Berlin TZID wall due time");
+	await compare(g, "shared viewer token", { path: "/api/v1/tasks/export/", auth: makeAuth("viewer", "api"), headers: shared }, optsTimed);
+	await compare(g, "shared owner session", { path: "/api/v1/tasks/export/", auth: makeAuth("owner", "session"), headers: shared }, optsTimed);
+	await compare(g, "shared member session", { path: "/api/v1/tasks/export/", auth: makeAuth("member", "session"), headers: shared }, optsTimed);
+	await compare(g, "shared viewer session", { path: "/api/v1/tasks/export/", auth: makeAuth("viewer", "session"), headers: shared }, optsTimed);
+	await compare(g, "shared agent api", { path: "/api/v1/tasks/export/", auth: makeAuth("owner-agent", "api"), headers: shared }, optsTimed);
+	await compare(g, "shared owner oauth", { path: "/api/v1/tasks/export/", auth: makeAuth("owner", "oauth"), headers: shared }, optsTimed);
+	await compare(g, "shared device oauth", { path: "/api/v1/tasks/export/", auth: makeAuth("owner", "oauth_device"), headers: shared }, optsTimed);
+	await compare(g, "shared owner device token", { path: "/api/v1/tasks/export/", auth: makeAuth("owner", "device"), headers: shared }, optsTimed);
+	// raw timed export (intentional difference: port emits TZID local wall, Django UTC)
+	await compare(g, "raw timed shared owner", { path: "/api/v1/tasks/export/", auth: owner, headers: shared });
+	// errors and auth matrix
+	for (const [label, auth, headers] of [
+		["outsider shared", makeAuth("outsider", "api"), shared],
+		["outsider session shared", makeAuth("outsider", "session"), shared],
+		["no auth", undefined, shared],
+		["bad workspace", owner, { "x-workspace-id": "abc" }],
+		["missing workspace", owner, { "x-workspace-id": "9999" }],
+		["expired oauth", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["wrong resource", makeAuth("owner", "oauth_wrong_resource"), shared],
+		["other personal", owner, { "x-workspace-id": "10" }],
+	]) {
+		await compare(g, `auth ${label}`, { path: "/api/v1/tasks/export/", auth, headers }, optsTimed);
+	}
+	await compare(g, "export POST", { method: "POST", path: "/api/v1/tasks/export/", auth: owner, headers: shared });
+	await compare(g, "export PUT", { method: "PUT", path: "/api/v1/tasks/export/", auth: owner, headers: shared });
+	await compare(g, "export no slash", { path: "/api/v1/tasks/export", auth: owner, headers: shared });
+}
+
+async function runImport() {
+	const g = group("import");
+	allow("import", "raw local list*", "imported timed tasks store importer local wall due_date/due_time", "RULES.md: vTodo time of day is the person's local time everywhere");
+	const owner = makeAuth("owner", "api");
+	const viewer = makeAuth("viewer", "api");
+	const member = makeAuth("member", "api");
+	const shared = { "x-workspace-id": "14" };
+	const imp = "/api/v1/tasks/import/";
+	const postJson = (label, body, extra = {}, opts = {}) => compare(g, label, {
+		method: "POST", path: imp, auth: "auth" in extra ? extra.auth : viewer,
+		headers: "headers" in extra ? extra.headers : undefined, body,
+	}, opts);
+	const postMulti = (label, multipart, extra = {}, opts = {}) => compare(g, label, {
+		method: "POST", path: imp, auth: "auth" in extra ? extra.auth : viewer,
+		headers: "headers" in extra ? extra.headers : undefined, multipart,
+	}, opts);
+	const listOwnerPersonal = (label, extra = {}) => compare(g, label, {
+		path: "/api/v1/tasks/", auth: owner, ...extra,
+	});
+	const listViewerPersonal = (label) => compare(g, label, { path: "/api/v1/tasks/", auth: viewer });
+
+	// auth / workspace / method matrix (dry_run true so nothing writes on shared)
+	const tiny = makeIcs("UID:auth-test\r\nSUMMARY:Auth");
+	for (const [label, auth, headers] of [
+		["member shared dry", member, shared],
+		["agent shared dry", makeAuth("owner-agent", "api"), shared],
+		["owner session shared dry", makeAuth("owner", "session"), shared],
+		["owner oauth shared dry", makeAuth("owner", "oauth"), shared],
+		["owner device oauth shared dry", makeAuth("owner", "oauth_device"), shared],
+		["owner device token shared dry", makeAuth("owner", "device"), shared],
+		["viewer session shared dry", makeAuth("viewer", "session"), shared],
+		["viewer shared", makeAuth("viewer", "api"), shared],
+		["viewer session shared", makeAuth("viewer", "session"), shared],
+		["outsider shared", makeAuth("outsider", "api"), shared],
+		["outsider session shared", makeAuth("outsider", "session"), shared],
+		["no auth", undefined, shared],
+		["expired oauth", makeAuth("owner", "oauth_expired"), shared],
+		["wrong scope", makeAuth("owner", "oauth_wrong_scope"), shared],
+		["bad workspace", owner, { "x-workspace-id": "abc" }],
+		["missing workspace", owner, { "x-workspace-id": "9999" }],
+	]) {
+		await postJson(`auth ${label}`, { ics: tiny, dry_run: true }, { auth, headers });
+	}
+	// permissions run before body errors
+	await postJson("viewer shared missing body", {}, { auth: makeAuth("viewer", "api"), headers: shared });
+	await postJson("outsider shared missing body", {}, { auth: makeAuth("outsider", "api"), headers: shared });
+	await postJson("no auth missing body", {}, { auth: undefined, headers: shared });
+	await compare(g, "import GET", { path: imp, auth: viewer });
+	await compare(g, "import PUT", { method: "PUT", path: imp, auth: viewer, body: { ics: tiny } });
+
+	// bad bodies
+	await postJson("missing body", {});
+	await postJson("empty ics", { ics: "" });
+	await postJson("blank ics", { ics: "   \n" });
+	await postJson("null ics", { ics: null });
+	await postJson("number ics", { ics: 123 });
+	await postJson("list ics", { ics: [] });
+	await postJson("object ics", { ics: {} });
+	await postJson("bool ics", { ics: true });
+	await postJson("not calendar", { ics: "hello" });
+	await postJson("calendar no todos", { ics: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n" });
+	await postJson("calendar events only", { ics: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" });
+	await postJson("malformed json", "{", { headers: { "content-type": "application/json" } });
+	await compare(g, "import text plain", {
+		method: "POST", path: imp, auth: viewer,
+		headers: { "content-type": "text/plain" }, body: tiny,
+	});
+	await listViewerPersonal("viewer personal unchanged after bad bodies");
+
+	// dry run then apply a varied file in viewer's UTC personal workspace (timezone exact)
+	const varied = makeIcs(
+		"UID:imp-1\r\nSUMMARY:Imported plain\r\nDESCRIPTION:One\\nTwo\r\nCATEGORIES:home,errands\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION",
+		"UID:imp-2\r\nSUMMARY:Timed task\r\nDUE:20261121T143000Z\r\nX-VTODO-DURATION:PT1H30M\r\nX-VTODO-ARCHIVED:TRUE",
+		"UID:imp-3\r\nSUMMARY:Recurring due\r\nDTSTART;VALUE=DATE:20261122\r\nDUE;VALUE=DATE:20261122\r\nRRULE:FREQ=WEEKLY;INTERVAL=2",
+		"UID:imp-4\r\nSUMMARY:Recurring completion\r\nDUE:20261123T090000Z\r\nRRULE:FREQ=DAILY;INTERVAL=3\r\nX-VTODO-RECUR-FROM:COMPLETION",
+		"UID:imp-5\r\nSUMMARY:Completed imported\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261110T081500Z\r\nRRULE:FREQ=DAILY",
+		"UID:imp-6\r\nSUMMARY:Unsupported rule\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE",
+		"UID:imp-7\r\nSUMMARY:Count rule\r\nRRULE:FREQ=DAILY;COUNT=5",
+		"SUMMARY:No uid task\r\nCATEGORIES:a,b,a",
+		"UID:imp-dup\r\nSUMMARY:First dup",
+		"UID:imp-dup\r\nSUMMARY:Second dup",
+		"UID:imp-8\r\nRECURRENCE-ID:20261120T090000Z\r\nSUMMARY:Override",
+		"UID:imp-9\r\nSUMMARY:\r\nSTATUS:CANCELLED",
+		"UID:imp-10\r\nSUMMARY:" + "y".repeat(600) + "\r\nDUE;TZID=America/New_York:20261120T090000",
+		"UID:imp-11\r\nSUMMARY:Bad due\r\nDUE:20261340T999999Z\r\nCREATED:20261101T020304Z",
+		"UID:imp-12\r\nSUMMARY:Escapes\r\nDESCRIPTION:a\\,b\\;c\\\\d\\ne",
+		"UID:imp-13\r\nSUMMARY:Unknown zone\r\nDUE;TZID=Nowhere/Land:20261120T090000",
+		"UID:imp-14\r\nSUMMARY:Fixed offset style\r\nDUE;TZID=/mozilla.org/20050126_1/America/New_York:20261120T090000",
+	);
+	const expectTitles = ["Imported plain", "Timed task"];
+	await postJson("varied dry run", { ics: varied, dry_run: true });
+	await listViewerPersonal("viewer list after dry run");
+	await postJson("varied apply", { ics: varied });
+	const listAfter = await compare(g, "viewer list after apply", { path: "/api/v1/tasks/", auth: viewer });
+	const allAfter = listAfter.d?.json ?? [];
+	for (const title of expectTitles) {
+		const t = allAfter.find((x) => x.title === title);
+		if (t) {
+			await compare(g, `detail ${title}`, { path: `/api/v1/tasks/${t.id}/`, auth: viewer });
+			await compare(g, `activity ${title}`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: viewer });
+		}
+	}
+	const found = (title) => allAfter.find((x) => x.title === title);
+	for (const title of ["Timed task", "Recurring due", "Recurring completion", "Completed imported", "Unsupported rule", "Count rule", "No uid task", "First dup", "Override", "Untitled task", "Escapes", "Unknown zone", "Fixed offset style"]) {
+		const t = allAfter.find((x) => x.title === title || (title === "Untitled task" && x.title === "Untitled task"));
+		if (t) await compare(g, `activity ${title}`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: viewer });
+	}
+	// reimport same file changes nothing
+	await postJson("varied reimport", { ics: varied });
+	await listViewerPersonal("viewer list after reimport");
+
+	// updates: title, tags, dates, duration, archive, completion/reopen, recurrence
+	const imp1 = found("Imported plain");
+	const imp2 = found("Timed task");
+	const imp3 = found("Recurring due");
+	const imp5 = found("Completed imported");
+	if (imp1 && imp2 && imp3 && imp5) {
+		const upd = makeIcs(
+			"UID:imp-1\r\nSUMMARY:Imported plain v2\r\nDESCRIPTION:changed\\nline\r\nCATEGORIES:work\r\nDUE;VALUE=DATE:20261201\r\nSTATUS:NEEDS-ACTION",
+			"UID:imp-2\r\nSUMMARY:Timed task\r\nDUE:20261121T150000Z\r\nX-VTODO-DURATION:PT45M\r\nSTATUS:NEEDS-ACTION",
+			"UID:imp-3\r\nSUMMARY:Recurring due\r\nDUE;VALUE=DATE:20261122\r\nRRULE:FREQ=WEEKLY;INTERVAL=4",
+			"UID:imp-5\r\nSUMMARY:Completed imported\r\nSTATUS:NEEDS-ACTION",
+		);
+		await postJson("update dry run", { ics: upd, dry_run: "true" });
+		await postJson("update apply", { ics: upd });
+		await listViewerPersonal("viewer list after updates");
+		for (const [label, t] of [["imp1", imp1], ["imp2", imp2], ["imp3", imp3], ["imp5", imp5]]) {
+			await compare(g, `update ${label} detail`, { path: `/api/v1/tasks/${t.id}/`, auth: viewer });
+			await compare(g, `update ${label} activity`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: viewer });
+		}
+		// complete / reopen imported tasks
+		const comp = makeIcs(
+			"UID:imp-1\r\nSUMMARY:Imported plain v2\r\nDESCRIPTION:changed\\nline\r\nCATEGORIES:work\r\nDUE;VALUE=DATE:20261201\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261202T101112Z",
+			"UID:imp-5\r\nSUMMARY:Completed imported\r\nSTATUS:COMPLETED\r\nCOMPLETED:20261111T000000Z",
+		);
+		await postJson("complete apply", { ics: comp });
+		for (const [label, t] of [["imp1", imp1], ["imp5", imp5]]) {
+			await compare(g, `complete ${label} detail`, { path: `/api/v1/tasks/${t.id}/`, auth: viewer });
+			await compare(g, `complete ${label} activity`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: viewer });
+		}
+		// roundtrip export of viewer personal workspace (exact for UTC)
+		await compare(g, "viewer export after import", { path: "/api/v1/tasks/export/", auth: viewer }, { norm: (t) => normIcsRandomUids(normIcsNow(t)) });
+	}
+
+	// multipart upload with BOM and unicode filename
+	const bom = "\uFEFF" + makeIcs("UID:multi-1\r\nSUMMARY:Multipart task\r\nDUE;VALUE=DATE:20261225");
+	await postMulti("multipart dry run", { fields: { dry_run: "true" }, files: [{ name: "file", filename: "tâches 🚀.ics", contentType: "text/calendar", data: bom }] });
+	await postMulti("multipart apply", { fields: {}, files: [{ name: "file", filename: "tâches 🚀.ics", contentType: "text/calendar", data: bom }] });
+	await postMulti("multipart form ics dry", { fields: { ics: tiny, dry_run: "1" }, files: [] });
+	await postMulti("multipart missing file", { fields: { dry_run: "true" }, files: [] });
+	// broken multipart uploads
+	const tooBig = "BEGIN:VCALENDAR\r\n" + "x".repeat(2 * 1024 * 1024) + "\r\nEND:VCALENDAR\r\n";
+	await postMulti("multipart too big", { fields: {}, files: [{ name: "file", filename: "big.ics", contentType: "text/calendar", data: tooBig }] });
+	await postMulti("multipart invalid utf8", { fields: {}, files: [{ name: "file", filename: "bad.ics", contentType: "text/calendar", data: Buffer.from([0x42, 0x45, 0x47, 0x49, 0x4e, 0x3a, 0xff, 0xfe]) }] });
+	await postMulti("multipart non calendar", { fields: {}, files: [{ name: "file", filename: "notes.txt", contentType: "text/plain", data: "hello" }] });
+	await postJson("ics too big json", { ics: "BEGIN:VCALENDAR\r\n" + "x".repeat(2 * 1024 * 1024) + "\r\nEND:VCALENDAR\r\n" });
+	await listViewerPersonal("viewer list after broken multipart");
+
+	// owner local conversion (America/Denver), including roundtrip export normalized to UTC
+	const localIcs = makeIcs(
+		"UID:loc-1\r\nSUMMARY:Local TZID\r\nDUE;TZID=America/Denver:20261120T090000",
+		"UID:loc-2\r\nSUMMARY:Local UTC input\r\nDUE:20261120T160000Z",
+		"UID:loc-3\r\nSUMMARY:Local floating\r\nDUE:20261120T090000",
+		"UID:loc-4\r\nSUMMARY:Local New York TZID\r\nDUE;TZID=America/New_York:20261120T090000",
+		"UID:loc-5\r\nSUMMARY:Local summer\r\nDUE;TZID=America/Denver:20260715T090000",
+	);
+	await postJson("local owner dry run", { ics: localIcs, dry_run: true }, { auth: owner, headers: {} });
+	await postJson("local owner apply", { ics: localIcs }, { auth: owner, headers: {} });
+	await compare(g, "raw local list owner", { path: "/api/v1/tasks/", auth: owner });
+	const listLocal = await compare(g, "local list owner mapped", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+	const localTasks = listLocal.d?.json ?? [];
+	for (const t of localTasks.filter((x) => x.title.startsWith("Local "))) {
+		await compare(g, `local detail ${t.title}`, { path: `/api/v1/tasks/${t.id}/`, auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+		await compare(g, `local activity ${t.title}`, { path: `/api/v1/tasks/${t.id}/activity/`, auth: owner });
+	}
+	await compare(g, "local owner export roundtrip", { path: "/api/v1/tasks/export/", auth: owner }, { norm: normIcsTimed });
+
+	// same UID in another workspace creates separately and is matched within that workspace
+	const cross = makeIcs("UID:imp-1\r\nSUMMARY:Cross workspace copy\r\nDUE;VALUE=DATE:20261203");
+	await postJson("cross workspace dry", { ics: cross, dry_run: true }, { auth: owner, headers: {} });
+	await postJson("cross workspace apply", { ics: cross }, { auth: owner, headers: {} });
+	await compare(g, "owner personal list after cross", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+	await postJson("cross workspace update", { ics: makeIcs("UID:imp-1\r\nSUMMARY:Cross workspace changed\r\nDUE;VALUE=DATE:20261204") }, { auth: owner, headers: {} });
+	await compare(g, "owner personal list after cross update", { path: "/api/v1/tasks/", auth: owner }, { mapD: (j) => mapJsonTimesToLocal(j, "America/Denver") });
+	await listViewerPersonal("viewer list unchanged by cross workspace");
+
+	// large file dry run and apply subset
+	const many = [];
+	for (let i = 0; i < 1500; i++) {
+		many.push(`UID:bulk-${i}\r\nSUMMARY:Bulk task ${i}\r\nDUE;VALUE=DATE:202701${pad2((i % 28) + 1)}`);
+	}
+	const bigFile = makeIcs(...many);
+	await postJson("large dry run", { ics: bigFile, dry_run: true });
+	await postJson("large apply", { ics: bigFile });
+	const bigList = await listViewerPersonal("viewer list after large apply");
+	const bulk = (bigList.d?.json ?? []).filter((x) => x.title.startsWith("Bulk task "));
+	if (bulk.length > 0) {
+		await compare(g, "bulk last detail", { path: `/api/v1/tasks/${bulk[bulk.length - 1].id}/`, auth: viewer });
+	}
+	// half-valid: valid prefix then broken calendar -> nothing imported
+	await postJson("half valid no end", { ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:broken\r\nSUMMARY:Broken" });
+	await listViewerPersonal("viewer list unchanged after half valid");
 }
 
 async function runCreate() {
@@ -2390,6 +2737,8 @@ async function main() {
 	if (want("reading")) await runReading();
 	if (want("filters")) await runFilters();
 	if (want("reorder")) await runReorder();
+	if (want("export")) await runExport();
+	if (want("import")) await runImport();
 	if (want("create")) await runCreate();
 	if (want("update")) await runUpdate();
 	if (want("delete")) await runDelete();
