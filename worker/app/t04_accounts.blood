@@ -354,6 +354,7 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     let scope = ""
     let grant_type = ""
     let application_id: i64 = 0
+    let oauth_resource = ""
     if raw.len() > 0 {
         if raw.starts_with("vtd_") {
             let hash = t04_sha(raw.clone())
@@ -373,7 +374,7 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
                 mut_uid = rows[0].int("uid")
                 auth_type = "token"
             } else {
-                let oa = o.sql("SELECT a.id AS aid, a.user_id AS uid, a.expires AS exp, a.scope AS scope, app.authorization_grant_type AS gt, app.id AS appid, u.is_active AS active FROM oauth2_provider_accesstoken a LEFT JOIN users_user u ON u.id = a.user_id LEFT JOIN oauth2_provider_application app ON app.id = a.application_id WHERE a.token = ?", [t00_textv(raw.clone())])?
+                let oa = o.sql("SELECT a.id AS aid, a.user_id AS uid, a.expires AS exp, a.scope AS scope, a.resource AS resource, app.authorization_grant_type AS gt, app.id AS appid, u.is_active AS active FROM oauth2_provider_accesstoken a LEFT JOIN users_user u ON u.id = a.user_id LEFT JOIN oauth2_provider_application app ON app.id = a.application_id WHERE a.token = ?", [t00_textv(raw.clone())])?
                 if oa.len() == 0 { return t00_err("invalid_token") }
                 if oa[0].is_null("uid") || oa[0].int("active") == 0 { return t00_err("inactive") }
                 if oa[0].text("exp") <= now { return t00_err("expired_token") }
@@ -382,6 +383,7 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
                 scope = oa[0].text("scope")
                 if !oa[0].is_null("gt") { grant_type = oa[0].text("gt") }
                 if !oa[0].is_null("appid") { application_id = oa[0].int("appid") }
+                if !oa[0].is_null("resource") { oauth_resource = oa[0].text("resource") }
             }
         }
     } else if session.len() > 0 {
@@ -412,6 +414,25 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     // Effective account/user fields.
     let .Some(actor) = t04_user_row(o, mut_actor)? else { return t00_err("invalid_token") }
     let account_id: i64 = if actor.text("kind") == "agent" { actor.int("parent_id") } else { mut_actor }
+    if auth_type == "oauth" {
+        let path = t00_str_arg(args.clone(), "path", "")
+        if path.len() > 0 && oauth_resource.len() > 0 {
+            let .Some(rv) = t00_parse(oauth_resource.clone()) else { return t00_err("invalid_resource") }
+            let .List { items } = rv else { return t00_err("invalid_resource") }
+            let mcp_path = path.starts_with("/api/v1/mcp/")
+            let mcp_old = t00_str_arg(args.clone(), "mcp_old", "https://mcp.vtodo.crowdersoup.com/mcp")
+            let mcp_new = t00_str_arg(args.clone(), "mcp_new", "https://todo.crowder.cloud/mcp")
+            let api_old = t00_str_arg(args.clone(), "api_old", "https://vtodo.crowdersoup.com/api/v1/")
+            let api_new = t00_str_arg(args.clone(), "api_new", "https://todo.crowder.cloud/api/v1/")
+            for i in 0..items.len() {
+                let res = match items[i].clone() { .Str { value } => value, _ => "" }
+                let okres = if res == mcp_old || res == mcp_new { true }
+                    else if mcp_path { false }
+                    else { res == api_old || res == api_new }
+                if !okres { return t00_err("invalid_resource") }
+            }
+        }
+    }
     t00_ok([
         ("id", t00_jnum(mut_actor)), ("user_id", t00_jnum(mut_uid)), ("actor_id", t00_jnum(mut_actor)),
         ("account_id", t00_jnum(account_id)), ("username", t00_jstr(actor.text("username"))),

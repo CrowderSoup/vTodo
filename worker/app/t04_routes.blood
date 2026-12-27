@@ -29,12 +29,17 @@ pub fn t04_bearer_token(req: artery.Request) -> str needs { artery.RequestData }
     ""
 }
 
-pub fn t04_auth_call(req: artery.Request, origin: str, extra: str) -> str needs { Data, artery.RequestData } fails { artery.BindingError } {
+pub fn t04_auth_call(req: artery.Request, origin: str, path: str, extra: str) -> str needs { Data, artery.Vars, artery.RequestData } fails { artery.BindingError } {
     let token = t04_bearer_token(req)
     let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
     let now = t04_now_iso(req)
     let extra_part = if extra.len() > 0 { ",$extra" } else { "" }
-    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)}$extra_part}"
+    let pub = artery.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let old = artery.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
+    let old_mcp = artery.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
+    let mcp_new = "${pub}/mcp"
+    let mcp_old = "${old_mcp}/mcp"
+    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)},\"path\":${t00_jstr(path)},\"api_old\":${t00_jstr("${old}/api/v1/")},\"api_new\":${t00_jstr("${pub}/api/v1/")},\"mcp_old\":${t00_jstr(mcp_old)},\"mcp_new\":${t00_jstr(mcp_new)}$extra_part}"
     Data.t04_auth_api(Data.named("vTodo"), args)?
 }
 
@@ -110,11 +115,22 @@ fn t04_id_claims_json(issuer: str, sub: str, payload: std.json.Value) -> str {
     ])
 }
 
+fn t04_has_tasks_scope(auth_json: str) -> bool {
+    let .Some(v) = t00_parse(auth_json.clone()) else { return false }
+    if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return true }
+    let scope = t00_str_arg(v, "scope", "")
+    for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
+    false
+}
+
 pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
     if path == "/api/v1/me/" {
         if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
-        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
         if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
+        let .Some(v) = t00_parse(auth.clone()) else { return .Some(t04_auth_unauth()) }
+        let _ = v;
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         let r = t04_json_resp(200, t00_jobj([
             ("id", t00_jnum(t00_i64_arg(v.clone(), "id", 0))),
@@ -125,7 +141,7 @@ pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Op
     }
     if path == "/api/v1/auth/sign-out/" {
         if method != "POST" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "POST"); return .Some(r) }
-        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
         if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         if t00_str_arg(v.clone(), "auth_type", "") == "device" {
@@ -136,10 +152,30 @@ pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         let r = artery.Response.text(204, "")
         return .Some(r)
     }
+    if path == "/api/v1/mcp/whoami/" {
+        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return .Some(t04_auth_unauth()) }
+        if t00_str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" {
+            return .Some(t04_json_error(403, "Device-authorized apps can't access MCP."))
+        }
+        let scope = t00_str_arg(v.clone(), "scope", "")
+        let mut_has: bool = false
+        for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { mut_has = true } }
+        if !mut_has { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
+        let r = t04_json_resp(200, t00_jobj([
+            ("user_id", t00_jnum(t00_i64_arg(v.clone(), "user_id", 0))),
+            ("username", t00_jstr(t00_str_arg(v, "username", ""))),
+        ]))
+        return .Some(r)
+    }
     if path == "/api/v1/agents/" {
         if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
-        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
         if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_json_error(403, "The token does not have the required scope.")) }
         let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
         let args = t00_jobj([("account_id", t00_jnum(t00_i64_arg(v, "account_id", 0)))])
         let body = Data.t04_agents(Data.named("vTodo"), args)?

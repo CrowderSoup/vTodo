@@ -1,0 +1,479 @@
+/// T06: OAuth 2.1 provider core — applications, DCR, authorize/grants, token/refresh, revoke/introspect.
+namespace vtodo
+
+priv fn t06_sha(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))) }
+
+fn t06_eqstr(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}
+
+fn t06_rand_hex(o: artery.Durable, nbytes: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT lower(hex(randomblob(?))) AS r", [t00_value(nbytes)])?
+    if rows.len() == 0 { return "" }
+    rows[0].text("r")
+}
+
+fn t06_epoch(o: artery.Durable, iso: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS e", [t00_textv(iso)])?
+    if rows.len() == 0 { return 0 }
+    rows[0].int("e")
+}
+
+fn t06_time_at(o: artery.Durable, epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch') AS t", [t00_value(epoch)])?
+    if rows.len() == 0 { return "" }
+    rows[0].text("t")
+}
+
+fn t06_secret_hash(secret: str, salt: str) -> str {
+    let raw = t02_pbkdf2_sha256(secret, salt.clone(), 1, 32)
+    let out = "client_secret_pbkdf2_sha256$"
+    out.push("1$")
+    out.push(salt)
+    out.push("$")
+    out.push(std.enc.base64_str(raw, .Standard))
+    out
+}
+
+fn t06_secret_ok(stored: str, hashed: bool, given: str) -> bool {
+    if !hashed { return t06_eqstr(stored.clone(), given) }
+    if stored.starts_with("client_secret_pbkdf2_sha256$") {
+        let parts = stored.split("$")
+        if parts.len() != 4 { return false }
+        let iter: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => return false }
+        let raw = t02_pbkdf2_sha256(given.clone(), parts[2].clone(), iter, 32)
+        let enc = "client_secret_pbkdf2_sha256$"
+        enc.push(parts[1].clone())
+        enc.push("$")
+        enc.push(parts[2].clone())
+        enc.push("$")
+        enc.push(std.enc.base64_str(raw, .Standard))
+        return t06_eqstr(enc, stored)
+    }
+    if stored.starts_with("pbkdf2_sha256$") { return t02_django_pbkdf2_verify(given, stored) }
+    t06_eqstr(stored, given)
+}
+
+fn t06_app(o: artery.Durable, client_id: str) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT id, client_id, name, client_type, authorization_grant_type, client_secret, hash_client_secret, redirect_uris, post_logout_redirect_uris, allowed_origins, skip_authorization, user_id, registration_source FROM oauth2_provider_application WHERE client_id = ?", [t00_textv(client_id)])?
+    if rows.len() == 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+fn t06_redirect_allowed(app: artery.Row, uri: str) -> bool {
+    for raw in app.text("redirect_uris").split(" ") {
+        let x = vsuite.trim(raw)
+        if x.len() > 0 && x == uri { return true }
+    }
+    false
+}
+
+fn t06_valid_resource(uri: str) -> bool {
+    let u = vsuite.trim(uri.clone())
+    if u.len() < 9 || (!u.starts_with("https://") && !u.starts_with("http://")) { return false }
+    if u.contains(" ") || u.contains("#") || u.contains("?") { return false }
+    let scheme_len: u64 = if u.starts_with("https://") { 8 } else { 7 }
+    let rest = u[scheme_len..u.len()].clone()
+    let host_end = rest.find("/") ?? rest.len()
+    host_end > 0
+}
+
+fn t06_resource_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        std.json.Value.Str { value } => {
+            for raw in value.replace("\t", " ").replace("\n", " ").split(" ") {
+                let x = vsuite.trim(raw)
+                if x.len() > 0 { out.push(x) }
+            }
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if item is .Str { value } {
+                    let x = vsuite.trim(value.clone())
+                    if x.len() > 0 { out.push(x) }
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+fn t06_resources_json(rs: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for r in rs { items.push(t00_jstr(r)) }
+    t00_jarr(items)
+}
+
+fn t06_resource_subset(requested: Vec<str>, allowed: Vec<str>) -> bool {
+    for r in requested {
+        let found = false
+        for a in allowed.clone() { if a == r { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn t06_error(status: i64, code: str, desc: str) -> str {
+    t00_jobj([
+        ("ok", "false"), ("status", t00_jnum(status)), ("error", t00_jstr(code)),
+        ("error_description", t00_jstr(desc)),
+    ])
+}
+
+fn t06_client_secret_from_args(args: std.json.Value) -> (str, str) {
+    (t00_str_arg(args.clone(), "client_id", ""), t00_str_arg(args.clone(), "client_secret", ""))
+}
+
+fn t06_app_with_args(o: artery.Durable, args: std.json.Value) -> (Option<artery.Row>, str, str) needs { artery.Storage } fails { artery.BindingError } {
+    let (cid, csec) = t06_client_secret_from_args(args)
+    if cid.len() == 0 { return (.None, cid, csec) }
+    (t06_app(o, cid.clone())?, cid, csec)
+}
+
+fn t06_validate_authorization(o: artery.Durable, args: std.json.Value) -> (bool, str, Option<artery.Row>, Vec<str>, str) needs { artery.Storage } fails { artery.BindingError } {
+    let client_id = t00_str_arg(args.clone(), "client_id", "")
+    let redirect_uri = t00_str_arg(args.clone(), "redirect_uri", "")
+    let response_type = t00_str_arg(args.clone(), "response_type", "code")
+    let scope_raw = t00_str_arg(args.clone(), "scope", "tasks")
+    let challenge = t00_str_arg(args.clone(), "code_challenge", "")
+    let method = t00_str_arg(args.clone(), "code_challenge_method", "")
+    let .Some(app) = t06_app(o, client_id.clone())? else { return (false, "invalid_client", .None, [], "Unknown client.") }
+    if app.text("authorization_grant_type") != "authorization-code" { return (false, "unauthorized_client", .None, [], "This client cannot use the authorization code grant.") }
+    if response_type != "code" { return (false, "unsupported_response_type", .None, [], "Only response_type=code is allowed.") }
+    if redirect_uri.len() == 0 || !t06_redirect_allowed(app.clone(), redirect_uri.clone()) { return (false, "invalid_request", .None, [], "The redirect_uri is not registered for this client.") }
+    let scope = if vsuite.trim(scope_raw.clone()).len() == 0 { "tasks".clone() } else { vsuite.trim(scope_raw) }
+    let mut_scope_ok: bool = true
+    for s in scope.split(" ") {
+        let x = vsuite.trim(s)
+        if x.len() > 0 && x != "tasks" { mut_scope_ok = false }
+    }
+    if !mut_scope_ok { return (false, "invalid_scope", .None, [], "Only the tasks scope is available.") }
+    if challenge.len() == 0 || method != "S256" { return (false, "invalid_request", .None, [], "PKCE with code_challenge_method=S256 is required.") }
+    let rs = t06_resource_list(t00_at(args.clone(), "resource"))
+    for r in rs.clone() {
+        if !t06_valid_resource(r.clone()) { return (false, "invalid_target", .None, [], "The resource must be an absolute http(s) URL.") }
+    }
+    (true, "", .Some(app), rs, scope)
+}
+
+pub fn t06_authorize_check(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_request", "Bad parameters.") }
+    let (ok, code, app, rs, scope) = t06_validate_authorization(o, args.clone())?
+    if !ok { return t06_error(400, code, "") }
+    let .Some(row) = app else { return t06_error(400, "invalid_client", "Unknown client.") }
+    t00_ok([
+        ("app_name", t00_jstr(row.text("name"))),
+        ("client_id", t00_jstr(t00_str_arg(args.clone(), "client_id", ""))),
+        ("redirect_uri", t00_jstr(t00_str_arg(args.clone(), "redirect_uri", ""))),
+        ("scope", t00_jstr(scope)), ("state", t00_jstr(t00_str_arg(args.clone(), "state", ""))),
+        ("code_challenge", t00_jstr(t00_str_arg(args.clone(), "code_challenge", ""))),
+        ("code_challenge_method", t00_jstr(t00_str_arg(args.clone(), "code_challenge_method", ""))),
+        ("nonce", t00_jstr(t00_str_arg(args.clone(), "nonce", ""))),
+        ("response_type", t00_jstr("code")), ("resource", t00_jstr(vsuite.trim(t00_str_arg(args, "resource", "")))),
+        ("resources_json", t00_jstr(t06_resources_json(rs))),
+    ])
+}
+
+pub fn t06_create_grant(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_request", "Bad parameters.") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    if user_id <= 0 { return t06_error(401, "login_required", "Sign in first.") }
+    let (ok, code, appo, rs, scope) = t06_validate_authorization(o, args.clone())?
+    if !ok { return t06_error(400, code, "") }
+    let .Some(app) = appo else { return t06_error(400, "invalid_client", "Unknown client.") }
+    let now = t00_str_arg(args.clone(), "now", "")
+    let now_epoch = t00_i64_arg(args.clone(), "now_epoch", 0)
+    let grant_code = t06_rand_hex(o, 32)?
+    let expires = t06_time_at(o, now_epoch + 60)?
+    let redirect_uri = t00_str_arg(args.clone(), "redirect_uri", "")
+    let challenge = t00_str_arg(args.clone(), "code_challenge", "")
+    let method = t00_str_arg(args.clone(), "code_challenge_method", "S256")
+    let nonce = t00_str_arg(args.clone(), "nonce", "")
+    let resource_json = t06_resources_json(rs)
+    let _ = o.exec("INSERT INTO oauth2_provider_grant (code, expires, redirect_uri, scope, application_id, user_id, created, updated, code_challenge, code_challenge_method, nonce, claims, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv(grant_code.clone()), t00_textv(expires), t00_textv(redirect_uri.clone()), t00_textv(scope.clone()),
+        t00_value(app.int("id")), t00_value(user_id), t00_textv(now.clone()), t00_textv(now.clone()),
+        t00_textv(challenge), t00_textv(method), t00_textv(nonce), t00_textv("{}"), t00_textv(resource_json),
+    ])?
+    t00_ok([("code", t00_jstr(grant_code)), ("redirect_uri", t00_jstr(redirect_uri)), ("state", t00_jstr(t00_str_arg(args, "state", "")))])
+}
+
+pub fn t06_issue_pair(o: artery.Durable, app_id: i64, user_id: i64, scope: str, resource_json: str, family: str, source_refresh_id: i64, now: str, now_epoch: i64) -> (i64, i64, str, str) needs { artery.Storage } fails { artery.BindingError } {
+    let access = t06_rand_hex(o, 32)?
+    let refresh = t06_rand_hex(o, 32)?
+    let expires = t06_time_at(o, now_epoch + 3600)?
+    let fam = if family.len() > 0 { family } else { t06_rand_hex(o, 16)? }
+    let source: artery.Value = if source_refresh_id > 0 { t00_value(source_refresh_id) } else { artery.Value.Null }
+    let _ = o.exec("INSERT INTO oauth2_provider_accesstoken (token, expires, scope, application_id, user_id, created, updated, source_refresh_token_id, id_token_id, token_checksum, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv(access.clone()), t00_textv(expires), t00_textv(scope.clone()), t00_value(app_id), t00_value(user_id),
+        t00_textv(now.clone()), t00_textv(now.clone()), source, artery.Value.Null, t00_textv(t06_sha(access.clone())), t00_textv(resource_json.clone()),
+    ])?
+    let aid = t00_last_id(o)?
+    let _ = o.exec("INSERT INTO oauth2_provider_refreshtoken (token, access_token_id, application_id, user_id, created, updated, revoked, token_family, token_checksum, resource) VALUES (?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv(refresh.clone()), t00_value(aid), t00_value(app_id), t00_value(user_id), t00_textv(now.clone()), t00_textv(now.clone()),
+        artery.Value.Null, t00_textv(fam), t00_textv(t06_sha(refresh.clone())), t00_textv(resource_json),
+    ])?
+    let rid = t00_last_id(o)?
+    (aid, rid, access, refresh)
+}
+
+fn t06_token_json(access: str, refresh: str, scope: str, expires_in: i64) -> str {
+    t00_jobj([
+        ("ok", "true"), ("access_token", t00_jstr(access)), ("refresh_token", t00_jstr(refresh)),
+        ("token_type", t00_jstr("Bearer")), ("expires_in", t00_jnum(expires_in)), ("scope", t00_jstr(scope)),
+    ])
+}
+
+fn t06_revoke_family(o: artery.Durable, family: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    if family.len() == 0 { return }
+    let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id IN (SELECT access_token_id FROM oauth2_provider_refreshtoken WHERE token_family = ? AND access_token_id IS NOT NULL) OR source_refresh_token_id IN (SELECT id FROM oauth2_provider_refreshtoken WHERE token_family = ?)", [t00_textv(family.clone()), t00_textv(family.clone())])?
+    let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = ?, access_token_id = NULL WHERE token_family = ? AND revoked IS NULL", [t00_textv(now), t00_textv(family)])?
+}
+
+priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, now: str, now_epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
+    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "Unknown client.") }
+    if app.text("client_type") == "confidential" {
+        if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+            return t06_error(401, "invalid_client", "Client authentication failed.")
+        }
+    }
+    let code = t00_str_arg(args.clone(), "code", "")
+    let redirect_uri = t00_str_arg(args.clone(), "redirect_uri", "")
+    let verifier = t00_str_arg(args.clone(), "code_verifier", "")
+    let rows = o.sql("SELECT id, expires, redirect_uri, scope, application_id, user_id, code_challenge, code_challenge_method, resource FROM oauth2_provider_grant WHERE code = ? AND application_id = ?", [t00_textv(code.clone()), t00_value(app.int("id"))])?
+    if rows.len() == 0 { return t06_error(400, "invalid_grant", "Invalid authorization code.") }
+    let g = rows[0].clone()
+    if t06_epoch(o, g.text("expires"))? <= now_epoch { return t06_error(400, "invalid_grant", "Authorization code expired.") }
+    if g.text("redirect_uri") != redirect_uri { return t06_error(400, "invalid_grant", "redirect_uri does not match.") }
+    if g.text("code_challenge_method") != "S256" || verifier.len() == 0 { return t06_error(400, "invalid_grant", "PKCE verification failed.") }
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier.clone()))
+    let calc = std.enc.base64_str(digest, .UrlNoPad)
+    if !t06_eqstr(calc, g.text("code_challenge")) { return t06_error(400, "invalid_grant", "PKCE verification failed.") }
+    let grant_rs = t06_resource_list(t00_parse(g.text("resource")) ?? std.json.Value.Null)
+    let req_rs = t06_resource_list(t00_at(args.clone(), "resource"))
+    let mut_rs = grant_rs.clone()
+    if req_rs.len() > 0 {
+        if grant_rs.len() > 0 && !t06_resource_subset(req_rs.clone(), grant_rs.clone()) { return t06_error(400, "invalid_target", "Requested resource was not granted.") }
+        mut_rs = req_rs
+    }
+    for r in mut_rs.clone() { if !t06_valid_resource(r.clone()) { return t06_error(400, "invalid_target", "Invalid resource.") } }
+    let _ = o.exec("DELETE FROM oauth2_provider_grant WHERE id = ?", [t00_value(g.int("id"))])?
+    let (aid, rid, access, refresh) = t06_issue_pair(o, app.int("id"), g.int("user_id"), g.text("scope"), t06_resources_json(mut_rs), "", 0, now, now_epoch)?
+    let _ = aid; let _ = rid
+    t06_token_json(access, refresh, g.text("scope"), 3600)
+}
+
+priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now_epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
+    let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "Unknown client.") }
+    if app.text("client_type") == "confidential" {
+        if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
+            return t06_error(401, "invalid_client", "Client authentication failed.")
+        }
+    }
+    let raw = t00_str_arg(args.clone(), "refresh_token", "")
+    if raw.len() == 0 { return t06_error(400, "invalid_request", "Missing refresh_token.") }
+    let checksum = t06_sha(raw.clone())
+    let rows = o.sql("SELECT id, token, access_token_id, application_id, user_id, updated, revoked, token_family, resource FROM oauth2_provider_refreshtoken WHERE token_checksum = ? OR token = ? ORDER BY CASE WHEN revoked IS NULL THEN 0 ELSE 1 END, revoked DESC, id DESC LIMIT 1", [t00_textv(checksum.clone()), t00_textv(raw.clone())])?
+    if rows.len() == 0 { return t06_error(400, "invalid_grant", "Invalid refresh token.") }
+    let rt = rows[0].clone()
+    if rt.int("application_id") != app.int("id") { return t06_error(400, "invalid_grant", "Refresh token is for another client.") }
+    let user_id = rt.int("user_id")
+    let ur = o.sql("SELECT is_active FROM users_user WHERE id = ?", [t00_value(user_id)])?
+    if ur.len() == 0 || ur[0].int("is_active") == 0 { return t06_error(400, "invalid_grant", "User is inactive.") }
+    if !rt.is_null("revoked") && rt.text("revoked").len() > 0 {
+        let revoked = rt.text("revoked")
+        let rev_epoch = t06_epoch(o, revoked.clone())?
+        let grace_expired = rev_epoch <= now_epoch - 120
+        let superseded_rows = o.sql("SELECT 1 AS y FROM oauth2_provider_accesstoken WHERE source_refresh_token_id = ? LIMIT 1", [t00_value(rt.int("id"))])?
+        let superseded = superseded_rows.len() > 0
+        if grace_expired || !superseded {
+            t06_revoke_family(o, rt.text("token_family"), now.clone())?
+            return t06_error(400, "invalid_grant", "Refresh token is no longer valid.")
+        }
+        let prev_rows = o.sql("SELECT id, token, expires, scope, updated, resource FROM oauth2_provider_accesstoken WHERE source_refresh_token_id = ? LIMIT 1", [t00_value(rt.int("id"))])?
+        if prev_rows.len() > 0 {
+            let pa = prev_rows[0].clone()
+            let next_ref = o.sql("SELECT token FROM oauth2_provider_refreshtoken WHERE access_token_id = ? LIMIT 1", [t00_value(pa.int("id"))])?
+            let refreshtok: str = if next_ref.len() > 0 { next_ref[0].text("token") } else { raw.clone() }
+            let exp_epoch = t06_epoch(o, pa.text("expires"))?
+            let left: i64 = exp_epoch - now_epoch
+            let exp_in: i64 = if left < 1 { 1 } else { left }
+            return t06_token_json(pa.text("token"), refreshtok, pa.text("scope"), exp_in)
+        }
+        return t06_error(400, "invalid_grant", "Refresh token is no longer valid.")
+    }
+    let aid = if rt.is_null("access_token_id") { 0 } else { rt.int("access_token_id") }
+    if aid <= 0 { return t06_error(400, "invalid_grant", "Refresh token has no access token.") }
+    let ar = o.sql("SELECT id, token, expires, scope, resource, updated FROM oauth2_provider_accesstoken WHERE id = ? LIMIT 1", [t00_value(aid)])?
+    if ar.len() == 0 { return t06_error(400, "invalid_grant", "Refresh token has no access token.") }
+    let access = ar[0].clone()
+    let acc_exp = t06_epoch(o, access.text("expires"))?
+    if acc_exp + 2592000 <= now_epoch { return t06_error(400, "invalid_grant", "Refresh token expired.") }
+    let rotate = app.text("authorization_grant_type") == "urn:ietf:params:oauth:grant-type:device_code"
+    let rt_resource = t06_resource_list(t00_parse(rt.text("resource")) ?? std.json.Value.Null)
+    let req_rs = t06_resource_list(t00_at(args.clone(), "resource"))
+    let mut_rs = rt_resource.clone()
+    if req_rs.len() > 0 {
+        if rt_resource.len() > 0 && !t06_resource_subset(req_rs.clone(), rt_resource.clone()) { return t06_error(400, "invalid_target", "Requested resource was not granted.") }
+        mut_rs = req_rs
+    }
+    for r in mut_rs.clone() { if !t06_valid_resource(r.clone()) { return t06_error(400, "invalid_target", "Invalid resource.") } }
+    let resource_json = t06_resources_json(mut_rs.clone())
+    if !rotate {
+        let acc_updated = t06_epoch(o, access.text("updated"))?
+        if acc_exp > now_epoch && acc_updated >= now_epoch - 120 {
+            let left: i64 = acc_exp - now_epoch
+            let exp_in: i64 = if left < 1 { 1 } else { left }
+            return t06_token_json(access.text("token"), rt.text("token"), access.text("scope"), exp_in)
+        }
+        let new_access = t06_rand_hex(o, 32)?
+        let expires = t06_time_at(o, now_epoch + 3600)?
+        let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(access.int("id"))])?
+        // source_refresh_token_id stays null for the non-rotating grant (OneToOne slot free).
+        let _ = o.exec("INSERT INTO oauth2_provider_accesstoken (token, expires, scope, application_id, user_id, created, updated, source_refresh_token_id, id_token_id, token_checksum, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+            t00_textv(new_access.clone()), t00_textv(expires), t00_textv(access.text("scope")), t00_value(app.int("id")),
+            t00_value(user_id), t00_textv(now.clone()), t00_textv(now.clone()), artery.Value.Null, artery.Value.Null,
+            t00_textv(t06_sha(new_access.clone())), t00_textv(resource_json.clone()),
+        ])?
+        let naid = t00_last_id(o)?
+        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET access_token_id = ?, updated = ?, resource = ? WHERE id = ?", [t00_value(naid), t00_textv(now.clone()), t00_textv(resource_json), t00_value(rt.int("id"))])?
+        return t06_token_json(new_access, rt.text("token"), access.text("scope"), 3600)
+    }
+    // Rotating public native (device-grant) clients.
+    let old_id = rt.int("id")
+    let old_access_id = access.int("id")
+    let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(old_access_id)])?
+    let fam = if rt.is_null("token_family") || rt.text("token_family").len() == 0 { t06_rand_hex(o, 16)? } else { rt.text("token_family") }
+    let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET access_token_id = NULL, revoked = ?, updated = ? WHERE id = ?", [t00_textv(now.clone()), t00_textv(now.clone()), t00_value(old_id)])?
+    let (aid, rid, new_access, new_refresh) = t06_issue_pair(o, app.int("id"), user_id, access.text("scope"), resource_json, fam, old_id, now, now_epoch)?
+    let _ = aid; let _ = rid
+    t06_token_json(new_access, new_refresh, access.text("scope"), 3600)
+}
+
+
+pub fn t06_token(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_request", "Bad parameters.") }
+    let grant_type = t00_str_arg(args.clone(), "grant_type", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let now_epoch = t00_i64_arg(args.clone(), "now_epoch", 0)
+    if grant_type == "authorization_code" { return t06_token_authorization_code(o, args, now, now_epoch)? }
+    if grant_type == "refresh_token" { return t06_token_refresh(o, args, now, now_epoch)? }
+    if grant_type == "urn:ietf:params:oauth:grant-type:device_code" { return t07_token_device(o, args, now, now_epoch)? }
+    t06_error(400, "unsupported_grant_type", "Unsupported grant_type.")
+}
+
+pub fn t06_introspect(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("active", "false")]) }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    if token.len() == 0 { return t00_jobj([("active", "false")]) }
+    let rows = o.sql("SELECT a.token AS token, a.scope AS scope, a.expires AS expires, a.user_id AS uid, a.application_id AS aid, a.resource AS resource, app.client_id AS client_id, u.username AS username FROM oauth2_provider_accesstoken a LEFT JOIN oauth2_provider_application app ON app.id = a.application_id LEFT JOIN users_user u ON u.id = a.user_id WHERE a.token = ? LIMIT 1", [t00_textv(token.clone())])?
+    if rows.len() == 0 { return t00_jobj([("active", "false")]) }
+    let r = rows[0].clone()
+    if r.text("expires") <= now { return t00_jobj([("active", "false")]) }
+    t00_jobj([
+        ("active", "true"), ("scope", t00_jstr(r.text("scope"))),
+        ("client_id", t00_jstr(r.text("client_id"))), ("username", t00_jstr(r.text("username"))),
+        ("token_type", t00_jstr("Bearer")), ("exp", t00_jnum(t06_epoch(o, r.text("expires"))?)),
+    ])
+}
+
+pub fn t06_revoke(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    if token.len() == 0 { return t00_ok([("revoked", "0")]) }
+    let ar = o.sql("SELECT id, application_id FROM oauth2_provider_accesstoken WHERE token = ? LIMIT 1", [t00_textv(token.clone())])?
+    let rr = o.sql("SELECT id, application_id, token_family, access_token_id FROM oauth2_provider_refreshtoken WHERE token_checksum = ? OR token = ? LIMIT 1", [t00_textv(t06_sha(token.clone())), t00_textv(token.clone())])?
+    if rr.len() > 0 {
+        let r = rr[0].clone()
+        if !r.is_null("access_token_id") { let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(r.int("access_token_id"))])? }
+        if r.text("token_family").len() > 0 {
+            let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE source_refresh_token_id IN (SELECT id FROM oauth2_provider_refreshtoken WHERE token_family = ?)", [t00_textv(r.text("token_family"))])?
+        }
+        t06_revoke_family(o, r.text("token_family"), now.clone())?
+        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = COALESCE(revoked, ?), access_token_id = NULL WHERE id = ?", [t00_textv(now), t00_value(r.int("id"))])?
+    }
+    if ar.len() > 0 {
+        let a = ar[0].clone()
+        let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE id = ?", [t00_value(a.int("id"))])?
+        let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET access_token_id = NULL WHERE access_token_id = ?", [t00_value(a.int("id"))])?
+    }
+    t00_ok([("revoked", "1")])
+}
+
+pub fn t06_dcr_register(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_client_metadata", "Metadata must be JSON.") }
+    let grant_types = t00_str_list(args.clone(), "grant_types")
+    let mut_has_device = false
+    for g in grant_types.clone() { if g == "urn:ietf:params:oauth:grant-type:device_code" { mut_has_device = true } }
+    if mut_has_device { return t06_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") }
+    let auth_method = t00_str_arg(args.clone(), "token_endpoint_auth_method", "client_secret_basic")
+    let public = auth_method == "none"
+    let client_type = if public { "public" } else { "confidential" }
+    let client_id = t06_rand_hex(o, 16)?
+    let now = t00_str_arg(args.clone(), "now", "")
+    let secret_raw = if public { "" } else { t06_rand_hex(o, 32)? }
+    let salt = t06_rand_hex(o, 8)?
+    let stored_secret = if public { "" } else { t06_secret_hash(secret_raw.clone(), salt.clone()) }
+    let redirects = t00_str_list(args.clone(), "redirect_uris")
+    let redirect_text = std.text.join(redirects.clone(), " ")
+    let post_logout = t00_str_list(args.clone(), "post_logout_redirect_uris")
+    let post_logout_text = std.text.join(post_logout, " ")
+    let allowed = t00_str_list(args.clone(), "allowed_origins")
+    let allowed_text = std.text.join(allowed, " ")
+    let name = t00_str_arg(args.clone(), "client_name", "")
+    let _ = o.exec("INSERT INTO oauth2_provider_application (redirect_uris, client_type, authorization_grant_type, client_secret, name, user_id, skip_authorization, created, updated, algorithm, post_logout_redirect_uris, hash_client_secret, allowed_origins, registration_source, cimd_expires_at, client_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv(redirect_text.clone()), t00_textv(client_type), t00_textv("authorization-code"), t00_textv(stored_secret.clone()),
+        t00_textv(name.clone()), artery.Value.Null, t00_textv("0"), t00_textv(now.clone()), t00_textv(now.clone()), t00_textv(""),
+        t00_textv(post_logout_text), t00_textv(if public { "0" } else { "1" }), t00_textv(allowed_text), t00_textv("dcr"), artery.Value.Null, t00_textv(client_id.clone()),
+    ])?
+    let app_id = t00_last_id(o)?
+    let reg_token = t06_rand_hex(o, 32)?
+    let _ = o.exec("INSERT INTO oauth2_provider_accesstoken (token, expires, scope, application_id, user_id, created, updated, source_refresh_token_id, id_token_id, token_checksum, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv(reg_token.clone()), t00_textv("9999-12-31T23:59:59Z"), t00_textv("oauth2_provider:registration"),
+        t00_value(app_id), artery.Value.Null, t00_textv(now.clone()), t00_textv(now.clone()), artery.Value.Null, artery.Value.Null,
+        t00_textv(t06_sha(reg_token.clone())), t00_textv("[]"),
+    ])?
+    let now_epoch = t00_i64_arg(args, "now_epoch", 0)
+    let redirect_json = t00_jarr({ let out: Vec<str> = []; for r in redirects { out.push(t00_jstr(r)) }; out })
+    t00_ok([
+        ("client_id", t00_jstr(client_id)), ("client_secret", t00_jstr(secret_raw)),
+        ("registration_access_token", t00_jstr(reg_token)), ("client_name", t00_jstr(name)),
+        ("client_id_issued_at", t00_jnum(now_epoch)), ("client_secret_expires_at", t00_jnum(0)),
+        ("redirect_uris", redirect_json), ("grant_types", t00_jarr([t00_jstr("authorization_code"), t00_jstr("refresh_token")])),
+        ("token_endpoint_auth_method", t00_jstr(auth_method.clone())), ("scope", t00_jstr("tasks")),
+        ("application_id", t00_jnum(app_id)),
+    ])
+}
+
+pub fn t06_dcr_update(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_client_metadata", "Bad parameters.") }
+    let client_id = t00_str_arg(args.clone(), "path_client_id", "")
+    let reg_token = t00_str_arg(args.clone(), "registration_access_token", "")
+    let .Some(app) = t06_app(o, client_id.clone())? else { return t06_error(401, "invalid_token", "Unknown registration.") }
+    let tr = o.sql("SELECT id, application_id, scope, expires FROM oauth2_provider_accesstoken WHERE token = ? LIMIT 1", [t00_textv(reg_token.clone())])?
+    if tr.len() == 0 || tr[0].int("application_id") != app.int("id") || tr[0].text("scope") != "oauth2_provider:registration" {
+        return t06_error(401, "invalid_token", "Invalid registration access token.")
+    }
+    let grant_types = t00_str_list(args.clone(), "grant_types")
+    for g in grant_types { if g == "urn:ietf:params:oauth:grant-type:device_code" { return t06_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") } }
+    let name = t00_str_arg(args.clone(), "client_name", app.text("name"))
+    let redirects = t00_str_list(args.clone(), "redirect_uris")
+    let mut_redirects = app.text("redirect_uris")
+    if t00_has_arg(args.clone(), "redirect_uris") { mut_redirects = std.text.join(redirects, " ") }
+    let now = t00_str_arg(args.clone(), "now", "")
+    let _ = o.exec("UPDATE oauth2_provider_application SET name = ?, redirect_uris = ?, updated = ? WHERE id = ?", [t00_textv(name.clone()), t00_textv(mut_redirects), t00_textv(now), t00_value(app.int("id"))])?
+    t00_ok([
+        ("client_id", t00_jstr(client_id)), ("client_name", t00_jstr(name)),
+        ("registration_access_token", t00_jstr(reg_token)), ("scope", t00_jstr("tasks")),
+    ])
+}
