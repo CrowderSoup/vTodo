@@ -173,12 +173,24 @@ fn t10_py_str(v: std.json.Value) -> str {
 
 fn t10_tags_text(json_text: str) -> str {
     let .Some(v) = t00_parse(json_text) else { return "" }
-    let .List { items } = v else {
-        return t10_py_str(v)
+    match v {
+        .Null => "".clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(t10_py_str(items[i].clone())) }
+            std.text.join(parts, ", ")
+        },
+        .Str { value } => {
+            let parts: Vec<str> = []
+            for c in value.chars() {
+                let one = ""
+                one.push_scalar(c)
+                parts.push(one)
+            }
+            std.text.join(parts, ", ")
+        },
+        _ => t10_py_str(v),
     }
-    let parts: Vec<str> = []
-    for i in 0..items.len() { parts.push(t10_py_str(items[i].clone())) }
-    std.text.join(parts, ", ")
 }
 
 fn t10_activity(o: artery.Durable, task_id: i64, task_pk: i64, task_owner: i64, ws: i64, actor: i64, source: str, action: str, field: str, old: str, new: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
@@ -217,7 +229,7 @@ fn t10_is_mine(o: artery.Durable, viewer: i64, owner_id: i64, assignee_id: i64, 
     false
 }
 
-fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64, now: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t10_task_json_mine(o: artery.Durable, row: artery.Row, viewer: i64, now: str, mine_override: Option<bool>) -> str needs { artery.Storage } fails { artery.BindingError } {
     let id = row.int("id")
     let ws = row.int("workspace_id")
     let proj_id: i64 = if row.is_null("project_id") { 0 } else { row.int("project_id") }
@@ -231,7 +243,10 @@ fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64, now: str) -> s
     let mut_is_blocked: bool = false
     let blocker_rows = o.sql("SELECT t.id FROM tasks_taskdependency d JOIN tasks_task t ON t.id = d.blocker_id WHERE d.blocked_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL LIMIT 1", [t00_value(id)])?
     if blocker_rows.len() > 0 { mut_is_blocked = true }
-    let mut_is_mine = t10_is_mine(o, viewer, owner_id, assignee_id, ws)?
+    let mut_is_mine = match mine_override {
+        .Some(v) => v,
+        .None => t10_is_mine(o, viewer, owner_id, assignee_id, ws)?,
+    }
     let tags_json = if row.is_null("tags") { "[]".clone() } else { row.text("tags") }
     let tags = t00_parse(tags_json) ?? std.json.Value.Null
     let due_date: str = if row.is_null("due_date") { "" } else { row.text("due_date") }
@@ -269,9 +284,18 @@ fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64, now: str) -> s
     t00_jobj(pairs)
 }
 
+fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64, now: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    t10_task_json_mine(o, row, viewer, now, .None)?
+}
+
 fn t10_update_task_json(o: artery.Durable, task_id: i64, viewer: i64, now: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(row) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     t10_task_json(o, row, viewer, now)?
+}
+
+fn t10_update_task_json_mine(o: artery.Durable, task_id: i64, viewer: i64, now: str, mine_override: Option<bool>) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(row) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
+    t10_task_json_mine(o, row, viewer, now, mine_override)?
 }
 
 fn t10_days_before(start: Option<std.json.Value>, end_v: std.json.Value) -> bool {
@@ -425,7 +449,7 @@ pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.
     let title = vsuite.trim(t00_str_arg(args.clone(), "title", ""))
     if title.len() == 0 { return t00_err("title_blank") }
     if std.text.char_count(title.clone()) > 500 { return t00_err("title_too_long") }
-    let notes = t00_str_arg(args.clone(), "notes", "")
+    let notes = vsuite.trim(t00_str_arg(args.clone(), "notes", ""))
     let status = { let s = vsuite.trim(t00_str_arg(args.clone(), "status", "todo")); if s.len() == 0 { "todo".clone() } else { s } }
     let .Some(status_done) = t10_status_done(o, mut_ws, status.clone())? else { return t00_err("invalid_status") }
     let due_date_raw = vsuite.trim(t00_str_arg(args.clone(), "due_date", ""))
@@ -548,7 +572,7 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
         mut_title = x
     }
     let mut_notes = old_notes.clone()
-    if t00_has_arg(args.clone(), "notes") { mut_notes = t00_str_arg(args.clone(), "notes", "") }
+    if t00_has_arg(args.clone(), "notes") { mut_notes = vsuite.trim(t00_str_arg(args.clone(), "notes", "")) }
     let mut_due_date = old_due_date.clone()
     if t00_has_arg(args.clone(), "due_date") {
         let x = vsuite.trim(t00_str_arg(args.clone(), "due_date", ""))
@@ -628,7 +652,9 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     let mut_move_to = ""
     if t00_has_arg(args.clone(), "status") {
         let x = vsuite.trim(t00_str_arg(args.clone(), "status", ""))
-        if x.len() == 0 || t10_status_done(o, ws, x.clone())? is .None { return t00_err("invalid_status") }
+        if x.len() == 0 || t10_status_done(o, ws, x.clone())? is .None {
+            return t00_jobj([("ok","false"),("error",t00_jstr("invalid_status")),("message",t00_jstr("'${x}' is not a valid status for this task."))])
+        }
         if x != mut_status { mut_move_to = x.clone() }
     }
     // Validate all before writing.
@@ -680,7 +706,14 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     if mut_move_to.len() > 0 {
         let _ = t10_move_internal(o, task_id, actor_id, mut_move_to, source, now, now_epoch, local_date)?
     }
-    t00_ok([("task", t10_update_task_json(o, task_id, actor_id, now.clone())?)])
+    let mine_override: Option<bool> = if old_assignee != mut_assignee {
+        .Some(t10_is_mine(o, actor_id, old_owner, old_assignee, ws)?)
+    } else { .None }
+    if mine_override is .Some(m) {
+        t00_ok([("task", t10_update_task_json_mine(o, task_id, actor_id, now.clone(), .Some(m))?)])
+    } else {
+        t00_ok([("task", t10_update_task_json(o, task_id, actor_id, now.clone())?)])
+    }
 }
 
 pub fn t10_task_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {

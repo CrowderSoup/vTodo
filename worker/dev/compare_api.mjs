@@ -486,6 +486,139 @@ async function runCreate() {
 	}
 }
 
+async function runUpdate() {
+	const g = group("update");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, body = {}) => {
+		const res = await compare(g, `make ${label}`, { method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared, body: { title: `Update ${label}`, ...body } });
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const patch = (id, body, extra = {}) => ({ method: "PATCH", path: `/api/v1/tasks/${id}/`, auth: extra.auth ?? owner, headers: extra.headers ?? shared, body });
+	const wpatch = async (label, id, body, extra = {}, opts = {}) => writeAndRead(g, label, patch(id, body, extra), opts);
+	const base = await mk("base");
+	await wpatch("title", base, { title: "Renamed task" }, {}, { list: true });
+	await wpatch("notes", base, { notes: "new notes\r\nsecond line" });
+	await wpatch("notes spaces", base, { notes: "  padded  " });
+	await wpatch("unknown field", base, { title: "Unknown ignored", no_such_field: 1 });
+	await wpatch("title absent leaves", base, { notes: "kept title" });
+
+	// validation errors on update
+	for (const [label, body] of [
+		["title blank", { title: "   " }],
+		["title null", { title: null }],
+		["title long", { title: "y".repeat(501) }],
+		["bad due date", { due_date: "2026-02-30" }],
+		["bad due time", { due_date: "2026-01-01", due_time: "25:00" }],
+		["negative duration", { duration_minutes: -1 }],
+		["big duration", { duration_minutes: 32768 }],
+		["duration type", { duration_minutes: "abc" }],
+		["negative recurrence", { recurrence_days: -1 }],
+		["big recurrence", { recurrence_days: 32768 }],
+		["bad recurrence from", { recurrence_from: "weekly" }],
+		["project archived", { project: 31 }],
+		["project other workspace", { project: 33 }],
+		["project missing", { project: 9999 }],
+		["assignee viewer", { assignee: 3 }],
+		["assignee missing", { assignee: 9999 }],
+		["invalid status", { status: "nope" }],
+		["fields error", { title: "Should rollback", custom_fields: { Priority: "Bogus" } }],
+	]) {
+		await compare(g, label, patch(base, body));
+	}
+	await compare(g, "base read after errors", { path: `/api/v1/tasks/${base}/`, auth: owner, headers: shared });
+	await compare(g, "base activity after errors", { path: `/api/v1/tasks/${base}/activity/`, auth: owner, headers: shared });
+
+	// dates, times and reschedule
+	const dates = await mk("dates", { due_date: "2026-01-02", due_time: "09:00" });
+	await wpatch("due date", dates, { due_date: "2026-02-03" });
+	await wpatch("due time micro", dates, { due_time: "10:11:12.000034" });
+	await wpatch("due time clear", dates, { due_time: null });
+	await wpatch("due date and time", dates, { due_date: "2026-03-04", due_time: "07:08" });
+	await wpatch("due time alone", dates, { due_time: "06:07:08" });
+
+	const statusT = await mk("status");
+	await wpatch("status in progress", statusT, { status: "in_progress" });
+	await wpatch("status same", statusT, { status: "in_progress" });
+	await wpatch("status done", statusT, { status: "done" });
+	await wpatch("status reopen", statusT, { status: "todo" });
+	await wpatch("status done again", statusT, { status: "done" });
+
+	const rec = await mk("recurring", { status: "todo", recurrence_days: 2, recurrence_from: "completion", due_date: "2026-06-01", due_time: "08:30", tags: ["r"] });
+	await wpatch("recurring complete", rec, { status: "done" }, {}, { list: true });
+	const recDue = await mk("recurring due", { status: "todo", recurrence_days: 3, recurrence_from: "due_date", due_date: "2026-06-10" });
+	await wpatch("recurring due complete", recDue, { status: "done" }, {}, { list: true });
+
+	// tags, archive, recurrence edits, project and assignee
+	const misc = await mk("misc");
+	await wpatch("tags list", misc, { tags: ["a", "b c"] });
+	await wpatch("tags string", misc, { tags: "x,y" });
+	await wpatch("tags numbers", misc, { tags: [1, null, true] });
+	await wpatch("recurrence days", misc, { recurrence_days: 5 });
+	await wpatch("recurrence from", misc, { recurrence_from: "due_date" });
+	await wpatch("duration", misc, { duration_minutes: 15 });
+	await wpatch("project set", misc, { project: 30 });
+	await wpatch("assignee set", misc, { assignee: 2 });
+	await wpatch("assignee agent", misc, { assignee: 5 });
+	await wpatch("assignee null", misc, { assignee: null });
+	await wpatch("project null", misc, { project: null });
+	await wpatch("archive", misc, { is_archived: true });
+	await wpatch("unarchive", misc, { is_archived: false });
+	await wpatch("archive string", misc, { is_archived: "true" });
+
+	// custom fields
+	const fields = await mk("fields", { project: 30 });
+	await wpatch("fields set", fields, { custom_fields: { Priority: "Normal", Score: 4.5, Flag: true, When: "2026-09-10", Notes: "field note" } }, {}, { list: true });
+	await wpatch("fields reason set", fields, { custom_fields: { "Waiting on": 2 }, field_reasons: { "Waiting on": "need member" } });
+	await wpatch("fields reason only", fields, { field_reasons: { "Waiting on": "still waiting" } });
+	await wpatch("fields same value reason", fields, { custom_fields: { "Waiting on": 2 }, field_reasons: { "Waiting on": "third reason" } });
+	await wpatch("fields clear waiting", fields, { custom_fields: { "Waiting on": null } });
+	await wpatch("fields checkbox false", fields, { custom_fields: { Flag: false } });
+	await wpatch("fields clear score", fields, { custom_fields: { Score: null } });
+	await wpatch("fields text clear", fields, { custom_fields: { Notes: "" } });
+	for (const [label, body] of [
+		["fields unknown", { custom_fields: { NoSuch: "x" } }],
+		["fields bad select", { custom_fields: { Priority: "Bogus" } }],
+		["fields missing reason", { custom_fields: { "Waiting on": 2 } }],
+		["fields bad number", { custom_fields: { Score: "abc" } }],
+		["fields bad date", { custom_fields: { When: "2026-02-30" } }],
+		["fields bad checkbox", { custom_fields: { Flag: "maybe" } }],
+		["fields bad person", { custom_fields: { "Waiting on": "Nobody" }, field_reasons: { "Waiting on": "x" } }],
+		["fields bad reason field", { field_reasons: { NoSuch: "x" } }],
+	]) {
+		await compare(g, label, patch(fields, body));
+	}
+	await compare(g, "fields read after errors", { path: `/api/v1/tasks/${fields}/`, auth: owner, headers: shared });
+	await compare(g, "fields activity after errors", { path: `/api/v1/tasks/${fields}/activity/`, auth: owner, headers: shared });
+
+	// auth, workspace and role
+	const roles = await mk("roles");
+	await wpatch("member updates", roles, { title: "Member edit" }, { auth: makeAuth("member", "api") });
+	await wpatch("agent updates", roles, { title: "Agent edit" }, { auth: makeAuth("owner-agent", "api") });
+	await wpatch("session updates", roles, { title: "Session edit" }, { auth: makeAuth("owner", "session") });
+	await wpatch("oauth updates", roles, { title: "OAuth edit" }, { auth: makeAuth("owner", "oauth") });
+	await wpatch("device oauth updates", roles, { title: "Device OAuth edit" }, { auth: makeAuth("owner", "oauth_device") });
+	for (const [label, extra] of [
+		["viewer", { auth: makeAuth("viewer", "api") }],
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["expired oauth", { auth: makeAuth("owner", "oauth_expired") }],
+		["no auth", { auth: undefined }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["wrong workspace header", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace header", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace header", { headers: { "x-workspace-id": "abc" } }],
+	]) {
+		await compare(g, `auth ${label}`, patch(roles, { title: "Should fail" }, extra));
+	}
+	for (const [label, method, path] of [
+		["put", "PUT", `/api/v1/tasks/${roles}/`],
+		["missing", "PATCH", "/api/v1/tasks/999999/"],
+		["non numeric", "PATCH", "/api/v1/tasks/abc/"],
+	]) {
+		await compare(g, `method ${label}`, { method, path, auth: owner, headers: shared, body: { title: "x" } });
+	}
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -594,6 +727,7 @@ async function main() {
 	const want = (name) => only.length === 0 || only.includes(name);
 	if (want("reading")) await runReading();
 	if (want("create")) await runCreate();
+	if (want("update")) await runUpdate();
 }
 
 let failed = false;
