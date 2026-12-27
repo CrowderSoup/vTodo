@@ -236,6 +236,14 @@ fn t06_revoke_family(o: artery.Durable, family: str, now: str) needs { artery.St
     let _ = o.exec("UPDATE oauth2_provider_refreshtoken SET revoked = ?, access_token_id = NULL WHERE token_family = ? AND revoked IS NULL", [t00_textv(now), t00_textv(family)])?
 }
 
+fn t06_rehash_if_old(o: artery.Durable, app_id: i64, stored: str, given: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    if stored.starts_with("pbkdf2_sha256$") {
+        let salt = t06_rand_hex(o, 8)?
+        let fresh = t06_secret_hash(given.clone(), salt)
+        let _ = o.exec("UPDATE oauth2_provider_application SET client_secret = ?, updated = ? WHERE id = ? AND client_secret = ?", [t00_textv(fresh), t00_textv(now), t00_value(app_id), t00_textv(stored)])?
+    }
+}
+
 priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, now: str, now_epoch: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let (app_opt, cid, csec) = t06_app_with_args(o, args.clone())?
     let .Some(app) = app_opt else { return t06_error(401, "invalid_client", "Unknown client.") }
@@ -243,6 +251,7 @@ priv fn t06_token_authorization_code(o: artery.Durable, args: std.json.Value, no
         if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
             return t06_error(401, "invalid_client", "Client authentication failed.")
         }
+        t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let code = t00_str_arg(args.clone(), "code", "")
     let redirect_uri = t00_str_arg(args.clone(), "redirect_uri", "")
@@ -277,6 +286,7 @@ priv fn t06_token_refresh(o: artery.Durable, args: std.json.Value, now: str, now
         if csec.len() == 0 || !t06_secret_ok(app.text("client_secret"), app.int("hash_client_secret") != 0, csec.clone()) {
             return t06_error(401, "invalid_client", "Client authentication failed.")
         }
+        t06_rehash_if_old(o, app.int("id"), app.text("client_secret"), csec.clone(), now.clone())?
     }
     let raw = t00_str_arg(args.clone(), "refresh_token", "")
     if raw.len() == 0 { return t06_error(400, "invalid_request", "Missing refresh_token.") }
