@@ -1,6 +1,6 @@
-// Copies worker/static into build/static.mjs for worker.js (embedded assets + Range video).
-// Hashed aliases follow Django's ManifestStaticFilesStorage names when the reference
-// manifest is available at build time; otherwise a content hash alias is added too.
+// Copies the Django static assets (worker/static is the exact mirror of static/) into
+// build/static.mjs with Django ManifestStaticFilesStorage hashed names and rewritten CSS,
+// and writes app/t03_web_assets.blood so pages use the same /static/<hashed> URLs as Django.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,9 +11,10 @@ const dir = path.join(root, "static");
 const out = path.join(root, "build");
 fs.mkdirSync(out, { recursive: true });
 
-const types = {
-	".css": "text/css; charset=utf-8",
-	".js": "text/javascript; charset=utf-8",
+// WhiteNoise's MediaTypes adds charset="utf-8" for text/* and application/javascript/json.
+const TYPES = {
+	".css": 'text/css; charset="utf-8"',
+	".js": 'text/javascript; charset="utf-8"',
 	".json": "application/json",
 	".svg": "image/svg+xml",
 	".png": "image/png",
@@ -22,10 +23,11 @@ const types = {
 	".webp": "image/webp",
 	".woff2": "font/woff2",
 	".mp4": "video/mp4",
-	".md": "text/markdown; charset=utf-8",
+	".md": 'text/markdown; charset="utf-8"',
 	".ico": "image/x-icon",
-	".txt": "text/plain; charset=utf-8",
+	".txt": 'text/plain; charset="utf-8"',
 };
+const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|manifest)|image\/svg)/;
 function walk(at, rel = "") {
 	const found = [];
 	for (const e of fs.readdirSync(at, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -37,25 +39,83 @@ function walk(at, rel = "") {
 	}
 	return found;
 }
-const files = {};
-const aliases = new Map();
-const djangoManifest = path.join(root, "..", "staticfiles", "staticfiles.json");
-if (fs.existsSync(djangoManifest)) {
-	try {
-		const paths = JSON.parse(fs.readFileSync(djangoManifest, "utf8")).paths ?? {};
-		for (const [plain, hashed] of Object.entries(paths)) aliases.set(plain, [hashed]);
-	} catch {}
-}
+const md5_12 = (buf) => createHash("md5").update(buf).digest("hex").slice(0, 12);
+const entries = [];
 for (const [rel, full] of walk(dir)) {
 	const bytes = fs.readFileSync(full);
 	const ext = path.extname(rel).toLowerCase();
-	const entry = { t: types[ext] ?? "application/octet-stream", b: bytes.toString("base64"), h: createHash("sha256").update(bytes).digest("hex").slice(0, 16) };
-	const dirname = path.posix.dirname(rel);
-	const base = path.posix.basename(rel, ext);
-	const hashed = `${dirname === "." ? "" : dirname + "/"}${base}.${entry.h}${ext}`;
-	files[rel] = entry;
-	files[hashed] = entry;
-	for (const extra of aliases.get(rel) ?? []) files[extra] = entry;
+	entries.push({ rel, ext, bytes, type: TYPES[ext] ?? "application/octet-stream" });
+}
+// Django hashes every file's original bytes first, then rewrites CSS url() references to the
+// hashed target and re-hashes the rewritten CSS (up to 5 passes for CSS chains).
+const baseHash = new Map();
+for (const e of entries) {
+	const at = e.rel.lastIndexOf(".");
+	baseHash.set(e.rel, `${e.rel.slice(0, at)}.${md5_12(e.bytes)}${e.rel.slice(at)}`);
+}
+const hashedRel = new Map(baseHash);
+const cssRewritten = new Map();
+const posix = path.posix;
+function rewriteCss(rel, text, hashMap) {
+	let changed = false;
+	const out = text.replace(/url\((['"]?)\s*(.*?)\1\)/g, (whole, quote, rawUrl) => {
+		const url = rawUrl;
+		if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("//")) return whole;
+		if (url.startsWith("/") && !url.startsWith("/static/")) return whole;
+		const hashAt = url.indexOf("#");
+		const fragment = hashAt >= 0 ? url.slice(hashAt) : "";
+		const noFrag = hashAt >= 0 ? url.slice(0, hashAt) : url;
+		const queryAt = noFrag.indexOf("?");
+		const urlPath = queryAt >= 0 ? noFrag.slice(0, queryAt) : noFrag;
+		if (!urlPath) return whole;
+		let target;
+		if (urlPath.startsWith("/static/")) target = urlPath.slice("/static/".length);
+		else target = posix.join(posix.dirname(rel), urlPath);
+		target = decodeURIComponent(target);
+		const hashed = hashMap.get(target);
+		if (!hashed) return whole;
+		const parts = urlPath.split("/");
+		const transformed = parts.slice(0, -1).concat(hashed.split("/").slice(-1)).join("/");
+		changed = true;
+		const suffix = (queryAt >= 0 ? noFrag.slice(queryAt) : "") + fragment;
+		return `url(${quote}${transformed}${suffix}${quote})`;
+	});
+	return changed ? { text: out, bytes: Buffer.from(out, "utf8") } : null;
+}
+// Iterate CSS files from deepest to shallowest like Django; re-hash after each change.
+for (let pass = 0; pass < 5; pass++) {
+	let any = false;
+	const cssEntries = entries.filter((e) => e.ext === ".css").sort((a, b) => b.rel.split("/").length - a.rel.split("/").length);
+	for (const e of cssEntries) {
+		const srcText = e.bytes.toString("utf8");
+		const curText = cssRewritten.has(e.rel) ? cssRewritten.get(e.rel).toString("utf8") : srcText;
+		const rewritten = rewriteCss(e.rel, curText, hashedRel);
+		if (rewritten && rewritten.text !== curText) {
+			cssRewritten.set(e.rel, rewritten.bytes);
+			const at = e.rel.lastIndexOf(".");
+			hashedRel.set(e.rel, `${e.rel.slice(0, at)}.${md5_12(rewritten.bytes)}${e.rel.slice(at)}`);
+			any = true;
+		}
+	}
+	if (!any) break;
+}
+const files = {};
+const assets = [];
+for (const e of entries) {
+	const plain = { t: e.type, b: e.bytes.toString("base64"), h: md5_12(e.bytes), c: COMPRESSIBLE.test(e.type) ? 1 : 0, i: 0, n: e.rel };
+	files[e.rel] = plain;
+	const hrel = hashedRel.get(e.rel);
+	const hbytes = cssRewritten.get(e.rel) ?? e.bytes;
+	if (hrel && hrel !== e.rel) {
+		files[hrel] = { t: e.type, b: hbytes.toString("base64"), h: md5_12(hbytes), c: COMPRESSIBLE.test(e.type) ? 1 : 0, i: 1, n: e.rel };
+	}
+	assets.push([e.rel, hrel ?? e.rel]);
 }
 fs.writeFileSync(path.join(out, "static.mjs"), `// Generated by tools/static.mjs. Do not edit.\nexport const staticFiles = ${JSON.stringify(files)};\n`);
-console.log(`static: ${walk(dir).length} files -> build/static.mjs (${Object.keys(files).length} names)`);
+let blood = "/// Generated by tools/static.mjs from static/. Do not edit by hand.\nnamespace vtodo\n\npub fn t03_asset(path: str) -> str {\n";
+for (const [rel, hashed] of assets) {
+	blood += `    if path == ${JSON.stringify(rel)} { return ${JSON.stringify(hashed)} }\n`;
+}
+blood += "    path.clone()\n}\n";
+fs.writeFileSync(path.join(root, "app", "t03_web_assets.blood"), blood);
+console.log(`static: ${entries.length} files -> build/static.mjs (${Object.keys(files).length} names)`);

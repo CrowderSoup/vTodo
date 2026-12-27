@@ -30,10 +30,11 @@ function bytesOf(name, entry) {
 	}
 	return decode(entry.b);
 }
-function secHeaders(headers, url, env) {
+function secHeaders(headers, url, env, frame = true) {
 	headers.set("x-content-type-options", "nosniff");
 	headers.set("referrer-policy", "same-origin");
-	headers.set("x-frame-options", "DENY");
+	headers.set("cross-origin-opener-policy", "same-origin");
+	if (frame) headers.set("x-frame-options", "DENY");
 	headers.set("content-security-policy", CSP(env));
 	if (url.protocol === "https:") headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
 }
@@ -65,25 +66,23 @@ function rangeOf(value, size) {
 function serveStatic(request, url, env) {
 	if (!staticAllowed(url, env)) return null;
 	const name = decodeURIComponent(url.pathname.slice("/static/".length));
-	if (!Object.hasOwn(staticFiles, name)) {
-		const r = new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
-		secHeaders(r.headers, url, env);
-		return r;
-	}
+	if (!Object.hasOwn(staticFiles, name)) return null;
 	if (request.method !== "GET" && request.method !== "HEAD") {
-		const r = new Response("Method Not Allowed\n", { status: 405, headers: { "content-type": "text/plain; charset=utf-8", allow: "GET, HEAD" } });
-		secHeaders(r.headers, url, env);
-		return r;
+		const headers = new Headers({ allow: "GET, HEAD" });
+		secHeaders(headers, url, env, false);
+		return new Response(null, { status: 405, headers });
 	}
 	const entry = staticFiles[name];
 	const all = bytesOf(name, entry);
 	const headers = new Headers({
 		"content-type": entry.t,
-		"cache-control": "public, max-age=31536000, immutable",
+		"cache-control": entry.i ? "max-age=315360000, public, immutable" : "max-age=60, public",
+		"access-control-allow-origin": "*",
 		"accept-ranges": "bytes",
 		etag: `"${entry.h}"`,
 	});
-	secHeaders(headers, url, env);
+	if (entry.c) headers.set("vary", "Accept-Encoding");
+	secHeaders(headers, url, env, false);
 	const inm = request.headers.get("if-none-match");
 	if (inm && inm.split(",").some((x) => x.trim() === `"${entry.h}"`)) {
 		return new Response(null, { status: 304, headers });
@@ -114,14 +113,19 @@ async function gzipBody(body) {
 	const stream = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
 	return new Uint8Array(await new Response(stream).arrayBuffer());
 }
+function addVary(headers, value) {
+	const cur = headers.get("vary") ?? "";
+	const items = cur.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+	if (!items.includes(value.toLowerCase())) headers.set("vary", cur ? `${cur}, ${value}` : value);
+}
 async function finishResponse(request, response, headers) {
 	if (wantsGzip(request, response)) {
 		const body = await response.arrayBuffer();
 		if (body.byteLength >= 500) {
 			const out = await gzipBody(body);
 			headers.set("content-encoding", "gzip");
-			headers.delete("content-length");
-			headers.append("vary", "Accept-Encoding");
+			headers.set("content-length", String(out.length));
+			addVary(headers, "Accept-Encoding");
 			return new Response(out, { status: response.status, statusText: response.statusText, headers });
 		}
 		return new Response(body, { status: response.status, statusText: response.statusText, headers });

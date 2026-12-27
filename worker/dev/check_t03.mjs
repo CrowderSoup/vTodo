@@ -143,8 +143,8 @@ try {
 	const cssBytes = fs.readFileSync(path.join(root, "static/app.css"));
 	const cssNew = await request(mf, `${NEW}/static/app.css`);
 	eq(cssNew.res.status, 200, "static css 200");
-	eq(cssNew.res.headers.get("content-type"), "text/css; charset=utf-8", "static css type");
-	eq(cssNew.res.headers.get("cache-control"), "public, max-age=31536000, immutable", "static css cache");
+	eq(cssNew.res.headers.get("content-type"), 'text/css; charset="utf-8"', "static css type");
+	eq(cssNew.res.headers.get("cache-control"), "max-age=60, public", "static css cache");
 	eq(cssNew.res.headers.get("accept-ranges"), "bytes", "static css range hdr");
 	ok(Buffer.from(cssNew.bytes).equals(cssBytes), "static css exact bytes");
 	const cssOld = await request(mf, `${OLD}/static/app.css`);
@@ -158,14 +158,16 @@ try {
 	const gz = await request(mf, `${NEW}/.well-known/oauth-authorization-server`, { headers: { "accept-encoding": "gzip" } });
 	ok(gz.gzip, "gzip response on JSON");
 	eq(JSON.parse(gz.text).issuer, `${NEW}/o`, "gzip decodes");
-	// Hashed alias produced from Django's manifest (app.2fba2e124b48.css) if present.
-	const manifest = path.join(root, "..", "staticfiles", "staticfiles.json");
-	if (fs.existsSync(manifest)) {
-		const hashed = JSON.parse(fs.readFileSync(manifest, "utf8")).paths["app.css"];
+	// Hashed alias produced by tools/static.mjs with Django's manifest naming.
+	const { staticFiles } = await import(path.join(root, "build", "static.mjs"));
+	const hashed = Object.keys(staticFiles).find((k) => staticFiles[k].n === "app.css" && staticFiles[k].i === 1);
+	if (hashed) {
 		const h = await request(mf, `${NEW}/static/${hashed}`);
 		eq(h.res.status, 200, `static hashed ${hashed}`);
-		ok(Buffer.from(h.bytes).equals(cssBytes), "static hashed bytes");
+		eq(h.res.headers.get("cache-control"), "max-age=315360000, public, immutable", "static hashed cache");
+		ok(Buffer.from(h.bytes).equals(Buffer.from(staticFiles[hashed].b, "base64")), "static hashed bytes");
 	}
+	eq((await request(mf, `${NEW}/static/not-a-file.js`)).res.status, 404, "static missing html 404");
 	const video = fs.readFileSync(path.join(root, "static/landing/blocked.mp4"));
 	const part = await request(mf, `${NEW}/static/landing/blocked.mp4`, { headers: { range: "bytes=0-99" } });
 	eq(part.res.status, 206, "video range 206");

@@ -84,19 +84,9 @@ fn t03_upper(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-fn t03_csp() -> str needs { artery.Vars } {
-    let upload = artery.Vars.get("VUPLOAD_UPLOAD_ORIGIN") ?? "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
-    let sentry = artery.Vars.get("SENTRY_BROWSER_DSN") ?? ""
-    let connect = if sentry.len() > 0 { "connect-src 'self' ${upload} https://errors.crowder.cloud" } else { "connect-src 'self' ${upload}" }
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-}
-
 fn t03_sec(mut res: artery.Response, url: str) needs { artery.Vars } {
-    res.headers.set("x-content-type-options", "nosniff")
-    res.headers.set("referrer-policy", "same-origin")
-    res.headers.set("x-frame-options", "DENY")
-    if url.starts_with("https://") { res.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains") }
-    res.headers.set("content-security-policy", t03_csp())
+    let origin = if url.starts_with("https://") { "https://" } else { "" }
+    t19_security_headers(mut res, origin, true)
 }
 
 fn t03_json(body: str) -> artery.Response {
@@ -111,9 +101,8 @@ fn t03_plain(status: u16, body: str) -> artery.Response {
     res
 }
 
-fn t03_html_not_found() -> artery.Response {
-    let body = "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Not Found</title>\n</head>\n<body>\n  <h1>Not Found</h1><p>The requested resource was not found on this server.</p>\n</body>\n</html>\n"
-    artery.Response.html(404, artery.SafeHtml.trusted(body))
+fn t03_html_not_found(origin: str) -> artery.Response needs { artery.Vars } {
+    t19_html_response(404, t19_404_html(), origin, false)
 }
 
 fn t03_trusted_apps() -> Vec<vsuite.AppAddresses> needs { artery.Vars } {
@@ -180,6 +169,20 @@ fn t03_assetlinks_json() -> str needs { artery.Vars } {
     ])])
 }
 
+fn t03_up_response(path: str, origin: str) -> artery.Response needs { artery.Vars } {
+    if path == "/up/" {
+        let res = t19_text_response(200, "OK".clone(), "text/html; charset=utf-8", origin.clone(), true, false, "")
+        res
+    } else {
+        let res = artery.Response.text(200, "OK")
+        res.headers.set("content-type", "text/plain; charset=utf-8")
+        res.headers.set("content-length", "2")
+        t19_vary(mut res, true, false, false)
+        t19_security_headers(mut res, origin, true)
+        res
+    }
+}
+
 pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.Response needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
     let _ = unused_path
     let url = req.url.clone()
@@ -192,16 +195,13 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
 
     // Dev health on the local Miniflare host.
     if dev_host && (path == "/up" || path == "/up/") {
-        let r = t03_plain(200, "OK")
-        t03_sec(mut r, url)
-        return r
+        return t03_up_response(path.clone(), origin.clone())
     }
 
     // Unknown hosts get 404, never a trusted origin.
     if !dev_host && vsuite.address_of(url, [t03_app_addresses()]) is .None {
-        let r = t03_plain(404, "Not Found\n")
-        t03_sec(mut r, url)
-        return r
+        let origin_h = if url.starts_with("https://") { "https://" } else { "" }
+        return t19_html_response(404, t19_404_html(), origin_h, false)
     }
 
     // The old MCP hostname only serves a small program surface; all else is a plain 404.
@@ -230,8 +230,7 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
 
     // Removed allauth/web sign-in and Django admin routes are 404 at both addresses.
     if path.starts_with("/accounts/") || path == "/accounts" || path == "/admin" || path.starts_with("/admin/") {
-        let r = t03_plain(404, "Not Found\n")
-        t03_sec(mut r, url)
+        let r = t19_html_response(404, t19_404_html(), origin.clone(), false)
         return r
     }
 
@@ -267,9 +266,7 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
 
     // Program endpoints and shell answers at both addresses (and new host).
     if path == "/up" || path == "/up/" {
-        let r = t03_plain(200, "OK")
-        t03_sec(mut r, url)
-        return r
+        return t03_up_response(path.clone(), origin.clone())
     }
     if path == "/.well-known/assetlinks.json" {
         if method != "GET" {
@@ -358,7 +355,7 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
         t03_sec(mut r, url)
         return r
     }
-    let r = t03_html_not_found()
+    let r = t03_html_not_found(origin.clone())
     t03_sec(mut r, url)
     r
 }
