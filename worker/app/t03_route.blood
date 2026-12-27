@@ -229,6 +229,8 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
     }
 
     // Closed until opened, and closed again for rollback: only health stays 200.
+    // The object wrapper also checks inside each write call itself, so a request held
+    // between this check and its write still gets 503 once the service closes.
     if path != "/up" && path != "/up/" {
         if t01_closed_gate()? is .Some(g0) {
             let g = g0
@@ -488,4 +490,34 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
     let r = t03_html_not_found(origin.clone())
     t03_sec(mut r, url)
     r
+}
+
+
+/// Calls the HTTP handler and turns the object guard's closed refusal into the
+/// same 503 JSON + Retry-After response as before, for both JSON and HTML routes.
+pub fn t03_dispatch(req: artery.Request, path: str, method: str) -> artery.Response needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let out: Option<artery.Response> = .None
+    try {
+        out = .Some(t03_handle(req.clone(), path.clone(), method.clone())?)
+    } catch { artery.BindingError { binding, reason } => {
+        if reason.contains("vtodo-closed") {
+            let mut_msg = "closed".clone()
+            let marker = "vtodo-closed:"
+            let pos = reason.find(marker) ?? 0
+            if reason.contains(marker) && pos + marker.len() < reason.len() {
+                mut_msg = reason[pos + marker.len()..reason.len()].clone()
+            }
+            let r = artery.Response.text(503, t00_jobj([("error", t00_jstr(mut_msg))]))
+            r.headers.set("content-type", "application/json")
+            r.headers.set("retry-after", "30")
+            r.headers.set("cache-control", "private, no-store")
+            t03_sec(mut r, req.url.clone())
+            return r
+        }
+        fail artery.BindingError { binding: binding, reason: reason }
+    }}
+    match out {
+        .Some(r) => r,
+        .None => t19_html_response(500, t19_500_html(), t03_new_main(), false),
+    }
 }

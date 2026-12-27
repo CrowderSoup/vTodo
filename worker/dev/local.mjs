@@ -14,6 +14,7 @@ export function manifest() {
 		mainModule: "worker.js",
 		modules: {
 			"worker.js": { type: "esm", contents: read("worker.js") },
+			"gate_exempt.mjs": { type: "esm", contents: read("gate_exempt.mjs") },
 			"build/worker.js": { type: "esm", contents: read("build/worker.js") },
 			"build/shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
 			"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },

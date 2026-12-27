@@ -1,0 +1,292 @@
+// Point 1: one in-object closed gate over every non-exempt object operation.
+// (a) held-request races: close after the route check, release, expect 503 + no table changes.
+// (b) every service operation is gated or in the explicit load/move/dump/verify exception list.
+import fs from "node:fs";
+import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { start, root } from "./local.mjs";
+
+let checks = 0, failed = 0;
+const ok = (cond, msg, more = "") => {
+  checks++;
+  if (!cond) { failed++; console.error("FAIL", msg, typeof more === "string" ? more : JSON.stringify(more)); }
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
+// ---- (b) static operation coverage and explicit exception list ----
+const objSrc = fs.readFileSync(path.join(root, "app/t01_object.blood"), "utf8");
+const a = objSrc.indexOf("pub service Data {"), b = objSrc.indexOf("pub layer Data.Live");
+ok(a >= 0 && b > a, "Data service block found");
+const serviceOps = [];
+let atomic = false;
+for (const rawLine of objSrc.slice(a, b).split("\n")) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith("//")) continue;
+  if (line === "@artery.atomic") { atomic = true; continue; }
+  const m = /^fn (\w+)\(([^)]*)\)(?:\s*->\s*([^;]+?))?\s*fails\s*\{\s*artery\.BindingError\s*\};$/.exec(line);
+  if (!m) continue;
+  serviceOps.push({ name: m[1], atomic, ret: (m[3] || "void").trim() });
+  atomic = false;
+}
+ok(serviceOps.length >= 150, `object service operations listed (${serviceOps.length})`);
+const gateMod = await import(new URL("../gate_exempt.mjs", import.meta.url));
+const { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_GATED } = gateMod;
+const generated = fs.readFileSync(path.join(root, "app/t01_gate_gen.blood"), "utf8");
+const arms = new Set([...generated.matchAll(/^    if op == "([^"]+)" \{$/gm)].map((m) => m[1]));
+ok((generated.match(/^pub fn t01_gate_dispatch\(/gm) ?? []).length === 1, "one generated guarded dispatcher");
+const allowedExempt = (name) =>
+  name === "init" ||
+  name.startsWith("t01_load_") ||
+  name === "t23_export_restore" ||
+  name.startsWith("t01_move_") ||
+  ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump"].includes(name);
+for (const op of serviceOps) {
+  const inExempt = GATE_EXEMPT.has(op.name), inInternal = GATE_INTERNAL.has(op.name), inGated = GATE_GATED.has(op.name);
+  ok([inExempt, inInternal, inGated].filter(Boolean).length === 1, `operation ${op.name} is in exactly one of gated/exempt/internal`);
+  if (inExempt) ok(allowedExempt(op.name), `exception ${op.name} is only load/move/dump/verify/health/bootstrap`);
+  if (inGated) {
+    ok(arms.has(op.name), `gated operation ${op.name} has a generated dispatch arm`);
+    if (!op.atomic) ok(GATE_WAIT.has(op.name), `non-atomic ${op.name} keeps its non-atomic wrapper`);
+  }
+  if (inInternal) ok(op.name === "t01_obj_call" || op.name === "t01_obj_call_wait", `internal wrapper ${op.name}`);
+}
+for (const name of GATE_GATED) ok(serviceOps.some((o) => o.name === name), `generated gated op ${name} still exists in service`);
+for (const name of arms) ok(GATE_GATED.has(name), `dispatch arm ${name} is a gated service op`);
+ok(GATE_EXEMPT.size + GATE_INTERNAL.size + GATE_GATED.size === serviceOps.length, "complete operation partition");
+ok(GATE_EXEMPT.size === 17 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
+// No per-method gate copies: only the two wrapper entry points name the reason helper in the object layer.
+const objectGateCalls = (objSrc.match(/t01_obj_gate_reason\(/g) ?? []).length;
+ok(objectGateCalls === 2, `gate reason helper used once per wrapper entry, not per method (${objectGateCalls})`);
+ok(!fs.readFileSync(path.join(root, "app/t01_gate.blood"), "utf8").includes("pub fn t01_obj_guarded"), "no unused duplicate wrapper helper");
+
+// ---- (a) held-request races on the real HTTP paths ----
+const NOW = 1800000000;
+const NOW_ISO = new Date(NOW * 1000).toISOString().replace(".000Z", "Z");
+const node = path.join(root, "app/t01_schema_gen.blood");
+const tablesSrc = fs.readFileSync(node, "utf8");
+const tm = /pub fn t01_table_names\(\) -> Vec<str> \{\s*\[([^\]]+)\]/.exec(tablesSrc);
+const tables = [...(tm?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+ok(tables.length === 45, `all 45 table names listed (${tables.length})`);
+
+const state = { files: new Map(), next: 1 };
+const server = http.createServer(async (req, res) => {
+  let body = "";
+  for await (const c of req) body += c;
+  const send = (st, obj) => { res.statusCode = st; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(obj)); };
+  if (req.url === "/v1/uploads" && req.method === "POST") {
+    const info = JSON.parse(body);
+    const id = `22222222-2222-4222-8222-${String(state.next++).padStart(12, "0")}`;
+    const f = { id, owner: info.owner, filename: info.filename, content_type: info.content_type, size: info.size };
+    state.files.set(id, f);
+    send(201, { file: f, upload_url: "https://upload.invalid/put", upload_method: "PUT", upload_headers: { "Content-Type": info.content_type }, expires_at: "2030-01-01T00:00:00Z" });
+    return;
+  }
+  let m = /^\/v1\/files\/([^/]+)$/.exec(req.url);
+  if (m && req.method === "GET") {
+    const f = state.files.get(m[1]);
+    if (!f) { send(404, { error: { code: "not_found", message: "gone" } }); return; }
+    send(200, f); return;
+  }
+  m = /^\/v1\/files\/([^/]+)\/complete$/.exec(req.url);
+  if (m && req.method === "POST") {
+    const f = state.files.get(m[1]);
+    if (!f) { send(404, { error: { code: "not_found", message: "gone" } }); return; }
+    send(200, f); return;
+  }
+  send(404, { error: "no route" });
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const vupload = `http://127.0.0.1:${server.address().port}`;
+
+const ctx = await start({
+  autoOpen: true,
+  env: {
+    TEST_MODE: "1", SECRET_KEY: "gate-check-secret-key",
+    VUPLOAD_FAKE_URL: vupload, VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-gate-test",
+  },
+});
+const mf = ctx.mf;
+const LOADER = { "x-loader-token": "test-loader-secret" };
+const JSONL = { ...LOADER, "content-type": "application/json" };
+
+async function raw(urlPath, opts = {}) {
+  const r = await mf.dispatchFetch("http://localhost/" + urlPath.replace(/^\//, ""), { redirect: "manual", ...opts });
+  let bytes = new Uint8Array(await r.arrayBuffer());
+  if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try { bytes = new Uint8Array(gunzipSync(bytes)); } catch {}
+  }
+  const text = new TextDecoder().decode(bytes);
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, headers: r.headers, text, json };
+}
+async function seed(statements, version) {
+  const r = await raw("_load/test/migration", {
+    method: "POST", headers: { ...JSONL, "x-vtodo-now": String(NOW) },
+    body: JSON.stringify({ migrations: JSON.stringify([{ version, name: "gate_seed", statements }]) }),
+  });
+  ok(r.status === 200 && r.json?.ok === true, "seed gate data", r.text);
+}
+async function loaderCall(method, p, body) {
+  return raw(p, { method, headers: JSONL, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+async function snapshot() {
+  const out = {};
+  for (const table of tables) {
+    let after = "", rows = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await loaderCall("POST", "_load/dump", { table, after, limit: 500 });
+      if (r.status !== 200 || !r.json?.ok) throw new Error(`dump ${table}: ${r.status} ${r.text.slice(0, 150)}`);
+      rows.push(...r.json.rows);
+      if (r.json.done) break;
+      after = r.json.next_after;
+    }
+    out[table] = rows;
+  }
+  return out;
+}
+function diffTables(aSnap, bSnap) {
+  const diffs = [];
+  for (const t of tables) if (JSON.stringify(aSnap[t]) !== JSON.stringify(bSnap[t])) diffs.push(t);
+  return diffs;
+}
+async function arm(op) {
+  const r = await raw("api/_test/gate-hold", { method: "POST", headers: JSONL, body: JSON.stringify({ action: "arm", op }) });
+  ok(r.status === 200 && r.json?.ok === true, `arm hold ${op}`, r.text);
+}
+async function releaseHold() {
+  const r = await raw("api/_test/gate-hold", { method: "POST", headers: JSONL, body: JSON.stringify({ action: "release" }) });
+  ok(r.status === 200 && r.json?.ok === true, "release hold", r.text);
+}
+async function waitReached(promise, label) {
+  let settled = false, settledVal = null;
+  promise.then((v) => { settled = true; settledVal = v; }, (e) => { settled = true; settledVal = { err: String(e) }; });
+  for (let i = 0; i < 500; i++) {
+    const r = await raw("api/_test/gate-hold", { method: "GET", headers: LOADER });
+    if (r.status === 200 && r.json?.reached === true) return;
+    if (settled) {
+      ok(false, `${label}: request finished before reaching hold`, settledVal?.status ? `${settledVal.status} ${settledVal.text.slice(0, 160)}` : JSON.stringify(settledVal));
+      return;
+    }
+    await sleep(10);
+  }
+  ok(false, `${label}: timed out waiting for hold`);
+}
+async function reopen() {
+  const r = await loaderCall("POST", "_load/reopen", {});
+  ok(r.status === 200 && r.json?.reopened === true, "reopen after held race", r.text);
+}
+async function race(name, op, startReq) {
+  const baseline = await snapshot();
+  await arm(op);
+  const pending = startReq();
+  await waitReached(pending, name);
+  const closed = await loaderCall("POST", "_load/close", {});
+  ok(closed.status === 200 && closed.json?.closed === true, `${name}: close succeeds while request held`, closed.text);
+  const atClose = await snapshot();
+  ok(diffTables(baseline, atClose).length === 0, `${name}: no table changed before release`, diffTables(baseline, atClose));
+  await releaseHold();
+  const res = await pending;
+  ok(res.status === 503, `${name}: held request gets 503 after close (got ${res.status})`, res.text.slice(0, 200));
+  ok(res.headers.get("retry-after") === "30", `${name}: Retry-After 30`);
+  ok((res.headers.get("content-type") || "").includes("application/json"), `${name}: JSON content type`, res.headers.get("content-type"));
+  ok(res.json?.error === "closed", `${name}: JSON error closed`, res.text.slice(0, 200));
+  const after = await snapshot();
+  const diffs = diffTables(baseline, after);
+  ok(diffs.length === 0, `${name}: zero table changes after close+release`, diffs);
+  await reopen();
+}
+
+try {
+  const sql = [
+    "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (1,'!',NULL,0,'alice','Alice','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
+    "INSERT OR REPLACE INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (14,'Personal','personal','2026-01-01T00:00:00Z',1)",
+    "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (1,'owner','2026-01-01T00:00:00Z',1,14)",
+    "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (1,'To Do','todo',0,'',0,14,1)",
+    "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok1','2026-01-01T00:00:00Z',1)",
+    `INSERT OR REPLACE INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess1")}','{"user_id":1}','2030-01-01T00:00:00Z')`,
+    "INSERT OR REPLACE INTO oauth2_provider_application (id,redirect_uris,client_type,authorization_grant_type,client_secret,name,user_id,skip_authorization,created,updated,algorithm,post_logout_redirect_uris,hash_client_secret,allowed_origins,registration_source,cimd_expires_at,client_id) VALUES (1,'https://client.example/cb','confidential','authorization-code','secret','Gate Test',NULL,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','RS256','',1,'','manual',NULL,'conf-app')",
+    `INSERT OR REPLACE INTO oauth2_provider_accesstoken (id,token,expires,scope,application_id,user_id,created,updated,source_refresh_token_id,id_token_id,token_checksum,resource) VALUES (700,'oauth-owner-active','2030-01-01T00:00:00Z','tasks',1,1,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z',NULL,NULL,'gate-token-checksum','["https://todo.crowder.cloud/mcp"]')`,
+    "INSERT OR REPLACE INTO integrations_googlecalendarconnection (id,calendar_id,refresh_token_encrypted,is_active,created_at,last_synced_at,last_sync_error,user_id) VALUES (1,'','bogus-not-a-token',1,'2026-01-01T00:00:00Z',NULL,'',1)",
+  ];
+  await seed(sql, 99100);
+  const auth = { authorization: "Token tok1", "x-vtodo-now": String(NOW) };
+  let r = await raw("api/v1/tasks/", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ title: "Seed task" }) });
+  ok(r.status === 201 && r.json?.id, "seed task created", `${r.status} ${r.text}`);
+  const taskId = r.json.id;
+
+  // API write race
+  await race("API task create", "t10_task_create", () =>
+    raw("api/v1/tasks/", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ title: "Raced API task" }) }));
+
+  // MCP tool call race
+  await race("MCP create_task", "t10_task_create", () =>
+    raw("mcp", {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream", "content-type": "application/json",
+        authorization: "Bearer oauth-owner-active", "x-vtodo-now": String(NOW),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_task", arguments: { title: "Raced MCP task" } } }),
+    }));
+
+  // Web form race (settings calendar disconnect form)
+  const csrf = "a".repeat(64);
+  const webHeaders = {
+    cookie: `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`,
+    origin: "https://todo.crowder.cloud", "x-csrftoken": csrf, "x-vtodo-now": String(NOW),
+  };
+  await race("web form disconnect", "t23_gcal_disconnect_cleanup", () =>
+    raw("integrations/google-calendar/disconnect/", { method: "POST", headers: webHeaders }));
+
+  // Job finish race (scheduled purge job held at t23_job_finish)
+  await race("job finish", "t23_job_finish", () =>
+    raw("api/_test/scheduled", { method: "POST", headers: { ...JSONL, "x-vtodo-now": String(NOW) }, body: JSON.stringify({ action: "purge", nowMs: NOW * 1000 }) }));
+
+  // Attachment finish race: start an upload first, then hold only the finish write.
+  const startRes = await raw(`api/v1/tasks/${taskId}/attachments/start/`, {
+    method: "POST", headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ filename: "race.txt", content_type: "text/plain", size: 5 }),
+  });
+  ok(startRes.status === 201 && startRes.json?.file_id, "attachment upload started", `${startRes.status} ${startRes.text}`);
+  const fileId = startRes.json.file_id;
+  await race("attachment finish", "t14_attachment_finish", () =>
+    raw(`api/v1/tasks/${taskId}/attachments/finish/`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ file_id: fileId }),
+    }));
+
+  // Socket / SSE race: close after live auth marker, before the object WebSocket accept.
+  await race("socket connect", "websocket", () =>
+    raw("api/v1/events/?heartbeat_ms=100&max_ms=60000", {
+      headers: { cookie: "__Host-sessionid=sess1", "x-vtodo-now": String(NOW) },
+    }));
+
+  // Per-request object call measurement: the Worker pre-gate call is gone, so a
+  // normal request is route gate + its own object calls (old Worker pre-gate added one more).
+  const callCount = async (fn) => {
+    let r = await raw("api/_test/gate-hold", { method: "POST", headers: JSONL, body: JSON.stringify({ action: "reset" }) });
+    ok(r.status === 200, "reset call counter", r.text);
+    await fn();
+    r = await raw("api/_test/gate-hold", { headers: LOADER });
+    return r.json?.object_calls;
+  };
+  const upCalls = await callCount(() => raw("up"));
+  ok(upCalls === 0, `health makes 0 object calls (got ${upCalls})`);
+  const meCalls = await callCount(() => raw("api/v1/me/", { headers: { authorization: "Token none", "x-vtodo-now": String(NOW) } }));
+  ok(meCalls === 2, `GET /api/v1/me/ makes 2 object calls: route gate + auth (got ${meCalls}; old Worker pre-gate made 3)`);
+  const boardCalls = await callCount(() => raw("board/", { headers: { "x-vtodo-now": String(NOW) } }));
+  ok(boardCalls === 1, `unauthenticated GET /board/ makes 1 object call: route gate (got ${boardCalls}; old made 2)`);
+  const staticCalls = await callCount(() => raw("static/app.css"));
+  ok(staticCalls === 1, `GET /static/app.css still checks the object gate once (got ${staticCalls})`);
+} catch (e) {
+  console.error("GATE CHECK ERROR:", e?.message ?? e);
+  process.exitCode = 1;
+} finally {
+  server.close();
+  await mf.dispose();
+}
+console.log(`${checks} object-gate checks, ${failed} failed`);
+if (failed) process.exit(1);

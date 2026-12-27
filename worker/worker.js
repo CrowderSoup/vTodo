@@ -6,9 +6,20 @@ import { Data as BaseData } from "./build/worker.js";
 import { staticFiles } from "./build/static.mjs";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 import { openSse } from "./vendor/vsuite/js/sse.mjs";
+import { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT } from "./gate_exempt.mjs";
 
 // Shared vSuite rule: outbound fetch never follows redirects and always times out.
 let envSingleton = null;
+// Test-only barrier: holds one guarded object call in the Worker before it reaches the
+// object, so the closed gate can be raced against a request already past the route check.
+const gateHold = { op: "", reached: false, release: null, objectCalls: 0 };
+const gateHoldEnabled = (env) => env?.TEST_MODE === "1" && env?.LOADER_TESTING === "1";
+function takeGateHold(env, op) {
+	if (!gateHoldEnabled(env) || !gateHold.op || gateHold.op !== op) return null;
+	gateHold.op = "";
+	gateHold.reached = true;
+	return new Promise((resolve) => { gateHold.release = resolve; });
+}
 installOutboundFetch({
 	timeoutMs: 10000,
 	before: async (input, init, realFetch) => {
@@ -191,7 +202,55 @@ async function callScheduledInternal(env, ctx, payload) {
 	return await app.fetch(req, env, ctx);
 }
 export class Data extends BaseData {
+	_syncClosedReason() {
+		try {
+			const kv = this.ctx?.storage?.kv;
+			if (!kv || typeof kv.get !== "function") return null;
+			const ever = kv.get("move:ever_opened") ?? "";
+			const open = kv.get("move:open") ?? "";
+			if (ever === "1") return open === "1" ? null : "closed";
+			return "loading; try again";
+		} catch { return null; }
+	}
+	async _guardedArtery(op, args, name) {
+		if (GATE_EXEMPT.has(op) || GATE_INTERNAL.has(op)) return await super.artery(op, args, name);
+		const held = takeGateHold(this.env, op);
+		if (held) await held;
+		const wrapperOp = GATE_WAIT.has(op) ? "t01_obj_call_wait" : "t01_obj_call";
+		const wrappedArgs = JSON.stringify(op) + "\n" + JSON.stringify(args);
+		const [ok, out] = await super.artery(wrapperOp, wrappedArgs, name);
+		if (!ok) return [ok, out];
+		let inner;
+		try { inner = JSON.parse(out); } catch { return [false, "vtodo-bad-wrapper"]; }
+		if (typeof inner === "string" && inner.startsWith("__VTODO_CLOSED__:")) {
+			return [false, "vtodo-closed:" + inner.slice("__VTODO_CLOSED__:".length)];
+		}
+		return [true, inner];
+	}
+	async artery(op, args, name) {
+		gateHold.objectCalls++;
+		return await this._guardedArtery(op, args, name);
+	}
+	async fetch(request) {
+		if ((request.headers.get("upgrade") || "").toLowerCase() === "websocket") {
+			gateHold.objectCalls++;
+			const held = takeGateHold(this.env, "websocket");
+			if (held) await held;
+			const reason = this._syncClosedReason();
+			if (reason) {
+				const h = new Headers({ "content-type": "application/json; charset=utf-8", "retry-after": "30", "cache-control": "private, no-store" });
+				return new Response(JSON.stringify({ error: reason }), { status: 503, headers: h });
+			}
+		}
+		return await super.fetch(request);
+	}
+	async socketEvent(name, op, args) {
+		if (!args) return;
+		const argsLine = args.map((x) => JSON.stringify(x)).join("\n");
+		try { await this._guardedArtery(op, argsLine, name); } catch {}
+	}
 	async alarm() {
+		if (this._syncClosedReason()) return;
 		try {
 			const res = await callScheduledInternal(this.env, this.ctx, { nowMs: Date.now(), action: "scheduled" });
 			if (res.status >= 500 && res.status !== 503) console.error("vtodo alarm scheduled jobs failed", res.status);
@@ -211,7 +270,40 @@ async function closedGate(url, env, ctx) {
 		return null;
 	}
 }
-const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state|dump|sequences|restore)$/;
+async function gateHoldControl(request, env) {
+	const h = new Headers({ "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+	if (!gateHoldEnabled(env)) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: h });
+	const want = env.LOADER_TOKEN ?? "";
+	if (!want) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: h });
+	if ((request.headers.get("x-loader-token") ?? "") !== want) return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: h });
+	if (request.method === "GET") {
+		return new Response(JSON.stringify({ armed: gateHold.op, reached: gateHold.reached, waiting: !!gateHold.release, object_calls: gateHold.objectCalls }), { status: 200, headers: h });
+	}
+	if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: h });
+	let body = {};
+	try { body = await request.json(); } catch { return new Response(JSON.stringify({ error: "bad_json" }), { status: 400, headers: h }); }
+	const action = String(body?.action ?? "");
+	if (action === "arm") {
+		const op = String(body?.op ?? "");
+		if (!op || gateHold.op || gateHold.release) return new Response(JSON.stringify({ error: "busy" }), { status: 409, headers: h });
+		gateHold.op = op; gateHold.reached = false; gateHold.release = null;
+		return new Response(JSON.stringify({ ok: true, armed: op }), { status: 200, headers: h });
+	}
+	if (action === "release") {
+		const had = !!gateHold.release;
+		const release = gateHold.release;
+		gateHold.release = null;
+		if (release) release();
+		return new Response(JSON.stringify({ ok: true, released: had }), { status: 200, headers: h });
+	}
+	if (action === "reset") {
+		const release = gateHold.release;
+		gateHold.release = null; gateHold.op = ""; gateHold.reached = false; gateHold.objectCalls = 0;
+		if (release) release();
+		return new Response(JSON.stringify({ ok: true }), { status: 200, headers: h });
+	}
+	return new Response(JSON.stringify({ error: "action" }), { status: 400, headers: h });
+}
 export default {
 	async scheduled(event, env, ctx) {
 		const nowMs = Number(event?.scheduledTime ?? Date.now());
@@ -236,16 +328,13 @@ export default {
 			const h = new Headers({ "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "cache-control": "no-store" });
 			return new Response("not found\n", { status: 404, headers: h });
 		}
-		const handlerGated = url.pathname.startsWith("/_load/test/") || url.pathname === "/_test/outbox" || url.pathname === "/_test/domain";
-		const gated = !(url.pathname === "/up" || url.pathname === "/up/") && !LOADER_CONTROL.test(url.pathname) && !handlerGated;
-		if (gated) {
+		if (url.pathname === "/api/_test/gate-hold") return await gateHoldControl(request, env);
+		if (url.pathname.startsWith("/static/")) {
 			const gr = await closedGate(url, env, ctx);
 			if (gr && gr.status === 503) {
 				const { out } = cleanHeaders(gr);
 				return finishResponse(request, gr, out, env.LOADER_TESTING === "1");
 			}
-		}
-		if (url.pathname.startsWith("/static/")) {
 			const found = serveStatic(request, url, env);
 			if (found) return finishResponse(request, found, new Headers(found.headers), env.LOADER_TESTING === "1");
 		}

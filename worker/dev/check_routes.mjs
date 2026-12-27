@@ -66,6 +66,9 @@ try {
   // loader control route still works with token while TEST_MODE off (app closed: state 200)
   const st = await req(ctx, "GET", "/_load/state", "test-loader-secret");
   ok(st.status === 200 && st.json?.open === false, `loader state with token works when TEST_MODE=0: ${st.status}`);
+  // the gate-hold test control is 404 when TEST_MODE=0 too
+  const gh0 = await ctx.call("GET", "api/_test/gate-hold", undefined, { "x-loader-token": "test-loader-secret" });
+  ok(gh0.status === 404, `TEST_MODE=0 gate-hold GET: ${gh0.status} want 404`);
 } finally { await ctx.mf.dispose(); }
 
 // TEST_MODE on, closed: test routes are 503 with Retry-After.
@@ -76,6 +79,11 @@ try {
     ok(r.status === 503, `closed ${method} ${p}: ${r.status} want 503`);
     ok(r.headers.get("retry-after") === "30", `closed ${p}: retry-after ${r.headers.get("retry-after")}`);
   }
+  // gate-hold test control works while closed (it is how the held-race test arms/releases)
+  const gh = await ctx.call("GET", "api/_test/gate-hold", undefined, { "x-loader-token": "test-loader-secret" });
+  ok(gh.status === 200 && gh.json && typeof gh.json.armed === "string", `closed gate-hold GET: ${gh.status} ${gh.text}`);
+  const ghBad = await ctx.call("GET", "api/_test/gate-hold", undefined, { "x-loader-token": "wrong" });
+  ok(ghBad.status === 403, `closed gate-hold wrong token: ${ghBad.status} want 403`);
   const opened = await req(ctx, "POST", "/_load/open", "test-loader-secret", { test_open: true });
   ok(opened.status === 200, `open test app ${opened.status}`);
   for (const [p, method] of testRoutes) {

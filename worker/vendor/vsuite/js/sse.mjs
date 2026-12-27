@@ -33,6 +33,8 @@ export async function openSse(request, stub, opts = {}) {
 			return new Response("live updates aren't available\n", { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 		}
 		if (resp.status !== 101 || !resp.webSocket) {
+			// A closed object refuses the WebSocket with its own 503 JSON and Retry-After.
+			if (resp.status === 503) return resp;
 			return new Response("live updates aren't available\n", { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 		}
 		ws = resp.webSocket;
