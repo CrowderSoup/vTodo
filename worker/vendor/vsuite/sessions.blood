@@ -1,0 +1,68 @@
+/// Sessions, cookies, CSRF and security headers as vSuite uses them. Storage is the app's;
+/// the token is 32 random bytes in base64url and only its SHA-256 hex is stored.
+namespace vsuite
+
+pub const SESSION_SECONDS: i64 = 31536000
+
+pub fn session_cookie_name(origin: str) -> str { host_cookie(origin, "sessionid") }
+pub fn csrf_cookie_name(origin: str) -> str { host_cookie(origin, "csrftoken") }
+
+pub fn session_cookie(origin: str, token: str) -> str {
+    cookie(session_cookie_name(origin), token, "/", SESSION_SECONDS, is_secure(origin))
+}
+pub fn clear_session_cookie(origin: str) -> str {
+    cookie(session_cookie_name(origin), "", "/", 0, is_secure(origin))
+}
+/// Django's CSRF_COOKIE_AGE default (52 weeks).
+pub fn csrf_cookie(origin: str, token: str) -> str {
+    cookie_js(csrf_cookie_name(origin), token, "/", 31449600, is_secure(origin))
+}
+
+/// A browser CSRF token, 64 characters like Django's (the cookie and forms carry the same).
+pub fn new_csrf_token() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let raw = artery.random_bytes(64)?
+    let out: str = ""
+    for b in raw { let n: u64 = b.to_u64() % 62; out.push(alphabet[n..n + 1]) }
+    out
+}
+
+/// Forms only count when a page of this origin sent them (browser Origin / Sec-Fetch-Site).
+pub fn own_form(req: artery.Request, origin: str) -> bool needs { artery.RequestData } {
+    let from = req.header("origin") ?? ""
+    let site = req.header("sec-fetch-site") ?? ""
+    if from == origin && (site == "same-origin" || site == "") { return true }
+    if from == "" && site == "same-origin" { return true }
+    false
+}
+
+/// Django-compatible-enough CSRF: safe methods pass; unsafe methods need the double-submit
+/// cookie to equal the header `X-CSRFToken` or form field `csrfmiddlewaretoken` in constant
+/// time, and an own-origin Origin/Sec-Fetch-Site.
+pub fn csrf_ok(req: artery.Request, origin: str) -> bool needs { artery.RequestData, artery.Crypto } {
+    if req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS" || req.method == "TRACE" { return true }
+    if !own_form(req, origin) { return false }
+    let cookie_token = req.cookie(csrf_cookie_name(origin)) ?? ""
+    if cookie_token.len() < 32 || cookie_token.len() > 128 { return false }
+    let given: str = if req.header("x-csrftoken") is .Some(v) { v } else { artery.form_param(req.text(), "csrfmiddlewaretoken") ?? "" }
+    if given.len() == 0 || given.len() > 256 { return false }
+    let ok: bool = false
+    try { ok = same_bytes(std.bytes.of_str(cookie_token), std.bytes.of_str(given))? } catch { artery.BindingError { .. } => { ok = false } }
+    ok
+}
+
+/// What Django's CsrfViewMiddleware answers (403 HTML, no token echoed).
+pub fn csrf_forbidden() -> artery.Response {
+    let body = "<!doctype html>\n<html lang=\"en\"><head><title>403 Forbidden</title></head><body><h1>Forbidden <span>(403)</span></h1><p>CSRF verification failed. Request aborted.</p></body></html>\n"
+    let res = artery.Response.html(403, artery.SafeHtml.trusted(body))
+    no_store(mut res)
+    res
+}
+
+/// Attach the security headers every response should have.
+pub fn finish(mut res: artery.Response, origin: str) {
+    res.headers.set("x-content-type-options", "nosniff")
+    res.headers.set("referrer-policy", "strict-origin-when-cross-origin")
+    res.headers.set("x-frame-options", "DENY")
+    if is_secure(origin) { res.headers.set("strict-transport-security", "max-age=31536000") }
+}

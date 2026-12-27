@@ -1,7 +1,7 @@
-diff -ruN '--exclude=.git' orig/artery/crypto.blood package/artery/crypto.blood
---- orig/artery/crypto.blood	1969-12-31 17:00:00.000000000 -0700
-+++ package/artery/crypto.blood	2026-12-26 20:54:33.517358848 -0700
-@@ -0,0 +1,77 @@
+diff -ruN fresh/artery/crypto.blood patched/artery/crypto.blood
+--- fresh/artery/crypto.blood	1969-12-31 17:00:00.000000000 -0700
++++ patched/artery/crypto.blood	2026-12-26 21:26:04.977268392 -0700
+@@ -0,0 +1,82 @@
 +/// The platform's WebCrypto as a service, for keys, signatures and randomness that shouldn't come
 +/// from Blood's own crypto. On the Worker `artery.Crypto.Live` (artery_host) calls crypto.subtle.
 +/// Keys are JWKs as JSON text. Algorithms: "ES256", "RS256".
@@ -58,6 +58,11 @@ diff -ruN '--exclude=.git' orig/artery/crypto.blood package/artery/crypto.blood
 +    r.len() == 1 && r[0] == 1
 +}
 +
++/// Wait `ms` milliseconds, for brief retry loops only (bounded by the platform shim).
++pub fn artery.wait_ms(ms: u64) -> () needs { artery.Crypto } fails { artery.BindingError } {
++    let _ = artery.Crypto.run("wait", [std.bytes.of_str("$ms")])?
++}
++
 +/// AES-256-GCM: a fresh 12-byte nonce, then the ciphertext and tag. `about` is authenticated only.
 +pub fn artery.seal(key: [u8], about: [u8], data: [u8]) -> Vec<u8> needs { artery.Crypto } fails { artery.BindingError } {
 +    artery.Crypto.run("seal", [key.to_vec(), about.to_vec(), data.to_vec()])?
@@ -79,9 +84,9 @@ diff -ruN '--exclude=.git' orig/artery/crypto.blood package/artery/crypto.blood
 +    }
 +    out
 +}
-diff -ruN '--exclude=.git' orig/artery_host/host.blood package/artery_host/host.blood
---- orig/artery_host/host.blood	1985-10-26 02:15:00.000000000 -0600
-+++ package/artery_host/host.blood	2026-12-26 20:54:33.531634942 -0700
+diff -ruN fresh/artery_host/host.blood patched/artery_host/host.blood
+--- fresh/artery_host/host.blood	1985-10-26 02:15:00.000000000 -0600
++++ patched/artery_host/host.blood	2026-12-26 20:54:59.536585817 -0700
 @@ -16,6 +16,7 @@
      fn pending() -> i32 = "artery_pending";
      fn d1(binding: [u8], sql: [u8], params: [u8], rows: u32) -> i32 = "artery_d1";
@@ -114,9 +119,9 @@ diff -ruN '--exclude=.git' orig/artery_host/host.blood package/artery_host/host.
  
  /// The request the shim passed to the export: method, URL, the body when the route reads it,
  /// and the handle `req.header` looks headers up by.
-diff -ruN '--exclude=.git' orig/artery_host/package.blood package/artery_host/package.blood
---- orig/artery_host/package.blood	1985-10-26 02:15:00.000000000 -0600
-+++ package/artery_host/package.blood	2026-12-26 20:54:33.531684109 -0700
+diff -ruN fresh/artery_host/package.blood patched/artery_host/package.blood
+--- fresh/artery_host/package.blood	1985-10-26 02:15:00.000000000 -0600
++++ patched/artery_host/package.blood	2026-12-26 20:54:59.536851193 -0700
 @@ -6,6 +6,6 @@
      name: "artery_host"
      deps: [Dep { name: "artery" }]
@@ -125,10 +130,10 @@ diff -ruN '--exclude=.git' orig/artery_host/package.blood package/artery_host/pa
 +        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_crypto", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_go", "artery_log", "artery_req_header", "artery_req_headers", "artery_req_cf", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_size", "artery_st_rollback", "artery_st_cursor_open", "artery_st_cursor_next", "artery_st_cursor_close", "artery_st_delete_all", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_ws_broadcast", "artery_object_reply"]
      }
  }
-diff -ruN '--exclude=.git' orig/js/shim.mjs package/js/shim.mjs
---- orig/js/shim.mjs	1985-10-26 02:15:00.000000000 -0600
-+++ package/js/shim.mjs	2026-12-26 20:54:33.531833444 -0700
-@@ -295,6 +295,83 @@
+diff -ruN fresh/js/shim.mjs patched/js/shim.mjs
+--- fresh/js/shim.mjs	1985-10-26 02:15:00.000000000 -0600
++++ patched/js/shim.mjs	2026-12-26 21:26:04.977478839 -0700
+@@ -295,6 +295,89 @@
    return null;
  }
  
@@ -187,6 +192,12 @@ diff -ruN '--exclude=.git' orig/js/shim.mjs package/js/shim.mjs
 +    for (let i = 0; i < n; i++) diff |= a[i] ^ b[i];
 +    return new Uint8Array([diff === 0 ? 1 : 0]);
 +  },
++  async wait(ms) {
++    const n = Number(dec.decode(ms));
++    if (!Number.isFinite(n) || n < 0 || n > 10000) throw new Error("wait: 0 to 10000 ms");
++    await new Promise((r) => setTimeout(r, n));
++    return new Uint8Array(0);
++  },
 +  async seal(key, about, data) {
 +    const iv = crypto.getRandomValues(new Uint8Array(12));
 +    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "encrypt"), data));
@@ -212,7 +223,7 @@ diff -ruN '--exclude=.git' orig/js/shim.mjs package/js/shim.mjs
  export function blood(module, options = {}) {
    const pool = [];
    const respondCache = new Map();
-@@ -385,6 +462,9 @@
+@@ -385,6 +468,9 @@
            return hold(encodeRun(r.meta?.changes ?? 0, r.meta?.last_row_id ?? 0));
          } catch (e) { hold(String(e?.message ?? e)); return -2; }
        }),

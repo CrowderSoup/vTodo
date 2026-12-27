@@ -1,0 +1,293 @@
+/// T03: addresses, host routing, security headers, metadata, assetlinks and the HTTP shell.
+namespace vtodo
+
+pub fn t03_app_addresses() -> vsuite.AppAddresses needs { artery.Vars } {
+    let main = artery.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let old = artery.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
+    let old_mcp = artery.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
+    vsuite.AppAddresses { app: "vtodo", main: main.clone(), old: [old, old_mcp] }
+}
+
+pub fn t03_new_main() -> str needs { artery.Vars } { artery.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud" }
+pub fn t03_old_main() -> str needs { artery.Vars } { artery.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com" }
+pub fn t03_old_mcp() -> str needs { artery.Vars } { artery.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com" }
+
+pub fn t03_policy() -> vsuite.AddressPolicy needs { artery.Vars } {
+    let apps: Vec<vsuite.AppAddresses> = []
+    apps.push(t03_app_addresses())
+    let keep: Vec<vsuite.PathRule> = [
+        vsuite.PathRule { path: "/api/" },
+        vsuite.PathRule { path: "/.well-known/" },
+        vsuite.PathRule { path: "/o/" },
+        vsuite.PathRule { path: "/up", exact: true },
+        vsuite.PathRule { path: "/up/", exact: true },
+        vsuite.PathRule { path: "/static/" },
+        vsuite.PathRule { path: "/_test/" },
+        vsuite.PathRule { path: "/mcp", exact: true },
+        vsuite.PathRule { path: "/login/logout/", exact: true },
+        vsuite.PathRule { path: "/settings/export.ics", exact: true },
+        vsuite.PathRule { path: "/tasks/" },
+        vsuite.PathRule { path: "/board/filter/", exact: true },
+        vsuite.PathRule { path: "/board/tasks/" },
+        vsuite.PathRule { path: "/board/filters/" },
+        vsuite.PathRule { path: "/board/lanes/" },
+        vsuite.PathRule { path: "/board/archive-done/", exact: true },
+        vsuite.PathRule { path: "/list/layout/", exact: true },
+        vsuite.PathRule { path: "/list/groups/" },
+        vsuite.PathRule { path: "/list/bulk/", exact: true },
+        vsuite.PathRule { path: "/list/move-workspace/", exact: true },
+        vsuite.PathRule { path: "/projects/new/", exact: true },
+        vsuite.PathRule { path: "/my-work/later/", exact: true },
+        vsuite.PathRule { path: "/my-work/tasks/" },
+        vsuite.PathRule { path: "/calendar/undated/", exact: true },
+        vsuite.PathRule { path: "/calendar/tasks/" },
+        vsuite.PathRule { path: "/settings/statuses/" },
+        vsuite.PathRule { path: "/settings/fields/" },
+        vsuite.PathRule { path: "/settings/saved-views/" },
+        vsuite.PathRule { path: "/settings/api-token/" },
+        vsuite.PathRule { path: "/settings/devices/" },
+        vsuite.PathRule { path: "/settings/apps/" },
+        vsuite.PathRule { path: "/settings/agents/" },
+        vsuite.PathRule { path: "/integrations/google-calendar/" },
+        vsuite.PathRule { path: "/workspaces/switch/", exact: true },
+        vsuite.PathRule { path: "/workspaces/fold/", exact: true },
+        vsuite.PathRule { path: "/workspaces/members/" },
+    ]
+    vsuite.AddressPolicy { app: t03_app_addresses(), known: apps, keep_old: keep, permanent: false }
+}
+
+fn t03_host_of(url: str) -> str {
+    let from: u64 = url.find("://") ?? 0
+    let end: u64 = url.find_from("/", from + 3) ?? url.len()
+    let h: str = if from > 0 && from + 3 < end { url[from + 3..end].clone() } else { "" }
+    let lower_h = std.text.ascii_lower_str(h)
+    if lower_h.ends_with(":80") || lower_h.ends_with(":443") {
+        for p in [":80", ":443"] { if lower_h.ends_with(p) { return lower_h[0..lower_h.len() - p.len()].clone() } }
+    }
+    lower_h
+}
+
+fn t03_upper(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for c in src {
+        let u: u8 = if c >= 97 && c <= 122 { c - 32 } else { c }
+        out.push_byte(u)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn t03_csp() -> str needs { artery.Vars } {
+    let upload = artery.Vars.get("VUPLOAD_UPLOAD_ORIGIN") ?? "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
+    let sentry = artery.Vars.get("SENTRY_BROWSER_DSN") ?? ""
+    let connect = if sentry.len() > 0 { "connect-src 'self' ${upload} https://errors.crowder.cloud" } else { "connect-src 'self' ${upload}" }
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+}
+
+fn t03_sec(mut res: artery.Response, url: str) needs { artery.Vars } {
+    res.headers.set("x-content-type-options", "nosniff")
+    res.headers.set("referrer-policy", "same-origin")
+    res.headers.set("x-frame-options", "DENY")
+    if url.starts_with("https://") { res.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains") }
+    res.headers.set("content-security-policy", t03_csp())
+}
+
+fn t03_json(body: str) -> artery.Response {
+    let res = artery.Response.text(200, body)
+    res.headers.set("content-type", "application/json")
+    res
+}
+
+fn t03_plain(status: u16, body: str) -> artery.Response {
+    let res = artery.Response.text(status, body)
+    res.headers.set("content-type", "text/plain; charset=utf-8")
+    res
+}
+
+fn t03_trusted_apps() -> Vec<vsuite.AppAddresses> needs { artery.Vars } {
+    [t03_app_addresses(), vsuite.AppAddresses { app: "vjournal", main: "https://journal.crowder.cloud", old: ["https://vjournal.crowdersoup.com"] }]
+}
+
+fn t03_meta_auth(origin: str) -> str {
+    let issuer = "${origin}/o"
+    t00_jobj([
+        ("issuer", t00_jstr(issuer)),
+        ("authorization_endpoint", t00_jstr("${origin}/o/authorize/")),
+        ("token_endpoint", t00_jstr("${origin}/o/token/")),
+        ("device_authorization_endpoint", t00_jstr("${origin}/o/device-authorization/")),
+        ("registration_endpoint", t00_jstr("${origin}/o/register/")),
+        ("revocation_endpoint", t00_jstr("${origin}/o/revoke_token/")),
+        ("introspection_endpoint", t00_jstr("${origin}/o/introspect/")),
+        ("userinfo_endpoint", t00_jstr("${origin}/o/userinfo/")),
+        ("jwks_uri", t00_jstr("${origin}/o/jwks.json")),
+        ("scopes_supported", t00_jarr([t00_jstr("tasks")])),
+        ("response_types_supported", t00_jarr([t00_jstr("code")])),
+        ("grant_types_supported", t00_jarr([t00_jstr("authorization_code"), t00_jstr("refresh_token"), t00_jstr("urn:ietf:params:oauth:grant-type:device_code")])),
+        ("code_challenge_methods_supported", t00_jarr([t00_jstr("S256")])),
+    ])
+}
+
+fn t03_meta_resource(origin: str, host: str) -> str needs { artery.Vars } {
+    let old_mcp_host = t03_host_of(t03_old_mcp())
+    let old_res = "${t03_old_mcp()}/mcp"
+    let resource: str = if host == old_mcp_host || origin == t03_old_main() { old_res }
+        else { "${origin}/mcp" }
+    let issuer = "${origin}/o"
+    t00_jobj([
+        ("resource", t00_jstr(resource)),
+        ("authorization_servers", t00_jarr([t00_jstr(issuer)])),
+        ("bearer_methods_supported", t00_jarr([t00_jstr("header")])),
+        ("scopes_supported", t00_jarr([t00_jstr("tasks")])),
+    ])
+}
+
+fn t03_assetlinks_json() -> str needs { artery.Vars } {
+    let raw = artery.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+    let fps: Vec<str> = []
+    for p in raw.split(",") {
+        let t = t03_upper(p.trim())
+        if t.len() > 0 { fps.push(t00_jstr(t)) }
+    }
+    t00_jarr([t00_jobj([
+        ("relation", t00_jarr([t00_jstr("delegate_permission/common.handle_all_urls")])),
+        ("target", t00_jobj([
+            ("namespace", t00_jstr("android_app")),
+            ("package_name", t00_jstr("com.crowdersoup.vtodo")),
+            ("sha256_cert_fingerprints", t00_jarr(fps)),
+        ])),
+    ])])
+}
+
+pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.Response needs { artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
+    let _ = unused_path
+    let url = req.url.clone()
+    let path = artery.Request.path(artery.Request { url: url.clone() })
+    let host = t03_host_of(url)
+    let origin = vsuite.origin_for(url, t03_trusted_apps())
+    let old_main_host = t03_host_of(t03_old_main())
+    let old_mcp_host = t03_host_of(t03_old_mcp())
+
+    // Dev health on the local Miniflare host.
+    if (host == "localhost" || host == "127.0.0.1") && (path == "/up" || path == "/up/") {
+        let r = t03_plain(200, "OK")
+        t03_sec(mut r, url)
+        return r
+    }
+
+    // Unknown hosts get 404, never a trusted origin.
+    if vsuite.address_of(url, [t03_app_addresses()]) is .None {
+        let r = t03_plain(404, "Not Found\n")
+        t03_sec(mut r, url)
+        return r
+    }
+
+    // The old MCP hostname only serves a small program surface; all else is a plain 404.
+    if host == old_mcp_host {
+        if path == "/up" || path == "/up/" {
+            let r = t03_plain(200, "OK")
+            t03_sec(mut r, url)
+            return r
+        }
+        if path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") {
+            if method == "GET" {
+                let r = t03_json(t03_meta_resource(t03_old_main(), host.clone()))
+                t03_sec(mut r, url)
+                return r
+            }
+            let r = t03_plain(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            t03_sec(mut r, url)
+            return r
+        }
+        let r = t03_plain(404, "Not Found\n")
+        t03_sec(mut r, url)
+        return r
+    }
+
+    // Removed allauth/web sign-in and Django admin routes are 404 at both addresses.
+    if path.starts_with("/accounts/") || path == "/accounts" || path == "/admin" || path.starts_with("/admin/") {
+        let r = t03_plain(404, "Not Found\n")
+        t03_sec(mut r, url)
+        return r
+    }
+
+    // Old main host: browser pages temporarily redirect to the new main host; programs stay.
+    if host == old_main_host {
+        // Old main host /mcp was not an MCP host and stays 404.
+        if path == "/mcp" || path.starts_with("/mcp/") {
+            let r = t03_plain(404, "Not Found\n")
+            t03_sec(mut r, url)
+            return r
+        }
+        let stay = req.header("hx-request") is .Some(_)
+        if vsuite.choice_for_request(url, method.clone(), t03_policy(), stay) == "send_on" {
+            let red = vsuite.redirect_response(t03_new_main(), url.clone(), false)
+            t03_sec(mut red, url)
+            return red
+        }
+    }
+
+    // Program endpoints and shell answers at both addresses (and new host).
+    if path == "/up" || path == "/up/" {
+        let r = t03_plain(200, "OK")
+        t03_sec(mut r, url)
+        return r
+    }
+    if path == "/.well-known/assetlinks.json" {
+        if method != "GET" {
+            let r = t03_plain(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            t03_sec(mut r, url)
+            return r
+        }
+        let raw = artery.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+        if raw.trim().len() == 0 {
+            let r = t03_plain(404, "App Links aren't set up on this server.")
+            t03_sec(mut r, url)
+            return r
+        }
+        let r = t03_json(t03_assetlinks_json())
+        r.headers.set("cache-control", "public, max-age=3600")
+        t03_sec(mut r, url)
+        return r
+    }
+    let auth_meta_paths = path == "/.well-known/oauth-authorization-server" || path == "/o/.well-known/oauth-authorization-server" || path.starts_with("/.well-known/oauth-authorization-server/") || path.starts_with("/o/.well-known/oauth-authorization-server/")
+    if auth_meta_paths {
+        if method != "GET" {
+            let r = t03_plain(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            t03_sec(mut r, url)
+            return r
+        }
+        let r = t03_json(t03_meta_auth(origin.clone()))
+        t03_sec(mut r, url)
+        return r
+    }
+    let pr_paths = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+    if pr_paths {
+        if method != "GET" {
+            let r = t03_plain(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            t03_sec(mut r, url)
+            return r
+        }
+        let r = t03_json(t03_meta_resource(origin.clone(), host.clone()))
+        t03_sec(mut r, url)
+        return r
+    }
+    if path == "/_test/t03/csrf" {
+        let ok = vsuite.csrf_ok(req.clone(), origin.clone())
+        let r = t03_plain(if ok { 200 } else { 403 }, if ok { "ok" } else { "forbidden" })
+        t03_sec(mut r, url)
+        return r
+    }
+    // Minimal login page shell for new host /login/ (T05 adds Antigen flow).
+    if path == "/login/" && method == "GET" {
+        let r = artery.Response.html(200, artery.SafeHtml.trusted("<!doctype html><html lang=\"en\"><head><title>Sign in — vTodo</title></head><body><h1>Sign in with Antigen</h1></body></html>"))
+        t03_sec(mut r, url)
+        return r
+    }
+    let r = t03_plain(404, "Not Found\n")
+    t03_sec(mut r, url)
+    r
+}

@@ -1,0 +1,98 @@
+/// Request ids with stored receipts (RULES "Storage"): a call to a Durable Object can fail
+/// after its work was kept (deploy, restart, overload). The Worker makes a random id for every
+/// write request and retries the same id briefly. The object's atomic operation looks up the
+/// receipt (by operation name and id), does the work and stores the answer with its operation
+/// and time. Receipts expire after ten minutes: an answer can hold a new token that is
+/// otherwise only stored as a hash.
+namespace vsuite
+
+pub const RECEIPT_TTL: i64 = 600
+
+/// Creates the receipts table (call from the object's `init`).
+pub fn receipt_init(o: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o.sql("CREATE TABLE IF NOT EXISTS vsuite_receipts (id TEXT PRIMARY KEY, op TEXT NOT NULL, answer TEXT NOT NULL, made_at INTEGER NOT NULL)", [])?
+    let _ = o.sql("CREATE INDEX IF NOT EXISTS vsuite_receipts_made_at ON vsuite_receipts(made_at)", [])?
+}
+
+/// The stored answer for request `id` of operation `op`, or nothing when there is no receipt.
+/// A request id already used for a DIFFERENT operation is refused (never answered with the
+/// other operation's answer).
+pub fn receipt_lookup(o: artery.Durable, op: str, id: str) -> Option<str> needs { artery.Storage } fails { artery.BindingError } {
+    if id.len() == 0 { return .None }
+    let rows = o.sql("SELECT op, answer FROM vsuite_receipts WHERE id = ?", [text(id)])?
+    if rows.len() == 0 { return .None }
+    if rows[0].text("op") != op {
+        fail artery.BindingError { binding: "receipts", reason: "request id was used for another operation" }
+    }
+    .Some(rows[0].text("answer"))
+}
+
+/// Stores `answer` for request `id` of operation `op` with `now` (Unix seconds), replacing a
+/// receipt for the same operation or inserting a new one. Refuses an id used by another op.
+pub fn receipt_store(o: artery.Durable, op: str, id: str, answer: str, now: i64) needs { artery.Storage } fails { artery.BindingError } {
+    if id.len() == 0 { return }
+    let rows = o.sql("SELECT op FROM vsuite_receipts WHERE id = ?", [text(id.clone())])?
+    if rows.len() == 1 && rows[0].text("op") != op {
+        fail artery.BindingError { binding: "receipts", reason: "request id was used for another operation" }
+    }
+    let _ = o.exec("INSERT OR REPLACE INTO vsuite_receipts (id, op, answer, made_at) VALUES (?, ?, ?, ?)", [text(id), text(op), text(answer), int(now)])?
+}
+
+/// Removes receipts made at or before `now` minus ten minutes. Returns rows removed. Safe to
+/// call from an object alarm when nothing is writing.
+pub fn receipt_prune(o: artery.Durable, now: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let r = o.exec("DELETE FROM vsuite_receipts WHERE made_at <= ?", [int(now - RECEIPT_TTL)])?
+    r.changes.to_i64()
+}
+
+/// Unix seconds when the oldest remaining receipt expires, or .None when there are none.
+/// An app alarm uses this to schedule the next prune (made_at + RECEIPT_TTL).
+pub fn receipt_next_due(o: artery.Durable) -> Option<i64> needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT MIN(made_at) AS oldest FROM vsuite_receipts", [])?
+    if rows.len() == 0 || rows[0].is_null("oldest") { return .None }
+    .Some(rows[0].int("oldest") + RECEIPT_TTL)
+}
+
+/// What an app's alarm can call: prune receipts older than the TTL, then answer when the next
+/// remaining receipt is due to go (.None if empty). Schedule the alarm for that time.
+pub fn receipt_tidy(o: artery.Durable, now: i64) -> Option<i64> needs { artery.Storage } fails { artery.BindingError } {
+    let _ = receipt_prune(o, now)?
+    receipt_next_due(o)?
+}
+
+/// Stores the answer and prunes old receipts; returns `answer`.
+pub fn receipt_finish(o: artery.Durable, op: str, id: str, answer: str, now: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    receipt_store(o, op, id, answer.clone(), now)?
+    let _ = receipt_prune(o, now)?
+    answer.clone()
+}
+
+/// A fresh random request id (UUID text) for a write request on the Worker side.
+pub fn new_request_id() -> str needs { artery.Crypto } fails { artery.BindingError } { new_id()? }
+
+priv fn jitter_below(n: u64) -> u64 needs { artery.Crypto } fails { artery.BindingError } {
+    if n == 0 { return 0 }
+    let b = artery.random_bytes(4)?
+    let r: u64 = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+    r % n
+}
+
+/// How long to wait after failed attempt `attempt` (0-based): grows (300, 600, 1200 ms base)
+/// with randomness (half to one-and-a-half times), about two seconds in all.
+pub fn retry_wait_ms(attempt: u64) -> u64 needs { artery.Crypto } fails { artery.BindingError } {
+    let base: u64 = 300 << attempt
+    base / 2 + jitter_below(base)?
+}
+
+/// Worker-side helper: makes a random id, runs `call(id)`, and when that call failed returns
+/// .None; it tries again with the SAME id up to 4 attempts, waiting with growing jittered
+/// backoff (about two seconds in all). `call` passes the id into the object operation (with its
+/// receipt) and returns .Some(answer) when the object answered.
+pub fn retry_request(call: (str) -> Option<str>) -> Option<str> needs { artery.Crypto } fails { artery.BindingError } {
+    let id = new_id()?
+    for attempt in 0..4 {
+        if call(id.clone()) is .Some(v) { return .Some(v) }
+        if attempt < 3 { artery.wait_ms(retry_wait_ms(attempt))? }
+    }
+    .None
+}

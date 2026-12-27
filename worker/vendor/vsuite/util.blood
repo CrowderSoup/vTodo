@@ -1,0 +1,241 @@
+/// Small shared helpers: JSON exactly as the old apps write it, URLs, encoding, times and
+/// cookie/header formatting. Everything that needs the platform's crypto names `artery.Crypto`.
+namespace vsuite
+
+pub fn text(s: str) -> artery.Value { artery.Value.Text { value: s.clone() } }
+pub fn int(n: i64) -> artery.Value { artery.Value.Int { value: n } }
+pub fn maybe(s: Option<str>) -> artery.Value { if s is .Some(v) { text(v) } else { artery.Value.Null } }
+pub fn maybe_int(n: Option<i64>) -> artery.Value { if n is .Some(v) { int(v) } else { artery.Value.Null } }
+
+pub fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+pub fn unb64(s: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .UrlNoPad)).ok() }
+pub fn b64std(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+pub fn unb64std(s: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .Standard)).ok() }
+
+pub fn hex(bytes: Vec<u8>) -> str {
+    let h: str = ""
+    std.enc.push_hex_in(mut h, bytes, bytes.len(), .Lower)
+    h
+}
+
+pub fn sha256_hex(data: [u8]) -> str needs { artery.Crypto } fails { artery.BindingError } { hex(artery.sha256_of(data)?) }
+pub fn sha256_b64(data: [u8]) -> str needs { artery.Crypto } fails { artery.BindingError } { b64(artery.sha256_of(data)?) }
+pub fn hash_secret(secret: str) -> str needs { artery.Crypto } fails { artery.BindingError } { sha256_hex(std.bytes.of_str(secret))? }
+
+pub fn new_secret() -> str needs { artery.Crypto } fails { artery.BindingError } { b64(artery.random_bytes(32)?) }
+pub fn new_token(bytes: u64) -> str needs { artery.Crypto } fails { artery.BindingError } { b64(artery.random_bytes(bytes)?) }
+
+/// Constant-time compare of two byte strings.
+pub fn same_bytes(a: [u8], b: [u8]) -> bool needs { artery.Crypto } fails { artery.BindingError } { artery.equal(a, b)? }
+
+/// A token's SHA-256 hex compared in constant time with what is stored.
+pub fn token_matches(token: str, stored_hex: str) -> bool needs { artery.Crypto } fails { artery.BindingError } {
+    if token.len() == 0 || stored_hex.len() == 0 { return false }
+    let got: Vec<u8> = std.bytes.of_str(sha256_hex(std.bytes.of_str(token))?)
+    let want: Vec<u8> = std.bytes.of_str(lower(stored_hex))
+    artery.equal(got, want)?
+}
+
+pub fn new_id() -> str needs { artery.Crypto } fails { artery.BindingError } {
+    let b = artery.random_bytes(16)?
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let h = hex(b)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn as_id(s: str) -> Option<str> {
+    let t = lower(s.trim())
+    if t.len() != 36 { return .None }
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (t.byte(i) == '-') || (!dash && std.enc.hex_nibble(t.byte(i)) is .None) { return .None }
+    }
+    .Some(t)
+}
+
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.into_str_lossy()
+}
+
+pub struct Obj { priv out: str }
+pub fn Obj.new() -> Obj { Obj { out: "{" } }
+pub fn Obj.raw(mut o: Obj, key: str, json: str) {
+    if o.out.len() > 1 { o.out.push(",") }
+    o.out.push("${quoted(key)}:$json")
+}
+pub fn Obj.text(mut o: Obj, key: str, value: str) { o.raw(key, quoted(value)) }
+pub fn Obj.maybe(mut o: Obj, key: str, value: str) { o.raw(key, if value.len() > 0 { quoted(value) } else { "null" }) }
+pub fn Obj.int(mut o: Obj, key: str, value: i64) { o.raw(key, "$value") }
+pub fn Obj.bool(mut o: Obj, key: str, value: bool) { o.raw(key, if value { "true" } else { "false" }) }
+pub fn Obj.done(o: Obj) -> str { "${o.out}}" }
+
+pub fn json_texts(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push(quoted(i)) }
+    json_list(out)
+}
+pub fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+pub fn value_at(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    let times: u64 = 0
+    for i in 0..keys.len() { if keys[i] == key { times += 1; found = .Some(values[i].clone()) } }
+    if times == 1 { found } else { .None }
+}
+pub fn text_at(v: std.json.Value, key: str) -> Option<str> { if value_at(v, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+pub fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if value_at(v, key) is .Some(.Number { value }) { return (try std.num.parse_i64(value.text)).ok() }
+    .None
+}
+pub fn is_true(v: std.json.Value, key: str) -> bool { if value_at(v, key) is .Some(.Bool { value }) { value } else { false } }
+pub fn list_at(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value_at(v, key) else { return .None }
+    let .List { items } = found else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+pub fn parsed(s: str) -> Option<std.json.Value> { (try std.json.Value.parse(s)).ok() }
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.into_str_lossy()
+}
+
+pub fn trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end {
+        let c = s.byte(start)
+        if c == 32 || c == 9 || c == 10 || c == 13 { start += 1 } else { break }
+    }
+    while end > start {
+        let c = s.byte(end - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { end -= 1 } else { break }
+    }
+    s[start..end].clone()
+}
+
+/// ASCII letters and digits only: enough for the emails these apps accept.
+pub fn is_email(s: str) -> bool {
+    let at: u64 = 0
+    let ats: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '@' { at = i; ats += 1 }
+        if c <= 32 || c == 127 { return false }
+    }
+    if ats != 1 || at == 0 || at + 3 > s.len() { return false }
+    let local: str = s[0..at].clone()
+    if local.len() > 64 || local.starts_with(".") || local.ends_with(".") || local.contains("..") { return false }
+    for c in local.chars() {
+        if c == '.' || c == '_' || c == '%' || c == '+' || c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        return false
+    }
+    let domain: str = s[at + 1..].clone()
+    if domain.len() > 253 || !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") { return false }
+    for label in domain.split(".") {
+        if label.len() == 0 || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return false }
+        }
+    }
+    true
+}
+
+pub fn normalize_email(s: str) -> str { lower(trim(s)) }
+
+/// Collapse runs of whitespace to one space and trim ends.
+pub fn collapse_ws(s: str) -> str {
+    let out: str = ""
+    let gap: bool = false
+    for c in s.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if out.len() > 0 { gap = true }
+        } else {
+            if gap { out.push(" "); gap = false }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// `value` as a cookie, host-only. `seconds` 0 forgets it.
+pub fn cookie(name: str, value: str, path: str, seconds: i64, secure: bool) -> str {
+    "$name=$value; Path=$path; Max-Age=$seconds; HttpOnly; SameSite=Lax${if secure { "; Secure" } else { "" }}"
+}
+
+/// A non-HttpOnly cookie (the CSRF double-submit cookie browsers' JS and HTMX read).
+pub fn cookie_js(name: str, value: str, path: str, seconds: i64, secure: bool) -> str {
+    "$name=$value; Path=$path; Max-Age=$seconds; SameSite=Lax${if secure { "; Secure" } else { "" }}"
+}
+
+/// With https, a name no other host of the domain can set; plain in local http checks.
+pub fn host_cookie(origin: str, name: str) -> str { if origin.starts_with("https://") { "__Host-$name" } else { name.clone() } }
+pub fn is_secure(origin: str) -> bool { origin.starts_with("https://") }
+
+pub fn go(location: str) -> artery.Response {
+    let res = artery.Response.redirect(location)
+    res.status = 302
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res
+}
+pub fn see_other(location: str) -> artery.Response {
+    let res = artery.Response.redirect(location)
+    res.status = 303
+    res
+}
+
+pub fn no_store(mut res: artery.Response) { res.headers.set("cache-control", "private, no-store") }
+
+pub fn security_headers(mut res: artery.Response, secure: bool, no_transform: bool) {
+    res.headers.set("x-content-type-options", "nosniff")
+    res.headers.set("referrer-policy", "strict-origin-when-cross-origin")
+    res.headers.set("x-frame-options", "DENY")
+    if secure { res.headers.set("strict-transport-security", "max-age=31536000") }
+    let _ = no_transform
+}
+
+/// The `next` parameter is only ever a relative path on this site: "/x", "/x?y", never "//"
+/// or absolute, no backslashes, no control characters, no CR/LF. Otherwise fallback.
+pub fn safe_next(back: str, fallback: str) -> str {
+    if back.len() == 0 || back.len() > 2000 || !back.starts_with("/") || back.starts_with("//") { return fallback.clone() }
+    for i in 0..back.len() {
+        let c = back.byte(i)
+        if c <= 32 || c >= 127 || c == '\\' { return fallback.clone() }
+    }
+    back.clone()
+}
+
+/// Whether `url` is a complete http/https URL (used for error text only).
+pub fn is_http_url(u: str) -> bool {
+    if u.starts_with("https://") { return u.len() > 8 }
+    if u.starts_with("http://") { return u.len() > 7 }
+    false
+}
+
+pub fn url_encode(s: str) -> str { artery.url_encode(s) }
+
+pub fn html_escape(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else if c == '\'' { out.push("&#x27;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn day_of(at: i64) -> str { std.time.format_date(std.time.civil_from_days(at / 86400)) }
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// 2026-12-23T19:00:00+00:00
+pub fn iso(at: i64) -> str { "${day_of(at)}T${two(at % 86400 / 3600)}:${two(at % 3600 / 60)}:${two(at % 60)}+00:00" }

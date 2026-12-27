@@ -1,0 +1,104 @@
+/// A tiny in-memory LinkStore for tests and local dry runs. Its conditional claim is one
+/// synchronous compare-and-set, the same shape a D1 single statement or an atomic object
+/// operation gives production. LinkStoreControl seeds and inspects it.
+namespace vsuite
+
+pub service LinkStoreControl {
+    fn reset();
+    fn add_account(id: i64, email: str, off: bool);
+    fn link(issuer: str, sub: str, account: i64) -> bool;
+    fn email_of(account: i64) -> str;
+    fn account_count() -> i64;
+}
+
+struct LinkMemory {
+    accounts: Vec<AccountFact>
+    emails: Vec<(i64, str)>
+    links: Vec<(str, str, i64)>
+    next_id: i64
+}
+
+pub layer LinkStore.Memory: LinkStore, LinkStoreControl {
+    let state: std.sync.Shared<std.sync.Mutex<LinkMemory>> = std.sync.Shared.new_mutex<LinkMemory>(LinkMemory { accounts: [], emails: [], links: [], next_id: 100 })
+    fn facts(issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool) -> LinkFacts fails { artery.BindingError } {
+        let out: LinkFacts = LinkFacts { issuer: issuer.clone(), sub: sub.clone(), verified_email: verified_email.clone(), unverified_email: unverified_email.clone(), signup_open }
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st =>
+            for l in st.links {
+                if l.0 == issuer && l.1 == sub {
+                    for a in st.accounts {
+                        if a.id == l.2 {
+                            let c = a.clone()
+                            c.issuer = issuer.clone()
+                            c.sub = sub.clone()
+                            out.matched = .Some(c)
+                        }
+                    }
+                }
+            }
+            let want: str = if verified_email.len() > 0 { verified_email.clone() } else { unverified_email.clone() }
+            if want.len() > 0 {
+                for e in st.emails {
+                    if e.1 == want {
+                        for a in st.accounts {
+                            if a.id == e.0 {
+                                let copy = a.clone()
+                                for l in st.links {
+                                    if l.0 == issuer && l.2 == a.id { copy.issuer = l.0.clone(); copy.sub = l.1.clone() }
+                                }
+                                out.owners.push(copy)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn claim(issuer: str, sub: str, account: i64) -> bool fails { artery.BindingError } {
+        let won = false
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st =>
+            let taken = false
+            for l in st.links { if l.0 == issuer && (l.1 == sub || l.2 == account) { taken = true } }
+            if !taken { st.links.push((issuer.clone(), sub.clone(), account)); won = true }
+        }
+        won
+    }
+    fn create(issuer: str, sub: str, signup: Signup) -> i64 fails { artery.BindingError } {
+        let id: i64 = 0
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st =>
+            let known = false
+            for e in st.emails { if e.1 == signup.email { known = true } }
+            if !known {
+                st.next_id += 1
+                id = st.next_id
+                st.accounts.push(AccountFact { id, off: false })
+                if signup.email.len() > 0 { st.emails.push((id, signup.email.clone())) }
+                st.links.push((issuer.clone(), sub.clone(), id))
+            }
+        }
+        id
+    }
+    fn reset() { std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st => { st.accounts = []; st.emails = []; st.links = []; st.next_id = 100 } } }
+    fn add_account(id: i64, email: str, off: bool) {
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st => { st.accounts.push(AccountFact { id, off }); if email.len() > 0 { st.emails.push((id, email.clone())) } } }
+    }
+    fn link(issuer: str, sub: str, account: i64) -> bool {
+        let won = false
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st =>
+            let taken = false
+            for l in st.links { if l.0 == issuer && (l.1 == sub || l.2 == account) { taken = true } }
+            if !taken { st.links.push((issuer.clone(), sub.clone(), account)); won = true }
+        }
+        won
+    }
+    fn email_of(account: i64) -> str {
+        let out = ""
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st => { for e in st.emails { if e.0 == account { out = e.1.clone() } } } }
+        out
+    }
+    fn account_count() -> i64 {
+        let n = 0
+        std.sync.Shared.with_mutex<LinkMemory, ()>(state) { mut st => { n = st.accounts.len().to_i64() } }
+        n
+    }
+}

@@ -1,5 +1,163 @@
-// The Worker entry: Artery's app plus the Durable Object class exported from build/worker.js.
+// The Worker entry: Artery's app plus what Artery cannot do (embedded static files and Range
+// video, response gzip, internal header stripping and waitUntil hooks), and one Durable Object
+// class exported from build/worker.js.
 import app from "./build/worker.js";
+import { staticFiles } from "./build/static.mjs";
+import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
+
 export { Data } from "./build/worker.js";
 
-export default app;
+// Shared vSuite rule: outbound fetch never follows redirects and always times out.
+installOutboundFetch();
+
+const OWN = "x-vtodo-";
+const CSP = (env) => {
+	const upload = env.VUPLOAD_UPLOAD_ORIGIN || "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com";
+	const connect = ["'self'", upload, ...(env.SENTRY_BROWSER_DSN ? ["https://errors.crowder.cloud"] : [])].join(" ");
+	return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`;
+};
+const decode = (b64) => {
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+};
+const cache = new Map();
+function bytesOf(name, entry) {
+	if (entry.b.length > 1_000_000) {
+		if (!cache.has(name)) cache.set(name, decode(entry.b));
+		return cache.get(name);
+	}
+	return decode(entry.b);
+}
+function secHeaders(headers, url, env) {
+	headers.set("x-content-type-options", "nosniff");
+	headers.set("referrer-policy", "same-origin");
+	headers.set("x-frame-options", "DENY");
+	headers.set("content-security-policy", CSP(env));
+	if (url.protocol === "https:") headers.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+}
+function staticAllowed(url, env) {
+	const main = (env.VTODO_PUBLIC_URL || "https://todo.crowder.cloud").replace(/\/$/, "");
+	const old = (env.VTODO_OLD_ORIGIN || "https://vtodo.crowdersoup.com").replace(/\/$/, "");
+	if (url.origin === main || url.origin === old) return true;
+	return url.hostname === "localhost" || url.hostname === "127.0.0.1";
+}
+function rangeOf(value, size) {
+	if (!value) return null;
+	const m = /^bytes=(\d*)-(\d*)$/.exec(value.trim());
+	if (!m) return false;
+	let start, end;
+	if (m[1] === "" && m[2] === "") return false;
+	if (m[1] === "") {
+		const n = Number(m[2]);
+		if (!Number.isSafeInteger(n) || n <= 0) return false;
+		start = Math.max(0, size - n);
+		end = size - 1;
+	} else {
+		start = Number(m[1]);
+		end = m[2] === "" ? size - 1 : Number(m[2]);
+		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) return false;
+		if (end >= size) end = size - 1;
+	}
+	return { start, end };
+}
+function serveStatic(request, url, env) {
+	if (!staticAllowed(url, env)) return null;
+	const name = decodeURIComponent(url.pathname.slice("/static/".length));
+	if (!Object.hasOwn(staticFiles, name)) {
+		const r = new Response("Not Found\n", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+		secHeaders(r.headers, url, env);
+		return r;
+	}
+	if (request.method !== "GET" && request.method !== "HEAD") {
+		const r = new Response("Method Not Allowed\n", { status: 405, headers: { "content-type": "text/plain; charset=utf-8", allow: "GET, HEAD" } });
+		secHeaders(r.headers, url, env);
+		return r;
+	}
+	const entry = staticFiles[name];
+	const all = bytesOf(name, entry);
+	const headers = new Headers({
+		"content-type": entry.t,
+		"cache-control": "public, max-age=31536000, immutable",
+		"accept-ranges": "bytes",
+		etag: `"${entry.h}"`,
+	});
+	secHeaders(headers, url, env);
+	const inm = request.headers.get("if-none-match");
+	if (inm && inm.split(",").some((x) => x.trim() === `"${entry.h}"`)) {
+		return new Response(null, { status: 304, headers });
+	}
+	const range = rangeOf(request.headers.get("range"), all.length);
+	if (range === false) {
+		headers.set("content-range", `bytes */${all.length}`);
+		return new Response(null, { status: 416, headers });
+	}
+	if (range) {
+		const part = all.subarray(range.start, range.end + 1);
+		headers.set("content-range", `bytes ${range.start}-${range.end}/${all.length}`);
+		headers.set("content-length", String(part.length));
+		return new Response(request.method === "HEAD" ? null : part, { status: 206, headers });
+	}
+	headers.set("content-length", String(all.length));
+	return new Response(request.method === "HEAD" ? null : all, { status: 200, headers });
+}
+function wantsGzip(request, response) {
+	if (request.method === "HEAD") return false;
+	const type = (response.headers.get("content-type") ?? "").toLowerCase();
+	const compressible = /^(text\/|application\/(json|javascript|xml|manifest)|image\/svg)/.test(type) && !type.startsWith("text/event-stream");
+	if (!compressible || response.headers.has("content-encoding") || !(request.headers.get("accept-encoding") ?? "").includes("gzip")) return false;
+	if (response.status !== 200 || typeof CompressionStream === "undefined") return false;
+	return true;
+}
+async function gzipBody(body) {
+	const stream = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
+	return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function finishResponse(request, response, headers) {
+	if (wantsGzip(request, response)) {
+		const body = await response.arrayBuffer();
+		if (body.byteLength >= 500) {
+			const out = await gzipBody(body);
+			headers.set("content-encoding", "gzip");
+			headers.delete("content-length");
+			headers.append("vary", "Accept-Encoding");
+			return new Response(out, { status: response.status, statusText: response.statusText, headers });
+		}
+		return new Response(body, { status: response.status, statusText: response.statusText, headers });
+	}
+	const noBody = request.method === "HEAD" || [204, 304].includes(response.status);
+	return new Response(noBody ? null : response.body, { status: response.status, statusText: response.statusText, headers });
+}
+function cleanHeaders(response) {
+	const out = new Headers(response.headers);
+	const tasks = [];
+	for (const [name, value] of out) {
+		if (name.startsWith(OWN)) {
+			if (name === "x-vtodo-waituntil") tasks.push(value);
+			out.delete(name);
+		}
+	}
+	return { out, tasks };
+}
+export default {
+	async fetch(request, env, ctx) {
+		const url = new URL(request.url);
+		if (url.pathname.startsWith("/static/")) {
+			const found = serveStatic(request, url, env);
+			if (found) return finishResponse(request, found, new Headers(found.headers));
+		}
+		// Internal headers from outside are never believed.
+		const headers = new Headers(request.headers);
+		for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
+		const internal = new Request(request.url, { method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body, redirect: "manual" });
+		const response = await app.fetch(internal, env, ctx);
+		const { out, tasks } = cleanHeaders(response);
+		for (const task of tasks) {
+			if (task === "mail") ctx.waitUntil(Promise.resolve().catch(() => {}));
+		}
+		if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
+		if (!out.has("referrer-policy")) out.set("referrer-policy", "same-origin");
+		return finishResponse(request, response, out);
+	},
+};
