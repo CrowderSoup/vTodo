@@ -582,12 +582,20 @@ pub fn t09_parse_err_msg(f: T09Field, code: str, raw: std.json.Value) -> str {
     "${f.name} is not valid."
 }
 
+fn t09_activity_value(s: str) -> str {
+    if std.text.char_count(s.clone()) <= 255 { return s.clone() }
+    let out = t09_head_chars(s, 254)
+    out.push_scalar(0x2026)
+    out
+}
+
 pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let task_id = t00_i64_arg(args.clone(), "task_id", 0)
-    let rows = o.sql("SELECT id, workspace_id, field_values, field_reasons FROM tasks_task WHERE id = ?", [t00_value(task_id)])?
+    let rows = o.sql("SELECT id, workspace_id, field_values, field_reasons, user_id FROM tasks_task WHERE id = ?", [t00_value(task_id)])?
     if rows.len() == 0 { return t00_err("task_not_found") }
     let ws = rows[0].int("workspace_id")
+    let owner = rows[0].int("user_id")
     let mut_fv = rows[0].text("field_values")
     let mut_fr = rows[0].text("field_reasons")
     let fields = t09_fields_of(o, ws)?
@@ -653,7 +661,7 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
                 let old_reason = t00_value_str(t09_json_obj_get(mut_fr.clone(), key.clone()) ?? std.json.Value.Null) ?? ""
                 if reason != old_reason {
                     let (nfr, _) = t09_json_obj_remove(mut_fr.clone(), key.clone())
-                    mut_fr = t09_json_obj_set(nfr, key.clone(), t00_jstr(reason.clone()))
+                    mut_fr = t09_json_obj_set(nfr, key.clone(), t00_jstr(t09_head_chars(reason.clone(), 500)))
                     comments.push("**${f.name}: ${old_disp}**: ${reason}")
                 }
             }
@@ -678,7 +686,7 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
             }
             mut_fv = t09_json_obj_set(mut_fv.clone(), key.clone(), new_json.clone())
             if f.ask_reason {
-                mut_fr = t09_json_obj_set(mut_fr.clone(), key.clone(), t00_jstr(reason.clone()))
+                mut_fr = t09_json_obj_set(mut_fr.clone(), key.clone(), t00_jstr(t09_head_chars(reason.clone(), 500)))
                 if reason.len() > 0 { comments.push("**${f.name}: ${new_disp}**: ${reason}") }
             } else {
                 let (nfr, _) = t09_json_obj_remove(mut_fr.clone(), key.clone())
@@ -699,14 +707,14 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
         let oldd = ch.2
         let newd = ch.3
         if history {
-            let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("updated"), t00_textv("field:${f.id}"), t00_textv(oldd.clone()), t00_textv(newd.clone()), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
+            let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("updated"), t00_textv("field:${f.id}"), t00_textv(t09_activity_value(oldd.clone())), t00_textv(t09_activity_value(newd.clone())), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(owner)])?
         }
         mut_changed += 1
     }
     for body in comments {
         let _ = o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [t00_textv(body.clone()), t00_textv(now.clone()), t00_value(task_id), t00_value(actor)])?
         let cid = t00_last_id(o)?
-        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("commented"), t00_textv(""), t00_textv(""), t00_textv("$cid"), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
+        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("commented"), t00_textv(""), t00_textv(""), t00_textv("$cid"), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(owner)])?
         mut_comments += 1
     }
     t00_ok([("changed", t00_jnum(mut_changed)), ("comments", t00_jnum(mut_comments)), ("field_values", t00_jstr(mut_fv)), ("field_reasons", t00_jstr(mut_fr))])
