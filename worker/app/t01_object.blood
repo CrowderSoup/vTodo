@@ -239,6 +239,8 @@ pub service Data {
     @artery.atomic
     fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError };
 
+    fn t01_test_fk_off(o: artery.Durable) -> str fails { artery.BindingError };
+
     @artery.atomic
     fn t01_test_delete_waitlist(o: artery.Durable, id: i64) -> T01Result fails { artery.BindingError };
 
@@ -291,6 +293,14 @@ pub layer Data.Live: Data needs { artery.Storage } {
     fn init(o: artery.Durable) fails { artery.BindingError } {
         let _ = o.exec("PRAGMA foreign_keys = ON", [])?
         let _ = t01_apply_migrations(o, t01_migrations())?
+    }
+
+    fn t01_test_fk_off(o: artery.Durable) -> str fails { artery.BindingError } {
+        let _ = o.exec("PRAGMA foreign_keys = OFF", [])?
+        let rows = o.sql("PRAGMA foreign_keys", [])?
+        let on: str = if rows.len() > 0 { rows[0].text("foreign_keys") } else { "0" }
+        if on == "0" { return t00_ok([("fk", t00_jstr("off"))]) }
+        t00_err("fk_still_on")
     }
 
     fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError } {
@@ -388,6 +398,13 @@ pub layer Data.Live: Data needs { artery.Storage } {
         let tables: i64 = 0
         let rows: i64 = 0
         let problems: str = ""
+        let missing: Vec<str> = []
+        for need in t01_table_names() {
+            let mut_found: bool = false
+            for ki in 0..keys.len() { if keys[ki] == need { mut_found = true } }
+            if !mut_found { missing.push(need.clone()) }
+        }
+        if missing.len() > 0 { return T01Finish { ok: false, error: "missing schema tables: ${std.text.join(missing, ",")}" } }
         for i in 0..keys.len() {
             let table = keys[i].clone()
             let want: i64 = match values[i] {
@@ -400,6 +417,8 @@ pub layer Data.Live: Data needs { artery.Storage } {
             rows += got
         }
         if problems.len() > 0 { return T01Finish { ok: false, error: "row count mismatch:${problems}", tables: tables, rows: rows } }
+        let fkrows = o.sql("PRAGMA foreign_key_check", [])?
+        if fkrows.len() > 0 { return T01Finish { ok: false, error: "foreign_key_check returned ${fkrows.len()} violation(s)", tables: tables, rows: rows } }
         let seq_doc = std.json.Value.Null
         if sequences_json.len() > 0 {
             match t02_json_parse(sequences_json) { .Some(v) => seq_doc = v, .None => {} }

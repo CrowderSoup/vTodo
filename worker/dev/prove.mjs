@@ -454,6 +454,34 @@ async function runFix2() {
 	console.log(`PASS Fix 2 numbered migrations, loud failure (${checks} checks so far)`);
 }
 
+async function runFix4() {
+	const sql = fs.readFileSync(path.join(root, "migrations", "0001_t01_init.sql"), "utf8");
+	const schemaTables = [...sql.matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]);
+	ok(schemaTables.length === 45, "fix4 parsed 45 schema tables");
+	const ctx = await start();
+	const domCall = async (url, body) => (await ctx.call("POST", url, body)).json;
+	try {
+		await domCall("_load/begin", { run: "fix4", manifest_hash: "h" });
+		// expected counts missing one schema table must be refused (no writes/finish)
+		const missing = {};
+		for (const t of schemaTables) if (t !== "request_receipts") missing[t] = 0;
+		const resMissing = await domCall("_load/finish", { run: "fix4", expected: JSON.stringify(missing), sequences: "{}" });
+		ok(resMissing.ok === false && String(resMissing.error).includes("missing schema tables"), `fix4 missing schema table refused: ${JSON.stringify(resMissing)}`);
+		// force an FK violation via the test-only connection pragma, then finish must refuse it
+		const fk = await domCall("_load/test/fk-off", {});
+		ok(fk.ok === true && fk.fk === "off", `fix4 test fk off ${JSON.stringify(fk)}`);
+		const badRow = `[[1,"orphan@example.com",1,"2026-01-01T00:00:00.000000Z",999999]]`;
+		const loaded = await domCall("_load/step", { run: "fix4", table: "emailauth_emailidentity", cursor: 0, rows: badRow });
+		ok(loaded.ok === true, `fix4 orphan row loaded while FK off: ${JSON.stringify(loaded)}`);
+		const expected = {};
+		for (const t of schemaTables) expected[t] = 0;
+		expected.emailauth_emailidentity = 1;
+		const resFk = await domCall("_load/finish", { run: "fix4", expected: JSON.stringify(expected), sequences: "{}" });
+		ok(resFk.ok === false && String(resFk.error).includes("foreign_key_check"), `fix4 foreign_key_check refused: ${JSON.stringify(resFk)}`);
+	} finally { await ctx.mf.dispose(); }
+	console.log(`PASS Fix 4 finish checks schema completeness and foreign_key_check (${checks} checks so far)`);
+}
+
 async function main() {
 	try {
 		build();
@@ -462,6 +490,7 @@ async function main() {
 		await runDomain();
 		await runFix1();
 		await runFix2();
+		await runFix4();
 		if (differences.length > 0) { failed = true; process.exitCode = 1; }
 	} finally {
 		fs.rmSync(work, { recursive: true, force: true });
