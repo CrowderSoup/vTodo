@@ -188,7 +188,13 @@ export default {
 	async fetch(request, env, ctx) {
 		envSingleton = env;
 		const url = new URL(request.url);
-		const gated = !(url.pathname === "/up" || url.pathname === "/up/") && !LOADER_CONTROL.test(url.pathname);
+		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/");
+		if (isTestPath && env.TEST_MODE !== "1") {
+			const h = new Headers({ "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "cache-control": "no-store" });
+			return new Response("not found\n", { status: 404, headers: h });
+		}
+		const handlerGated = url.pathname.startsWith("/_load/test/") || url.pathname === "/_test/outbox" || url.pathname === "/_test/domain";
+		const gated = !(url.pathname === "/up" || url.pathname === "/up/") && !LOADER_CONTROL.test(url.pathname) && !handlerGated;
 		if (gated) {
 			const gr = await closedGate(url, env, ctx);
 			if (gr && gr.status === 503) {
