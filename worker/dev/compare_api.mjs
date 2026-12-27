@@ -1782,6 +1782,153 @@ async function runOAuthRevoke() {
 	await introspect("E inactive", E.access);
 }
 
+async function runOAuthDevice() {
+	const g = group("oauth device");
+	const opts = { norm: normOAuth };
+	const ses = makeAuth("owner", "session");
+	const memberSes = makeAuth("member", "session");
+	const sideOf = (o, side) => (side === "django" ? o.d : o.w);
+	const startDevice = async (label, form, headers) => {
+		const res = await compare(g, label, (side) => ({
+			method: "POST", path: "/o/device-authorization/",
+			form: typeof form === "function" ? form(side) : form,
+			...(headers ? { headers } : {}),
+		}), opts);
+		return {
+			code: { d: res.d.json?.device_code, w: res.w.json?.device_code },
+			user: { d: res.d.json?.user_code, w: res.w.json?.user_code },
+			res,
+		};
+	};
+	const poll = (label, deviceCode, clientId = "vchat", headers) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/token/",
+		form: {
+			grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+			device_code: typeof deviceCode === "object" ? sideOf(deviceCode, side) : deviceCode,
+			client_id: clientId,
+		},
+		...(headers ? { headers } : {}),
+	}), opts);
+	const pageGet = (label, code, auth = ses) => compare(g, label, {
+		path: code === undefined ? "/o/device/" : `/o/device/?user_code=${encodeURIComponent(code)}`,
+		auth,
+	}, opts);
+	const pagePost = (label, body, auth = ses, headers) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/device/", auth,
+		form: typeof body === "function" ? body(side) : body,
+		...(headers ? { headers } : {}),
+	}), opts);
+
+	// Device authorization start
+	await startDevice("start missing client", {});
+	await startDevice("start empty client", { client_id: "" });
+	await startDevice("start unknown client", { client_id: "nope" });
+	await startDevice("start conf client", { client_id: "conf-app" });
+	await startDevice("start public client", { client_id: "public-app" });
+	await startDevice("start vchat", { client_id: "vchat", scope: "tasks" });
+	await startDevice("start bad scope", { client_id: "vchat", scope: "admin" });
+	await startDevice("start mixed scope", { client_id: "vchat", scope: "tasks admin" });
+	await startDevice("start empty scope", { client_id: "vchat", scope: "" });
+	await compare(g, "start json content type", {
+		method: "POST", path: "/o/device-authorization/",
+		headers: { "content-type": "application/json" }, body: "{\"client_id\":\"vchat\"}",
+	}, opts);
+	await compare(g, "start charset content type", {
+		method: "POST", path: "/o/device-authorization/",
+		headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+		body: "client_id=vchat&scope=tasks",
+	}, opts);
+	await compare(g, "start GET", { path: "/o/device-authorization/" }, opts);
+
+	// Verification page GET
+	await pageGet("page no code");
+	await pageGet("page seed pending", "BCDF-GHJK");
+	await pageGet("page seed lowercase", "bcdf-ghjk");
+	await pageGet("page seed no dash", "bcdfghjk");
+	await pageGet("page seed expired", "WXYZ-ABCD");
+	await pageGet("page unknown", "ZZZZ-ZZZZ");
+	await pageGet("page empty param", "");
+
+	// page POST errors and pending transitions
+	await pagePost("page post empty code", { user_code: "", action: "" });
+	await pagePost("page post unknown code", { user_code: "ZZZZ-ZZZZ", action: "approve" });
+	await pagePost("page post expired code", { user_code: "WXYZ-ABCD", action: "approve" });
+	await pagePost("page post bad action", { user_code: "BCDF-GHJK", action: "bogus" });
+	await pagePost("page post no action redirects", { user_code: "BCDF-GHJK", action: "" });
+	await pageGet("page seed still pending", "BCDF-GHJK");
+
+	// Token endpoint device errors before approval
+	await poll("poll missing device code", "", "vchat");
+	await compare(g, "poll missing client", (side) => ({
+		method: "POST", path: "/o/token/",
+		form: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: "seed-device-code" },
+	}), opts);
+	await poll("poll unknown client", "seed-device-code", "nope");
+	await poll("poll conf client", "seed-device-code", "conf-app");
+	await poll("poll public client", "seed-device-code", "public-app");
+	await poll("poll unknown code", "nope-code", "vchat");
+	await poll("poll expired seed", "expired-device-code", "vchat");
+	await poll("poll seed pending first", "seed-device-code", "vchat");
+	await poll("poll seed pending slow down", "seed-device-code", "vchat");
+
+	// Start a code that only ever stays pending, and a deny flow code.
+	const pendingFlow = await startDevice("start pending flow", { client_id: "vchat", scope: "tasks" });
+	await poll("poll pending flow first", pendingFlow.code, "vchat");
+	await poll("poll pending flow slow down", pendingFlow.code, "vchat");
+
+	const denyFlow = await startDevice("start deny flow", { client_id: "vchat" });
+	await pagePost("page deny flow", (side) => ({ user_code: sideOf(denyFlow.user, side), action: "deny" }));
+	await poll("poll denied flow", denyFlow.code, "vchat");
+	await pageGet("page denied code used", sideOf(denyFlow.user, "django"));
+
+	// Approve flow and token issuance
+	const approveFlow = await startDevice("start approve flow", { client_id: "vchat", scope: "tasks" });
+	await pagePost("page approve flow", (side) => ({ user_code: sideOf(approveFlow.user, side), action: "approve" }));
+	await pageGet("page approved code used", sideOf(approveFlow.user, "django"));
+	await pagePost("page approve already used", (side) => ({ user_code: sideOf(approveFlow.user, side), action: "approve" }));
+	const issued = await poll("poll approved flow", approveFlow.code, "vchat");
+	const refreshA = { d: issued.d.json?.refresh_token, w: issued.w.json?.refresh_token };
+	const accessA = { d: issued.d.json?.access_token, w: issued.w.json?.access_token };
+	await poll("poll approved code single use", approveFlow.code, "vchat");
+
+	// Device refresh rotation and reuse grace
+	const refreshCall = (label, tok) => compare(g, label, (side) => ({
+		method: "POST", path: "/o/token/",
+		form: { grant_type: "refresh_token", refresh_token: sideOf(tok, side), client_id: "vchat" },
+	}), opts);
+	const rotated = await refreshCall("device refresh rotates", refreshA);
+	const refreshB = { d: rotated.d.json?.refresh_token, w: rotated.w.json?.refresh_token };
+	await refreshCall("device refresh old grace", refreshA);
+	await refreshCall("device refresh new token", refreshB);
+	await compare(g, "device refresh wrong client", (side) => ({
+		method: "POST", path: "/o/token/",
+		headers: { authorization: `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}` },
+		form: { grant_type: "refresh_token", refresh_token: sideOf(refreshB, side) },
+	}), opts);
+	await compare(g, "device refresh basic client mismatch", (side) => ({
+		method: "POST", path: "/o/token/",
+		headers: { authorization: `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}` },
+		form: { grant_type: "refresh_token", refresh_token: sideOf(refreshB, side), client_id: "vchat" },
+	}), opts);
+	void accessA;
+
+	// Accept flow with another user
+	const acceptFlow = await startDevice("start accept flow", { client_id: "vchat" });
+	await pagePost("page accept flow", (side) => ({ user_code: sideOf(acceptFlow.user, side), action: "accept" }), memberSes);
+	await poll("poll accepted flow", acceptFlow.code, "vchat");
+
+	// Rate limits (unique caller IP so earlier requests do not count)
+	const startIp = { "x-forwarded-for": "203.0.113.50", "cf-connecting-ip": "203.0.113.50" };
+	for (let i = 1; i <= 21; i++) {
+		await startDevice(`start rate limit ${i}`, { client_id: "vchat", scope: "tasks" }, startIp);
+	}
+	const verifyIp = { "x-forwarded-for": "203.0.113.77", "cf-connecting-ip": "203.0.113.77" };
+	const outsiderSes = makeAuth("outsider", "session");
+	for (let i = 1; i <= 21; i++) {
+		await pagePost(`verify rate limit ${i}`, { user_code: "ZZZZ-ZZZZ", action: "approve" }, outsiderSes, verifyIp);
+	}
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1903,6 +2050,7 @@ async function main() {
 	if (want("oauthtoken")) await runOAuthToken();
 	if (want("oauthintrospect")) await runOAuthIntrospect();
 	if (want("oauthrevoke")) await runOAuthRevoke();
+	if (want("oauthdevice")) await runOAuthDevice();
 }
 
 let failed = false;
