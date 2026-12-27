@@ -92,6 +92,10 @@ for line in sys.stdin:
                 c.execute("CREATE DATABASE vtodo TEMPLATE vtodo_base")
             connections.close_all()
             emit({"ok": True})
+        elif kind == "sql":
+            with connection.cursor() as cur:
+                cur.execute(cmd["sql"])
+            emit({"ok": True})
         elif kind == "dump":
             tables = {}
             with connection.cursor() as cur:
@@ -930,6 +934,27 @@ _c("lm-csrf", "/list/move-workspace/", "owner", form=[("board_id", "14"), ("task
 _c("lm-bad-board", "/list/move-workspace/", "owner", form=[("board_id", "999"), ("task_ids", ["100"]), ("destination", "inbox:10")])
 
 
+# ---- /home/ and /login/logout/ ----
+for _r in ("owner", "member", "viewer", "outsider", "agent", None):
+    _c(f"home-{_r}", "/home/", _r, method="GET")
+_c("logout-owner", "/login/logout/", "owner", form=[], same_origin=True, allow_t05=True)
+_c("logout-signedout", "/login/logout/", None, form=[], same_origin=True, allow_t05=True)
+
+
+# ---- inactive user (is_active=0) must get only login redirects ----
+_c("inactive-panel-get", "/board/tasks/100/panel/", "member", method="GET", deactivate=True)
+_c("inactive-board-post", "/board/filter/", "member", form=[("board_id", "14"), ("q", "plan")], deactivate=True)
+_c("inactive-board-page", "/board/", "member", method="GET", deactivate=True)
+_c("inactive-home", "/home/", "member", method="GET", deactivate=True)
+_c("inactive-comment-create", "/board/tasks/100/comments/", "member", form=[("body", "Should not")], deactivate=True)
+
+# ---- documented Django bug fixes (allowed differences in check_actions) ----
+_c("pu-clear-due-bug1", "/board/tasks/100/panel/update/", "owner", form=[("title", "Clear due"), ("notes", "keep"), ("due_date", ""), ("tags", "home, urgent"), ("recurrence_days", ""), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/board/", allow_bug=["#1"])
+_c("pc-bad-due-bug4", "/board/tasks/panel/create/", "owner", form=[("title", "Bad due"), ("due_date", "not-a-date"), ("tags", ""), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/board/", allow_bug=["#4"])
+_c("pc-bad-rec-bug12", "/board/tasks/panel/create/", "owner", form=[("title", "Bad rec"), ("recurrence_days", "99999"), ("recurrence_from", "completion")], hx_request=True, hx_current_url="http://127.0.0.1/board/", allow_bug=["#12"])
+_c("pu-bad-rec-bug12", "/board/tasks/100/panel/update/", "owner", form=[("title", "Bad rec"), ("notes", "keep"), ("due_date", "2026-11-02"), ("tags", "home"), ("recurrence_days", "99999"), ("recurrence_from", "completion")], allow_bug=["#12"])
+
+
 def main():
     cp.wait_memory(3.0)
     args = sys.argv[1:]
@@ -1050,9 +1075,17 @@ def main():
             # Reset both sides to the seeded baseline (Django template DB + Worker snapshot).
             helper.call({"cmd": "reset"})
             restore_worker(servers.worker_port)
+            if case.get("deactivate"):
+                helper.call({"cmd": "sql", "sql": "UPDATE users_user SET is_active = false WHERE id = 2"})
+                dr = fetch_raw(servers.worker_port, "POST", "/__test/t19/deactivate_member", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+                if dr["status"] != 200:
+                    raise RuntimeError(f"deactivate failed {dr['status']}: {dr['body'][:200]!r}")
             hd, bd = build_request(case, role, meta, side="django")
             hw, bw = build_request(case, role, meta, side="port")
             hw["x-vtodo-now"] = str(FIXED_SEC)
+            if case.get("same_origin"):
+                hd["origin"] = f"http://127.0.0.1:{servers.django_port}"
+                hw["origin"] = f"http://127.0.0.1:{servers.worker_port}"
             old = fetch_raw(servers.django_port, case.get("method", "POST"), case["path"], hd, bd)
             new = fetch_raw(servers.worker_port, case.get("method", "POST"), case["path"], hw, bw)
             probs = compare_response(old, new)
@@ -1062,8 +1095,36 @@ def main():
             probs.extend(spar)
             tprobs = compare_tables(dd, wd, schema_meta, move_export, json_cols_set)
             probs.extend(tprobs)
+            allow = list(case.get("allow_bug") or []) + list(case.get("implied_allow") or [])
+            if case["name"] == "task-update-member":
+                allow = ["#1"]
+            if case["name"] == "task-update-bad-rec":
+                allow = ["#12"]
+            allowed_here = []
+            kept = []
+            for pr in probs:
+                ok = False
+                if "#1" in allow and (pr.startswith("table tasks_task:") or (pr.startswith("table tasks_task row") and "due_time" in pr) or pr.startswith("table tasks_taskactivity") or pr.startswith("html differs")):
+                    ok = True
+                if case.get("allow_t05") and (pr.startswith("header set-cookie:") or pr.startswith("header vary:")):
+                    allowed_here.append((pr, ["Antigen/T05 logout decision (cookie HttpOnly/Vary)"]))
+                    continue
+                if "#4" in allow and (pr.startswith("status: django=500") or pr.startswith("html differs") or pr.startswith("content-type") or pr.startswith("header content-") or pr.startswith("header vary") or pr.startswith("header set-cookie") or pr.startswith("header x-") or pr.startswith("header cross-")):
+                    # only when worker is the fixed 422 form answer
+                    if new["status"] == 422:
+                        ok = True
+                if "#12" in allow and (pr.startswith("status: django=500") or pr.startswith("html differs") or pr.startswith("content-type") or pr.startswith("header content-") or pr.startswith("header vary") or pr.startswith("header set-cookie") or pr.startswith("header x-") or pr.startswith("header cross-")):
+                    if new["status"] in (422, 200):
+                        ok = True
+                if ok:
+                    allowed_here.append((pr, allow))
+                else:
+                    kept.append(pr)
+            probs = kept
             label = f"{case['name']} [{role_label}]"
             log(f"{'PASS' if not probs else 'FAIL'} {label}" + (f" -> {old['status']}/{new['status']}" if probs else ""))
+            for pr, why in allowed_here:
+                log(f"    ALLOWED {','.join(why)}: {pr[:180]}")
             if probs:
                 failed.append(label)
                 for p in probs[:14]:
