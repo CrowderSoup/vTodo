@@ -150,7 +150,12 @@ export default {
 		// Internal headers from outside are never believed (except the test clock).
 		const headers = new Headers(request.headers);
 		const testNow = env.LOADER_TESTING === "1" ? (request.headers.get("x-vtodo-now") ?? "") : "";
-		for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
+		for (const name of [...headers.keys()]) {
+			if (!name.startsWith(OWN)) continue;
+			// Public API headers documented in CONTRACT: act-as and the source label.
+			if (name === "x-vtodo-act-as" || name === "x-vtodo-client") continue;
+			headers.delete(name);
+		}
 		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));

@@ -9,16 +9,40 @@ fn t10_iso_date_valid(s: str) -> bool {
 
 fn t10_norm_time(raw: str) -> Option<str> {
     let s = vsuite.trim(raw.clone())
-    if s.len() == 5 && s.byte(2) == ':' { return .Some("${s}:00") }
-    if s.len() == 8 && s.byte(2) == ':' && s.byte(5) == ':' { return .Some(s) }
-    .None
+    if s.len() < 5 || s.byte(2) != ':' { return .None }
+    let base = ""
+    let frac = ""
+    if s.len() == 5 { base = "${s}:00" } else {
+        if s.len() < 8 || s.byte(5) != ':' { return .None }
+        base = s[0..8].clone()
+        if s.len() > 8 {
+            if s.byte(8) != '.' || s.len() < 10 || s.len() > 15 { return .None }
+            let f = s[9..s.len()].clone()
+            let mut_digits: bool = f.len() >= 1 && f.len() <= 6
+            for i in 0..f.len() { let c = f.byte(i); if c < 48 || c > 57 { mut_digits = false } }
+            if !mut_digits { return .None }
+            let mut_nonzero: bool = false
+            for i in 0..f.len() { if f.byte(i) != 48 { mut_nonzero = true } }
+            if mut_nonzero {
+                let mut_pad = f.clone()
+                while mut_pad.len() < 6 { mut_pad.push("0") }
+                frac = ".${mut_pad}"
+            }
+        }
+    }
+    .Some("${base}${frac}")
 }
 
 fn t10_time_valid(s: str) -> bool {
-    if s.len() != 8 || s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    if s.len() < 8 { return false }
+    if s.len() != 8 && !(s.len() == 15 && s.byte(8) == '.') { return false }
+    if s.byte(2) != ':' || s.byte(5) != ':' { return false }
     let hh: i64 = try { std.num.parse_i64(s[0..2].clone())? } catch { _ => return false }
     let mm: i64 = try { std.num.parse_i64(s[3..5].clone())? } catch { _ => return false }
     let ss: i64 = try { std.num.parse_i64(s[6..8].clone())? } catch { _ => return false }
+    if s.len() == 15 {
+        for i in 9..15 { let c = s.byte(i); if c < 48 || c > 57 { return false } }
+    }
     hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59
 }
 
@@ -137,13 +161,23 @@ fn t10_tags_json_from(v: std.json.Value) -> Option<str> {
     }
 }
 
+fn t10_py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Null => "None".clone(),
+        _ => t02_json_encode_value(v, false),
+    }
+}
+
 fn t10_tags_text(json_text: str) -> str {
     let .Some(v) = t00_parse(json_text) else { return "" }
-    let .List { items } = v else { return "" }
-    let parts: Vec<str> = []
-    for i in 0..items.len() {
-        if items[i] is .Str { value } { parts.push(value.clone()) }
+    let .List { items } = v else {
+        return t10_py_str(v)
     }
+    let parts: Vec<str> = []
+    for i in 0..items.len() { parts.push(t10_py_str(items[i].clone())) }
     std.text.join(parts, ", ")
 }
 
@@ -349,6 +383,29 @@ fn t10_move_internal(o: artery.Durable, task_id: i64, actor_id: i64, new_slug: s
     t10_update_task_json(o, task_id, actor_id, now.clone())?
 }
 
+fn t10_apply_fields(o: artery.Durable, args: std.json.Value, task_id: i64, ws: i64, actor: i64, source: str, now: str, history: bool) -> (bool, str) needs { artery.Storage } fails { artery.BindingError } {
+    let has_cf = t00_has_arg(args.clone(), "custom_fields")
+    let has_fr = t00_has_arg(args.clone(), "field_reasons")
+    if !has_cf && !has_fr { return (true, "") }
+    let cf_json = if has_cf { t02_json_encode_value(t00_at(args.clone(), "custom_fields"), false) } else { "{}".clone() }
+    let fr_json = if has_fr { t02_json_encode_value(t00_at(args.clone(), "field_reasons"), false) } else { "{}".clone() }
+    let fargs = t00_jobj([
+        ("task_id", t00_jnum(task_id)),
+        ("values", cf_json),
+        ("reasons", fr_json),
+        ("actor_id", t00_jnum(actor)),
+        ("source", t00_jstr(source)),
+        ("now", t00_jstr(now)),
+        ("history", if history { "true" } else { "false" }),
+    ])
+    let out = t09_set_task_fields(o, fargs)?
+    let v = t00_parse(out) ?? std.json.Value.Null
+    if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+        return (false, t00_str_arg(v, "message", ""))
+    }
+    (true, "")
+}
+
 pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let user_id = t00_i64_arg(args.clone(), "user_id", 0)
@@ -363,8 +420,10 @@ pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.
     let role = t10_membership_role(o, user_id, mut_ws)?
     if role.len() == 0 { return t00_err("workspace_not_found") }
     if !t10_can_write(role) { return t00_err("forbidden") }
+    if !t00_has_arg(args.clone(), "title") { return t00_err("title_required") }
+    if t00_at(args.clone(), "title") is .Null { return t00_err("title_null") }
     let title = vsuite.trim(t00_str_arg(args.clone(), "title", ""))
-    if title.len() == 0 { return t00_err("title_required") }
+    if title.len() == 0 { return t00_err("title_blank") }
     if std.text.char_count(title.clone()) > 500 { return t00_err("title_too_long") }
     let notes = t00_str_arg(args.clone(), "notes", "")
     let status = { let s = vsuite.trim(t00_str_arg(args.clone(), "status", "todo")); if s.len() == 0 { "todo".clone() } else { s } }
@@ -378,44 +437,71 @@ pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.
         if !t10_time_valid(norm.clone()) { return t00_err("bad_due_time") }
         mut_due_time = .Some(norm)
     } else if due_date_raw.len() == 0 { mut_due_time = .None }
-    let dur: i64 = t00_i64_arg(args.clone(), "duration_minutes", -1)
-    if dur != -1 && (dur < 0 || dur > 32767) { return t00_err("bad_duration") }
+    let mut_dur: i64 = -1
+    if t00_has_arg(args.clone(), "duration_minutes") {
+        let dv = t00_at(args.clone(), "duration_minutes")
+        if !(dv is .Null) && !(dv is .Str { value } && vsuite.trim(value).len() == 0) {
+            let d: i64 = t00_value_i64(dv.clone()) ?? -999999
+            if d == -999999 { return t00_err("bad_duration_type") }
+            if d < 0 { return t00_err("bad_duration_low") }
+            if d > 32767 { return t00_err("bad_duration") }
+            mut_dur = d
+        }
+    }
+    let dur = mut_dur
     let mut_rec_days: i64 = -1
     if t00_has_arg(args.clone(), "recurrence_days") {
         let rv = t00_at(args.clone(), "recurrence_days")
-        if rv is .Null { mut_rec_days = -1 } else {
-            let rd: i64 = t00_value_i64(rv) ?? -1
-            if rd < 0 || rd > 32767 { return t00_err("bad_recurrence_days") }
+        if !(rv is .Null) && !(rv is .Str { value } && vsuite.trim(value).len() == 0) {
+            let rd: i64 = t00_value_i64(rv) ?? -999999
+            if rd == -999999 { return t00_err("bad_duration_type") }
+            if rd < 0 { return t00_err("bad_recurrence_days_low") }
+            if rd > 32767 { return t00_err("bad_recurrence_days") }
             mut_rec_days = rd
         }
     }
-    let rec_from = { let s = t00_str_arg(args.clone(), "recurrence_from", "completion"); if s.len() == 0 { "completion".clone() } else { s } }
-    if rec_from != "completion" && rec_from != "due_date" { return t00_err("bad_recurrence_from") }
-    let tags_json = match t10_tags_json_from(t00_at(args.clone(), "tags")) { .Some(t) => t, .None => return t00_err("bad_tags") }
+    let rec_from = if t00_has_arg(args.clone(), "recurrence_from") { t00_str_arg(args.clone(), "recurrence_from", "") } else { "completion".clone() }
+    if rec_from != "completion" && rec_from != "due_date" { return t00_jobj([("ok","false"),("error",t00_jstr("bad_recurrence_from")),("message",t00_jstr("\"${rec_from}\" is not a valid choice."))]) }
+    let tags_json = if t00_has_arg(args.clone(), "tags") { t02_json_encode_value(t00_at(args.clone(), "tags"), false) } else { "[]".clone() }
+    let mut_arch = t00_value_bool(t00_at(args.clone(), "is_archived")) ?? false
     let mut_proj: i64 = t00_i64_arg(args.clone(), "project_id", 0)
     if mut_proj > 0 {
         let pr = o.sql("SELECT workspace_id, is_archived FROM tasks_project WHERE id = ?", [t00_value(mut_proj)])?
-        if pr.len() == 0 || pr[0].int("workspace_id") != mut_ws || pr[0].int("is_archived") != 0 { return t00_err("bad_project") }
+        if pr.len() == 0 { return t00_jobj([("ok","false"),("error",t00_jstr("project_missing")),("message",t00_jstr("Invalid pk \"${mut_proj}\" - object does not exist."))]) }
+        if pr[0].int("workspace_id") != mut_ws { return t00_err("bad_project") }
+        if pr[0].int("is_archived") != 0 { return t00_err("project_archived") }
     }
     let mut_assignee: i64 = t00_i64_arg(args.clone(), "assignee_id", 0)
-    if mut_assignee > 0 && !t10_assignable(o, mut_ws, mut_assignee)? { return t00_err("bad_assignee") }
+    if mut_assignee > 0 {
+        let ur = o.sql("SELECT id FROM users_user WHERE id = ?", [t00_value(mut_assignee)])?
+        if ur.len() == 0 { return t00_jobj([("ok","false"),("error",t00_jstr("assignee_missing")),("message",t00_jstr("Invalid pk \"${mut_assignee}\" - object does not exist."))]) }
+        if !t10_assignable(o, mut_ws, mut_assignee)? { return t00_err("bad_assignee") }
+    }
     let completed: Option<str> = if status_done { .Some(now.clone()) } else { .None }
     let uid = t10_new_uid(o)?
     let rec_val: artery.Value = if mut_rec_days < 0 { artery.Value.Null } else { t00_value(mut_rec_days) }
     let dur_val: artery.Value = if dur < 0 { artery.Value.Null } else { t00_value(dur) }
     let orow = o.sql("SELECT count(*) AS n FROM tasks_task WHERE workspace_id = ?", [t00_value(mut_ws)])?
     let new_order: i64 = if orow.len() > 0 { orow[0].int("n") } else { 0 }
-    let _ = o.exec("INSERT INTO tasks_task (title, notes, status, \"order\", due_date, tags, created_at, updated_at, completed_at, user_id, is_archived, recurrence_days, recurrence_from, previous_status, due_time, duration_minutes, workspace_id, assignee_id, claim_expires_at, claimed_by_id, ical_uid, project_id, field_reasons, field_values) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,'',?,?,?,?,NULL,NULL,?,?,'{}','{}')", [
+    let _ = o.exec("INSERT INTO tasks_task (title, notes, status, \"order\", due_date, tags, created_at, updated_at, completed_at, user_id, is_archived, recurrence_days, recurrence_from, previous_status, due_time, duration_minutes, workspace_id, assignee_id, claim_expires_at, claimed_by_id, ical_uid, project_id, field_reasons, field_values) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,NULL,NULL,?,?,'{}','{}')", [
         t00_textv(title.clone()), t00_textv(notes), t00_textv(status), t00_value(new_order), if due_date_raw.len() > 0 { t00_textv(due_date_raw) } else { artery.Value.Null },
         t00_textv(tags_json), t00_textv(now.clone()), t00_textv(now.clone()),
         if completed is .Some(v) { t00_textv(v.clone()) } else { artery.Value.Null },
-        t00_value(user_id), rec_val, t00_textv(rec_from.clone()),
+        t00_value(user_id), if mut_arch { t00_textv("1") } else { t00_textv("0") }, rec_val, t00_textv(rec_from.clone()),
         if mut_due_time is .Some(v) { t00_textv(v.clone()) } else { artery.Value.Null }, dur_val,
         t00_value(mut_ws), if mut_assignee > 0 { t00_value(mut_assignee) } else { artery.Value.Null }, t00_textv(uid),
         if mut_proj > 0 { t00_value(mut_proj) } else { artery.Value.Null },
     ])?
     let id = t00_last_id(o)?
-    t10_activity(o, id, id, user_id, mut_ws, actor_id, source, "created", "", "", title, now)?
+    t10_activity(o, id, id, user_id, mut_ws, actor_id, source.clone(), "created", "", "", title, now.clone())?
+    let created_act_id = t00_last_id(o)?
+    let (fok, fmsg) = t10_apply_fields(o, args, id, mut_ws, actor_id, source, now.clone(), false)?
+    if !fok {
+        // Keep the Postgres sequence gaps Django's rolled-back insert leaves behind.
+        let _ = o.exec("DELETE FROM tasks_taskactivity WHERE id = ?", [t00_value(created_act_id)])?
+        let _ = o.exec("DELETE FROM tasks_task WHERE id = ?", [t00_value(id)])?
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("field_error")), ("message", t00_jstr(fmsg))])
+    }
     let _ = now_epoch; let _ = local_date
     t00_ok([("task", t10_update_task_json(o, id, actor_id, now.clone())?)])
 }
@@ -431,7 +517,9 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
-    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
+    let active = if ws_hdr > 0 { ws_hdr } else { t10_personal_ws(o, actor_id)? }
+    if active <= 0 || t10_membership_role(o, actor_id, active)? == "" { return t00_err("workspace_not_found") }
+    if active != ws { return t00_err("task_not_found") }
     let role = t10_membership_role(o, actor_id, ws)?
     if role == "" { return t00_err("task_not_found") }
     if !t10_can_write(role) { return t00_err("forbidden") }
@@ -448,10 +536,14 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     let old_assignee = if t.is_null("assignee_id") { 0 } else { t.int("assignee_id") }
     let old_arch = t.int("is_archived") != 0
     let old_owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
+    let old_updated_at = t.text("updated_at")
+    let max_act_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_taskactivity", [])?
+    let max_act: i64 = if max_act_row.len() > 0 { max_act_row[0].int("m") } else { 0 }
     let mut_title = old_title.clone()
     if t00_has_arg(args.clone(), "title") {
+        if t00_at(args.clone(), "title") is .Null { return t00_err("title_null") }
         let x = vsuite.trim(t00_str_arg(args.clone(), "title", ""))
-        if x.len() == 0 { return t00_err("title_required") }
+        if x.len() == 0 { return t00_err("title_blank") }
         if std.text.char_count(x.clone()) > 500 { return t00_err("title_too_long") }
         mut_title = x
     }
@@ -477,8 +569,10 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     if t00_has_arg(args.clone(), "duration_minutes") {
         let x = t00_at(args.clone(), "duration_minutes")
         if x is .Null || (x is .Str { value } && value.len() == 0) { mut_dur = -1 } else {
-            let d: i64 = t00_value_i64(x) ?? -2
-            if d < 0 || d > 32767 { return t00_err("bad_duration") }
+            let d: i64 = t00_value_i64(x) ?? -999999
+            if d == -999999 { return t00_err("bad_duration_type") }
+            if d < 0 { return t00_err("bad_duration_low") }
+            if d > 32767 { return t00_err("bad_duration") }
             mut_dur = d
         }
     }
@@ -486,30 +580,32 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     if t00_has_arg(args.clone(), "recurrence_days") {
         let x = t00_at(args.clone(), "recurrence_days")
         if x is .Null || (x is .Str { value } && value.len() == 0) { mut_rec = -1 } else {
-            let d: i64 = t00_value_i64(x) ?? -2
-            if d < 0 || d > 32767 { return t00_err("bad_recurrence_days") }
+            let d: i64 = t00_value_i64(x) ?? -999999
+            if d == -999999 { return t00_err("bad_duration_type") }
+            if d < 0 { return t00_err("bad_recurrence_days_low") }
+            if d > 32767 { return t00_err("bad_recurrence_days") }
             mut_rec = d
         }
     }
     let mut_rec_from = old_rec_from.clone()
     if t00_has_arg(args.clone(), "recurrence_from") {
         let x = t00_str_arg(args.clone(), "recurrence_from", "")
-        if x != "completion" && x != "due_date" { return t00_err("bad_recurrence_from") }
+        if x != "completion" && x != "due_date" { return t00_jobj([("ok","false"),("error",t00_jstr("bad_recurrence_from")),("message",t00_jstr("\"${x}\" is not a valid choice."))]) }
         mut_rec_from = x
     }
     let mut_tags = old_tags.clone()
     if t00_has_arg(args.clone(), "tags") {
-        let .Some(tj) = t10_tags_json_from(t00_at(args.clone(), "tags")) else { return t00_err("bad_tags") }
-        mut_tags = tj
+        mut_tags = t02_json_encode_value(t00_at(args.clone(), "tags"), false)
     }
     let mut_project = old_project
     if t00_has_arg(args.clone(), "project_id") {
         let x = t00_at(args.clone(), "project_id")
         if x is .Null || (x is .Str { value } && (value.len() == 0 || value == "null")) { mut_project = 0 } else {
             let pid: i64 = t00_value_i64(x) ?? 0
-            if pid <= 0 { return t00_err("bad_project") }
+            if pid <= 0 { return t00_jobj([("ok","false"),("error",t00_jstr("project_missing")),("message",t00_jstr("Invalid pk \"${pid}\" - object does not exist."))]) }
             let pr = o.sql("SELECT workspace_id, is_archived FROM tasks_project WHERE id = ?", [t00_value(pid)])?
-            if pr.len() == 0 || pr[0].int("workspace_id") != ws { return t00_err("bad_project") }
+            if pr.len() == 0 { return t00_jobj([("ok","false"),("error",t00_jstr("project_missing")),("message",t00_jstr("Invalid pk \"${pid}\" - object does not exist."))]) }
+            if pr[0].int("workspace_id") != ws { return t00_err("bad_project") }
             if pr[0].int("is_archived") != 0 && pid != old_project { return t00_err("project_archived") }
             mut_project = pid
         }
@@ -519,7 +615,10 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
         let x = t00_at(args.clone(), "assignee_id")
         if x is .Null || (x is .Str { value } && (value.len() == 0 || value == "null")) { mut_assignee = 0 } else {
             let aid: i64 = t00_value_i64(x) ?? 0
-            if aid <= 0 || !t10_assignable(o, ws, aid)? { return t00_err("bad_assignee") }
+            if aid <= 0 { return t00_jobj([("ok","false"),("error",t00_jstr("assignee_missing")),("message",t00_jstr("Invalid pk \"${aid}\" - object does not exist."))]) }
+            let ur = o.sql("SELECT id FROM users_user WHERE id = ?", [t00_value(aid)])?
+            if ur.len() == 0 { return t00_jobj([("ok","false"),("error",t00_jstr("assignee_missing")),("message",t00_jstr("Invalid pk \"${aid}\" - object does not exist."))]) }
+            if !t10_assignable(o, ws, aid)? { return t00_err("bad_assignee") }
             mut_assignee = aid
         }
     }
@@ -559,6 +658,24 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     if old_arch != mut_arch {
         let act = if mut_arch { "archived" } else { "unarchived" }
         t10_activity(o, task_id, task_id, old_owner, ws, actor_id, source.clone(), act, "", "", "", now.clone())?
+    }
+    let (fok, fmsg) = t10_apply_fields(o, args.clone(), task_id, ws, actor_id, source.clone(), now.clone(), true)?
+    if !fok {
+        // Undo the row update and the activity rows (keeping Postgres' sequence gaps).
+        let _ = o.exec("DELETE FROM tasks_taskactivity WHERE id > ?", [t00_value(max_act)])?
+        let _ = o.exec("UPDATE tasks_task SET title = ?, notes = ?, due_date = ?, due_time = ?, duration_minutes = ?, tags = ?, project_id = ?, assignee_id = ?, recurrence_days = ?, recurrence_from = ?, is_archived = ?, updated_at = ? WHERE id = ?", [
+            t00_textv(old_title.clone()), t00_textv(old_notes.clone()),
+            if old_due_date.len() > 0 { t00_textv(old_due_date.clone()) } else { artery.Value.Null },
+            if old_due_time.len() > 0 { t00_textv(old_due_time.clone()) } else { artery.Value.Null },
+            if old_dur < 0 { artery.Value.Null } else { t00_value(old_dur) },
+            t00_textv(old_tags.clone()),
+            if old_project > 0 { t00_value(old_project) } else { artery.Value.Null },
+            if old_assignee > 0 { t00_value(old_assignee) } else { artery.Value.Null },
+            if old_rec < 0 { artery.Value.Null } else { t00_value(old_rec) },
+            t00_textv(old_rec_from.clone()), if old_arch { t00_textv("1") } else { t00_textv("0") },
+            t00_textv(old_updated_at.clone()), t00_value(task_id),
+        ])?
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("field_error")), ("message", t00_jstr(fmsg))])
     }
     if mut_move_to.len() > 0 {
         let _ = t10_move_internal(o, task_id, actor_id, mut_move_to, source, now, now_epoch, local_date)?

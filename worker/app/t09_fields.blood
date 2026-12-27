@@ -539,6 +539,27 @@ priv fn normalize_float(v: f64) -> str {
     if v == iv.to_f64() { "$iv" } else { "$v" }
 }
 
+fn t09_err_msg(code: str, msg: str) -> str {
+    t00_jobj([("ok", "false"), ("error", t00_jstr(code)), ("message", t00_jstr(msg))])
+}
+
+fn t09_parse_err_msg(f: T09Field, code: str, raw: std.json.Value) -> str {
+    if code == "bad_select" {
+        let labels: Vec<str> = []
+        for opt in f.options { labels.push(opt.label.clone()) }
+        return "${f.name} is one of: ${std.text.join(labels, ", ")}."
+    }
+    if code == "bad_person" { return "${f.name}: pick someone who can work in this workspace." }
+    if code == "ambiguous_person" {
+        let text = t00_value_str(raw.clone()) ?? ""
+        return "${f.name}: more than one person is called ${text}. Use their id."
+    }
+    if code == "bad_number" { return "${f.name} is a number." }
+    if code == "bad_date" { return "${f.name} is a date, like 2026-12-01." }
+    if code == "bad_checkbox" { return "${f.name} is yes or no." }
+    "${f.name} is not valid."
+}
+
 pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let task_id = t00_i64_arg(args.clone(), "task_id", 0)
@@ -554,22 +575,55 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
     let actor = t00_i64_arg(args.clone(), "actor_id", 0)
     let source = t00_str_arg(args.clone(), "source", "web")
     let now = t00_str_arg(args.clone(), "now", "")
-    // collect changes first; no writes until all values/reasons validate
+    let history = t00_value_bool(t00_at(args.clone(), "history")) ?? true
     let .Object { keys: vkeys, values: vvals } = values_obj else { return t00_err("bad_values") }
-    let changes: Vec<(T09Field, str, str, str)> = [] // field, key, old_display, new_display
+    let .Object { keys: rkeys, values: rvals } = reasons_obj.clone() else { return t00_err("bad_reasons") }
+    // Validate reason field names up front (named_changes -> by_name).
+    let mut_names: Vec<(str, std.json.Value)> = []
+    for i in 0..vkeys.len() { mut_names.push((vkeys[i].clone(), vvals[i].clone())) }
+    for j in 0..rkeys.len() {
+        let rn = rkeys[j].clone()
+        let mut_seen: bool = false
+        for i in 0..vkeys.len() { if vkeys[i] == rn { mut_seen = true } }
+        let .Some(rf) = t09_find_field(fields.clone(), rn.clone()) else {
+            let names: Vec<str> = []
+            for x in fields.clone() { names.push(x.name.clone()) }
+            let ns = if names.len() == 0 { "none yet".clone() } else { std.text.join(names, ", ") }
+            return t09_err_msg("unknown_field", "No field called ${rn}. This workspace's fields: ${ns}.")
+        }
+        if !mut_seen {
+            let key = t09_key(rf.id)
+            let existing = t09_json_obj_get(mut_fv.clone(), key) ?? std.json.Value.Null
+            mut_names.push((rn, existing))
+        }
+    }
+    let changes: Vec<(T09Field, str, str, str)> = []
     let comments: Vec<str> = []
-    let reason_rows: Vec<(str, str)> = [] // key -> new reason or ""
-    for i in 0..vkeys.len() {
-        let raw_name = vkeys[i].clone()
-        let .Some(f) = t09_find_field(fields.clone(), raw_name.clone()) else { return t00_err("unknown_field") }
+    for i in 0..mut_names.len() {
+        let raw_name = mut_names[i].0.clone()
+        let raw_val = mut_names[i].1.clone()
+        let .Some(f) = t09_find_field(fields.clone(), raw_name.clone()) else {
+            let names: Vec<str> = []
+            for x in fields.clone() { names.push(x.name.clone()) }
+            let ns = if names.len() == 0 { "none yet".clone() } else { std.text.join(names, ", ") }
+            return t09_err_msg("unknown_field", "No field called ${raw_name}. This workspace's fields: ${ns}.")
+        }
         let key = t09_key(f.id)
         let reason = match t00_val_at(reasons_obj.clone(), raw_name.clone()) { .Some(v) => (t00_value_str(v) ?? "").trim(), .None => "" }
         let answer = match t00_val_at(answers_obj.clone(), raw_name.clone()) { .Some(v) => (t00_value_str(v) ?? "").trim(), .None => "" }
         let old_val = t09_json_obj_get(mut_fv.clone(), key.clone())
-        let old_disp = t09_display(f.clone(), old_val)
-        let (new_json, err) = t09_parse_value(o, ws, f.clone(), vvals[i].clone())?
-        if err.len() > 0 { return t00_err(err) }
+        let old_disp = match old_val.clone() {
+            .Some(v) => t09_display_value(o, f.clone(), v)?,
+            .None => "".clone(),
+        }
+        let (new_json, err) = t09_parse_value(o, ws, f.clone(), raw_val.clone())?
+        if err.len() > 0 {
+            return t09_err_msg(err.clone(), t09_parse_err_msg(f.clone(), err, raw_val.clone()))
+        }
         let is_clear = new_json.len() == 0
+        if is_clear {
+            if old_val is .None { continue }
+        }
         if !is_clear && new_json == (if old_val is .Some(v) { t02_json_encode_value(v, false) } else { "".clone() }) {
             if f.ask_reason && reason.len() > 0 {
                 let old_reason = t00_value_str(t09_json_obj_get(mut_fr.clone(), key.clone()) ?? std.json.Value.Null) ?? ""
@@ -582,7 +636,10 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
             continue
         }
         let new_val_obj = if is_clear { std.json.Value.Null } else { t02_json_parse(new_json.clone()) ?? std.json.Value.Null }
-        let new_disp = t09_display(f.clone(), .Some(new_val_obj))
+        let new_disp = match new_val_obj.clone() {
+            .Null => "".clone(),
+            _ => t09_display_value(o, f.clone(), new_val_obj.clone())?,
+        }
         if is_clear {
             let (nfv, _) = t09_json_obj_remove(mut_fv.clone(), key.clone())
             mut_fv = nfv
@@ -592,7 +649,9 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
             if ans.len() > 0 { comments.push("**${f.name}: ${old_disp}** (cleared): ${ans}") }
             changes.push((f.clone(), key.clone(), old_disp, "".clone()))
         } else {
-            if f.ask_reason && reason.len() == 0 { return t00_err("missing_reason") }
+            if f.ask_reason && reason.len() == 0 {
+                return t09_err_msg("missing_reason", "Say why when you set ${f.name}: what's needed from ${new_disp}?")
+            }
             mut_fv = t09_json_obj_set(mut_fv.clone(), key.clone(), new_json.clone())
             if f.ask_reason {
                 mut_fr = t09_json_obj_set(mut_fr.clone(), key.clone(), t00_jstr(reason.clone()))
@@ -615,14 +674,15 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
         let key = ch.1
         let oldd = ch.2
         let newd = ch.3
-        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("UPDATED"), t00_textv("field:${f.id}"), t00_textv(oldd.clone()), t00_textv(newd.clone()), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
+        if history {
+            let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("UPDATED"), t00_textv("field:${f.id}"), t00_textv(oldd.clone()), t00_textv(newd.clone()), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
+        }
         mut_changed += 1
     }
     for body in comments {
         let _ = o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [t00_textv(body.clone()), t00_textv(now.clone()), t00_value(task_id), t00_value(actor)])?
         let cid = t00_last_id(o)?
-        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("COMMENTED"), t00_textv(""), t00_textv(""), t00_textv(body.clone()), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
-        let _ = cid
+        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [t00_value(task_id), t00_textv(source.clone()), t00_textv("commented"), t00_textv(""), t00_textv(""), t00_textv("$cid"), t00_textv(now.clone()), t00_value(actor), t00_value(task_id), t00_value(ws), t00_value(actor)])?
         mut_comments += 1
     }
     t00_ok([("changed", t00_jnum(mut_changed)), ("comments", t00_jnum(mut_comments)), ("field_values", t00_jstr(mut_fv)), ("field_reasons", t00_jstr(mut_fr))])

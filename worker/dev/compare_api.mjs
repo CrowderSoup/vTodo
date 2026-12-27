@@ -398,6 +398,94 @@ function makeAuth(user, kind = "api") {
 	throw new Error(`unknown auth kind ${kind}`);
 }
 
+async function runCreate() {
+	const g = group("create");
+	allow("create", "time without date*", "due_time without due_date is ignored", "port/BUGS.md #1");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const post = (body, extra = {}) => ({ method: "POST", path: "/api/v1/tasks/", auth: extra.auth ?? owner, headers: extra.headers ?? shared, body });
+	await writeAndRead(g, "minimal", post({ title: "Create minimal" }), { list: true });
+	await writeAndRead(g, "full fields", post({
+		title: "Create full", notes: "note\r\nline", status: "in_progress",
+		due_date: "2026-03-04", due_time: "09:15:30.123456", duration_minutes: 25,
+		tags: ["a", "b"], project: 30, assignee: 2, recurrence_days: 3,
+		recurrence_from: "due_date", is_archived: false,
+		custom_fields: { Priority: "Normal", Score: 2.5, Flag: true, When: "2026-04-01", Notes: "hello" },
+	}), { list: true });
+	await writeAndRead(g, "waiting on with reason", post({
+		title: "Create waiting", custom_fields: { "Waiting on": 2 }, field_reasons: { "Waiting on": "need help" },
+	}), { list: true });
+	await writeAndRead(g, "waiting on missing reason", post({
+		title: "Create no reason", custom_fields: { "Waiting on": 2 },
+	}));
+	await writeAndRead(g, "status done", post({ title: "Created done", status: "done" }));
+	await writeAndRead(g, "status done with due", post({ title: "Created done due", status: "done", due_date: "2026-05-06" }));
+	const timeOnly = await writeAndRead(g, "time without date", post({ title: "Time only", due_time: "09:15" }));
+	if (timeOnly.d?.json?.id) {
+		await compare(g, "cleanup time only", { method: "DELETE", path: `/api/v1/tasks/${timeOnly.d.json.id}/`, auth: owner, headers: shared });
+	}
+	await writeAndRead(g, "micro due time", post({ title: "Micro time", due_date: "2026-06-07", due_time: "01:02:03.000004" }));
+	await writeAndRead(g, "tags string", post({ title: "Tags string", tags: "a,b" }));
+	await writeAndRead(g, "tags bad", post({ title: "Tags bad", tags: [1, null] }));
+	await writeAndRead(g, "archived create", post({ title: "Archived create", is_archived: true }));
+	await writeAndRead(g, "agent assignee", post({ title: "Assigned agent", assignee: 5 }));
+	await writeAndRead(g, "unknown field ignored", post({ title: "Unknown ignored", whatever: 123 }));
+	await writeAndRead(g, "project archived", post({ title: "Archived project", project: 31 }));
+	await writeAndRead(g, "project other workspace", post({ title: "Other project", project: 33 }));
+	await writeAndRead(g, "project nonexistent", post({ title: "Missing project", project: 9999 }));
+	await writeAndRead(g, "assignee viewer", post({ title: "Viewer assignee", assignee: 3 }));
+	await writeAndRead(g, "assignee outsider", post({ title: "Outsider assignee", assignee: 4 }));
+	await writeAndRead(g, "assignee nonexistent", post({ title: "Missing assignee", assignee: 9999 }));
+
+	// validation errors
+	const bads = [
+		["missing title", {}],
+		["blank title", { title: "   " }],
+		["null title", { title: null }],
+		["long title", { title: "x".repeat(501) }],
+		["bad due date", { title: "Bad date", due_date: "2026-02-30" }],
+		["bad due time", { title: "Bad time", due_date: "2026-01-01", due_time: "25:00" }],
+		["bad due time text", { title: "Bad time 2", due_date: "2026-01-01", due_time: "nope" }],
+		["negative duration", { title: "Neg dur", duration_minutes: -1 }],
+		["big duration", { title: "Big dur", duration_minutes: 32768 }],
+		["bad duration type", { title: "Bad dur", duration_minutes: "abc" }],
+		["negative recurrence", { title: "Neg rec", recurrence_days: -1 }],
+		["big recurrence", { title: "Big rec", recurrence_days: 32768 }],
+		["bad recurrence from", { title: "Bad rec from", recurrence_from: "weekly" }],
+		["bad custom unknown", { title: "Bad field", custom_fields: { NoSuch: "x" } }],
+		["bad custom select", { title: "Bad select", custom_fields: { Priority: "Bogus" } }],
+		["bad custom number", { title: "Bad number", custom_fields: { Score: "abc" } }],
+		["bad custom date", { title: "Bad date field", custom_fields: { When: "2026-02-30" } }],
+		["bad custom checkbox", { title: "Bad checkbox", custom_fields: { Flag: "maybe" } }],
+		["bad custom person", { title: "Bad person", custom_fields: { "Waiting on": "Nobody" }, field_reasons: { "Waiting on": "x" } }],
+		["bad reason field", { title: "Bad reason", field_reasons: { NoSuch: "x" } }],
+	];
+	for (const [label, body] of bads) await compare(g, label, post(body));
+
+	// auth and workspace matrix
+	for (const [label, extra] of [
+		["member shared", { auth: makeAuth("member", "api") }],
+		["viewer shared", { auth: makeAuth("viewer", "api") }],
+		["outsider shared", { auth: makeAuth("outsider", "api") }],
+		["outsider own personal", { auth: makeAuth("outsider", "api"), headers: {} }],
+		["agent shared", { auth: makeAuth("owner-agent", "api") }],
+		["agent device token", { auth: makeAuth("owner-agent", "device") }],
+		["owner session", { auth: makeAuth("owner", "session") }],
+		["owner oauth", { auth: makeAuth("owner", "oauth") }],
+		["owner device oauth", { auth: makeAuth("owner", "oauth_device") }],
+		["owner api client mcp", { auth: makeAuth("owner", "api"), headers: { ...shared, "x-vtodo-client": "mcp" } }],
+		["owner expired oauth", { auth: makeAuth("owner", "oauth_expired") }],
+		["owner wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["no auth", { auth: undefined }],
+		["owner personal default", { headers: {} }],
+		["owner header nonexistent", { headers: { "x-workspace-id": "9999" } }],
+		["owner header garbage", { headers: { "x-workspace-id": "abc" } }],
+		["owner header other personal", { headers: { "x-workspace-id": "11" } }],
+	]) {
+		await writeAndRead(g, `create ${label}`, post({ title: `Auth ${label}` }, extra));
+	}
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -505,6 +593,7 @@ async function main() {
 	const only = (process.env.ONLY ?? "").split(",").filter(Boolean);
 	const want = (name) => only.length === 0 || only.includes(name);
 	if (want("reading")) await runReading();
+	if (want("create")) await runCreate();
 }
 
 let failed = false;
