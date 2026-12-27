@@ -1,0 +1,166 @@
+/// Date/time labels and the viewer's local "today" for the web pages.
+namespace vtodo
+
+pub fn t19_lower(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { out.push_scalar(std.text.lower_char(c)) }
+    out
+}
+
+fn t19_pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn t19_parse_digits(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() { return .None }
+    let v: i64 = 0
+    for i in 0..n {
+        let c = s.byte(at + i)
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_i64()
+    }
+    .Some(v)
+}
+
+fn t19_is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+fn t19_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { return if t19_is_leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+fn t19_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn t19_civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    (yy, m, d)
+}
+
+pub fn t19_parse_date(s: str) -> (bool, i64, i64, i64) {
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return (false, 0, 0, 0) }
+    let .Some(y) = t19_parse_digits(s.clone(), 0, 4) else { return (false, 0, 0, 0) }
+    let .Some(m) = t19_parse_digits(s.clone(), 5, 2) else { return (false, 0, 0, 0) }
+    let .Some(d) = t19_parse_digits(s.clone(), 8, 2) else { return (false, 0, 0, 0) }
+    if m < 1 || m > 12 || d < 1 || d > t19_days_in_month(y, m) { return (false, 0, 0, 0) }
+    (true, y, m, d)
+}
+
+pub fn t19_tz_name(tz: str) -> str needs { artery.Intl } {
+    if tz.len() == 0 { return "UTC".clone() }
+    if t02_zone_valid(tz.clone()) { return tz.clone() }
+    "UTC".clone()
+}
+
+/// The user's local date as YYYY-MM-DD at the fixed clock.
+pub fn t19_today(tz: str, now_ms: i64) -> str needs { artery.Intl } fails { artery.BindingError } {
+    let zone = t19_tz_name(tz)
+    let sec = now_ms / 1000
+    let wall = try { t02_epoch_to_wall(zone, sec)? } catch { artery.BindingError { .. } => {
+        try { t02_epoch_to_wall("UTC", sec)? } catch { artery.BindingError { .. } => return "1970-01-01".clone() }
+    } }
+    // wall is YYYY-MM-DDTHH:MM:SS
+    if wall.len() >= 10 { wall[0..10].clone() } else { wall.clone() }
+}
+
+pub fn t19_date_add_days(date_s: str, days: i64) -> str {
+    let (ok, y, m, d) = t19_parse_date(date_s)
+    if !ok { return date_s.clone() }
+    let total = t19_days_from_civil(y, m, d) + days
+    let (ny, nm, nd) = t19_civil_from_days(total)
+    "${ny}-${t19_pad2(nm)}-${t19_pad2(nd)}"
+}
+
+pub fn t19_months_short(m: i64) -> str {
+    if m == 1 { "Jan" } else if m == 2 { "Feb" } else if m == 3 { "Mar" } else if m == 4 { "Apr" }
+    else if m == 5 { "May" } else if m == 6 { "Jun" } else if m == 7 { "Jul" } else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" } else if m == 10 { "Oct" } else if m == 11 { "Nov" } else { "Dec" }
+}
+fn t19_months_full(m: i64) -> str {
+    if m == 1 { "January" } else if m == 2 { "February" } else if m == 3 { "March" } else if m == 4 { "April" }
+    else if m == 5 { "May" } else if m == 6 { "June" } else if m == 7 { "July" } else if m == 8 { "August" }
+    else if m == 9 { "September" } else if m == 10 { "October" } else if m == 11 { "November" } else { "December" }
+}
+fn t19_weekday_short(days: i64) -> str {
+    let wd = ((days + 4) % 7 + 7) % 7
+    if wd == 0 { "Sun" } else if wd == 1 { "Mon" } else if wd == 2 { "Tue" }
+    else if wd == 3 { "Wed" } else if wd == 4 { "Thu" } else if wd == 5 { "Fri" } else { "Sat" }
+}
+
+pub fn t19_http_date(epoch_sec: i64) -> str {
+    let days = if epoch_sec >= 0 { epoch_sec / 86400 } else { (epoch_sec - 86399) / 86400 }
+    let tod = epoch_sec - days * 86400
+    let (y, m, d) = t19_civil_from_days(days)
+    let wd = t19_weekday_short(days)
+    "${wd}, ${t19_pad2(d)} ${t19_months_short(m)} ${y} ${t19_pad2(tod / 3600)}:${t19_pad2((tod % 3600) / 60)}:${t19_pad2(tod % 60)} GMT"
+}
+
+fn t19_weekday_full(days: i64) -> str {
+    let wd = ((days + 4) % 7 + 7) % 7
+    if wd == 0 { "Sunday" } else if wd == 1 { "Monday" } else if wd == 2 { "Tuesday" }
+    else if wd == 3 { "Wednesday" } else if wd == 4 { "Thursday" } else if wd == 5 { "Friday" } else { "Saturday" }
+}
+
+/// Django's short_date filter: "Nov 1", or "Nov 1, 2025" when another year.
+pub fn t19_short_date(date_s: str, today: str) -> str {
+    let (ok, y, m, d) = t19_parse_date(date_s)
+    if !ok { return date_s.clone() }
+    let (tok, ty, _, _) = t19_parse_date(today)
+    let base = "${t19_months_short(m)} $d"
+    if tok && y != ty { return "${base}, $y" }
+    base
+}
+
+/// Django's date:'l, F j, Y'.
+pub fn t19_long_date(date_s: str) -> str {
+    let (ok, y, m, d) = t19_parse_date(date_s)
+    if !ok { return date_s.clone() }
+    let days = t19_days_from_civil(y, m, d)
+    "${t19_weekday_full(days)}, ${t19_months_full(m)} $d, $y"
+}
+
+/// Django's time:'g:i A' for a stored wall-clock due_time.
+pub fn t19_time_label(time_s: str) -> str {
+    if time_s.len() < 4 { return time_s.clone() }
+    let .Some(h) = t19_parse_digits(time_s.clone(), 0, 2) else { return time_s.clone() }
+    if time_s.byte(2) != ':' { return time_s.clone() }
+    let .Some(mi) = t19_parse_digits(time_s, 3, 2) else { return time_s.clone() }
+    let h12: i64 = if h % 12 == 0 { 12 } else { h % 12 }
+    let ampm = if h < 12 { "AM" } else { "PM" }
+    "${h12}:${t19_pad2(mi)} ${ampm}"
+}
+
+/// Compare two ISO timestamps (YYYY-MM-DDTHH:MM:SS[.ffffff][Z|+00:00]).
+pub fn t19_ts_key(s: str) -> str {
+    if s.len() < 19 { return s.clone() }
+    let mut_out = s[0..10].clone()
+    mut_out.push(" ")
+    mut_out.push(s[11..19].clone())
+    if s.len() > 20 && s.byte(19) == '.' {
+        let mut_frac = ""
+        let mut_i: u64 = 20
+        while mut_i < s.len() && mut_frac.len() < 6 {
+            let c = s.byte(mut_i)
+            if c < 48 || c > 57 { break }
+            mut_frac.push(s[mut_i..mut_i + 1].clone())
+            mut_i += 1
+        }
+        while mut_frac.len() > 0 && mut_frac.byte(mut_frac.len() - 1) == 48 { mut_frac = mut_frac[0..mut_frac.len() - 1].clone() }
+        if mut_frac.len() > 0 { mut_out.push("."); mut_out.push(mut_frac.clone()) }
+    }
+    mut_out
+}
