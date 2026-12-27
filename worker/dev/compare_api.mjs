@@ -884,6 +884,102 @@ async function runClaims() {
 	await compare(g, "claim-next method GET", { method: "GET", path: "/api/v1/tasks/claim-next/", auth: member, headers: {} });
 }
 
+async function runDeps() {
+	const g = group("dependencies");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, extra = {}) => {
+		const res = await compare(g, `make ${label}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body: { title: `Dep ${label}` },
+		});
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	const postDep = (id, dir, body, extra = {}) => ({
+		method: "POST", path: `/api/v1/tasks/${id}/${dir}/`,
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared, body,
+	});
+	const delDep = (id, dir, other, extra = {}) => ({
+		method: "DELETE", path: `/api/v1/tasks/${id}/${dir}/${other}/`,
+		auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared,
+	});
+	const A = await mk("A");
+	const B = await mk("B");
+	const C = await mk("C");
+	const D = await mk("D");
+	await compare(g, "A blocked-by empty", { path: `/api/v1/tasks/${A}/blocked-by/`, auth: owner, headers: shared });
+	await compare(g, "A blocks empty", { path: `/api/v1/tasks/${A}/blocks/`, auth: owner, headers: shared });
+	await compare(g, "A blocked-by viewer", { path: `/api/v1/tasks/${A}/blocked-by/`, auth: makeAuth("viewer", "api"), headers: shared });
+	await compare(g, "A blocks session", { path: `/api/v1/tasks/${A}/blocks/`, auth: makeAuth("owner", "session"), headers: shared });
+
+	const r1 = await compare(g, "B blocks A", postDep(A, "blocked-by", { task: B }));
+	await readAfter(g, "B blocks A", postDep(A, "blocked-by", { task: B }), r1);
+	await compare(g, "B read after blocks", { path: `/api/v1/tasks/${B}/`, auth: owner, headers: shared });
+	await compare(g, "B activity after blocks", { path: `/api/v1/tasks/${B}/activity/`, auth: owner, headers: shared });
+	await compare(g, "A blocked-by list", { path: `/api/v1/tasks/${A}/blocked-by/`, auth: owner, headers: shared });
+	await compare(g, "B blocks list", { path: `/api/v1/tasks/${B}/blocks/`, auth: owner, headers: shared });
+	await compare(g, "duplicate link", postDep(A, "blocked-by", { task: B }));
+	await compare(g, "self link", postDep(A, "blocked-by", { task: A }));
+	await compare(g, "A blocks C", postDep(A, "blocks", { task: C }));
+	await compare(g, "cycle C blocks B", postDep(C, "blocks", { task: B }));
+	// string references
+	await compare(g, "D blocks A hash string", postDep(A, "blocked-by", { task: `#${D}` }));
+	await compare(g, "D blocks A plain string", postDep(A, "blocked-by", { task: `${D}` }));
+	const E = await mk("E");
+	const F = await mk("F");
+	await compare(g, "F blocks E hash string", postDep(E, "blocked-by", { task: `#${F}` }));
+	await compare(g, "E blocks D plain string", postDep(E, "blocked-by", { task: `${D}` }));
+	// bad task refs
+	for (const [label, body] of [
+		["missing", {}], ["null", { task: null }], ["text", { task: "abc" }],
+		["hash only", { task: "#" }], ["negative string", { task: "-1" }],
+		["zero", { task: 0 }], ["negative num", { task: -1 }],
+		["float", { task: 1.5 }], ["bool", { task: true }], ["list", { task: [1] }],
+		["object", { task: { id: 1 } }], ["missing task id", { task: 999999 }],
+	]) await compare(g, `bad ref ${label}`, postDep(A, "blocked-by", body));
+	const otherWs = await mk("other ws", { headers: {} });
+	await compare(g, "other workspace ref", postDep(A, "blocked-by", { task: otherWs }));
+
+	// workspace/auth errors on link write
+	for (const [label, extra] of [
+		["viewer", { auth: makeAuth("viewer", "api") }],
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["agent", { auth: makeAuth("owner-agent", "api") }],
+		["session", { auth: makeAuth("owner", "session") }],
+		["oauth", { auth: makeAuth("owner", "oauth") }],
+		["expired", { auth: makeAuth("owner", "oauth_expired") }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["no auth", { auth: undefined }],
+		["wrong workspace", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace", { headers: { "x-workspace-id": "abc" } }],
+	]) await compare(g, `link role ${label}`, postDep(A, "blocked-by", { task: otherWs }, extra));
+	const G = await mk("G");
+	const H = await mk("H");
+	await compare(g, "member links", postDep(G, "blocked-by", { task: H }, { auth: member }));
+	const I = await mk("I");
+	const J = await mk("J");
+	await compare(g, "session links", postDep(I, "blocked-by", { task: J }, { auth: makeAuth("owner", "session") }));
+
+	// deletes
+	const r2 = await compare(g, "unlink B from A", delDep(A, "blocked-by", B));
+	await readAfter(g, "unlink B from A", delDep(A, "blocked-by", B), r2);
+	await compare(g, "B read after unlink", { path: `/api/v1/tasks/${B}/`, auth: owner, headers: shared });
+	await compare(g, "B activity after unlink", { path: `/api/v1/tasks/${B}/activity/`, auth: owner, headers: shared });
+	await compare(g, "unlink again", delDep(A, "blocked-by", B));
+	await compare(g, "unlink blocks C", delDep(A, "blocks", C));
+	await compare(g, "unlink missing other", delDep(A, "blocked-by", 999999));
+	await compare(g, "unlink zero other", delDep(A, "blocked-by", 0));
+	await compare(g, "unlink non numeric other", delDep(A, "blocked-by", "abc"));
+	await compare(g, "unlink viewer", delDep(A, "blocked-by", D, { auth: makeAuth("viewer", "api") }));
+	await compare(g, "unlink outsider", delDep(A, "blocked-by", D, { auth: makeAuth("outsider", "api") }));
+	await compare(g, "unlink no auth", delDep(A, "blocked-by", D, { auth: undefined }));
+	await compare(g, "link GET method", { method: "GET", path: `/api/v1/tasks/${A}/blocked-by/`, auth: owner, headers: shared });
+	await compare(g, "link PUT method", { method: "PUT", path: `/api/v1/tasks/${A}/blocked-by/`, auth: owner, headers: shared, body: { task: B } });
+	await compare(g, "unlink POST method", { method: "POST", path: `/api/v1/tasks/${A}/blocked-by/${D}/`, auth: owner, headers: shared });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -996,6 +1092,7 @@ async function main() {
 	if (want("delete")) await runDelete();
 	if (want("move")) await runMove();
 	if (want("claims")) await runClaims();
+	if (want("deps")) await runDeps();
 }
 
 let failed = false;

@@ -129,6 +129,29 @@ pub fn t10_py_iso(s: str) -> str {
     s.clone()
 }
 
+fn t10_dep_task_id(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return -999999 }
+            try { std.num.parse_i64(t)? } catch { _ => return -999999 }
+        },
+        .Str { value } => {
+            let t = vsuite.trim(value.clone()).clone()
+            let mut_i: u64 = 0
+            while mut_i < t.len() && t.byte(mut_i) == 35 { mut_i += 1 }
+            if mut_i >= t.len() { return -999999 }
+            let rest = t[mut_i..t.len()].clone()
+            for i in 0..rest.len() {
+                let c = rest.byte(i)
+                if c < 48 || c > 57 { return -999999 }
+            }
+            try { std.num.parse_i64(rest)? } catch { _ => return -999999 }
+        },
+        _ => return -999999,
+    }
+}
+
 fn t10_allow_for(path: str) -> str {
     let norm = if path.ends_with("/") && path != "/" { path[0..path.len() - 1].clone() } else { path.clone() }
     if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS".clone() }
@@ -296,8 +319,10 @@ fn t10_map_domain_error(v: std.json.Value, action: str) -> artery.Response {
     }
     if err == "bad_tags" { return t10_api_json(400, t00_jobj([("tags", t00_jarr([t00_jstr("Expected a list of items.")]))])) }
     if err == "bad_lease" { return t10_api_json(400, t00_jobj([("lease_seconds", t00_jarr([t00_jstr("lease_seconds must be a whole number of seconds.")]))])) }
-    if err == "would_cycle" || err == "self_dependency" || err == "already_linked" || err == "different_workspace" { return t10_api_detail(400, err.clone()) }
-    if err == "not_linked" { return t10_api_detail(404, "That dependency does not exist.") }
+    if err == "would_cycle" || err == "self_dependency" || err == "already_linked" || err == "different_workspace" {
+        return t10_api_detail(400, t00_str_arg(v.clone(), "detail", err.clone()))
+    }
+    if err == "not_linked" { return t10_api_detail(404, t00_str_arg(v.clone(), "detail", "#0 doesn't block #0.")) }
     let detail = if err.len() > 0 { "Invalid request." } else { "Validation failed." }
     t10_api_detail(400, detail)
 }
@@ -490,9 +515,21 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
                 return .Some(t10_api_json(200, t02_json_encode_value(links, false)))
             }
             if method == "POST" {
+                let wr_args = t00_jobj([("user_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))), ("workspace_id", t00_jnum(ws_hdr))])
+                let wr_out = Data.t10_check_write(obj, wr_args)?
+                let (wok, wv) = t10_result_ok(wr_out)
+                if !wok { return .Some(t10_map_domain_error(wv, "dependency")) }
+                let check_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth.clone(), ws_hdr, pk), false, false, [])
+                let chk = Data.t10_task_get(obj, check_args)?
+                let (cok, cv) = t10_result_ok(chk)
+                if !cok { return .Some(t10_map_domain_error(cv, "get")) }
                 let body = t10_json_body(req.clone())
-                let other = t00_value_i64(t00_at(body, "task")) ?? 0
-                if other <= 0 { return .Some(t10_api_json(400, t00_jobj([("task", t00_jarr([t00_jstr("A task id.")]))]))) }
+                let other = t10_dep_task_id(t00_at(body, "task"))
+                if other == -999999 { return .Some(t10_api_json(400, t00_jobj([("task", t00_jarr([t00_jstr("A task id.")]))]))) }
+                let other_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth.clone(), ws_hdr, other), false, false, [])
+                let ochk = Data.t10_task_get(obj, other_args)?
+                let (ook, _) = t10_result_ok(ochk)
+                if !ook { return .Some(t10_api_json(400, t00_jobj([("task", t00_jarr([t00_jstr("No task #${other} in this workspace.")]))]))) }
                 let blocker = if is_blocked_by { other } else { pk }
                 let blocked = if is_blocked_by { pk } else { other }
                 let args = t00_jobj([
@@ -512,8 +549,20 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
             return .Some(t10_method_not_allowed(method.clone()))
         }
         let other = t10_parse_int_seg(other_txt.clone())
-        if other <= 0 { return .Some(t10_api_detail(404, "Not found.")) }
+        if other < 0 { return .None }
         if method != "DELETE" { return .Some(t10_method_not_allowed(method.clone())) }
+        let wr_args = t00_jobj([("user_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))), ("workspace_id", t00_jnum(ws_hdr))])
+        let wr_out = Data.t10_check_write(obj, wr_args)?
+        let (wok, wv) = t10_result_ok(wr_out)
+        if !wok { return .Some(t10_map_domain_error(wv, "dependency")) }
+        let check_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth.clone(), ws_hdr, pk), false, false, [])
+        let chk = Data.t10_task_get(obj, check_args)?
+        let (cok, cv) = t10_result_ok(chk)
+        if !cok { return .Some(t10_map_domain_error(cv, "get")) }
+        let other_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth.clone(), ws_hdr, other), false, false, [])
+        let ochk = Data.t10_task_get(obj, other_args)?
+        let (ook, _) = t10_result_ok(ochk)
+        if !ook { return .Some(t10_api_json(400, t00_jobj([("task", t00_jarr([t00_jstr("No task #${other} in this workspace.")]))]))) }
         let blocker = if is_blocked_by { other } else { pk }
         let blocked = if is_blocked_by { pk } else { other }
         let args = t00_jobj([
@@ -524,10 +573,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         ])
         let out = Data.t11_remove_dependency(obj, args)?
         let (ok, v) = t10_result_ok(out)
-        if !ok {
-            if t00_str_arg(v.clone(), "error", "") == "not_linked" { return .Some(t10_api_detail(404, "That dependency does not exist.")) }
-            return .Some(t10_map_domain_error(v, "dependency"))
-        }
+        if !ok { return .Some(t10_map_domain_error(v, "dependency")) }
         let get_args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
         let fresh = Data.t10_task_get(obj, get_args)?
         let (_, fv) = t10_result_ok(fresh)
