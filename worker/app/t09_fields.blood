@@ -628,6 +628,84 @@ pub fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str needs { art
     t00_ok([("changed", t00_jnum(mut_changed)), ("comments", t00_jnum(mut_comments)), ("field_values", t00_jstr(mut_fv)), ("field_reasons", t00_jstr(mut_fr))])
 }
 
+pub fn t09_person_name(o: artery.Durable, id: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if id <= 0 { return "" }
+    let rows = o.sql("SELECT display_name, username FROM users_user WHERE id = ? LIMIT 1", [t00_value(id)])?
+    if rows.len() == 0 { return "" }
+    let d = rows[0].text("display_name")
+    if d.len() > 0 { d } else { rows[0].text("username") }
+}
+
+pub fn t09_display_value(o: artery.Durable, f: T09Field, v: std.json.Value) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if f.kind == "select" {
+        let id = t00_value_str(v) ?? ""
+        if id.len() == 0 { return "" }
+        for opt in f.options { if opt.id == id { return opt.label.clone() } }
+        return ""
+    }
+    if f.kind == "checkbox" { return if (t00_value_bool(v.clone()) ?? false) { "Yes" } else { "" } }
+    if f.kind == "person" {
+        let id = t00_value_i64(v) ?? 0
+        if id > 0 { return t09_person_name(o, id)? }
+        return ""
+    }
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Bool { value } => if value { "true".clone() } else { "false".clone() },
+        _ => "".clone(),
+    }
+}
+
+fn t09_obj_index(keys: std.json.Value, want: str) -> Option<i64> {
+    let .Object { keys: ks, values: _vs } = keys else { return .None }
+    for i in 0..ks.len() { if ks[i] == want { return .Some(i.to_i64()) } }
+    .None
+}
+
+pub fn t09_values_by_name(o: artery.Durable, ws: i64, fv_text: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let fields = t09_fields_of(o, ws)?
+    let .Some(doc) = t00_parse(fv_text.clone()) else { return "{}".clone() }
+    let .Object { keys, values } = doc.clone() else { return "{}".clone() }
+    let pairs: Vec<(str, str)> = []
+    for f in fields {
+        let key = t09_key(f.id)
+        match t09_obj_index(doc.clone(), key.clone()) {
+            .Some(i) => {
+                let v = values[i.to_u64()].clone()
+                if v is .Null { continue }
+                let disp = t09_display_value(o, f.clone(), v)?
+                pairs.push((f.name.clone(), t00_jstr(disp)))
+            },
+            .None => {},
+        }
+    }
+    t00_jobj(pairs)
+}
+
+pub fn t09_reasons_by_name(o: artery.Durable, ws: i64, fr_text: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let fields = t09_fields_of(o, ws)?
+    let .Some(doc) = t00_parse(fr_text.clone()) else { return "{}".clone() }
+    let .Object { keys, values } = doc.clone() else { return "{}".clone() }
+    let pairs: Vec<(str, str)> = []
+    for f in fields {
+        let key = t09_key(f.id)
+        match t09_obj_index(doc.clone(), key.clone()) {
+            .Some(i) => {
+                let v = values[i.to_u64()].clone()
+                let reason = match v.clone() {
+                    std.json.Value.Str { value } => value.clone(),
+                    std.json.Value.Null => "".clone(),
+                    _ => t02_json_encode_value(v.clone(), false),
+                }
+                if reason.len() > 0 { pairs.push((f.name.clone(), t00_jstr(reason))) }
+            },
+            .None => {},
+        }
+    }
+    t00_jobj(pairs)
+}
+
 pub fn t09_snapshot_task(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let task_id = t00_i64_arg(args.clone(), "task_id", 0)

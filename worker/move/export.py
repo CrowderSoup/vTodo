@@ -210,6 +210,30 @@ def target_schema():
     return tables, order
 
 
+def quote_qualified(name):
+    """Quote each identifier of a possibly schema-qualified sequence name."""
+    parts = []
+    cur = []
+    quoted = False
+    i = 0
+    while i < len(name):
+        c = name[i]
+        if c == '"':
+            if quoted and i + 1 < len(name) and name[i + 1] == '"':
+                cur.append('"')
+                i += 1
+            else:
+                quoted = not quoted
+        elif c == "." and not quoted:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return ".".join('"' + p.replace('"', '""') + '"' for p in parts)
+
+
 def table_sequence(connection, cursor, table, pk, columns, auto):
     if not auto:
         return None
@@ -218,7 +242,7 @@ def table_sequence(connection, cursor, table, pk, columns, auto):
         row = cursor.fetchone()
         seq = row[0] if row else None
         if seq:
-            quoted = '"' + seq.replace('"', '""') + '"'
+            quoted = quote_qualified(seq)
             cursor.execute(f"SELECT last_value, is_called FROM {quoted}")
             lv, called = cursor.fetchone()
             return {"last_value": str(int(lv)), "is_called": bool(called)}

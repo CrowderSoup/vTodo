@@ -9,6 +9,7 @@ credentials live here. Example:
       --token-file ~/.vtodo-loader-token --batch 4 --verify
 """
 import argparse
+import gzip
 import json
 import sys
 import urllib.error
@@ -24,9 +25,19 @@ def call(base, token, method, path, body=None):
         req.add_header("content-type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=120) as res:
-            raw = res.read().decode("utf-8")
+            payload = res.read()
+            for _ in range(3):
+                if payload[:2] != b"\x1f\x8b":
+                    break
+                payload = gzip.decompress(payload)
+            raw = payload.decode("utf-8")
     except urllib.error.HTTPError as e:
-        raise SystemExit(f"{path}: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:300]}")
+        payload = e.read()
+        for _ in range(3):
+            if payload[:2] != b"\x1f\x8b":
+                break
+            payload = gzip.decompress(payload)
+        raise SystemExit(f"{path}: HTTP {e.code} {payload.decode('utf-8', 'replace')[:300]}")
     try:
         return json.loads(raw)
     except ValueError:
