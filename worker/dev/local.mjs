@@ -19,6 +19,7 @@ export function manifest() {
 			"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
 			"build/static.mjs": { type: "esm", contents: read("build/static.mjs") },
 			"vendor/vsuite/js/fetch.mjs": { type: "esm", contents: read("vendor/vsuite/js/fetch.mjs") },
+			"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
 		},
 	};
 }

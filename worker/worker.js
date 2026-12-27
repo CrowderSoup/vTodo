@@ -2,10 +2,10 @@
 // video, response gzip, internal header stripping and waitUntil hooks), and one Durable Object
 // class exported from build/worker.js.
 import app from "./build/worker.js";
+import { Data as BaseData } from "./build/worker.js";
 import { staticFiles } from "./build/static.mjs";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
-
-export { Data } from "./build/worker.js";
+import { openSse } from "./vendor/vsuite/js/sse.mjs";
 
 // Shared vSuite rule: outbound fetch never follows redirects and always times out.
 let envSingleton = null;
@@ -173,6 +173,34 @@ function cleanHeaders(response) {
 	}
 	return { out, tasks };
 }
+function dataStub(env, ctx) {
+	const ns = env?.DATA ?? ctx?.exports?.Data ?? ctx?.exports?.DATA;
+	if (!ns) return null;
+	try {
+		if (typeof ns.getByName === "function") return ns.getByName("vTodo");
+		if (typeof ns.idFromName === "function") return ns.get(ns.idFromName("vTodo"));
+	} catch {}
+	return null;
+}
+async function callScheduledInternal(env, ctx, payload) {
+	const req = new Request("http://localhost/__vtodo/scheduled", {
+		method: "POST",
+		headers: { "content-type": "application/json", "x-vtodo-internal-cron": "1" },
+		body: JSON.stringify(payload),
+	});
+	return await app.fetch(req, env, ctx);
+}
+export class Data extends BaseData {
+	async alarm() {
+		try {
+			const res = await callScheduledInternal(this.env, this.ctx, { nowMs: Date.now(), action: "scheduled" });
+			if (res.status >= 500 && res.status !== 503) console.error("vtodo alarm scheduled jobs failed", res.status);
+		} catch (e) {
+			console.error("vtodo alarm failed", e);
+			try { await this.ctx.storage.setAlarm(Date.now() + 60000); } catch {}
+		}
+	}
+}
 async function closedGate(url, env, ctx) {
 	const gu = new URL(url.href);
 	gu.pathname = "/__vtodo_gate";
@@ -185,10 +213,25 @@ async function closedGate(url, env, ctx) {
 }
 const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state|dump|sequences)$/;
 export default {
+	async scheduled(event, env, ctx) {
+		const nowMs = Number(event?.scheduledTime ?? Date.now());
+		const cron = String(event?.cron ?? "");
+		const res = await callScheduledInternal(env, ctx, { nowMs, cron, action: "scheduled" });
+		if (res.status === 503) return;
+		if (res.status >= 500) {
+			let detail = "";
+			try { detail = (await res.text()).slice(0, 500); } catch {}
+			throw new Error(`scheduled jobs failed: ${res.status} ${detail}`);
+		}
+	},
 	async fetch(request, env, ctx) {
 		envSingleton = env;
 		const url = new URL(request.url);
-		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/");
+		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/") || url.pathname.startsWith("/api/_test/");
+		if (url.pathname.startsWith("/__vtodo/")) {
+			const h = new Headers({ "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "no-store" });
+			return new Response("not found\n", { status: 404, headers: h });
+		}
 		if (isTestPath && env.TEST_MODE !== "1") {
 			const h = new Headers({ "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "referrer-policy": "same-origin", "cache-control": "no-store" });
 			return new Response("not found\n", { status: 404, headers: h });
@@ -224,6 +267,36 @@ export default {
 			headers.set("x-vtodo-real-method", "OPTIONS");
 		}
 		const internal = new Request(request.url, { method: appMethod, headers, body: ["GET", "HEAD"].includes(appMethod) ? undefined : request.body, redirect: "manual" });
+		const isLive = /^\/api\/v1\/events\/?$/.test(url.pathname) || /^\/events\/?$/.test(url.pathname);
+		if (isLive) {
+			const lr = await app.fetch(internal, env, ctx);
+			if (lr.status !== 200 || lr.headers.get("x-vtodo-live") !== "events") {
+				const { out } = cleanHeaders(lr);
+				return finishResponse(request, lr, out, env.LOADER_TESTING === "1");
+			}
+			let info = null;
+			try { info = JSON.parse(await lr.text()); } catch {}
+			const stub = dataStub(env, ctx);
+			if (!info || !stub || typeof stub.fetch !== "function") {
+				return new Response("live updates aren't available\n", { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
+			}
+			const test = env.TEST_MODE === "1";
+			const hbRaw = test ? Number(url.searchParams.get("heartbeat_ms") || 0) : 0;
+			const maxRaw = test ? Number(url.searchParams.get("max_ms") || 0) : 0;
+			const heartbeatMs = hbRaw >= 50 ? Math.min(hbRaw, 60000) : 10000;
+			const maxMs = maxRaw >= 500 ? Math.min(maxRaw, 30 * 60 * 1000) : 30 * 60 * 1000;
+			const sse = await openSse(request, stub, {
+				channel: `user:${info.uid}`, name: "vTodo", sseEvent: "change",
+				heartbeatMs, maxMs, retryMs: 5000,
+			});
+			let cursor = Number(request.headers.get("last-event-id") || url.searchParams.get("last_event_id") || 0);
+			if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
+			try { const argsLine = JSON.stringify(JSON.stringify({ user_id: Number(info.uid), cursor })); await stub.artery("t23_live_replay", argsLine, "vTodo"); } catch {}
+			const liveHeaders = new Headers(sse.headers);
+			liveHeaders.set("x-content-type-options", "nosniff");
+			liveHeaders.set("referrer-policy", "same-origin");
+			return new Response(sse.body, { status: sse.status, headers: liveHeaders });
+		}
 		const response = await app.fetch(internal, env, ctx);
 		const { out, tasks } = cleanHeaders(response);
 		for (const task of tasks) {

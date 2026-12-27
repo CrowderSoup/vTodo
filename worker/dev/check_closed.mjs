@@ -51,12 +51,26 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
     }
   }
 }
-for (const p of ["/", "/up", "/up/", "/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/board/", "/list/", "/api/v1/tasks/", "/o/token/", "/o/authorize/", "/integrations/google-calendar/callback/", "/static/app.css"]) routes.set(p, routes.get(p) ?? "GET");
+for (const p of ["/", "/up", "/up/", "/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/board/", "/list/", "/api/v1/tasks/", "/o/token/", "/o/authorize/", "/integrations/google-calendar/callback/", "/integrations/google-calendar/connect/", "/integrations/google-calendar/disconnect/", "/settings/calendar/", "/api/v1/events/", "/api/_test/scheduled", "/api/_test/t23_state/", "/static/app.css"]) routes.set(p, routes.get(p) ?? (p === "/integrations/google-calendar/disconnect/" || p === "/api/_test/scheduled" ? "POST" : "GET"));
 
 let checks = 0, failed = 0;
 const ok = (c, msg) => { checks++; if (!c) { failed++; console.error("FAIL", msg); } };
 const ctx = await start({ autoOpen: false, env: { TEST_MODE: "1", SECRET_KEY: "closed-check-secret-key" } });
 const H = { "x-loader-token": "test-loader-secret" };
+const bodyFor = (p) => {
+  if (p.startsWith("/t02/")) return { cases: "[]" };
+  if (p === "/_load/test/migration") return { migrations: "[]" };
+  if (p === "/_load/test/change") return { id: "7", email: "x@example.com" };
+  if (p === "/_load/test/delete") return { id: "7" };
+  if (p === "/_load/test/extra") return { email: "x@example.com", joined_at: "2026-01-01T00:00:00.000000Z" };
+  if (p === "/_load/test/next") return { email: "x@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "r" };
+  if (p === "/_load/test/receipt") return { id: "r", email: "x@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2026-01-01T00:00:00.000000Z" };
+  if (p === "/_load/test/cleanup") return { cutoff: "" };
+  if (p === "/_test/domain") return { op: "unknown_op", args: "{}" };
+  if (p === "/api/_test/scheduled") return { action: "purge", nowMs: 1800000000000 };
+  if (p === "/integrations/google-calendar/disconnect/") return {};
+  return {};
+};
 try {
   // Health stays 200 while closed.
   for (const p of ["/up", "/up/"]) {
@@ -66,7 +80,7 @@ try {
   const closedCheck = async (label) => {
     for (const [p, method] of routes) {
       if (p === "/up" || p === "/up/" || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state")) continue;
-      const body = method === "GET" ? undefined : (p.startsWith("/t02/") ? { cases: "[]" } : {});
+      const body = method === "GET" ? undefined : bodyFor(p);
       const r = await ctx.call(method, p.replace(/^\//, ""), body, H);
       ok(r.status === 503, `${label} ${method} ${p}: status ${r.status} want 503`);
       ok(r.headers.get("retry-after") === "30", `${label} ${p}: retry-after ${r.headers.get("retry-after")}`);
@@ -87,7 +101,7 @@ try {
   ok(st.status === 200 && st.json.open === true && st.json.closed === false && st.json.load_finalized === true, `state after open ${st.text}`);
   for (const [p, method] of routes) {
     if (p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen")) continue;
-    const body = method === "GET" ? undefined : (p.startsWith("/t02/") ? { cases: "[]" } : {});
+    const body = method === "GET" ? undefined : bodyFor(p);
     const r = await ctx.call(method, p.replace(/^\//, ""), body, H);
     let err = ""; try { err = JSON.parse(r.text).error ?? ""; } catch {}
     ok(!(r.status === 503 && (err === "closed" || err === "loading; try again")), `open ${method} ${p}: still closed gate 503 (${r.text.slice(0, 120)})`);

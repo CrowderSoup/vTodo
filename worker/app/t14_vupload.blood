@@ -196,14 +196,22 @@ pub fn t14_delete_owner(owner: str) -> Result<(), TVErr> needs { artery.Fetch, a
     }
 }
 
-/// Processes queued vUpload deletions in id order, one atomic claim/update per row.
-pub fn t14_process_outbox() -> i64 needs { Data, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    if !t14_enabled() { return 0 }
+/// Processes up to `limit` queued vUpload deletions in id order, one atomic
+/// claim/update per row. A failure on one row is recorded and isolated; later
+/// rows in the same bounded batch still run.
+pub fn t14_process_outbox_stats(limit: i64) -> str needs { Data, artery.Fetch, artery.Vars } fails { artery.BindingError } {
     let obj = Data.named("vTodo")
-    let raw = Data.t14_pending_list(obj, "{}")?
-    let .Some(v) = t00_parse(raw.clone()) else { return 0 }
-    let .List { items } = v else { return 0 }
+    if !t14_enabled() {
+        let cr = Data.t14_pending_count(obj, "{}")?
+        let remaining = if t00_parse(cr) is .Some(cv) { t00_i64_arg(cv, "remaining", 0) } else { 0 }
+        return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(remaining)), ("limit", t00_jnum(limit)), ("enabled", "false")])
+    }
+    let mut_lim = if limit <= 0 { 25 } else if limit > 100 { 100 } else { limit }
+    let raw = Data.t14_pending_list(obj, t00_jobj([("limit", t00_jnum(mut_lim))]))?
+    let .Some(v) = t00_parse(raw.clone()) else { return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(0)), ("limit", t00_jnum(mut_lim))]) }
+    let .List { items } = v else { return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(0)), ("limit", t00_jnum(mut_lim))]) }
     let mut_done: i64 = 0
+    let mut_failed: i64 = 0
     for idx in 0..items.len() {
         let item = items[idx].clone()
         let id = t00_i64_arg(item.clone(), "id", 0)
@@ -218,9 +226,17 @@ pub fn t14_process_outbox() -> i64 needs { Data, artery.Fetch, artery.Vars } fai
             .Err(e) => {
                 let msg = t14_vup_error_string(e.clone())
                 let _ = Data.t14_outbox_fail(obj, t00_jobj([("id", t00_jnum(id)), ("error", t00_jstr(msg))]))?
-                if e.status == 0 { break }
+                mut_failed += 1
             },
         }
     }
-    mut_done
+    let cr = Data.t14_pending_count(obj, "{}")?
+    let remaining = if t00_parse(cr) is .Some(cv) { t00_i64_arg(cv, "remaining", 0) } else { 0 }
+    t00_jobj([("processed", t00_jnum(mut_done)), ("failed", t00_jnum(mut_failed)), ("remaining", t00_jnum(remaining)), ("limit", t00_jnum(mut_lim)), ("enabled", "true")])
+}
+
+pub fn t14_process_outbox() -> i64 needs { Data, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    let raw = t14_process_outbox_stats(25)?
+    if t00_parse(raw) is .Some(v) { return t00_i64_arg(v, "processed", 0) }
+    0
 }

@@ -1,0 +1,222 @@
+/// T23: scheduled background jobs (Google sync 10 m, vUpload outbox 10 m, expired
+/// DeviceGrant purge 1 h). State lives in Durable Object key-value storage so the
+/// 45-table SQL schema stays unchanged. One object serializes claims; the Worker
+/// runs external calls and records a single atomic finish per job.
+namespace vtodo
+
+pub const T23_JOB_GOOGLE: str = "google"
+pub const T23_JOB_OUTBOX: str = "outbox"
+pub const T23_JOB_PURGE: str = "purge"
+
+pub fn t23_job_names() -> Vec<str> { [T23_JOB_GOOGLE.clone(), T23_JOB_OUTBOX.clone(), T23_JOB_PURGE.clone()] }
+
+pub fn t23_job_interval(job: str) -> i64 {
+    if job == T23_JOB_GOOGLE || job == T23_JOB_OUTBOX { return 600000 }
+    if job == T23_JOB_PURGE { return 3600000 }
+    0
+}
+
+fn t23_job_key(job: str) -> str { "t23:job:${job}" }
+fn t23_job_claim_key(job: str) -> str { "t23:job:${job}:claim" }
+
+pub fn t23_iso_from_ms(o: artery.Durable, ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch') AS t", [t00_value(ms)])?
+    if rows.len() == 0 { return "1970-01-01T00:00:00.000Z" }
+    rows[0].text("t")
+}
+
+pub fn t23_ms_of_iso(o: artery.Durable, iso: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS e", [t00_textv(iso)])?
+    if rows.len() == 0 { return 0 }
+    rows[0].int("e") * 1000
+}
+
+pub fn t23_now_ms(o: artery.Durable) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) AS ms", [])?
+    if rows.len() > 0 { return rows[0].int("ms") }
+    0
+}
+
+fn t23_backoff_ms(failures: i64) -> i64 {
+    let n: i64 = if failures < 1 { 1 } else { failures }
+    let d: i64 = 60000
+    let k: i64 = 1
+    while k < n && d < 3600000 {
+        d = d * 2
+        k = k + 1
+    }
+    if d > 3600000 { 3600000 } else { d }
+}
+
+fn t23_job_put(o: artery.Durable, job: str, interval: i64, next_run_ms: i64, last_attempt: str, last_success: str, last_failure: str, last_status: i64, last_error: str, failures: i64, last_result: str) needs { artery.Storage } fails { artery.BindingError } {
+    let val = t00_jobj([
+        ("job", t00_jstr(job)), ("interval_ms", t00_jnum(interval)),
+        ("next_run_ms", t00_jnum(next_run_ms)),
+        ("last_attempt_at", if last_attempt.len() > 0 { t00_jstr(last_attempt) } else { t00_jnull() }),
+        ("last_success_at", if last_success.len() > 0 { t00_jstr(last_success) } else { t00_jnull() }),
+        ("last_failure_at", if last_failure.len() > 0 { t00_jstr(last_failure) } else { t00_jnull() }),
+        ("last_status", t00_jnum(last_status)), ("last_error", t00_jstr(last_error)),
+        ("consecutive_failures", t00_jnum(failures)), ("last_result", t00_jstr(last_result)),
+    ])
+    o.put(t23_job_key(job), val)?
+}
+
+pub fn t23_jobs_ensure(o: artery.Durable, now_ms: i64) needs { artery.Storage } fails { artery.BindingError } {
+    for job in t23_job_names() {
+        if o.get(t23_job_key(job.clone()))? is .None {
+            let interval = t23_job_interval(job.clone())
+            t23_job_put(o, job, interval, now_ms + interval, "", "", "", 0, "", 0, "")?
+        }
+    }
+}
+
+fn t23_job_state_json(o: artery.Durable, job: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let raw = o.get(t23_job_key(job.clone()))? ?? ""
+    if raw.len() == 0 { return "null".clone() }
+    raw
+}
+
+pub fn t23_clock(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_ms = t00_i64_arg(args, "now_ms", 0)
+    if mut_ms <= 0 { mut_ms = t23_now_ms(o)? }
+    let iso = t23_iso_from_ms(o, mut_ms)?
+    t00_ok([("now_ms", t00_jnum(mut_ms)), ("iso", t00_jstr(iso))])
+}
+
+pub fn t23_jobs_state(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_now = t00_i64_arg(args, "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    t23_jobs_ensure(o, mut_now)?
+    let items: Vec<str> = []
+    for job in t23_job_names() {
+        items.push(t23_job_state_json(o, job.clone())?)
+    }
+    t00_ok([("jobs", t00_jarr(items))])
+}
+
+pub fn t23_jobs_plan(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    t23_jobs_ensure(o, mut_now)?
+    let only = vsuite.trim(t00_str_arg(args.clone(), "only", ""))
+    let action = vsuite.trim(t00_str_arg(args.clone(), "action", ""))
+    let requested: Vec<str> = []
+    if only.len() > 0 {
+        for p in only.split(",") {
+            let t = vsuite.trim(p.clone())
+            if t.len() > 0 && !requested.contains(t.clone()) { requested.push(t) }
+        }
+    } else if action.len() > 0 && action != "scheduled" && action != "tick" && action != "all" && action != "alarm" {
+        for p in action.split(",") {
+            let t = vsuite.trim(p.clone())
+            if t.len() > 0 && !requested.contains(t.clone()) { requested.push(t) }
+        }
+    }
+    let selected: Vec<str> = []
+    if requested.len() > 0 {
+        for name in t23_job_names() {
+            if requested.contains(name.clone()) { selected.push(t00_jstr(name.clone())) }
+        }
+    } else {
+        for job in t23_job_names() {
+            let raw = t23_job_state_json(o, job.clone())?
+            let .Some(sv) = t00_parse(raw) else { continue }
+            if t00_i64_arg(sv, "next_run_ms", 0) <= mut_now { selected.push(t00_jstr(job.clone())) }
+        }
+    }
+    let states: Vec<str> = []
+    for job in t23_job_names() { states.push(t23_job_state_json(o, job.clone())?) }
+    t00_ok([("now_ms", t00_jnum(mut_now)), ("jobs", t00_jarr(selected)), ("states", t00_jarr(states))])
+}
+
+pub fn t23_job_claim(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let job = t00_str_arg(args.clone(), "job", "")
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    if t23_job_interval(job.clone()) == 0 { return t00_err("unknown_job") }
+    t23_jobs_ensure(o, mut_now)?
+    let claim_raw = o.get(t23_job_claim_key(job.clone()))? ?? "0"
+    let claim_until: i64 = try { std.num.parse_i64(claim_raw)? } catch { _ => 0 }
+    if claim_until > mut_now {
+        return t00_ok([("job", t00_jstr(job)), ("claimed", "false"), ("busy", "true"), ("claim_until_ms", t00_jnum(claim_until))])
+    }
+    let lease_until = mut_now + 60000
+    o.put(t23_job_claim_key(job.clone()), "${lease_until}")?
+    t00_ok([("job", t00_jstr(job)), ("claimed", "true"), ("busy", "false"), ("claim_until_ms", t00_jnum(lease_until)), ("state", t23_job_state_json(o, job)?)])
+}
+
+pub fn t23_job_finish(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let job = t00_str_arg(args.clone(), "job", "")
+    let ok = t00_value_bool(t00_at(args.clone(), "ok")) ?? false
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    let mut_err = t00_str_arg(args.clone(), "error", "")
+    if std.text.char_count(mut_err.clone()) > 500 { mut_err = mut_err[0..mut_err.floor_char_boundary(500)].clone() }
+    let detail = t00_str_arg(args.clone(), "detail", "")
+    let interval = t23_job_interval(job.clone())
+    if interval == 0 { return t00_err("unknown_job") }
+    t23_jobs_ensure(o, mut_now)?
+    let .Some(prev) = t00_parse(t23_job_state_json(o, job.clone())?) else { return t00_err("missing_job") }
+    let prev_fail = t00_i64_arg(prev.clone(), "consecutive_failures", 0)
+    let prev_success = match t00_val_at(prev.clone(), "last_success_at") { .Some(.Str { value }) => value, _ => "" }
+    let prev_failure = match t00_val_at(prev, "last_failure_at") { .Some(.Str { value }) => value, _ => "" }
+    let now_iso = t23_iso_from_ms(o, mut_now)?
+    let mut_next = mut_now + interval
+    let mut_fail = 0
+    let mut_status: i64 = 200
+    let mut_success = prev_success.clone()
+    let mut_failure = prev_failure.clone()
+    if ok {
+        mut_success = now_iso.clone()
+        let _ = o.delete(t23_job_claim_key(job.clone()))?
+    } else {
+        mut_fail = prev_fail + 1
+        mut_next = mut_now + t23_backoff_ms(mut_fail)
+        mut_failure = now_iso.clone()
+        mut_status = 503
+        let _ = o.delete(t23_job_claim_key(job.clone()))?
+    }
+    t23_job_put(o, job.clone(), interval, mut_next, now_iso.clone(), mut_success, mut_failure, mut_status, mut_err, mut_fail, detail)?
+    let state = t23_job_state_json(o, job.clone())?
+    t00_ok([("job", t00_jstr(job)), ("next_run_ms", t00_jnum(mut_next)), ("state", state)])
+}
+
+pub fn t23_jobs_arm(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    t23_jobs_ensure(o, mut_now)?
+    let mut_next: Option<i64> = .None
+    for job in t23_job_names() {
+        let raw = t23_job_state_json(o, job.clone())?
+        let .Some(sv) = t00_parse(raw) else { continue }
+        let nr = t00_i64_arg(sv, "next_run_ms", 0)
+        if nr > 0 {
+            if mut_next is .None || nr < (mut_next ?? nr) { mut_next = .Some(nr) }
+        }
+    }
+    match mut_next {
+        .Some(d) => {
+            if d <= mut_now { o.set_alarm_in(0)? } else { o.set_alarm(d.to_u64())? }
+            t00_ok([("next_alarm_ms", t00_jnum(d))])
+        },
+        .None => { o.cancel_alarm()?; t00_ok([("next_alarm_ms", t00_jnull())]) },
+    }
+}
+
+/// Runs the SQL-only device grant purge inside the object. External jobs (Google
+/// sync and vUpload outbox) run in the Worker, never inside an object atomic op.
+pub fn t23_job_purge(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    let now_iso = t23_iso_from_ms(o, mut_now)?
+    let run = o.exec("DELETE FROM oauth2_provider_devicegrant WHERE CAST(COALESCE(strftime('%s', expires), '0') AS INTEGER) <= ?", [t00_value(mut_now / 1000)])?
+    let run2 = o.exec("DELETE FROM request_receipts WHERE created_at < ?", [t00_textv(t23_iso_from_ms(o, mut_now - 600000)?)])?
+    t00_ok([("deleted_device_grants", t00_jnum(run.changes.to_i64())), ("deleted_receipts", t00_jnum(run2.changes.to_i64())), ("now", t00_jstr(now_iso))])
+}

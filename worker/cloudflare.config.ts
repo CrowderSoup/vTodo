@@ -9,6 +9,9 @@ export default defineConfig({
 		exports: {
 			Data: exports.durableObject({ storage: "sqlite" }),
 		},
+		triggers: [
+			{ type: "scheduled", schedule: "* * * * *" },
+		],
 		env: {
 			VTODO_PUBLIC_URL: bindings.text(process.env.VTODO_PUBLIC_URL || "https://todo.crowder.cloud"),
 			VTODO_OLD_ORIGIN: bindings.text(process.env.VTODO_OLD_ORIGIN || "https://vtodo.crowdersoup.com"),
@@ -25,6 +28,14 @@ export default defineConfig({
 			ANTIGEN_CLIENT_ID: bindings.text(process.env.ANTIGEN_CLIENT_ID || ""),
 			ANTIGEN_CLIENT_SECRET: bindings.secret(),
 			GOOGLE_CLIENT_ID: bindings.text(process.env.GOOGLE_CLIENT_ID || ""),
+			GOOGLE_CLIENT_SECRET: bindings.secret(),
+			GOOGLE_AUTH_URL: bindings.text(process.env.GOOGLE_AUTH_URL || ""),
+			GOOGLE_TOKEN_URL: bindings.text(process.env.GOOGLE_TOKEN_URL || ""),
+			GOOGLE_REVOKE_URL: bindings.text(process.env.GOOGLE_REVOKE_URL || ""),
+			GOOGLE_CALENDAR_API_BASE: bindings.text(process.env.GOOGLE_CALENDAR_API_BASE || ""),
+			INTEGRATIONS_ENCRYPTION_KEY: bindings.secret(),
+			HEARTBEAT_URL: bindings.text(process.env.HEARTBEAT_URL || ""),
+			CRON_KEY: bindings.secret(),
 			LOADER_TOKEN: bindings.secret(),
 			LOADER_TESTING: bindings.text(process.env.LOADER_TESTING || ""),
 			TEST_MODE: bindings.text(process.env.TEST_MODE || "0"),

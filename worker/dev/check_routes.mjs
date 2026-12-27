@@ -21,6 +21,8 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
   }
 }
 for (const p of ["/_test/t03/csrf", "/_test/outbox", "/_test/domain", "/_load/test/new-id"]) if (!testRoutes.has(p)) testRoutes.set(p, p.endsWith("/new-id") || p === "/_test/t03/csrf" ? "GET" : "POST");
+for (const p of ["/api/_test/scheduled"]) if (!testRoutes.has(p)) testRoutes.set(p, "POST");
+for (const p of ["/api/_test/t23_state/"]) if (!testRoutes.has(p)) testRoutes.set(p, "GET");
 
 const bodyFor = (p) => {
   if (p.startsWith("/t02/")) return { cases: "[]" };
@@ -32,6 +34,7 @@ const bodyFor = (p) => {
   if (p === "/_load/test/next") return { email: "x@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "r" };
   if (p === "/_load/test/receipt") return { id: "r", email: "x@example.com", joined_at: "2026-01-01T00:00:00.000000Z", now: "2026-01-01T00:00:00.000000Z" };
   if (p === "/_load/test/cleanup") return { cutoff: "" };
+  if (p === "/api/_test/scheduled") return { action: "purge", nowMs: 1800000000000 };
   if (p === "/_load/begin") return { run: "token-test", manifest_hash: "h" };
   if (p === "/_load/step") return { run: "token-test", table: "waitlist_waitlistentry", cursor: 0, rows: "[]" };
   if (p === "/_load/finish") return { run: "token-test", expected: "{}", sequences: "{}" };

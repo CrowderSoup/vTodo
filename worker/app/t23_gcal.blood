@@ -1,0 +1,298 @@
+/// T23: Google Calendar connection/session/link persistence in the single object.
+/// Google HTTP calls happen in the Worker; these object operations only read/write
+/// the existing integrations_* tables and session state.
+namespace vtodo
+
+fn t23_session_key(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token.clone())))
+}
+
+fn t23_session_row(o: artery.Durable, token: str, now: str) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    if token.len() == 0 { return .None }
+    let key = t23_session_key(token)
+    let rows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ? LIMIT 1", [t00_textv(key.clone())])?
+    if rows.len() == 0 { return .None }
+    let inv = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS old", [t00_textv(rows[0].text("expire_date")), t00_textv(now.clone())])?
+    if inv.len() > 0 && inv[0].int("old") != 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+fn t23_json_del(text: str, key: str) -> str {
+    let .Some(doc) = t00_parse(text.clone()) else { return "{}".clone() }
+    match doc {
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() {
+                if keys[i] != key {
+                    out.push("${t02_json_quote(keys[i].clone(), false)}:${t02_json_encode_value(values[i].clone(), false)}")
+                }
+            }
+            "{${std.text.join(out, ",")}}"
+        },
+        _ => "{}".clone(),
+    }
+}
+
+fn t23_session_update(o: artery.Durable, token: str, data: str) needs { artery.Storage } fails { artery.BindingError } {
+    let key = t23_session_key(token)
+    let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(data), t00_textv(key)])?
+}
+
+fn t23_session_uid(sess: std.json.Value) -> i64 {
+    let uid = t00_i64_arg(sess.clone(), "user_id", 0)
+    if uid > 0 { return uid }
+    0
+}
+
+fn t23_active_uid(o: artery.Durable, token: str, now: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(row) = t23_session_row(o, token, now)? else { return 0 }
+    let .Some(sess) = t00_parse(row.text("session_data")) else { return 0 }
+    let uid = t23_session_uid(sess)
+    if uid <= 0 { return 0 }
+    let ur = o.sql("SELECT is_active FROM users_user WHERE id = ? LIMIT 1", [t00_value(uid)])?
+    if ur.len() == 0 || ur[0].int("is_active") == 0 { return 0 }
+    uid
+}
+
+pub fn t23_gcal_set_state(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let state = t00_str_arg(args.clone(), "state", "")
+    let mut_uid = t23_active_uid(o, token.clone(), now)?
+    if mut_uid <= 0 { return t00_ok([("auth", "false")]) }
+    let .Some(row) = t23_session_row(o, token.clone(), t00_str_arg(args, "now", ""))? else { return t00_ok([("auth", "false")]) }
+    let raw = row.text("session_data")
+    let next = t19_json_put(raw, "google_calendar_oauth_state", t00_jstr(state))
+    t23_session_update(o, token, next)?
+    t00_ok([("auth", "true"), ("uid", t00_jnum(mut_uid))])
+}
+
+pub fn t23_gcal_pop_state(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let mut_uid = t23_active_uid(o, token.clone(), now.clone())?
+    if mut_uid <= 0 { return t00_ok([("auth", "false")]) }
+    let .Some(row) = t23_session_row(o, token.clone(), now)? else { return t00_ok([("auth", "false")]) }
+    let raw = row.text("session_data")
+    let .Some(sess) = t00_parse(raw.clone()) else { return t00_ok([("auth", "false")]) }
+    let state = t00_str_arg(sess, "google_calendar_oauth_state", "")
+    let next = t23_json_del(raw, "google_calendar_oauth_state")
+    t23_session_update(o, token, next)?
+    t00_ok([("auth", "true"), ("uid", t00_jnum(mut_uid)), ("state", t00_jstr(state)), ("had_state", t00_jbool(state.len() > 0))])
+}
+
+pub fn t23_gcal_session_message(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let msg = t00_str_arg(args.clone(), "message", "")
+    let level = t00_str_arg(args.clone(), "level", "info")
+    let mut_uid = t23_active_uid(o, token.clone(), now.clone())?
+    if mut_uid <= 0 { return t00_ok([("auth", "false")]) }
+    let .Some(row) = t23_session_row(o, token.clone(), now)? else { return t00_ok([("auth", "false")]) }
+    let raw = row.text("session_data")
+    let .Some(sess) = t00_parse(raw.clone()) else { return t00_ok([("auth", "false")]) }
+    let items: Vec<str> = []
+    match t00_val_at(sess.clone(), "_messages") {
+        .Some(.List { items: old }) => {
+            for i in 0..old.len() { items.push(t02_json_encode_value(old[i].clone(), false)) }
+        },
+        _ => {},
+    }
+    items.push(t00_jobj([("message", t00_jstr(msg)), ("level", t00_jstr(level))]))
+    let next = t19_json_put(raw, "_messages", t00_jarr(items))
+    t23_session_update(o, token, next)?
+    t00_ok([("auth", "true"), ("uid", t00_jnum(mut_uid))])
+}
+
+fn t23_conn_state(is_active: i64, calendar_id: str, last_error: str) -> str {
+    if is_active == 0 { return "revoked".clone() }
+    if calendar_id.len() == 0 { return "connecting".clone() }
+    if last_error.len() > 0 { return "failing".clone() }
+    "healthy".clone()
+}
+
+pub fn t23_gcal_page_data(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let token = t00_str_arg(args.clone(), "token", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let mut_uid = t23_active_uid(o, token.clone(), now.clone())?
+    if mut_uid <= 0 { return t00_ok([("auth", "false")]) }
+    let rows = o.sql("SELECT id, calendar_id, is_active, created_at, last_synced_at, last_sync_error FROM integrations_googlecalendarconnection WHERE user_id = ? LIMIT 1", [t00_value(mut_uid)])?
+    let mut_conn = "null".clone()
+    if rows.len() > 0 {
+        let r = rows[0].clone()
+        let tz_rows = o.sql("SELECT timezone FROM users_user WHERE id = ? LIMIT 1", [t00_value(mut_uid)])?
+        let mut_state = t23_conn_state(r.int("is_active"), r.text("calendar_id"), r.text("last_sync_error"))
+        let _ = mut_state
+        let _ = tz_rows
+        mut_conn = t00_jobj([
+            ("id", t00_jnum(r.int("id"))),
+            ("calendar_id", t00_jstr(r.text("calendar_id"))),
+            ("is_active", t00_jbool(r.int("is_active") != 0)),
+            ("created_at", t00_jstr(r.text("created_at"))),
+            ("last_synced_at", if r.is_null("last_synced_at") { t00_jnull() } else { t00_jstr(r.text("last_synced_at")) }),
+            ("last_sync_error", t00_jstr(r.text("last_sync_error"))),
+            ("state", t00_jstr(mut_state)),
+        ])
+    }
+    let mut_msgs: Vec<str> = []
+    let .Some(row) = t23_session_row(o, token.clone(), now)? else { return t00_ok([("auth", "false")]) }
+    let raw = row.text("session_data")
+    let .Some(sess) = t00_parse(raw.clone()) else { return t00_ok([("auth", "false")]) }
+    match t00_val_at(sess, "_messages") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { mut_msgs.push(t00_jstr(t00_str_arg(items[i].clone(), "message", ""))) }
+        },
+        _ => {},
+    }
+    if mut_msgs.len() > 0 {
+        let next = t19_json_put(raw, "_messages", "[]".clone())
+        t23_session_update(o, token, next)?
+    }
+    t00_ok([("auth", "true"), ("uid", t00_jnum(mut_uid)), ("connection", mut_conn), ("messages", t00_jarr(mut_msgs))])
+}
+
+pub fn t23_gcal_connected(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    let enc = t00_str_arg(args.clone(), "refresh_token_encrypted", "")
+    let now = t00_str_arg(args.clone(), "now", "")
+    if user_id <= 0 || enc.len() == 0 { return t00_err("bad_args") }
+    let rows = o.sql("SELECT id FROM integrations_googlecalendarconnection WHERE user_id = ? LIMIT 1", [t00_value(user_id)])?
+    if rows.len() > 0 {
+        let _ = o.exec("UPDATE integrations_googlecalendarconnection SET refresh_token_encrypted = ?, is_active = 1, calendar_id = '', last_sync_error = '' WHERE user_id = ?", [t00_textv(enc), t00_value(user_id)])?
+        return t00_ok([("id", t00_jnum(rows[0].int("id")))])
+    }
+    let _ = o.exec("INSERT INTO integrations_googlecalendarconnection (calendar_id, refresh_token_encrypted, is_active, created_at, last_synced_at, last_sync_error, user_id) VALUES ('', ?, 1, ?, NULL, '', ?)", [t00_textv(enc), t00_textv(now), t00_value(user_id)])?
+    t00_ok([("id", t00_jnum(t00_last_id(o)?))])
+}
+
+pub fn t23_gcal_calendar_created(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    let cal = t00_str_arg(args.clone(), "calendar_id", "")
+    let _ = o.exec("UPDATE integrations_googlecalendarconnection SET calendar_id = ? WHERE user_id = ?", [t00_textv(cal), t00_value(user_id)])?
+    t00_ok([("updated", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_connection_get(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    let rows = o.sql("SELECT id, user_id, calendar_id, refresh_token_encrypted, is_active, created_at, last_synced_at, last_sync_error FROM integrations_googlecalendarconnection WHERE user_id = ? LIMIT 1", [t00_value(user_id)])?
+    if rows.len() == 0 { return t00_ok([("connection", t00_jnull())]) }
+    let r = rows[0].clone()
+    let conn = t00_jobj([
+        ("id", t00_jnum(r.int("id"))), ("user_id", t00_jnum(r.int("user_id"))),
+        ("calendar_id", t00_jstr(r.text("calendar_id"))),
+        ("refresh_token_encrypted", t00_jstr(r.text("refresh_token_encrypted"))),
+        ("is_active", t00_jbool(r.int("is_active") != 0)),
+        ("last_synced_at", if r.is_null("last_synced_at") { t00_jnull() } else { t00_jstr(r.text("last_synced_at")) }),
+        ("last_sync_error", t00_jstr(r.text("last_sync_error"))),
+    ])
+    t00_ok([("connection", conn)])
+}
+
+pub fn t23_gcal_connections_syncable(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let _ = args_json
+    let rows = o.sql("SELECT g.id, g.user_id, g.calendar_id, g.refresh_token_encrypted, g.is_active, g.created_at, g.last_synced_at, g.last_sync_error, u.timezone AS timezone FROM integrations_googlecalendarconnection g JOIN users_user u ON u.id = g.user_id WHERE g.is_active = 1 AND g.calendar_id <> '' ORDER BY g.id", [])?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(t00_jobj([
+            ("id", t00_jnum(r.int("id"))), ("user_id", t00_jnum(r.int("user_id"))),
+            ("calendar_id", t00_jstr(r.text("calendar_id"))),
+            ("refresh_token_encrypted", t00_jstr(r.text("refresh_token_encrypted"))),
+            ("timezone", t00_jstr(r.text("timezone"))),
+            ("last_synced_at", if r.is_null("last_synced_at") { t00_jnull() } else { t00_jstr(r.text("last_synced_at")) }),
+            ("last_sync_error", t00_jstr(r.text("last_sync_error"))),
+        ]))
+    }
+    t00_ok([("connections", t00_jarr(items))])
+}
+
+pub fn t23_gcal_sync_snapshot(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    let tasks_rows = o.sql("SELECT t.id, t.title, t.notes, t.due_date, t.due_time, t.duration_minutes FROM tasks_task t JOIN workspaces_workspace w ON w.id = t.workspace_id WHERE w.owner_id = ? AND w.kind = 'personal' AND t.is_archived = 0 AND t.completed_at IS NULL AND t.due_date IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tasks_taskstatus s WHERE s.workspace_id = t.workspace_id AND s.slug = t.status AND s.is_done = 1) ORDER BY t.id", [t00_value(user_id)])?
+    let tasks: Vec<str> = []
+    for r in tasks_rows {
+        tasks.push(t00_jobj([
+            ("id", t00_jnum(r.int("id"))), ("title", t00_jstr(r.text("title"))),
+            ("notes", t00_jstr(r.text("notes"))), ("due_date", t00_jstr(r.text("due_date"))),
+            ("due_time", if r.is_null("due_time") { t00_jnull() } else { t00_jstr(r.text("due_time")) }),
+            ("duration_minutes", if r.is_null("duration_minutes") { t00_jnull() } else { t00_jnum(r.int("duration_minutes")) }),
+        ]))
+    }
+    let link_rows = o.sql("SELECT l.id, l.task_id, l.external_id, l.external_url, l.synced_at, l.metadata FROM integrations_externallink l JOIN tasks_task t ON t.id = l.task_id JOIN workspaces_workspace w ON w.id = t.workspace_id WHERE l.provider = 'google_calendar' AND w.owner_id = ? AND w.kind = 'personal' ORDER BY l.id", [t00_value(user_id)])?
+    let links: Vec<str> = []
+    for r in link_rows {
+        links.push(t00_jobj([
+            ("id", t00_jnum(r.int("id"))), ("task_id", t00_jnum(r.int("task_id"))),
+            ("external_id", t00_jstr(r.text("external_id"))),
+            ("external_url", t00_jstr(r.text("external_url"))),
+            ("synced_at", if r.is_null("synced_at") { t00_jnull() } else { t00_jstr(r.text("synced_at")) }),
+            ("metadata", t00_jstr(r.text("metadata"))),
+        ]))
+    }
+    t00_ok([("tasks", t00_jarr(tasks)), ("links", t00_jarr(links))])
+}
+
+pub fn t23_gcal_link_create(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let task_id = t00_i64_arg(args.clone(), "task_id", 0)
+    let external_id = t00_str_arg(args.clone(), "external_id", "")
+    let metadata = t00_str_arg(args.clone(), "metadata", "{}")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let _ = o.exec("INSERT INTO integrations_externallink (provider, external_id, external_url, synced_at, metadata, task_id) VALUES ('google_calendar', ?, '', ?, ?, ?)", [t00_textv(external_id), t00_textv(now), t00_textv(metadata), t00_value(task_id)])?
+    t00_ok([("id", t00_jnum(t00_last_id(o)?))])
+}
+
+pub fn t23_gcal_link_update(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let link_id = t00_i64_arg(args.clone(), "id", 0)
+    let metadata = t00_str_arg(args.clone(), "metadata", "{}")
+    let now = t00_str_arg(args.clone(), "now", "")
+    let _ = o.exec("UPDATE integrations_externallink SET metadata = ?, synced_at = ? WHERE id = ?", [t00_textv(metadata), t00_textv(now), t00_value(link_id)])?
+    t00_ok([("updated", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_link_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let link_id = t00_i64_arg(args.clone(), "id", 0)
+    let _ = o.exec("DELETE FROM integrations_externallink WHERE id = ?", [t00_value(link_id)])?
+    t00_ok([("deleted", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_conn_synced(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let id = t00_i64_arg(args.clone(), "id", 0)
+    let now = t00_str_arg(args.clone(), "now", "")
+    let _ = o.exec("UPDATE integrations_googlecalendarconnection SET last_synced_at = ?, last_sync_error = '' WHERE id = ?", [t00_textv(now), t00_value(id)])?
+    t00_ok([("updated", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_conn_failed(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let id = t00_i64_arg(args.clone(), "id", 0)
+    let err = t00_str_arg(args.clone(), "error", "")
+    let _ = o.exec("UPDATE integrations_googlecalendarconnection SET last_sync_error = ? WHERE id = ?", [t00_textv(err), t00_value(id)])?
+    t00_ok([("updated", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_conn_revoked(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let id = t00_i64_arg(args.clone(), "id", 0)
+    let err = t00_str_arg(args.clone(), "error", "")
+    let _ = o.exec("UPDATE integrations_googlecalendarconnection SET is_active = 0, last_sync_error = ? WHERE id = ?", [t00_textv(err), t00_value(id)])?
+    t00_ok([("updated", t00_jnum(t00_changes(o)?))])
+}
+
+pub fn t23_gcal_disconnect_cleanup(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let user_id = t00_i64_arg(args.clone(), "user_id", 0)
+    let links = o.exec("DELETE FROM integrations_externallink WHERE provider = 'google_calendar' AND task_id IN (SELECT t.id FROM tasks_task t JOIN workspaces_workspace w ON w.id = t.workspace_id WHERE w.owner_id = ? AND w.kind = 'personal')", [t00_value(user_id)])?
+    let conns = o.exec("DELETE FROM integrations_googlecalendarconnection WHERE user_id = ?", [t00_value(user_id)])?
+    t00_ok([("links_deleted", t00_jnum(links.changes.to_i64())), ("connections_deleted", t00_jnum(conns.changes.to_i64()))])
+}
