@@ -95,6 +95,11 @@ fn t14_attachment_row_by_file(o: artery.Durable, file_id: str) -> Option<artery.
     .Some(rows[0].clone())
 }
 
+fn t14_file_pending_delete(o: artery.Durable, file_id: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT 1 AS y FROM attachments_pendingdeletion WHERE kind = 'file' AND target = ? LIMIT 1", [t00_textv(file_id)])?
+    rows.len() > 0
+}
+
 fn t14_task_row_ws(o: artery.Durable, task_id: i64, ws: i64) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT id, workspace_id, user_id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(task_id), t00_value(ws)])?
     if rows.len() == 0 { return .None }
@@ -187,6 +192,7 @@ pub fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str needs { a
         if ex.int("task_id") != task_id { return t00_err("upload_not_found") }
         return t00_ok([("attachment", t14_attachment_json(ex, origin)), ("created", "false")])
     }
+    if t14_file_pending_delete(o, file_id.clone())? { return t00_err("upload_not_found") }
     let comment_val: artery.Value = if has_comment { t00_value(comment_id) } else { artery.Value.Null }
     let actor_val: artery.Value = if actor > 0 { t00_value(actor) } else { artery.Value.Null }
     let _ = o.exec("INSERT INTO attachments_attachment (file_id, original_name, content_type, size, created_at, comment_id, task_id, uploaded_by_id, workspace_id, vupload_owner) VALUES (?,?,?,?,?,?,?,?,?,?)", [
@@ -319,9 +325,10 @@ pub fn t14_finish_precheck(o: artery.Durable, args_json: str) -> str needs { art
     if t14_task_row_ws(o, task_id, active)? is .None { return t00_err("task_not_found") }
     let (c_ok, has_comment) = t14_comment_on_task(o, task_id, comment_id)?
     if !c_ok { return t00_err("comment_not_on_task") }
-    if t14_attachment_row_by_file(o, file_id)? is .Some(ex) {
+    if t14_attachment_row_by_file(o, file_id.clone())? is .Some(ex) {
         if ex.int("task_id") != task_id { return t00_err("upload_not_found") }
         return t00_ok([("existing", t14_attachment_json(ex, origin)), ("workspace_id", t00_jnum(active))])
     }
+    if t14_file_pending_delete(o, file_id)? { return t00_err("upload_not_found") }
     t00_ok([("existing", "null"), ("workspace_id", t00_jnum(active)), ("has_comment", if has_comment { "true" } else { "false" })])
 }
