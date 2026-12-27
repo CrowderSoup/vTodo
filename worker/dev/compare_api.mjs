@@ -2030,6 +2030,26 @@ async function runAccounts() {
 	await compare(g, "google PUT", { method: "PUT", path: "/api/v1/auth/google/" });
 }
 
+async function runKnownBugs() {
+	const g = group("known bugs");
+	allow("known bugs", "due_date null clears due_time", "clearing due_date clears due_time; Django leaves stale due_time", "port/BUGS.md #1");
+	allow("known bugs", "create invalid status", "invalid status on create is rejected 400; Django creates an orphaned task", "port/BUGS.md #2");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = await compare(g, "make bug1 task", {
+		method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared,
+		body: { title: "Bug one", due_date: "2026-01-02", due_time: "09:15" },
+	});
+	const id = mk.d?.json?.id ?? mk.w?.json?.id;
+	await compare(g, "due_date null clears due_time", {
+		method: "PATCH", path: `/api/v1/tasks/${id}/`, auth: owner, headers: shared, body: { due_date: null },
+	});
+	await compare(g, "delete bug1 task", { method: "DELETE", path: `/api/v1/tasks/${id}/`, auth: owner, headers: shared });
+	await compare(g, "create invalid status", {
+		method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared, body: { title: "Bad status", status: "nope" },
+	});
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -2153,6 +2173,7 @@ async function main() {
 	if (want("oauthrevoke")) await runOAuthRevoke();
 	if (want("oauthdevice")) await runOAuthDevice();
 	if (want("accounts")) await runAccounts();
+	if (want("knownbugs")) await runKnownBugs();
 }
 
 let failed = false;
