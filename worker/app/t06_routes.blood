@@ -38,7 +38,14 @@ fn t06_login_redirect(req: artery.Request) -> artery.Response {
     let q = artery.Request.query_string(req.clone())
     let path = artery.Request.path(req)
     let full = if q.len() > 0 { "${path}?${q}" } else { path }
-    vsuite.go("/login/?next=${artery.url_encode(full)}")
+    let enc = artery.url_encode(full.clone()).replace("%2F", "/")
+    vsuite.go("/login/?next=${enc}")
+}
+
+fn t06_empty_404() -> artery.Response {
+    let r = artery.Response.text(404, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r
 }
 
 fn t06_basic(req: artery.Request) -> (str, str) needs { artery.RequestData } {
@@ -124,7 +131,7 @@ fn t06_dcr_route(req: artery.Request, origin: str, path: str, method: str) -> Op
             r.headers.set("allow", "POST")
             return .Some(r)
         }
-        let .Some(body) = t00_parse(req.text()) else { return .Some(t06_result_error(400, "invalid_client_metadata", "The request body must be JSON.", false)) }
+        let .Some(body) = t00_parse(req.text()) else { return .Some(t06_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
         let .Object { keys, values } = body.clone() else { return .Some(t06_result_error(400, "invalid_client_metadata", "The request body must be a JSON object.", false)) }
         let pairs: Vec<(str, str)> = []
         for i in 0..keys.len() { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
@@ -180,6 +187,7 @@ fn t06_dcr_route(req: artery.Request, origin: str, path: str, method: str) -> Op
 }
 
 fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
     let uid = t06_session_uid(req.clone(), origin.clone())?
     if uid <= 0 { return .Some(t06_login_redirect(req)) }
     if method == "GET" || method == "HEAD" {
@@ -197,8 +205,10 @@ fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<a
         let out = Data.t06_authorize_check(Data.named("vTodo"), t00_jobj(pairs))?
         let v = t06_parse(out.clone())
         if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
-            let st = t00_i64_arg(v.clone(), "status", 400)
-            return .Some(t06_result_error(st, t00_str_arg(v.clone(), "error", "invalid_request"), t00_str_arg(v, "error_description", ""), false))
+            let st_i = t00_i64_arg(v.clone(), "status", 400)
+            let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+            let desc = t00_str_arg(v.clone(), "error_description", "Invalid authorization request.")
+            return .Some(t06_resp_html(st, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
         }
         let app_name = t00_str_arg(v.clone(), "app_name", "")
         let client_id = t00_str_arg(v.clone(), "client_id", "")
@@ -273,6 +283,7 @@ fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<a
 }
 
 fn t06_device_page(req: artery.Request, origin: str, method: str) -> artery.Response needs { Data, artery.Vars, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
     let uid = t06_session_uid(req.clone(), origin.clone())?
     if uid <= 0 { return t06_login_redirect(req.clone()) }
     let allowed = { let a = artery.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"; a }
@@ -390,26 +401,56 @@ pub fn t06_route(req: artery.Request, origin: str, path: str, method: str) -> Op
     if path == "/o/revoke_token/" || path == "/o/revoke" {
         if method != "POST" { return .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false)) }
         let form = req.text()
+        let tok = t06_field(form.clone(), "token")
+        if tok.len() == 0 {
+            let r = t06_result_error(400, "invalid_request", "Missing token parameter.", false)
+            r.headers.set("cache-control", "no-store")
+            r.headers.set("pragma", "no-cache")
+            return .Some(r)
+        }
         let args = t00_jobj([
-            ("token", t00_jstr(t06_field(form, "token"))),
+            ("token", t00_jstr(tok)),
             ("now", t00_jstr(t04_now_iso(req.clone()))),
             ("now_epoch", t00_jnum(t04_now_i64(req))),
         ])
         let _ = Data.t06_revoke(Data.named("vTodo"), args)?
         let r = artery.Response.text(200, "")
         r.headers.set("cache-control", "no-store")
+        r.headers.set("pragma", "no-cache")
         return .Some(r)
     }
     if path == "/o/introspect/" || path == "/o/introspect" {
         if method != "POST" { return .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false)) }
         let form = req.text()
-        let args = t00_jobj([
-            ("token", t00_jstr(t06_field(form, "token"))),
+        let token = t06_field(form.clone(), "token")
+        let (bid, bsec) = t06_basic(req.clone())
+        let mut_cid = bid
+        let mut_sec = bsec
+        if mut_cid.len() == 0 {
+            mut_cid = t06_field(form.clone(), "client_id")
+            mut_sec = t06_field(form.clone(), "client_secret")
+        }
+        if mut_cid.len() == 0 {
+            let r = t06_empty_404()
+            r.status = 403
+            return .Some(r)
+        }
+        let auth = Data.t06_introspect(Data.named("vTodo"), t00_jobj([
+            ("client_id", t00_jstr(mut_cid)),
+            ("client_secret", t00_jstr(mut_sec)),
+            ("token", t00_jstr(token)),
             ("now", t00_jstr(t04_now_iso(req.clone()))),
             ("now_epoch", t00_jnum(t04_now_i64(req))),
-        ])
-        let out = Data.t06_introspect(Data.named("vTodo"), args)?
-        return .Some(t06_resp_json(200, out, true))
+        ]))?
+        let av = t06_parse(auth.clone())
+        if !(t00_value_bool(t00_at(av.clone(), "ok")) ?? false) {
+            let r = t06_empty_404()
+            r.status = 403
+            return .Some(r)
+        }
+        let st = t00_i64_arg(av.clone(), "status", 200).to_u16()
+        let body = t02_json_encode_value(t00_at(av, "body"), false)
+        return .Some(t06_resp_json(st, body, false))
     }
     if path == "/o/device-authorization/" || path == "/o/device-authorization" {
         if method != "POST" {
@@ -457,7 +498,18 @@ pub fn t06_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         return .Some(t06_device_page(req, origin, method)?)
     }
     if path.starts_with("/o/device-confirm/") || path.starts_with("/o/device-grant-status/") {
-        return .Some(artery.Response.text(404, "Not Found\n"))
+        return .Some(t06_empty_404())
+    }
+    if path == "/o/.well-known/openid-configuration" || path == "/o/.well-known/openid-configuration/" || path == "/o/.well-known/jwks.json" || path == "/o/userinfo/" || path == "/o/logout/" {
+        return .Some(t06_empty_404())
+    }
+    if path == "/o/authorized_tokens/" || path.starts_with("/o/authorized_tokens/") {
+        if method == "GET" || method == "HEAD" {
+            let uid = t06_session_uid(req.clone(), origin.clone())?
+            if uid <= 0 { return .Some(t06_login_redirect(req)) }
+            return .Some(t06_resp_html(200, "Authorized tokens", "<h1>Authorized tokens</h1>"))
+        }
+        return .Some(t06_empty_404())
     }
     .None
 }

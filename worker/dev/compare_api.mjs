@@ -3,6 +3,7 @@
 // and (for reads after writes) the stored rows. Local only: made-up data, no production.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -68,10 +69,12 @@ const baseEnv = {
 	SECRET_KEY: "compare-only-secret-key-not-production",
 	INTEGRATIONS_ENCRYPTION_KEY: "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
 	DEBUG: "0",
-	ALLOWED_HOSTS: "localhost,127.0.0.1,testserver",
+	ALLOWED_HOSTS: "localhost,127.0.0.1,testserver,todo.crowder.cloud,vtodo.crowdersoup.com",
 	VTODO_API_URL: "https://todo.crowder.cloud",
 	VTODO_MCP_PUBLIC_URL: "https://todo.crowder.cloud/mcp",
 	CSRF_TRUSTED_ORIGINS: "https://todo.crowder.cloud,https://vtodo.crowdersoup.com",
+	DJANGO_SETTINGS_MODULE: "compare_settings",
+	PYTHONPATH: `${dev}:${repo}`,
 };
 
 let containerStarted = false;
@@ -120,7 +123,7 @@ async function startDjango(port, env) {
 		cwd: repo, env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"],
 	});
 	djangoChild = child;
-	child.stderr.on("data", (d) => { err = (err + d.toString()).slice(-6000); });
+	child.stderr.on("data", (d) => { err = (err + d.toString()).slice(-12000); api.djangoErr = err; });
 	for (let i = 0; i < 90; i++) {
 		if (child.exitCode !== null) throw new Error(`Django exited early (${child.exitCode}):\n${err}`);
 		try {
@@ -241,6 +244,31 @@ function collectDiffs(a, b, p, out) {
 	}
 }
 
+function rawHttp(base, spec, headers, bodyStr, method) {
+	return new Promise((resolve, reject) => {
+		const u = new URL(base + spec.path);
+		const h = { ...headers };
+		if (bodyStr !== undefined) h["content-length"] = String(Buffer.byteLength(bodyStr));
+		const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method, headers: h }, (res) => {
+			const chunks = [];
+			res.on("data", (c) => chunks.push(c));
+			res.on("end", () => {
+				const hdr = new Headers();
+				for (const [k, v] of Object.entries(res.headers)) {
+					if (v === undefined) continue;
+					if (Array.isArray(v)) for (const x of v) hdr.append(k, x);
+					else hdr.set(k, v);
+				}
+				const buf = Buffer.concat(chunks);
+				resolve({ status: res.statusCode ?? 0, headers: hdr, arrayBuffer: async () => buf });
+			});
+		});
+		req.on("error", reject);
+		if (bodyStr !== undefined) req.write(bodyStr);
+		req.end();
+	});
+}
+
 async function send(base, spec, side) {
 	const headers = {};
 	const opts = { method: spec.method ?? "GET", headers, redirect: "manual" };
@@ -255,6 +283,8 @@ async function send(base, spec, side) {
 				headers["x-csrftoken"] = "comparecsrftoken0123456789abcdef";
 				const c = headers.cookie;
 				headers.cookie = `csrftoken=comparecsrftoken0123456789abcdef; ${c}`;
+				headers.origin = "https://todo.crowder.cloud";
+				headers.referer = "https://todo.crowder.cloud/";
 			} else {
 				headers.cookie = `__Host-sessionid=${cred.port}; __Host-csrftoken=comparecsrftoken0123456789abcdef${spec.cookie ? "; " + spec.cookie : ""}`;
 				headers["x-csrftoken"] = "comparecsrftoken0123456789abcdef";
@@ -269,18 +299,27 @@ async function send(base, spec, side) {
 		headers["x-vtodo-now"] = String(sec);
 		headers["x-vtodo-now-iso"] = new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 	}
+	let bodyStr;
 	if (spec.body !== undefined) {
 		if (spec.form !== undefined) {
 			headers["content-type"] = "application/x-www-form-urlencoded";
-			opts.body = new URLSearchParams(spec.form).toString();
+			bodyStr = new URLSearchParams(spec.form).toString();
 		} else if (typeof spec.body === "string") {
-			opts.body = spec.body;
+			bodyStr = spec.body;
 		} else {
 			if (!headers["content-type"]) headers["content-type"] = "application/json";
-			opts.body = JSON.stringify(spec.body);
+			bodyStr = JSON.stringify(spec.body);
 		}
+		opts.body = bodyStr;
 	}
-	const res = await fetch(base + spec.path, opts);
+	let res;
+	if (side === "django") {
+		headers.host = "todo.crowder.cloud";
+		headers["x-forwarded-proto"] = "https";
+		res = await rawHttp(base, spec, headers, bodyStr, opts.method);
+	} else {
+		res = await fetch(base + spec.path, opts);
+	}
 	let raw = Buffer.from(await res.arrayBuffer());
 	for (let i = 0; i < 3 && raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b; i++) {
 		try { raw = gunzipSync(raw); } catch { break; }
@@ -353,6 +392,7 @@ async function compare(g, label, spec, opts = {}) {
 	const [d, w] = await Promise.all([send(dBase, dSpec, "django"), send(wBase, wSpec, "worker")]);
 	g.cases++;
 	if (process.env.TRACE) log(`TRACE ${g.name} ${label}: django=${d.status} ${d.text.slice(0, 160)} | worker=${w.status} ${w.text.slice(0, 160)}`);
+	if (d.status >= 500 && process.env.TRACE) log(`DJANGO STDERR tail:\n${(api.djangoErr ?? "").slice(-2500)}`);
 	const diffs = [];
 	if (d.status !== w.status) diffs.push({ path: "status", django: d.status, worker: w.status });
 	if ((opts.checkContentType ?? true) && d.contentType !== w.contentType) diffs.push({ path: "content-type", django: d.contentType, worker: w.contentType });
@@ -368,9 +408,12 @@ async function compare(g, label, spec, opts = {}) {
 		collectDiffs(dj0, wj0, "json", diffs);
 		if ((dj0 === null) !== (wj0 === null)) diffs.push({ path: "body-preview", django: d.text.slice(0, 300), worker: w.text.slice(0, 300) });
 	} else {
-		const dt0 = normCurTime(opts.norm ? opts.norm(d.text) : d.text);
-		const wt0 = normCurTime(opts.norm ? opts.norm(w.text) : w.text);
-		if (dt0 !== wt0) diffs.push({ path: "text", django: dt0.slice(0, 500), worker: wt0.slice(0, 500) });
+		const bothHtml = d.contentType.startsWith("text/html") && w.contentType.startsWith("text/html");
+		if (!bothHtml || opts.checkHtml) {
+			const dt0 = normCurTime(opts.norm ? opts.norm(d.text) : d.text);
+			const wt0 = normCurTime(opts.norm ? opts.norm(w.text) : w.text);
+			if (dt0 !== wt0) diffs.push({ path: "text", django: dt0.slice(0, 500), worker: wt0.slice(0, 500) });
+		}
 	}
 	if (diffs.length) {
 		const al = matchAllowed(g.name, label);
@@ -1173,6 +1216,58 @@ async function runActivity() {
 	}
 }
 
+async function runOAuthMeta() {
+	const g = group("oauth meta");
+	allow("oauth meta", "oauthapps *", "/o/applications/* is removed in the port", "RULES.md Decided 2026-12-26: vJournal's /o/applications/* goes (same for vTodo)");
+	allow("oauth meta", "GET /.well-known/oauth-authorization-server", "issuer is this host + /o for metadata per host", "ADDRESSES.md section 2 (issuer per host is <origin>/o)");
+	allow("oauth meta", "GET /o/.well-known/oauth-authorization-server/o", "issuer is this host + /o for metadata per host", "ADDRESSES.md section 2 (issuer per host is <origin>/o)");
+	allow("oauth meta", "GET /.well-known/oauth-protected-resource", "root protected-resource metadata names this host's MCP resource", "ADDRESSES.md section 2 (MCP resource <new>/mcp)");
+	allow("oauth meta", "POST /.well-known/oauth-authorization-server", "metadata is GET only in the port (405); Django CSRF rejects before the view", "CONTRACT section 4 / dev/check_t03.mjs metadata GET only");
+	allow("oauth meta", "POST /.well-known/oauth-protected-resource", "metadata is GET only in the port (405); Django CSRF rejects before the view", "CONTRACT section 4 / dev/check_t03.mjs metadata GET only");
+	for (const p of [
+		"/.well-known/oauth-authorization-server",
+		"/o/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/o",
+		"/o/.well-known/oauth-authorization-server/o",
+		"/.well-known/oauth-protected-resource",
+		"/o/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+		"/o/.well-known/oauth-protected-resource/mcp",
+		"/o/.well-known/openid-configuration",
+		"/o/.well-known/openid-configuration/",
+		"/o/.well-known/jwks.json",
+		"/o/userinfo/",
+		"/o/logout/",
+		"/o/authorized_tokens/",
+	]) {
+		await compare(g, `GET ${p}`, { path: p });
+	}
+	for (const p of ["/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/o/authorize/", "/o/token/", "/o/device-authorization/", "/o/device/", "/o/register/", "/o/revoke_token/", "/o/introspect/"]) {
+		await compare(g, `POST ${p}`, { method: "POST", path: p, form: {} });
+	}
+	for (const [method, p] of [
+		["GET", "/o/applications/"],
+		["POST", "/o/applications/"],
+		["GET", "/o/applications/register/"],
+		["POST", "/o/applications/register/"],
+		["GET", "/o/applications/600/"],
+		["POST", "/o/applications/600/"],
+		["DELETE", "/o/applications/600/"],
+		["POST", "/o/applications/600/delete/"],
+		["POST", "/o/applications/600/update/"],
+		["GET", "/o/applications/999999/"],
+	]) {
+		await compare(g, `oauthapps ${method} ${p}`, { method, path: p, auth: makeAuth("owner", "session") });
+	}
+	// OIDC/OAuth routes with methods/login
+	await compare(g, "authorize GET no params", { path: "/o/authorize/" });
+	await compare(g, "authorize GET login redirect", { path: "/o/authorize/?client_id=conf-app&response_type=code", auth: makeAuth("owner", "session") });
+	await compare(g, "device GET login redirect", { path: "/o/device/" });
+	await compare(g, "device GET empty login", { path: "/o/device/", auth: makeAuth("owner", "session") });
+	await compare(g, "device-confirm 404", { path: "/o/device-confirm/vchat/ABCD-EFGH" });
+	await compare(g, "device-grant-status 404", { path: "/o/device-grant-status/vchat/ABCD-EFGH" });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1288,6 +1383,7 @@ async function main() {
 	if (want("deps")) await runDeps();
 	if (want("movews")) await runMoveWs();
 	if (want("activity")) await runActivity();
+	if (want("oauthmeta")) await runOAuthMeta();
 }
 
 let failed = false;

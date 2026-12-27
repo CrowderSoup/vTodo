@@ -122,34 +122,44 @@ fn t03_trusted_apps() -> Vec<vsuite.AppAddresses> needs { artery.Vars } {
 
 fn t03_meta_auth(origin: str) -> str {
     let issuer = "${origin}/o"
+    let auth_methods = t00_jarr([t00_jstr("client_secret_post"), t00_jstr("client_secret_basic")])
     t00_jobj([
         ("issuer", t00_jstr(issuer)),
+        ("response_types_supported", t00_jarr([t00_jstr("code")])),
+        ("grant_types_supported", t00_jarr([t00_jstr("authorization_code"), t00_jstr("client_credentials"), t00_jstr("refresh_token"), t00_jstr("urn:ietf:params:oauth:grant-type:device_code")])),
+        ("scopes_supported", t00_jarr([t00_jstr("tasks")])),
+        ("client_id_metadata_document_supported", "false"),
+        ("authorization_response_iss_parameter_supported", "true"),
         ("authorization_endpoint", t00_jstr("${origin}/o/authorize/")),
         ("token_endpoint", t00_jstr("${origin}/o/token/")),
-        ("device_authorization_endpoint", t00_jstr("${origin}/o/device-authorization/")),
-        ("registration_endpoint", t00_jstr("${origin}/o/register/")),
         ("revocation_endpoint", t00_jstr("${origin}/o/revoke_token/")),
         ("introspection_endpoint", t00_jstr("${origin}/o/introspect/")),
-        ("userinfo_endpoint", t00_jstr("${origin}/o/userinfo/")),
-        ("jwks_uri", t00_jstr("${origin}/o/jwks.json")),
-        ("scopes_supported", t00_jarr([t00_jstr("tasks")])),
-        ("response_types_supported", t00_jarr([t00_jstr("code")])),
-        ("grant_types_supported", t00_jarr([t00_jstr("authorization_code"), t00_jstr("refresh_token"), t00_jstr("urn:ietf:params:oauth:grant-type:device_code")])),
+        ("registration_endpoint", t00_jstr("${origin}/o/register/")),
         ("code_challenge_methods_supported", t00_jarr([t00_jstr("S256")])),
+        ("token_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("revocation_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("introspection_endpoint_auth_methods_supported", auth_methods),
     ])
 }
 
-fn t03_meta_resource(origin: str, host: str) -> str needs { artery.Vars } {
-    let old_mcp_host = t03_host_of(t03_old_mcp())
-    let old_res = "${t03_old_mcp()}/mcp"
-    let resource: str = if host == old_mcp_host || origin == t03_old_main() { old_res }
+fn t03_meta_resource(path: str, origin: str, host: str) -> str needs { artery.Vars } {
+    let prefix_o = "/o/.well-known/oauth-protected-resource"
+    let mut_o: bool = path == prefix_o || path.starts_with("${prefix_o}/")
+    let resource: str = if mut_o {
+        let suffix = path[prefix_o.len()..path.len()].clone()
+        "${origin}/o${suffix}"
+    } else {
+        let old_mcp_host = t03_host_of(t03_old_mcp())
+        let old_res = "${t03_old_mcp()}/mcp"
+        if host == old_mcp_host || origin == t03_old_main() { old_res }
         else { "${origin}/mcp" }
+    }
     let issuer = "${origin}/o"
     t00_jobj([
         ("resource", t00_jstr(resource)),
         ("authorization_servers", t00_jarr([t00_jstr(issuer)])),
-        ("bearer_methods_supported", t00_jarr([t00_jstr("header")])),
         ("scopes_supported", t00_jarr([t00_jstr("tasks")])),
+        ("bearer_methods_supported", t00_jarr([t00_jstr("header")])),
     ])
 }
 
@@ -203,7 +213,8 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
         }
         if path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") {
             if method == "GET" {
-                let r = t03_json(t03_meta_resource(t03_old_main(), host.clone()))
+                let r = t03_json(t03_meta_resource(path.clone(), t03_old_main(), host.clone()))
+                r.headers.set("access-control-allow-origin", "*")
                 t03_sec(mut r, url)
                 return r
             }
@@ -273,10 +284,11 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
             return r
         }
         let r = t03_json(t03_meta_auth(origin.clone()))
+        r.headers.set("access-control-allow-origin", "*")
         t03_sec(mut r, url)
         return r
     }
-    let pr_paths = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+    let pr_paths = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") || path == "/o/.well-known/oauth-protected-resource" || path.starts_with("/o/.well-known/oauth-protected-resource/")
     if pr_paths {
         if method != "GET" {
             let r = t03_plain(405, "Method Not Allowed\n")
@@ -284,7 +296,8 @@ pub fn t03_handle(req: artery.Request, unused_path: str, method: str) -> artery.
             t03_sec(mut r, url)
             return r
         }
-        let r = t03_json(t03_meta_resource(origin.clone(), host.clone()))
+        let r = t03_json(t03_meta_resource(path.clone(), origin.clone(), host.clone()))
+        r.headers.set("access-control-allow-origin", "*")
         t03_sec(mut r, url)
         return r
     }

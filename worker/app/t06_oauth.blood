@@ -377,23 +377,55 @@ pub fn t06_token(o: artery.Durable, args_json: str) -> str needs { artery.Storag
     if grant_type == "authorization_code" { return t06_token_authorization_code(o, args, now, now_epoch)? }
     if grant_type == "refresh_token" { return t06_token_refresh(o, args, now, now_epoch)? }
     if grant_type == "urn:ietf:params:oauth:grant-type:device_code" { return t07_token_device(o, args, now, now_epoch)? }
-    t06_error(400, "unsupported_grant_type", "Unsupported grant_type.")
+    t06_error(400, "unsupported_grant_type", "")
 }
 
 pub fn t06_introspect(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("active", "false")]) }
+    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false")]) }
+    let cid = t00_str_arg(args.clone(), "client_id", "")
+    let csec = t00_str_arg(args.clone(), "client_secret", "")
     let token = t00_str_arg(args.clone(), "token", "")
     let now = t00_str_arg(args.clone(), "now", "")
-    if token.len() == 0 { return t00_jobj([("active", "false")]) }
-    let rows = o.sql("SELECT a.token AS token, a.scope AS scope, a.expires AS expires, a.user_id AS uid, a.application_id AS aid, a.resource AS resource, app.client_id AS client_id, u.username AS username FROM oauth2_provider_accesstoken a LEFT JOIN oauth2_provider_application app ON app.id = a.application_id LEFT JOIN users_user u ON u.id = a.user_id WHERE a.token = ? LIMIT 1", [t00_textv(token.clone())])?
-    if rows.len() == 0 { return t00_jobj([("active", "false")]) }
+    if cid.len() == 0 { return t00_jobj([("ok", "false")]) }
+    let apps = o.sql("SELECT id, client_type, client_secret, hash_client_secret FROM oauth2_provider_application WHERE client_id = ? LIMIT 1", [t00_textv(cid.clone())])?
+    if apps.len() == 0 { return t00_jobj([("ok", "false")]) }
+    let stored = apps[0].text("client_secret")
+    let hashed = apps[0].int("hash_client_secret") != 0
+    if apps[0].text("client_type") == "confidential" && csec.len() == 0 { return t00_jobj([("ok", "false")]) }
+    if stored.len() > 0 || csec.len() > 0 {
+        if !t06_secret_ok(stored, hashed, csec.clone()) { return t00_jobj([("ok", "false")]) }
+    }
+    if token.len() == 0 {
+        let body = t00_jobj([("error", t00_jstr("invalid_request")), ("error_description", t00_jstr("Token parameter is missing."))])
+        return t00_jobj([("ok", "true"), ("status", t00_jnum(400)), ("body", body)])
+    }
+    let rows = o.sql("SELECT a.token AS token, a.scope AS scope, a.expires AS expires, a.user_id AS uid, a.application_id AS aid, a.resource AS resource, app.client_id AS client_id, u.username AS username FROM oauth2_provider_accesstoken a LEFT JOIN oauth2_provider_application app ON app.id = a.application_id LEFT JOIN users_user u ON u.id = a.user_id WHERE a.token_checksum = ? OR a.token = ? LIMIT 1", [t00_textv(t06_sha(token.clone())), t00_textv(token.clone())])?
+    if rows.len() == 0 {
+        return t00_jobj([("ok", "true"), ("status", t00_jnum(200)), ("body", t00_jobj([("active", "false")]))])
+    }
     let r = rows[0].clone()
-    if t06_epoch(o, r.text("expires"))? <= t06_epoch(o, now.clone())? { return t00_jobj([("active", "false")]) }
-    t00_jobj([
-        ("active", "true"), ("scope", t00_jstr(r.text("scope"))),
-        ("client_id", t00_jstr(r.text("client_id"))), ("username", t00_jstr(r.text("username"))),
-        ("token_type", t00_jstr("Bearer")), ("exp", t00_jnum(t06_epoch(o, r.text("expires"))?)),
-    ])
+    let exp = t06_epoch(o, r.text("expires"))?
+    if exp <= t06_epoch(o, now.clone())? {
+        return t00_jobj([("ok", "true"), ("status", t00_jnum(200)), ("body", t00_jobj([("active", "false")]))])
+    }
+    let pairs: Vec<(str, str)> = [
+        ("active", "true"),
+        ("scope", t00_jstr(r.text("scope"))),
+        ("exp", t00_jnum(exp)),
+    ]
+    if !r.is_null("client_id") { pairs.push(("client_id", t00_jstr(r.text("client_id")))) }
+    if !r.is_null("username") { pairs.push(("username", t00_jstr(r.text("username")))) }
+    if !r.is_null("resource") {
+        let rt = r.text("resource")
+        let rv = t00_parse(rt) ?? std.json.Value.Null
+        let mut_aud: bool = false
+        match rv.clone() {
+            .List { items } => { if items.len() > 0 { mut_aud = true } },
+            _ => {},
+        }
+        if mut_aud { pairs.push(("aud", t02_json_encode_value(rv, false))) }
+    }
+    t00_jobj([("ok", "true"), ("status", t00_jnum(200)), ("body", t00_jobj(pairs))])
 }
 
 pub fn t06_revoke(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {

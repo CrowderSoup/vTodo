@@ -125,11 +125,6 @@ Notes: `/waitlist/` POST (form) is answer-at-both, GET redirects (old `/waitlist
 - `/o/authorize/`
 - `/o/revoke_token/`
 - `/o/introspect/`
-- `/o/applications/`
-- `/o/applications/register/`
-- `/o/applications/<slug:pk>/`
-- `/o/applications/<slug:pk>/delete/`
-- `/o/applications/<slug:pk>/update/`
 - `/o/authorized_tokens/`
 - `/o/authorized_tokens/<slug:pk>/delete/`
 - `/o/\\.well-known/openid-configuration/?`
@@ -181,7 +176,7 @@ Plus paths served outside Django's resolver (same Worker):
 - `GET /up/` and new-host `/up` (plain `OK`), old MCP host `/up` & `/up/`, `GET /.well-known/assetlinks.json` on **both** `vtodo.crowdersoup.com` and `todo.crowder.cloud` (no redirect; same JSON/fingerprints, cache 3600).
 - `GET /static/**` (all browser JS/CSS/fonts/landing images/video; Range requests for `/static/landing/blocked.mp4`) answer at both old and new origins with no redirect, same URLs/cache headers (cached old HTML/assets/Android/links keep working). `manifest.json` is relative; start_url `/` follows host.
 - MCP host paths: old `mcp.vtodo.crowdersoup.com` and new `todo.crowder.cloud`: `/mcp`, `/mcp/`, `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` (and path suffix forms), CORS preflight `OPTIONS`; old MCP host `/up`/`/up/`; all no redirect, stateless JSON-RPC, same tool schemas/names.
-- OAuth metadata/root/o paths: all `/.well-known/oauth-authorization-server*`, `/.well-known/oauth-protected-resource*`, `o/.well-known/*`, `/o/authorize/`, `/o/token/`, `/o/device-authorization/`, `/o/device/`, `/o/register/`, `/o/register/<client_id>/`, `/o/revoke_token/`, `/o/introspect/`, `/o/userinfo/`, `/o/logout/`, `/o/applications/*`, `/o/authorized_tokens/*`, device-confirm/device-grant-status disabled routes: answer both (see §2 for per-host issuer/resource).
+- OAuth metadata/root/o paths: all `/.well-known/oauth-authorization-server*`, `/.well-known/oauth-protected-resource*`, `o/.well-known/*`, `/o/authorize/`, `/o/token/`, `/o/device-authorization/`, `/o/device/`, `/o/register/`, `/o/register/<client_id>/`, `/o/revoke_token/`, `/o/introspect/`, `/o/userinfo/`, `/o/logout/`, `/o/authorized_tokens/*`, device-confirm/device-grant-status disabled routes: answer both (see §2 for per-host issuer/resource). `/o/applications/*` is removed: every address and method under it answers 404 at both hosts (RULES.md Decided 2026-12-26: vJournal's `/o/applications/*` goes, applied to vTodo; `/o/register/`, authorize, token, device flow and existing apps/tokens keep working).
 - API format suffixes (`.<format>` for all 31 DRF aliases) and `/api/schema/`, `/api/docs/`, `/api/redoc/`: answer both; JSON `download_url` and absolute URLs in responses are built from the host that was asked (old request → old absolute URL; new request → new absolute URL).
 - `GET /settings/export.ics`, API/MCP export/import, attachment start/finish/download/delete, `GET/POST /api/v1/auth/google/`, `/api/v1/auth/sign-out/`, `/api/v1/mcp/whoami/`, `/api/v1/me/`, all API: answer both, never redirect.
 - Legacy routes removed by owner decisions: only the old web sign-in with Google/Pocket ID — the allauth web sign-in/account pages mounted for those provider flows, replaced by Antigen. `/admin-panel/*` is vTodo's own siteadmin page and stays. Removed routes answer identically at both hosts with 404/removed (never old→new host redirect):
