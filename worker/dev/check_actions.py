@@ -593,6 +593,27 @@ def run_extra_checks(servers, helper, meta):
     print("EXTRA 503 Retry-After path present:", "PASS" if r503 else "FAIL")
     if not r503:
         problems.append("503 path missing in worker.js")
+    # T1 coding faults: reschedule must read form body, complete bool ok, project scope encode once.
+    reset_both()
+    r = send_worker("owner", "POST", "/calendar/tasks/100/reschedule/", [("due_date", "2026-11-09")])
+    cols, idx, rows = worker_table("tasks_task")
+    vals = [r[idx["due_date"]] for r in rows if r[idx["id"]] == 100]
+    t1a = r["status"] == 200 and vals == ["2026-11-09"]
+    if not t1a: problems.append(f"T1 reschedule: status {r['status']} due {vals}")
+    print("EXTRA T1 reschedule reads body and keeps/moves date:", "PASS" if t1a else "FAIL", vals)
+    reset_both()
+    r = send_worker("owner", "POST", "/my-work/tasks/100/complete/", [])
+    cols, idx, rows = worker_table("tasks_task")
+    st = [r[idx["status"]] for r in rows if r[idx["id"]] == 100]
+    t1b = r["status"] == 200 and st == ["done"]
+    if not t1b: problems.append(f"T1 complete: status {r['status']} status_val {st}")
+    print("EXTRA T1 complete boolean ok:", "PASS" if t1b else "FAIL", r["status"], st)
+    reset_both()
+    r = send_worker("owner", "GET", "/projects/32/")
+    loc = header_values(r, "location")
+    t1c = r["status"] == 302 and loc and (loc[0].startswith("/list/") or loc[0].startswith("/board/"))
+    if not t1c: problems.append(f"T1 project open: status {r['status']} loc {loc}")
+    print("EXTRA T1 project scope opens once:", "PASS" if t1c else "FAIL", r["status"], loc)
     reset_both()
     return problems
 

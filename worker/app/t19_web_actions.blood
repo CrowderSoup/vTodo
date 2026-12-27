@@ -66,7 +66,7 @@ fn t19_snapshot(token: str, view: str, query: str, now_iso: str, ws_header: str,
             ("admin_emails", t00_jstr(admin.clone())), ("today", t00_jstr(today.clone())),
             ("snapshot", "true"), ("target_workspace_id", t00_jnum(target_ws)),
         ])
-        let out = try { t19_web_page(Data.named("vTodo"), args)? } catch { artery.BindingError { .. } => "{}".clone() }
+        let out = t19_web_page(Data.named("vTodo"), args)?
         return t00_parse(out) ?? std.json.Value.Null
     }
     std.json.Value.Null
@@ -248,6 +248,8 @@ fn t19_dest_parse(o: artery.Durable, uid: i64, raw_in: str) -> (bool, str, i64, 
 pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Intl } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let test_action = t00_str_arg(args.clone(), "action", "")
+    let test_mode = t00_value_bool(t00_at(args.clone(), "test_mode")) ?? false
+    if test_action.starts_with("__test") && !test_mode { return t00_err("not_found") }
     if test_action == "__test_snapshot" {
         let snap = t19_test_snapshot_raw(o)?
         o.put("test:base", snap)?
@@ -907,7 +909,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
                 let _ = o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [t00_textv(notes_raw.clone()), t00_value(task_id)])?
             }
             if old_owner != uid {
-                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [t00_value(old_owner), t00_value(mut_before_max), t00_value(uid)])?
+                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { artery.Value.Null }, t00_value(mut_before_max), t00_value(uid)])?
             }
             let panel_ctx = t19_obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
             let mut_pairs2: Vec<(str, str)> = [
@@ -968,7 +970,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
                 mut_field_error = true
                 mut_field_err_msg = t00_str_arg(v, "message", "")
             } else if old_owner != uid {
-                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [t00_value(old_owner), t00_value(max_act), t00_value(uid)])?
+                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { artery.Value.Null }, t00_value(max_act), t00_value(uid)])?
             }
         } else {
             let max_t_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
@@ -1411,43 +1413,15 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Stora
         if action == "bulk" && bulk_action != "move" && bulk_action != "due" && bulk_action != "status" && bulk_action != "complete" {
             mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("__plain_error")), ("http_status", t00_jnum(422)), ("body", t00_jstr("Pick something to do with them.")), ("session_changed", "false")]), "null".clone());
         } else {
-            // tasks in the queryset order (order, created_at)
-            let task_rows: Vec<artery.Row> = []
-            if action == "bulk" {
-                if board_ws == ws {
-                    for tid in ids.clone() {
-                        let ru = o.sql("SELECT id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(tid), t00_value(ws)])?
-                        if ru.len() > 0 { task_rows.push(ru[0].clone()) }
-                    }
-                }
-            } else {
-                for tid in ids.clone() {
-                    let ru = o.sql("SELECT id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(tid), t00_value(ws)])?
-                    if ru.len() > 0 { task_rows.push(ru[0].clone()) }
-                }
-            }
-            // order by task order/created_at and dedupe ids preserving SQL queryset distinct behavior
-            let uniq_ids: Vec<i64> = []
-            for r in task_rows.clone() { let id = r.int("id"); let mut_seen = false; for u in uniq_ids.clone() { if u == id { mut_seen = true } }; if !mut_seen { uniq_ids.push(id) } }
+            // tasks in one ordered query (order, created_at), dedupe repeated ids
             let ordered_ids: Vec<i64> = []
-            let remaining = uniq_ids.clone()
-            while remaining.len() > 0 {
-                let best = remaining[0]
-                let br = o.sql("SELECT \"order\" AS o, created_at AS c FROM tasks_task WHERE id = ?", [t00_value(best)])?
-                let mut_bo = if br.len() > 0 { br[0].int("o") } else { 0 }
-                let mut_bc = if br.len() > 0 { br[0].text("c") } else { "".clone() }
-                let mut_best = best
-                for k in 1..remaining.len() {
-                    let cand = remaining[k]
-                    let cr = o.sql("SELECT \"order\" AS o, created_at AS c FROM tasks_task WHERE id = ?", [t00_value(cand)])?
-                    let co = if cr.len() > 0 { cr[0].int("o") } else { 0 }
-                    let cc = if cr.len() > 0 { cr[0].text("c") } else { "".clone() }
-                    if co < mut_bo || (co == mut_bo && cc < mut_bc) { mut_best = cand; mut_bo = co; mut_bc = cc }
-                }
-                ordered_ids.push(mut_best)
-                let next: Vec<i64> = []
-                for x in remaining.clone() { if x != mut_best { next.push(x) } }
-                remaining = next
+            if ids.len() > 0 && (action == "list_move_workspace" || board_ws == ws) {
+                let marks: Vec<str> = []
+                let qparams: Vec<artery.Value> = [t00_value(ws)]
+                for x in ids.clone() { marks.push("?".clone()); qparams.push(t00_value(x)) }
+                let rows_q = o.sql("SELECT id FROM tasks_task WHERE workspace_id = ? AND id IN (${std.text.join(marks, ",")}) ORDER BY \"order\", created_at, id", qparams)?
+                let seen: Vec<i64> = []
+                for r in rows_q { let id = r.int("id"); let mut_seen = false; for u in seen.clone() { if u == id { mut_seen = true } }; if !mut_seen { seen.push(id); ordered_ids.push(id) } }
             }
             let mut_toast = ""
             let mut_done = true
