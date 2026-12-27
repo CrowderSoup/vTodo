@@ -150,6 +150,9 @@ export default {
 		// Internal headers from outside are never believed.
 		const headers = new Headers(request.headers);
 		for (const name of [...headers.keys()]) if (name.startsWith(OWN)) headers.delete(name);
+		const nowSec = Math.floor(Date.now() / 1000);
+		headers.set("x-vtodo-now", String(nowSec));
+		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
 		const internal = new Request(request.url, { method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body, redirect: "manual" });
 		const response = await app.fetch(internal, env, ctx);
 		const { out, tasks } = cleanHeaders(response);

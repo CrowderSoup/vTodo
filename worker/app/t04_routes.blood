@@ -1,0 +1,201 @@
+/// T04 routes: API auth, me, agents, sign-out and the installed Android Google endpoint.
+namespace vtodo
+
+pub fn t04_now_i64(req: artery.Request) -> i64 needs { artery.RequestData } {
+    let raw = req.header("x-vtodo-now") ?? ""
+    try { std.num.parse_i64(raw)? } catch { _ => 0 }
+}
+
+pub fn t04_now_iso(req: artery.Request) -> str needs { artery.RequestData } {
+    req.header("x-vtodo-now-iso") ?? "1970-01-01T00:00:00Z"
+}
+
+fn t04_json_resp(status: u16, body: str) -> artery.Response {
+    let r = artery.Response.text(status, body)
+    r.headers.set("content-type", "application/json")
+    r
+}
+
+fn t04_json_error(status: u16, detail: str) -> artery.Response {
+    t04_json_resp(status, t00_jobj([("detail", t00_jstr(detail))]))
+}
+
+pub fn t04_bearer_token(req: artery.Request) -> str needs { artery.RequestData } {
+    let h = req.header("authorization") ?? ""
+    let t = vsuite.trim(h)
+    let low = vsuite.lower(t[0..if t.len() < 7 { t.len() } else { 7 }.clone()])
+    if low.starts_with("token ") { return vsuite.trim(t[6..t.len()].clone()) }
+    if low.starts_with("bearer ") { return vsuite.trim(t[7..t.len()].clone()) }
+    ""
+}
+
+pub fn t04_auth_call(req: artery.Request, origin: str, extra: str) -> str needs { Data, artery.RequestData } fails { artery.BindingError } {
+    let token = t04_bearer_token(req)
+    let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    let now = t04_now_iso(req)
+    let extra_part = if extra.len() > 0 { ",$extra" } else { "" }
+    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)}$extra_part}"
+    Data.t04_auth_api(Data.named("vTodo"), args)?
+}
+
+fn t04_auth_ok(res_json: str) -> bool {
+    let .Some(v) = t00_parse(res_json) else { return false }
+    t00_value_bool(t00_at(v, "ok")) ?? false
+}
+
+fn t04_auth_unauth() -> artery.Response {
+    let r = t04_json_error(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", "Token")
+    r
+}
+
+/// Checks a signed RS256 ID token against a JWKS document (Google or Antigen).
+/// Returns the verified payload, or nothing. `nonce` is checked when non-empty.
+pub fn t04_verify_jwt(jwt: str, keys_doc: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> Option<std.json.Value> needs { artery.Crypto } {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || jwt.len() > 40000 { return .None }
+    let .Some(hb) = vsuite.unb64(parts[0].clone()) else { return .None }
+    let .Some(pb) = vsuite.unb64(parts[1].clone()) else { return .None }
+    let .Some(sb) = vsuite.unb64(parts[2].clone()) else { return .None }
+    let .Some(head) = vsuite.parsed(std.text.from_utf8_lossy(hb)) else { return .None }
+    let .Some(payload) = vsuite.parsed(std.text.from_utf8_lossy(pb)) else { return .None }
+    if vsuite.text_at(head.clone(), "alg") != .Some("RS256") { return .None }
+    let kid = vsuite.text_at(head.clone(), "kid") ?? ""
+    let found: Vec<str> = []
+    for k in vsuite.list_at(keys_doc.clone(), "keys") ?? [] {
+        if vsuite.text_at(k.clone(), "kty") != .Some("RSA") || (vsuite.text_at(k.clone(), "use") ?? "sig") != "sig" || (vsuite.text_at(k.clone(), "alg") ?? "RS256") != "RS256" { continue }
+        let kkid = vsuite.text_at(k.clone(), "kid") ?? ""
+        if kid.len() > 0 && kkid != kid { continue }
+        let o = vsuite.Obj.new()
+        o.text("kty", "RSA")
+        o.text("n", vsuite.text_at(k.clone(), "n") ?? "")
+        o.text("e", vsuite.text_at(k.clone(), "e") ?? "")
+        found.push(o.done())
+    }
+    if found.len() != 1 { return .None }
+    let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    let ok = try { artery.verify("RS256", found[0].clone(), sb, signed)? } catch { _ => false }
+    if !ok { return .None }
+    if vsuite.text_at(payload.clone(), "iss") != .Some(issuer.clone()) { return .None }
+    let aud_ok: bool = vsuite.text_at(payload.clone(), "aud") == .Some(client.clone())
+    let mut_aud = aud_ok
+    if vsuite.list_at(payload.clone(), "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { mut_aud = true } } }
+        if list.len() > 1 && vsuite.text_at(payload.clone(), "azp") != .Some(client.clone()) { mut_aud = false }
+    }
+    if !mut_aud || (vsuite.text_at(payload.clone(), "azp") ?? client) != client { return .None }
+    if (vsuite.int_at(payload.clone(), "exp") ?? 0) <= now - 60 { return .None }
+    if (vsuite.int_at(payload.clone(), "iat") ?? 0) > now + 60 { return .None }
+    if nonce.len() > 0 && vsuite.text_at(payload.clone(), "nonce") != .Some(nonce.clone()) { return .None }
+    if (vsuite.text_at(payload.clone(), "sub") ?? "").len() == 0 { return .None }
+    .Some(payload)
+}
+
+fn t04_id_claims_json(issuer: str, sub: str, payload: std.json.Value) -> str {
+    let email = vsuite.text_at(payload.clone(), "email") ?? ""
+    let ready = match vsuite.value_at(payload.clone(), "email_verified") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => vsuite.lower(value.clone()) == "true",
+        _ => false,
+    }
+    let picture = vsuite.text_at(payload.clone(), "picture") ?? ""
+    t00_jobj([
+        ("issuer", t00_jstr(issuer)), ("sub", t00_jstr(sub)),
+        ("email", t00_jstr(email)), ("email_verified", t00_jbool(ready)),
+        ("name", t00_jstr(vsuite.text_at(payload.clone(), "name") ?? "")),
+        ("given_name", t00_jstr(vsuite.text_at(payload.clone(), "given_name") ?? "")),
+        ("family_name", t00_jstr(vsuite.text_at(payload.clone(), "family_name") ?? "")),
+        ("preferred_username", t00_jstr(vsuite.text_at(payload.clone(), "preferred_username") ?? "")),
+        ("picture", t00_jstr(picture)),
+    ])
+}
+
+pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    if path == "/api/v1/me/" {
+        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
+        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        let r = t04_json_resp(200, t00_jobj([
+            ("id", t00_jnum(t00_i64_arg(v.clone(), "id", 0))),
+            ("username", t00_jstr(t00_str_arg(v.clone(), "username", ""))),
+            ("display_name", t00_jstr(t00_str_arg(v, "display_name", ""))),
+        ]))
+        return .Some(r)
+    }
+    if path == "/api/v1/auth/sign-out/" {
+        if method != "POST" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "POST"); return .Some(r) }
+        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        if t00_str_arg(v.clone(), "auth_type", "") == "device" {
+            let did = t00_i64_arg(v, "device_token_id", 0)
+            let args = t00_jobj([("device_token_id", t00_jnum(did))])
+            let _ = Data.t04_sign_out(Data.named("vTodo"), args)?
+        }
+        let r = artery.Response.text(204, "")
+        return .Some(r)
+    }
+    if path == "/api/v1/agents/" {
+        if method != "GET" && method != "HEAD" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET"); return .Some(r) }
+        let auth = t04_auth_call(req.clone(), origin.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_unauth()) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        let args = t00_jobj([("account_id", t00_jnum(t00_i64_arg(v, "account_id", 0)))])
+        let body = Data.t04_agents(Data.named("vTodo"), args)?
+        return .Some(t04_json_resp(200, body))
+    }
+    if path == "/api/v1/auth/google/" {
+        let client_id = artery.Vars.get("GOOGLE_CLIENT_ID") ?? ""
+        if method == "GET" || method == "HEAD" {
+            if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
+            return .Some(t04_json_resp(200, t00_jobj([("client_id", t00_jstr(client_id))])))
+        }
+        if method != "POST" { let r = t04_json_error(405, "Method \"${method}\" not allowed."); r.headers.set("allow", "GET, POST"); return .Some(r) }
+        if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
+        let .Some(body) = t00_parse(req.text()) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let raw = vsuite.trim(t00_str_arg(body.clone(), "id_token", ""))
+        if raw.len() == 0 { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let now = t04_now_i64(req.clone())
+        let cert_res = try { artery.Fetch.send(artery.Request { url: "https://www.googleapis.com/oauth2/v3/certs" })? } catch { artery.BindingError { .. } => return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        if cert_res.status != 200 { return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        let .Some(keys) = t00_parse(cert_res.text_body()) else { return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        // Google's issuer variants and no nonce requirement for Android ID tokens.
+        let .Some(part1) = vsuite.unb64(raw.clone().split(".")[1].clone()) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let .Some(pre) = t00_parse(std.text.from_utf8_lossy(part1)) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let iss = t00_str_arg(pre.clone(), "iss", "")
+        if iss != "accounts.google.com" && iss != "https://accounts.google.com" { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let .Some(payload) = t04_verify_jwt(raw.clone(), keys, iss, client_id, "", now) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let sub = t00_str_arg(payload.clone(), "sub", "")
+        let verified = match vsuite.value_at(payload.clone(), "email_verified") {
+            .Some(.Bool { value }) => value,
+            .Some(.Str { value }) => value == "true",
+            _ => false,
+        }
+        if !verified { return .Some(t04_json_error(403, "Your account's email isn't verified.")) }
+        let email = t00_str_arg(payload.clone(), "email", "")
+        let device_name = t00_str_arg(body, "device_name", "")
+        let args = t00_jobj([
+            ("email", t00_jstr(email)), ("email_verified", t00_jbool(verified)),
+            ("name", t00_jstr(t00_str_arg(payload.clone(), "name", ""))),
+            ("given_name", t00_jstr(t00_str_arg(payload.clone(), "given_name", ""))),
+            ("family_name", t00_jstr(t00_str_arg(payload.clone(), "family_name", ""))),
+            ("preferred_username", t00_jstr(t00_str_arg(payload.clone(), "preferred_username", ""))),
+            ("picture", t00_jstr(t00_str_arg(payload.clone(), "picture", ""))),
+            ("device_name", t00_jstr(device_name)), ("now", t00_jstr(t04_now_iso(req.clone()))),
+        ])
+        let out = Data.t04_google_sign_in(Data.named("vTodo"), args)?
+        let .Some(ov) = t00_parse(out.clone()) else { return .Some(t04_json_error(500, "Server error.")) }
+        if !(t00_value_bool(t00_at(ov.clone(), "ok")) ?? false) {
+            let err = t00_str_arg(ov, "error", "")
+            if err == "signup_closed" { return .Some(t04_json_error(403, "vtodo isn't open for signups right now.")) }
+            if err == "email_unverified" { return .Some(t04_json_error(403, "Your account's email isn't verified.")) }
+            if err == "account_disabled" { return .Some(t04_json_error(403, "This account is disabled.")) }
+            return .Some(t04_json_error(400, "Google sign-in failed."))
+        }
+        let token = t00_str_arg(ov.clone(), "token", "")
+        let _ = sub
+        return .Some(t04_json_resp(200, t00_jobj([("token", t00_jstr(token))])))
+    }
+    .None
+}
