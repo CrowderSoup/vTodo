@@ -1,0 +1,223 @@
+/// T20: Projects, Workspaces, members and task files inside the object. One request is one
+/// atomic call: closed check, receipt, who is asking, the change and the session together.
+namespace vtodo
+
+/// What a request knows about its person, and the session as it will be saved.
+struct T20Who {
+    pub uid: i64 = 0
+    pub tz: str = "UTC"
+    pub sess: str = "{}"
+    /// Django saves a session (and renews its cookie) once anything was assigned to it.
+    pub touched: bool = false
+    pub ws: i64 = 0
+    pub ws_name: str = ""
+    pub ws_kind: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+}
+
+pub struct T20Ask {
+    pub action: str = ""
+    pub pk: i64 = 0
+    pub pk2: i64 = 0
+    pub params: std.json.Value = .Null
+    pub query: str = ""
+    pub ws_header: str = ""
+    pub admin_emails: str = ""
+    pub now: str = ""
+    pub today: str = ""
+    pub att_enabled: bool = false
+    pub token: str = ""
+    pub extra: std.json.Value = .Null
+}
+
+fn t20_status(code: i64) -> str { t00_jobj([("kind", t00_jstr("status")), ("status", t00_jnum(code))]) }
+fn t20_redirect_to(url: str) -> str { t00_jobj([("kind", t00_jstr("redirect")), ("location", t00_jstr(url))]) }
+/// Django's _go: 204 with HX-Redirect for HTMX, a plain redirect otherwise.
+fn t20_go_to(url: str) -> str { t00_jobj([("kind", t00_jstr("go")), ("location", t00_jstr(url))]) }
+
+fn t20_put(mut who: T20Who, key: str, value_json: str) {
+    who.sess = t19_json_put(who.sess.clone(), key, value_json)
+    who.touched = true
+}
+
+/// messages.error / messages.success: after the ones not shown yet.
+fn t20_say(mut who: T20Who, level: i64, text: str) {
+    let items: Vec<str> = []
+    for m in t00_list_items(t00_at(t00_parse(who.sess.clone()) ?? std.json.Value.Null, "_messages")) { items.push(t02_json_encode_value(m, false)) }
+    let tag = if level == 40 { "error" } else { "success" }
+    items.push(t00_jobj([("message", t00_jstr(text)), ("level", t00_jnum(level)), ("tags", t00_jstr(tag))]))
+    t20_put(mut who, "_messages", t00_jarr(items))
+}
+
+/// bind_request_workspace: the header, else the session's workspace, else the personal one
+/// (which is then remembered). False is Django's 404.
+fn t20_bind(o: artery.Durable, mut who: T20Who, ask: T20Ask) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let header = t20_py_strip(ask.ws_header.clone())
+    if header.len() > 0 {
+        let .Some(n) = t20_py_digits(header) else { return false }
+        header = "${n}"
+    }
+    let stored = t00_i64_arg(t00_parse(who.sess.clone()) ?? std.json.Value.Null, "active_workspace_id", 0)
+    let active = t10_resolve_active(o, who.uid, header.clone(), stored)?
+    if !active.found { return false }
+    if active.changed && header.len() == 0 { t20_put(mut who, "active_workspace_id", t00_jnum(active.ws_id)) }
+    who.ws = active.ws_id
+    who.ws_name = active.name.clone()
+    who.ws_kind = active.kind.clone()
+    who.can_write = active.can_write
+    who.can_admin = active.can_admin
+    true
+}
+
+fn t20_ok(out: str) -> std.json.Value { t00_parse(out) ?? std.json.Value.Null }
+fn t20_is_ok(v: std.json.Value) -> bool { t00_value_bool(t00_at(v, "ok")) ?? false }
+
+/// The sentence Django shows for a project or fold rule.
+fn t20_project_message(v: std.json.Value) -> str {
+    let err = t00_str_arg(v.clone(), "error", "")
+    if err == "name_required" { return "Give the project a name." }
+    if err == "name_too_long" { return "Keep the name under 100 characters." }
+    if err == "bad_color" { return "Pick one of: ${std.text.join(t08_colors(), ", ")}." }
+    if err == "same_workspace" { return "Pick another workspace." }
+    if err == "personal_cannot_fold" { return "Your personal workspace can't be turned into a project." }
+    if err == "owner_required" { return "Only an owner can do that." }
+    if err == "members_remain" { return "Other people are in this workspace. Remove them first, so nobody loses access to these tasks." }
+    if err == "target_forbidden" { return "You can't add tasks to that workspace." }
+    t00_str_arg(v, "message", "")
+}
+
+/// open_scope: make a workspace active, look at all of it, its Inbox or one project, and go
+/// to the view used last (?view= and ?task= choose otherwise).
+fn t20_open_scope(o: artery.Durable, mut who: T20Who, ask: T20Ask, ws: i64, project: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if t10_membership_role(o, who.uid, ws)? == "" { return t20_status(404) }
+    t20_put(mut who, "active_workspace_id", t00_jnum(ws))
+    let boards = o.sql("SELECT id FROM boards_board WHERE workspace_id = ? ORDER BY id LIMIT 1", [t00_value(ws)])?
+    if boards.len() > 0 {
+        let bid = boards[0].int("id")
+        let doc = t00_parse(who.sess.clone()) ?? std.json.Value.Null
+        let f = t19_filter_with_project(t19_filter_from_session(doc.clone(), bid), project)
+        who.sess = t19_save_filter_to_session(doc, bid, f)
+    }
+    let pairs = t12_query_pairs(ask.query.clone())
+    let view = t12_q_get(pairs.clone(), "view") ?? ""
+    if view.len() == 0 { view = t00_str_arg(t00_parse(who.sess.clone()) ?? std.json.Value.Null, "vtodo_last_view", "list") }
+    let url: str = if view == "board" { "/board/" } else { "/list/" }
+    let task = t12_q_get(pairs, "task") ?? ""
+    if t20_py_isdigit(task.clone()) { url = "${url}?task=${task}" }
+    t20_redirect_to(url)
+}
+
+fn t20_project_row(o: artery.Durable, pk: i64) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT id, workspace_id, name FROM tasks_project WHERE id = ?", [t00_value(pk)])?
+    if rows.len() == 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+fn t20_projects(o: artery.Durable, mut who: T20Who, ask: T20Ask) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let act = ask.action.clone()
+    if act == "project_create" {
+        let .Some(ws) = t20_py_digits(t19_p_get(ask.params.clone(), "workspace")) else { return t20_status(404) }
+        let role = t10_membership_role(o, who.uid, ws)?
+        if role == "" { return t20_status(404) }
+        if !t10_can_write(role) { return t20_status(403) }
+        let v = t20_ok(t08_create_project(o, t00_jobj([
+            ("workspace_id", t00_jnum(ws)), ("name", t00_jstr(t20_py_collapse(t19_p_get(ask.params.clone(), "name")))),
+            ("color", t00_jstr(t20_py_strip(t19_p_get(ask.params.clone(), "color")))),
+            ("created_by_id", t00_jnum(who.uid)), ("now", t00_jstr(ask.now.clone())),
+        ]))?)
+        if !t20_is_ok(v.clone()) {
+            t20_say(mut who, 40, t20_project_message(v))
+            let back = t00_str_arg(ask.extra.clone(), "referer", "")
+            return t20_go_to(if back.len() > 0 { back } else { "/home/" })
+        }
+        return t20_go_to("/projects/${t00_i64_arg(v, "project_id", 0)}/")
+    }
+    let .Some(row) = t20_project_row(o, ask.pk)? else { return t20_status(404) }
+    let ws = row.int("workspace_id")
+    let name = row.text("name")
+    let role = t10_membership_role(o, who.uid, ws)?
+    if role == "" { return t20_status(404) }
+    if act == "project_open" { return t20_open_scope(o, mut who, ask.clone(), ws, "${ask.pk}")? }
+    if !t10_can_write(role) { return t20_status(403) }
+    if act == "project_edit" {
+        let args: Vec<(str, str)> = [("project_id", t00_jnum(ask.pk))]
+        if t19_p_has(ask.params.clone(), "name") { args.push(("name", t00_jstr(t20_py_collapse(t19_p_get(ask.params.clone(), "name"))))) }
+        if t19_p_has(ask.params.clone(), "color") { args.push(("color", t00_jstr(t20_py_strip(t19_p_get(ask.params.clone(), "color"))))) }
+        let v = t20_ok(t08_update_project(o, t00_jobj(args))?)
+        if !t20_is_ok(v.clone()) { t20_say(mut who, 40, t20_project_message(v)) }
+        return t20_go_to("/projects/${ask.pk}/")
+    }
+    if act == "project_archive" {
+        let archive = !(t19_p_has(ask.params.clone(), "archived") && t19_p_get(ask.params.clone(), "archived") == "0")
+        let v = t20_ok(t08_update_project(o, t00_jobj([("project_id", t00_jnum(ask.pk)), ("is_archived", t00_jbool(archive))]))?)
+        if !t20_is_ok(v.clone()) {
+            t20_say(mut who, 40, t20_project_message(v))
+            return t20_go_to("/settings/board/")
+        }
+        if archive {
+            t20_say(mut who, 25, "Archived ${name}. Restore it from Settings → Workspace.")
+            return t20_go_to("/workspaces/${ws}/")
+        }
+        t20_say(mut who, 25, "Restored ${name}.")
+        return t20_go_to("/projects/${ask.pk}/")
+    }
+    let v = t20_ok(t08_delete_project(o, t00_jobj([("project_id", t00_jnum(ask.pk))]))?)
+    if !t20_is_ok(v) { return t20_status(404) }
+    t20_say(mut who, 25, "Deleted ${name}. Its tasks are in the Inbox.")
+    t20_go_to("/workspaces/${ws}/inbox/")
+}
+
+/// The one entry for every address of this package. The answer is
+/// {"ok":true,"session_changed":bool,"answer":{"kind":...}}.
+pub fn t20_act(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Intl } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    if (o.get("move:ever_opened")? ?? "") == "1" && (o.get("move:open")? ?? "") != "1" { return t00_err("closed") }
+    let request_id = t00_str_arg(args.clone(), "request_id", "")
+    if request_id.len() > 0 {
+        let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(request_id.clone())])?
+        if prior.len() > 0 { return prior[0].text("answer") }
+    }
+    let ask = T20Ask {
+        action: t00_str_arg(args.clone(), "action", ""), pk: t00_i64_arg(args.clone(), "pk", 0), pk2: t00_i64_arg(args.clone(), "pk2", 0),
+        params: t00_at(args.clone(), "params"), query: t00_str_arg(args.clone(), "query", ""), ws_header: t00_str_arg(args.clone(), "workspace_header", ""),
+        admin_emails: t00_str_arg(args.clone(), "admin_emails", ""), now: t00_str_arg(args.clone(), "now", ""),
+        att_enabled: t00_value_bool(t00_at(args.clone(), "attachments_enabled")) ?? false, token: t00_str_arg(args.clone(), "token", ""),
+        extra: t00_at(args.clone(), "extra"),
+    }
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(ask.token.clone())))
+    let rows = o.sql("SELECT session_data, CAST(COALESCE(strftime('%s', expire_date), '0') AS INTEGER) <= CAST(strftime('%s', ?) AS INTEGER) AS old FROM django_session WHERE session_key = ?", [t00_textv(ask.now.clone()), t00_textv(key.clone())])?
+    if rows.len() == 0 || rows[0].int("old") != 0 { return t00_err("login") }
+    let before = rows[0].text("session_data")
+    let who = T20Who { uid: t00_i64_arg(t00_parse(before.clone()) ?? std.json.Value.Null, "user_id", 0), sess: before.clone() }
+    let person = o.sql("SELECT is_active, timezone FROM users_user WHERE id = ?", [t00_value(who.uid)])?
+    if person.len() == 0 || person[0].int("is_active") == 0 { return t00_err("login") }
+    if t02_zone_valid(person[0].text("timezone")) { who.tz = person[0].text("timezone") }
+    let wall = try { t02_epoch_to_wall(who.tz.clone(), t10_iso_epoch(ask.now.clone()))? } catch { _ => ask.now.clone() }
+    ask.today = wall[0..10].clone()
+
+    // A method the view doesn't have is only answered once the person is known.
+    let allow = t00_str_arg(args.clone(), "allow", "")
+    let method = t00_str_arg(args.clone(), "method", "POST")
+    let answer: str = if method == "OPTIONS" || !t11_contains(t20_words(allow.clone()), method.clone()) {
+        t00_jobj([("kind", t00_jstr("allow")), ("status", t00_jnum(if method == "OPTIONS" { 200 } else { 405 })), ("allow", t00_jstr(allow))])
+    } else if ask.action.starts_with("project_") { t20_projects(o, mut who, ask.clone())? }
+    else if ask.action.starts_with("att_") { t20_attachments(o, mut who, ask.clone())? }
+    else { t20_workspaces(o, mut who, ask.clone())? }
+
+    if who.touched {
+        // Like Django's session: saving it also starts its two weeks again.
+        let _ = o.exec("UPDATE django_session SET session_data = ?, expire_date = strftime('%Y-%m-%dT%H:%M:%S.000000Z', ?, '+14 days') WHERE session_key = ?", [t00_textv(who.sess.clone()), t00_textv(ask.now.clone()), t00_textv(key)])?
+    }
+    let out = t00_jobj([("ok", "true"), ("session_changed", t00_jbool(who.touched)), ("answer", answer)])
+    if request_id.len() > 0 {
+        let _ = o.exec("INSERT INTO request_receipts (id, answer, created_at) VALUES (?,?,?)", [t00_textv(request_id), t00_textv(out.clone()), t00_textv(ask.now.clone())])?
+    }
+    out
+}
+
+fn t20_words(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list.split(", ") { out.push(w.clone()) }
+    out
+}

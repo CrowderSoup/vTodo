@@ -1,0 +1,51 @@
+/// T20: a task's files inside the object (apps/attachments/views.py). vUpload itself is asked
+/// by the Worker between two of these calls; each call checks the person's rights again.
+namespace vtodo
+
+fn t20_task_ctx(o: artery.Durable, who: T20Who, ask: T20Ask, kind: str, error: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let ctx = t19_obj_task_ctx(o, who.uid, ask.pk, who.ws, who.can_write, who.can_admin, t00_parse(who.sess.clone()) ?? std.json.Value.Null, ask.today.clone(), who.tz.clone(), ask.now.clone(), t10_iso_epoch(ask.now.clone()), ask.att_enabled)?
+    t00_jobj([("kind", t00_jstr(kind)), ("error", t00_jstr(error)), ("context", ctx)])
+}
+
+fn t20_attachments(o: artery.Durable, mut who: T20Who, ask: T20Ask) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let act = ask.action.clone()
+    if act == "att_get" {
+        // Any workspace the person is in, not only the active one.
+        let rows = o.sql("SELECT a.file_id AS file_id, a.content_type AS ct, t.workspace_id AS ws FROM attachments_attachment a JOIN tasks_task t ON t.id = a.task_id WHERE a.id = ? AND t.id = ?", [t00_value(ask.pk2), t00_value(ask.pk)])?
+        if rows.len() == 0 || t10_membership_role(o, who.uid, rows[0].int("ws"))? == "" { return t20_status(404) }
+        return t00_jobj([("kind", t00_jstr("file")), ("file_id", t00_jstr(rows[0].text("file_id"))), ("is_image", t00_jbool(t14_is_image(rows[0].text("ct"))))])
+    }
+    if act == "att_unavailable" { return t20_page_shell(o, mut who, ask.clone(), 200, [])? }
+    if !t20_bind(o, mut who, ask.clone())? { return t20_status(404) }
+    if act != "att_delete" && !who.can_write { return t20_status(403) }
+    if t19_task_in_active(o, ask.pk, who.ws)? is .None { return t20_status(404) }
+    if act == "att_start" { return t00_jobj([("kind", t00_jstr("start")), ("workspace_id", t00_jnum(who.ws))]) }
+    if act == "att_delete" {
+        let att = o.sql("SELECT comment_id FROM attachments_attachment WHERE id = ? AND task_id = ?", [t00_value(ask.pk2), t00_value(ask.pk)])?
+        if att.len() == 0 { return t20_status(404) }
+        let v = t20_ok(t14_attachment_delete(o, t00_jobj([
+            ("user_id", t00_jnum(who.uid)), ("workspace_id", t00_jnum(who.ws)), ("attachment_id", t00_jnum(ask.pk2)), ("source", t00_jstr("web")), ("now", t00_jstr(ask.now.clone())),
+        ]))?)
+        if !t20_is_ok(v) { return t20_status(403) }
+        return t20_task_ctx(o, who.clone(), ask.clone(), if att[0].is_null("comment_id") { "files" } else { "comments" }, "")?
+    }
+    // att_finish, first without "info" (is there anything to ask vUpload?), then with it.
+    let file_id = t00_str_arg(ask.extra.clone(), "file_id", "")
+    let error = t00_str_arg(ask.extra.clone(), "error", "")
+    if error.len() > 0 { return t20_task_ctx(o, who.clone(), ask.clone(), "files", error)? }
+    let existing = o.sql("SELECT task_id FROM attachments_attachment WHERE file_id = ?", [t00_textv(file_id.clone())])?
+    if existing.len() > 0 {
+        return t20_task_ctx(o, who.clone(), ask.clone(), "files", if existing[0].int("task_id") == ask.pk { "" } else { "That upload wasn't found." })?
+    }
+    let info = t00_at(ask.extra.clone(), "info")
+    if info is .Null { return t00_jobj([("kind", t00_jstr("ask")), ("workspace_id", t00_jnum(who.ws))]) }
+    let owner = t00_str_arg(info.clone(), "owner", "")
+    if owner != t14_owner_for(who.ws) { return t20_task_ctx(o, who.clone(), ask.clone(), "files", "That upload wasn't found.")? }
+    let v = t20_ok(t14_attachment_finish(o, t00_jobj([
+        ("user_id", t00_jnum(who.uid)), ("workspace_id", t00_jnum(who.ws)), ("task_id", t00_jnum(ask.pk)), ("file_id", t00_jstr(file_id)),
+        ("original_name", t00_jstr(t00_str_arg(info.clone(), "filename", ""))), ("content_type", t00_jstr(t00_str_arg(info.clone(), "content_type", ""))),
+        ("size", t00_jnum(t00_i64_arg(info, "size", 0))), ("vupload_owner", t00_jstr(owner)), ("source", t00_jstr("web")), ("now", t00_jstr(ask.now.clone())),
+    ]))?)
+    if !t20_is_ok(v) { fail artery.BindingError { binding: "Data", reason: "attachment not saved" } }
+    t20_task_ctx(o, who.clone(), ask.clone(), "files", "")?
+}

@@ -1,0 +1,118 @@
+/// T20: a task's files on the web. The browser sends the bytes to the bucket itself; here a
+/// signed address is asked for, an upload finished, a link handed out or a file deleted.
+namespace vtodo
+
+/// int(size) of a JSON value: None where Python raises.
+fn t20_json_size(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        .Str { value } => t20_py_int(value.clone()),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !t.contains(".") && !t.contains("e") && !t.contains("E") { return t20_py_int(t) }
+            let f = try { std.num.parse_f64(t)? } catch { _ => return .None }
+            if f != f { return .None }
+            if f > 4.0e18 { return .Some(T20_BIG) }
+            if f < -4.0e18 { return .Some(-T20_BIG) }
+            .Some(f.trunc().to_i64())
+        },
+        _ => .None,
+    }
+}
+
+fn t20_kind(v: std.json.Value) -> str { if t20_is_ok(v.clone()) { t00_str_arg(t00_at(v, "answer"), "kind", "") } else { "" } }
+
+/// apps.attachments.views.AttachmentStartView after the rights check.
+fn t20_start(ctx: T19Ctx, ws: i64) -> artery.Response needs { artery.Vars, artery.RequestData, artery.Fetch } {
+    let raw = ctx.req.text()
+    if raw.starts_with("\u{feff}") { raw = raw[3..raw.len()].clone() }
+    let doc: std.json.Value = .Null
+    if raw.len() > 0 { doc = t00_parse(raw) ?? std.json.Value.Null }
+    let .Some(size) = t20_json_size(t00_at(doc.clone(), "size")) else { return t20_json_error(ctx, 400, "Send filename, content_type and size.") }
+    let filename = if t00_val_at(doc.clone(), "filename") is .Some(x) { t20_py_str(x) } else { "" }
+    let declared = if t00_val_at(doc, "content_type") is .Some(x) { t20_py_str(x) } else { "" }
+    let ctype = t14_guess_type(filename.clone(), declared)
+    let (wrong, code) = t14_check_declared(t20_py_strip(filename.clone()), ctype.clone(), size)
+    if wrong.len() > 0 { return t20_json_error(ctx, code, wrong) }
+    if !t14_enabled() { return t20_json_error(ctx, 503, "Attachments aren't available right now.") }
+    match t14_api_call("POST", "/v1/uploads", .Some(t14_upload_create_json(t14_owner_for(ws), filename, ctype, size))) {
+        .Err(e) => {
+            let (message, status) = t14_map_vup_error(e)
+            t20_json_error(ctx, status, message)
+        },
+        .Ok(got) => {
+            let v = t00_parse(got.body.clone()) ?? std.json.Value.Null
+            let id = t00_str_arg(t00_at(v.clone(), "file"), "id", "")
+            if id.len() == 0 { return t20_json_error(ctx, 503, "Attachments aren't available right now. Try again in a moment.") }
+            t20_json(ctx, 201, t00_parse(t00_jobj([
+                ("file_id", t00_jstr(id)), ("upload_url", t00_jstr(t00_str_arg(v.clone(), "upload_url", ""))), ("upload_method", t00_jstr(t00_str_arg(v.clone(), "upload_method", ""))),
+                ("upload_headers", t02_json_encode_value(t00_at(v.clone(), "upload_headers"), false)), ("expires_at", t00_jstr(t00_str_arg(v, "expires_at", ""))),
+            ])) ?? std.json.Value.Null)
+        },
+    }
+}
+
+/// What vUpload says about a finished upload: (its description, "") or (null, the sentence to show).
+fn t20_complete(file_id: str, ws: i64) -> (str, str) needs { artery.Vars, artery.Fetch } {
+    if !t14_enabled() { return ("null", "Attachments aren't available right now.") }
+    let found = match t14_api_call("GET", "/v1/files/${file_id}", .None) { .Ok(r) => r, .Err(e) => return ("null", t14_map_vup_error(e).0) }
+    if t00_str_arg(t00_parse(found.body.clone()) ?? std.json.Value.Null, "owner", "") != t14_owner_for(ws) { return ("null", "That upload wasn't found.") }
+    match t14_api_call("POST", "/v1/files/${file_id}/complete", .None) {
+        .Ok(r) => (r.body.clone(), ""),
+        .Err(e) => ("null", t14_map_vup_error(e).0),
+    }
+}
+
+fn t20_attachment_answer(ctx: T19Ctx, route: T20Route, params: str) -> artery.Response needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Intl, artery.Fetch } fails { artery.BindingError } {
+    let act = route.action.clone()
+    let extra = "{}"
+    let file_id = ""
+    if act == "att_finish" {
+        let given = t20_py_uuid(t19_p_get(t00_parse(params.clone()) ?? std.json.Value.Null, "file_id"))
+        if given is .Some(id) { file_id = id }
+        extra = t00_jobj([("file_id", t00_jstr(file_id.clone())), ("error", t00_jstr(if file_id.len() == 0 { "That upload wasn't found." } else { "" }))])
+    }
+    let .Some(v) = t20_call(ctx.clone(), route.clone(), act.clone(), params.clone(), extra)? else { return t20_busy(ctx) }
+    let kind = t20_kind(v.clone())
+    let a = t00_at(v.clone(), "answer")
+    if kind == "start" {
+        let res = t20_start(ctx.clone(), t00_i64_arg(a, "workspace_id", 0))
+        t20_cookies(ctx, v, mut res)
+        return res
+    }
+    if kind == "ask" {
+        let (info, error) = t20_complete(file_id.clone(), t00_i64_arg(a, "workspace_id", 0))
+        let known = t00_jobj([("file_id", t00_jstr(file_id)), ("error", t00_jstr(error)), ("info", if t00_parse(info.clone()) is .Some(_) { info } else { "null" })])
+        let .Some(done) = t20_call(ctx.clone(), route.clone(), act, params, known)? else { return t20_busy(ctx) }
+        return t20_answer(ctx, route, done)?
+    }
+    if kind == "file" {
+        let q = t12_query_pairs(ctx.query.clone())
+        let inline = (t12_q_get(q, "inline") ?? "") == "1" && (t00_value_bool(t00_at(a.clone(), "is_image")) ?? false)
+        let message = "Attachments aren't available right now."
+        let status: i64 = 503
+        if t14_enabled() {
+            match t14_download_url(t00_str_arg(a, "file_id", ""), inline) {
+                .Ok(url) => {
+                    let res = t19_redirect(t20_iri(url), ctx.origin.clone())
+                    res.headers.set("cache-control", "private, no-store")
+                    res.headers.set("referrer-policy", "no-referrer")
+                    return res
+                },
+                .Err(e) => { let (m, s) = t14_map_vup_error(e); message = m; status = s },
+            }
+        }
+        let .Some(page) = t20_call(ctx.clone(), route.clone(), "att_unavailable", "{}", "{}")? else { return t20_busy(ctx) }
+        if t20_kind(page.clone()) != "page" { return t20_answer(ctx, route, page)? }
+        let pa = t00_at(page.clone(), "answer")
+        let html = t19_frame_page(ctx.clone(), "vTodo", "", t20_tpl_attachment_unavailable(message), t00_at(pa.clone(), "shell"), t00_at(pa, "user"))
+        let res = t19_html_response(status.to_u16(), html, ctx.origin.clone(), true)
+        t20_cookies(ctx, page, mut res)
+        return res
+    }
+    if act == "att_delete" && (kind == "files" || kind == "comments") {
+        // Saved already; if vUpload can't be reached the delete stays queued for the timer.
+        let _ = try { t14_process_outbox()? } catch { _ => 0 }
+    }
+    t20_answer(ctx, route, v)?
+}

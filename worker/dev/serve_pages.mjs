@@ -31,6 +31,12 @@ const env = {
 	SENTRY_BROWSER_DSN: { type: "text", value: "" },
 	FIXED_UPSTREAM: { type: "text", value: fixedNow },
 };
+// check_projects.py runs a fake vUpload on this machine; without it attachments stay switched off.
+if (process.env.CHECK_VUPLOAD_FAKE_URL) {
+	env.VUPLOAD_URL = { type: "text", value: "https://vupload.internal" };
+	env.VUPLOAD_APP_KEY = { type: "text", value: "dev-vupload-key" };
+	env.VUPLOAD_FAKE_URL = { type: "text", value: process.env.CHECK_VUPLOAD_FAKE_URL };
+}
 const mf = new Miniflare({
 	host: "127.0.0.1",
 	port,
