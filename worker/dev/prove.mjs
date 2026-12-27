@@ -523,6 +523,56 @@ async function runFix4() {
 	console.log(`PASS Fix 4 finish checks schema completeness and foreign_key_check (${checks} checks so far)`);
 }
 
+async function runFix8() {
+	const routes = [
+		["POST", "_load/begin", { run: "x", manifest_hash: "h" }],
+		["POST", "_load/step", { run: "x", table: "waitlist_waitlistentry", cursor: 0, rows: "[]" }],
+		["POST", "_load/finish", { run: "x", expected: "{}", sequences: "{}" }],
+		["POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 100 }],
+		["GET", "_load/status?run=x", undefined],
+		["GET", "_load/schema", undefined],
+		["POST", "_load/test/change", { id: "7", email: "x@example.com" }],
+		["POST", "_load/test/delete", { id: "7" }],
+		["POST", "_load/test/extra", { email: "x@example.com", joined_at: "2026" }],
+		["POST", "_load/test/next", { email: "x@example.com", joined_at: "2026", request_id: "r" }],
+		["POST", "_load/test/receipt", { id: "r", email: "x@example.com", joined_at: "2026", now: "2026" }],
+		["POST", "_load/test/cleanup", { cutoff: "" }],
+		["GET", "_load/test/new-id", undefined],
+		["POST", "_load/test/migration", { migrations: "[]" }],
+		["POST", "_load/test/fk-off", undefined],
+		["POST", "_test/domain", { op: "t08_snapshot", args: "{}" }],
+	];
+	for (const cfg of [{ omitLoader: true }, { loader: "" }]) {
+		const ctx = await start({ ...cfg, loader: cfg.loader ?? "x" });
+		try {
+			for (const [method, url, body] of routes) {
+				const noHdr = await ctx.call(method, url, body, { "x-loader-token": "" });
+				ok(noHdr.status === 404, `fix8 ${JSON.stringify(cfg)} ${url} no token -> 404 (${noHdr.status})`);
+				const some = await ctx.call(method, url, body, { "x-loader-token": "anything" });
+				ok(some.status === 404, `fix8 ${JSON.stringify(cfg)} ${url} with token -> 404 (${some.status})`);
+			}
+		} finally { await ctx.mf.dispose(); }
+	}
+	const ctx = await start({ loader: "right-token-123" });
+	try {
+		for (const [method, url, body] of routes) {
+			const noHdr = await ctx.call(method, url, body, { "x-loader-token": "" });
+			ok(noHdr.status === 403, `fix8 missing header ${url} -> 403 (${noHdr.status})`);
+			for (const bad of ["x", "wrong", "right-token-12", "right-token-1234", "right-token-124"]) {
+				const r = await ctx.call(method, url, body, { "x-loader-token": bad });
+				ok(r.status === 403, `fix8 wrong token ${url} (${bad}) -> 403 (${r.status})`);
+			}
+		}
+		// correct token works for a route (schema)
+		const good = await ctx.call("GET", "_load/schema", undefined, { "x-loader-token": "right-token-123" });
+		ok(good.status === 200, "fix8 correct token works");
+	} finally { await ctx.mf.dispose(); }
+	// structural check: token comparison uses hashed constant-time equal, never direct string !=.
+	const src = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
+	ok(src.includes("artery.equal(a, b)") && !src.includes("got != want"), "fix8 constant-time token comparison in use");
+	console.log(`PASS Fix 8 loader/test routes 404 without secret and constant-time compare (${checks} checks so far)`);
+}
+
 async function main() {
 	try {
 		build();
@@ -532,6 +582,7 @@ async function main() {
 		await runFix1();
 		await runFix2();
 		await runFix4();
+		await runFix8();
 		if (differences.length > 0) { failed = true; process.exitCode = 1; }
 	} finally {
 		fs.rmSync(work, { recursive: true, force: true });

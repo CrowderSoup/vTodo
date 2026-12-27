@@ -20,7 +20,7 @@ export function manifest() {
 	};
 }
 
-export async function start({ persist, loader = "test-loader-secret", testing = "1", env = {}, compatibilityDate = "2026-12-22" } = {}) {
+export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22" } = {}) {
 	const mf = new Miniflare({
 		...(persist ? { resourcePersistencePath: persist } : {}),
 		workers: [{
@@ -28,7 +28,7 @@ export async function start({ persist, loader = "test-loader-secret", testing = 
 				name: "vtodo-blood",
 				compatibilityDate,
 				manifest: manifest(),
-				env: { LOADER_TOKEN: { type: "text", value: loader }, LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, { type: "text", value: v }])) },
+				env: { ...(omitLoader ? {} : { LOADER_TOKEN: { type: "text", value: loader } }), LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, { type: "text", value: v }])) },
 				exports: { Data: { type: "durable-object", storage: "sqlite" } },
 			},
 		}],
