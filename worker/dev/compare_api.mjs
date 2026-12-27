@@ -1268,6 +1268,96 @@ async function runOAuthMeta() {
 	await compare(g, "device-grant-status 404", { path: "/o/device-grant-status/vchat/ABCD-EFGH" });
 }
 
+function normOAuth(v) {
+	if (Array.isArray(v)) return v.map(normOAuth);
+	if (v && typeof v === "object") {
+		const o = {};
+		for (const k of Object.keys(v)) {
+			if (["access_token", "refresh_token", "device_code", "user_code", "client_secret", "registration_access_token"].includes(k)) o[k] = `<${k}>`;
+			else if (k === "client_id") o[k] = v[k] === "vchat" ? "vchat" : "<client_id>";
+			else if (k === "client_id_issued_at") o[k] = "<now_epoch>";
+			else if (["exp", "iat"].includes(k) && typeof v[k] === "number") {
+				const delta = Math.round(v[k] - activeNow);
+				o[k] = delta >= -300 && delta <= 90000 ? `<now${delta >= 0 ? "+" : ""}${delta}>` : v[k];
+			} else o[k] = normOAuth(v[k]);
+		}
+		return o;
+	}
+	if (typeof v === "string") {
+		return v
+			.replace(/(\/o\/register\/)[^/]+\//g, "$1<client_id>/")
+			.replace(/([?&]code=)[^&]+/g, "$1<code>")
+			.replace(/([?&]user_code=)[^&]+/g, "$1<user_code>")
+			.replace(/\/o\/device\/\?user_code=[A-Z0-9-]+/g, "/o/device/?user_code=<user_code>");
+	}
+	return v;
+}
+
+function base64url(b) {
+	return Buffer.from(b).toString("base64url");
+}
+async function pkcePair(verifier) {
+	const digest = crypto.createHash("sha256").update(verifier).digest();
+	return { verifier, challenge: base64url(digest) };
+}
+
+async function runOAuthDcr() {
+	const g = group("oauth dcr");
+	const opts = { norm: normOAuth };
+	const regBody = { client_name: "Compare DCR", redirect_uris: ["https://client.example/cb"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "tasks" };
+	const reg = await compare(g, "register public", { method: "POST", path: "/o/register/", body: regBody }, opts);
+	const dcr = { d: reg.d.json, w: reg.w.json };
+	await compare(g, "register device rejected", {
+		method: "POST", path: "/o/register/", body: { client_name: "Bad", grant_types: ["urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none" },
+	}, opts);
+	await compare(g, "register device mixed rejected", {
+		method: "POST", path: "/o/register/", body: { client_name: "Bad2", grant_types: ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none" },
+	}, opts);
+	await compare(g, "register malformed JSON", { method: "POST", path: "/o/register/", body: "{bad", headers: { "content-type": "application/json" } }, opts);
+	await compare(g, "register array body", { method: "POST", path: "/o/register/", body: [], headers: { "content-type": "application/json" } }, opts);
+	await compare(g, "register null body", { method: "POST", path: "/o/register/", body: "null", headers: { "content-type": "application/json" } }, opts);
+	await compare(g, "register missing redirect", {
+		method: "POST", path: "/o/register/", body: { client_name: "NoRedirect", token_endpoint_auth_method: "none" },
+	}, opts);
+	await compare(g, "register bad auth method", {
+		method: "POST", path: "/o/register/", body: { client_name: "BadAuth", redirect_uris: ["https://client.example/cb"], token_endpoint_auth_method: "weird" },
+	}, opts);
+	await compare(g, "register GET", { path: "/o/register/" }, opts);
+	await compare(g, "register PUT", { method: "PUT", path: "/o/register/", body: regBody }, opts);
+	const conf = await compare(g, "register confidential", {
+		method: "POST", path: "/o/register/",
+		body: { client_name: "Compare Secret", redirect_uris: ["https://client.example/cb"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "client_secret_basic", scope: "tasks" },
+	}, opts);
+	// management PUT with each side's registration access token
+	const putSpec = (side) => ({
+		method: "PUT", path: `/o/register/${side === "django" ? dcr.d.client_id : dcr.w.client_id}/`,
+		headers: { authorization: `Bearer ${side === "django" ? dcr.d.registration_access_token : dcr.w.registration_access_token}`, "content-type": "application/json" },
+		body: { client_name: "Renamed DCR", redirect_uris: ["https://client.example/cb", "https://client.example/cb2"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "tasks" },
+	});
+	const putRes = await compare(g, "manage PUT", putSpec, opts);
+	if (putRes.d?.json?.registration_access_token) {
+		dcr.d.registration_access_token = putRes.d.json.registration_access_token;
+		dcr.w.registration_access_token = putRes.w.json.registration_access_token;
+	}
+	const putSpec2 = (side) => ({
+		...putSpec(side),
+		headers: { authorization: `Bearer ${side === "django" ? dcr.d.registration_access_token : dcr.w.registration_access_token}`, "content-type": "application/json" },
+	});
+	await compare(g, "manage PUT device rejected", (side) => ({
+		...putSpec2(side), body: { ...putSpec2(side).body, grant_types: ["urn:ietf:params:oauth:grant-type:device_code"] },
+	}), opts);
+	await compare(g, "manage PUT bad token", { method: "PUT", path: `/o/register/${dcr.d.client_id}/`, headers: { authorization: "Bearer wrong", "content-type": "application/json" }, body: putSpec("django").body }, opts);
+	await compare(g, "manage PUT missing token", { method: "PUT", path: `/o/register/${dcr.d.client_id}/`, headers: { "content-type": "application/json" }, body: putSpec("django").body }, opts);
+	await compare(g, "manage GET", (side) => ({ path: `/o/register/${side === "django" ? dcr.d.client_id : dcr.w.client_id}/`, headers: { authorization: `Bearer ${side === "django" ? dcr.d.registration_access_token : dcr.w.registration_access_token}` } }), opts);
+	await compare(g, "manage PUT unknown client", (side) => ({
+		method: "PUT", path: "/o/register/no-such-client/",
+		headers: { authorization: `Bearer ${side === "django" ? dcr.d.registration_access_token : dcr.w.registration_access_token}`, "content-type": "application/json" },
+		body: putSpec(side).body,
+	}), opts);
+	// make the confidential registration available to token/authorize tests
+	api.oauthDcr = { d: dcr.d, w: dcr.w, conf: { d: conf.d.json, w: conf.w.json } };
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1384,6 +1474,7 @@ async function main() {
 	if (want("movews")) await runMoveWs();
 	if (want("activity")) await runActivity();
 	if (want("oauthmeta")) await runOAuthMeta();
+	if (want("oauthdcr")) await runOAuthDcr();
 }
 
 let failed = false;

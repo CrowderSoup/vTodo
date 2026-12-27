@@ -452,13 +452,49 @@ pub fn t06_revoke(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     t00_ok([("revoked", "1")])
 }
 
+fn t06_str_arr_json(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(t00_jstr(x)) }
+    t00_jarr(out)
+}
+
+fn t06_one_vec(x: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(x.clone())
+    out
+}
+
+fn t06_two_vec(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+fn t06_has_str(items: Vec<str>, want: str) -> bool {
+    for x in items { if x == want { return true } }
+    false
+}
+
+fn t06_dcr_bad_auth_method(m: str) -> bool {
+    !(m == "none" || m == "client_secret_basic" || m == "client_secret_post")
+}
+
 pub fn t06_dcr_register(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_client_metadata", "Metadata must be JSON.") }
-    let grant_types = t00_str_list(args.clone(), "grant_types")
+    let mut_grant_types = t00_str_list(args.clone(), "grant_types")
+    if mut_grant_types.len() == 0 { mut_grant_types.push("authorization_code") }
     let mut_has_device = false
-    for g in grant_types.clone() { if g == "urn:ietf:params:oauth:grant-type:device_code" { mut_has_device = true } }
+    for g in mut_grant_types.clone() { if g == "urn:ietf:params:oauth:grant-type:device_code" { mut_has_device = true } }
     if mut_has_device { return t06_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") }
     let auth_method = t00_str_arg(args.clone(), "token_endpoint_auth_method", "client_secret_basic")
+    if t06_dcr_bad_auth_method(auth_method.clone()) {
+        return t06_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${auth_method}'. Supported values: none, client_secret_basic, client_secret_post")
+    }
+    let redirects = t00_str_list(args.clone(), "redirect_uris")
+    if t06_has_str(mut_grant_types.clone(), "authorization_code") && redirects.len() == 0 {
+        return t06_error(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'")
+    }
     let public = auth_method == "none"
     let client_type = if public { "public" } else { "confidential" }
     let client_id = t06_rand_hex(o, 16)?
@@ -466,7 +502,6 @@ pub fn t06_dcr_register(o: artery.Durable, args_json: str) -> str needs { artery
     let secret_raw = if public { "" } else { t06_rand_hex(o, 32)? }
     let salt = t06_rand_hex(o, 8)?
     let stored_secret = if public { "" } else { t06_secret_hash(secret_raw.clone(), salt.clone()) }
-    let redirects = t00_str_list(args.clone(), "redirect_uris")
     let redirect_text = std.text.join(redirects.clone(), " ")
     let post_logout = t00_str_list(args.clone(), "post_logout_redirect_uris")
     let post_logout_text = std.text.join(post_logout, " ")
@@ -485,14 +520,12 @@ pub fn t06_dcr_register(o: artery.Durable, args_json: str) -> str needs { artery
         t00_value(app_id), artery.Value.Null, t00_textv(now.clone()), t00_textv(now.clone()), artery.Value.Null, artery.Value.Null,
         t00_textv(t06_sha(reg_token.clone())), t00_textv("[]"),
     ])?
-    let now_epoch = t00_i64_arg(args, "now_epoch", 0)
-    let redirect_json = t00_jarr({ let out: Vec<str> = []; for r in redirects { out.push(t00_jstr(r)) }; out })
     t00_ok([
         ("client_id", t00_jstr(client_id)), ("client_secret", t00_jstr(secret_raw)),
         ("registration_access_token", t00_jstr(reg_token)), ("client_name", t00_jstr(name)),
-        ("client_id_issued_at", t00_jnum(now_epoch)), ("client_secret_expires_at", t00_jnum(0)),
-        ("redirect_uris", redirect_json), ("grant_types", t00_jarr([t00_jstr("authorization_code"), t00_jstr("refresh_token")])),
-        ("token_endpoint_auth_method", t00_jstr(auth_method.clone())), ("scope", t00_jstr("tasks")),
+        ("redirect_uris", t06_str_arr_json(redirects)),
+        ("grant_types", t06_str_arr_json(mut_grant_types)),
+        ("token_endpoint_auth_method", t00_jstr(auth_method.clone())),
         ("application_id", t00_jnum(app_id)),
     ])
 }
@@ -501,21 +534,71 @@ pub fn t06_dcr_update(o: artery.Durable, args_json: str) -> str needs { artery.S
     let .Some(args) = t00_parse(args_json) else { return t06_error(400, "invalid_client_metadata", "Bad parameters.") }
     let client_id = t00_str_arg(args.clone(), "path_client_id", "")
     let reg_token = t00_str_arg(args.clone(), "registration_access_token", "")
-    let .Some(app) = t06_app(o, client_id.clone())? else { return t06_error(401, "invalid_token", "Unknown registration.") }
-    let tr = o.sql("SELECT id, application_id, scope, expires FROM oauth2_provider_accesstoken WHERE token = ? LIMIT 1", [t00_textv(reg_token.clone())])?
-    if tr.len() == 0 || tr[0].int("application_id") != app.int("id") || tr[0].text("scope") != "oauth2_provider:registration" {
-        return t06_error(401, "invalid_token", "Invalid registration access token.")
-    }
-    let grant_types = t00_str_list(args.clone(), "grant_types")
-    for g in grant_types { if g == "urn:ietf:params:oauth:grant-type:device_code" { return t06_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") } }
-    let name = t00_str_arg(args.clone(), "client_name", app.text("name"))
-    let redirects = t00_str_list(args.clone(), "redirect_uris")
-    let mut_redirects = app.text("redirect_uris")
-    if t00_has_arg(args.clone(), "redirect_uris") { mut_redirects = std.text.join(redirects, " ") }
     let now = t00_str_arg(args.clone(), "now", "")
-    let _ = o.exec("UPDATE oauth2_provider_application SET name = ?, redirect_uris = ?, updated = ? WHERE id = ?", [t00_textv(name.clone()), t00_textv(mut_redirects), t00_textv(now), t00_value(app.int("id"))])?
+    if reg_token.len() == 0 { return t06_error(401, "invalid_token", "Registration access token required") }
+    let tr = o.sql("SELECT id, application_id, scope, expires, token FROM oauth2_provider_accesstoken WHERE token_checksum = ? OR token = ? LIMIT 1", [t00_textv(t06_sha(reg_token.clone())), t00_textv(reg_token.clone())])?
+    if tr.len() == 0 { return t06_error(401, "invalid_token", "Invalid registration access token") }
+    if tr[0].text("scope") != "oauth2_provider:registration" || t06_epoch(o, tr[0].text("expires"))? <= t06_epoch(o, now.clone())? {
+        return t06_error(401, "invalid_token", "Registration access token is expired or invalid")
+    }
+    let appopt = t06_app(o, client_id.clone())?
+    let .Some(app) = appopt else { return t06_error(401, "invalid_token", "Token does not match client_id") }
+    if tr[0].int("application_id") != app.int("id") { return t06_error(401, "invalid_token", "Token does not match client_id") }
+    if app.text("registration_source") != "dcr" { return t06_error(401, "invalid_token", "Token was not issued by the registration endpoint") }
+    let read_only = t00_value_bool(t00_at(args.clone(), "read_only")) ?? false
+    let mut_grant_types: Vec<str> = if read_only {
+        if app.text("authorization_grant_type") == "authorization-code" { t06_two_vec("authorization_code", "refresh_token") } else { t06_one_vec(app.text("authorization_grant_type")) }
+    } else {
+        let gt = if t00_has_arg(args.clone(), "grant_types") { t00_str_list(args.clone(), "grant_types") } else { t06_one_vec("authorization_code") }
+        if gt.len() == 0 { t06_one_vec("authorization_code") } else { gt }
+    }
+    if !read_only {
+        for g in mut_grant_types.clone() { if g == "urn:ietf:params:oauth:grant-type:device_code" { return t06_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") } }
+    }
+    let mut_auth_method = if !read_only {
+        t00_str_arg(args.clone(), "token_endpoint_auth_method", "client_secret_basic")
+    } else {
+        if app.text("client_type") == "public" { "none".clone() } else { "client_secret_basic".clone() }
+    }
+    if !read_only {
+        if t06_dcr_bad_auth_method(mut_auth_method.clone()) {
+            return t06_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${mut_auth_method}'. Supported values: none, client_secret_basic, client_secret_post")
+        }
+    }
+    let mut_redirects = if read_only {
+        app.text("redirect_uris")
+    } else {
+        let rr = if t00_has_arg(args.clone(), "redirect_uris") { t00_str_list(args.clone(), "redirect_uris") } else { [] }
+        std.text.join(rr, " ")
+    }
+    if t06_has_str(mut_grant_types.clone(), "authorization_code") && mut_redirects.len() == 0 {
+        return t06_error(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'")
+    }
+    let name = if read_only { app.text("name") } else { t00_str_arg(args.clone(), "client_name", "") }
+    let mut_new_token = reg_token.clone()
+    if !read_only {
+        let mut_has_authcode = t06_has_str(mut_grant_types.clone(), "authorization_code")
+        let mut_grant_dot = if mut_has_authcode { "authorization-code".clone() } else { mut_grant_types[0].clone() }
+        let _ = o.exec("UPDATE oauth2_provider_application SET name = ?, redirect_uris = ?, authorization_grant_type = ?, client_type = ?, updated = ? WHERE id = ?", [
+            t00_textv(name.clone()), t00_textv(mut_redirects.clone()), t00_textv(mut_grant_dot), t00_textv(if mut_auth_method == "none" { "public" } else { "confidential" }), t00_textv(now.clone()), t00_value(app.int("id")),
+        ])?
+        mut_new_token = t06_rand_hex(o, 32)?
+        let _ = o.exec("DELETE FROM oauth2_provider_accesstoken WHERE application_id = ? AND scope = 'oauth2_provider:registration'", [t00_value(app.int("id"))])?
+        let _ = o.exec("INSERT INTO oauth2_provider_accesstoken (token, expires, scope, application_id, user_id, created, updated, source_refresh_token_id, id_token_id, token_checksum, resource) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
+            t00_textv(mut_new_token.clone()), t00_textv("9999-12-31T23:59:59Z"), t00_textv("oauth2_provider:registration"),
+            t00_value(app.int("id")), artery.Value.Null, t00_textv(now.clone()), t00_textv(now.clone()), artery.Value.Null, artery.Value.Null,
+            t00_textv(t06_sha(mut_new_token.clone())), t00_textv("[]"),
+        ])?
+    }
+    let mut_redirect_list: Vec<str> = []
+    for r in mut_redirects.split(" ") { let x = vsuite.trim(r); if x.len() > 0 { mut_redirect_list.push(x) } }
+    if mut_auth_method == "client_secret_post" { mut_auth_method = "client_secret_basic".clone() }
     t00_ok([
         ("client_id", t00_jstr(client_id)), ("client_name", t00_jstr(name)),
-        ("registration_access_token", t00_jstr(reg_token)), ("scope", t00_jstr("tasks")),
+        ("redirect_uris", t06_str_arr_json(mut_redirect_list)),
+        ("grant_types", t06_str_arr_json(mut_grant_types)),
+        ("token_endpoint_auth_method", t00_jstr(mut_auth_method)),
+        ("registration_access_token", t00_jstr(mut_new_token)),
+        ("delete", if t00_value_bool(t00_at(args.clone(), "delete_application")) ?? false { "true" } else { "false" }),
     ])
 }

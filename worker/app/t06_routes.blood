@@ -124,64 +124,83 @@ fn t06_csrf_for_get(req: artery.Request, origin: str, mut res: artery.Response) 
     tok
 }
 
+fn t06_empty_405(allow: str) -> artery.Response {
+    let r = artery.Response.text(405, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r.headers.set("allow", allow)
+    r
+}
+
+fn t06_dcr_result(out: str, origin: str, include_secret: bool, status: u16) -> artery.Response {
+    let v = t06_parse(out.clone())
+    if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
+        let st_i = t00_i64_arg(v.clone(), "status", 400)
+        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+        let err = t00_str_arg(v.clone(), "error", "invalid_request")
+        let desc = t00_str_arg(v.clone(), "error_description", "")
+        let res = t06_result_error(st_i, err.clone(), desc.clone(), false)
+        if st == 401 && err == "invalid_token" {
+            res.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"${desc}\"")
+        }
+        return res
+    }
+    let cid = t00_str_arg(v.clone(), "client_id", "")
+    let reg = t00_str_arg(v.clone(), "registration_access_token", "")
+    let name = t00_str_arg(v.clone(), "client_name", "")
+    let auth_method = t00_str_arg(v.clone(), "token_endpoint_auth_method", "client_secret_basic")
+    let secret = t00_str_arg(v.clone(), "client_secret", "")
+    let resp_pairs: Vec<(str, str)> = [
+        ("client_id", t00_jstr(cid.clone())),
+        ("redirect_uris", t02_json_encode_value(t00_at(v.clone(), "redirect_uris"), false)),
+        ("grant_types", t02_json_encode_value(t00_at(v.clone(), "grant_types"), false)),
+        ("token_endpoint_auth_method", t00_jstr(auth_method)),
+        ("registration_access_token", t00_jstr(reg)),
+        ("registration_client_uri", t00_jstr("${origin}/o/register/${cid}/")),
+    ]
+    if name.len() > 0 { resp_pairs.push(("client_name", t00_jstr(name))) }
+    if include_secret && secret.len() > 0 { resp_pairs.push(("client_secret", t00_jstr(secret))) }
+    t06_resp_json(status, t00_jobj(resp_pairs), false)
+}
+
 fn t06_dcr_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.RequestData } fails { artery.BindingError } {
     if path == "/o/register/" || path == "/o/register" {
-        if method != "POST" {
-            let r = t06_resp_json(405, t00_jobj([("error", t00_jstr("invalid_request")), ("error_description", t00_jstr("Method not allowed."))]), false)
-            r.headers.set("allow", "POST")
-            return .Some(r)
-        }
+        if method != "POST" { return .Some(t06_empty_405("POST, OPTIONS")) }
         let .Some(body) = t00_parse(req.text()) else { return .Some(t06_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
-        let .Object { keys, values } = body.clone() else { return .Some(t06_result_error(400, "invalid_client_metadata", "The request body must be a JSON object.", false)) }
+        let .Object { keys, values } = body.clone() else { return .Some(t06_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
         let pairs: Vec<(str, str)> = []
         for i in 0..keys.len() { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
         pairs.push(("now", t00_jstr(t04_now_iso(req.clone()))))
-        pairs.push(("now_epoch", t00_jnum(t04_now_i64(req.clone()))))
         let out = Data.t06_dcr_register(Data.named("vTodo"), t00_jobj(pairs))?
-        let v = t06_parse(out.clone())
-        if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) { return .Some(t06_oauth_result(out, true)) }
-        let cid = t00_str_arg(v.clone(), "client_id", "")
-        let secret = t00_str_arg(v.clone(), "client_secret", "")
-        let reg = t00_str_arg(v.clone(), "registration_access_token", "")
-        let name = t00_str_arg(v.clone(), "client_name", "")
-        let issued = t00_i64_arg(v.clone(), "client_id_issued_at", 0)
-        let auth_method = t00_str_arg(v.clone(), "token_endpoint_auth_method", "client_secret_basic")
-        let redirects = t02_json_encode_value(t00_at(v.clone(), "redirect_uris"), false)
-        let resp_pairs: Vec<(str, str)> = [
-            ("client_id", t00_jstr(cid.clone())),
-            ("client_id_issued_at", t00_jnum(issued)),
-            ("client_secret_expires_at", t00_jnum(0)),
-            ("registration_access_token", t00_jstr(reg)),
-            ("registration_client_uri", t00_jstr("${origin}/o/register/${cid}/")),
-            ("client_name", t00_jstr(name)),
-            ("redirect_uris", redirects),
-            ("grant_types", t00_jarr([t00_jstr("authorization_code"), t00_jstr("refresh_token")])),
-            ("response_types", t00_jarr([t00_jstr("code")])),
-            ("token_endpoint_auth_method", t00_jstr(auth_method)),
-            ("scope", t00_jstr("tasks")),
-        ]
-        if secret.len() > 0 { resp_pairs.push(("client_secret", t00_jstr(secret))) }
-        return .Some(t06_resp_json(201, t00_jobj(resp_pairs), false))
+        return .Some(t06_dcr_result(out, origin.clone(), true, 201))
     }
     if path.starts_with("/o/register/") {
         let rest = path["/o/register/".len()..path.len()].clone()
         let cid = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
-        if method == "PUT" {
-            let reg = t04_bearer_token(req.clone())
-            let .Some(body) = t00_parse(req.text()) else { return .Some(t06_result_error(400, "invalid_client_metadata", "The request body must be JSON.", false)) }
-            let .Object { keys, values } = body.clone() else { return .Some(t06_result_error(400, "invalid_client_metadata", "The request body must be an object.", false)) }
-            let pairs: Vec<(str, str)> = [
-                ("path_client_id", t00_jstr(cid)), ("registration_access_token", t00_jstr(reg)),
-                ("now", t00_jstr(t04_now_iso(req.clone()))),
-            ]
-            let all: Vec<(str, str)> = []
-            for p in pairs { all.push(p.clone()) }
-            for i in 0..keys.len() { all.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
-            let out = Data.t06_dcr_update(Data.named("vTodo"), t00_jobj(all))?
-            return .Some(t06_oauth_result(out, false))
+        let reg = t04_bearer_token(req.clone())
+        let now = t04_now_iso(req.clone())
+        if method == "GET" {
+            let args = t00_jobj([("path_client_id", t00_jstr(cid)), ("registration_access_token", t00_jstr(reg)), ("now", t00_jstr(now)), ("read_only", "true")]);
+            let out = Data.t06_dcr_update(Data.named("vTodo"), args)?;
+            return .Some(t06_dcr_result(out, origin.clone(), false, 200));
         }
-        if method == "GET" { return .Some(t06_result_error(401, "invalid_token", "Registration access is required.", false)) }
-        return .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false))
+        if method == "PUT" {
+            // DOT authenticates the registration token before parsing the body.
+            let pre = t00_jobj([("path_client_id", t00_jstr(cid.clone())), ("registration_access_token", t00_jstr(reg.clone())), ("now", t00_jstr(now.clone())), ("read_only", "true")]);
+            let preout = Data.t06_dcr_update(Data.named("vTodo"), pre)?;
+            let pv = t06_parse(preout.clone());
+            if !(t00_value_bool(t00_at(pv, "ok")) ?? false) { return .Some(t06_dcr_result(preout, origin.clone(), false, 200)) }
+            let .Some(body) = t00_parse(req.text()) else { return .Some(t06_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
+            let .Object { keys, values } = body.clone() else { return .Some(t06_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
+            let all: Vec<(str, str)> = [
+                ("path_client_id", t00_jstr(cid)), ("registration_access_token", t00_jstr(reg)), ("now", t00_jstr(now)),
+            ]
+            let pairs: Vec<(str, str)> = []
+            for p in all { pairs.push(p.clone()) }
+            for i in 0..keys.len() { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
+            let out = Data.t06_dcr_update(Data.named("vTodo"), t00_jobj(pairs))?;
+            return .Some(t06_dcr_result(out, origin.clone(), false, 200));
+        }
+        return .Some(t06_empty_405("GET, PUT, DELETE, HEAD, OPTIONS"));
     }
     .None
 }
