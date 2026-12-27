@@ -126,6 +126,8 @@ try {
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (1,'owner','2026-01-01T00:00:00Z',1,14)",
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (2,'owner','2026-01-01T00:00:00Z',1,15)",
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (3,'member','2026-01-01T00:00:00Z',2,15)",
+    "INSERT OR REPLACE INTO boards_board (id,name,created_at,workspace_id,user_id) VALUES (14,'Personal Board','2026-01-01T00:00:00Z',14,1)",
+    "INSERT OR REPLACE INTO boards_board (id,name,created_at,workspace_id,user_id) VALUES (15,'Shared Board','2026-01-01T00:00:00Z',15,1)",
     "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (1,'To Do','todo',0,'',0,14,1)",
     "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (2,'To Do','todo',0,'',0,15,1)",
     "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok1','2026-01-01T00:00:00Z',1)",
@@ -417,7 +419,7 @@ try {
   ok(second.status === 200 && (second.json.jobs?.[0]?.skipped === true || second.json.jobs?.[0]?.busy === true), "claim lease still held 61s later", second.text);
   const first = await firstRun;
   state.delayMs = 0;
-  ok(first.status === 200 && !first.json.jobs?.[0]?.skipped && first.json.jobs?.[0]?.detail?.synced === 1, "first run wins and syncs", first.text);
+  ok(first.status === 200 && !first.json.jobs?.[0]?.skipped && first.json.jobs?.[0]?.detail?.connections === 2 && first.json.jobs[0].detail.synced === 2, "first run wins and syncs both connections that are left", first.text);
   ok(callsTo("/oauth/token").length >= 1 && callsTo("/oauth/token").length <= 2, "overlap did not double-run Google calls", state.calls.map((c) => c.method + " " + c.url));
 
   // ---- SSE: auth, rights, reconnect replay, eviction-safe heartbeat ----
