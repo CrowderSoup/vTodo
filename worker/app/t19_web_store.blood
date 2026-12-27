@@ -191,57 +191,32 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     let u = urows[0].clone()
     if u.int("is_active") == 0 { return t00_jobj([("ok", "false"), ("auth", "false")]) }
     let is_agent = u.text("kind") == "agent"
-    let account = if is_agent { if u.is_null("parent_id") { 0 } else { u.int("parent_id") } } else { uid }
 
     // Memberships: an agent acts in its parent's workspaces, at most as member.
-    let mrows = o.sql("SELECT w.id AS ws_id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.id", [t00_value(account)])?
+    // The rules themselves live only in t10_spaces / t10_resolve_active.
+    let shared_spaces = t10_spaces(o, uid)?
     let spaces: Vec<T19Space> = []
-    for r in mrows {
-        let role0 = r.text("role")
-        let role = if is_agent && role0 == "owner" { "member".clone() } else { role0 }
-        spaces.push(T19Space { ws_id: r.int("ws_id"), name: r.text("name"), kind: r.text("kind"), role: role, can_write: t19_role_can_write(role.clone()) })
+    for i in 0..shared_spaces.len() {
+        let s = shared_spaces[i].clone()
+        spaces.push(T19Space { ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write })
     }
     let sorted_spaces = t19_sort_spaces(spaces)
+    if sorted_spaces.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
 
     let mut_sess = sess_raw.clone()
-    let mut_active: i64 = 0
-    let mut_role = ""
-    // explicit X-Workspace-Id
-    if ws_header.len() > 0 {
-        let ok_num = ws_header.len() > 0
-        for i in 0..ws_header.len() { let c = ws_header.byte(i); if c < 48 || c > 57 { return t00_jobj([("ok", "false"), ("status", "404")]) } }
-        let _ = ok_num
-        let wanted: i64 = try { std.num.parse_i64(ws_header.clone())? } catch { _ => 0 }
-        let mut_found = false
-        for s in sorted_spaces.clone() { if s.ws_id == wanted { mut_active = s.ws_id; mut_role = s.role.clone(); mut_found = true } }
-        if !mut_found { return t00_jobj([("ok", "false"), ("status", "404")]) }
-    } else {
-        let stored_raw = t00_str_arg(sess_doc.clone(), "active_workspace_id", "")
-        let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
-        let mut_found = false
-        if stored > 0 {
-            for s in sorted_spaces.clone() {
-                if s.ws_id == stored { mut_active = s.ws_id; mut_role = s.role.clone(); mut_found = true }
-            }
-        }
-        if !mut_found {
-            // personal workspace of the account
-            let prows = o.sql("SELECT id FROM workspaces_workspace WHERE owner_id = ? AND kind = 'personal' LIMIT 1", [t00_value(account)])?
-            if prows.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
-            let pid = prows[0].int("id")
-            let mut_pfound = false
-            for s in sorted_spaces.clone() { if s.ws_id == pid { mut_active = pid; mut_role = s.role.clone(); mut_pfound = true } }
-            if !mut_pfound { return t00_jobj([("ok", "false"), ("status", "404")]) }
-            mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(mut_active))
-        }
+    let stored_raw = t00_str_arg(sess_doc.clone(), "active_workspace_id", "")
+    let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
+    let active = t10_resolve_active(o, uid, ws_header.clone(), stored)?
+    if !active.found || active.ws_id <= 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
+    let mut_active = active.ws_id
+    let mut_role = active.role.clone()
+    let mut_can_write = active.can_write
+    let mut_can_admin = active.can_admin
+    let active_ws_name = active.name.clone()
+    let active_kind = active.kind.clone()
+    if active.changed && ws_header.len() == 0 {
+        mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(mut_active))
     }
-    let active_space = sorted_spaces[0].clone()
-    let mut_active_space = active_space
-    for s in sorted_spaces.clone() { if s.ws_id == mut_active { mut_active_space = s.clone() } }
-    let mut_can_write = mut_active_space.can_write
-    let mut_can_admin = mut_role == "owner"
-    if is_agent { mut_can_admin = false }
-    let active_ws_name = mut_active_space.name.clone()
 
     let brows = o.sql("SELECT id, name FROM boards_board WHERE workspace_id = ? LIMIT 1", [t00_value(mut_active)])?
     if brows.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
@@ -467,7 +442,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     ])
     let active_ws_json = t00_jobj([
         ("id", t00_jnum(mut_active)), ("name", t00_jstr(active_ws_name)),
-        ("kind", t00_jstr(mut_active_space.kind.clone())),
+        ("kind", t00_jstr(active_kind.clone())),
     ])
     let shell = t00_jobj([
         ("project_nav", t00_jarr(nav_parts)),

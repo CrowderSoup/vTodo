@@ -6,7 +6,7 @@ fn t15_user_name(row: artery.Row) -> str {
     if d.len() > 0 { d } else { row.text("username") }
 }
 
-fn t15_role_read(role: str) -> bool { role == "owner" || role == "member" || role == "viewer" }
+fn t15_role_read(role: str) -> bool { t10_can_read(role) }
 
 fn t15_assignable_rows(o: artery.Durable, ws: i64) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, u.parent_id AS parent_id FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
@@ -24,12 +24,9 @@ fn t15_assignee_json(r: artery.Row) -> str {
 pub fn t15_workspaces(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let user = t00_i64_arg(args, "user_id", 0)
-    let urows = o.sql("SELECT id, kind, parent_id FROM users_user WHERE id = ?", [t00_value(user)])?
+    let urows = o.sql("SELECT id FROM users_user WHERE id = ?", [t00_value(user)])?
     if urows.len() == 0 { return t00_err("no_user") }
-    let is_agent = urows[0].text("kind") == "agent"
-    let account = if is_agent { urows[0].int("parent_id") } else { user }
-    let rows = o.sql("SELECT w.id AS id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ?", [t00_value(account)])?
-    // sort by (kind, name, id) like Python sorted
+    let rows = t10_spaces(o, user)?
     let order: Vec<u64> = []
     for i in 0..rows.len() { order.push(i) }
     let sorted: Vec<u64> = []
@@ -40,15 +37,10 @@ pub fn t15_workspaces(o: artery.Durable, args_json: str) -> str needs { artery.S
             let mut_used = false
             for s in sorted.clone() { if s == idx { mut_used = true } }
             if mut_used { continue }
-            if !mut_found {
-                mut_best = idx; mut_found = true
-            } else {
-                let a = rows[idx].clone()
-                let b = rows[mut_best].clone()
-                let ak = a.text("kind"); let bk = b.text("kind")
-                let an = a.text("name"); let bn = b.text("name")
-                let aid = a.int("id"); let bid = b.int("id")
-                let less = if ak != bk { ak < bk } else if an != bn { an < bn } else { aid < bid }
+            if !mut_found { mut_best = idx; mut_found = true }
+            else {
+                let a = rows[idx].clone(); let b = rows[mut_best].clone()
+                let less = if a.kind != b.kind { a.kind < b.kind } else if a.name != b.name { a.name < b.name } else { a.ws_id < b.ws_id }
                 if less { mut_best = idx }
             }
         }
@@ -57,14 +49,10 @@ pub fn t15_workspaces(o: artery.Durable, args_json: str) -> str needs { artery.S
     let items: Vec<str> = []
     for idx in sorted {
         let r = rows[idx].clone()
-        let mut_role = r.text("role")
-        if is_agent && mut_role == "owner" { mut_role = "member".clone() }
-        let can_write = mut_role == "owner" || mut_role == "member"
-        let can_admin = mut_role == "owner"
         items.push(t00_jobj([
-            ("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))),
-            ("kind", t00_jstr(r.text("kind"))), ("role", t00_jstr(mut_role)),
-            ("can_write", t00_jbool(can_write)), ("can_admin", t00_jbool(can_admin)),
+            ("id", t00_jnum(r.ws_id)), ("name", t00_jstr(r.name.clone())),
+            ("kind", t00_jstr(r.kind.clone())), ("role", t00_jstr(r.role.clone())),
+            ("can_write", t00_jbool(r.can_write)), ("can_admin", t00_jbool(r.can_admin)),
         ]))
     }
     t00_jarr(items)
