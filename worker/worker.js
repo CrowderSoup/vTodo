@@ -173,10 +173,29 @@ function cleanHeaders(response) {
 	}
 	return { out, tasks };
 }
+async function closedGate(url, env, ctx) {
+	const gu = new URL(url.href);
+	gu.pathname = "/__vtodo_gate";
+	gu.search = "";
+	try {
+		return await app.fetch(new Request(gu.href, { method: "GET" }), env, ctx);
+	} catch {
+		return null;
+	}
+}
+const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state)$/;
 export default {
 	async fetch(request, env, ctx) {
 		envSingleton = env;
 		const url = new URL(request.url);
+		const gated = !(url.pathname === "/up" || url.pathname === "/up/") && !LOADER_CONTROL.test(url.pathname);
+		if (gated) {
+			const gr = await closedGate(url, env, ctx);
+			if (gr && gr.status === 503) {
+				const { out } = cleanHeaders(gr);
+				return finishResponse(request, gr, out, env.LOADER_TESTING === "1");
+			}
+		}
 		if (url.pathname.startsWith("/static/")) {
 			const found = serveStatic(request, url, env);
 			if (found) return finishResponse(request, found, new Headers(found.headers), env.LOADER_TESTING === "1");

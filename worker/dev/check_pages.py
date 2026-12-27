@@ -555,6 +555,12 @@ def main():
         if r.returncode:
             raise RuntimeError(f"load failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
         log(r.stdout.strip())
+        log("opening Worker ...")
+        co = http.client.HTTPConnection("127.0.0.1", servers.worker_port, timeout=60)
+        co.request("POST", "/_load/open", body="{}", headers={"content-type": "application/json", "x-loader-token": "test-loader-secret"})
+        ro = co.getresponse(); rbody = ro.read(); co.close()
+        if ro.status != 200:
+            raise RuntimeError(f"open failed {ro.status}: {rbody[:500]!r}")
         # Worker session rows (keyed by sha256(token), 64 chars, don't fit Postgres varchar(40)).
         stmts = []
         for ws in meta["worker_sessions"]:

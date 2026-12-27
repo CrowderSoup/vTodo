@@ -169,6 +169,7 @@ async function startWorker(port) {
 				env: {
 					LOADER_TOKEN: { type: "text", value: "test-loader-secret" },
 					LOADER_TESTING: { type: "text", value: "1" },
+					TEST_MODE: { type: "text", value: "1" },
 					SECRET_KEY: { type: "text", value: baseEnv.SECRET_KEY },
 					ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
 					VTODO_PUBLIC_URL: { type: "text", value: "https://todo.crowder.cloud" },
@@ -4259,6 +4260,15 @@ async function main() {
 		"--batch", "20", "--verify",
 	], { cwd: repo, env, encoding: "utf8" });
 
+	// Open the loaded app (closed until explicit open).
+	{
+		const res = await fetch(`http://127.0.0.1:${workerPort}/_load/open`, {
+			method: "POST",
+			headers: { "x-loader-token": "test-loader-secret", "content-type": "application/json" },
+			body: "{}",
+		});
+		if (!res.ok) throw new Error(`opening Worker after load failed: ${res.status} ${await res.text()}`);
+	}
 	// The Worker stores its own session rows keyed by sha256(token). Django's
 	// Postgres session_key is varchar(40), so these extra rows exist only in the
 	// Worker's SQLite object (added through the protected test migration route).

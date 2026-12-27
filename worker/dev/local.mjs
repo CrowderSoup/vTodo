@@ -23,7 +23,8 @@ export function manifest() {
 	};
 }
 
-export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false } = {}) {
+export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false, autoOpen = true } = {}) {
+	const envMap = { TEST_MODE: "1", ...env };
 	const mf = new Miniflare({
 		...(https ? { https: true } : {}),
 		...(persist ? { resourcePersistencePath: persist } : {}),
@@ -32,16 +33,25 @@ export async function start({ persist, loader = "test-loader-secret", omitLoader
 				name: "vtodo-blood",
 				compatibilityDate,
 				manifest: manifest(),
-				env: { ...(omitLoader ? {} : { LOADER_TOKEN: { type: "text", value: loader } }), LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, { type: "text", value: v }])) },
+				env: { ...(omitLoader ? {} : { LOADER_TOKEN: { type: "text", value: loader } }), LOADER_TESTING: { type: "text", value: testing }, ...Object.fromEntries(Object.entries(envMap).map(([k, v]) => [k, { type: "text", value: v }])) },
 				exports: { Data: { type: "durable-object", storage: "sqlite" } },
 			},
 		}],
 	});
+	if (autoOpen && loader && !omitLoader) {
+		const r = await mf.dispatchFetch("http://localhost/_load/open", {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-loader-token": loader },
+			body: JSON.stringify({ test_open: true }),
+		});
+		if (r.status !== 200 && r.status !== 409) throw new Error("test setup open failed: " + r.status + " " + (await r.text()));
+	}
 	async function call(method, url, body, headers = {}) {
 		const h = { ...headers };
 		if (loader && !("x-loader-token" in h)) h["x-loader-token"] = loader;
 		if (body !== undefined) h["content-type"] = "application/json";
 		const res = await mf.dispatchFetch("http://localhost/" + url.replace(/^\//, ""), {
+			redirect: "manual",
 			method,
 			headers: h,
 			body: body === undefined ? undefined : JSON.stringify(body),

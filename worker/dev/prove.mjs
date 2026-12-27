@@ -103,7 +103,7 @@ async function runT01() {
 	const persist = path.join(work, "object");
 	const runId = "proof-run-1";
 
-	let ctx = await start({ persist });
+	let ctx = await start({ persist, autoOpen: false });
 	try {
 		ok((await ctx.call("GET", "up")).text === "OK", "/up");
 		const schema = (await ctx.call("GET", "_load/schema")).json;
@@ -131,7 +131,7 @@ async function runT01() {
 		// stop halfway: dispose the Miniflare up to reload the persisted object on next start
 	} finally { await ctx.mf.dispose(); }
 
-	ctx = await start({ persist });
+	ctx = await start({ persist, autoOpen: false });
 	try {
 		const st = JSON.parse((await ctx.call("GET", `_load/status?run=${runId}`)).text);
 		ok(st.matches === true && st.finished === false, "status after restart shows half-loaded run");
@@ -161,6 +161,9 @@ async function runT01() {
 			ok(out.ok === true && out.expected === t.count && out.actual === t.count, `verify ${t.name}: ${JSON.stringify(out)}`);
 			if (t.count > 100) ok(out.pages > 1, `verify ${t.name} used bounded pages (${out.pages})`);
 		}
+		// open once after loading; test/helper operations are refused while closed
+		const opened = await ctx.call("POST", "_load/open", {});
+		ok(opened.status === 200 && opened.json.ok === true, `open after load ${opened.status} ${opened.text.slice(0, 200)}`);
 		// ids after loading go above old max (big id with gaps)
 		const oldMax = 9007199254740995;
 		const next = (await ctx.call("POST", "_load/test/next", { email: "after-load@example.com", joined_at: "2026-01-01T00:00:00.000000Z", request_id: "req-next-1" })).json;
@@ -479,7 +482,7 @@ async function runDomain() {
 
 async function runFix1() {
 	// An error answer from an atomic write must not keep earlier inserts.
-	const ctx = await start();
+	const ctx = await start({ autoOpen: false });
 	try {
 		const now = "2026-01-01T00:00:00.000000Z";
 		const begin = await ctx.call("POST", "_load/begin", { run: "fix1", manifest_hash: "h" });
@@ -532,7 +535,7 @@ async function runFix4() {
 	const sql = fs.readFileSync(path.join(root, "migrations", "0001_t01_init.sql"), "utf8");
 	const schemaTables = [...sql.matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]);
 	ok(schemaTables.length === 45, "fix4 parsed 45 schema tables");
-	const ctx = await start();
+	const ctx = await start({ autoOpen: false });
 	const domCall = async (url, body) => (await ctx.call("POST", url, body)).json;
 	try {
 		await domCall("_load/begin", { run: "fix4", manifest_hash: "h" });

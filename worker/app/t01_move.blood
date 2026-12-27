@@ -1,0 +1,101 @@
+/// Move/load state: closed until explicitly opened, close for rollback, reopen.
+/// State lives in the object's key-value storage so the 45-table schema stays unchanged.
+namespace vtodo
+
+fn t01_move_ever(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    (o.get("move:ever_opened")? ?? "") == "1"
+}
+
+fn t01_move_open_flag(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    (o.get("move:open")? ?? "") == "1"
+}
+
+pub fn t01_load_active(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let _ = args_json
+    let run = o.get("load:run")? ?? ""
+    let finished = o.get("load:finished")? ?? ""
+    t00_jobj([("active", t00_jbool(run.len() > 0 && finished != "1"))])
+}
+
+pub fn t01_move_gate(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let _ = args_json
+    if t01_move_ever(o)? {
+        if t01_move_open_flag(o)? { return t00_jobj([("open", "true")]) }
+        return t00_jobj([("open", "false"), ("status", t00_jnum(503)), ("error", t00_jstr("closed"))])
+    }
+    t00_jobj([("open", "false"), ("status", t00_jnum(503)), ("error", t00_jstr("loading; try again"))])
+}
+
+pub fn t01_move_status(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let _ = args_json
+    let ever = t01_move_ever(o)?
+    let open = t01_move_open_flag(o)?
+    let loaded = (o.get("load:finished")? ?? "") == "1"
+    let closed_at = o.get("move:closed_at")? ?? ""
+    let opened_at = o.get("move:opened_at")? ?? ""
+    let snapshot = o.get("move:snapshot")? ?? ""
+    let sockets = artery.Sockets.sockets(o)?
+    t00_jobj([
+        ("ok", "true"),
+        ("load_finalized", t00_jbool(ever)),
+        ("ever_opened", t00_jbool(ever)),
+        ("closed", t00_jbool(ever && !open)),
+        ("open", t00_jbool(ever && open)),
+        ("loaded", t00_jbool(loaded)),
+        ("closed_at", if closed_at.len() > 0 { t00_jstr(closed_at) } else { t00_jnull() }),
+        ("opened_at", if opened_at.len() > 0 { t00_jstr(opened_at) } else { t00_jnull() }),
+        ("snapshot_id", t00_jstr(snapshot)),
+        ("sockets", t00_jnum(sockets.len().to_i64())),
+    ])
+}
+
+pub fn t01_move_open(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Vars } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
+    if t01_move_ever(o)? {
+        return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("already open"))])
+    }
+    let finished = (o.get("load:finished")? ?? "") == "1"
+    let test_flag = t00_value_bool(t00_at(args.clone(), "test")) ?? false
+    let testing = (artery.Vars.get("TEST_MODE") ?? "") == "1"
+    if !finished && !(test_flag && testing) {
+        return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("load is not finished"))])
+    }
+    let now = t00_str_arg(args.clone(), "now", "")
+    let snapshot = o.get("load:run")? ?? ""
+    o.put("move:ever_opened", "1".clone())?
+    o.put("move:open", "1".clone())?
+    o.put("move:closed_at", "".clone())?
+    o.put("move:opened_at", now.clone())?
+    o.put("move:snapshot", snapshot.clone())?
+    t00_jobj([("ok", "true"), ("opened_at", t00_jstr(now)), ("snapshot_id", t00_jstr(snapshot))])
+}
+
+pub fn t01_move_close(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
+    let ever = t01_move_ever(o)?
+    if !ever {
+        return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("not open"))])
+    }
+    if !t01_move_open_flag(o)? {
+        let prev = o.get("move:closed_at")? ?? ""
+        return t00_jobj([("ok", "true"), ("closed", "true"), ("already", "true"), ("closed_at", if prev.len() > 0 { t00_jstr(prev) } else { t00_jnull() }), ("sockets_closed", t00_jnum(0))])
+    }
+    let now = t00_str_arg(args, "now", "")
+    o.put("move:open", "0".clone())?
+    o.put("move:closed_at", now.clone())?
+    let socks = artery.Sockets.sockets(o)?
+    let n = socks.len().to_i64()
+    for s in socks { let _ = artery.Sockets.close(o, s, 1001, "service closed")? }
+    t00_jobj([("ok", "true"), ("closed", "true"), ("already", "false"), ("closed_at", t00_jstr(now)), ("sockets_closed", t00_jnum(n))])
+}
+
+pub fn t01_move_reopen(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
+    let ever = t01_move_ever(o)?
+    if !ever { return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("not open"))]) }
+    if t01_move_open_flag(o)? { return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("already open"))]) }
+    let now = t00_str_arg(args, "now", "")
+    o.put("move:open", "1".clone())?
+    o.put("move:closed_at", "".clone())?
+    t00_jobj([("ok", "true"), ("reopened", "true"), ("reopened_at", t00_jstr(now))])
+}
