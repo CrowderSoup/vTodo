@@ -42,7 +42,7 @@ const allowedExempt = (name) =>
   name.startsWith("t01_load_") ||
   name === "t23_export_restore" ||
   name.startsWith("t01_move_") ||
-  ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump"].includes(name);
+  ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
 for (const op of serviceOps) {
   const inExempt = GATE_EXEMPT.has(op.name), inInternal = GATE_INTERNAL.has(op.name), inGated = GATE_GATED.has(op.name);
   ok([inExempt, inInternal, inGated].filter(Boolean).length === 1, `operation ${op.name} is in exactly one of gated/exempt/internal`);
@@ -56,7 +56,7 @@ for (const op of serviceOps) {
 for (const name of GATE_GATED) ok(serviceOps.some((o) => o.name === name), `generated gated op ${name} still exists in service`);
 for (const name of arms) ok(GATE_GATED.has(name), `dispatch arm ${name} is a gated service op`);
 ok(GATE_EXEMPT.size + GATE_INTERNAL.size + GATE_GATED.size === serviceOps.length, "complete operation partition");
-ok(GATE_EXEMPT.size === 17 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
+ok(GATE_EXEMPT.size === 18 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
 // No per-method gate copies: only the two wrapper entry points name the reason helper in the object layer.
 const objectGateCalls = (objSrc.match(/t01_obj_gate_reason\(/g) ?? []).length;
 ok(objectGateCalls === 2, `gate reason helper used once per wrapper entry, not per method (${objectGateCalls})`);

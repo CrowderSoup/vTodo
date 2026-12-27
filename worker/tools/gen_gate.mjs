@@ -22,6 +22,8 @@ export const EXEMPT = [
   "t01_move_gate", "t01_move_status", "t01_move_open", "t01_move_close", "t01_move_reopen",
   // dump / verify / schema
   "t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump",
+  // test-only load/verify harness helper
+  "t01_test_fk_off",
 ];
 // The two internal wrapper entry points are not application operations.
 const INTERNAL = ["t01_obj_call", "t01_obj_call_wait"];

@@ -69,7 +69,7 @@ try {
 	}
 	// Mutations at old host never host-redirect.
 	const post = await request(mf, `${OLD}/waitlist/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "email=x%40example.com" });
-	eq(post.res.status, 404, "old POST waitlist answers locally");
+	eq(post.res.status, 403, "old POST waitlist answers locally (CSRF refused, no host redirect)");
 	// Removed legacy routes are 404 at both hosts; old main /mcp 404.
 	for (const p of ["/accounts/login/", "/accounts/google/login/", "/accounts/google/login/callback/", "/accounts/social/connections/", "/accounts/oidc/foo/login/", "/accounts", "/admin/", "/admin/login/"]) {
 		for (const host of [NEW, OLD]) eq((await request(mf, `${host}${p}`)).res.status, 404, `removed ${host}${p}`);
