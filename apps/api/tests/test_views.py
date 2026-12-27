@@ -1,3 +1,6 @@
+from datetime import date, datetime, timezone as dt_timezone
+from unittest.mock import patch
+
 import pytest
 from django.urls import reverse
 from rest_framework.authtoken.models import Token
@@ -309,3 +312,40 @@ def test_task_list_open_uses_the_users_own_done_statuses(api_client_for):
     open_ids = {t["id"] for t in client.get(reverse("task-list"), {"open": "1"}).data}
 
     assert open_ids == {mine.pk}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "zone, next_due",
+    [
+        ("America/Denver", date(2026, 1, 2)),
+        ("UTC", date(2026, 1, 3)),
+        ("Not/AZone", date(2026, 1, 3)),  # falls back to the active zone, UTC
+    ],
+)
+@pytest.mark.parametrize("via", ["patch", "move"])
+def test_completing_over_the_api_repeats_from_the_users_local_date(
+    api_client_for, via, zone, next_due
+):
+    """TimezoneMiddleware runs before a token is checked, so nothing has
+    activated the user's zone. 8pm on Jan 1 in Denver is already Jan 2 in UTC."""
+    user = User.objects.create_user(timezone=zone)
+    task = Task.objects.create(user=user, title="Dishes", status="todo", recurrence_days=1)
+    client = api_client_for(user)
+
+    with patch(
+        "apps.tasks.selectors.timezone.now",
+        return_value=datetime(2026, 1, 2, 3, 0, tzinfo=dt_timezone.utc),
+    ):
+        if via == "patch":
+            response = client.patch(
+                reverse("task-detail", kwargs={"pk": task.pk}), {"status": "done"}
+            )
+        else:
+            response = client.post(
+                reverse("task-move", kwargs={"pk": task.pk}), {"new_status": "done"}
+            )
+
+    assert response.status_code == 200
+    spawned = Task.objects.get(user=user, title="Dishes", completed_at__isnull=True)
+    assert spawned.due_date == next_due
