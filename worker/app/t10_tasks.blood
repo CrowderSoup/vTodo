@@ -28,6 +28,12 @@ fn t10_new_uid(o: artery.Durable) -> str needs { artery.Storage } fails { artery
     "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
 }
 
+fn t10_epoch(o: artery.Durable, iso: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS e", [t00_textv(iso.clone())])?
+    if rows.len() == 0 { return 0 }
+    rows[0].int("e")
+}
+
 fn t10_fmt(raw: str) -> str {
     if std.text.char_count(raw.clone()) <= 255 { return raw.clone() }
     let out = raw[0..raw.floor_char_boundary(254)].clone()
@@ -161,14 +167,15 @@ fn t10_task_links(o: artery.Durable, task_id: i64, blocked_side: bool) -> Vec<st
     out
 }
 
-fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64, now: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let id = row.int("id")
     let ws = row.int("workspace_id")
     let proj_id: i64 = if row.is_null("project_id") { 0 } else { row.int("project_id") }
     let assignee_id: i64 = if row.is_null("assignee_id") { 0 } else { row.int("assignee_id") }
     let owner_id: i64 = if row.is_null("user_id") { 0 } else { row.int("user_id") }
     let claimed_id: i64 = if row.is_null("claimed_by_id") { 0 } else { row.int("claimed_by_id") }
-    let claim_live = claimed_id > 0 && !row.is_null("claim_expires_at") && row.text("claim_expires_at") > ""
+    let claim_exp_raw = if row.is_null("claim_expires_at") { "".clone() } else { row.text("claim_expires_at") }
+    let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && t10_epoch(o, claim_exp_raw.clone())? > t10_epoch(o, now.clone())?
     let blocked_by = t10_task_links(o, id, true)?
     let blocks = t10_task_links(o, id, false)?
     let mut_is_blocked: bool = false
@@ -211,9 +218,9 @@ fn t10_task_json(o: artery.Durable, row: artery.Row, viewer: i64) -> str needs {
     t00_jobj(pairs)
 }
 
-fn t10_update_task_json(o: artery.Durable, task_id: i64, viewer: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t10_update_task_json(o: artery.Durable, task_id: i64, viewer: i64, now: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(row) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
-    t10_task_json(o, row, viewer)?
+    t10_task_json(o, row, viewer, now)?
 }
 
 fn t10_days_before(start: Option<std.json.Value>, end_v: std.json.Value) -> bool {
@@ -322,7 +329,7 @@ fn t10_move_internal(o: artery.Durable, task_id: i64, actor_id: i64, new_slug: s
     if mut_transition == "complete" {
         t10_spawn_recurrence(o, task_id, actor_id, source, now.clone(), now_epoch, local_date)?
     }
-    t10_update_task_json(o, task_id, actor_id)?
+    t10_update_task_json(o, task_id, actor_id, now.clone())?
 }
 
 pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -393,7 +400,7 @@ pub fn t10_task_create(o: artery.Durable, args_json: str) -> str needs { artery.
     let id = t00_last_id(o)?
     t10_activity(o, id, id, user_id, mut_ws, actor_id, source, "created", "", "", title, now)?
     let _ = now_epoch; let _ = local_date
-    t00_ok([("task", t10_update_task_json(o, id, actor_id)?)])
+    t00_ok([("task", t10_update_task_json(o, id, actor_id, now.clone())?)])
 }
 
 pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -406,7 +413,10 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     let local_date = t00_str_arg(args.clone(), "local_date", now[0..10].clone())
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
     let role = t10_membership_role(o, actor_id, ws)?
+    if role == "" { return t00_err("task_not_found") }
     if !t10_can_write(role) { return t00_err("forbidden") }
     let old_title = t.text("title")
     let old_notes = t.text("notes")
@@ -536,7 +546,7 @@ pub fn t10_task_update(o: artery.Durable, args_json: str) -> str needs { artery.
     if mut_move_to.len() > 0 {
         let _ = t10_move_internal(o, task_id, actor_id, mut_move_to, source, now, now_epoch, local_date)?
     }
-    t00_ok([("task", t10_update_task_json(o, task_id, actor_id)?)])
+    t00_ok([("task", t10_update_task_json(o, task_id, actor_id, now.clone())?)])
 }
 
 pub fn t10_task_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -547,7 +557,10 @@ pub fn t10_task_delete(o: artery.Durable, args_json: str) -> str needs { artery.
     let now = t00_str_arg(args.clone(), "now", "")
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
     let role = t10_membership_role(o, actor_id, ws)?
+    if role == "" { return t00_err("task_not_found") }
     if !t10_can_write(role) { return t00_err("forbidden") }
     let owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
     t10_activity(o, task_id, task_id, owner, ws, actor_id, source, "deleted", "", t.text("title"), "", now)?
@@ -565,7 +578,10 @@ pub fn t10_task_move(o: artery.Durable, args_json: str) -> str needs { artery.St
     let local_date = t00_str_arg(args.clone(), "local_date", now[0..10].clone())
     let new_status = { let s = t00_str_arg(args.clone(), "status", t00_str_arg(args.clone(), "new_status", "")); s }
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != t.int("workspace_id") { return t00_err("task_not_found") }
     let role = t10_membership_role(o, actor_id, t.int("workspace_id"))?
+    if role == "" { return t00_err("task_not_found") }
     if !t10_can_write(role) { return t00_err("forbidden") }
     if new_status.len() == 0 { return t00_err("invalid_status") }
     t00_ok([("task", t10_move_internal(o, task_id, actor_id, new_status, source, now, now_epoch, local_date)?)])
@@ -578,7 +594,11 @@ pub fn t10_task_reschedule(o: artery.Durable, args_json: str) -> str needs { art
     let now = t00_str_arg(args.clone(), "now", "")
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
-    if !t10_can_write(t10_membership_role(o, actor_id, ws)?) { return t00_err("forbidden") }
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
+    let role = t10_membership_role(o, actor_id, ws)?
+    if role == "" { return t00_err("task_not_found") }
+    if !t10_can_write(role) { return t00_err("forbidden") }
     let old_due = if t.is_null("due_date") { "".clone() } else { t.text("due_date") }
     let old_time = if t.is_null("due_time") { "".clone() } else { t.text("due_time") }
     let raw = vsuite.trim(t00_str_arg(args.clone(), "due_date", ""))
@@ -601,7 +621,7 @@ pub fn t10_task_reschedule(o: artery.Durable, args_json: str) -> str needs { art
     let owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
     if old_due != raw { t10_activity(o, task_id, task_id, owner, ws, actor_id, "web", "updated", "due_date", old_due, raw, now.clone())? }
     if old_time != mut_time { t10_activity(o, task_id, task_id, owner, ws, actor_id, "web", "updated", "due_time", old_time, mut_time, now)? }
-    t00_ok([("task", t10_update_task_json(o, task_id, actor_id)?)])
+    t00_ok([("task", t10_update_task_json(o, task_id, actor_id, now.clone())?)])
 }
 
 fn t10_lease(args: std.json.Value) -> Option<i64> {
@@ -630,10 +650,14 @@ pub fn t10_claim(o: artery.Durable, args_json: str) -> str needs { artery.Storag
     let .Some(lease) = t10_lease(args.clone()) else { return t00_err("bad_lease") }
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
-    if t10_membership_role(o, user_id, ws)? == "" { return t00_err("task_not_found") }
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
+    let role = t10_membership_role(o, user_id, ws)?
+    if role == "" { return t00_err("task_not_found") }
+    if !t10_can_write(role) { return t00_err("forbidden") }
     let holder: i64 = if t.is_null("claimed_by_id") { 0 } else { t.int("claimed_by_id") }
     let exp: str = if t.is_null("claim_expires_at") { "".clone() } else { t.text("claim_expires_at") }
-    let active = holder > 0 && exp.len() > 0 && exp > now
+    let active = holder > 0 && exp.len() > 0 && t10_epoch(o, exp.clone())? > t10_epoch(o, now.clone())?
     let renewing = active && holder == user_id
     if active && holder != user_id {
         let name = t10_user_name(o, holder)?
@@ -641,12 +665,12 @@ pub fn t10_claim(o: artery.Durable, args_json: str) -> str needs { artery.Storag
     }
     let row = o.sql("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch') AS t", [t00_value(now_epoch + lease)])?
     let until = if row.len() > 0 { row[0].text("t") } else { now.clone() }
-    let _ = o.exec("UPDATE tasks_task SET claimed_by_id = ?, claim_expires_at = ?, updated_at = ? WHERE id = ?", [t00_value(user_id), t00_textv(until), t00_textv(now.clone()), t00_value(task_id)])?
+    let _ = o.exec("UPDATE tasks_task SET claimed_by_id = ?, claim_expires_at = ? WHERE id = ?", [t00_value(user_id), t00_textv(until), t00_value(task_id)])?
     if !renewing {
         let owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
         t10_activity(o, task_id, task_id, owner, ws, user_id, source, "claimed", "", "", "", now)?
     }
-    t00_ok([("task", t10_update_task_json(o, task_id, user_id)?)])
+    t00_ok([("task", t10_update_task_json(o, task_id, user_id, now.clone())?)])
 }
 
 pub fn t10_release(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -657,20 +681,24 @@ pub fn t10_release(o: artery.Durable, args_json: str) -> str needs { artery.Stor
     let now = t00_str_arg(args.clone(), "now", "")
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
     let ws = t.int("workspace_id")
-    if t10_membership_role(o, user_id, ws)? == "" { return t00_err("task_not_found") }
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != ws { return t00_err("task_not_found") }
+    let role = t10_membership_role(o, user_id, ws)?
+    if role == "" { return t00_err("task_not_found") }
+    if !t10_can_write(role) { return t00_err("forbidden") }
     let holder: i64 = if t.is_null("claimed_by_id") { 0 } else { t.int("claimed_by_id") }
     let exp: str = if t.is_null("claim_expires_at") { "".clone() } else { t.text("claim_expires_at") }
-    let held = holder > 0 && exp.len() > 0 && exp > now
+    let held = holder > 0 && exp.len() > 0 && t10_epoch(o, exp.clone())? > t10_epoch(o, now.clone())?
     if held && holder != user_id {
         let rows = o.sql("SELECT kind FROM users_user WHERE id = ?", [t00_value(user_id)])?
         if rows.len() > 0 && rows[0].text("kind") == "agent" { return t00_err("claimed") }
     }
-    let _ = o.exec("UPDATE tasks_task SET claimed_by_id = NULL, claim_expires_at = NULL, updated_at = ? WHERE id = ?", [t00_textv(now.clone()), t00_value(task_id)])?
+    let _ = o.exec("UPDATE tasks_task SET claimed_by_id = NULL, claim_expires_at = NULL WHERE id = ?", [t00_value(task_id)])?
     if held {
         let owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
         t10_activity(o, task_id, task_id, owner, ws, user_id, source, "released", "", "", "", now)?
     }
-    t00_ok([("task", t10_update_task_json(o, task_id, user_id)?)])
+    t00_ok([("task", t10_update_task_json(o, task_id, user_id, now.clone())?)])
 }
 
 pub fn t10_claim_next(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -683,7 +711,7 @@ pub fn t10_claim_next(o: artery.Durable, args_json: str) -> str needs { artery.S
     let mut_ws = t00_i64_arg(args.clone(), "workspace_id", 0)
     if mut_ws == 0 { mut_ws = t10_personal_ws(o, user_id)? }
     if mut_ws == 0 { return t00_err("workspace_not_found") }
-    let rows = o.sql("SELECT t.id FROM tasks_task t LEFT JOIN tasks_taskstatus s ON s.workspace_id = t.workspace_id AND s.slug = t.status WHERE t.workspace_id = ? AND t.assignee_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(s.is_done,0) = 0 AND (t.claimed_by_id IS NULL OR t.claim_expires_at IS NULL OR t.claim_expires_at <= ?) ORDER BY t.\"order\", t.created_at, t.id LIMIT 20", [t00_value(mut_ws), t00_value(user_id), t00_textv(now.clone())])?
+    let rows = o.sql("SELECT t.id FROM tasks_task t LEFT JOIN tasks_taskstatus s ON s.workspace_id = t.workspace_id AND s.slug = t.status WHERE t.workspace_id = ? AND t.assignee_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(s.is_done,0) = 0 AND (t.claimed_by_id IS NULL OR t.claim_expires_at IS NULL OR CAST(COALESCE(strftime('%s', t.claim_expires_at), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER)) ORDER BY t.\"order\", t.created_at, t.id LIMIT 20", [t00_value(mut_ws), t00_value(user_id), t00_textv(now.clone())])?
     for r in rows {
         let tid = r.int("id")
         // Re-check inside the same atomic op (only this op writes the row now); claim it.
@@ -699,22 +727,28 @@ pub fn t10_task_get(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     let task_id = t00_i64_arg(args.clone(), "task_id", 0)
     let viewer = t00_i64_arg(args.clone(), "viewer_id", 0)
     let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
-    if viewer > 0 && t10_membership_role(o, viewer, t.int("workspace_id"))? == "" { return t00_err("task_not_found") }
-    t00_ok([("task", t10_task_json(o, t, viewer)?)])
+    if viewer <= 0 { return t00_err("task_not_found") }
+    let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
+    if ws_hdr > 0 && ws_hdr != t.int("workspace_id") { return t00_err("task_not_found") }
+    if t10_membership_role(o, viewer, t.int("workspace_id"))? == "" { return t00_err("task_not_found") }
+    let now = t00_str_arg(args.clone(), "now", "1970-01-01T00:00:00Z")
+    t00_ok([("task", t10_task_json(o, t, viewer, now)?)])
 }
 
 pub fn t10_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let viewer = t00_i64_arg(args.clone(), "viewer_id", 0)
     let mut_ws = t00_i64_arg(args.clone(), "workspace_id", 0)
-    if mut_ws == 0 && viewer > 0 { mut_ws = t10_personal_ws(o, viewer)? }
+    if viewer <= 0 { return t00_err("workspace_not_found") }
+    if mut_ws == 0 { mut_ws = t10_personal_ws(o, viewer)? }
     if mut_ws == 0 { return t00_err("workspace_not_found") }
-    if viewer > 0 && t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("workspace_not_found") }
+    if t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("workspace_not_found") }
     let rows = o.sql("SELECT id FROM tasks_task WHERE workspace_id = ? ORDER BY \"order\", created_at, id", [t00_value(mut_ws)])?
     let items: Vec<str> = []
+    let now = t00_str_arg(args.clone(), "now", "1970-01-01T00:00:00Z")
     for r in rows {
         let id = r.int("id")
-        if t10_task_row(o, id)? is .Some(t) { items.push(t10_task_json(o, t, viewer)?) }
+        if t10_task_row(o, id)? is .Some(t) { items.push(t10_task_json(o, t, viewer, now.clone())?) }
     }
     t00_jarr(items)
 }
@@ -773,7 +807,8 @@ pub fn t10_task_activity(o: artery.Durable, args_json: str) -> str needs { arter
         if tr.len() > 0 { mut_ws = tr[0].int("workspace_id") }
     }
     if mut_ws == 0 && viewer > 0 { mut_ws = t10_personal_ws(o, viewer)? }
-    if viewer > 0 && mut_ws > 0 && t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("task_not_found") }
+    if viewer <= 0 { return t00_err("task_not_found") }
+    if mut_ws > 0 && t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("task_not_found") }
     if mut_ws == 0 { return t00_err("workspace_not_found") }
     let rows = o.sql("SELECT a.id, a.task_pk, a.actor_id, a.source, a.action, a.field, a.old_value, a.new_value, a.created_at, u.display_name AS dn, u.username AS un FROM tasks_taskactivity a LEFT JOIN users_user u ON u.id = a.actor_id WHERE a.workspace_id = ? AND a.task_pk = ? ORDER BY a.created_at, a.id", [t00_value(mut_ws), t00_value(task_pk)])?
     let items: Vec<str> = []

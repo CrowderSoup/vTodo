@@ -27,7 +27,7 @@ async function request(mf, url, opts = {}) {
 }
 const json = (r) => JSON.parse(r.text);
 
-const { mf } = await start({ https: true, env: { ANDROID_APP_LINK_FINGERPRINTS: `${FP}, ` } });
+const { mf } = await start({ https: true, env: { ANDROID_APP_LINK_FINGERPRINTS: `${FP}, `, SECRET_KEY: "test-secret" } });
 try {
 	// Health both hosts.
 	for (const host of [NEW, OLD]) {

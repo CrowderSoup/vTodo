@@ -10,11 +10,17 @@ fn t05_issuer() -> str needs { artery.Vars } {
     if v.ends_with("/") { v[0..v.len() - 1].clone() } else { v }
 }
 
-fn t05_secret_key() -> Vec<u8> needs { artery.Vars } {
-    let b = std.crypto.sha256(std.bytes.of_str(t05_setting("SECRET_KEY", "django-insecure-change-me-in-production")))
+fn t05_secret_configured() -> bool needs { artery.Vars } {
+    let k = artery.Vars.get("SECRET_KEY") ?? ""
+    k.len() > 0 && k != "django-insecure-change-me-in-production" && k != "change-me"
+}
+
+fn t05_secret_key() -> Option<Vec<u8>> needs { artery.Vars } {
+    if !t05_secret_configured() { return .None }
+    let b = std.crypto.sha256(std.bytes.of_str(artery.Vars.get("SECRET_KEY") ?? ""))
     let out: Vec<u8> = []
     for i in 0..b.len() { out.push(b[i]) }
-    out
+    .Some(out)
 }
 
 fn t05_trip_cookie(origin: str) -> str { vsuite.host_cookie(origin, "vtodo_oidc") }
@@ -37,6 +43,7 @@ fn t05_fetch_json(url: str) -> Option<std.json.Value> needs { artery.Fetch } {
 fn t05_start(req: artery.Request, origin: str, next_raw: str, redirect_only: bool) -> artery.Response needs { artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch } fails { artery.BindingError } {
     let issuer = t05_issuer()
     let client = t05_setting("ANTIGEN_CLIENT_ID", "")
+    if !t05_secret_configured() { return t05_html_resp(503, "Sign in", "<h1>Sign in with Antigen</h1><p>Sign-in is not configured on this server.</p>") }
     if issuer.len() == 0 || client.len() == 0 {
         if redirect_only { return t05_html_resp(503, "Sign in", "<h1>Sign in</h1><p>Antigen sign-in is not configured on this server.</p>") }
         return t05_html_resp(200, "Sign in", "<h1>Sign in with Antigen</h1><p>Antigen sign-in is not configured on this server.</p>")
@@ -50,7 +57,7 @@ fn t05_start(req: artery.Request, origin: str, next_raw: str, redirect_only: boo
     let trip = vsuite.new_trip(back.clone(), now)?
     let redirect_uri = "${origin}/login/callback"
     let url = vsuite.authorize_url(server, client.clone(), redirect_uri, trip.clone())?
-    let key = t05_secret_key()
+    let .Some(key) = t05_secret_key() else { return t05_html_resp(503, "Sign in", "<h1>Sign in with Antigen</h1><p>Sign-in is not configured on this server.</p>") }
     let sealed = vsuite.seal_trip(key, "vtodo-login", trip)?
     let trip_cookie = vsuite.cookie(t05_trip_cookie(origin.clone()), sealed, "/", 600, vsuite.is_secure(origin.clone()))
     let csrf = vsuite.new_csrf_token()?
@@ -81,6 +88,7 @@ fn t05_callback(req: artery.Request, origin: str) -> artery.Response needs { Dat
     let issuer = t05_issuer()
     let client = t05_setting("ANTIGEN_CLIENT_ID", "")
     let secret = t05_setting("ANTIGEN_CLIENT_SECRET", "")
+    if !t05_secret_configured() { return t05_html_resp(503, "Sign in failed", "<h1>Sign in failed</h1><p>Sign-in is not configured on this server.</p>") }
     if issuer.len() == 0 || client.len() == 0 { return t05_html_resp(503, "Sign in", "<h1>Sign in failed</h1><p>Antigen sign-in is not configured on this server.</p>") }
     let err = req.query("error") ?? ""
     if err.len() > 0 {
@@ -92,7 +100,7 @@ fn t05_callback(req: artery.Request, origin: str) -> artery.Response needs { Dat
     let code = req.query("code") ?? ""
     let sealed = req.cookie(t05_trip_cookie(origin.clone())) ?? ""
     let now = t04_now_i64(req.clone())
-    let key = t05_secret_key()
+    let .Some(key) = t05_secret_key() else { return t05_html_resp(503, "Sign in failed", "<h1>Sign in failed</h1><p>Sign-in is not configured on this server.</p>") }
     let trip_opt = try { vsuite.open_trip(key, "vtodo-login", sealed, state.clone(), now)? } catch { artery.BindingError { .. } => .None }
     let .Some(trip) = trip_opt else {
         let res = t05_html_resp(400, "Sign in failed", "<h1>Sign in failed</h1><p>That sign-in link is no longer valid. Start again from the login page.</p>")
