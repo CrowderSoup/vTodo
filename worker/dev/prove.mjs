@@ -398,12 +398,36 @@ async function runDomain() {
 	console.log(`PASS T08/T09 domain proof (${checks} checks so far)`);
 }
 
+async function runFix1() {
+	// An error answer from an atomic write must not keep earlier inserts.
+	const ctx = await start();
+	try {
+		const now = "2026-01-01T00:00:00.000000Z";
+		const begin = await ctx.call("POST", "_load/begin", { run: "fix1", manifest_hash: "h" });
+		ok(begin.json.ok === true, "fix1 begin");
+		const row = `[7,"a@example.com","${now}"]`;
+		// first row valid, second row wrong cell count: the operation must refuse and keep nothing
+		const bad = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row},[8]]` });
+		ok(bad.json && bad.json.ok === false, "fix1 invalid second row refused");
+		// retrying cursor 0 with the valid row must work (no duplicate left behind)
+		const good = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row}]` });
+		ok(good.json && good.json.ok === true && good.json.inserted === 1, `fix1 retry after refused step ${JSON.stringify(good.json ?? good.text)}`);
+		// unsupported cell value in a later row must also leave nothing
+		const badType = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"],[10,{"bad":true},"${now}"]]` });
+		ok(badType.json && badType.json.ok === false, "fix1 unsupported later cell refused");
+		const good2 = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"]]` });
+		ok(good2.json && good2.json.ok === true && good2.json.inserted === 1, "fix1 retry after refused unsupported value");
+	} finally { await ctx.mf.dispose(); }
+	console.log(`PASS Fix 1 atomic error rollback (${checks} checks so far)`);
+}
+
 async function main() {
 	try {
 		build();
 		await runT01();
 		await runT02();
 		await runDomain();
+		await runFix1();
 		if (differences.length > 0) { failed = true; process.exitCode = 1; }
 	} finally {
 		fs.rmSync(work, { recursive: true, force: true });
