@@ -338,6 +338,7 @@ def main():
                     return json.loads(r["body"])
                 except Exception as exc:
                     FAILS.append(f"admin {path}: bad json {exc}")
+                    log(f"debug admin bad json {path} body={r['body'][:200]!r}")
                     return {}
 
             rev = admin_json("/_load/admin/mapping-review", {})
@@ -370,7 +371,7 @@ def main():
 
             # add field-like tags to one task, run tags_to_fields dry then apply+remove-tags.
             base.worker_post(f"http://127.0.0.1:{pair.servers.worker_port}", "test-loader-secret", "/_load/test/migration", {
-                "migrations": json.dumps([{"version": 990201, "name": "t21_tags", "statements": ["UPDATE tasks_task SET tags='[\"priority-critical\",\"size-m\"]' WHERE id=100"]}])
+                "migrations": json.dumps([{"version": 990201, "name": "t21_tags", "statements": ["UPDATE tasks_task SET tags='[\"priority-critical\",\"size-m\"]' WHERE id=101"]}])
             })
             dry = admin_json("/_load/admin/tags-to-fields", {"workspace": 14, "apply": False, "remove_tags": False, "now": "2026-11-01T07:45:00Z"})
             if dry.get("ok") is not True or dry.get("changed_tasks") != 1:
