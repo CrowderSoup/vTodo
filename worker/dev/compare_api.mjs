@@ -1108,6 +1108,71 @@ async function runMoveWs() {
 	await compare(g, "move method GET", { method: "GET", path: "/api/v1/tasks/move-workspace/", auth: owner, headers: shared });
 }
 
+async function runActivity() {
+	const g = group("activity");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	const mk = async (label, body = {}, extra = {}) => {
+		const res = await compare(g, `make ${label}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: "auth" in extra ? extra.auth : owner,
+			headers: extra.headers ?? shared, body: { title: `Act ${label}`, ...body },
+		});
+		return res.d?.json?.id ?? res.w?.json?.id;
+	};
+	// seeded task activity, custom field label, empty activity
+	await compare(g, "seed 100 activity", { path: "/api/v1/tasks/100/activity/", auth: owner, headers: shared });
+	await compare(g, "seed 100 activity session", { path: "/api/v1/tasks/100/activity/", auth: makeAuth("owner", "session"), headers: shared });
+	await compare(g, "seed 103 empty activity", { path: "/api/v1/tasks/103/activity/", auth: owner, headers: shared });
+	await compare(g, "seed 108 personal empty", { path: "/api/v1/tasks/108/activity/", auth: owner });
+	await compare(g, "seed 100 activity viewer", { path: "/api/v1/tasks/100/activity/", auth: makeAuth("viewer", "api"), headers: shared });
+	await compare(g, "seed 100 activity wrong ws", { path: "/api/v1/tasks/100/activity/", auth: owner });
+
+	// deleted task still answers with right workspace
+	const D = await mk("deleted");
+	await compare(g, "delete D", { method: "DELETE", path: `/api/v1/tasks/${D}/`, auth: owner, headers: shared });
+	await compare(g, "deleted D activity shared", { path: `/api/v1/tasks/${D}/activity/`, auth: owner, headers: shared });
+	await compare(g, "deleted D activity default", { path: `/api/v1/tasks/${D}/activity/`, auth: owner });
+	await compare(g, "deleted D activity session", { path: `/api/v1/tasks/${D}/activity/`, auth: makeAuth("owner", "session"), headers: shared });
+
+	// activity from writes and long unicode truncation
+	const T = await mk("long title", { title: "é".repeat(300) });
+	await compare(g, "long title activity", { path: `/api/v1/tasks/${T}/activity/`, auth: owner, headers: shared });
+	await compare(g, "long title update", { method: "PATCH", path: `/api/v1/tasks/${T}/`, auth: owner, headers: shared, body: { title: "✨".repeat(300) } });
+	await compare(g, "long title update activity", { path: `/api/v1/tasks/${T}/activity/`, auth: owner, headers: shared });
+
+	// recurrence spawn system activity
+	const rec = await mk("recurring", { recurrence_days: 2, recurrence_from: "completion", custom_fields: { "Waiting on": 2 }, field_reasons: { "Waiting on": "once" } });
+	await compare(g, "complete recurring", { method: "PATCH", path: `/api/v1/tasks/${rec}/`, auth: owner, headers: shared, body: { status: "done" } });
+	const listRes = await compare(g, "list after recurring", { path: "/api/v1/tasks/", auth: owner, headers: shared });
+	const arr = listRes.d?.json ?? [];
+	const spawned = arr.find((t) => t.title === "Act recurring" && t.status === "backlog" && t.id !== rec);
+	if (spawned) {
+		await compare(g, "spawned read", { path: `/api/v1/tasks/${spawned.id}/`, auth: owner, headers: shared });
+		await compare(g, "spawned activity", { path: `/api/v1/tasks/${spawned.id}/activity/`, auth: owner, headers: shared });
+	}
+
+	// auth and ids
+	for (const [label, extra] of [
+		["viewer", { auth: makeAuth("viewer", "api") }],
+		["outsider", { auth: makeAuth("outsider", "api") }],
+		["agent", { auth: makeAuth("owner-agent", "api") }],
+		["session", { auth: makeAuth("owner", "session") }],
+		["oauth", { auth: makeAuth("owner", "oauth") }],
+		["expired", { auth: makeAuth("owner", "oauth_expired") }],
+		["wrong scope", { auth: makeAuth("owner", "oauth_wrong_scope") }],
+		["no auth", { auth: undefined }],
+		["wrong workspace", { headers: { "x-workspace-id": "10" } }],
+		["nonexistent workspace", { headers: { "x-workspace-id": "9999" } }],
+		["garbage workspace", { headers: { "x-workspace-id": "abc" } }],
+	]) await compare(g, `activity ${label}`, { path: `/api/v1/tasks/${T}/activity/`, auth: "auth" in extra ? extra.auth : owner, headers: extra.headers ?? shared });
+	for (const id of ["999999", "abc", "0", "-1"]) {
+		await compare(g, `activity id ${id}`, { path: `/api/v1/tasks/${id}/activity/`, auth: owner, headers: shared });
+	}
+	for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+		await compare(g, `activity ${method}`, { method, path: `/api/v1/tasks/${T}/activity/`, auth: owner, headers: shared, body: {} });
+	}
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1222,6 +1287,7 @@ async function main() {
 	if (want("claims")) await runClaims();
 	if (want("deps")) await runDeps();
 	if (want("movews")) await runMoveWs();
+	if (want("activity")) await runActivity();
 }
 
 let failed = false;
