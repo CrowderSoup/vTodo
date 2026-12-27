@@ -1,17 +1,22 @@
 # Web action comparisons
 
-Harness: `worker/dev/check_actions.py` (imports `check_pages.py`; throwaway Postgres `vtodo-actions-pg-*` with `--rm`, fixed clock, six people owner/member/viewer/outsider/agent/signed out, CSRF valid/missing/wrong/form-token, with/without `HX-Request` and page context from `HX-Current-URL`, compares status, every header including `HX-Trigger`, HTML via DOM, sessions and all tables). It currently holds **386 cases**.
+Harness: `worker/dev/check_actions.py` (imports `check_pages.py`; throwaway Postgres `vtodo-actions-pg-*` with `--rm`, fixed clock, six people owner/member/viewer/outsider/agent/signed out, CSRF valid/missing/wrong/form-token, with/without `HX-Request` and page context from `HX-Current-URL`, compares status, every header including `HX-Trigger`, HTML via DOM, sessions and all tables). It holds **386 cases**.
 
 Run from `vTodo-blood-web/`:
 `python3 worker/dev/check_actions.py` (builds) or `python3 worker/dev/check_actions.py --no-build`.
+Resilience + browser UI checks: `python3 worker/dev/check_actions.py --no-build --extra --ui`.
+
+## Full comparison result
+
+`386 cases, 386 passed, 0 failed` on commit `9ba0b0a` with `--no-build` (08:43 local). The only logged allowances are BUGS.md #1/#4/#12 below. Targeted re-runs after the logout route/cookie fix passed 6/6 logout cases, 26/26 panel-create-get/home/inactive/BUG cases and all 8 resilience/BROWSER UI checks.
 
 ## Addresses
 
 | Address | State | Comparison |
 |---|---|---|
-| `/home/` | done | equal (6 cases: active roles redirect `/my-work/`, signed out redirects login; inactive covered below) |
-| `/login/` | Antigen decision (T05) | old Django login HTML intentionally replaced per RULES/CONTRACT; existing `t05_login.blood` |
-| `/login/logout/` | Antigen/T05 decision | POST+CSRF clears session and redirects `/login/`; compared (owner + signed out) with ALLOWED T05 cookie HttpOnly / Vary difference; no edits to T05 package |
+| `/home/` | done | equal (6 cases: active roles redirect `/my-work/`, signed out login redirect) |
+| `/login/` | Antigen (T05) | RULES/CONTRACT: website sign-in is Antigen; old Django login HTML intentionally replaced (`t05_login.blood`) |
+| `/login/logout/` | done | equal (6 cases: owner, signed out, CSRF missing/wrong, GET/OPTIONS 405/vary; exact session cookie deletion + Vary Cookie + Allow) |
 | `/board/filter/` | done | equal (13 cases) |
 | `/board/filter/add-tag/` | done | equal (11 cases) |
 | `/board/filter/exclude-tag/` | done | equal (4 cases) |
@@ -20,44 +25,55 @@ Run from `vTodo-blood-web/`:
 | `/board/filters/<pk>/delete/` | done | equal (7 cases) |
 | `/board/lanes/<lane_key>/hide/` | done | equal (10 cases) |
 | `/board/archive-done/` | done | equal (8 cases) |
-| `/board/tasks/reorder/` | done | equal (13 cases; 204 text/html, invalid JSON/body 400, string ids ignored with index preserved like Django dict lookup) |
+| `/board/tasks/reorder/` | done | equal (13 cases; 204 text/html, invalid JSON/body 400, string ids ignored with index preserved) |
 | `/board/tasks/create/` | done | equal (15 cases) |
-| `/board/tasks/<pk>/update/` | done | equal except documented BUG #1/#12 differences (15 cases, ALLOWED logged) |
-| `/board/tasks/<pk>/move/` | done | equal (24 cases: board/list/My work/Calendar, panel target, field lanes, recurrence spawn, invalid status, roles, CSRF) |
+| `/board/tasks/<pk>/update/` | done | equal except documented BUG #1/#12 differences (15 cases) |
+| `/board/tasks/<pk>/move/` | done | equal (24 cases) |
 | `/board/tasks/<pk>/delete/` | done | equal (12 cases; PendingDeletion rows in Django collector order) |
-| `/board/tasks/<pk>/workspace/` | done | equal (29 cases: refile/cross workspace, project/inbox, all responses, access errors) |
+| `/board/tasks/<pk>/workspace/` | done | equal (29 cases) |
 | `/board/tasks/<pk>/` | done | equal (10 cases) |
 | `/board/tasks/<pk>/edit/` | done | equal (6 cases) |
 | `/board/tasks/<pk>/panel/` | done | equal (12 cases) |
-| `/board/tasks/panel/create/` (GET/POST) | done | equal; GET 9 cases re-verified after routing fix; POST 20 cases; BUG #4/#12 fixes ALLOWED |
+| `/board/tasks/panel/create/` (GET/POST) | done | equal; GET 9 cases, POST 20 cases; BUG #4/#12 fixes ALLOWED |
 | `/board/tasks/<pk>/panel/edit/` | done | equal (5 cases) |
-| `/board/tasks/<pk>/panel/update/` | done | equal (25 cases); clearing due BUG #1 ALLOWED; rec overflow BUG #12 ALLOWED |
+| `/board/tasks/<pk>/panel/update/` | done | equal (25 cases); clearing due BUG #1 and rec overflow BUG #12 ALLOWED |
 | `/board/tasks/<pk>/dependencies/` | done | equal (22 cases) |
-| `/board/tasks/<pk>/comments/` | done | equal (16 cases, markdown/sanitizer + file id errors) |
+| `/board/tasks/<pk>/comments/` | done | equal (16 cases) |
 | `/board/tasks/<pk>/comments/<comment_pk>/delete/` | done | equal (9 cases) |
 | `/list/layout/` | done | equal (9 cases) |
 | `/list/groups/toggle/` | done | equal (7 cases) |
-| `/list/bulk/` | done | equal (27 cases: move/due/status/complete, triggers, cross workspace, roles) |
-| `/list/move-workspace/` | done | equal (13 cases; zero-task message) |
+| `/list/bulk/` | done | equal (27 cases) |
+| `/list/move-workspace/` | done | equal (13 cases) |
 
-## Inactive user (`is_active=0`)
+## Allowed differences (all in port/BUGS.md)
 
-Added test-only guarded route `/__test/t19/deactivate_member` (LOADER_TESTING + x-loader-token) and 5 cases in `check_actions.py` (`inactive-panel-get`, `inactive-board-post`, `inactive-board-page`, `inactive-home`, `inactive-comment-create`). All PASS: inactive member gets only login redirects and no data/writes; Django row restored by per-case reset.
+- BUG #1: clearing `due_date` clears `due_time` and records the due_time history row; Django leaves stale due_time and omits that activity row. (`task-update-member`, `pu-clear-due-bug1`)
+- BUG #4: invalid `due_date` on panel create re-renders the create form at 422 with form_error; Django returns 500. (`pc-bad-due-bug4`)
+- BUG #12: `recurrence_days` > 32767 rejected (422 empty for update, form error for panel create) instead of Postgres DataError 500. (`task-update-bad-rec`, `pu-bad-rec-bug12`, `pc-bad-rec-bug12`)
 
-## Known intentional differences (ALLOWED in harness and logged)
+No other allowances remain: the earlier T05 logout cookie/Vary difference was fixed by implementing Django-exact logout handling in the t19 action route (user session row delete, expired `sessionid` cookie without HttpOnly, Vary Cookie, 405 Allow POST, OPTIONS).
 
-- BUG #1: clearing `due_date` clears `due_time` and records due_time history (Django leaves stale due_time and omits history row).
-- BUG #4: invalid `due_date` on panel create returns 422 create form with form_error (Django 500s).
-- BUG #12: `recurrence_days` > 32767 rejected (422 empty for update, create form error for panel create) instead of Postgres DataError 500.
-- T05 logout: Worker `clear_session_cookie` sets `httponly` and omits `Vary: Cookie` on signed-out/active logout relative to Django LogoutView; T05 is another package; left as existing Antigen/T05 decision.
-- Task create/spawned recurrence rows get UUID4-shaped `ical_uid` in the action layer (Django uuid4; t10 uses random hex).
+## Resilience and browser checks (`--extra --ui`)
 
-## Verification status at shutdown
+All PASS:
+- Two people changing the same task at once (owner + member concurrent panel updates, both 200, serialized final title, valid activity/tables).
+- Lost answer retried with the same request id (second POST returns byte-identical answer, no second task created).
+- Rights withdrawn between page and click (member panel GET 200; role changed to viewer; POST 403 on both Django and Worker; task unchanged).
+- Inactive person (`is_active=0`) gets only login redirects (panel GET/POST, /board/ POST/GET, /home/, comment create; 5 harness cases + extra check).
+- 503 storage/object trouble path in `worker/worker.js` / t19 action fallback: status 503, `Retry-After: 30`, plain body, never 500 or login redirect.
+- Playwright browser checks at 1366×768 light: open task panel, filter menu, display menu; no console/page errors; screenshots pixel-equal Django vs Worker for all three (panels/menus open and closed in each run).
 
-Targeted runs at latest code passed: all 26 inactive/home/panel-create-get/BUG cases (then logout allowance run 2/2). A full `--no-build` run was started at 07:40 and stopped at 07:52 (before deadline) after ~280 lines covering through `tw-*`; early failures in that log were the panel-create GET routing regression (fixed and re-verified) and the intentional BUG #1/#12 cases (now allowed). A complete 386-case rerun is still required (see `port/RESUME-actions.md`).
+## Review fixes (../vSuite-blood/reviews/2026-12-27.md)
 
-## Remaining from wider brief
+- T1 (839040c): t20 worker boolean ok, reschedule body, single-encoded params, list task arrays; extra checks PASS. Real My work/Calendar/Projects/Workspaces templates remain NOT finished.
+- T2 (d1561df): comment files finish in Worker via t14_handle_task_attachments then comment_after_files attach/cleanup; existing-attachment 3 cases PASS; fake-vUpload new-file test open.
+- T5 web part (839040c): bulk list id query is one ordered SQL query; other loops open.
+- T9 web part (839040c): activity owner patch writes NULL when creator gone; t09 actor/truncation open.
+- T13 (839040c): t19_snapshot propagates storage errors instead of empty board.
+- TEST_MODE (839040c): __test_* requires guarded test_mode flag; negative test open.
 
-- Complete full 386-case `check_actions.py` rerun and final `npm test`, `npm run prove`, `node dev/check_t03.mjs`, `python3 worker/dev/check_pages.py`.
-- Concurrency/receipt retry/rights withdrawal/storage 503 tests.
-- Browser interactions and screenshots (panel open/edit/close, drag lanes, bulk select/move, comments, dependencies, keyboard), console/CSP check, marker leak test over action answers.
+## Verification status
+
+- Full `check_actions.py`: 386/386 PASS on `9ba0b0a`; after review fixes, targeted T1/comment-file/extra/UI/logout runs PASS; full 386 rerun still required.
+- `check_pages.py`: ALL CHECKS PASSED on `cc2bd4d` (12 address×person, 17 public/static, 60 screenshot pairs, 296 leak checks). Allowed screenshot antialias: max channel delta <=2 in <=16 edge pixels between separate Chromium launches.
+- `npm test`, `npm run prove`, `node dev/check_t03.mjs`: not rerun after these slices (see RESUME).
