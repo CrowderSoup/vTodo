@@ -99,3 +99,52 @@ pub fn t01_move_reopen(o: artery.Durable, args_json: str) -> str needs { artery.
     o.put("move:closed_at", "".clone())?
     t00_jobj([("ok", "true"), ("reopened", "true"), ("reopened_at", t00_jstr(now))])
 }
+
+
+pub fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let name_ok = table.len() > 0 && table.len() <= 128
+    for i in 0..table.len() {
+        let c = table.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return t00_jobj([("ok", "false"), ("error", t00_jstr("unknown table"))]) }
+    }
+    let _ = name_ok
+    let exists = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [t00_textv(table.clone())])?
+    if exists.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("unknown table"))]) }
+    let lim: i64 = if limit <= 0 { 200 } else if limit > 500 { 500 } else { limit }
+    let cols = t01_columns_of(table.clone())
+    let pk = t01_pk_of(table.clone())
+    let col_sql: Vec<str> = []
+    for c in cols.clone() { col_sql.push("\"${c}\"") }
+    let rows = if after.len() == 0 {
+        o.sql("SELECT CAST(\"${pk}\" AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" ORDER BY \"${pk}\" LIMIT ?", [t00_value(lim)])?
+    } else {
+        o.sql("SELECT CAST(\"${pk}\" AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" WHERE \"${pk}\" > ? ORDER BY \"${pk}\" LIMIT ?", [t00_textv(after.clone()), t00_value(lim)])?
+    }
+    let out_rows: Vec<str> = []
+    let mut_next = ""
+    let mut_done = rows.len().to_i64() < lim
+    for r in rows {
+        let j = r.text("__j")
+        out_rows.push(j)
+        mut_next = r.text("__pk")
+    }
+    let cols_json: Vec<str> = []
+    for c in cols { cols_json.push(t00_jstr(c)) }
+    t00_jobj([
+        ("ok", "true"),
+        ("table", t00_jstr(table)),
+        ("columns", t00_jarr(cols_json)),
+        ("rows", "[${std.text.join(out_rows, ",")}]"),
+        ("next_after", t00_jstr(mut_next)),
+        ("done", t00_jbool(mut_done)),
+    ])
+}
+
+pub fn t01_dump_sequences(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence ORDER BY name", [])?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(t00_jobj([("name", t00_jstr(r.text("name"))), ("seq", t00_jstr(r.text("seq")))]))
+    }
+    t00_jobj([("ok", "true"), ("sequences", t00_jarr(items))])
+}

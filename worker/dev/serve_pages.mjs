@@ -16,7 +16,7 @@ const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
 const fixedNow = opt("--fixed-now", "");
 const readyPath = opt("--ready", path.join(state, "ready"));
 const env = {
-	LOADER_TOKEN: { type: "text", value: "test-loader-secret" },
+	LOADER_TOKEN: { type: "text", value: opt("--loader-token", "test-loader-secret") },
 	LOADER_TESTING: { type: "text", value: "1" },
 	TEST_MODE: { type: "text", value: "1" },
 	SECRET_KEY: { type: "text", value: opt("--secret-key", "pages-secret-key-not-production-0123456789") },

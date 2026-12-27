@@ -183,7 +183,7 @@ async function closedGate(url, env, ctx) {
 		return null;
 	}
 }
-const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state)$/;
+const LOADER_CONTROL = /^\/_load\/(begin|step|finish|verify|status|schema|open|close|reopen|state|dump|sequences)$/;
 export default {
 	async fetch(request, env, ctx) {
 		envSingleton = env;

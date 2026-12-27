@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Verify the new object against the OLD Django database (live, fresh snapshot).
+
+Runs a fresh read-only export from the old database (never trusting the move dump)
+and compares every row of every table by content, plus every sequence value.
+Exit 0 only when every check ran and matched.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import obj  # noqa: E402
+
+NEW_TABLES = {"auth_account_links", "request_receipts"}
+
+
+def pk_text(v):
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    return str(v)
+
+
+def read_rows(path: Path, count: int):
+    rows = []
+    if count == 0:
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+            if text.strip():
+                raise RuntimeError(f"{path.name} should be empty")
+        return rows
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line))
+    if len(rows) != count:
+        raise RuntimeError(f"{path.name}: read {len(rows)} rows, manifest says {count}")
+    return rows
+
+
+def fresh_export(out_dir: Path, env=None):
+    cmd = [sys.executable, str(HERE / "export.py"), "--out", str(out_dir)]
+    r = subprocess.run(cmd, cwd=str(ROOT), env=env or os.environ.copy(), capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"fresh export failed: {(r.stderr or r.stdout)[-1500:]}")
+    return json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+
+
+def cmp_cell(v):
+    # Postgres/psycopg emits zero microseconds as .000000Z; the Worker API writes Z.
+    if isinstance(v, str) and v.endswith(".000000Z"):
+        return v[:-8] + "Z"
+    return v
+
+
+def sequence_floor(seq):
+    if not seq:
+        return None
+    lv = int(seq["last_value"])
+    return lv if seq.get("is_called") else lv - 1
+
+
+def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=False, env=None, snapshot_dir=None, quiet=False):
+    owned = snapshot_dir is None
+    tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)) if owned else Path(snapshot_dir)
+    problems = []
+    reported = 0
+    total_rows = 0
+    tables_checked = 0
+    try:
+        manifest = fresh_export(tmp, env=env)
+        obj_seqs = obj.sequences(base, token)
+        for t in manifest["tables"]:
+            name = t["name"]
+            if old_only and name in NEW_TABLES:
+                continue
+            fresh = read_rows(tmp / "tables" / f"{name}.jsonl", t["count"])
+            cols, rows = obj.dump_table(base, token, name)
+            if cols != t["columns"]:
+                problems.append(f"{name}: columns differ: object={cols} old={t['columns']}")
+                continue
+            if allow_new_sessions and name == "django_session":
+                key_i = cols.index("session_key")
+                # Worker-only session rows use 64-char sha256 keys; Django stores <=40.
+                rows = [r for r in rows if len(str(r[key_i])) <= 40]
+            pk = t["pk"]
+            if pk not in cols:
+                problems.append(f"{name}: primary key {pk} missing from columns")
+                continue
+            pi = cols.index(pk)
+            old_map = {}
+            for r in fresh:
+                k = pk_text(r[pi])
+                if k in old_map:
+                    problems.append(f"{name}: duplicate old pk {k}")
+                old_map[k] = r
+            new_map = {}
+            for r in rows:
+                k = pk_text(r[pi])
+                if k in new_map:
+                    problems.append(f"{name}: duplicate object pk {k}")
+                new_map[k] = r
+            only_old = [k for k in old_map if k not in new_map]
+            only_new = [k for k in new_map if k not in old_map]
+            if only_old:
+                problems.append(f"{name}: {len(only_old)} row(s) missing from object, e.g. {only_old[:5]}")
+            if only_new:
+                problems.append(f"{name}: {len(only_new)} extra row(s) in object, e.g. {only_new[:5]}")
+            for k in old_map:
+                if k not in new_map:
+                    continue
+                a, b = old_map[k], new_map[k]
+                if [cmp_cell(x) for x in a] != [cmp_cell(x) for x in b]:
+                    diff_cols = [cols[i] for i in range(len(cols)) if cmp_cell(a[i]) != cmp_cell(b[i])]
+                    problems.append(f"{name} {k} differs in {diff_cols[:8]}: old={[a[cols.index(c)] for c in diff_cols[:3]]} object={[b[cols.index(c)] for c in diff_cols[:3]]}")
+            total_rows += len(old_map)
+            tables_checked += 1
+            if not quiet:
+                print(f"verify table {name}: {len(old_map)} rows")
+            if len(problems) > 100:
+                break
+        # Every serial sequence value from the old database must be seeded exactly.
+        for t in manifest["tables"]:
+            name = t["name"]
+            if old_only and name in NEW_TABLES:
+                continue
+            seq = t.get("sequence")
+            if not seq:
+                continue
+            want = sequence_floor(seq)
+            if want is not None and want < 0:
+                problems.append(f"sequence {name}: invalid old state {seq}")
+                continue
+            got = obj_seqs.get(name, 0)
+            if want is None:
+                continue
+            if got != want:
+                problems.append(f"sequence {name}: object={got} old={want} (last_value={seq['last_value']} is_called={seq['is_called']})")
+                if len(problems) > 100:
+                    break
+        if len(problems) > 100:
+            reported = len(problems)
+        return {
+            "ok": len(problems) == 0,
+            "problems": problems[:100],
+            "problem_count": len(problems),
+            "tables": tables_checked,
+            "rows": total_rows,
+            "sequences": sum(1 for t in manifest["tables"] if t.get("sequence") and not (old_only and t["name"] in NEW_TABLES)),
+        }
+    finally:
+        if owned:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--token", default="")
+    ap.add_argument("--token-file", default="")
+    ap.add_argument("--old-only", action="store_true")
+    ap.add_argument("--allow-new-sessions", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    token = args.token or (Path(args.token_file).expanduser().read_text().strip() if args.token_file else "")
+    if not token:
+        raise SystemExit("a loader token is required (--token or --token-file)")
+    try:
+        res = run_verify(args.url, token, old_only=args.old_only, allow_new_sessions=args.allow_new_sessions, quiet=args.quiet)
+    except Exception as e:
+        print(f"verify failed to check: {e}", file=sys.stderr)
+        return 1
+    if not res["ok"]:
+        for p in res["problems"]:
+            print("verify: " + p, file=sys.stderr)
+        print(f"verify FAILED: {res['problem_count']} problem(s)", file=sys.stderr)
+        return 1
+    print(json.dumps({"step": "verify", "ok": True, "tables": res["tables"], "rows": res["rows"], "sequences": res["sequences"]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

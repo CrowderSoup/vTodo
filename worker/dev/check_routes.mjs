@@ -36,6 +36,7 @@ const bodyFor = (p) => {
   if (p === "/_load/step") return { run: "token-test", table: "waitlist_waitlistentry", cursor: 0, rows: "[]" };
   if (p === "/_load/finish") return { run: "token-test", expected: "{}", sequences: "{}" };
   if (p === "/_load/verify") return { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 100 };
+  if (p === "/_load/dump") return { table: "waitlist_waitlistentry", after: "", limit: 5 };
   if (p === "/_test/domain") return { op: "unknown_op", args: "{}" };
   return {};
 };

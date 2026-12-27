@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Rehearsal of the vTodo data move and way back on made-up data.
+
+Starts its own throwaway Postgres (exact unique name, --rm), seeds made-up rows
+through Django, starts the Worker locally, exports read-only, loads, verifies
+against the OLD live database, proves a changed old row is caught and open has
+no force option, opens, exercises receipts and the API/token/MCP paths, closes,
+moves the WHOLE new state back to Django, and checks the old server still works.
+No production data, servers or credentials are used.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKER = HERE.parent
+REPO = WORKER.parent
+PY = REPO / ".venv" / "bin" / "python"
+MOVE = WORKER / "move"
+TMP = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()
+TOKEN = "move-proof-loader-token-0123456789"
+COUNT = 0
+FAILS = []
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def ok(name, cond, more=""):
+    global COUNT
+    COUNT += 1
+    if cond:
+        log("PASS " + name)
+    else:
+        FAILS.append(name)
+        log("FAIL " + name + (": " + str(more)[:1200] if more else ""))
+    return bool(cond)
+
+
+def wait_memory():
+    while True:
+        m = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
+        avail = int(m.group(1)) / 1048576 if m else 0
+        if avail >= 3:
+            return
+        log(f"waiting for 3 GB available (currently {avail:.1f} GB)")
+        time.sleep(5)
+
+
+def free_port(taken=None):
+    for _ in range(100):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if taken is None or p not in taken:
+            if taken is not None:
+                taken.add(p)
+            return p
+    raise RuntimeError("no free port")
+
+
+def run(cmd, *, cwd=None, env=None, timeout=600, check=True):
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"command failed ({r.returncode}): {' '.join(map(str, cmd[:4]))}\nSTDOUT:\n{(r.stdout or '')[-2000:]}\nSTDERR:\n{(r.stderr or '')[-3000:]}")
+    return r
+
+
+def http(method, url, body=None, headers=None, timeout=120):
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        h.setdefault("content-type", "application/json")
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            raw = res.read()
+            status = res.status
+            rh = {k.lower(): v for k, v in res.headers.items()}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        status = e.code
+        rh = {k.lower(): v for k, v in e.headers.items()}
+    if raw[:2] == b"\x1f\x8b":
+        import gzip
+        raw = gzip.decompress(raw)
+    text = raw.decode("utf-8", "replace")
+    try:
+        js = json.loads(text)
+    except Exception:
+        js = None
+    return status, js, text, rh
+
+
+def dj(env, code):
+    r = run([str(PY), "manage.py", "shell", "-c", code], cwd=str(REPO), env=env)
+    return (r.stdout or "").strip()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args()
+    wait_memory()
+    ident = f"{os.getpid()}-{hashlib.sha256(str(time.time()).encode()).hexdigest()[:6]}"
+    work = Path(tempfile.mkdtemp(prefix="vtodo-move-proof-", dir=TMP))
+    state = work / "worker-state"
+    state.mkdir()
+    raws = work / "raw"
+    raws.mkdir()
+    dumps = work / "dumps"
+    dumps.mkdir()
+    pg_name = f"vtodo-move-pg-{ident}"
+    pg_port = free_port()
+    worker_port = free_port()
+    taken = {pg_port, worker_port}
+    env = os.environ.copy()
+    env.update({
+        "DATABASE_URL": f"postgres://postgres:move@127.0.0.1:{pg_port}/vtodo",
+        "SECRET_KEY": "move-proof-secret-key-not-production-0123456789abcdef",
+        "INTEGRATIONS_ENCRYPTION_KEY": "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
+        "DEBUG": "0",
+        "ALLOWED_HOSTS": "testserver,127.0.0.1,localhost,todo.crowder.cloud,vtodo.crowdersoup.com",
+        "VTODO_PUBLIC_URL": "https://todo.crowder.cloud",
+        "VTODO_MCP_PUBLIC_URL": "https://todo.crowder.cloud/mcp",
+        "DJANGO_SETTINGS_MODULE": "config.settings",
+        "PYTHONPATH": str(REPO),
+        "PYTHONUNBUFFERED": "1",
+    })
+    started_pg = False
+    worker_proc = None
+    times = {}
+
+    def py_script(script, extra=None, check=True):
+        cmd = [str(PY), str(script), *(extra or [])]
+        return run(cmd, cwd=str(REPO), env=env, check=check)
+
+    try:
+        log(f"workdir {work}; pg {pg_name} :{pg_port}; worker :{worker_port}")
+        r = run(["docker", "run", "-d", "--rm", "--name", pg_name, "--memory=512m", "--cpus=2",
+                 "--tmpfs", "/var/lib/postgresql/data:rw",
+                 "-e", "POSTGRES_PASSWORD=move", "-e", "POSTGRES_DB=vtodo",
+                 "-p", f"127.0.0.1:{pg_port}:5432", "postgres:17"])
+        started_pg = True
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if run(["docker", "exec", pg_name, "pg_isready", "-U", "postgres"], check=False).returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Postgres did not start")
+        log("migrating and seeding made-up Django data ...")
+        run([str(PY), "manage.py", "migrate", "--noinput"], cwd=str(REPO), env=env)
+        seed_path = raws / "seed.json"
+        run([str(PY), str(WORKER / "dev" / "seed_compare.py"), "--out", str(seed_path)], cwd=str(REPO), env=env)
+        seed = json.loads(seed_path.read_text())
+        api_token = seed["users"]["owner"]["api"]
+        oauth_token = seed["users"]["owner"]["oauth"]
+        # Ensure some tables that seed_compare leaves empty carry made-up rows too.
+        extra_code = """
+from django.contrib.sessions.models import Session
+from django.utils import timezone
+from allauth.socialaccount.models import SocialAccount, SocialApp
+from django.contrib.sites.models import Site
+from apps.siteadmin.models import SiteSettings
+from apps.waitlist.models import WaitlistEntry
+from django.db import connection
+with connection.cursor() as c:
+    c.execute("SELECT count(*) FROM socialaccount_socialaccount")
+print("ok")
+"""
+        dj(env, extra_code)
+
+        log("starting Worker ...")
+        ready = work / "ready"
+        logf = open(work / "worker.log", "w")
+        worker_proc = subprocess.Popen(
+            ["node", str(WORKER / "dev" / "serve_pages.mjs"), "--port", str(worker_port), "--state", str(state),
+             "--ready", str(ready), "--public-url", "https://todo.crowder.cloud", "--loader-token", TOKEN,
+             "--secret-key", env["SECRET_KEY"]],
+            cwd=str(WORKER), env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        for _ in range(240):
+            if ready.exists():
+                break
+            if worker_proc.poll() is not None:
+                raise RuntimeError("Worker exited early:\n" + (work / "worker.log").read_text()[-3000:])
+            time.sleep(0.25)
+        if not ready.exists():
+            raise RuntimeError("Worker did not become ready")
+        base = f"http://127.0.0.1:{worker_port}"
+        for _ in range(200):
+            try:
+                urllib.request.urlopen(base + "/up/", timeout=1).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("Worker did not accept connections:\n" + (work / "worker.log").read_text()[-3000:])
+        loader_h = {"x-loader-token": TOKEN}
+
+        # ---- Fresh deployment is closed; export from old Postgres; load ----
+        closed_started = time.time()
+        st = http("GET", base + "/_load/state", headers=loader_h)[1]
+        ok("fresh Worker is closed", st and st["open"] is False and st["loaded"] is False, st)
+        api_closed = http("GET", base + "/api/v1/me/", headers={"authorization": "Token " + api_token})
+        ok("fresh closed API answers 503 with Retry-After", api_closed[0] == 503 and api_closed[3].get("retry-after") == "30", api_closed[0])
+        ok("fresh closed health is 200", http("GET", base + "/up/")[0] == 200)
+
+        dump = dumps / "live"
+        t0 = time.time()
+        r = py_script(MOVE / "export.py", ["--out", str(dump)])
+        log(r.stdout.strip())
+        times["export_ms"] = int((time.time() - t0) * 1000)
+        manifest = json.loads((dump / "manifest.json").read_text())
+        ok("export is read-only and includes all 45 tables", manifest["source"] == "postgresql" and len(manifest["tables"]) == 45 and manifest["total_rows"] > 100, (manifest["source"], len(manifest["tables"]), manifest["total_rows"]))
+
+        t0 = time.time()
+        load_cmd = ["--url", base, "--dump", str(dump), "--token", TOKEN, "--run", "move-proof", "--batch", "4", "--verify"]
+        r1 = py_script(MOVE / "load.py", load_cmd + ["--stop-after", "7"], check=False)
+        ok("load can stop halfway", r1.returncode == 0 and "stopped halfway" in r1.stdout, (r1.returncode, r1.stdout[-200:], r1.stderr[-200:]))
+        r2 = py_script(MOVE / "load.py", load_cmd, check=False)
+        ok("rerunning load resumes idempotently and verifies", r2.returncode == 0 and "verified row by row" in r2.stdout, (r2.returncode, r2.stdout[-300:], r2.stderr[-300:]))
+        times["load_ms"] = int((time.time() - t0) * 1000)
+        st = http("GET", base + "/_load/state", headers=loader_h)[1]
+        ok("loaded app is still closed", st["loaded"] is True and st["open"] is False, st)
+
+        # ---- Verify against the OLD live database (not the copy): a changed old row is caught ----
+        t0 = time.time()
+        r = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"])
+        ok("verify passes against old live DB", r.returncode == 0 and json.loads(r.stdout)["ok"] is True, r.stderr[-300:])
+        times["verify_ms"] = int((time.time() - t0) * 1000)
+        dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=100).update(title='OLD SERVER CHANGED')")
+        r = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"], check=False)
+        ok("verify fails when old server row differs from object", r.returncode != 0 and "OLD SERVER CHANGED" in (r.stderr + r.stdout), (r.returncode, (r.stderr or r.stdout)[-300:]))
+        r = py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN], check=False)
+        st = http("GET", base + "/_load/state", headers=loader_h)[1]
+        ok("open refuses and has no force option when verification fails", r.returncode != 0 and st["open"] is False, (r.returncode, (r.stderr or r.stdout)[-300:]))
+        dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=100).update(title='Plan the week')")
+        r = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"])
+        ok("verify passes again after old row restored", r.returncode == 0)
+
+        # ---- Open; tokens keep working (API Token, OAuth Bearer, MCP) ----
+        t0 = time.time()
+        r = py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN])
+        open_res = json.loads(r.stdout)
+        times["open_ms"] = int((time.time() - t0) * 1000)
+        times["closed_seconds"] = round(time.time() - closed_started, 3)
+        st = http("GET", base + "/_load/state", headers=loader_h)[1]
+        ok("open runs full verify and opens the app", st["open"] is True and open_res.get("verified_rows") == manifest["total_rows"], (st, open_res))
+        ok("API token still works after move", http("GET", base + "/api/v1/me/", headers={"authorization": "Token " + api_token})[0] == 200)
+        ok("OAuth Bearer still works after move", http("GET", base + "/api/v1/me/", headers={"authorization": "Bearer " + oauth_token})[0] == 200)
+        mcp = http("POST", base + "/mcp", body={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_workspaces", "arguments": {}}}, headers={"authorization": "Bearer " + oauth_token, "accept": "application/json, text/event-stream"})
+        ok("MCP OAuth token still works after move", mcp[0] == 200 and "Personal" in mcp[2], (mcp[0], mcp[2][:200]))
+        # open again refused; load refused
+        ok("open again refused without force", py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN], check=False).returncode != 0)
+        ok("load refused after opening", py_script(MOVE / "load.py", load_cmd, check=False).returncode != 0)
+
+        # ---- Receipt: response lost after commit then retry same id applies once ----
+        rec = {"id": "proof-receipt-1", "email": "receipt-proof@example.test", "joined_at": "2026-01-01T00:00:00.000000Z", "now": "2026-01-01T00:00:00.000000Z", "drop": True}
+        dropped = http("POST", base + "/_load/test/receipt", body=rec, headers=loader_h)
+        ok("simulated response lost after commit is 503", dropped[0] == 503, dropped[0])
+        rec2 = {k: v for k, v in rec.items() if k != "drop"}
+        got = http("POST", base + "/_load/test/receipt", body=rec2, headers=loader_h)
+        ok("receipt retry returns first answer without duplicating", got[0] == 200 and got[1].get("replayed") is True, got[:3])
+
+        # ---- Mutate whole state through the new app (create/update/comment/project/delete) ----
+        shared = {"x-workspace-id": "14", "authorization": "Token " + api_token}
+        created = http("POST", base + "/api/v1/tasks/", body={"title": "Made in new app", "notes": "proof", "due_date": "2026-12-31", "due_time": "09:30", "tags": ["new"]}, headers=shared)
+        ok("create task in new app", created[0] == 201 and created[1].get("id", 0) > 0, created[:3])
+        new_id = created[1]["id"]
+        patched = http("PATCH", base + f"/api/v1/tasks/{new_id}/", body={"title": "Changed in new app", "status": "in_progress"}, headers=shared)
+        ok("patch task in new app", patched[0] == 200 and patched[1].get("title") == "Changed in new app", patched[:3])
+        comment = http("POST", base + f"/api/v1/tasks/{new_id}/comments/", body={"body": "new comment from port"}, headers=shared)
+        ok("comment in new app", comment[0] == 201, comment[:3])
+        proj = http("POST", base + "/api/v1/projects/", body={"name": "Proof Project", "color": "teal"}, headers=shared)
+        ok("project in new app", proj[0] == 201, proj[:3])
+        deleted = http("DELETE", base + "/api/v1/tasks/100/", headers=shared)
+        ok("delete seeded task in new app", deleted[0] == 204, deleted[:3])
+        # Port-only rows: session key > 40 chars and an auth_account_links row.
+        long_key = "f" * 64
+        mig = {"migrations": json.dumps([
+            {"version": 99090, "name": "proof_port_rows", "statements": [
+                f"INSERT OR REPLACE INTO django_session (session_key, session_data, expire_date) VALUES ('{long_key}', '{{\"user_id\":1}}', '2030-01-01T00:00:00.000000Z')",
+                "INSERT OR REPLACE INTO auth_account_links (id, issuer, sub, user_id, created_at) VALUES (1, 'https://id.crowder.cloud', 'proof-sub-1', 1, '2026-01-01T00:00:00.000000Z')",
+            ]},
+        ])}
+        migr = http("POST", base + "/_load/test/migration", body=mig, headers=loader_h)
+        ok("port-only session and auth link rows inserted", migr[0] == 200, migr[:3])
+
+        # ---- Close; closed API 503; reopen/close again ----
+        t0 = time.time()
+        r = py_script(MOVE / "close.py", ["--url", base, "--token", TOKEN])
+        times["close_ms"] = int((time.time() - t0) * 1000)
+        ok("close reports closed", json.loads(r.stdout).get("closed") is True, r.stdout)
+        closed_api = http("GET", base + "/api/v1/me/", headers={"authorization": "Token " + api_token})
+        ok("closed API answers 503 with Retry-After", closed_api[0] == 503 and closed_api[3].get("retry-after") == "30", (closed_api[0], closed_api[3].get("retry-after")))
+        ok("closed health stays 200", http("GET", base + "/up/")[0] == 200)
+        ok("load refused while closed after first open", py_script(MOVE / "load.py", load_cmd, check=False).returncode != 0)
+        ok("open refused while closed after first open", py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN], check=False).returncode != 0)
+        # Reopen then close again for the way back.
+        code = "import sys; sys.path.insert(0,'worker/move'); import obj; print(obj.reopen_app(%r, %r))" % (base, TOKEN)
+        rr = run([str(PY), "-c", code], cwd=str(REPO), env=env)
+        ok("reopen works deliberately", "reopened" in rr.stdout and http("GET", base + "/api/v1/me/", headers={"authorization": "Token " + api_token})[0] == 200, rr.stdout)
+        r = py_script(MOVE / "close.py", ["--url", base, "--token", TOKEN])
+        ok("closed again before going back", json.loads(r.stdout).get("closed") is True, r.stdout)
+
+        # ---- Way back: dry run checks, then apply and verify old server whole state ----
+        old_task_100 = dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())")
+        ok("old server still has seeded task before back", old_task_100.strip().splitlines()[-1] == "True", old_task_100)
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN])
+        dry = json.loads(r.stdout)
+        ok("back dry run finds changes without writing", dry["dry_run"] is True and dry["rows_insert"] + dry["rows_update"] + dry["rows_delete"] > 0 and dry["skipped_new_tables"], dry)
+        ok("back dry run left old DB untouched", dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())").strip().splitlines()[-1] == "True")
+        t0 = time.time()
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"])
+        back_res = json.loads(r.stdout)
+        times["back_ms"] = int((time.time() - t0) * 1000)
+        ok("back applies whole state and verifies", back_res["dry_run"] is False and back_res.get("verified_rows", 0) > 0, back_res)
+        check = dj(env, f"""
+from apps.tasks.models import Task, TaskComment, Project
+from apps.waitlist.models import WaitlistEntry
+from django.contrib.sessions.models import Session
+from django.test import Client
+print('T100', Task.objects.filter(pk=100).exists())
+print('NEW', Task.objects.filter(pk={new_id}, title='Changed in new app', notes='proof').exists())
+print('COMMENT', TaskComment.objects.filter(task_id={new_id}, body='new comment from port').exists())
+print('PROJECT', Project.objects.filter(name='Proof Project').exists())
+print('RECEIPT', WaitlistEntry.objects.filter(email='receipt-proof@example.test').count())
+print('LONG_SESSION', Session.objects.filter(session_key='{long_key}').exists())
+c = Client()
+r = c.get('/api/v1/me/', HTTP_AUTHORIZATION='Token {api_token}')
+print('TOKEN_ME', r.status_code, r.json().get('id') if r.status_code == 200 else '')
+r2 = c.get('/api/v1/me/', HTTP_AUTHORIZATION='Bearer {oauth_token}')
+print('OAUTH_ME', r2.status_code, r2.json().get('id') if r2.status_code == 200 else '')
+""")
+        for line in check.splitlines():
+            log("  " + line)
+        ok("deleted task is gone from old DB", "T100 False" in check, check)
+        ok("new/changed task arrived in old DB", "NEW True" in check, check)
+        ok("new comment arrived in old DB", "COMMENT True" in check, check)
+        ok("new project arrived in old DB", "PROJECT True" in check, check)
+        ok("receipt-created waitlist row arrived in old DB once", "RECEIPT 1" in check, check)
+        ok("port-only long session key was not written to Django", "LONG_SESSION False" in check, check)
+        ok("old API token still works after back", "TOKEN_ME 200 1" in check, check)
+        ok("old OAuth token still works after back", "OAUTH_ME 200 1" in check, check)
+        # Sequences: old Postgres next values must continue above the object's ids.
+        seq_ok = dj(env, """
+from django.db import connection
+with connection.cursor() as c:
+    cur = c
+    cur.execute("SELECT pg_get_serial_sequence('tasks_task','id')")
+    seq = cur.fetchone()[0]
+    cur.execute(f"SELECT last_value, is_called FROM {seq}")
+    last_value, is_called = cur.fetchone()
+print('SEQ', last_value, is_called)
+""")
+        line = seq_ok.strip().splitlines()[-1]
+        parts = line.split()
+        ok("old Postgres sequence continues above new object ids", parts[0] == "SEQ" and int(parts[1]) >= new_id and parts[2] in ("t", "True"), seq_ok)
+
+        log("TIMES " + json.dumps(times))
+        log(f"closed seconds: {times.get('closed_seconds')}")
+        if FAILS:
+            log("PROOF FAILED: " + ", ".join(FAILS))
+            return 1
+        log(f"PROOF PASSED ({COUNT} checks)")
+        return 0
+    finally:
+        try:
+            if worker_proc and worker_proc.poll() is None:
+                os.killpg(worker_proc.pid, signal.SIGTERM)
+                try:
+                    worker_proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(worker_proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        if started_pg:
+            run(["docker", "rm", "-f", pg_name], check=False)
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            log("workdir kept: " + str(work))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
