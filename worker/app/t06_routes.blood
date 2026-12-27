@@ -34,12 +34,154 @@ fn t06_session_uid(req: artery.Request, origin: str) -> i64 needs { Data, artery
     t00_i64_arg(v, "id", 0)
 }
 
-fn t06_login_redirect(req: artery.Request) -> artery.Response {
-    let q = artery.Request.query_string(req.clone())
+fn t06_login_redirect_with(req: artery.Request, q_override: Option<str>) -> artery.Response {
+    let q = match q_override {
+        .Some(x) => x,
+        .None => artery.Request.query_string(req.clone()),
+    }
     let path = artery.Request.path(req)
     let full = if q.len() > 0 { "${path}?${q}" } else { path }
     let enc = artery.url_encode(full.clone()).replace("%2F", "/")
     vsuite.go("/login/?next=${enc}")
+}
+
+fn t06_login_redirect(req: artery.Request) -> artery.Response {
+    t06_login_redirect_with(req, .None)
+}
+
+fn t06_hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+fn t06_pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: i64 = 0
+    let n: i64 = s.len().to_i64()
+    while i < n {
+        let c = s.byte(i.to_u64())
+        if c == 43 {
+            out.push_byte(32)
+            i = i + 1
+        } else if c == 37 && i + 2 < n {
+            let h1 = t06_hex_val(s.byte((i + 1).to_u64()))
+            let h2 = t06_hex_val(s.byte((i + 2).to_u64()))
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte((h1 * 16 + h2).to_u8())
+                i = i + 3
+            } else {
+                out.push_byte(c)
+                i = i + 1
+            }
+        } else {
+            out.push_byte(c)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn t06_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for piece in raw.split("&") {
+        if piece.len() == 0 { continue }
+        let eq = piece.find("=") ?? piece.len()
+        let kraw = if eq < piece.len() { piece[0..eq].clone() } else { piece.clone() }
+        let vraw = if eq < piece.len() { piece[eq + 1..piece.len()].clone() } else { "".clone() }
+        out.push((t06_pct_decode(kraw), t06_pct_decode(vraw)))
+    }
+    out
+}
+
+fn t06_param_values(raw: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t06_pairs(raw) {
+        if p.0 == name { out.push(p.1.clone()) }
+    }
+    out
+}
+
+fn t06_param_last(raw: str, name: str) -> Option<str> {
+    let vals = t06_param_values(raw, name)
+    if vals.len() == 0 { return .None }
+    .Some(vals[vals.len() - 1].clone())
+}
+
+fn t06_remove_param(raw: str, name: str) -> str {
+    let kept: Vec<str> = []
+    for p in t06_pairs(raw) {
+        if p.0 == name { continue }
+        kept.push("${t06_form_encode(p.0)}=${t06_form_encode(p.1)}")
+    }
+    std.text.join(kept, "&")
+}
+
+fn t06_hex_upper(n: i64) -> str {
+    let d = "0123456789ABCDEF"
+    let idx = n.to_u64()
+    d[idx..idx + 1].clone()
+}
+
+fn t06_form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+        if unreserved {
+            out.push_byte(c)
+        } else if c == 32 {
+            out.push_byte(43)
+        } else {
+            let hi = (c / 16).to_i64()
+            let lo = (c % 16).to_i64()
+            out.push_byte(37)
+            out.push_byte(t06_hex_upper(hi).byte(0))
+            out.push_byte(t06_hex_upper(lo).byte(0))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn t06_json_string_array(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(t00_jstr(x)) }
+    t00_jarr(out)
+}
+
+fn t06_auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -> artery.Response {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let q = ""
+    q.push("error=")
+    q.push(t06_form_encode(error))
+    if desc.len() > 0 {
+        q.push("&error_description=")
+        q.push(t06_form_encode(desc))
+    }
+    if state.len() > 0 {
+        q.push("&state=")
+        q.push(t06_form_encode(state))
+    }
+    if iss.len() > 0 {
+        q.push("&iss=")
+        q.push(t06_form_encode(iss))
+    }
+    vsuite.go("${base}${sep}${q}")
+}
+
+fn t06_auth_success_response(base: str, code: str, state: str, iss: str) -> artery.Response {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let q = "code=${t06_form_encode(code)}"
+    if state.len() > 0 { q.push("&state=${t06_form_encode(state)}") }
+    if iss.len() > 0 { q.push("&iss=${t06_form_encode(iss)}") }
+    vsuite.go("${base}${sep}${q}")
+}
+
+fn t06_prompt_has(req: artery.Request, value: str) -> bool {
+    let prompt = req.query("prompt") ?? ""
+    for p in prompt.split(" ") { if p == value { return true } }
+    false
 }
 
 fn t06_empty_404() -> artery.Response {
@@ -205,29 +347,99 @@ fn t06_dcr_route(req: artery.Request, origin: str, path: str, method: str) -> Op
     .None
 }
 
+fn t06_form_trim(raw: str, name: str) -> str {
+    match t06_param_last(raw.clone(), name.clone()) {
+        .Some(v) => vsuite.trim(v),
+        .None => "".clone(),
+    }
+}
+
+fn t06_form_present(raw: str, name: str) -> bool {
+    t06_param_values(raw.clone(), name).len() > 0
+}
+
+fn t06_query_auth_args(req: artery.Request, uid: i64, auto_approve: bool) -> str needs { artery.RequestData } {
+    let qs = artery.Request.query_string(req.clone())
+    let pairs: Vec<(str, str)> = []
+    match t06_param_last(qs.clone(), "client_id") { .Some(v) => { pairs.push(("client_id", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "redirect_uri") { .Some(v) => { pairs.push(("redirect_uri", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "response_type") { .Some(v) => { pairs.push(("response_type", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "scope") { .Some(v) => { pairs.push(("scope", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "state") { .Some(v) => { pairs.push(("state", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "code_challenge") { .Some(v) => { pairs.push(("code_challenge", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "code_challenge_method") { .Some(v) => { pairs.push(("code_challenge_method", t00_jstr(v))) }, .None => {} }
+    match t06_param_last(qs.clone(), "nonce") { .Some(v) => { pairs.push(("nonce", t00_jstr(v))) }, .None => {} }
+    let resources = t06_param_values(qs.clone(), "resource")
+    pairs.push(("resource", t06_json_string_array(resources)))
+    pairs.push(("auto", t00_jbool(auto_approve)))
+    pairs.push(("user_id", t00_jnum(uid)))
+    pairs.push(("now", t00_jstr(t04_now_iso(req.clone()))))
+    pairs.push(("now_epoch", t00_jnum(t04_now_i64(req))))
+    t00_jobj(pairs)
+}
+
 fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
     if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
     let uid = t06_session_uid(req.clone(), origin.clone())?
-    if uid <= 0 { return .Some(t06_login_redirect(req)) }
     if method == "GET" || method == "HEAD" {
-        let pairs: Vec<(str, str)> = [
-            ("client_id", t00_jstr(t06_get_query(req.clone(), "client_id"))),
-            ("redirect_uri", t00_jstr(t06_get_query(req.clone(), "redirect_uri"))),
-            ("response_type", t00_jstr(t06_get_query(req.clone(), "response_type"))),
-            ("scope", t00_jstr(t06_get_query(req.clone(), "scope"))),
-            ("state", t00_jstr(t06_get_query(req.clone(), "state"))),
-            ("code_challenge", t00_jstr(t06_get_query(req.clone(), "code_challenge"))),
-            ("code_challenge_method", t00_jstr(t06_get_query(req.clone(), "code_challenge_method"))),
-            ("nonce", t00_jstr(t06_get_query(req.clone(), "nonce"))),
-            ("resource", t00_jstr(t06_get_query(req.clone(), "resource"))),
-        ]
-        let out = Data.t06_authorize_check(Data.named("vTodo"), t00_jobj(pairs))?
+        let prompt_create = t06_prompt_has(req.clone(), "create")
+        let auto_approve = (req.query("approval_prompt") ?? "") == "auto"
+        if uid <= 0 && prompt_create {
+            return .Some(t06_resp_json(400, t00_jobj([("error", t00_jstr("invalid_request")), ("error_description", t00_jstr("prompt=create is not supported"))]), false))
+        }
+        let args = t06_query_auth_args(req.clone(), uid, auto_approve)
+        if uid <= 0 {
+            if t06_prompt_has(req.clone(), "none") {
+                let out = Data.t06_authorize_check(Data.named("vTodo"), args)?
+                let v = t06_parse(out.clone())
+                if t00_value_bool(t00_at(v.clone(), "ok")) ?? false {
+                    let red = t00_str_arg(v.clone(), "redirect_uri", "")
+                    let st = t00_str_arg(v, "state", "")
+                    return .Some(t06_auth_error_response(red, "login_required", "", st, ""))
+                }
+                let fatal = t00_value_bool(t00_at(v.clone(), "fatal")) ?? false
+                let desc = t00_str_arg(v.clone(), "error_description", "Invalid authorization request.")
+                let red = t00_str_arg(v.clone(), "redirect_uri", "")
+                if !fatal && red.len() > 0 {
+                    let err = t00_str_arg(v.clone(), "error", "invalid_request")
+                    let st = t00_str_arg(v, "state", "")
+                    return .Some(t06_auth_error_response(red, err, desc, st, ""))
+                }
+                return .Some(t06_resp_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+            }
+            if t06_prompt_has(req.clone(), "login") {
+                let qs = artery.Request.query_string(req.clone())
+                let stripped = t06_remove_param(qs, "prompt")
+                return .Some(t06_login_redirect_with(req, .Some(stripped)))
+            }
+            return .Some(t06_login_redirect(req))
+        }
+        let out = Data.t06_authorize_check(Data.named("vTodo"), args.clone())?
         let v = t06_parse(out.clone())
         if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
-            let st_i = t00_i64_arg(v.clone(), "status", 400)
-            let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+            let fatal = t00_value_bool(t00_at(v.clone(), "fatal")) ?? false
             let desc = t00_str_arg(v.clone(), "error_description", "Invalid authorization request.")
-            return .Some(t06_resp_html(st, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+            let red = t00_str_arg(v.clone(), "redirect_uri", "")
+            if !fatal && red.len() > 0 {
+                let err = t00_str_arg(v.clone(), "error", "invalid_request")
+                let st = t00_str_arg(v, "state", "")
+                return .Some(t06_auth_error_response(red, err, desc, st, ""))
+            }
+            return .Some(t06_resp_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+        }
+        if prompt_create {
+            return .Some(t06_resp_json(400, t00_jobj([("error", t00_jstr("invalid_request")), ("error_description", t00_jstr("prompt=create is not supported"))]), false))
+        }
+        let auto_grant = t00_value_bool(t00_at(v.clone(), "auto_grant")) ?? false
+        if auto_grant {
+            let gout = Data.t06_create_grant(Data.named("vTodo"), args.clone())?
+            let gv = t06_parse(gout.clone())
+            if t00_value_bool(t00_at(gv.clone(), "ok")) ?? false {
+                let code = t00_str_arg(gv.clone(), "code", "")
+                let red = t00_str_arg(gv.clone(), "redirect_uri", "")
+                let st = t00_str_arg(gv, "state", "")
+                return .Some(t06_auth_success_response(red, code, st, "${origin}/o"))
+            }
         }
         let app_name = t00_str_arg(v.clone(), "app_name", "")
         let client_id = t00_str_arg(v.clone(), "client_id", "")
@@ -238,8 +450,6 @@ fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<a
         let cmethod = t00_str_arg(v.clone(), "code_challenge_method", "S256")
         let nonce = t00_str_arg(v.clone(), "nonce", "")
         let resource = t00_str_arg(v.clone(), "resource", "")
-        let page_wrap = t06_resp_html(200, "Authorize", "")
-        let _ = page_wrap
         let res = t06_resp_html(200, "Authorize", "")
         let csrf = t06_csrf_for_get(req, origin, mut res)?
         let hidden = "<form id=\"authorizationForm\" method=\"post\" action=\"/o/authorize/\">"
@@ -258,45 +468,74 @@ fn t06_authorize_page(req: artery.Request, origin: str, method: str) -> Option<a
         hidden.push("<input type=\"submit\" value=\"Cancel\">")
         hidden.push("<input type=\"submit\" name=\"allow\" value=\"Authorize\"></form>")
         let page = t06_resp_html(200, "Authorize", hidden)
-        page.headers.add("set-cookie", res.headers.get("set-cookie") ?? "")
+        if res.headers.get("set-cookie") is .Some(cookie_val) { page.headers.add("set-cookie", cookie_val) }
         return .Some(page)
     }
     if method == "POST" {
-        if !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
-        let form = req.text()
-        let allow = t06_field(form.clone(), "allow")
-        let redirect_uri = t06_field(form.clone(), "redirect_uri")
-        let state = t06_field(form.clone(), "state")
-        if allow.len() == 0 {
-            let loc = if redirect_uri.contains("?") { "${redirect_uri}&error=access_denied&state=${artery.url_encode(state)}" } else { "${redirect_uri}?error=access_denied&state=${artery.url_encode(state)}" }
-            return .Some(vsuite.go(loc))
+        if uid <= 0 { return .Some(t06_login_redirect(req)) }
+        let form_raw = req.text()
+        let fc = t06_form_trim(form_raw.clone(), "client_id")
+        let fr = t06_form_trim(form_raw.clone(), "redirect_uri")
+        let frt = t06_form_trim(form_raw.clone(), "response_type")
+        let fs = t06_form_trim(form_raw.clone(), "scope")
+        if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 {
+            let res = t06_resp_html(200, "Authorize", "")
+            let _ = t06_csrf_for_get(req, origin, mut res)?
+            return .Some(res)
+        }
+        let allow_present = t06_form_present(form_raw.clone(), "allow")
+        let allow_val = match t06_param_last(form_raw.clone(), "allow") { .Some(v) => v, .None => "".clone() }
+        let allow_raw = if allow_present { allow_val } else { "".clone() }
+        let allow = allow_present
+        if allow_present {
+            let low = vsuite.lower(allow_raw.clone())
+            if low == "false" || allow_raw.len() == 0 { allow = false }
+        }
+        let fstate = t06_form_trim(form_raw.clone(), "state")
+        if !allow {
+            return .Some(t06_auth_error_response(fr, "access_denied", "", fstate, ""))
         }
         let pairs: Vec<(str, str)> = [
-            ("client_id", t00_jstr(t06_field(form.clone(), "client_id"))),
-            ("redirect_uri", t00_jstr(t06_field(form.clone(), "redirect_uri"))),
-            ("response_type", t00_jstr(t06_field(form.clone(), "response_type"))),
-            ("scope", t00_jstr(t06_field(form.clone(), "scope"))),
-            ("state", t00_jstr(t06_field(form.clone(), "state"))),
-            ("code_challenge", t00_jstr(t06_field(form.clone(), "code_challenge"))),
-            ("code_challenge_method", t00_jstr(t06_field(form.clone(), "code_challenge_method"))),
-            ("nonce", t00_jstr(t06_field(form.clone(), "nonce"))),
-            ("resource", t00_jstr(t06_field(form.clone(), "resource"))),
-            ("user_id", t00_jnum(uid)),
-            ("now", t00_jstr(t04_now_iso(req.clone()))),
-            ("now_epoch", t00_jnum(t04_now_i64(req.clone()))),
+            ("client_id", t00_jstr(fc)),
+            ("redirect_uri", t00_jstr(fr)),
+            ("response_type", t00_jstr(frt)),
+            ("scope", t00_jstr(fs)),
+            ("state", t00_jstr(fstate)),
         ]
+        let fchal = t06_form_trim(form_raw.clone(), "code_challenge")
+        if fchal.len() > 0 { pairs.push(("code_challenge", t00_jstr(fchal))) }
+        let fmethod = t06_form_trim(form_raw.clone(), "code_challenge_method")
+        if fmethod.len() > 0 { pairs.push(("code_challenge_method", t00_jstr(fmethod))) }
+        let fnonce = t06_form_trim(form_raw.clone(), "nonce")
+        if fnonce.len() > 0 { pairs.push(("nonce", t00_jstr(fnonce))) }
+        let fres = t06_form_trim(form_raw.clone(), "resource")
+        if fres.len() > 0 {
+            pairs.push(("resource", t00_jstr(fres)))
+            pairs.push(("pre_resource", t00_jbool(true)))
+        }
+        pairs.push(("user_id", t00_jnum(uid)))
+        pairs.push(("now", t00_jstr(t04_now_iso(req.clone()))))
+        pairs.push(("now_epoch", t00_jnum(t04_now_i64(req.clone()))))
         let out = Data.t06_create_grant(Data.named("vTodo"), t00_jobj(pairs))?
         let v = t06_parse(out.clone())
         if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
-            let st = t00_i64_arg(v.clone(), "status", 400)
-            return .Some(t06_result_error(st, t00_str_arg(v.clone(), "error", "invalid_request"), t00_str_arg(v, "error_description", ""), false))
+            let fatal = t00_value_bool(t00_at(v.clone(), "fatal")) ?? false
+            let desc = t00_str_arg(v.clone(), "error_description", "")
+            if fatal {
+                return .Some(t06_resp_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+            }
+            let err = t00_str_arg(v.clone(), "error", "invalid_request")
+            let st = t00_str_arg(v.clone(), "state", "")
+            let red = t00_str_arg(v.clone(), "redirect_uri", "")
+            let stage = t00_str_arg(v.clone(), "stage", "validate")
+            let iss = if stage == "validate" { "${origin}/o".clone() } else { "".clone() }
+            if red.len() == 0 { return .Some(t06_resp_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>")) }
+            return .Some(t06_auth_error_response(red, err, desc, st, iss))
         }
         let code = t00_str_arg(v.clone(), "code", "")
         let red = t00_str_arg(v.clone(), "redirect_uri", "")
-        let st = t00_str_arg(v.clone(), "state", "")
-        let sep = if red.contains("?") { "&" } else { "?" }
-        let loc = "${red}${sep}code=${artery.url_encode(code)}&state=${artery.url_encode(st)}"
-        return .Some(vsuite.go(loc))
+        let st = t00_str_arg(v, "state", "")
+        return .Some(t06_auth_success_response(red, code, st, "${origin}/o"))
     }
     .Some(t06_result_error(405, "invalid_request", "Method not allowed.", false))
 }

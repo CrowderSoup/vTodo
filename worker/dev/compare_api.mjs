@@ -300,11 +300,12 @@ async function send(base, spec, side) {
 		headers["x-vtodo-now-iso"] = new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 	}
 	let bodyStr;
-	if (spec.body !== undefined) {
-		if (spec.form !== undefined) {
-			headers["content-type"] = "application/x-www-form-urlencoded";
-			bodyStr = new URLSearchParams(spec.form).toString();
-		} else if (typeof spec.body === "string") {
+	if (spec.form !== undefined) {
+		headers["content-type"] = "application/x-www-form-urlencoded";
+		bodyStr = new URLSearchParams(spec.form).toString();
+		opts.body = bodyStr;
+	} else if (spec.body !== undefined) {
+		if (typeof spec.body === "string") {
 			bodyStr = spec.body;
 		} else {
 			if (!headers["content-type"]) headers["content-type"] = "application/json";
@@ -1358,6 +1359,130 @@ async function runOAuthDcr() {
 	api.oauthDcr = { d: dcr.d, w: dcr.w, conf: { d: conf.d.json, w: conf.w.json } };
 }
 
+const PKCE_VERIFIER = "compare-verifier-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+const PKCE_CHALLENGE = base64url(crypto.createHash("sha256").update(PKCE_VERIFIER).digest());
+
+function codeFromLocation(loc) {
+	try { return new URL(loc, "https://todo.crowder.cloud").searchParams.get("code"); } catch { return null; }
+}
+
+function authorizeQuery(overrides = {}) {
+	const o = {
+		client_id: "conf-app",
+		redirect_uri: "https://client.example.test/cb",
+		response_type: "code",
+		scope: "tasks",
+		state: "st8",
+		code_challenge: PKCE_CHALLENGE,
+		code_challenge_method: "S256",
+		...overrides,
+	};
+	const p = new URLSearchParams();
+	for (const [k, v] of Object.entries(o)) if (v !== null && v !== undefined) p.set(k, v);
+	return `/o/authorize/?${p.toString()}`;
+}
+
+function authorizeForm(overrides = {}) {
+	const o = {
+		allow: "Authorize",
+		client_id: "conf-app",
+		redirect_uri: "https://client.example.test/cb",
+		response_type: "code",
+		scope: "tasks",
+		state: "st8",
+		code_challenge: PKCE_CHALLENGE,
+		code_challenge_method: "S256",
+		nonce: "",
+		resource: "",
+		...overrides,
+	};
+	return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null));
+}
+
+async function authorizeCode(g, label, formOverrides = {}, extra = {}) {
+	const auth = extra.auth ?? makeAuth("owner", "session");
+	const res = await compare(g, label, {
+		method: "POST", path: "/o/authorize/", auth, form: authorizeForm(formOverrides),
+	}, { norm: normOAuth });
+	const code = { d: codeFromLocation(res.d.location), w: codeFromLocation(res.w.location) };
+	return { res, code };
+}
+
+async function runOAuthAuthorize() {
+	const g = group("oauth authorize");
+	allow("oauth authorize", "POST bad client", "unknown client POST is a Django 500; the port returns the 400 error page", "port/BUGS.md #13");
+	const opts = { norm: normOAuth };
+	const ses = makeAuth("owner", "session");
+	const get = async (label, path, extra = {}) => compare(g, label, { path, auth: "auth" in extra ? extra.auth : ses }, opts);
+	await get("GET consent conf", authorizeQuery());
+	await get("GET consent public", authorizeQuery({
+		client_id: "public-app", redirect_uri: "https://public.example.test/cb",
+	}));
+	await get("GET no auth", authorizeQuery(), { auth: undefined });
+	await get("GET no auth bad client", authorizeQuery({ client_id: "nope" }), { auth: undefined });
+	await get("GET no auth prompt none", `${authorizeQuery()}&prompt=none`, { auth: undefined });
+	await get("GET prompt none valid", `${authorizeQuery()}&prompt=none`);
+	await get("GET prompt login no auth", `${authorizeQuery()}&prompt=login`, { auth: undefined });
+	await get("GET prompt create auth", `${authorizeQuery()}&prompt=create`);
+	await get("GET unknown client", authorizeQuery({ client_id: "nope" }));
+	await get("GET missing client_id", authorizeQuery({ client_id: null }));
+	await get("GET missing redirect_uri", authorizeQuery({ redirect_uri: null }));
+	await get("GET bad redirect host", authorizeQuery({ redirect_uri: "https://evil.example/cb" }));
+	await get("GET extra path redirect", authorizeQuery({ redirect_uri: "https://client.example.test/cb?x=1" }));
+	await get("GET bad response_type", authorizeQuery({ response_type: "token" }));
+	await get("GET missing response_type", authorizeQuery({ response_type: null }));
+	await get("GET bad scope", authorizeQuery({ scope: "admin" }));
+	await get("GET mixed scope", authorizeQuery({ scope: "tasks admin" }));
+	await get("GET read scope", authorizeQuery({ scope: "read" }));
+	await get("GET empty scope", authorizeQuery({ scope: "" }));
+	await get("GET missing scope", authorizeQuery({ scope: null }));
+	await get("GET missing pkce", authorizeQuery({ code_challenge: null, code_challenge_method: null }));
+	await get("GET pkce plain", authorizeQuery({ code_challenge_method: "plain" }));
+	await get("GET pkce bad method", authorizeQuery({ code_challenge_method: "foo" }));
+	await get("GET pkce method no challenge", authorizeQuery({ code_challenge: null }));
+	await get("GET valid resource", authorizeQuery({ resource: "https://todo.crowder.cloud/mcp" }));
+	await get("GET second resource", authorizeQuery({ resource: "https://other.example/mcp" }));
+	await get("GET invalid resource", authorizeQuery({ resource: "not-a-url" }));
+	await get("GET invalid resource with hash", authorizeQuery({ resource: "https://todo.crowder.cloud/mcp#x" }));
+	await get("GET device client authorize", authorizeQuery({
+		client_id: "vchat", redirect_uri: "https://client.example.test/cb",
+	}));
+	await get("GET approval prompt auto", `${authorizeQuery()}&approval_prompt=auto`);
+	await get("GET approval prompt auto public", `${authorizeQuery({
+		client_id: "public-app", redirect_uri: "https://public.example.test/cb",
+	})}&approval_prompt=auto`);
+	// Repeated resource query parameters.
+	await get("GET repeated resources", `/o/authorize/?${new URLSearchParams({
+		client_id: "conf-app", redirect_uri: "https://client.example.test/cb",
+		response_type: "code", scope: "tasks", state: "st8",
+		code_challenge: PKCE_CHALLENGE, code_challenge_method: "S256",
+	}).toString()}&resource=${encodeURIComponent("https://todo.crowder.cloud/mcp")}&resource=${encodeURIComponent("https://other.example/mcp")}`);
+
+	const approveConf = await authorizeCode(g, "POST approve conf");
+	const approvePublic = await authorizeCode(g, "POST approve public", {
+		client_id: "public-app", redirect_uri: "https://public.example.test/cb",
+	});
+	await authorizeCode(g, "POST approve with state query", {}, {});
+	await compare(g, "POST deny", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ allow: undefined }) }, opts);
+	await compare(g, "POST allow false", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ allow: "false" }) }, opts);
+	await compare(g, "POST allow 0", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ allow: "0" }) }, opts);
+	await compare(g, "POST bad client", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ client_id: "nope" }) }, opts);
+	await compare(g, "POST bad redirect", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ redirect_uri: "https://evil.example/cb" }) }, opts);
+	await compare(g, "POST missing pkce", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ code_challenge: "", code_challenge_method: "" }) }, opts);
+	await compare(g, "POST pkce plain", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ code_challenge_method: "plain" }) }, opts);
+	await compare(g, "POST bad scope", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ scope: "admin" }) }, opts);
+	await compare(g, "POST invalid resource", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ resource: "not-a-url" }) }, opts);
+	await compare(g, "POST valid resource", { method: "POST", path: "/o/authorize/", auth: ses, form: authorizeForm({ resource: "https://todo.crowder.cloud/mcp" }) }, opts);
+	await compare(g, "POST no auth", { method: "POST", path: "/o/authorize/", form: authorizeForm() }, opts);
+	// Missing CSRF: session cookie without token/origin.
+	await compare(g, "POST missing csrf", {
+		method: "POST", path: "/o/authorize/",
+		auth: { kind: "rawcookie", django: `sessionid=${seed.users.owner.session.django}`, port: `__Host-sessionid=${seed.users.owner.session.port}` },
+		form: authorizeForm(),
+	}, opts);
+	api.oauthAuthorize = { approveConf, approvePublic };
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -1475,6 +1600,7 @@ async function main() {
 	if (want("activity")) await runActivity();
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
+	if (want("oauthauth")) await runOAuthAuthorize();
 }
 
 let failed = false;
