@@ -297,6 +297,8 @@ def main():
     tables_dir.mkdir(exist_ok=True)
 
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    # Move export is a one-shot CLI; avoid psycopg pool shutdown threads taking ~20s at exit.
+    os.environ.setdefault("DB_POOL", "False")
     import django
     django.setup()
     from django.apps import apps

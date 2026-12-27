@@ -77,6 +77,7 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
     reported = 0
     total_rows = 0
     tables_checked = 0
+    mark = obj.timing_mark()
     try:
         manifest = fresh_export(tmp, env=env)
         obj_seqs = obj.sequences(base, token)
@@ -157,6 +158,7 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
             "tables": tables_checked,
             "rows": total_rows,
             "sequences": sum(1 for t in manifest["tables"] if t.get("sequence") and not (old_only and t["name"] in NEW_TABLES)),
+            **obj.timing_since(mark),
         }
     finally:
         if owned:
@@ -186,7 +188,8 @@ def main():
             print("verify: " + p, file=sys.stderr)
         print(f"verify FAILED: {res['problem_count']} problem(s)", file=sys.stderr)
         return 1
-    print(json.dumps({"step": "verify", "ok": True, "tables": res["tables"], "rows": res["rows"], "sequences": res["sequences"]}))
+    print(json.dumps({"step": "verify", "ok": True, "tables": res["tables"], "rows": res["rows"], "sequences": res["sequences"],
+                      "calls": res["calls"], "max_call_ms": res["max_call_ms"], "p95_call_ms": res["p95_call_ms"], "over_50ms": res["over_50ms"]}))
     return 0
 
 

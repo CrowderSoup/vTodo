@@ -114,10 +114,208 @@ def dj(env, code):
     return (r.stdout or "").strip()
 
 
+def run_timing(args):
+    """Real-path move timing only: old app stopped, fresh export, load, full verify, open.
+
+    Runs independent scenarios (default 452 baseline rows, 2000 and 20000 tasks with
+    matching comments/activity/sessions) against a fresh made-up Postgres database and a
+    fresh closed Worker. No old app server is started or running; nothing writes during export.
+    """
+    wait_memory()
+    ident = f"{os.getpid()}-{hashlib.sha256(str(time.time()).encode()).hexdigest()[:6]}"
+    work = Path(tempfile.mkdtemp(prefix="vtodo-move-timing-", dir=TMP))
+    pg_name = f"vtodo-timing-pg-{ident}"
+    pg_port = free_port()
+    env = os.environ.copy()
+    env.update({
+        "DATABASE_URL": f"postgres://postgres:move@127.0.0.1:{pg_port}/vtodo",
+        "SECRET_KEY": "move-timing-secret-key-not-production-0123456789abcdef",
+        "INTEGRATIONS_ENCRYPTION_KEY": "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=",
+        "DEBUG": "0",
+        "ALLOWED_HOSTS": "testserver,127.0.0.1,localhost,todo.crowder.cloud,vtodo.crowdersoup.com",
+        "VTODO_PUBLIC_URL": "https://todo.crowder.cloud",
+        "VTODO_MCP_PUBLIC_URL": "https://todo.crowder.cloud/mcp",
+        "DJANGO_SETTINGS_MODULE": "config.settings",
+        "PYTHONPATH": str(REPO),
+        "PYTHONUNBUFFERED": "1",
+        # Move scripts are single-threaded; Django's psycopg pool workers take ~20s to stop at exit.
+        "DB_POOL": "False",
+    })
+    sizes = [int(x.strip()) for x in args.timing_sizes.split(",") if x.strip()]
+    batch = int(args.timing_batch)
+    started_pg = False
+    worker_proc = None
+    results = []
+
+    def stop_worker():
+        nonlocal worker_proc
+        if not worker_proc:
+            return
+        try:
+            if worker_proc.poll() is None:
+                os.killpg(worker_proc.pid, signal.SIGTERM)
+                try:
+                    worker_proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(worker_proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        worker_proc = None
+
+    def py_script(script, extra=None, timeout=1800):
+        cmd = [str(PY), str(script), *(extra or [])]
+        started = time.time()
+        r = run(cmd, cwd=str(REPO), env=env, timeout=timeout)
+        return r, time.time() - started
+
+    try:
+        log(f"timing workdir {work}; pg {pg_name} :{pg_port}")
+        log("old app stopped: no old server is running; each export is read-only from the old database")
+        run(["docker", "run", "-d", "--rm", "--name", pg_name, "--memory=512m", "--cpus=2",
+             "--tmpfs", "/var/lib/postgresql/data:rw",
+             "-e", "POSTGRES_PASSWORD=move", "-e", "POSTGRES_DB=vtodo",
+             "-p", f"127.0.0.1:{pg_port}:5432", "postgres:17"])
+        started_pg = True
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if run(["docker", "exec", pg_name, "pg_isready", "-U", "postgres"], check=False).returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Postgres did not start")
+        for _ in range(120):
+            if run(["docker", "exec", pg_name, "psql", "-U", "postgres", "-d", "vtodo", "-c", "SELECT 1"], check=False).returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Postgres did not finish creating its database")
+
+        for size in sizes:
+            label = str(size)
+            log(f"\n=== timing scenario {label} ===")
+            stop_worker()
+            run(["docker", "exec", pg_name, "psql", "-U", "postgres", "-d", "vtodo", "-v", "ON_ERROR_STOP=1",
+                 "-c", "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"])
+            run([str(PY), "manage.py", "migrate", "--noinput"], cwd=str(REPO), env=env, timeout=600)
+            seed_path = work / f"seed-{label}.json"
+            run([str(PY), str(WORKER / "dev" / "seed_compare.py"), "--out", str(seed_path)], cwd=str(REPO), env=env, timeout=600)
+            scale_note = "baseline fixture"
+            scaled = size >= 1000
+            if scaled:
+                rscale, scale_s = py_script(WORKER / "dev" / "seed_scale.py", ["--tasks", str(size)])
+                log(rscale.stdout.strip())
+                scale_note = f"scaled tasks in {scale_s:.3f}s"
+            # Old app stopped: only this Postgres and Django management commands; no server.
+            dump = work / f"dump-{label}"
+            r_exp, t_export = py_script(MOVE / "export.py", ["--out", str(dump)])
+            log(r_exp.stdout.strip())
+            manifest = json.loads((dump / "manifest.json").read_text())
+            counts = {t["name"]: t["count"] for t in manifest["tables"]}
+            state = work / f"worker-state-{label}"
+            state.mkdir()
+            worker_port = free_port()
+            ready = work / f"ready-{label}"
+            logf = open(work / f"worker-{label}.log", "w")
+            worker_proc = subprocess.Popen(
+                ["node", str(WORKER / "dev" / "serve_pages.mjs"), "--port", str(worker_port),
+                 "--state", str(state), "--ready", str(ready),
+                 "--public-url", "https://todo.crowder.cloud", "--loader-token", TOKEN,
+                 "--secret-key", env["SECRET_KEY"]],
+                cwd=str(WORKER), env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            for _ in range(240):
+                if ready.exists():
+                    break
+                if worker_proc.poll() is not None:
+                    raise RuntimeError("timing worker exited early:\n" + (work / f"worker-{label}.log").read_text()[-3000:])
+                time.sleep(0.25)
+            if not ready.exists():
+                raise RuntimeError("timing worker did not become ready")
+            base = f"http://127.0.0.1:{worker_port}"
+            for _ in range(200):
+                try:
+                    urllib.request.urlopen(base + "/up/", timeout=1).read()
+                    break
+                except Exception:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("timing worker did not accept connections")
+            # 1) load (sensible bounded batch; finish included)
+            r_load, t_load = py_script(MOVE / "load.py", [
+                "--url", base, "--dump", str(dump), "--token", TOKEN,
+                "--run", f"timing-{label}", "--batch", str(batch), "--timing-report",
+            ])
+            log(r_load.stdout.strip())
+            ltiming = {}
+            for line in r_load.stdout.splitlines():
+                if line.startswith("LOAD_TIMING "):
+                    ltiming = json.loads(line[len("LOAD_TIMING "):])
+            # 2) explicit full verify against the OLD live database (fresh export inside)
+            r_verify, t_verify = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"])
+            vres = json.loads(r_verify.stdout.strip().splitlines()[-1])
+            if not vres.get("ok"):
+                raise RuntimeError(f"timing verify failed: {vres}")
+            # 3) open (refuses unless its own full live verify passes)
+            r_open, t_open = py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN])
+            ores = json.loads(r_open.stdout.strip().splitlines()[-1])
+            res = {
+                "scenario": f"{size} tasks" if scaled else f"{size} rows (baseline)", "tasks": counts.get("tasks_task", 0),
+                "comments": counts.get("tasks_taskcomment", 0),
+                "activity": counts.get("tasks_taskactivity", 0),
+                "sessions": counts.get("django_session", 0),
+                "total_rows": manifest.get("total_rows", 0),
+                "batch": batch,
+                "export_s": round(t_export, 3), "load_s": round(t_load, 3),
+                "verify_s": round(t_verify, 3), "open_s": round(t_open, 3),
+                "open_verified_rows": ores.get("verified_rows"),
+                "load_calls": ltiming.get("calls"),
+                "load_max_call_ms": ltiming.get("max_call_ms"),
+                "load_p95_call_ms": ltiming.get("p95_call_ms"),
+                "load_over_50ms": ltiming.get("over_50ms"),
+                "verify_max_call_ms": vres.get("max_call_ms"),
+                "verify_p95_call_ms": vres.get("p95_call_ms"),
+                "verify_over_50ms": vres.get("over_50ms"),
+                "open_max_call_ms": ores.get("max_call_ms"),
+                "open_p95_call_ms": ores.get("p95_call_ms"),
+                "open_over_50ms": ores.get("over_50ms"),
+                "old_app": "stopped",
+                "verify_source": "old live database (fresh export in verify and open)",
+                "note": scale_note,
+            }
+            if not scaled and manifest.get("total_rows") != 452:
+                raise RuntimeError(f"baseline fixture total_rows {manifest.get('total_rows')} != 452")
+            if ores.get("verified_rows") != manifest.get("total_rows"):
+                raise RuntimeError(f"open verified {ores.get('verified_rows')} rows, manifest has {manifest.get('total_rows')}")
+            for step, gotten in (("load", ltiming.get("over_50ms")), ("verify", vres.get("over_50ms")), ("open", ores.get("over_50ms"))):
+                if gotten != 0:
+                    raise RuntimeError(f"{step} had object call(s) over 50 ms: {gotten}")
+            results.append(res)
+            log("TIMING " + json.dumps(res, separators=(",", ":")))
+            log(f"timing {label}: export={res['export_s']}s load={res['load_s']}s verify={res['verify_s']}s open={res['open_s']}s; "
+                f"max object call ms load={res['load_max_call_ms']} verify={res['verify_max_call_ms']} open={res['open_max_call_ms']} (all <=50ms)")
+            stop_worker()
+            logf.close()
+    finally:
+        stop_worker()
+        if started_pg:
+            run(["docker", "rm", "-f", pg_name], check=False)
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            log("workdir kept: " + str(work))
+    log("TIMING SUMMARY " + json.dumps(results, separators=(",", ":")))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--timing", action="store_true", help="time only: export, load, full verify, open at 452/2k/20k tasks")
+    ap.add_argument("--timing-sizes", default="452,2000,20000")
+    ap.add_argument("--timing-batch", type=int, default=100)
     args = ap.parse_args()
+    if args.timing:
+        return run_timing(args)
     wait_memory()
     ident = f"{os.getpid()}-{hashlib.sha256(str(time.time()).encode()).hexdigest()[:6]}"
     work = Path(tempfile.mkdtemp(prefix="vtodo-move-proof-", dir=TMP))
@@ -143,6 +341,8 @@ def main():
         "DJANGO_SETTINGS_MODULE": "config.settings",
         "PYTHONPATH": str(REPO),
         "PYTHONUNBUFFERED": "1",
+        # Move scripts are single-threaded; Django's psycopg pool workers take ~20s to stop at exit.
+        "DB_POOL": "False",
     })
     started_pg = False
     worker_proc = None
@@ -233,7 +433,7 @@ print("ok")
         ok("export is read-only and includes all 45 tables", manifest["source"] == "postgresql" and len(manifest["tables"]) == 45 and manifest["total_rows"] > 100, (manifest["source"], len(manifest["tables"]), manifest["total_rows"]))
 
         t0 = time.time()
-        load_cmd = ["--url", base, "--dump", str(dump), "--token", TOKEN, "--run", "move-proof", "--batch", "4", "--verify"]
+        load_cmd = ["--url", base, "--dump", str(dump), "--token", TOKEN, "--run", "move-proof", "--batch", "100", "--verify"]
         r1 = py_script(MOVE / "load.py", load_cmd + ["--stop-after", "7"], check=False)
         ok("load can stop halfway", r1.returncode == 0 and "stopped halfway" in r1.stdout, (r1.returncode, r1.stdout[-200:], r1.stderr[-200:]))
         r2 = py_script(MOVE / "load.py", load_cmd, check=False)

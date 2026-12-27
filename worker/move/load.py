@@ -12,12 +12,27 @@ import argparse
 import gzip
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 
+TIMING = []
+
+
 def call(base, token, method, path, body=None):
+    started = time.perf_counter()
+    try:
+        return _call(base, token, method, path, body)
+    finally:
+        detail = ""
+        if isinstance(body, dict):
+            detail = f"{body.get('table', '')}@{body.get('cursor', '')}" if "cursor" in body else str(body.get("run", ""))
+        TIMING.append((time.perf_counter() - started, path, detail))
+
+
+def _call(base, token, method, path, body=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(base.rstrip("/") + "/" + path.lstrip("/"), data=data, method=method)
     req.add_header("x-loader-token", token)
@@ -51,10 +66,12 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--token-file", default="")
     ap.add_argument("--run", required=True)
-    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--batch", type=int, default=100)
+    ap.add_argument("--max-bytes", type=int, default=256 * 1024)
     ap.add_argument("--stop-after", type=int, default=0, help="stop after this many step calls (0 = all)")
     ap.add_argument("--no-finish", action="store_true")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--timing-report", action="store_true")
     args = ap.parse_args()
     token = args.token or (Path(args.token_file).expanduser().read_text().strip() if args.token_file else "")
     if not token:
@@ -77,17 +94,27 @@ def main():
         lines = (dump / "tables" / f"{tname}.jsonl").read_text(encoding="utf-8").splitlines()
         if len(lines) != t["count"]:
             raise SystemExit(f"{tname}: dump has {len(lines)} rows, manifest says {t['count']}")
-        for i in range(0, len(lines), args.batch):
+        i = 0
+        while i < len(lines):
             if args.stop_after and calls >= args.stop_after:
                 print(f"stopped halfway after {calls} step calls ({steps} applied); rerun the same command to resume")
                 return 0
-            rows_json = "[" + ",".join(lines[i:i + args.batch]) + "]"
+            chunk = []
+            chunk_bytes = 2
+            while i < len(lines) and len(chunk) < args.batch:
+                one = len(lines[i].encode("utf-8")) + (1 if chunk else 0)
+                if chunk and chunk_bytes + one > args.max_bytes:
+                    break
+                chunk.append(lines[i])
+                chunk_bytes += one
+                i += 1
+            rows_json = "[" + ",".join(chunk) + "]"
             out = call(args.url, token, "POST", "_load/step", {
-                "run": args.run, "table": tname, "cursor": i, "rows": rows_json,
+                "run": args.run, "table": tname, "cursor": i - len(chunk), "rows": rows_json,
             })
             calls += 1
             if not out.get("ok"):
-                raise SystemExit(f"step refused for {tname}@{i}: {out}")
+                raise SystemExit(f"step refused for {tname}@{i - len(chunk)}: {out}")
             if not out.get("replayed"):
                 steps += 1
     if args.no_finish:
@@ -137,6 +164,17 @@ def main():
         if failed:
             raise SystemExit(f"verify: {failed} table(s) differed")
         print(f"verified row by row in bounded pages: {len(manifest['tables'])} tables")
+    if args.timing_report:
+        vals = sorted(x[0] for x in TIMING)
+        p95 = vals[min(len(vals) - 1, int((len(vals) - 1) * 0.95))] if vals else 0
+        slowest = sorted(TIMING, key=lambda x: x[0], reverse=True)[:5]
+        print("LOAD_TIMING " + json.dumps({
+            "calls": len(vals),
+            "max_call_ms": round((max(vals) if vals else 0) * 1000, 1),
+            "p95_call_ms": round(p95 * 1000, 1),
+            "over_50ms": sum(1 for x in vals if x > 0.05),
+            "slowest": [{"ms": round(x[0] * 1000, 1), "path": x[1], "at": x[2]} for x in slowest],
+        }, separators=(",", ":")))
 
 
 if __name__ == "__main__":

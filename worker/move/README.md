@@ -20,6 +20,10 @@ IDs. Run the proof with `npm run prove` from `worker/`.
   changed step is refused. `--stop-after N` stops halfway; rerun the same command to resume.
 - `make_fixture.py` — test-only synthetic Django database with every table filled and odd values.
 - `t02_cases.py` — Python reference cases for T02 (time zones, Fernet, PBKDF2, Django signing, JSON).
+- Run `dev/move_proof.py --timing` for the separate real-path timings (old app stopped; fresh
+  export, load with bounded batches, full verify against the old live database, open) at 452 rows
+  and 2k/20k tasks with matching comments, activity and sessions. It checks every object call stays
+  at or below 50 ms and prints seconds per step.
 
 ## Loading rules in the object (T01)
 

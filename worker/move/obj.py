@@ -3,11 +3,33 @@ from __future__ import annotations
 
 import gzip
 import json
+import time
 import urllib.error
 import urllib.request
 
+CALL_TIMES = []
+
+
+def timing_mark():
+    return len(CALL_TIMES)
+
+
+def timing_since(mark):
+    rows = CALL_TIMES[mark:]
+    if not rows:
+        return {"calls": 0, "max_call_ms": 0.0, "p95_call_ms": 0.0, "over_50ms": 0}
+    vals = sorted(rows)
+    p95 = vals[min(len(vals) - 1, int((len(vals) - 1) * 0.95))]
+    return {
+        "calls": len(rows),
+        "max_call_ms": round(max(rows) * 1000, 1),
+        "p95_call_ms": round(p95 * 1000, 1),
+        "over_50ms": sum(1 for x in rows if x > 0.05),
+    }
+
 
 def call(base: str, token: str, method: str, path: str, body=None, timeout: int = 120):
+    started = time.perf_counter()
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(base.rstrip("/") + "/" + path.lstrip("/"), data=data, method=method)
     req.add_header("x-loader-token", token)
@@ -22,6 +44,8 @@ def call(base: str, token: str, method: str, path: str, body=None, timeout: int 
         raw = e.read()
         status = e.code
         headers = e.headers
+    finally:
+        CALL_TIMES.append(time.perf_counter() - started)
     for _ in range(3):
         if raw[:2] != b"\x1f\x8b":
             break
@@ -45,7 +69,7 @@ def state(base: str, token: str):
     return require_ok(base, token, "GET", "/_load/state")
 
 
-def dump_table(base: str, token: str, table: str, limit: int = 200):
+def dump_table(base: str, token: str, table: str, limit: int = 100):
     cols = None
     rows = []
     after = ""
