@@ -406,6 +406,9 @@ def build_cases():
         add(f"att-start-raw-{k}", T, "owner", body=raw, content_type="application/json")
     for k in ("list", "string", "number", "null", "inf"):
         crash(f"att-start-raw-{k}", 400)
+    for mode in ("", "close", "500", "quota"):
+        add(f"att-start-stale-vup-{mode or 'ok'}", f"/tasks/1/attachments/start/", "owner-stale", vup=mode,
+            json={"filename": "a.txt", "content_type": "text/plain", "size": 3})
     for mode in ("close", "500", "quota", "type", "large"):
         add(f"att-start-vup-{mode}", T, "owner", json=good, vup=mode)
     for pk in ("105", "200", "206", "300", "999", "0"):
@@ -465,6 +468,7 @@ class Bench:
         self.json_cols = {tuple(x) for x in schema["json_cols"]}
         self.took = [0.0, 0.0, 0.0]
         self.split = [0.0, 0.0, 0.0, 0.0]  # Django, Worker, Django dump, Worker dump
+        self.base_field = max(r["id"] for r in self.table("tasks_taskfield"))
 
     def reset(self, mode=""):
         self.helper.call({"cmd": "reset"})
@@ -506,9 +510,26 @@ class Bench:
             for r in rows:
                 if str(r[at]).startswith("0 unreachable:"):
                     r[at] = "0 unreachable:"
+        # A new workspace's Priority choices get random ids on both sides: check their form, then number them.
+        cols = self.schema["tables"]["tasks_taskfield"]["columns"]
+        at, pk = cols.index("options"), cols.index("id")
+        for side in (dd["tables"]["tasks_taskfield"]["rows"], wd["tables"]["tasks_taskfield"]):
+            for r in side:
+                if r[pk] <= self.base_field:
+                    continue
+                opts = json.loads(r[at]) if isinstance(r[at], str) else r[at]
+                ids = [o["id"] for o in opts]
+                if len(set(ids)) == len(ids) and all(re.fullmatch(r"[0-9a-f]{8}", i) for i in ids):
+                    for n, o in enumerate(opts):
+                        o["id"] = f"new-{n}"
+                    r[at] = json.dumps(opts) if isinstance(r[at], str) else opts
         probs = ca.compare_sessions(dd, wd, self.meta)
         probs += ca.compare_tables(dd, wd, self.schema, self.move_export, self.json_cols)
         a, b = norm_calls(self.vups["django"].calls), norm_calls(self.vups["worker"].calls)
+        if self.vups["worker"].mode == "close":
+            # workerd itself sends a GET or DELETE once more when the connection drops; the port's own
+            # loop is two tries, as in Django (the POST cases show that count).
+            a, b = [[c for i, c in enumerate(x) if c[0] == "POST" or c not in x[:i]] for x in (a, b)]
         if a != b:
             probs.append(f"vUpload calls: django={a} worker={b}")
         return probs
@@ -537,6 +558,12 @@ class Bench:
         self.took[1] += t1 - t0
         self.took[2] += time.time() - t1
         return old, new, probs
+
+    def gate(self, name):
+        """Close or open the object by the keys a move uses."""
+        r = ca.fetch_raw(self.servers.worker_port, "POST", f"/__test/t20/{name}", {**LOADER, "content-type": "application/json"}, body="{}")
+        if r["status"] != 200:
+            raise RuntimeError(f"test gate {name}: {r['status']}")
 
     def test_hook(self, name):
         r = ca.fetch_raw(self.servers.worker_port, "POST", f"/__test/t19/{name}", {**LOADER, "content-type": "application/json"}, body="{}")
@@ -593,7 +620,9 @@ def run_extra(b):
         check(f"{name}: storage trouble is 503", got["status"] == 503 and ca.header_values(got, "retry-after") == ["30"] and worker_rows() == before, got["status"])
         b.reset()
         before = worker_rows()
-        got = b.send("worker", case, {**LOADER, "x-test-fault": "closed"})
+        b.gate("close")
+        got = b.send("worker", case)
+        b.gate("open")
         check(f"{name}: closed object changes nothing", got["status"] == 503 and ca.header_values(got, "retry-after") == ["30"] and worker_rows() == before, got["status"])
         # Without the test token the fault header does nothing.
         b.reset()
@@ -602,7 +631,10 @@ def run_extra(b):
     for name, path, role in READS:
         for fault in ("before:9", "closed"):
             b.reset()
+            if fault == "closed":
+                b.gate("close")
             got = b.send("worker", {"path": path, "role": role, "method": "GET"}, {**LOADER, "x-test-fault": fault})
+            b.gate("open")
             check(f"{name}: {fault} is 503", got["status"] == 503 and ca.header_values(got, "retry-after") == ["30"], got["status"])
 
     # Rights withdrawn between the page and the click: both sides must refuse alike.
@@ -752,7 +784,7 @@ def main():
                     failed.append(case["name"])
                     log(f"FAIL {case['name']} -> {old['status']}/{new['status']}")
                     for p in probs[:5]:
-                        log(f"    {p[:600]}")
+                        log(f"    {p[:3000]}")
             for a, (n, ok) in per.items():
                 log(f"{ok:5d}/{n:<5d} {a}")
             total = sum(n for n, _ in per.values())
