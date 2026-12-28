@@ -3912,7 +3912,8 @@ async function runMcp() {
 		const get = (t) => parts.find((p) => p.type === t).value;
 		return `${get("year")}-${get("month")}-${get("day")}`;
 	};
-	const serverToday = localDate(new Date());
+	// Django's process date is UTC (TIME_ZONE = "UTC" sets the process timezone).
+	const serverToday = dateInZone("UTC");
 	const tzChoices = [
 		{ name: "plus", zone: "Pacific/Kiritimati", token: seed.mcp_extra.tzplus },
 		{ name: "minus", zone: "Pacific/Pago_Pago", token: seed.mcp_extra.tzminus },
