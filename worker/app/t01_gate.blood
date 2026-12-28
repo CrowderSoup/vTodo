@@ -109,6 +109,9 @@ pub fn t01_receipt_get(o: artery.Durable, id: str) -> Option<str> needs { artery
 
 /// Keeps an answer under `id`; `now` "" is the clock.
 pub fn t01_receipt_put(o: artery.Durable, id: str, answer: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+    // A lost answer is asked for again at once, so what is older than ten minutes can go. Whole
+    // boards are in here: they don't wait for the hourly purge.
+    let _ = o.exec("DELETE FROM request_receipts WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', CASE ?1 WHEN '' THEN 'now' ELSE ?1 END, '-10 minutes')", [t00_textv(now.clone())])?
     let sql = "INSERT OR REPLACE INTO request_receipts (id, answer, created_at) VALUES (?, ?, CASE ?3 WHEN '' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?3 END)"
     if answer.len() <= T01_RECEIPT_PART {
         let _ = o.exec(sql, [t00_textv(id), t00_textv(answer), t00_textv(now)])?
@@ -123,6 +126,15 @@ pub fn t01_receipt_put(o: artery.Durable, id: str, answer: str, now: str) needs 
         from = to
     }
     let _ = o.exec(sql, [t00_textv(id), t00_textv("parts:${count}"), t00_textv(now)])?
+}
+
+/// The key of a web action's own receipt, or "" without a request id. Made only after the person
+/// is known: it holds for that person, this operation and exactly this request (action, address
+/// values, form, session), so an id alone never gives an answer.
+pub fn t01_web_receipt_key(op: str, person: i64, args_json: str) -> str {
+    let request_id = t00_str_arg(t00_parse(args_json.clone()) ?? std.json.Value.Null, "request_id", "")
+    if request_id.len() == 0 || person <= 0 { return "" }
+    "web:${op}:${t01_gate_sha("${person}|${args_json}")}"
 }
 
 /// Runs one guarded object operation, using request_receipts when the write was given a

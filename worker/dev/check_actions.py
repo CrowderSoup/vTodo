@@ -1537,7 +1537,7 @@ def main():
         if servers:
             servers.stop()
         if started_container:
-            cp.run(["docker", "rm", "-f", pg_name])
+            cp.run(["docker", "rm", "-f", "-v", pg_name])
         if not keep:
             try:
                 shutil.rmtree(WORK)

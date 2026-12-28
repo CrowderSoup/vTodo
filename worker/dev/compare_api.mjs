@@ -92,7 +92,7 @@ async function cleanup() {
 	try { if (djangoAsgiChild) { djangoAsgiChild.kill("SIGTERM"); await new Promise((r) => { djangoAsgiChild.once("exit", r); setTimeout(r, 2000); }); } } catch {}
 	try { if (mf) await mf.dispose(); } catch {}
 	try { if (vup.server) await new Promise((r) => vup.server.close(r)); } catch {}
-	try { if (containerStarted) { run("docker", ["rm", "-f", pgName]); containerStarted = false; } } catch {}
+	try { if (containerStarted) { run("docker", ["rm", "-f", "-v", pgName]); containerStarted = false; } } catch {}
 	try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
 }
 
@@ -102,7 +102,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 process.on("exit", () => {
 	try { if (djangoChild) djangoChild.kill("SIGKILL"); } catch {}
 	try { if (djangoAsgiChild) djangoAsgiChild.kill("SIGKILL"); } catch {}
-	try { if (containerStarted) run("docker", ["rm", "-f", pgName]); } catch {}
+	try { if (containerStarted) run("docker", ["rm", "-f", "-v", pgName]); } catch {}
 });
 
 async function startPostgres(pgPort) {

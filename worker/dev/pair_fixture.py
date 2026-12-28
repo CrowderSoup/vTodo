@@ -420,7 +420,7 @@ class Pair:
         if self.servers:
             self.servers.stop()
         if self.pg_name:
-            run(["docker", "rm", "-f", self.pg_name])
+            run(["docker", "rm", "-f", "-v", self.pg_name])
         if self.work.exists():
             shutil.rmtree(self.work, ignore_errors=True)
         return False

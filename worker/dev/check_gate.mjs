@@ -344,6 +344,41 @@ try {
     ok(kept.length > 2 && !kept.includes(chosen), "no receipt has a chosen id");
   }
 
+  // The same id asked again (only a test can: loader token): the same person's same request gives
+  // the kept answer; another body, another action or another person does its own work; signed
+  // out gets nothing.
+  {
+    await seed([
+      "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (79,'member','2026-01-01T00:00:00Z',77,14)",
+      `UPDATE django_session SET session_data = '{"user_id":77,"active_workspace_id":14}' WHERE session_key = '${sha("sess77")}'`,
+    ], seedVersion++);
+    const same = (who, fields, now = NOW) => ({ method: "POST", body: new URLSearchParams(fields).toString(),
+      headers: { ...webHeaders, ...LOADER, cookie: `__Host-sessionid=${who}; __Host-csrftoken=${csrf}`, "content-type": "application/x-www-form-urlencoded", "x-test-request-id": "same-id", "x-vtodo-now": String(now) } });
+    const count = async (t) => (await snapshot())[t].length;
+    const step = async (what, p, table, plus, init, status) => {
+      const n0 = await count(table), r = await raw(p, init), n1 = await count(table);
+      ok(n1 === n0 + plus && (status ? r.status === status : r.status < 400), `same id, ${what}: ${r.status}, ${n1 - n0} new, expected ${plus}`, r.text.slice(0, 200));
+      return r;
+    };
+    const create = "board/tasks/panel/create/", F = { title: "Same", status: "todo" };
+    const first = await step("first", create, "tasks_task", 1, same("sess1", F));
+    const again = await step("the same again", create, "tasks_task", 0, same("sess1", F));
+    ok(first.text.length > 100 && again.text.length === first.text.length, "same id, the same again: the first answer");
+    await step("another body", create, "tasks_task", 1, same("sess1", { ...F, title: "Other" }));
+    await step("another person", create, "tasks_task", 1, same("sess77", F));
+    await step("signed out", create, "tasks_task", 0, same("nobody", F), 302);
+    const done = (id) => `my-work/tasks/${id}/complete/`;
+    const own = (await snapshot()).tasks_task.at(-1)[0];
+    await step("My work", done(own), "tasks_taskactivity", 1, same("sess77", {}));
+    await step("My work again", done(own), "tasks_taskactivity", 0, same("sess77", {}));
+    // Kept for ten minutes, also without the timer.
+    const kept = () => count("request_receipts");
+    ok(await kept() > 3, "receipts are kept");
+    await step("a write eleven minutes later", create, "tasks_task", 1, same("sess1", F, NOW + 660));
+    const left = (await snapshot()).request_receipts.filter((r) => JSON.stringify(r).includes("web:"));
+    ok(left.length === 1, `only the newest web receipt is left (${left.length})`);
+  }
+
   // Job finish race (scheduled purge job held at t23_job_finish)
   await race("job finish", "t23_job_finish", () =>
     raw("api/_test/scheduled", { method: "POST", headers: { ...JSONL, "x-vtodo-now": String(NOW) }, body: JSON.stringify({ action: "purge", nowMs: NOW * 1000 }) }));

@@ -298,7 +298,7 @@ def run_timing(args):
     finally:
         stop_worker()
         if started_pg:
-            run(["docker", "rm", "-f", pg_name], check=False)
+            run(["docker", "rm", "-f", "-v", pg_name], check=False)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
         else:
@@ -592,7 +592,7 @@ print('SEQ', last_value, is_called)
         except Exception:
             pass
         if started_pg:
-            run(["docker", "rm", "-f", pg_name], check=False)
+            run(["docker", "rm", "-f", "-v", pg_name], check=False)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
         else:

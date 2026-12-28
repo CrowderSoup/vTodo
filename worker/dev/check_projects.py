@@ -1065,7 +1065,7 @@ def main():
         for v in vups.values():
             v.stop()
         if started:
-            cp.run(["docker", "rm", "-f", pg_name])
+            cp.run(["docker", "rm", "-f", "-v", pg_name])
         if "--keep" not in args:
             shutil.rmtree(WORK, ignore_errors=True)
 
