@@ -51,7 +51,7 @@ def read_rows(path: Path, count: int):
 
 def fresh_export(out_dir: Path, env=None):
     cmd = [sys.executable, str(HERE / "export.py"), "--out", str(out_dir)]
-    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env or os.environ.copy(), capture_output=True, text=True)
+    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env or os.environ.copy(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         stdout, stderr = proc.communicate()
     except BaseException:
