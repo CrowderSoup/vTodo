@@ -3479,6 +3479,32 @@ async function runFieldHistory() {
 	await compareTables("field history");
 }
 
+async function runRecurrenceFields() {
+	const g = group("recurrence fields");
+	const owner = makeAuth("owner", "api");
+	const shared = { "x-workspace-id": "14" };
+	for (const [n, how] of [[1, "patch"], [2, "move"]]) {
+		const made = expectStatus(g, `create ${how}`, await compare(g, `create ${how}`, {
+			method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared,
+			body: { title: `Comes back ${n}`, recurrence_days: 3, due_date: "2026-03-01", custom_fields: { "Waiting on": 2, Priority: "Normal", Score: 1.5 }, field_reasons: { "Waiting on": "their draft" } },
+		}), 201);
+		const id = made.d.json?.id;
+		// A reason outlives its field's "ask why" switch being turned off. The value then
+		// comes back with the next task, the reason still doesn't.
+		await bothSql([`UPDATE tasks_taskfield SET ask_reason = FALSE WHERE id = 12`], []);
+		const spec = how === "patch"
+			? { method: "PATCH", path: `/api/v1/tasks/${id}/`, body: { status: "done" } }
+			: { method: "POST", path: `/api/v1/tasks/${id}/move/`, body: { new_status: "done" } };
+		expectStatus(g, `complete by ${how}`, await compare(g, `complete by ${how}`, { ...spec, auth: owner, headers: shared }), 200);
+		const next = await compare(g, `the next one after ${how}`, { path: `/api/v1/tasks/${id + 1}/`, auth: owner, headers: shared });
+		expectSame(g, `the next one after ${how} asks nobody`, {}, next.w.json?.field_reasons ?? null);
+		await bothSql([`UPDATE tasks_taskfield SET ask_reason = TRUE WHERE id = 12`], []);
+	}
+	await compareTables("recurrence fields");
+}
+
+// Folding a workspace into a project has no API route; Django's own function is the
+// reference, the port's object operation the thing under test.
 async function runFold() {
 	const g = group("fold and move");
 	const at = (n) => `'2025-01-01T00:00:${String(n).padStart(2, "0")}Z'`;
@@ -4543,6 +4569,7 @@ async function main() {
 	if (want("activity")) await runActivity();
 	if (want("mcp")) await runMcp();
 	if (want("fieldhistory")) await runFieldHistory();
+	if (want("recurfields")) await runRecurrenceFields();
 	if (want("fold")) await runFold();
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
