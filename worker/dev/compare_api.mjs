@@ -3458,6 +3458,27 @@ async function workerOp(op, args) {
 	return JSON.parse(buf.toString("utf8"));
 }
 
+async function runFieldHistory() {
+	const g = group("field history");
+	const owner = makeAuth("owner", "api");
+	const member = makeAuth("member", "api");
+	const shared = { "x-workspace-id": "14" };
+	const made = expectStatus(g, "create with reasons", await compare(g, "create with reasons", {
+		method: "POST", path: "/api/v1/tasks/", auth: owner, headers: shared,
+		body: { title: "History of fields", custom_fields: { Notes: "é🚀".repeat(300), "Waiting on": 2 }, field_reasons: { "Waiting on": "r".repeat(700) } },
+	}), 201);
+	const id = made.d.json?.id;
+	const patch = async (label, body) => expectStatus(g, label, await compare(g, label, { method: "PATCH", path: `/api/v1/tasks/${id}/`, auth: member, headers: shared, body }), 200);
+	await patch("someone else changes the owner's fields", { custom_fields: { Notes: "ü".repeat(400), Score: 2 } });
+	await patch("exactly 255 and 256 characters", { custom_fields: { Notes: "a".repeat(255) } });
+	await patch("256 characters", { custom_fields: { Notes: "b".repeat(256) } });
+	await patch("new value with a long reason", { custom_fields: { "Waiting on": 1 }, field_reasons: { "Waiting on": "x".repeat(600) } });
+	await patch("same value with a long reason", { field_reasons: { "Waiting on": "y€".repeat(300) } });
+	await patch("clear", { custom_fields: { "Waiting on": null, Notes: "" } });
+	await compare(g, "activity", { path: `/api/v1/tasks/${id}/activity/`, auth: owner, headers: shared });
+	await compareTables("field history");
+}
+
 async function runFold() {
 	const g = group("fold and move");
 	const at = (n) => `'2025-01-01T00:00:${String(n).padStart(2, "0")}Z'`;
@@ -4521,6 +4542,7 @@ async function main() {
 	if (want("movews")) await runMoveWs();
 	if (want("activity")) await runActivity();
 	if (want("mcp")) await runMcp();
+	if (want("fieldhistory")) await runFieldHistory();
 	if (want("fold")) await runFold();
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
