@@ -592,24 +592,12 @@ pub fn t13_export_data(o: artery.Durable, args_json: str) -> str needs { artery.
     if mut_ws <= 0 || t10_membership_role(o, viewer, mut_ws)? == "" { return t00_err("workspace_not_found") }
     let ws_rows = o.sql("SELECT name FROM workspaces_workspace WHERE id = ?", [t00_value(mut_ws)])?
     let ws_name = if ws_rows.len() > 0 { ws_rows[0].text("name") } else { "".clone() }
-    let rows = o.sql("SELECT title, notes, tags, due_date, due_time, duration_minutes, is_archived, recurrence_days, recurrence_from, ical_uid, created_at, updated_at, completed_at FROM tasks_task WHERE workspace_id = ? ORDER BY created_at, id", [t00_value(mut_ws)])?
+    // SQLite writes each task's JSON itself: 20,000 tasks have to fit in a call under 100 ms.
+    // A field that is empty isn't written; t13_export_render reads a missing one the same way.
+    let opt = "CASE WHEN COALESCE(due_date, '') <> '' THEN ',\"due_date\":' || json_quote(due_date) ELSE '' END || CASE WHEN COALESCE(due_time, '') <> '' THEN ',\"due_time\":' || json_quote(due_time) ELSE '' END || CASE WHEN completed_at IS NOT NULL THEN ',\"completed_at\":' || json_quote(completed_at) ELSE '' END || CASE WHEN duration_minutes IS NOT NULL THEN ',\"duration_minutes\":' || duration_minutes ELSE '' END || CASE WHEN recurrence_days IS NOT NULL THEN ',\"recurrence_days\":' || recurrence_days || ',\"recurrence_from\":' || json_quote(recurrence_from) ELSE '' END || CASE WHEN is_archived <> 0 THEN ',\"is_archived\":true' ELSE '' END || CASE WHEN COALESCE(tags, '[]') <> '[]' THEN ',\"tags\":' || tags ELSE '' END || CASE WHEN notes <> '' THEN ',\"notes\":' || json_quote(notes) ELSE '' END"
+    let rows = o.sql("SELECT '{\"title\":' || json_quote(title) || ',\"ical_uid\":' || json_quote(ical_uid) || ',\"created_at\":' || json_quote(created_at) || ',\"updated_at\":' || json_quote(updated_at) || ${opt} || '}' AS task FROM tasks_task WHERE workspace_id = ? ORDER BY created_at, id", [t00_value(mut_ws)])?
     let tasks: Vec<str> = []
-    for r in rows {
-        let tags_raw = if r.is_null("tags") { "null".clone() } else { r.text("tags") }
-        tasks.push(t00_jobj([
-            ("title", t00_jstr(r.text("title"))), ("notes", t00_jstr(r.text("notes"))),
-            ("tags", tags_raw),
-            ("due_date", if r.is_null("due_date") { "null".clone() } else { t00_jstr(r.text("due_date")) }),
-            ("due_time", if r.is_null("due_time") { "null".clone() } else { t00_jstr(r.text("due_time")) }),
-            ("duration_minutes", if r.is_null("duration_minutes") { "null".clone() } else { t00_jnum(r.int("duration_minutes")) }),
-            ("is_archived", t00_jbool(r.int("is_archived") != 0)),
-            ("recurrence_days", if r.is_null("recurrence_days") { "null".clone() } else { t00_jnum(r.int("recurrence_days")) }),
-            ("recurrence_from", t00_jstr(r.text("recurrence_from"))),
-            ("ical_uid", t00_jstr(r.text("ical_uid"))),
-            ("created_at", t00_jstr(r.text("created_at"))), ("updated_at", t00_jstr(r.text("updated_at"))),
-            ("completed_at", if r.is_null("completed_at") { "null".clone() } else { t00_jstr(r.text("completed_at")) }),
-        ]))
-    }
+    for r in rows { tasks.push(r.text("task")) }
     t00_ok([("workspace_name", t00_jstr(ws_name)), ("tasks", t00_jarr(tasks))])
 }
 

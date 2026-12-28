@@ -488,9 +488,16 @@ fn t10_spawn_recurrence(o: artery.Durable, task_id: i64, actor_id: i64, source: 
 }
 
 fn t10_move_internal(o: artery.Durable, task_id: i64, actor_id: i64, new_slug: str, source: str, now: str, now_epoch: i64, local_date: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let .Some(t) = t10_task_row(o, task_id)? else { return t00_err("task_not_found") }
+    let err = t10_move_apply(o, task_id, actor_id, new_slug, source, now.clone(), now_epoch, local_date)?
+    if err.len() > 0 { return t00_err(err) }
+    t10_update_task_json(o, task_id, actor_id, now)?
+}
+
+/// The move itself; an error's name, or "".
+fn t10_move_apply(o: artery.Durable, task_id: i64, actor_id: i64, new_slug: str, source: str, now: str, now_epoch: i64, local_date: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(t) = t10_task_row(o, task_id)? else { return "task_not_found" }
     let ws = t.int("workspace_id")
-    let .Some(to_done) = t10_status_done(o, ws, new_slug.clone())? else { return t00_err("invalid_status") }
+    let .Some(to_done) = t10_status_done(o, ws, new_slug.clone())? else { return "invalid_status" }
     let old = t.text("status")
     let was_done = !t.is_null("completed_at")
     let mut_transition = "stay"
@@ -524,7 +531,7 @@ fn t10_move_internal(o: artery.Durable, task_id: i64, actor_id: i64, new_slug: s
     if mut_transition == "complete" {
         t10_spawn_recurrence(o, task_id, actor_id, source, now.clone(), now_epoch, local_date)?
     }
-    t10_update_task_json(o, task_id, actor_id, now.clone())?
+    ""
 }
 
 fn t10_apply_fields(o: artery.Durable, args: std.json.Value, task_id: i64, ws: i64, actor: i64, source: str, now: str, history: bool) -> (bool, str) needs { artery.Storage } fails { artery.BindingError } {
@@ -889,6 +896,65 @@ pub fn t10_task_move(o: artery.Durable, args_json: str) -> str needs { artery.St
     if t00_str_arg(parsed, "error", "").len() > 0 { return out }
     let _ = t23_live_emit(o, ws, "task".clone(), "moved".clone(), task_id, now.clone())?
     t00_ok([("task", out)])
+}
+
+/// The list's bulk actions: `ids` are tasks of `ws` in the order to change them, and the caller
+/// checked that `actor` may write there. The same rows as one t10_task_move after another, in
+/// one pass, so many tasks fit in one call. False: that status isn't in this workspace.
+pub fn t10_tasks_move_many(o: artery.Durable, ws: i64, actor: i64, ids: Vec<i64>, slug: str, source: str, now: str, now_epoch: i64, local_date: str) -> bool needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(to_done) = t10_status_done(o, ws, slug.clone())? else { return false }
+    let all: Vec<str> = []
+    for id in ids { all.push(t00_jnum(id)) }
+    let rows = o.sql("SELECT t.id AS id, CASE WHEN COALESCE(t.recurrence_days, 0) > 0 THEN 1 ELSE 0 END AS repeats, t.completed_at IS NOT NULL AS was_done FROM json_each(?) j CROSS JOIN tasks_task t ON t.id = j.value WHERE +t.workspace_id = ? AND t.status <> ? ORDER BY j.key", [t00_textv(t00_jarr(all)), t00_value(ws), t00_textv(slug.clone())])?
+    let moved: Vec<i64> = []
+    let list: Vec<str> = []
+    let one_by_one = false
+    for r in rows {
+        moved.push(r.int("id"))
+        list.push(t00_jnum(r.int("id")))
+        if to_done && r.int("was_done") == 0 && r.int("repeats") != 0 { one_by_one = true }
+    }
+    if moved.len() == 0 { return true }
+    if one_by_one {
+        // Completing a repeating task makes its next one, between the others' history.
+        for id in moved {
+            let mm = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
+            let _ = t10_move_apply(o, id, actor, slug.clone(), source.clone(), now.clone(), now_epoch, local_date.clone())?
+            let nn = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
+            if nn[0].int("m") > mm[0].int("m") { let _ = t19_obj_fix_ical_uid(o, nn[0].int("m"))? }
+        }
+    } else {
+        let picked = t00_jarr(list)
+        let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) SELECT t.id, ?, 'moved', 'status', CASE WHEN length(t.status) > 255 THEN substr(t.status, 1, 254) || '…' ELSE t.status END, ?, ?, ?, t.id, t.workspace_id, t.user_id FROM json_each(?) j CROSS JOIN tasks_task t ON t.id = j.value ORDER BY j.key", [
+            t00_textv(vsuite.lower(source)), t00_textv(t10_fmt(slug.clone())), t00_textv(now.clone()), if actor > 0 { t00_value(actor) } else { artery.Value.Null }, t00_textv(picked.clone()),
+        ])?
+        if to_done {
+            let _ = o.exec("UPDATE tasks_task SET status = ?, previous_status = CASE WHEN completed_at IS NULL THEN status ELSE previous_status END, completed_at = COALESCE(completed_at, ?), claimed_by_id = NULL, claim_expires_at = NULL, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))", [
+                t00_textv(slug), t00_textv(now.clone()), t00_textv(now.clone()), t00_textv(picked),
+            ])?
+        } else {
+            let _ = o.exec("UPDATE tasks_task SET status = ?, previous_status = CASE WHEN completed_at IS NULL THEN previous_status ELSE '' END, completed_at = NULL, updated_at = ? WHERE id IN (SELECT value FROM json_each(?))", [
+                t00_textv(slug), t00_textv(now.clone()), t00_textv(picked),
+            ])?
+        }
+    }
+    let _ = t23_live_emit_many(o, ws, "task", "moved", moved, now)?
+    true
+}
+
+/// As t10_tasks_move_many, for one t10_task_reschedule after another; `due` "" clears the date
+/// and with it the time.
+pub fn t10_tasks_reschedule_many(o: artery.Durable, ws: i64, actor: i64, ids: Vec<i64>, due: str, now: str) needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let list: Vec<str> = []
+    for id in ids { list.push(t00_jnum(id)) }
+    let picked = t00_jarr(list)
+    let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) SELECT t.id, 'web', 'updated', f.name, CASE f.n WHEN 0 THEN COALESCE(t.due_date, '') ELSE t.due_time END, CASE f.n WHEN 0 THEN ?1 ELSE '' END, ?2, ?3, t.id, t.workspace_id, t.user_id FROM json_each(?4) j CROSS JOIN tasks_task t ON t.id = j.value CROSS JOIN (SELECT 0 AS n, 'due_date' AS name UNION ALL SELECT 1, 'due_time') f WHERE +t.workspace_id = ?5 AND ((f.n = 0 AND COALESCE(t.due_date, '') <> ?1) OR (f.n = 1 AND ?1 = '' AND COALESCE(t.due_time, '') <> '')) ORDER BY j.key, f.n", [
+        t00_textv(due.clone()), t00_textv(now.clone()), if actor > 0 { t00_value(actor) } else { artery.Value.Null }, t00_textv(picked.clone()), t00_value(ws),
+    ])?
+    let _ = o.exec("UPDATE tasks_task SET due_date = NULLIF(?1, ''), due_time = CASE WHEN ?1 = '' THEN NULL ELSE due_time END, updated_at = ?2 WHERE +workspace_id = ?3 AND id IN (SELECT value FROM json_each(?4))", [
+        t00_textv(due), t00_textv(now.clone()), t00_value(ws), t00_textv(picked),
+    ])?
+    let _ = t23_live_emit_many(o, ws, "task", "updated", ids, now)?
 }
 
 pub fn t10_task_reschedule(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {

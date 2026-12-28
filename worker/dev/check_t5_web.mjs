@@ -13,7 +13,7 @@ let checks = 0;
 const slow = [], broken = [];
 const cookie = `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`;
 async function ask(method, path, fields) {
-  const headers = { cookie, origin, "x-csrftoken": csrf, "x-vtodo-now": String(NOW), "x-bench": "1" };
+  const headers = { cookie, origin, "x-csrftoken": csrf, "x-vtodo-now": String(NOW), "x-bench": "1", "accept-encoding": "identity" };
   let body;
   if (method === "POST") { const json = typeof fields === "string"; headers["content-type"] = json ? "application/json" : "application/x-www-form-urlencoded"; body = json ? fields : new URLSearchParams(fields ?? {}).toString(); }
   const r = await ctx.mf.dispatchFetch(`${origin}/${path}`, { method, headers, body, redirect: "manual" });
@@ -82,6 +82,9 @@ try {
     "projects/100/", "workspaces/15/", "workspaces/15/inbox/", "workspaces/new/",
     "settings/", "settings/board/", "settings/api/", "settings/calendar/", "settings/api-token/"]) await measure(`GET /${p}`, "GET", () => [p]);
   await measure("GET export.ics", "GET", () => ["settings/export.ics"]);
+  const ics = (await ask("GET", "settings/export.ics")).text;
+  checks++;
+  if ((ics.match(/^BEGIN:VTODO/gm) ?? []).length !== N) broken.push(`export.ics has ${(ics.match(/^BEGIN:VTODO/gm) ?? []).length} of ${N} tasks`);
   for (const tail of ["", "edit/", "panel/", "panel/edit/"]) await measure(`GET task ${tail}`, "GET", (i) => [`board/tasks/${open(i)}/${tail}`]);
   // Writes
   const B = { board_id: "15" };
@@ -118,7 +121,7 @@ try {
   await measure("new workspace", "POST", (i) => ["workspaces/new/", { name: `W ${i}` }]);
   await measure("switch", "POST", () => ["workspaces/switch/", { workspace: "15", next: "/board/" }]);
   await measure("new field", "POST", (i) => ["settings/fields/", { name: `F ${i}`, kind: "text", type: "text" }]);
-  await measure("delete field", "POST", (i) => [`settings/fields/${2 + i}/delete/`]);
+  await measure("move field", "POST", (i) => ["settings/fields/1/move/", { direction: i % 2 ? "up" : "down" }]);
   await measure("new agent", "POST", (i) => ["settings/agents/create/", { name: `Agent ${i}` }]);
   await measure("archive done", "POST", () => ["board/archive-done/", B]);
   await measure("fold workspace", "POST", (i) => ["workspaces/fold/", { target: "14" }]);

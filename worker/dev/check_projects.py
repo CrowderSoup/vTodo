@@ -811,7 +811,9 @@ def run_browser_checks(b, meta):
     # Leak test over this package's pages for every person, following same-site redirects.
     roles = [("owner", "owner"), ("member", "member"), ("viewer (viewer role)", "viewer"),
              ("person outside workspace", "outsider"), ("agent", "agent"), ("signed out", None)]
-    paths = ["/workspaces/new/", "/projects/30/", "/projects/33/", "/workspaces/14/", "/workspaces/14/inbox/"]
+    paths = ["/workspaces/new/", "/projects/30/", "/projects/33/", "/workspaces/14/", "/workspaces/14/inbox/",
+             # Where the seed's device, OAuth app and waitlist markers do belong.
+             "/settings/", "/admin-panel/"]
     marker_allowed = {m["word"]: set(m["allowed"]) for m in meta["markers"]}
     responses = {"django": [], "worker": []}
 
