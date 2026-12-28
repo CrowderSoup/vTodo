@@ -149,6 +149,11 @@ except AccountLinkError as e:
                     if line.strip():
                         d_rows.append(json.loads(line))
             w_rows = base.worker_table(self.pair, name)
+            if name == "request_receipts":
+                # The Worker's own: kept answers for ten minutes. Django has no such rows.
+                ok(not d_rows, f"{label}: Django has no receipts ({len(d_rows)})")
+                checked += 1
+                continue
             if name == "django_session":
                 # Compare Django's seeded session rows were untouched by reference rule,
                 # and every Worker-added session belongs to a successful sign-in.
