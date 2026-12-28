@@ -6,7 +6,7 @@ import { Data as BaseData } from "./build/worker.js";
 import { staticFiles } from "./build/static.mjs";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 import { openSse } from "./vendor/vsuite/js/sse.mjs";
-import { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT } from "./gate_exempt.mjs";
+import { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_RECEIPT } from "./gate_exempt.mjs";
 
 // Shared vSuite rule: outbound fetch never follows redirects and always times out.
 let envSingleton = null;
@@ -216,13 +216,64 @@ function dataStub(env, ctx) {
 	} catch {}
 	return null;
 }
+// A call can fail after the object kept its work (a deploy, a restart). So every operation that
+// writes goes with an id, the object stores its answer under it in the same atomic call, and the
+// Worker asks again with the same id, on a new stub: the first answer comes back, nothing is done twice.
+function withReceipt(args, nowIso) {
+	const cut = args.indexOf("\n");
+	const line = cut < 0 ? args : args.slice(0, cut);
+	let text;
+	try { text = JSON.parse(line); } catch { return null; }
+	if (typeof text !== "string") return null;
+	text = text.trim();
+	if (!text.startsWith("{")) return null;
+	let doc;
+	try { doc = JSON.parse(text); } catch { return null; }
+	if (typeof doc._request_id === "string" && doc._request_id.length > 0) return args;
+	// Put in as text: numbers beyond 2^53 stay as they are.
+	const rest = text.slice(1).trim();
+	const id = `{"_request_id":"${crypto.randomUUID()}"${nowIso ? `,"_receipt_now":${JSON.stringify(nowIso)}` : ""}${rest === "}" ? "" : ","}${rest}`;
+	return JSON.stringify(id) + (cut < 0 ? "" : args.slice(cut));
+}
+async function callObject(stub, op, args, name, nowIso) {
+	const lost = (answer) => {
+		if (!answer[0] || dropAfterCommit.count <= 0 || dropAfterCommit.op !== op) return;
+		dropAfterCommit.count--;
+		throw new Error("test: response lost after commit");
+	};
+	const sent = GATE_RECEIPT.has(op) ? withReceipt(args, nowIso) : null;
+	if (sent === null) {
+		// A read, a page, or an operation whose caller asks again with the id it made itself.
+		const answer = await stub().artery(op, args, name);
+		lost(answer);
+		return answer;
+	}
+	for (let attempt = 0; ; attempt++) {
+		let answer, error;
+		try { answer = await stub().artery(op, sent, name); lost(answer); } catch (e) { error = e; }
+		if (!error && (answer[0] || String(answer[1]).startsWith("vtodo-closed"))) return answer;
+		if (attempt === 3 || error?.overloaded) { if (error) throw error; return answer; }
+		await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+	}
+}
+function appFetch(request, env, ctx) {
+	const ns = env?.DATA ?? ctx?.exports?.Data ?? ctx?.exports?.DATA;
+	if (!ns || typeof ns.idFromName !== "function") return app.fetch(request, env, ctx);
+	const nowIso = request.headers.get("x-vtodo-now-iso") ?? "";
+	const DATA = {
+		idFromName: (n) => ns.idFromName(n),
+		idFromString: (s) => ns.idFromString(s),
+		get: (id) => ({ artery: (op, args, name) => callObject(() => ns.get(id), op, args, name, nowIso) }),
+	};
+	return app.fetch(request, { ...env, DATA }, ctx);
+}
 async function callScheduledInternal(env, ctx, payload) {
 	const req = new Request("http://localhost/__vtodo/scheduled", {
 		method: "POST",
 		headers: { "content-type": "application/json", "x-vtodo-internal-cron": "1" },
 		body: JSON.stringify(payload),
 	});
-	return await app.fetch(req, env, ctx);
+	return await appFetch(req, env, ctx);
 }
 export class Data extends BaseData {
 	_syncClosedReason() {
@@ -241,25 +292,7 @@ export class Data extends BaseData {
 		if (held) await held;
 		const wrapperOp = GATE_WAIT.has(op) ? "t01_obj_call_wait" : "t01_obj_call";
 		const wrappedArgs = JSON.stringify(op) + "\n" + JSON.stringify(args);
-		let writable = false;
-		try {
-			const first = String(args).split("\n")[0];
-			const encoded = JSON.parse(first);
-			const parsed = typeof encoded === "string" ? JSON.parse(encoded) : encoded;
-			writable = !!(parsed && typeof parsed === "object" && typeof parsed._request_id === "string" && parsed._request_id.length > 0);
-		} catch {}
-		let ok = false, out = "";
-		for (let attempt = 0; attempt < 4; attempt++) {
-			try { [ok, out] = await super.artery(wrapperOp, wrappedArgs, name); }
-			catch (e) { ok = false; out = String(e?.message ?? e); }
-			if (ok && writable && dropAfterCommit.count > 0 && dropAfterCommit.op === op) {
-				dropAfterCommit.count--;
-				ok = false;
-				out = "test: response lost after commit";
-			}
-			if (ok || !writable || attempt === 3) break;
-			await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
-		}
+		const [ok, out] = await super.artery(wrapperOp, wrappedArgs, name);
 		if (!ok) return [ok, out];
 		let inner;
 		try { inner = JSON.parse(out); } catch { return [false, "vtodo-bad-wrapper"]; }
@@ -328,7 +361,7 @@ async function closedGate(url, env, ctx) {
 	gu.pathname = "/__vtodo_gate";
 	gu.search = "";
 	try {
-		return await app.fetch(new Request(gu.href, { method: "GET" }), env, ctx);
+		return await appFetch(new Request(gu.href, { method: "GET" }), env, ctx);
 	} catch {
 		return null;
 	}
@@ -429,7 +462,7 @@ export default {
 		const internal = new Request(request.url, { method: appMethod, headers, body: ["GET", "HEAD"].includes(appMethod) ? undefined : request.body, redirect: "manual" });
 		const isLive = /^\/api\/v1\/events\/?$/.test(url.pathname) || /^\/events\/?$/.test(url.pathname);
 		if (isLive) {
-			const lr = await app.fetch(internal, env, ctx);
+			const lr = await appFetch(internal, env, ctx);
 			if (lr.status !== 200 || lr.headers.get("x-vtodo-live") !== "events") {
 				const { out } = cleanHeaders(lr);
 				return finishResponse(request, lr, out, env.LOADER_TESTING === "1");
@@ -460,7 +493,7 @@ export default {
 		}
 		let response;
 		try {
-			response = await app.fetch(internal, env, ctx);
+			response = await appFetch(internal, env, ctx);
 		} catch (err) {
 			// Storage/object trouble is an error (503), never a 500 or a sign-in redirect.
 			const headers = new Headers({ "content-type": "text/plain; charset=utf-8", "retry-after": "30", "cache-control": "no-store" });

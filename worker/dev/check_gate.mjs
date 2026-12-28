@@ -33,7 +33,7 @@ for (const rawLine of objSrc.slice(a, b).split("\n")) {
 }
 ok(serviceOps.length >= 150, `object service operations listed (${serviceOps.length})`);
 const gateMod = await import(new URL("../gate_exempt.mjs", import.meta.url));
-const { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_GATED } = gateMod;
+const { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_GATED, GATE_WRITERS, GATE_RECEIPT, GATE_OWN_RECEIPT, GATE_NO_RECEIPT } = gateMod;
 const generated = fs.readFileSync(path.join(root, "app/t01_gate_gen.blood"), "utf8");
 const arms = new Set([...generated.matchAll(/^    if op == "([^"]+)" \{$/gm)].map((m) => m[1]));
 ok((generated.match(/^pub fn t01_gate_dispatch\(/gm) ?? []).length === 1, "one generated guarded dispatcher");
@@ -60,6 +60,15 @@ for (const name of GATE_GATED) ok(serviceOps.some((o) => o.name === name), `gene
 for (const name of arms) ok(GATE_GATED.has(name), `dispatch arm ${name} is a gated service op`);
 ok(GATE_EXEMPT.size + GATE_INTERNAL.size + GATE_GATED.size === serviceOps.length, "complete operation partition");
 ok(GATE_EXEMPT.size === 21 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
+// Every operation that writes is atomic and has a receipt, or a written reason why not.
+ok(GATE_WRITERS.size > 110, `operations that write are found in the code (${GATE_WRITERS.size})`);
+for (const name of GATE_WRITERS) {
+  const op = serviceOps.find((o) => o.name === name);
+  ok(op?.atomic || ["t23_export_run", "alarm"].includes(name), `${name} writes and is atomic`);
+  const how = [GATE_RECEIPT.has(name), GATE_OWN_RECEIPT.has(name), typeof GATE_NO_RECEIPT[name] === "string" && GATE_NO_RECEIPT[name].length > 5, !op?.atomic].filter(Boolean).length;
+  ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
+}
+for (const name of ["t19_action", "t20_act", "t20m_complete", "t20c_reschedule", "t21_agent_create", "t06_token", "t10_task_create"]) ok(GATE_WRITERS.has(name), `${name} is seen as writing`);
 // No per-method gate copies: only the two wrapper entry points name the reason helper in the object layer.
 const objectGateCalls = (objSrc.match(/t01_obj_gate_reason\(/g) ?? []).length;
 ok(objectGateCalls === 2, `gate reason helper used once per wrapper entry, not per method (${objectGateCalls})`);
@@ -208,6 +217,8 @@ try {
     "INSERT OR REPLACE INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (14,'Personal','personal','2026-01-01T00:00:00Z',1)",
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (1,'owner','2026-01-01T00:00:00Z',1,14)",
     "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (1,'To Do','todo',0,'',0,14,1)",
+    "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (2,'Done','done',1,'',1,14,1)",
+    "INSERT OR REPLACE INTO boards_board (id,name,created_at,workspace_id,user_id) VALUES (1,'Board','2026-01-01T00:00:00Z',14,1)",
     "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok1','2026-01-01T00:00:00Z',1)",
     `INSERT OR REPLACE INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess1")}','{"user_id":1}','2030-01-01T00:00:00Z')`,
     "INSERT OR REPLACE INTO oauth2_provider_application (id,redirect_uris,client_type,authorization_grant_type,client_secret,name,user_id,skip_authorization,created,updated,algorithm,post_logout_redirect_uris,hash_client_secret,allowed_origins,registration_source,cimd_expires_at,client_id) VALUES (1,'https://client.example/cb','confidential','authorization-code','secret','Gate Test',NULL,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','RS256','',1,'','manual',NULL,'conf-app')",
@@ -243,6 +254,48 @@ try {
   };
   await race("web form disconnect", "t23_gcal_disconnect_cleanup", () =>
     raw("integrations/google-calendar/disconnect/", { method: "POST", headers: webHeaders }));
+
+  // Every kind of web action and page that keeps something.
+  const form = (fields) => ({ method: "POST", headers: { ...webHeaders, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() });
+  const WEB = [
+    ["board: new task", "t19_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
+    ["project: new", "t20_act", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
+    ["workspace: new", "t20_act", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
+    ["My work: done", "t20m_complete", `my-work/tasks/${taskId}/complete/`, {}, "tasks_taskactivity"],
+    ["Calendar: drag", "t20c_reschedule", `calendar/tasks/${taskId}/reschedule/`, { due_date: "2027-01-20" }, "tasks_taskactivity"],
+    ["settings: agent", "t21_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
+    ["settings: field", "t21_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
+  ];
+  for (const [name, op, p, fields] of WEB) await race(name, op, () => raw(p, form(fields)));
+  const keep = (extra) => seed([`UPDATE django_session SET session_data = '${JSON.stringify({ user_id: 1, ...extra })}' WHERE session_key = '${sha("sess1")}'`], seedVersion++);
+  let seedVersion = 99200;
+  for (const [p, op] of [["board/", "t19_web_page"], ["list/", "t19_web_page"], ["my-work/", "t20m_page"], ["calendar/", "t20c_page"], ["settings/", "t21_page"]]) {
+    await keep({ _messages: [{ message: "Kept", level: 25, tags: "success" }] });
+    await race(`page ${p} with a message`, op, () => raw(p, { headers: webHeaders }));
+  }
+  await keep({});
+
+  // The answer gets lost after the object kept its work: done once, and the person sees it done.
+  const lose = async (op) => {
+    const r = await raw("api/_test/drop-after-commit", { method: "POST", headers: JSONL, body: JSON.stringify({ action: "arm", op }) });
+    ok(r.status === 200 && r.json?.ok === true, `arm a lost answer for ${op}`, r.text);
+  };
+  const DCR = { method: "POST", headers: { "content-type": "application/json", "x-vtodo-now": String(NOW) }, body: JSON.stringify({ client_name: "Lost", redirect_uris: ["https://client.example/lost"], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"] }) };
+  for (const [name, op, send, table, plus] of [
+    ...WEB.map(([n, op, p, fields, table]) => [n, op, () => raw(p, form(fields)), table, null]),
+    ["app registration", "t06_dcr_register", () => raw("o/register/", DCR), "oauth2_provider_application", 1],
+  ]) {
+    const plain = await snapshot();
+    const n0 = plain[table].length;
+    await lose(op);
+    const r1 = await send();
+    ok(r1.status < 400, `${name}: answered after a lost answer (${r1.status})`, r1.text.slice(0, 200));
+    const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
+    ok(armed.json?.count === 0, `${name}: the answer of ${op} was lost`, armed.text);
+    const n1 = (await snapshot())[table].length;
+    ok(plus === null ? n1 > n0 : n1 === n0 + plus, `${name}: done (${table} ${n0} -> ${n1})`);
+    if (["tasks_task", "tasks_project", "workspaces_workspace", "users_user", "tasks_taskfield"].includes(table)) ok(n1 === n0 + 1, `${name}: done once (${table} ${n0} -> ${n1})`);
+  }
 
   // Job finish race (scheduled purge job held at t23_job_finish)
   await race("job finish", "t23_job_finish", () =>

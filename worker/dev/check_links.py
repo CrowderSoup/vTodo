@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Every address leads somewhere, compared with Django on the same made-up rows.
+
+1. Every pattern of Django's own URL resolver (read from the resolver, not from a list) is asked
+   on both sides with ids that exist: GET, and POST without a form token. The answers' status is
+   the same, and at least one of them proves there is a route. What went on purpose is in GONE.
+2. All pages are walked as every person and signed out: every href, form, hx-*, src and data-*
+   address on every page and HTMX partial has a route. Whatever answers 404 is asked of Django.
+3. The addresses the browser scripts name.
+
+Run: python3 worker/dev/check_links.py [--no-build] [--show]
+"""
+from __future__ import annotations
+
+import html.parser
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+from collections import deque
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check_projects as cpr  # noqa: E402  (the fake vUpload)
+from pair_fixture import Pair, ROOT, APP, VENV_PY, FIXED_SEC, fetch, log, run  # noqa: E402
+
+PER_SHAPE = 3  # how many addresses of one shape are asked per person
+# Taken away on purpose: 404 on the Worker (port/PAGES.md, RULES.md).
+GONE = [
+    (r"^/admin/", "Django admin pages go"),
+    (r"^/accounts/", "Google and Pocket ID sign-in pages go, everyone signs in with Antigen"),
+    (r"^/o/applications/", "decided 2026-12-26: vTodo's /o/applications/* goes"),
+    (r"^/__debug__/", "Django's debug toolbar"),
+]
+# Another status on purpose. Reported, and an error when it isn't needed any more.
+OTHER = {}
+ROLES = ["owner", "member", "viewer", "outsider", "agent", None]
+
+RESOLVER = r'''
+import json
+import django
+django.setup()
+from django.urls import get_resolver
+from django.urls.resolvers import URLResolver
+def walk(ps, pre=""):
+    for p in ps:
+        s = pre + str(p.pattern)
+        if isinstance(p, URLResolver): yield from walk(p.url_patterns, s)
+        else: yield "/" + s
+print(json.dumps(sorted(set(walk(get_resolver().url_patterns)))))
+'''
+
+fails = []
+checks = 0
+
+
+def check(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        fails.append(msg)
+        log(f"FAIL {msg}")
+
+
+class Page(html.parser.HTMLParser):
+    """(method, address) of everything on a page that leads somewhere."""
+
+    def __init__(self, base):
+        super().__init__(convert_charrefs=True)
+        self.base, self.out = base, []
+
+    def add(self, method, raw):
+        if raw is None or raw.startswith(("#", "data:", "mailto:", "javascript:", "blob:")):
+            return
+        u = urllib.parse.urlsplit(urllib.parse.urljoin("http://site" + self.base, raw))
+        if u.netloc == "site":
+            self.out.append((method, u.path + ("?" + u.query if u.query else "")))
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form" and (a.get("action") or a.get("method")):
+            self.add((a.get("method") or "get").upper(), a.get("action") or self.base)
+        elif tag != "form" and "href" in a:
+            self.add("GET", a["href"])
+        self.add("GET", a.get("src"))
+        self.add("POST", a.get("formaction"))
+        for k, v in a.items():
+            m = re.match(r"^(?:data-)?hx-(get|post|put|patch|delete)$", k)
+            if m:
+                self.add(m[1].upper(), v or self.base)
+            elif re.match(r"^data-.*(url|href|src|action)$", k) and v and v.startswith("/"):
+                self.add("POST" if re.search(r"start|finish", k) else "GET", v)
+
+    handle_startendtag = handle_starttag
+
+
+def shape(url):
+    p = urllib.parse.urlsplit(url)
+    keys = "&".join(sorted({k for k, _ in urllib.parse.parse_qsl(p.query, keep_blank_values=True)}))
+    return re.sub(r"/[0-9a-f-]{36}(?=/|$)", "/<uuid>", re.sub(r"/\d+(?=/|$)", "/<n>", p.path)) + ("?" + keys if keys else "")
+
+
+class Sides:
+    def __init__(self, pair):
+        self.pair = pair
+
+    def ask(self, side, role, method, url, headers=None, body=None):
+        port = self.pair.servers.django_port if side == "django" else self.pair.servers.worker_port
+        jar = self.pair.cookiejar(role, side)
+        h = dict(headers or {})
+        if method != "GET":
+            body = body if body is not None else ""
+            h.setdefault("content-type", "application/x-www-form-urlencoded")
+            h.setdefault("origin", f"http://127.0.0.1:{port}")
+        r = fetch(port, urllib.parse.quote(url, safe="/?&=%:+,~@!$'()*;-._"), jar.header() or None, h, method, body)
+        hs = {k.lower(): v for k, v in r["headers"]}
+        return r["status"], hs, r["body"]
+
+
+def one(pair, sql):
+    r = run(["docker", "exec", pair.pg_name, "psql", "-U", "postgres", "-d", "vtodo", "-t", "-A", "-c", sql])
+    if r.returncode:
+        raise RuntimeError(r.stderr)
+    value = r.stdout.strip().split("\n")[0]
+    if not value:
+        raise RuntimeError(f"the made-up data has no row for: {sql}")
+    return value
+
+
+def resolver_addresses(pair):
+    r = subprocess.run([VENV_PY, "-c", RESOLVER], cwd=APP, env=pair.db_env, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(r.stderr[-2000:])
+    return json.loads(r.stdout.strip().split("\n")[-1])
+
+
+def fill(pattern, ids):
+    p = re.sub(r"\\Z|\$|\^", "", pattern).replace("\\.", ".")
+    p = p.replace("<drf_format_suffix:format>", ".json").replace(".(?P<format>[a-z0-9]+)/?", ".json").replace("/?", "/" if not p.endswith("configuration/?") else "")
+    for prefix, key in ids["by_path"]:
+        if p.startswith(prefix):
+            for name, value in key.items():
+                p = re.sub(r"<(?:\w+:)?%s>" % name, value, p)
+                p = re.sub(r"\(\?P<%s>(?:\[[^\]]*\]|\\d|[^()])+\)" % name, value, p)
+    return p
+
+
+def main():
+    show = "--show" in sys.argv
+    if "--no-build" not in sys.argv:
+        env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin") + os.pathsep + os.environ["PATH"]}
+        r = run(["npm", "run", "build"], cwd=ROOT, env=env)
+        if r.returncode:
+            raise RuntimeError(r.stdout[-3000:] + r.stderr[-3000:])
+    vups = {side: cpr.FakeVUpload() for side in ("django", "worker")}
+    os.environ["VUPLOAD_URL"] = f"http://127.0.0.1:{vups['django'].port}"
+    os.environ["VUPLOAD_APP_KEY"] = cpr.VUP_KEY
+    os.environ["CHECK_VUPLOAD_FAKE_URL"] = f"http://127.0.0.1:{vups['worker'].port}"
+    try:
+        with Pair() as pair:
+            walk(pair, Sides(pair), show)
+    finally:
+        for v in vups.values():
+            v.stop()
+    log(f"links: {checks} checks, {len(fails)} failed")
+    return 1 if fails else 0
+
+
+def walk(pair, sides, show):
+    task = one(pair, "SELECT task_id FROM attachments_attachment WHERE workspace_id = 14 AND comment_id IS NULL ORDER BY id LIMIT 1")
+    att = one(pair, f"SELECT id FROM attachments_attachment WHERE task_id = {task} ORDER BY id LIMIT 1")
+    comment = one(pair, "SELECT c.id FROM tasks_taskcomment c JOIN tasks_task t ON t.id = c.task_id WHERE t.workspace_id = 14 ORDER BY c.id LIMIT 1")
+    ctask = one(pair, f"SELECT task_id FROM tasks_taskcomment WHERE id = {comment}")
+    project = one(pair, "SELECT id FROM tasks_project WHERE workspace_id = 14 AND NOT is_archived ORDER BY id LIMIT 1")
+    saved = one(pair, "SELECT s.id FROM boards_savedfilter s JOIN boards_board b ON b.id = s.board_id WHERE b.workspace_id = 14 ORDER BY s.id LIMIT 1")
+    member = one(pair, "SELECT id FROM workspaces_membership WHERE workspace_id = 14 AND role = 'viewer' LIMIT 1")
+    agent = one(pair, "SELECT id FROM users_user WHERE kind = 'agent' AND parent_id = 1 ORDER BY id LIMIT 1")
+    device = one(pair, "SELECT id FROM api_devicetoken WHERE user_id = 1 ORDER BY id LIMIT 1")
+    status = one(pair, "SELECT id FROM tasks_taskstatus WHERE workspace_id = 14 ORDER BY id LIMIT 1")
+    field = one(pair, "SELECT id FROM tasks_taskfield WHERE workspace_id = 14 ORDER BY id LIMIT 1")
+    ids = {"by_path": [
+        (f"/board/tasks/<int:pk>/comments/<int:comment_pk>", {"pk": ctask, "comment_pk": comment}),
+        ("/board/tasks/", {"pk": task}), ("/board/filters/", {"pk": saved}), ("/board/lanes/", {"lane_key": "todo"}),
+        ("/tasks/", {"pk": task, "attachment_pk": att}), ("/projects/", {"pk": project}), ("/my-work/", {"pk": task}), ("/calendar/", {"pk": task}),
+        ("/workspaces/members/", {"pk": member}), ("/workspaces/", {"pk": "14"}),
+        ("/settings/statuses/", {"pk": status}), ("/settings/fields/", {"pk": field}), ("/settings/saved-views/", {"pk": saved}),
+        ("/settings/devices/", {"pk": device}), ("/settings/apps/", {"pk": "1"}), ("/settings/agents/", {"pk": agent}),
+        ("/api/v1/tasks/", {"pk": task, "other_pk": "1"}), ("/api/v1/statuses/", {"slug": "todo"}), ("/api/v1/comments/", {"pk": comment}),
+        ("/api/v1/projects/", {"pk": project}), ("/api/v1/attachments/", {"pk": att}),
+        ("/", {"token": "none", "issuer_path": "x", "resource_path": "mcp", "client_id": "none", "user_code": "none", "pk": "1", "key": "a:b", "uidb36": "a", "path": "x"}),
+    ]}
+
+    # 1. Django's own list.
+    patterns = resolver_addresses(pair)
+    check(len(patterns) > 200, f"Django's resolver gave {len(patterns)} addresses")
+    gone_used, other_used, start = set(), set(), []
+    for pattern in patterns:
+        url = fill(pattern, ids)
+        if re.search(r"[<>()\[\]\\?]", url):
+            check(False, f"{pattern}: can't be asked as {url}")
+            continue
+        gone = next((i for i, (rx, _) in enumerate(GONE) if re.search(rx, url)), None)
+        if gone is not None:
+            gone_used.add(gone)
+            for method in ("GET", "POST"):
+                st = sides.ask("worker", "owner", method, url)[0]
+                check(st == 404, f"{method} {url} should be gone: {st}")
+            continue
+        proven = False
+        for method in ("GET", "POST"):
+            old, new = (sides.ask(s, "owner", method, url)[0] for s in ("django", "worker"))
+            want = OTHER.get((method, pattern))
+            if want:
+                other_used.add((method, pattern))
+                check((old, new) == want[:2], f"{method} {url}: Django {old}, Worker {new}, expected {want}")
+            else:
+                check(old == new, f"{method} {url}: Django {old}, Worker {new}")
+            proven = proven or new != 404
+            if show:
+                log(f"  {method} {url} {old}/{new}")
+        if not proven:
+            log(f"  both sides answer 404: {pattern}")
+            check(re.search(r"device-confirm|device-grant-status", pattern) is not None, f"{pattern}: nothing shows there is a route")
+        start.append(url)
+    for i, (rx, why) in enumerate(GONE):
+        if i not in gone_used and "debug" not in rx:
+            check(False, f"GONE {rx} ({why}) matches nothing any more")
+    for k in OTHER:
+        check(k in other_used, f"OTHER {k} matches nothing any more")
+    # An address that isn't one must not look like a route.
+    for url in ("/no-such-page/", "/board/tasks/1/nope/", "/my-work/nope/", "/projects/1/nope/", "/settings/nope/"):
+        for method in ("GET", "POST"):
+            old, new = (sides.ask(s, "owner", method, url)[0] for s in ("django", "worker"))
+            check(old == new == 404, f"{method} {url}: Django {old}, Worker {new}, both must be 404")
+
+    # 2. Every page, for everyone.
+    for url in ("/mcp", "/list/?view=board"):
+        start.append(url)
+    for role in ROLES:
+        queue = deque((u, "Django's list") for u in start if not re.search(r"^/(api|o)/|sign-out|logout", u))
+        asked, pages, per = set(), set(), {}
+        static = 0
+        while queue:
+            item = queue.popleft()
+            url, source = item[0], item[1]
+            method = item[2] if len(item) > 2 else "GET"
+            hx = len(item) > 3 and item[3]
+            key = (method, url, hx)
+            sh = (method, shape(url), hx)
+            if key in asked or per.get(sh, 0) >= PER_SHAPE:
+                continue
+            asked.add(key)
+            per[sh] = per.get(sh, 0) + 1
+            who = role or "signed out"
+            headers = {"hx-request": "true", "hx-current-url": "http://site/board/"} if hx else {}
+            st, hs, body = sides.ask("worker", role, method, url, headers)
+            check(st < 500 or st == 503 and "/attachments/" in url, f"{method} {url} for {who}, from {source}: {st}")
+            if st == 404 or method != "GET":
+                old = sides.ask("django", role, method, url, headers)[0]
+                check(old == st, f"{method} {url} for {who}, from {source}: Django {old}, Worker {st}")
+                if source != "Django's list":
+                    check(st != 404, f"{method} {url} for {who}, from {source}: leads nowhere on either side")
+            if method != "GET":
+                continue
+            loc = hs.get("location") or hs.get("hx-redirect")
+            if loc:
+                u = urllib.parse.urlsplit(urllib.parse.urljoin("http://site" + url, loc))
+                if u.netloc in ("site", f"127.0.0.1:{pair.servers.worker_port}"):
+                    queue.append((u.path + ("?" + u.query if u.query else ""), url))
+            if url.startswith("/static/"):
+                static += 1
+                continue
+            if hs.get("content-type", "").startswith("text/html") and body:
+                pages.add(shape(url))
+                page = Page(url.split("?")[0])
+                page.feed(body.decode("utf-8", "replace"))
+                for m, u in page.out:
+                    # A link and hx-get of the same address are asked both ways.
+                    queue.append((u, shape(url), m, False))
+                    if m == "GET" and "hx-get" in body.decode("utf-8", "replace") and not u.startswith("/static/"):
+                        queue.append((u, shape(url), m, True))
+        log(f"  {role or 'signed out'}: {len(asked)} addresses on {len(pages)} kinds of pages, {static} static files")
+        if show:
+            for p in sorted(pages):
+                log(f"    {p}")
+        check(len(pages) >= (25 if role in ("owner", "member") else 5), f"{role}: only {len(pages)} kinds of pages")
+
+    # 3. What the scripts name.
+    named = set()
+    for f in sorted(os.listdir(os.path.join(ROOT, "static"))):
+        if f.endswith(".js") and f != "telemetry.js":
+            text = open(os.path.join(ROOT, "static", f), encoding="utf-8").read()
+            named |= {(f, m) for m in re.findall(r"[\"'`](/[a-z][a-z0-9/_.-]*)[\"'`]", text)}
+    for f, url in sorted(named):
+        old, new = (sides.ask(s, "owner", "GET", url)[0] for s in ("django", "worker"))
+        check(old == new and new != 404, f"{url} in {f}: Django {old}, Worker {new}")
+    log(f"  scripts name {len(named)} addresses")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
