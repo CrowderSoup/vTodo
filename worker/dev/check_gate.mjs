@@ -297,6 +297,24 @@ try {
     if (["tasks_task", "tasks_project", "workspaces_workspace", "users_user", "tasks_taskfield"].includes(table)) ok(n1 === n0 + 1, `${name}: done once (${table} ${n0} -> ${n1})`);
   }
 
+  // A web comment with a file keeps its answer before the Worker handles uploads: a lost
+  // answer must not save the comment or its history line twice.
+  {
+    await keep({ active_workspace_id: 14 });
+    const beforeComments = (await snapshot()).tasks_taskcomment.length;
+    const beforeAct = (await snapshot()).tasks_taskactivity.filter((r) => r.includes("commented")).length;
+    await lose("t19_action");
+    const sent = await raw(`board/tasks/${taskId}/comments/`, form({ body: "x", file_ids: "00000000-0000-4000-8000-000000000001" }));
+    ok(sent.status < 400, `comment with a file answers after a lost answer (${sent.status})`, sent.text.slice(0, 200));
+    const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
+    ok(armed.json?.count === 0, "comment with a file: t19_action answer was lost", armed.text);
+    const snap = await snapshot();
+    const newComments = snap.tasks_taskcomment.length - beforeComments;
+    const newAct = snap.tasks_taskactivity.filter((r) => r.includes("commented")).length - beforeAct;
+    ok(newComments === 1, `comment with a file saved once (${newComments})`, snap.tasks_taskcomment.slice(-3));
+    ok(newAct === 1, `comment with a file wrote one history line (${newAct})`, snap.tasks_taskactivity.slice(-5));
+  }
+
   // The operation itself takes away the right it needed: asked again, it still answers "done".
   {
     await seed([
