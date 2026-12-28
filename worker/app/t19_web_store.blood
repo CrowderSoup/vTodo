@@ -132,6 +132,17 @@ fn t19_sort_spaces(items: Vec<T19Space>) -> Vec<T19Space> {
     out
 }
 
+/// Postgres/glibc en_US collation used by Django's Lower("name") ordering ignores ASCII
+/// punctuation and spaces at the primary level ("<Renamed>" sorts as "renamed").
+fn t19_project_primary(s: str) -> str {
+    let out = ""
+    for c in t00_fold(s).chars() {
+        let punct = c < 48 || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 191 && c >= 123) || c == 0xa0 || (c >= 0x2000 && c <= 0x206f) || (c >= 0x3000 && c <= 0x303f)
+        if !punct { out.push_scalar(c) }
+    }
+    out
+}
+
 fn t19_sort_projects(items: Vec<T19Proj>) -> Vec<T19Proj> {
     let out: Vec<T19Proj> = []
     for item in items {
@@ -139,8 +150,11 @@ fn t19_sort_projects(items: Vec<T19Proj>) -> Vec<T19Proj> {
         let inserted = false
         for j in 0..out.len() {
             if !inserted {
-                let c = t19_cmp_str(t00_fold(item.name.clone()), t00_fold(out[j].name.clone()))
-                if c < 0 || (c == 0 && item.id < out[j].id) {
+                let a = t19_project_primary(item.name.clone())
+                let b = t19_project_primary(out[j].name.clone())
+                let c = t19_cmp_str(a, b)
+                let c2 = if c == 0 { t19_cmp_str(t00_fold(item.name.clone()), t00_fold(out[j].name.clone())) } else { c }
+                if c2 < 0 || (c2 == 0 && item.id < out[j].id) {
                     next.push(item.clone())
                     next.push(out[j].clone())
                     inserted = true
@@ -434,7 +448,19 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         },
         _ => {},
     }
-    if !snapshot && mut_messages.len() > 0 { mut_sess = t19_json_put(mut_sess, "_messages", "[]".clone()) }
+    if !snapshot && mut_messages.len() > 0 {
+        // Django's message storage removes the key once its messages were shown.
+        match t00_parse(mut_sess.clone()) {
+            .Some(.Object { keys, values }) => {
+                let pairs: Vec<(str, str)> = []
+                for i in 0..keys.len() {
+                    if keys[i] != "_messages" { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
+                }
+                mut_sess = t00_jobj(pairs)
+            },
+            _ => {},
+        }
+    }
 
     // Persist session only if changed.
     let session_changed = mut_sess != sess_raw

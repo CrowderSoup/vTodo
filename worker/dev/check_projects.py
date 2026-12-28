@@ -511,18 +511,8 @@ class Bench:
                 if str(r[at]).startswith("0 unreachable:"):
                     r[at] = "0 unreachable:"
         # A new workspace's Priority choices get random ids on both sides: check their form, then number them.
-        cols = self.schema["tables"]["tasks_taskfield"]["columns"]
-        at, pk = cols.index("options"), cols.index("id")
-        for side in (dd["tables"]["tasks_taskfield"]["rows"], wd["tables"]["tasks_taskfield"]):
-            for r in side:
-                if r[pk] <= self.base_field:
-                    continue
-                opts = json.loads(r[at]) if isinstance(r[at], str) else r[at]
-                ids = [o["id"] for o in opts]
-                if len(set(ids)) == len(ids) and all(re.fullmatch(r"[0-9a-f]{8}", i) for i in ids):
-                    for n, o in enumerate(opts):
-                        o["id"] = f"new-{n}"
-                    r[at] = json.dumps(opts) if isinstance(r[at], str) else opts
+        self.norm_new_fields(dd["tables"]["tasks_taskfield"]["rows"])
+        self.norm_new_fields(wd["tables"]["tasks_taskfield"])
         probs = ca.compare_sessions(dd, wd, self.meta)
         probs += ca.compare_tables(dd, wd, self.schema, self.move_export, self.json_cols)
         a, b = norm_calls(self.vups["django"].calls), norm_calls(self.vups["worker"].calls)
@@ -538,6 +528,44 @@ class Bench:
         cols = self.schema["tables"][name]["columns"]
         rows = ca.dump_worker(self.servers.worker_port)["tables"].get(name, [])
         return [dict(zip(cols, r)) for r in rows]
+
+    def norm_new_fields(self, rows):
+        """Check the shape of random option ids on fields created after seeding, then number them."""
+        cols = self.schema["tables"]["tasks_taskfield"]["columns"]
+        at, pk = cols.index("options"), cols.index("id")
+        for r in rows:
+            if r[pk] <= self.base_field:
+                continue
+            opts = json.loads(r[at]) if isinstance(r[at], str) else r[at]
+            ids = [o["id"] for o in opts]
+            if len(set(ids)) == len(ids) and all(re.fullmatch(r"[0-9a-f]{8}", i) for i in ids):
+                for n, o in enumerate(opts):
+                    o["id"] = f"new-{n}"
+                r[at] = json.dumps(opts) if isinstance(r[at], str) else opts
+
+    def mask_new_option_ids(self, resp, rows):
+        cols = self.schema["tables"]["tasks_taskfield"]["columns"]
+        at, pk = cols.index("options"), cols.index("id")
+        swaps = []
+        for r in rows:
+            if r[pk] <= self.base_field:
+                continue
+            opts = json.loads(r[at]) if isinstance(r[at], str) else r[at]
+            for n, o in enumerate(opts):
+                if re.fullmatch(r"[0-9a-f]{8}", str(o["id"])):
+                    swaps.append((str(o["id"]).encode(), f"new-{n}".encode()))
+        if not swaps:
+            return resp
+        body = resp["body"]
+        if isinstance(body, bytes):
+            for a, b in swaps:
+                body = body.replace(a, b)
+            resp = {**resp, "body": body}
+        else:
+            for a, b in swaps:
+                body = body.replace(a.decode(), b.decode())
+            resp = {**resp, "body": body}
+        return resp
 
     def compare(self, case):
         start = time.time()
@@ -600,7 +628,11 @@ def run_extra(b):
         log(f"EXTRA {'PASS' if ok else 'FAIL'} {name}" + (f": {detail}" if not ok else ""))
 
     def worker_rows():
-        return {k: v for k, v in ca.dump_worker(b.servers.worker_port)["tables"].items() if k not in ("request_receipts",)}
+        tables = {k: v for k, v in ca.dump_worker(b.servers.worker_port)["tables"].items() if k not in ("request_receipts",)}
+        for k in ("tasks_taskfield",):
+            if k in tables:
+                b.norm_new_fields(tables[k])
+        return tables
 
     for name, path, role, data, table, delta in CHANGES:
         case = {"path": path, "role": role, **data}
@@ -669,6 +701,8 @@ def run_extra(b):
         b.both(act)
         for turn in ("first", "second"):
             old, new = b.both({"path": land, "role": act["role"], "method": "GET"})
+            old = b.mask_new_option_ids(old, b.helper.call({"cmd": "dump"})["tables"]["tasks_taskfield"]["rows"])
+            new = b.mask_new_option_ids(new, ca.dump_worker(b.servers.worker_port)["tables"].get("tasks_taskfield", []))
             probs = ca.compare_response(old, new)
             check(f"{label}: {turn} page after it", not probs, probs[:2])
         probs = b.state_problems()
