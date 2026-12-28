@@ -111,6 +111,22 @@ try:
     rc, out = run(m_unknown, "--yes")
     ok("mapping entry matching nobody stops", rc == 1 and "unmatched" in out and "nobody@example.com" in out and not links(), (rc, out))
 
+    # another app's account_id is never vTodo's account id
+    m_foreign_id = write_map("foreign_id.json", [{"account_id": 1, "sub": "sub-alice"}] + [e for e in good if e.get("email") != "Alice@Example.com"])
+    rc, out = run(m_foreign_id, "--yes")
+    ok("account_id from another app's file is refused, not used as a vTodo account id",
+       rc == 1 and "unmatched" in out and "vtodo_account_id" in out and not links(), (rc, out))
+
+    # vTodo's own number works only under its own name
+    m_own_id = write_map("own_id.json", [{"vtodo_account_id": 1, "sub": "sub-alice"}] + [e for e in good if e.get("email") != "Alice@Example.com"])
+    rc, out = run(m_own_id, stdin="no\n")
+    ok("vtodo_account_id matches vTodo account 1, after showing it and awaiting yes",
+       rc == 1 and "matched by vtodo_account_id" in out and "sub-alice" in out and "not applied" in out and not links(), (rc, out))
+    m_own_conflict = write_map("own_conflict.json", [{"vtodo_account_id": 2, "email": "Alice@Example.com", "sub": "sub-alice"}] + [e for e in good if e.get("email") != "Alice@Example.com"])
+    rc, out = run(m_own_conflict, "--yes")
+    ok("vtodo_account_id disagreeing with the email match is refused as doubtful",
+       rc == 1 and "doubtful" in out and not links(), (rc, out))
+
     # double: one Antigen sub for two accounts
     m_double = write_map("double.json", [dict(e, sub="sub-alice") if e.get("email") == "bob@example.com" else e for e in good])
     rc, out = run(m_double, "--yes")

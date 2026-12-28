@@ -101,9 +101,7 @@ def load_mapping(path, issuer_default):
             email = key
         if not username and key and "@" not in key and not key.isdigit():
             username = key
-        aid_raw = e.get("account_id", e.get("account", e.get("user_id", e.get("id"))))
-        if aid_raw is None and key.isdigit():
-            aid_raw = key
+        aid_raw = e.get("vtodo_account_id")
         aid = None
         if aid_raw is not None and str(aid_raw).strip().isdigit() and int(aid_raw) > 0:
             aid = int(aid_raw)
@@ -175,14 +173,18 @@ def resolve_users(entries, review):
                 continue
             else:
                 chosen, source = found[0], "username"
-        if chosen is None and e["account_id"] is not None:
+        if e["account_id"] is not None:
             found = by_id.get(e["account_id"])
-            if found is None:
-                problems.append(f"unmatched: {label} account {e['account_id']} is not a vTodo human account")
+            if chosen is None:
+                if found is None:
+                    problems.append(f"unmatched: {label} vtodo_account_id {e['account_id']} is not a vTodo human account")
+                    continue
+                chosen, source = found, "vtodo_account_id"
+            elif found is None or int(found.get("id", 0)) != int(chosen.get("id", 0)):
+                problems.append(f"doubtful: {label} vtodo_account_id {e['account_id']} does not match the account matched by email or username")
                 continue
-            chosen, source = found, "account id"
         if chosen is None:
-            problems.append(f"unmatched: {label} has no email, username or vTodo account id to match by")
+            problems.append(f"unmatched: {label} has no email, username or vtodo_account_id to match by")
             continue
         uid = int(chosen.get("id", 0))
         if uid in by_user:
