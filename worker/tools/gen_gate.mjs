@@ -112,8 +112,8 @@ function writes(name) {
   return w;
 }
 export const WRITERS = gated.filter((o) => { const fn = DIRECT[o.name] || o.name; if (!fns.has(fn)) throw new Error(`no function for operation ${o.name}`); return writes(fn); }).map((o) => o.name);
-// Only an export waits for R2 between its writes; everything else that writes is one atomic call.
-const WAITING_WRITERS = ["t23_export_run", "alarm"]; // alarm: the framework's own entry, the timer runs in worker.js
+// Only an export waits for R2 between its writes, and the timer for its alarm; everything else that writes is one atomic call.
+const WAITING_WRITERS = ["t23_export_run", "alarm", "t23_jobs_arm"]; // jobs_arm: an alarm can't be set in an atomic call; it only fills in missing job rows. alarm: the framework's own entry, the timer runs in worker.js
 for (const n of WRITERS) if (WAIT_SET.has(n) && !WAITING_WRITERS.includes(n)) throw new Error(`operation ${n} writes and isn't @artery.atomic`);
 for (const n of [...OWN_RECEIPT, ...Object.keys(NO_RECEIPT)]) if (!WRITERS.includes(n)) throw new Error(`receipt list names ${n}, which isn't an operation that writes`);
 const RECEIPT = WRITERS.filter((n) => !WAIT_SET.has(n) && !OWN_RECEIPT.includes(n) && !(n in NO_RECEIPT));

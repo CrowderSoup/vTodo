@@ -64,8 +64,8 @@ ok(GATE_EXEMPT.size === 21 && GATE_INTERNAL.size === 2, `exception list size sta
 ok(GATE_WRITERS.size > 110, `operations that write are found in the code (${GATE_WRITERS.size})`);
 for (const name of GATE_WRITERS) {
   const op = serviceOps.find((o) => o.name === name);
-  ok(op?.atomic || ["t23_export_run", "alarm"].includes(name), `${name} writes and is atomic`);
-  const how = [GATE_RECEIPT.has(name), GATE_OWN_RECEIPT.has(name), typeof GATE_NO_RECEIPT[name] === "string" && GATE_NO_RECEIPT[name].length > 5, !op?.atomic].filter(Boolean).length;
+  ok(op?.atomic || ["t23_export_run", "alarm", "t23_jobs_arm"].includes(name), `${name} writes and is atomic`);
+  const how = [GATE_RECEIPT.has(name), GATE_OWN_RECEIPT.has(name), typeof GATE_NO_RECEIPT[name] === "string" && GATE_NO_RECEIPT[name].length > 5, ["t23_export_run", "alarm"].includes(name)].filter(Boolean).length;
   ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
 }
 for (const name of ["t19_action", "t20_act", "t20m_complete", "t20c_reschedule", "t21_agent_create", "t06_token", "t10_task_create"]) ok(GATE_WRITERS.has(name), `${name} is seen as writing`);
@@ -295,6 +295,29 @@ try {
     const n1 = (await snapshot())[table].length;
     ok(plus === null ? n1 > n0 : n1 === n0 + plus, `${name}: done (${table} ${n0} -> ${n1})`);
     if (["tasks_task", "tasks_project", "workspaces_workspace", "users_user", "tasks_taskfield"].includes(table)) ok(n1 === n0 + 1, `${name}: done once (${table} ${n0} -> ${n1})`);
+  }
+
+  // The operation itself takes away the right it needed: asked again, it still answers "done".
+  {
+    await seed([
+      "INSERT INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (77,'!',NULL,0,'bo','Bo','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
+      "INSERT INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (77,'Shared','shared','2026-01-01T00:00:00Z',NULL)",
+      "INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (77,'owner','2026-01-01T00:00:00Z',77,77)",
+      "INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (78,'owner','2026-01-01T00:00:00Z',1,77)",
+    ], seedVersion++);
+    await keep({ active_workspace_id: 77 });
+    const op = "t20_act";
+    const before = (await snapshot()).workspaces_membership.length;
+    await lose(op);
+    const r = await raw("workspaces/members/78/remove/", form({}));
+    ok(r.status === 302 && !/error|sign-in/.test(r.headers?.get?.("location") ?? ""), `leave a workspace: answered after a lost answer (${r.status})`, r.text.slice(0, 200));
+    const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
+    ok(armed.json?.count === 0, "leave a workspace: the answer was lost", armed.text);
+    const snap = await snapshot();
+    const left = snap.workspaces_membership.length;
+    ok(left === before - 1, `leave a workspace: gone (${before} -> ${left})`);
+    const kept = JSON.stringify(snap.django_session);
+    ok(!/owner|permission|not found|can't/i.test(kept.match(/_messages.*/)?.[0] ?? ""), "leave a workspace: no refusal shown", kept.slice(0, 400));
   }
 
   // Job finish race (scheduled purge job held at t23_job_finish)
