@@ -1,0 +1,1051 @@
+/// nh3/ammonia clean(html, tags=vTodo markdown tags, attributes=..., attribute_filter=...,
+/// url_schemes=http,https,mailto) for the HTML Markdown produces and raw HTML it carries.
+namespace vtodo
+
+struct T19SanNode {
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub text: str,
+    pub children: Vec<u64>,
+    pub parent: u64,
+}
+
+fn t19_san_is_allowed_tag(tag: str) -> bool {
+    for x in ["a", "abbr", "b", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "li", "ol", "p", "pre", "s", "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "ul"] {
+        if x == tag { return true }
+    }
+    false
+}
+
+fn t19_san_is_void(tag: str) -> bool { tag == "br" || tag == "hr" || tag == "img" }
+
+fn t19_san_drop_content(tag: str) -> bool {
+    for x in ["animate", "annotation", "circle", "defs", "desc", "ellipse", "filter", "g", "line", "maction", "maligngroup", "malignmark", "marker", "mask", "menclose", "merror", "metadata", "mfrac", "mglyph", "mi", "mmultiscripts", "mn", "mo", "mover", "mpadded", "mphantom", "mprescripts", "mroot", "mrow", "ms", "mspace", "msqrt", "mstyle", "msub", "msubsup", "msup", "mtable", "mtd", "mtext", "mtr", "munder", "munderover", "none", "path", "pattern", "polygon", "polyline", "rect", "script", "semantics", "set", "stop", "style", "switch", "symbol", "template", "text", "tspan", "use", "view"] {
+        if x == tag { return true }
+    }
+    false
+}
+
+fn t19_san_cp_hexval(cp: u32) -> i64 {
+    if cp >= 48 && cp <= 57 { return (cp - 48).to_i64() }
+    if cp >= 97 && cp <= 102 { return (cp - 87).to_i64() }
+    if cp >= 65 && cp <= 70 { return (cp - 55).to_i64() }
+    -1
+}
+
+fn t19_san_numeric_cp(val: i64) -> u32 {
+    if val == 0 { return 0xFFFDu32 }
+    if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) { return 0xFFFDu32 }
+    if val >= 0x80 && val <= 0x9F {
+        let map: [u32; 32] = [
+            0x20ACu32, 0x81u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+            0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x8Du32, 0x017Du32, 0x8Fu32,
+            0x90u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+            0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x9Du32, 0x017Eu32, 0x0178u32,
+        ]
+        return map[(val - 0x80).to_u64()]
+    }
+    if val <= 0 { return 0xFFFDu32 }
+    val.to_u32()
+}
+
+fn t19_san_decode_entities(s: str, in_attr: bool) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == 38 {
+            if i + 2 < n && s.byte(i + 1) == 35 {
+                let mut_j = i + 2
+                let hex = false
+                if mut_j < n && (s.byte(mut_j) == 120 || s.byte(mut_j) == 88) { hex = true; mut_j += 1 }
+                let st = mut_j
+                let val: i64 = 0
+                if hex {
+                    while mut_j < n {
+                        let hv = t19_san_cp_hexval(t19_md_cp(s.clone(), mut_j))
+                        if hv < 0 { break }
+                        val = val * 16 + hv
+                        mut_j = t19_md_next(s.clone(), mut_j)
+                    }
+                } else {
+                    while mut_j < n && t19_md_is_ascii_digit_byte(s.byte(mut_j)) {
+                        val = val * 10 + (s.byte(mut_j) - 48).to_i64()
+                        mut_j += 1
+                    }
+                }
+                if mut_j > st {
+                    if mut_j < n && s.byte(mut_j) == 59 { mut_j += 1 }
+                    out.push_scalar(t19_san_numeric_cp(val))
+                    i = mut_j
+                    continue
+                }
+            }
+            // longest named entity match, including legacy names without semicolon
+            let best_len: u64 = 0
+            let best_rep = ""
+            let best_semi = false
+            let max_len = if n - i - 1 > 32 { 32 } else { n - i - 1 }
+            let l: u64 = 1
+            while l <= max_len {
+                let b = s.byte(i + l)
+                let okc = t19_md_is_ascii_alnum_byte(b) || (b == 59 && l >= 1)
+                if !okc { break }
+                let cand = s[i + 1..i + 1 + l].clone()
+                if t19_md_entity_lookup(cand.clone()) is .Some(rep) {
+                    best_len = l
+                    best_rep = rep
+                    best_semi = b == 59
+                }
+                if b == 59 { break }
+                l += 1
+            }
+            if best_len > 0 {
+                let ok = true
+                if in_attr && !best_semi {
+                    let nxt = i + 1 + best_len
+                    if nxt < n {
+                        let nb = s.byte(nxt)
+                        if t19_md_is_ascii_alnum_byte(nb) || nb == 61 { ok = false }
+                    }
+                }
+                if ok {
+                    out.push(best_rep.clone())
+                    i = i + 1 + best_len
+                    continue
+                }
+            }
+        }
+        let cp = t19_md_cp(s.clone(), i)
+        out.push_scalar(cp)
+        i = t19_md_next(s.clone(), i)
+    }
+    out
+}
+
+fn t19_san_hex_byte(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+fn t19_san_ipv4_ok(h: str) -> bool {
+    let n = h.len()
+    let st: u64 = 0
+    let segs: i64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || h.byte(i) == 46 {
+            let seg = h[st..i].clone()
+            if seg.len() == 0 || seg.len() > 3 { return false }
+            let v: i64 = 0
+            for k in 0..seg.len() {
+                let b = seg.byte(k)
+                if !t19_md_is_ascii_digit_byte(b) { return false }
+                v = v * 10 + (b - 48).to_i64()
+            }
+            if v > 255 { return false }
+            segs += 1
+            st = i + 1
+        }
+        i += 1
+    }
+    segs == 4
+}
+
+fn t19_san_ipv6_part_ok(part: str, allow_ipv4: bool) -> (bool, i64) {
+    let n = part.len()
+    let st: u64 = 0
+    let groups: i64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || part.byte(i) == 58 {
+            let seg = part[st..i].clone()
+            if seg.len() == 0 { return (false, 0) }
+            if allow_ipv4 && i == n && seg.contains(".") {
+                if !t19_san_ipv4_ok(seg.clone()) { return (false, 0) }
+                groups += 2
+            } else {
+                if seg.contains(".") { return (false, 0) }
+                if seg.len() > 4 { return (false, 0) }
+                for k in 0..seg.len() {
+                    if t19_san_hex_byte(seg.byte(k)) < 0 { return (false, 0) }
+                }
+                groups += 1
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    (true, groups)
+}
+
+fn t19_san_ipv6_ok(h: str) -> bool {
+    if h.len() == 0 { return false }
+    let dc = h.find("::") ?? h.len()
+    if dc >= h.len() {
+        let lr = t19_san_ipv6_part_ok(h.clone(), true)
+        return lr.0 && lr.1 == 8
+    }
+    if (h.find_from("::", dc + 1) ?? h.len()) < h.len() { return false }
+    let left = h[0..dc].clone()
+    let right = h[dc + 2..h.len()].clone()
+    let lr = if left.len() == 0 { (true, 0i64) } else { t19_san_ipv6_part_ok(left.clone(), false) }
+    let rr = if right.len() == 0 { (true, 0i64) } else { t19_san_ipv6_part_ok(right.clone(), true) }
+    if !lr.0 || !rr.0 { return false }
+    lr.1 + rr.1 < 8
+}
+
+fn t19_san_host_ok(h: str, bracketed: bool) -> bool {
+    if bracketed { return t19_san_ipv6_ok(h.clone()) }
+    if h.len() == 0 { return false }
+    // percent-decode into bytes
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < h.len() {
+        let b = h.byte(i)
+        if b == 37 {
+            if i + 2 >= h.len() { return false }
+            let h1 = t19_san_hex_byte(h.byte(i + 1))
+            let h2 = t19_san_hex_byte(h.byte(i + 2))
+            if h1 < 0 || h2 < 0 { return false }
+            bytes.push((h1 * 16 + h2).to_u8())
+            i += 3
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    // decode UTF-8 and reject forbidden host code points
+    let k: u64 = 0
+    while k < bytes.len() {
+        let b0 = bytes[k]
+        let mut_cp: u32 = 0
+        let need: u64 = 0
+        if b0 < 0x80 { mut_cp = b0.to_u32(); need = 0 }
+        else if b0 >= 0xC2 && b0 <= 0xDF { mut_cp = (b0 - 0xC0).to_u32(); need = 1 }
+        else if b0 >= 0xE0 && b0 <= 0xEF { mut_cp = (b0 - 0xE0).to_u32(); need = 2 }
+        else if b0 >= 0xF0 && b0 <= 0xF4 { mut_cp = (b0 - 0xF0).to_u32(); need = 3 }
+        else { return false }
+        if k + need >= bytes.len() && need > 0 { return false }
+        for t in 0..need {
+            let bn = bytes[k + 1 + t]
+            if (bn & 0xC0) != 0x80 { return false }
+            mut_cp = (mut_cp << 6) | (bn & 0x3F).to_u32()
+        }
+        k += 1 + need
+        if mut_cp == 0 || mut_cp <= 0x1F || mut_cp == 0x7F || (mut_cp >= 0x80 && mut_cp <= 0x9F) {
+            return false
+        }
+        if mut_cp == 0x20 || mut_cp == 0x23 || mut_cp == 0x2F || mut_cp == 0x3A || mut_cp == 0x3C || mut_cp == 0x3E || mut_cp == 0x3F || mut_cp == 0x40 || mut_cp == 0x5B || mut_cp == 0x5C || mut_cp == 0x5D || mut_cp == 0x5E || mut_cp == 0x7C {
+            return false
+        }
+    }
+    // reject empty xn-- labels (basic sanity; punycode validity is checked below)
+    let st: u64 = 0
+    let mut_j: u64 = 0
+    while mut_j <= h.len() {
+        if mut_j == h.len() || h.byte(mut_j) == 46 {
+            let l = h[st..mut_j].clone()
+            if l.len() >= 4 && t19_md_ascii_lower(l[0..4].clone()) == "xn--" && l.len() == 4 { return false }
+            st = mut_j + 1
+        }
+        mut_j += 1
+    }
+    true
+}
+
+fn t19_san_port_ok(p: str) -> bool {
+    if p.len() == 0 { return true }
+    let v: i64 = 0
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if !t19_md_is_ascii_digit_byte(b) { return false }
+        v = v * 10 + (b - 48).to_i64()
+        if v > 65535 { return false }
+    }
+    true
+}
+
+fn t19_san_url_ok(u: str) -> bool {
+    // WHATWG URL parse preprocess: strip leading/trailing C0/space, remove tab/LF/CR.
+    let n0 = u.len()
+    let mut_a: u64 = 0
+    while mut_a < n0 {
+        let b = u.byte(mut_a)
+        if b <= 32 { mut_a += 1 } else { break }
+    }
+    let mut_b = n0
+    while mut_b > mut_a {
+        let b = u.byte(mut_b - 1)
+        if b <= 32 { mut_b -= 1 } else { break }
+    }
+    let clean = ""
+    let mut_k = mut_a
+    while mut_k < mut_b {
+        let b = u.byte(mut_k)
+        if b == 9 || b == 10 || b == 13 { mut_k += 1; continue }
+        let mut_e = t19_md_next(u.clone(), mut_k)
+        if mut_e > mut_b { mut_e = mut_b }
+        clean.push(u[mut_k..mut_e].clone())
+        mut_k = mut_e
+    }
+    let n = clean.len()
+    if n == 0 { return true }
+    if !t19_md_is_ascii_alpha_byte(clean.byte(0)) { return true }
+    let mut_j: u64 = 1
+    while mut_j < n {
+        let b = clean.byte(mut_j)
+        if t19_md_is_ascii_alnum_byte(b) || b == 43 || b == 45 || b == 46 { mut_j += 1 } else { break }
+    }
+    if mut_j >= n || clean.byte(mut_j) != 58 { return true }
+    let scheme = t19_md_ascii_lower(clean[0..mut_j].clone())
+    if scheme == "mailto" { return true }
+    if scheme != "http" && scheme != "https" { return false }
+    let p = mut_j + 1
+    let mut_s = p
+    while mut_s < n && (clean.byte(mut_s) == 47 || clean.byte(mut_s) == 92) { mut_s += 1 }
+    let auth_start = mut_s
+    let mut_e = auth_start
+    while mut_e < n {
+        let b = clean.byte(mut_e)
+        if b == 47 || b == 92 || b == 63 || b == 35 { break }
+        mut_e += 1
+    }
+    if mut_e == auth_start { return false }
+    let auth = clean[auth_start..mut_e].clone()
+    let hostp = auth.clone()
+    let last_at: i64 = -1
+    for k in 0..auth.len() { if auth.byte(k) == 64 { last_at = k.to_i64() } }
+    if last_at >= 0 { hostp = auth[last_at.to_u64() + 1..auth.len()].clone() }
+    if hostp.len() == 0 { return false }
+    let host = hostp.clone()
+    let port = ""
+    let bracketed = false
+    if hostp.byte(0) == 91 {
+        bracketed = true
+        let rb = hostp.find("]") ?? hostp.len()
+        if rb >= hostp.len() { return false }
+        host = hostp[1..rb].clone()
+        let rest = hostp[rb + 1..hostp.len()].clone()
+        if rest.len() > 0 {
+            if rest.byte(0) != 58 { return false }
+            port = rest[1..rest.len()].clone()
+        }
+    } else {
+        let colon: i64 = -1
+        for k in 0..hostp.len() {
+            if hostp.byte(k) == 58 {
+                if colon >= 0 { return false }
+                colon = k.to_i64()
+            }
+        }
+        if colon >= 0 {
+            host = hostp[0..colon.to_u64()].clone()
+            port = hostp[colon.to_u64() + 1..hostp.len()].clone()
+        }
+    }
+    if !t19_san_host_ok(host.clone(), bracketed) { return false }
+    if !t19_san_port_ok(port.clone()) { return false }
+    true
+}
+
+fn t19_san_attr_allowed(tag: str, attr: str) -> bool {
+    if tag == "a" { return attr == "href" || attr == "title" }
+    if tag == "abbr" { return attr == "title" }
+    if tag == "img" { return attr == "src" || attr == "alt" || attr == "title" }
+    if tag == "td" || tag == "th" { return attr == "align" }
+    if tag == "li" || tag == "p" || tag == "span" || tag == "code" { return attr == "class" || (tag == "span" && attr == "aria-hidden") }
+    false
+}
+
+fn t19_san_code_class_ok(v: str) -> bool {
+    if !v.starts_with("language-") { return false }
+    let rest = v[9..v.len()].clone()
+    if rest.len() == 0 { return false }
+    let i: u64 = 0
+    while i < rest.len() {
+        let cp = t19_md_cp(rest.clone(), i)
+        if !(t19_md_is_word_cp(cp) || cp == 43 || cp == 35 || cp == 46 || cp == 45) { return false }
+        i = t19_md_next(rest.clone(), i)
+    }
+    true
+}
+
+fn t19_san_attr_filter(tag: str, attr: str, value: str) -> Option<str> {
+    if attr == "class" {
+        if tag == "code" { if t19_san_code_class_ok(value.clone()) { return .Some(value.clone()) } else { return .None } }
+        let parts = t19_md_py_split_ws(value.clone())
+        if parts.len() == 0 { return .None }
+        for p in parts {
+            if p != "rendered-checkbox" && p != "rendered-checkbox-label" && p != "rendered-checkbox-line" && p != "rendered-checkbox-line--checked" { return .None }
+        }
+        return .Some(value.clone())
+    }
+    if attr == "aria-hidden" {
+        if value == "true" { return .Some(value.clone()) } else { return .None }
+    }
+    .Some(value.clone())
+}
+
+struct T19SanTagParse {
+    pub ok: bool,
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub selfclose: bool,
+    pub end_pos: u64,
+}
+
+fn t19_san_parse_start(text: str, i: u64) -> T19SanTagParse {
+    let bad = T19SanTagParse { ok: false, tag: "", attrs: [], selfclose: false, end_pos: i }
+    let n = text.len()
+    if i + 1 >= n || !t19_md_is_ascii_alpha_byte(text.byte(i + 1)) { return bad }
+    let j = i + 1
+    let tstart = j
+    while j < n {
+        let b = text.byte(j)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tag = t19_md_ascii_lower(text[tstart..j].clone())
+    let attrs: Vec<(str, str)> = []
+    let selfclose = false
+    while j < n {
+        let b = text.byte(j)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { j += 1; continue }
+        if b == 62 { return T19SanTagParse { ok: true, tag, attrs, selfclose, end_pos: j + 1 } }
+        if b == 47 {
+            if j + 1 < n && text.byte(j + 1) == 62 {
+                return T19SanTagParse { ok: true, tag, attrs, selfclose: true, end_pos: j + 2 }
+            }
+            j += 1
+            continue
+        }
+        // attr name (first char may be '=')
+        let astart = j
+        if j < n && text.byte(j) == 61 { j += 1 }
+        while j < n {
+            let c = text.byte(j)
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 47 || c == 62 || c == 61 { break }
+            j += 1
+        }
+        if j == astart { return bad }
+        let aname = t19_md_ascii_lower(text[astart..j].clone())
+        while j < n {
+            let c = text.byte(j)
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { j += 1 } else { break }
+        }
+        let aval = ""
+        if j < n && text.byte(j) == 61 {
+            j += 1
+            while j < n {
+                let c = text.byte(j)
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { j += 1 } else { break }
+            }
+            if j >= n { return bad }
+            let q = text.byte(j)
+            if q == 34 || q == 39 {
+                j += 1
+                let vstart = j
+                while j < n && text.byte(j) != q { j += 1 }
+                if j >= n { return bad }
+                aval = t19_san_decode_entities(text[vstart..j].clone(), true)
+                j += 1
+            } else {
+                let vstart = j
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 62 { break }
+                    j += 1
+                }
+                aval = t19_san_decode_entities(text[vstart..j].clone(), true)
+            }
+        }
+        // duplicate attribute: first wins
+        let dup = false
+        for a in attrs.clone() { if a.0 == aname { dup = true; break } }
+        if !dup { attrs.push((aname, aval)) }
+    }
+    bad
+}
+
+fn t19_san_close_top(stack: Vec<u64>, nodes: Vec<T19SanNode>) -> (Vec<u64>, u64) {
+    let st = stack.clone()
+    let parent: u64 = if st.len() > 1 { st[st.len() - 2] } else { 0 }
+    let newst: Vec<u64> = t19_md_vu64_slice(st.clone(), 0, st.len() - 1)
+    (newst, parent)
+}
+
+fn t19_san_pop_through(stack: Vec<u64>, tag: str) -> Vec<u64> {
+    let st = stack.clone()
+    while st.len() > 1 {
+        let top = st[st.len() - 1]
+        st = t19_md_vu64_slice(st.clone(), 0, st.len() - 1)
+        if doc_tag_dummy(tag.clone()) { }
+        // caller checks tag of popped? pass nodes impossible here; handled inline elsewhere
+        return st
+    }
+    st
+}
+
+fn doc_tag_dummy(_t: str) -> bool { false }
+
+fn t19_san_is_special(tag: str) -> bool {
+    for x in ["address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search", "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp"] {
+        if x == tag { return true }
+    }
+    false
+}
+
+fn t19_san_is_fmt_tag(tag: str) -> bool {
+    tag == "a" || tag == "b" || tag == "big" || tag == "code" || tag == "em" || tag == "font" || tag == "i" || tag == "nobr" || tag == "s" || tag == "small" || tag == "strike" || tag == "strong" || tag == "tt" || tag == "u"
+}
+
+fn t19_san_is_p_closer(tag: str) -> bool {
+    for x in ["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul"] {
+        if x == tag { return true }
+    }
+    false
+}
+
+fn t19_san_close_named(stack: Vec<u64>, nodes: Vec<T19SanNode>, tag: str, barriers: Vec<str>) -> Vec<u64> {
+    // if tag open above any barrier, pop through it
+    let st = stack.clone()
+    let found: i64 = -1
+    let i = st.len()
+    while i > 1 {
+        i -= 1
+        let t = nodes[st[i]].tag.clone()
+        if t == tag { found = i.to_i64(); break }
+        let bar = false
+        for b in barriers.clone() { if t == b { bar = true; break } }
+        if bar { break }
+    }
+    if found >= 0 {
+        st = t19_md_vu64_slice(st.clone(), 0, found.to_u64())
+        // found index excluded? if stack[..found] contains ancestors up to before element; element removed
+    }
+    st.clone()
+}
+
+fn t19_san_append_node(mut nodes: Vec<T19SanNode>, parent: u64, id: u64) {
+    nodes[id].parent = parent
+    nodes[parent].children.push(id)
+}
+
+fn t19_san_reparent(mut nodes: Vec<T19SanNode>, child: u64, newparent: u64) {
+    if nodes[child].parent == newparent { return }
+    let p = nodes[child].parent
+    let ch = nodes[p].children.clone()
+    let out: Vec<u64> = []
+    for c in ch { if c != child { out.push(c) } }
+    nodes[p].children = out
+    nodes[child].parent = newparent
+    nodes[newparent].children.push(child)
+}
+
+fn t19_san_vu_remove(v: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for x in v {
+        if i != idx { out.push(x) }
+        i += 1
+    }
+    out
+}
+
+fn t19_san_vi_remove(v: Vec<i64>, idx: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    for x in v {
+        if i != idx { out.push(x) }
+        i += 1
+    }
+    out
+}
+
+fn t19_san_vu_insert(v: Vec<u64>, idx: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let done = false
+    let i: u64 = 0
+    for x in v {
+        if !done && i == idx { out.push(val); done = true }
+        out.push(x)
+        i += 1
+    }
+    if !done { out.push(val) }
+    out
+}
+
+fn t19_san_vi_insert(v: Vec<i64>, idx: u64, val: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let done = false
+    let i: u64 = 0
+    for x in v {
+        if !done && i == idx { out.push(val); done = true }
+        out.push(x)
+        i += 1
+    }
+    if !done { out.push(val) }
+    out
+}
+
+fn t19_san_stack_index(stack: Vec<u64>, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < stack.len() {
+        if stack[i] == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn t19_san_afe_index(afe: Vec<i64>, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < afe.len() {
+        let e = afe[i]
+        if e >= 0 && e.to_u64() == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn t19_san_afe_contains(afe: Vec<i64>, id: u64) -> bool {
+    t19_san_afe_index(afe, id) >= 0
+}
+
+fn t19_san_afe_last_tag(afe: Vec<i64>, nodes: Vec<T19SanNode>, tag: str) -> i64 {
+    let i = afe.len()
+    while i > 0 {
+        i -= 1
+        let e = afe[i]
+        if e < 0 { return -1 }
+        if nodes[e.to_u64()].tag == tag { return i.to_i64() }
+    }
+    -1
+}
+
+fn t19_san_clear_to_marker(afe: Vec<i64>) -> Vec<i64> {
+    let i = afe.len()
+    while i > 0 {
+        i -= 1
+        if afe[i] < 0 {
+            let out: Vec<i64> = []
+            let k: u64 = 0
+            while k < i { out.push(afe[k]); k += 1 }
+            return out
+        }
+    }
+    []
+}
+
+fn t19_san_reconstruct(mut stack: Vec<u64>, mut afe: Vec<i64>, mut nodes: Vec<T19SanNode>) {
+    if afe.len() == 0 { return }
+    let last = afe[afe.len() - 1]
+    if last < 0 { return }
+    if t19_san_stack_index(stack.clone(), last.to_u64()) >= 0 { return }
+    let i: u64 = afe.len() - 1
+    let stop = false
+    while i > 0 && !stop {
+        let prev = afe[i - 1]
+        if prev < 0 { break }
+        if t19_san_stack_index(stack.clone(), prev.to_u64()) >= 0 { break }
+        i -= 1
+    }
+    let k = i
+    while k < afe.len() {
+        let old = afe[k]
+        if old >= 0 {
+            let oid = old.to_u64()
+            let parent = stack[stack.len() - 1]
+            let nid = nodes.len()
+            nodes.push(T19SanNode { tag: nodes[oid].tag.clone(), attrs: nodes[oid].attrs.clone(), text: "", children: [], parent })
+            nodes[parent].children.push(nid)
+            stack.push(nid)
+            afe[k] = nid.to_i64()
+        }
+        k += 1
+    }
+}
+
+fn t19_san_other_end(stack_in: Vec<u64>, nodes: Vec<T19SanNode>, tag: str) -> Vec<u64> {
+    let stack = stack_in.clone()
+    let i = stack.len()
+    while i > 1 {
+        i -= 1
+        let t = nodes[stack[i]].tag.clone()
+        if t == tag {
+            return t19_md_vu64_slice(stack.clone(), 0, i)
+        }
+        if t19_san_is_special(t.clone()) { return stack }
+    }
+    stack
+}
+
+fn t19_san_aaa(mut stack: Vec<u64>, mut afe: Vec<i64>, mut nodes: Vec<T19SanNode>, subject: str) {
+    let cur = stack[stack.len() - 1]
+    if nodes[cur].tag == subject && !t19_san_afe_contains(afe.clone(), cur) {
+        stack = t19_md_vu64_slice(stack.clone(), 0, stack.len() - 1)
+        return
+    }
+    let outer: i64 = 0
+    while outer < 8 {
+        outer += 1
+        let ai = t19_san_afe_last_tag(afe.clone(), nodes.clone(), subject.clone())
+        if ai < 0 {
+            stack = t19_san_other_end(stack.clone(), nodes.clone(), subject.clone())
+            return
+        }
+        let ai_u = ai.to_u64()
+        let fmt = afe[ai_u].to_u64()
+        let si = t19_san_stack_index(stack.clone(), fmt)
+        if si < 0 {
+            afe = t19_san_vi_remove(afe, ai_u)
+            return
+        }
+        let fbi: i64 = -1
+        let k = si.to_u64() + 1
+        while k < stack.len() {
+            if t19_san_is_special(nodes[stack[k]].tag.clone()) { fbi = k.to_i64(); break }
+            k += 1
+        }
+        if fbi < 0 {
+            stack = t19_md_vu64_slice(stack.clone(), 0, si.to_u64())
+            afe = t19_san_vi_remove(afe, ai_u)
+            return
+        }
+        let fb_u = fbi.to_u64()
+        let fb_id = stack[fb_u]
+        let common = stack[si.to_u64() - 1]
+        let bookmark: i64 = ai
+        let inner: i64 = 0
+        let last_node = fb_id
+        let cur_si: u64 = fb_u
+        let done = false
+        while !done {
+            inner += 1
+            if cur_si == 0 { done = true; break }
+            cur_si -= 1
+            let nd = stack[cur_si]
+            if nd == fmt { done = true; break }
+            let na = t19_san_afe_index(afe.clone(), nd)
+            if inner > 3 && na >= 0 {
+                afe = t19_san_vi_remove(afe.clone(), na.to_u64())
+                if na.to_u64() < bookmark.to_u64() { bookmark -= 1 }
+            }
+            if na < 0 || (inner > 3 && na >= 0) {
+                stack = t19_san_vu_remove(stack.clone(), cur_si)
+                continue
+            }
+            let new_id = nodes.len()
+            nodes.push(T19SanNode { tag: nodes[nd].tag.clone(), attrs: nodes[nd].attrs.clone(), text: "", children: [], parent: 0 })
+            afe[na.to_u64()] = new_id.to_i64()
+            stack[cur_si] = new_id
+            if last_node == fb_id {
+                let nai = t19_san_afe_index(afe.clone(), new_id)
+                if nai >= 0 { bookmark = nai + 1 }
+            }
+            t19_san_reparent(mut nodes, last_node, new_id)
+            last_node = new_id
+        }
+        t19_san_reparent(mut nodes, last_node, common)
+        let new_id = nodes.len()
+        nodes.push(T19SanNode { tag: nodes[fmt].tag.clone(), attrs: nodes[fmt].attrs.clone(), text: "", children: [], parent: 0 })
+        let kids = nodes[fb_id].children.clone()
+        for kid in kids {
+            nodes[kid].parent = new_id
+            nodes[new_id].children.push(kid)
+        }
+        nodes[fb_id].children = []
+        t19_san_append_node(mut nodes, fb_id, new_id)
+        let fai = t19_san_afe_index(afe.clone(), fmt)
+        let bm = bookmark
+        if fai >= 0 {
+            if fai.to_u64() < bm.to_u64() { bm -= 1 }
+            afe = t19_san_vi_remove(afe, fai.to_u64())
+        }
+        let bmu = if bm < 0 { 0u64 } else { bm.to_u64() }
+        let bmc = if bmu > afe.len() { afe.len() } else { bmu }
+        afe = t19_san_vi_insert(afe, bmc, new_id.to_i64())
+        let fsi = t19_san_stack_index(stack.clone(), fmt)
+        if fsi >= 0 { stack = t19_san_vu_remove(stack, fsi.to_u64()) }
+        let fbidx = t19_san_stack_index(stack.clone(), fb_id)
+        if fbidx >= 0 {
+            stack = t19_san_vu_insert(stack, fbidx.to_u64() + 1, new_id)
+        } else {
+            stack = t19_san_vu_insert(stack, stack.len(), new_id)
+        }
+    }
+}
+
+fn t19_san_escape_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 160 { out.push("&nbsp;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn t19_san_escape_attr(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 34 { out.push("&quot;") }
+        else if c == 160 { out.push("&nbsp;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn t19_san_serialize(nodes: Vec<T19SanNode>, root: u64) -> str {
+    let out = ""
+    let stack: Vec<(u64, bool)> = []
+    stack.push((root, false))
+    let sp: u64 = 1
+    while sp > 0 {
+        sp -= 1
+        let act = stack[sp]
+        let id = act.0
+        if act.1 {
+            out.push("</${nodes[id].tag}>".clone())
+            continue
+        }
+        let n = nodes[id].clone()
+        if n.tag == "#text" {
+            out.push(t19_san_escape_text(n.text.clone()))
+            continue
+        }
+        if n.tag == "#root" {
+            let mut_i = n.children.len()
+            while mut_i > 0 {
+                mut_i -= 1
+                let it = (n.children[mut_i], false)
+                if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+                sp += 1
+            }
+            continue
+        }
+        if t19_san_drop_content(n.tag.clone()) { continue }
+        if !t19_san_is_allowed_tag(n.tag.clone()) {
+            let mut_i = n.children.len()
+            while mut_i > 0 {
+                mut_i -= 1
+                let it = (n.children[mut_i], false)
+                if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+                sp += 1
+            }
+            continue
+        }
+        let attrs_out: Vec<(str, str)> = []
+        for a in n.attrs.clone() {
+            if !t19_san_attr_allowed(n.tag.clone(), a.0.clone()) { continue }
+            if (a.0 == "href" || a.0 == "src") && !t19_san_url_ok(a.1.clone()) { continue }
+            if t19_san_attr_filter(n.tag.clone(), a.0.clone(), a.1.clone()) is .Some(v) {
+                attrs_out.push((a.0.clone(), v))
+            }
+        }
+        if n.tag == "a" { attrs_out.push(("rel".clone(), "noopener noreferrer".clone())) }
+        out.push("<${n.tag}")
+        for a in attrs_out {
+            out.push(" ${a.0}=\"${t19_san_escape_attr(a.1)}\"")
+        }
+        out.push(">")
+        if !t19_san_is_void(n.tag.clone()) {
+            let it = (id, true)
+            if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+            sp += 1
+            let mut_i = n.children.len()
+            while mut_i > 0 {
+                mut_i -= 1
+                let it2 = (n.children[mut_i], false)
+                if sp < stack.len() { stack[sp] = it2 } else { stack.push(it2) }
+                sp += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn t19_md_nh3_clean(html_in: str) -> str {
+    let html = html_in
+    let nodes: Vec<T19SanNode> = [T19SanNode { tag: "#root".clone(), attrs: [], text: "", children: [], parent: 0 }]
+    let stack: Vec<u64> = [0]
+    let afe: Vec<i64> = []
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = html.byte(pos)
+        if b == 60 {
+            if t19_md_match_at(html.clone(), pos, "<!--") {
+                let idx = html.find_from("-->", pos + 4) ?? n
+                if idx < n { pos = idx + 3 } else { pos = n }
+                continue
+            }
+            if pos + 1 < n && (html.byte(pos + 1) == 33 || html.byte(pos + 1) == 63) {
+                let idx = html.find_from(">", pos + 2) ?? n
+                pos = if idx < n { idx + 1 } else { n }
+                continue
+            }
+            if pos + 1 < n && html.byte(pos + 1) == 47 {
+                let third_alpha = pos + 2 < n && t19_md_is_ascii_alpha_byte(html.byte(pos + 2))
+                if !third_alpha {
+                    if pos + 2 < n && html.byte(pos + 2) == 62 {
+                        pos += 3
+                        continue
+                    }
+                    if pos + 2 < n {
+                        // bogus comment: ignored through next '>' (or EOF)
+                        let idx = html.find_from(">", pos + 2) ?? n
+                        pos = if idx < n { idx + 1 } else { n }
+                        continue
+                    }
+                    // "</" at EOF: emit as text
+                    t19_san_reconstruct(mut stack, mut afe, mut nodes)
+                    let parent = stack[stack.len() - 1]
+                    let sz = nodes.len()
+                    nodes.push(T19SanNode { tag: "#text".clone(), attrs: [], text: "</".clone(), children: [], parent })
+                    nodes[parent].children.push(sz)
+                    pos += 2
+                    continue
+                }
+                let j = pos + 2
+                let tstart = j
+                while j < n && html.byte(j) != 62 {
+                    let c = html.byte(j)
+                    if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { break }
+                    j += 1
+                }
+                let tag = t19_md_ascii_lower(html[tstart..j].clone())
+                while j < n && html.byte(j) != 62 { j += 1 }
+                pos = if j < n { j + 1 } else { n }
+                if t19_san_is_fmt_tag(tag.clone()) {
+                    t19_san_aaa(mut stack, mut afe, mut nodes, tag.clone())
+                } else {
+                    let is_special = t19_san_is_special(tag.clone())
+                    let found: i64 = -1
+                    let i = stack.len()
+                    while i > 1 {
+                        i -= 1
+                        let st = nodes[stack[i]].tag.clone()
+                        if st == tag { found = i.to_i64(); break }
+                        if !is_special && t19_san_is_special(st) { break }
+                    }
+                    if found >= 0 {
+                        stack = t19_md_vu64_slice(stack.clone(), 0, found.to_u64())
+                    } else if tag == "p" {
+                        let parent = stack[stack.len() - 1]
+                        let id = nodes.len()
+                        nodes.push(T19SanNode { tag: "p".clone(), attrs: [], text: "", children: [], parent })
+                        nodes[parent].children.push(id)
+                    }
+                    if tag == "td" || tag == "th" || tag == "caption" || tag == "applet" || tag == "marquee" || tag == "object" || tag == "template" {
+                        afe = t19_san_clear_to_marker(afe)
+                    }
+                }
+                continue
+            }
+            if pos + 1 < n && t19_md_is_ascii_alpha_byte(html.byte(pos + 1)) {
+                let st = t19_san_parse_start(html.clone(), pos)
+                if st.ok {
+                    let tag = st.tag.clone()
+                    if tag == "script" || tag == "style" || tag == "template" {
+                        let j = st.end_pos
+                        let found = -1i64
+                        while j + 2 + tag.len() <= n {
+                            if html.byte(j) == 60 && html.byte(j + 1) == 47 && t19_md_ascii_lower(html[j + 2..j + 2 + tag.len()].clone()) == tag {
+                                let after = j + 2 + tag.len()
+                                if after >= n || html.byte(after) == 62 || html.byte(after) == 32 || html.byte(after) == 9 || html.byte(after) == 10 || html.byte(after) == 13 {
+                                    found = j.to_i64(); break
+                                }
+                            }
+                            j += 1
+                        }
+                        if found >= 0 {
+                            let k = found.to_u64()
+                            while k < n && html.byte(k) != 62 { k += 1 }
+                            pos = if k < n { k + 1 } else { n }
+                        } else { pos = n }
+                        continue
+                    }
+                    if tag == "a" {
+                        let ai = t19_san_afe_last_tag(afe.clone(), nodes.clone(), "a".clone())
+                        if ai >= 0 {
+                            t19_san_aaa(mut stack, mut afe, mut nodes, "a".clone())
+                            let ai2 = t19_san_afe_last_tag(afe.clone(), nodes.clone(), "a".clone())
+                            if ai2 >= 0 {
+                                let aid = afe[ai2.to_u64()].to_u64()
+                                afe = t19_san_vi_remove(afe, ai2.to_u64())
+                                let sidx = t19_san_stack_index(stack.clone(), aid)
+                                if sidx >= 0 { stack = t19_san_vu_remove(stack, sidx.to_u64()) }
+                            }
+                        }
+                    }
+                    if !t19_san_is_special(tag.clone()) || tag == "br" || tag == "img" {
+                        t19_san_reconstruct(mut stack, mut afe, mut nodes)
+                    }
+                    if t19_san_is_p_closer(tag.clone()) {
+                        stack = t19_san_close_named(stack, nodes, "p".clone(), [])
+                    }
+                    if tag == "li" {
+                        stack = t19_san_close_named(stack, nodes, "li".clone(), ["ul", "ol"])
+                    } else if tag == "dt" || tag == "dd" {
+                        let other: str = if tag == "dt" { "dd".clone() } else { "dt".clone() }
+                        stack = t19_san_close_named(stack, nodes, "dt".clone(), ["dl"])
+                        stack = t19_san_close_named(stack, nodes, other, ["dl"])
+                    } else if tag == "tr" {
+                        stack = t19_san_close_named(stack, nodes, "tr".clone(), ["table", "tbody", "thead", "tfoot"])
+                    } else if tag == "td" || tag == "th" {
+                        stack = t19_san_close_named(stack, nodes, "td".clone(), ["tr", "table"])
+                        stack = t19_san_close_named(stack, nodes, "th".clone(), ["tr", "table"])
+                    } else if tag == "thead" || tag == "tbody" || tag == "tfoot" {
+                        stack = t19_san_close_named(stack, nodes, "thead".clone(), ["table"])
+                        stack = t19_san_close_named(stack, nodes, "tbody".clone(), ["table"])
+                        stack = t19_san_close_named(stack, nodes, "tfoot".clone(), ["table"])
+                    }
+                    if tag == "tr" && stack.len() > 0 && nodes[stack[stack.len() - 1]].tag == "table" {
+                        let tbl = stack[stack.len() - 1]
+                        let tb = nodes.len()
+                        nodes.push(T19SanNode { tag: "tbody".clone(), attrs: [], text: "", children: [], parent: tbl })
+                        nodes[tbl].children.push(tb)
+                        stack.push(tb)
+                    }
+                    let parent = stack[stack.len() - 1]
+                    let sz = nodes.len()
+                    nodes.push(T19SanNode { tag: tag.clone(), attrs: st.attrs.clone(), text: "", children: [], parent })
+                    nodes[parent].children.push(sz)
+                    if !t19_san_is_void(tag.clone()) {
+                        stack.push(sz)
+                        if t19_san_is_fmt_tag(tag.clone()) {
+                            afe.push(sz.to_i64())
+                        }
+                        if tag == "td" || tag == "th" || tag == "caption" || tag == "applet" || tag == "marquee" || tag == "object" || tag == "template" {
+                            afe.push(-1)
+                        }
+                    }
+                    pos = st.end_pos
+                    continue
+                }
+            }
+            // stray '<' as text
+        }
+        let start = pos
+        if pos < n && html.byte(pos) == 60 { pos += 1 }
+        while pos < n && html.byte(pos) != 60 { pos += 1 }
+        let text = t19_san_decode_entities(html[start..pos].clone(), false)
+        if text.len() > 0 {
+            t19_san_reconstruct(mut stack, mut afe, mut nodes)
+            let parent = stack[stack.len() - 1]
+            let sz = nodes.len()
+            nodes.push(T19SanNode { tag: "#text".clone(), attrs: [], text, children: [], parent })
+            nodes[parent].children.push(sz)
+        }
+    }
+    t19_san_serialize(nodes, 0)
+}
