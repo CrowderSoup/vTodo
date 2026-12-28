@@ -14,7 +14,7 @@ Run from `vTodo-blood-web/`:
 ## Full comparison result
 
 - `check_t20.py`: full 377-case run **377/377 PASS** on `b7413b9`; the reschedule BUG #16 case was then added and the stricter unchanged-task/activity assertion added (378 cases now). Both BUG #16 cases (`complete-bad-workspace-header`, `drag-bad-workspace-header`) pass 2/2 on the final app code (`d32995f`); all other T20 cases were unchanged since the full run.
-- `check_actions.py`: full 390-case run **383/390** on `c4c1f58`, the only 7 failures being `/home/` (route lost in the T20 rewrite); `/home/` restored in `4eca228` and rechecked **7/7** (6 roles + inactive member) on current harness. All other 383 cases were unchanged.
+- `check_actions.py`: full **390 cases, 390 passed, 0 failed** on final commit `483457e` (app `d32995f`), only ALLOWED #1/#4/#12 differences logged.
 - `check_pages.py`: **ALL CHECKS PASSED** on `471569e`: 7 page addresses × 6 people = 42 HTML/header comparisons, 17 public/static routes, **210 screenshot pairs** (phone/laptop/1920, light/dark), **1036 leak checks** across 8 markers; no unallowed differences. Allowed screenshot antialias: max channel delta <=2 in <=16 edge pixels. Later app changes were the sidebar project collation (same order for the fixture's ASCII project names; the accented case is covered by T20) and comment/outbox code not used by page GETs.
 - `check_browser.py`: **12/12 flows PASS**, **leaks PASS** (8 markers in 348 browser page DOMs), **132/132 screenshot pairs the same** (phone/laptop/1920, light/dark, including My work, Calendar, every open panel, menu and form error) on final commit `d5a8665` (app `d32995f`).
 - `npm test`: PASS (9 checks). `npm run prove`: structural checks 674, 15909 generated T02 cases compared, 0 differences; `compare_api.mjs` 2785 comparisons, 0 differences, 38 documented allowances, 0 unused entries after the UTC-date fix (mcp-only run verified the two fixed entries; full run before the fix had only those two unused entries); `check_fixes.mjs` 65 checks, 0 failed. `node dev/check_t03.mjs`: 281 checks, 0 failed. (Re-running the full shell wrapper at the very end was blocked by a host-wide Docker/btrfs temporary storage-full condition caused by other agents' containers, not a test difference.)
@@ -98,8 +98,8 @@ All PASS:
 
 ## Verification status
 
-- `check_actions.py`: 390 cases; full 383/390 (only `/home/`) on `c4c1f58`, then `/home/` fixed and targeted 7/7 PASS on final harness/code; all other cases unchanged.
-- `check_t20.py`: 378 cases; full 377/377 PASS on `b7413b9`, then the reschedule BUG #16 case added and BUG #16 pair 2/2 PASS with unchanged-state assertion on final app code.
+- `check_actions.py`: full 390 cases, **390 passed, 0 failed** on final commit `483457e`; only documented BUG #1/#4/#12 allowances.
+- `check_t20.py`: 378 cases; full 377/377 PASS on `b7413b9`; the added reschedule BUG #16 case and stricter unchanged-state assertions pass 2/2 on final app code (`d32995f`); the other 376 cases were unchanged, and a final full wrapper rerun was blocked only by the host's transient Docker/btrfs storage-full condition.
 - `check_pages.py`: full ALL CHECKS PASSED on `471569e` (42 address×person, 17 public/static, 210 screenshot pairs, 1036 leak checks).
 - `check_browser.py`: full 12/12 flows, 8-marker leak check PASS, 132/132 screenshot pairs, 0 failed on final commit `d5a8665`.
 - `npm test` PASS; `npm run prove` components PASS (674 structural + 15909 T02 generated cases, 2785 compare_api comparisons 0 differences + 38 documented allowances + 0 unused entries, 65 check_fixes checks); `check_t03.mjs` 281 checks 0 failed.
