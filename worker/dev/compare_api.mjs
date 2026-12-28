@@ -2749,6 +2749,56 @@ async function runOAuthAuthorize() {
 	const opts = { norm: normOAuth };
 	const ses = makeAuth("owner", "session");
 	const get = async (label, path, extra = {}) => compare(g, label, { path, auth: "auth" in extra ? extra.auth : ses }, opts);
+	// RFC 8252 loopback redirect URIs: http://127.0.0.1 and http://[::1] allow any port,
+	// while hostname, path, query, scheme and all other addresses still must match exactly.
+	const loopReg = await compare(g, "POST register loopback app", {
+		method: "POST", path: "/o/register/",
+		body: {
+			client_name: "Loopback App",
+			redirect_uris: [
+				"http://127.0.0.1:5000/cb",
+				"http://[::1]:5000/cb",
+				"http://localhost:5000/loc",
+				"https://127.0.0.1:5000/tls",
+				"http://127.0.0.1.evil.com:5000/evil",
+				"http://127.0.0.1:5000/q?x=1",
+			],
+			grant_types: ["authorization_code", "refresh_token"],
+			response_types: ["code"],
+			token_endpoint_auth_method: "none",
+			scope: "tasks",
+		},
+	}, opts);
+	const loopId = { django: loopReg.d?.json?.client_id, worker: loopReg.w?.json?.client_id };
+	const getLoop = async (label, uri) => {
+		await compare(g, label, (side) => ({
+			path: authorizeQuery({ client_id: loopId[side], redirect_uri: uri }), auth: ses,
+		}), opts);
+	};
+	for (const [label, uri] of [
+		["loopback 127 other port", "http://127.0.0.1:5001/cb"],
+		["loopback 127 no port", "http://127.0.0.1/cb"],
+		["loopback 127 max port", "http://127.0.0.1:65535/cb"],
+		["loopback 127 other path", "http://127.0.0.1:5000/other"],
+		["loopback 127 trailing slash", "http://127.0.0.1:5000/cb/"],
+		["loopback 127 evil suffix", "http://127.0.0.1.evil.com:5000/cb"],
+		["loopback 127 userinfo", "http://user@127.0.0.1:5000/cb"],
+		["loopback 127 fragment", "http://127.0.0.1:5000/cb#frag"],
+		["loopback 127 query mismatch", "http://127.0.0.1:5000/cb?x=2"],
+		["loopback 127 empty query", "http://127.0.0.1:5000/cb?"],
+		["loopback 127 query exact", "http://127.0.0.1:5000/q?x=1"],
+		["loopback 127 query other port", "http://127.0.0.1:5001/q?x=1"],
+		["loopback ipv6 other port", "http://[::1]:5001/cb"],
+		["loopback ipv6 no port", "http://[::1]/cb"],
+		["loopback ipv6 other host", "http://[::2]:5000/cb"],
+		["localhost other port", "http://localhost:5001/loc"],
+		["localhost exact", "http://localhost:5000/loc"],
+		["https 127 other port", "https://127.0.0.1:5001/tls"],
+		["https 127 exact", "https://127.0.0.1:5000/tls"],
+		["http cannot match https", "http://127.0.0.1:5000/tls"],
+		["evil host other port", "http://127.0.0.1.evil.com:5001/evil"],
+		["evil host exact", "http://127.0.0.1.evil.com:5000/evil"],
+	]) await getLoop(`GET ${label}`, uri);
 	await get("GET consent conf", authorizeQuery());
 	await get("GET consent public", authorizeQuery({
 		client_id: "public-app", redirect_uri: "https://public.example.test/cb",
