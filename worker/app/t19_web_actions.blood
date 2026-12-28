@@ -2073,6 +2073,10 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
                 fh.set("content-type", "application/json")
                 let nowh = req.header("x-vtodo-now") ?? ""
                 if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
+                let nowih = req.header("x-vtodo-now-iso") ?? ""
+                if nowih.len() > 0 { fh.set("x-vtodo-now-iso", nowih) }
+                // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
+                fh.set("x-vtodo-request-id", t00_new_request_id()?)
                 let fbody = t00_jobj([("file_id", t00_jstr(fid.clone())), ("comment", t00_jnum(comment_id))])
                 let fq = artery.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
                 let mut_fres = try { t14_handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { artery.BindingError { .. } => .Some(t10_api_detail(503, "Attachments aren't available right now.".clone())) }
@@ -2380,5 +2384,13 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
         hx_target: req.header("hx-target") ?? "",
         workspace_header: req.header("x-workspace-id") ?? "",
     }
-    t19_action_response(ctx, req.clone(), origin.clone(), path.clone(), actual_method.clone(), action.clone(), params, view.clone(), allowed.clone(), raw_body)?
+    let out = t19_action_response(ctx, req.clone(), origin.clone(), path.clone(), actual_method.clone(), action.clone(), params, view.clone(), allowed.clone(), raw_body)?
+    if (action == "comment_delete" || action == "task_delete") && actual_method == "POST" {
+        match out.clone() {
+            // The delete is done; files vUpload can't drop now stay queued for the timer.
+            .Some(r) => { if r.status == 200 { let _ = try { t14_process_outbox()? } catch { _ => 0 } } },
+            _ => {},
+        }
+    }
+    out
 }
