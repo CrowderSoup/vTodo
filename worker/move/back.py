@@ -17,6 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT))  # Django's settings; without it the command in WINDOW-1.md stops at once
 sys.path.insert(0, str(HERE))
 import obj  # noqa: E402
 

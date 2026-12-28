@@ -348,9 +348,9 @@ def main():
     worker_proc = None
     times = {}
 
-    def py_script(script, extra=None, check=True):
+    def py_script(script, extra=None, check=True, env_override=None):
         cmd = [str(PY), str(script), *(extra or [])]
-        return run(cmd, cwd=str(REPO), env=env, check=check)
+        return run(cmd, cwd=str(REPO), env=env_override or env, check=check)
 
     try:
         log(f"workdir {work}; pg {pg_name} :{pg_port}; worker :{worker_port}")
@@ -537,9 +537,11 @@ print("ok")
         ok("typed compare accepts timestamp and JSON spelling differences only", all(x in rc.stdout for x in ("TS1 True", "TS2 True", "TS3 True", "JSON True", "JSONDIFF True")), rc.stdout + rc.stderr)
 
         # ---- Way back: dry run checks, then apply and verify old server whole state ----
+        # Run back.py exactly like WINDOW-1.md: no PYTHONPATH supplied.
+        back_env = {k: v for k, v in env.items() if k != "PYTHONPATH"}
         old_task_100 = dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())")
         ok("old server still has seeded task before back", old_task_100.strip().splitlines()[-1] == "True", old_task_100)
-        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN])
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN], env_override=back_env)
         dry = json.loads(r.stdout)
         ok("back dry run finds changes without writing", dry["dry_run"] is True and dry["rows_insert"] + dry["rows_update"] + dry["rows_delete"] > 0 and dry["skipped_new_tables"], dry)
         ok("back dry run left old DB untouched", dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())").strip().splitlines()[-1] == "True")
@@ -551,7 +553,7 @@ with connection.cursor() as c:
     c.execute("DROP TRIGGER IF EXISTS vtodo_proof_back_fail ON tasks_task")
     c.execute("CREATE TRIGGER vtodo_proof_back_fail BEFORE INSERT OR UPDATE ON tasks_task FOR EACH ROW EXECUTE FUNCTION vtodo_proof_back_fail()")
 """)
-        rf = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False)
+        rf = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False, env_override=back_env)
         ok("back verification failure exits nonzero", rf.returncode != 0 and "back verification failed" in (rf.stderr + rf.stdout), (rf.returncode, rf.stderr[-300:]))
         unchanged = dj(env, f"""
 from apps.tasks.models import Task, TaskComment, Project
@@ -569,7 +571,7 @@ with connection.cursor() as c:
     c.execute("DROP FUNCTION IF EXISTS vtodo_proof_back_fail()")
 """)
         t0 = time.time()
-        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"])
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], env_override=back_env)
         back_res = json.loads(r.stdout)
         times["back_ms"] = int((time.time() - t0) * 1000)
         ok("back applies whole state and verifies", back_res["dry_run"] is False and back_res.get("verified_rows", 0) > 0, back_res)
