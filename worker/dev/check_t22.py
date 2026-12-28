@@ -367,6 +367,11 @@ print(json.dumps(out))
                     if line.strip():
                         d_rows.append(json.loads(line))
             w_rows = worker_table(self.pair, name)
+            if name == "request_receipts":
+                # The Worker's own: kept answers for ten minutes. Django has no such rows.
+                probs += [f"{name}: Django has {len(d_rows)} rows"] if d_rows else []
+                checked += 1
+                continue
             if name == "django_session":
                 # Session rows are compared semantically in check_sessions; keys differ by design.
                 checked += 1

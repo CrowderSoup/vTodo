@@ -330,6 +330,9 @@ export class Data extends BaseData {
 	}
 	async alarm() {
 		if (this._syncClosedReason()) return;
+		// Comparisons with Django run without the timer on both sides: a test that takes longer than
+		// ten minutes would see its jobs on one side only.
+		if (this.env.TEST_MODE === "1" && this.env.TEST_TIMER_OFF === "1") return;
 		try {
 			const res = await callScheduledInternal(this.env, this.ctx, { nowMs: Date.now(), action: "scheduled" });
 			if (res.status >= 500 && res.status !== 503) console.error("vtodo alarm scheduled jobs failed", res.status);

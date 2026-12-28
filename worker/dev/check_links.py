@@ -34,7 +34,12 @@ GONE = [
     (r"^/__debug__/", "Django's debug toolbar"),
 ]
 # Another status on purpose. Reported, and an error when it isn't needed any more.
-OTHER = {}
+OTHER = {
+    ("POST", "/api/v1/auth/google/"): (500, 503, "no Google client in this test: Django breaks, the Worker says it isn't there"),
+}
+# Django has these routes and answers 404 itself, as does the Worker: no OpenID Connect, and the
+# device pages of the OAuth package need a grant of their own.
+NEVER = r"jwks\.json|openid-configuration|/o/logout/|/o/userinfo/|device-confirm|device-grant-status"
 OPENER = re.compile(r"^/(workspaces|projects)/\d+/")
 ROLES = ["owner", "member", "viewer", "outsider", "agent", None]
 
@@ -233,7 +238,7 @@ def walk(pair, sides, show):
                 log(f"  {method} {url} {old}/{new}")
         if not proven:
             log(f"  both sides answer 404: {pattern}")
-            check(re.search(r"device-confirm|device-grant-status", pattern) is not None, f"{pattern}: nothing shows there is a route")
+            check(re.search(NEVER, pattern) is not None, f"{pattern}: nothing shows there is a route")
         start.append(url)
     for i, (rx, why) in enumerate(GONE):
         if i not in gone_used and "debug" not in rx:
@@ -247,12 +252,14 @@ def walk(pair, sides, show):
             check(old == new == 404, f"{method} {url}: Django {old}, Worker {new}, both must be 404")
 
     # 2. Every page, for everyone.
-    for url in ("/mcp", "/list/?view=board"):
-        start.append(url)
+    start.append("/list/?view=board")
+    # MCP isn't in Django's list: config/asgi.py sends it to a server of its own.
+    st = sides.ask("worker", "owner", "GET", "/mcp")[0]
+    check(st == 401, f"GET /mcp without a token: {st}")
     for role in ROLES:
         queue = deque((u, "Django's list") for u in start if not re.search(r"^/(api|o)/|sign-out|logout", u))
         asked, pages, per = set(), set(), {}
-        static = 0
+        static = total = 0
         # Opening a workspace or project changes what every page shows. So those wait until the
         # rest is done, and after each one the pages are walked again.
         openers, opened = deque(), set()
@@ -279,6 +286,7 @@ def walk(pair, sides, show):
             if key in asked or per.get(sh, 0) >= limit:
                 continue
             asked.add(key)
+            total += 1
             per[sh] = per.get(sh, 0) + 1
             who = role or "signed out"
             headers = {"hx-request": "true", "hx-current-url": "http://site/board/"} if hx else {}
@@ -310,7 +318,7 @@ def walk(pair, sides, show):
                     queue.append((u, shape(url), m, False))
                     if m == "GET" and "hx-get" in body.decode("utf-8", "replace") and not u.startswith("/static/"):
                         queue.append((u, shape(url), m, True))
-        log(f"  {role or 'signed out'}: {len(asked)} addresses on {len(pages)} kinds of pages, {static} static files")
+        log(f"  {role or 'signed out'}: {total} addresses on {len(pages)} kinds of pages, {static} static files")
         if show:
             for p in sorted(pages):
                 log(f"    {p}")
@@ -331,6 +339,31 @@ def walk(pair, sides, show):
         old, new = (sides.ask(s, "owner", "GET", url)[0] for s in ("django", "worker"))
         check(old == new and new != 404, f"{url} in {f}: Django {old}, Worker {new}")
     log(f"  scripts name {len(named)} addresses")
+
+    # 4. A person's own OAuth tokens: the pages say the same, and revoking takes the refresh token.
+    def text(role, url):
+        out = []
+        for side in ("django", "worker"):
+            st, hs, body = sides.ask(side, role, "GET", url)
+            t = re.sub(r'value="[A-Za-z0-9]{64}"', 'value="token"', body.decode("utf-8", "replace"))
+            out.append((st, hs.get("location"), re.sub(r"\s+", " ", re.sub(r"\.[0-9a-f]{12}\.css", ".css", t))))
+        return out
+    pages = [(r, u) for r in ("owner", "member", "outsider", None) for u in ("/o/authorized_tokens/", "/o/authorized_tokens/761/delete/")]
+    for role, url in pages:
+        old, new = text(role, url)
+        check(old == new, f"{url} for {role or 'signed out'} differs:\n    {old}\n    {new}")
+    check("761/delete/" in text("owner", "/o/authorized_tokens/")[1][2], "the owner's token is on the page")
+    for role, want in (("member", 404), ("owner", 302)):
+        got = [sides.ask(s, role, "POST", "/o/authorized_tokens/761/delete/", token=True) for s in ("django", "worker")]
+        check(got[0][0] == got[1][0] == want and got[0][1].get("location") == got[1][1].get("location"), f"revoke as {role}: {[(g[0], g[1].get('location')) for g in got]}")
+    old, new = text("owner", "/o/authorized_tokens/")
+    check(old == new and "761/delete/" not in new[2], "the list after revoking")
+    left = one(pair, "SELECT count(*) || '/' || (SELECT count(*) FROM oauth2_provider_refreshtoken WHERE revoked IS NOT NULL) || '/' || (SELECT count(*) FROM oauth2_provider_refreshtoken WHERE access_token_id IS NULL) FROM oauth2_provider_accesstoken")
+    cols = [c.split("|")[0] for c in one(pair, "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'oauth2_provider_refreshtoken'").split(",")]
+    dump = cpr.ca.dump_worker(pair.servers.worker_port)["tables"]
+    refresh = [r if isinstance(r, dict) else dict(zip(cols, r)) for r in dump["oauth2_provider_refreshtoken"]]
+    mine = f"{len(dump['oauth2_provider_accesstoken'])}/{sum(r['revoked'] is not None for r in refresh)}/{sum(r['access_token_id'] is None for r in refresh)}"
+    check(left == mine, f"tokens/revoked/without token after revoking: Django {left}, Worker {mine}")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ const env = {
 	LOADER_TOKEN: { type: "text", value: opt("--loader-token", "test-loader-secret") },
 	LOADER_TESTING: { type: "text", value: "1" },
 	TEST_MODE: { type: "text", value: "1" },
+	TEST_TIMER_OFF: { type: "text", value: "1" },
 	SECRET_KEY: { type: "text", value: opt("--secret-key", "check-pages-secret-key-not-production-0123456789") },
 	VTODO_PUBLIC_URL: { type: "text", value: publicUrl },
 	VTODO_OLD_ORIGIN: { type: "text", value: oldOrigin },
