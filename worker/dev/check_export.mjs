@@ -32,6 +32,7 @@ try {
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (1,'owner','2026-01-01T00:00:00Z',1,14)",
     "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (1,'To Do','todo',0,'',0,14,1)",
     "INSERT OR REPLACE INTO django_session (session_key,session_data,expire_date) VALUES ('abc','{\"user_id\":1}','2030-01-01T00:00:00Z')",
+    "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok1','2026-01-01T00:00:00Z',1)",
     "INSERT OR REPLACE INTO auth_account_links (id,issuer,sub,user_id,created_at) VALUES (1,'https://id.crowder.cloud','sub-1',1,'2026-01-01T00:00:00Z')",
     "INSERT OR REPLACE INTO request_receipts (id,answer,created_at) VALUES ('r1','42','2026-01-01T00:00:00Z')",
     "INSERT OR REPLACE INTO attachments_pendingdeletion (id,kind,target,attempts,last_error,created_at) VALUES (1,'file','00000000-0000-0000-0000-000000000001',0,'','2026-01-01T00:00:00Z')",
@@ -95,7 +96,7 @@ try {
     // compare every table's row content/digest via the loader dump against the source object
     const dumpAll = async (c, token) => {
       const out = {};
-      const tables = ["users_user", "workspaces_workspace", "workspaces_membership", "tasks_task", "tasks_taskstatus", "django_session", "auth_account_links", "request_receipts", "attachments_pendingdeletion"];
+      const tables = ["users_user", "workspaces_workspace", "workspaces_membership", "tasks_task", "tasks_taskstatus", "django_session", "authtoken_token", "auth_account_links", "request_receipts", "attachments_pendingdeletion"];
       for (const table of tables) {
         const r = await c.call("POST", "_load/dump", { table, after: "", limit: 10 }, { "x-loader-token": token });
         ok(r.status === 200 && r.json.ok === true, `dump ${table}`, r.text);
@@ -108,13 +109,38 @@ try {
     ok(a.request_receipts.length > 0 && b.request_receipts.length === 0, "kept answers aren't in the export", b.request_receipts);
     a.request_receipts = [];
     ok(JSON.stringify(a) === JSON.stringify(b), "restored table rows match source export", { source: a.tasks_task?.length, restored: b.tasks_task?.length });
-    // restore named run also works; corrupt latest pointer is rejected
+    // restore after the app has been opened is refused without touching the live rows
+    const made = await ctx2.call("POST", "api/v1/tasks/", { title: "After open" }, { authorization: "Token tok1", "x-workspace-id": "14", "x-vtodo-now": String(NOW) });
+    ok(made.status === 201, "new task after open", made.text);
+    const afterOpen = await ctx2.call("POST", "_load/dump", { table: "tasks_task", after: "", limit: 100 }, { "x-loader-token": "test-loader-secret" });
+    ok(afterOpen.json.rows.length === 13, "13 tasks after the post-open write", afterOpen.json.rows.length);
     rr = await ctx2.call("POST", "_load/restore", { run: detail.run }, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
-    ok(rr.status === 200 && rr.json.ok === true, "restore named run works", rr.text);
-    await bucket2.put("exports/latest.json", Buffer.from("{\"version\":1,\"run\":\"x\",\"manifest\":\"exports/x/manifest.json\",\"manifest_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"created_at\":\"2027-01-15T10:00:00Z\"}"));
+    ok(rr.status === 409 && rr.json.ok === false && String(rr.json.error).includes("opened"), "restore of an opened app is refused", `${rr.status} ${rr.text}`);
     rr = await ctx2.call("POST", "_load/restore", {}, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
-    ok((rr.status === 422 || rr.status === 404) && rr.json.ok === false && String(rr.json.error).includes("manifest"), "restore rejects corrupt pointer/checksum", rr.text);
+    ok(rr.status === 409 && rr.json.ok === false && String(rr.json.error).includes("opened"), "restore latest on an opened app is refused", `${rr.status} ${rr.text}`);
+    const still = await ctx2.call("POST", "_load/dump", { table: "tasks_task", after: "", limit: 100 }, { "x-loader-token": "test-loader-secret" });
+    ok(JSON.stringify(still.json.rows) === JSON.stringify(afterOpen.json.rows), "refused restore leaves the live rows unchanged", still.text.slice(0, 300));
+    const stateAfter = await ctx2.call("GET", "_load/state", undefined, { "x-loader-token": "test-loader-secret" });
+    ok(stateAfter.json.loaded === true && stateAfter.json.open === true, "refused restore leaves the app open", stateAfter.text);
+    // close, then nothing may restore either; reset refuses too
+    const closed = await ctx2.call("POST", "_load/close", {}, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
+    ok(closed.status === 200 && closed.json.ok === true, "closing an opened app works", closed.text);
+    rr = await ctx2.call("POST", "_load/restore", { run: detail.run }, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
+    ok(rr.status === 409 && rr.json.ok === false && String(rr.json.error).includes("opened"), "restore of a closed app that was opened is refused", `${rr.status} ${rr.text}`);
+    const still2 = await ctx2.call("POST", "_load/dump", { table: "tasks_task", after: "", limit: 100 }, { "x-loader-token": "test-loader-secret" });
+    ok(JSON.stringify(still2.json.rows) === JSON.stringify(afterOpen.json.rows), "refused restore after close still leaves rows unchanged", still2.text.slice(0, 300));
   } finally { await ctx2.mf.dispose(); }
+  // named restore on a fresh closed object works, as does rejecting a corrupt latest pointer
+  const ctx2b = await start({ autoOpen: false, env: { TEST_MODE: "1" } });
+  try {
+    const bucket2b = await ctx2b.mf.getR2Bucket("EXPORTS");
+    for (const key of listed) await bucket2b.put(key, files[key]);
+    let rr = await ctx2b.call("POST", "_load/restore", { run: detail.run }, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
+    ok(rr.status === 200 && rr.json.ok === true && rr.json.run === detail.run, "restore named run works on a fresh closed object", rr.text);
+    await bucket2b.put("exports/latest.json", Buffer.from("{\"version\":1,\"run\":\"x\",\"manifest\":\"exports/x/manifest.json\",\"manifest_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"created_at\":\"2027-01-15T10:00:00Z\"}"));
+    rr = await ctx2b.call("POST", "_load/restore", {}, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });
+    ok((rr.status === 422 || rr.status === 404) && rr.json.ok === false && String(rr.json.error).includes("manifest"), "restore rejects corrupt pointer/checksum", rr.text);
+  } finally { await ctx2b.mf.dispose(); }
   // a failed first run removes its partial pieces and never writes latest.json
   const ctx3 = await start({ autoOpen: true, env: { TEST_MODE: "1", R2_FAULT_PUT: "1" } });
   try {
