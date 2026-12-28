@@ -188,6 +188,7 @@ post("drag-undated-to-nodate", "/calendar/tasks/501/reschedule/", form=[("due_da
 post("drag-scope-state", "/calendar/tasks/400/reschedule/", form=[("due_date", "2027-01-05")], **hxcal("?year=2027&month=1&scope=ws%3A10&everyone=1"))
 post("drag-nohx", "/calendar/tasks/100/reschedule/?year=2027&month=1&everyone=1", form=[("due_date", "2027-01-20")])
 post("drag-garden-owner-member", "/calendar/tasks/415/reschedule/", "member", [("due_date", "2026-11-25")], **hxcal("?scope=ws:15"))
+post("drag-bad-workspace-header", "/calendar/tasks/100/reschedule/", form=[("due_date", "2026-11-20")], workspace_header=999, allow_bug=["#16"], **hxcal("?year=2026&month=11"))
 for mode in ("no_cookie", "wrong", "no_token", "form"):
     post(f"drag-csrf-{mode}", "/calendar/tasks/100/reschedule/", form=[("due_date", "2026-11-20")], csrf=mode, **hxcal())
 case("drag-multipart", "POST", "/calendar/tasks/100/reschedule/", body=(

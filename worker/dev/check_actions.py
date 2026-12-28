@@ -33,7 +33,7 @@ APP = os.path.dirname(ROOT)
 sys.path.insert(0, HERE)
 import check_pages as cp  # noqa: E402
 
-WORK = Path("/tmp/opencode/vtodo-actions-check")
+WORK = Path(os.environ.get("VTODO_ACTIONS_CHECK_WORK", "/tmp/opencode/vtodo-actions-check-web"))
 PG_PREFIX = "vtodo-actions-pg"
 EXTRA_SEEDS = []  # more seed scripts, run after seed_pages.py and before the export
 FIXED = cp.FIXED
@@ -1416,6 +1416,8 @@ def main():
         spec.loader.exec_module(move_export)
         snapshot_worker(servers.worker_port)
         base_django = helper.call({"cmd": "dump"})
+        base_django_norm = normalize_django_tables(base_django, json_cols_set)
+        base_worker_norm = normalize_worker_tables(dump_worker(servers.worker_port), schema_meta, move_export, json_cols_set)
 
         if extra_only:
             ex_probs = run_extra_checks(servers, helper, meta)
@@ -1470,6 +1472,16 @@ def main():
                 allow = ["#1"]
             if case["name"] == "task-update-bad-rec":
                 allow = ["#12"]
+            if "#16" in allow:
+                # BUGS.md #16: Django changes the task (and records activity) before its 404;
+                # the port must answer 404 and leave task and activity exactly as before.
+                dnow = normalize_django_tables(dd, json_cols_set)
+                wnow = normalize_worker_tables(wd, schema_meta, move_export, json_cols_set)
+                for tn in ("tasks_task", "tasks_taskactivity"):
+                    if wnow.get(tn) != base_worker_norm.get(tn):
+                        probs.append(f"BUG #16 worker changed {tn}")
+                    if dnow.get(tn) == base_django_norm.get(tn):
+                        probs.append(f"BUG #16 django no longer changes {tn}")
             allowed_here = []
             kept = []
             for pr in probs:
