@@ -18,6 +18,7 @@ export const EXEMPT = [
   "init",
   // load / restore (loader token required)
   "t01_load_begin", "t01_load_step", "t01_reset_load", "t01_load_finish", "t01_load_status", "t01_load_active", "t23_export_restore",
+  "t23_export_ask", "t23_export_now_state",
   // move / rollback
   "t01_move_gate", "t01_move_status", "t01_move_open", "t01_move_close", "t01_move_reopen",
   // dump / verify / schema

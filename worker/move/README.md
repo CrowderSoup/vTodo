@@ -24,6 +24,11 @@ IDs. Run the proof with `npm run prove` from `worker/`.
 - `reset.py` — gives up a started load (`--run` names it) so `load.py` can load a newer export
   under a new `--run`; emptied tables and load state stay closed. Refused once the app has ever
   been opened, also after `close.py`; there is no force option.
+- `export_now.py` — convention `worker/move/export_now.py --url URL --token-file FILE --bucket
+  vtodo-files` after opening: asks the app (loader token, POST only) for the nightly export now,
+  waits until it is published and verifies it with `common/backup/check_export.py`. The app's
+  answers carry only state/error (no export data); the minute timer runs it through the same
+  export job and lock as every night.
 - `make_fixture.py` — test-only synthetic Django database with every table filled and odd values.
 - `t02_cases.py` — Python reference cases for T02 (time zones, Fernet, PBKDF2, Django signing, JSON).
 - Run `dev/move_proof.py --timing` for the separate real-path timings (old app stopped; fresh

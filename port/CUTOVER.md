@@ -29,8 +29,8 @@ the old database and opens only when all of them match; there is no force option
 
 **Schedules.** The nightly export runs at 03:00 UTC (20:00 in Denver in winter). Cloudflare did
 not fire a schedule deployed 3 minutes ahead; allow **20 minutes** ahead for any temporary schedule,
-and remember that time is all closed time. Prefer finishing the opening before 03:00 UTC rather
-than waiting for a temporary schedule.
+and remember that time is all closed time. Do not add a temporary schedule for the first export:
+after opening, `worker/move/export_now.py` has it made right away.
 
 ## 2. Terminal (nobody waits)
 
@@ -86,12 +86,21 @@ Look in a private window at `https://todo.crowder.cloud` (and at the old names v
 
 ## 5. The first export and the backup
 
-After opening, make the nightly export at 03:00 UTC. If it must be ready before then, add a schedule
-**at least 20 minutes ahead** in `cloudflare.config.ts` before the apps close and remove it after
-the export has run; a schedule deployed 3 minutes ahead never fired. Then on the home server set
-`"enabled": true` for `vtodo` in `/etc/vsuite-backup/apps.json`, check its bucket is `vtodo-files`,
-start `vsuite-backup.service`, and confirm it says `vtodo: ok` with that run and ends `backup ok`.
-See `vSuite-blood/common/backup/README.md`, "Switching an app on", and run the monthly self-check.
+```sh
+export R2_ENDPOINT=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+python3 worker/move/export_now.py $TO --bucket vtodo-files
+```
+
+It asks the app for its nightly export now, waits until it is published (a minute plus the export)
+and checks it with `check_export.py`; it has to end with `export ok: vtodo run=…`. The app's
+answers hold no export data, and the minute timer runs it with the same job and lock as every
+night. If it says `the export failed`, read why and run it again; two never run together. This is
+why no temporary schedule (which needs **20 minutes ahead**) is needed for the first backup.
+
+Then on the home server set `"enabled": true` for `vtodo` in `/etc/vsuite-backup/apps.json`, check
+its bucket is `vtodo-files`, start `vsuite-backup.service`, and confirm it says `vtodo: ok` with
+that run and ends `backup ok`. See `vSuite-blood/common/backup/README.md`, "Switching an app on",
+and run the monthly self-check.
 
 **Until here everything can be dropped and nothing is lost.** After the names move, going back
 takes the whole way-back section. Aaron says go.
