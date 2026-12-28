@@ -116,48 +116,43 @@ fn t12_field_display(f: T09Field, val: std.json.Value, users: Vec<artery.Row>) -
     }
 }
 
-fn t12_links(deps: Vec<artery.Row>, task_id: i64, want_blocked_by: bool) -> Vec<str> {
-    // deps rows: blocker_id, blocked_id, b_title, b_status, b_completed_at, b_archived,
-    //            d_title, d_status, d_completed_at, d_archived
-    let out: Vec<str> = []
-    for r in deps {
-        let mut_other_id: i64 = 0
-        let mut_title: str = ""
-        let mut_status: str = ""
-        let mut_comp_null: bool = true
-        let mut_arch: bool = false
-        if want_blocked_by {
-            if r.int("blocked_id") != task_id { continue }
-            mut_other_id = r.int("blocker_id")
-            mut_title = r.text("b_title")
-            mut_status = r.text("b_status")
-            mut_comp_null = r.is_null("b_completed_at")
-            mut_arch = r.int("b_archived") != 0
-        } else {
-            if r.int("blocker_id") != task_id { continue }
-            mut_other_id = r.int("blocked_id")
-            mut_title = r.text("d_title")
-            mut_status = r.text("d_status")
-            mut_comp_null = r.is_null("d_completed_at")
-            mut_arch = r.int("d_archived") != 0
-        }
-        let open = !mut_arch && mut_comp_null
-        out.push(t00_jobj([
-            ("id", t00_jnum(mut_other_id)), ("title", t00_jstr(mut_title)),
-            ("status", t00_jstr(mut_status)), ("is_done", t00_jbool(!open)),
-        ]))
-    }
-    out
+struct T12DepMaps {
+    blocked_by: Map<i64, Vec<str>>,
+    blocks: Map<i64, Vec<str>>,
+    blocked: Map<i64, bool>,
 }
 
-fn t12_is_blocked(deps: Vec<artery.Row>, task_id: i64) -> bool {
+fn t12_dep_maps(deps: Vec<artery.Row>) -> T12DepMaps {
+    // Build each task's dependency answers once, in the query's created_at/id order,
+    // instead of scanning every dependency of the workspace for every task.
+    let blocked_by = Map.new<i64, Vec<str>>()
+    let blocks = Map.new<i64, Vec<str>>()
+    let blocked = Map.new<i64, bool>()
     for r in deps {
-        if r.int("blocked_id") == task_id && r.int("b_archived") == 0 && r.is_null("b_completed_at") { return true }
+        let bid = r.int("blocked_id")
+        let kid = r.int("blocker_id")
+        let b_open = r.int("b_archived") == 0 && r.is_null("b_completed_at")
+        let b_item = t00_jobj([
+            ("id", t00_jnum(kid)), ("title", t00_jstr(r.text("b_title"))),
+            ("status", t00_jstr(r.text("b_status"))), ("is_done", t00_jbool(!b_open)),
+        ])
+        let mut_bd: Vec<str> = match blocked_by.lookup(bid) { .Some(v) => v.clone(), .None => [] }
+        mut_bd.push(b_item)
+        blocked_by.insert(bid, mut_bd)
+        if b_open { blocked.insert(bid, true) }
+        let d_open = r.int("d_archived") == 0 && r.is_null("d_completed_at")
+        let d_item = t00_jobj([
+            ("id", t00_jnum(bid)), ("title", t00_jstr(r.text("d_title"))),
+            ("status", t00_jstr(r.text("d_status"))), ("is_done", t00_jbool(!d_open)),
+        ])
+        let mut_bl: Vec<str> = match blocks.lookup(kid) { .Some(v) => v.clone(), .None => [] }
+        mut_bl.push(d_item)
+        blocks.insert(kid, mut_bl)
     }
-    false
+    T12DepMaps { blocked_by, blocks, blocked }
 }
 
-fn t12_task_json(row: artery.Row, viewer: i64, now: str, fields: Vec<T09Field>, users: Vec<artery.Row>, projects: Vec<artery.Row>, deps: Vec<artery.Row>, solo: bool) -> str {
+fn t12_task_json(row: artery.Row, viewer: i64, now: str, fields: Vec<T09Field>, users: Vec<artery.Row>, projects: Vec<artery.Row>, deps: T12DepMaps, solo: bool) -> str {
     let id = row.int("id")
     let ws = row.int("workspace_id")
     let proj_id: i64 = if row.is_null("project_id") { 0 } else { row.int("project_id") }
@@ -166,9 +161,9 @@ fn t12_task_json(row: artery.Row, viewer: i64, now: str, fields: Vec<T09Field>, 
     let claimed_id: i64 = if row.is_null("claimed_by_id") { 0 } else { row.int("claimed_by_id") }
     let claim_exp_raw = if row.is_null("claim_expires_at") { "".clone() } else { row.text("claim_expires_at") }
     let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && t10r_iso_epoch(claim_exp_raw.clone()) > t10r_iso_epoch(now.clone())
-    let blocked_by = t12_links(deps.clone(), id, true)
-    let blocks = t12_links(deps.clone(), id, false)
-    let is_blocked = t12_is_blocked(deps, id)
+    let blocked_by: Vec<str> = match deps.blocked_by.lookup(id) { .Some(v) => v.clone(), .None => [] }
+    let blocks: Vec<str> = match deps.blocks.lookup(id) { .Some(v) => v.clone(), .None => [] }
+    let is_blocked: bool = deps.blocked.lookup(id) ?? false
     let is_mine = if assignee_id == viewer { viewer > 0 }
         else if assignee_id != 0 { false }
         else { owner_id == viewer || solo }
@@ -451,9 +446,10 @@ pub fn t12_tasks_list(o: artery.Durable, args_json: str) -> str needs { artery.S
         kept.push(row.clone())
     }
 
+    let dep_maps = t12_dep_maps(dep_rows)
     let items: Vec<str> = []
     for row in kept {
-        items.push(t12_task_json(row, viewer, now.clone(), fields.clone(), users.clone(), projects.clone(), dep_rows.clone(), solo))
+        items.push(t12_task_json(row, viewer, now.clone(), fields.clone(), users.clone(), projects.clone(), dep_maps, solo))
     }
     if trace_queries {
         return t00_jobj([("ok", "true"), ("queries", t00_jnum(mut_queries)), ("tasks", t00_jnum(items.len().to_i64()))])

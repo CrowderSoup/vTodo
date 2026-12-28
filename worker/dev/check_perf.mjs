@@ -42,6 +42,21 @@ async function run(N) {
     // One created activity per task, like rows produced by real task creation.
     r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: ver++, name: "perf_activity", statements: ["INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) SELECT id, 'api', 'created', '', '', title, created_at, 1, id, workspace_id, user_id FROM tasks_task WHERE workspace_id = 14"] }]) });
     if (r.status !== 200) throw new Error(r.text);
+    // Dependencies grow with the trial data: 60 at 2k, 500 at 20k. The first D tasks are
+    // blocked; every dependency points at one of tasks 1003..1099 so later edits/deletes
+    // do not change its joined endpoint.
+    const D = N === 2000 ? 60 : 500;
+    const deps = [];
+    const dv = [];
+    for (let i = 0; i < D; i++) {
+      const blocked = 1000 + i;
+      let blocker = 1000 + (((i * 7 + 3) % 97));
+      if (blocker === blocked) blocker = 1003;
+      deps.push({ blocker, blocked });
+      dv.push(`(${i + 1},'2026-01-01T00:00:00Z',${blocked},${blocker},1)`);
+    }
+    r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: ver++, name: "perf_deps", statements: [`INSERT OR REPLACE INTO tasks_taskdependency (id,created_at,blocked_id,blocker_id,created_by_id) VALUES ${dv.join(",")}`] }]) });
+    if (r.status !== 200) throw new Error(r.text);
     const auth = { "authorization": "Token tok1", "x-workspace-id": "14", "x-vtodo-now": "1800000000" };
     await ctx.call("POST", "api/v1/tasks/", { title: "warm" }, auth);
     const out = {};
@@ -89,6 +104,35 @@ async function run(N) {
       ok(got.status === 200, `${name} succeeds at ${N}`);
       out[name] = { ms: +(performance.now() - t0).toFixed(2), bytes: got.text.length };
     }
+    // Dependency answers and order are exact, and the list's object time stays bounded.
+    const bench = await ctx.call("GET", "api/v1/tasks/", undefined, { ...auth, "x-bench": "1" });
+    ok(bench.status === 200, `bench list succeeds at ${N}`);
+    const bm = /t10_tasks_list=([0-9.]+)/.exec(bench.headers.get("x-bench-ops") ?? "");
+    ok(!!bm, `bench reports t10_tasks_list at ${N}`, bench.headers.get("x-bench-ops"));
+    out.list_object_ms = Number(bm[1]);
+    const listed = JSON.parse(bench.text);
+    ok(listed.length === N + 5, `list returns all ${N + 5} tasks at ${N} (${listed.length})`);
+    const seededOrder = listed.map((t) => t.id).filter((id) => id >= 1000 && id < 1000 + N);
+    ok(JSON.stringify(seededOrder) === JSON.stringify(Array.from({ length: N - 1 }, (_, i) => 1000 + i)), `task order unchanged at ${N}`);
+    const expBlockedBy = new Map(), expBlocks = new Map();
+    for (const d of deps) {
+      const bItem = { id: d.blocker, title: `Task ${d.blocker - 1000}`, status: "todo", is_done: false };
+      const dItem = { id: d.blocked, title: `Task ${d.blocked - 1000}`, status: "todo", is_done: false };
+      if (!expBlockedBy.has(d.blocked)) expBlockedBy.set(d.blocked, []);
+      expBlockedBy.get(d.blocked).push(bItem);
+      if (!expBlocks.has(d.blocker)) expBlocks.set(d.blocker, []);
+      expBlocks.get(d.blocker).push(dItem);
+    }
+    for (const t of listed) {
+      if (t.id < 1000 || t.id >= 1000 + N) continue;
+      const eb = expBlockedBy.get(t.id) ?? [];
+      const el = expBlocks.get(t.id) ?? [];
+      if (JSON.stringify(t.blocked_by) !== JSON.stringify(eb) || JSON.stringify(t.blocks) !== JSON.stringify(el) || t.is_blocked !== (eb.length > 0)) {
+        ok(false, `task ${t.id} dependency answers differ at ${N}`, { got: { blocked_by: t.blocked_by, blocks: t.blocks, is_blocked: t.is_blocked }, eb, el });
+        break;
+      }
+    }
+    ok(true, `all dependency answers and order match at ${N}`);
     return out;
   } finally { await ctx.mf.dispose(); }
 }
@@ -101,4 +145,6 @@ for (const op of ["create", "get", "patch", "move", "claim", "release", "activit
 }
 ok(results[20000]["filtered tags"].ms < 100, "filtered list stays fast at 20k");
 ok(results[20000]["board page"].ms < 5000 && results[20000]["list page"].ms < 5000, "board/list pages pass at 20k under 5s");
+ok(results[2000].list_object_ms < 100, `all tasks object call under 100 ms at 2k (${results[2000].list_object_ms} ms)`);
+ok(results[20000].list_object_ms <= Math.max(100, results[2000].list_object_ms * 15), `all tasks object call stays near linear to 20k (2k=${results[2000].list_object_ms} ms 20k=${results[20000].list_object_ms} ms)`);
 console.log(JSON.stringify({ results, checks }, null, 2));
