@@ -49,9 +49,8 @@ def call(base: str, token: str, method: str, path: str, body=None, timeout: int 
         headers = e.headers
     finally:
         CALL_TIMES.append(time.perf_counter() - started)
-    for _ in range(3):
-        if raw[:2] != b"\x1f\x8b":
-            break
+    # Cloudflare/Workers may gzip one layer; more than one is a bug and must not be hidden.
+    if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)
     text = raw.decode("utf-8", "replace")
     try:

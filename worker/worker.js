@@ -191,7 +191,8 @@ async function finishResponse(request, response, headers, testing) {
 			headers.set("content-encoding", "gzip");
 			headers.set("content-length", String(out.length));
 			addVary(headers, "Accept-Encoding");
-			return new Response(out, { status: response.status, statusText: response.statusText, headers });
+			// "manual": the body is gzip already. Without it Cloudflare compresses it once more because of the header.
+			return new Response(out, { status: response.status, statusText: response.statusText, headers, encodeBody: "manual" });
 		}
 		return new Response(body, { status: response.status, statusText: response.statusText, headers });
 	}

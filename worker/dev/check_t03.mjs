@@ -1,5 +1,6 @@
 // T03 exit checks: addresses, host sorting, headers, metadata, assetlinks, static + Range, CSRF.
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { start, root } from "./local.mjs";
@@ -156,9 +157,7 @@ try {
 	eq(head.res.headers.get("content-length"), String(cssBytes.length), "static HEAD length");
 	eq((await request(mf, `${NEW}/static/app.css`, { method: "POST" })).res.status, 405, "static POST 405");
 	eq((await request(mf, `${NEW}/static/missing.css`)).res.status, 404, "static missing 404");
-	const gz = await request(mf, `${NEW}/.well-known/oauth-authorization-server`, { headers: { "accept-encoding": "gzip" } });
-	ok(gz.gzip, "gzip response on JSON");
-	eq(JSON.parse(gz.text).issuer, `${NEW}/o`, "gzip decodes");
+	// Compression is checked over the real HTTP front below, like a browser sees it.
 	// Hashed alias produced by tools/static.mjs with Django's manifest naming.
 	const { staticFiles } = await import(path.join(root, "build", "static.mjs"));
 	const hashed = Object.keys(staticFiles).find((k) => staticFiles[k].n === "app.css" && staticFiles[k].i === 1);
@@ -204,6 +203,50 @@ try {
 	eq((await request(empty.mf, `${NEW}/.well-known/assetlinks.json`)).res.status, 404, "assetlinks 404 empty new");
 	eq((await request(empty.mf, `${OLD}/.well-known/assetlinks.json`)).res.status, 404, "assetlinks 404 empty old");
 } finally { await empty.mf.dispose(); }
+
+// Real production compression path over HTTP, with LOADER_TESTING=0, as a browser sees it:
+// every compressed page, script and style is gzip exactly once (never gzip inside gzip).
+function httpGet(url, { method = "GET", headers = {} } = {}) {
+	return new Promise((resolve, reject) => {
+		const u = new URL(url);
+		const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method, headers }, (res) => {
+			const chunks = [];
+			res.on("data", (c) => chunks.push(c));
+			res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, raw: Buffer.concat(chunks) }));
+		});
+		req.on("error", reject);
+		req.end();
+	});
+}
+const real = await start({ port: 0, testing: "0", env: { SECRET_KEY: "compression-secret-key" } });
+try {
+	for (const [p, type, original] of [
+		["/", "text/html", null],
+		["/static/app.css", "text/css", fs.readFileSync(path.join(root, "static/app.css"))],
+		["/static/app.js", "text/javascript", fs.readFileSync(path.join(root, "static/app.js"))],
+	]) {
+		const got = await httpGet(real.url + p, { headers: { "accept-encoding": "gzip" } });
+		eq(got.status, 200, `real compression ${p} status`);
+		ok((got.headers["content-type"] ?? "").startsWith(type), `real compression ${p} type ${got.headers["content-type"]}`);
+		eq(got.headers["content-encoding"], "gzip", `real compression ${p} content-encoding`);
+		ok((got.headers["vary"] ?? "").toLowerCase().includes("accept-encoding"), `real compression ${p} vary`);
+		eq(got.headers["content-length"], String(got.raw.length), `real compression ${p} length`);
+		let once;
+		try { once = gunzipSync(got.raw); } catch (e) { ok(false, `real compression ${p} is gzip: ${e.message}`); continue; }
+		ok(!(once.length > 2 && once[0] === 0x1f && once[1] === 0x8b), `real compression ${p} is one gzip layer only`);
+		if (original) ok(once.equals(original), `real compression ${p} decodes to the file bytes`);
+		else ok(once.toString("utf8").includes("<html"), `real compression ${p} decodes to the page HTML`);
+	}
+	const gzJson = await httpGet(real.url + "/.well-known/oauth-authorization-server", { headers: { "accept-encoding": "gzip" } });
+	eq(gzJson.status, 200, "real compression JSON status");
+	eq(gzJson.headers["content-encoding"], "gzip", "real compression JSON content-encoding");
+	const gzJsonOnce = gunzipSync(gzJson.raw);
+	ok(!(gzJsonOnce.length > 2 && gzJsonOnce[0] === 0x1f && gzJsonOnce[1] === 0x8b), "real compression JSON is one gzip layer only");
+	eq(JSON.parse(gzJsonOnce.toString("utf8")).issuer, `${NEW}/o`, "real compression JSON decodes");
+	const plain = await httpGet(real.url + "/static/app.css", { headers: { "accept-encoding": "identity" } });
+	ok(!plain.headers["content-encoding"], "identity request has no gzip");
+	ok(plain.raw.equals(fs.readFileSync(path.join(root, "static/app.css"))), "identity request has the exact bytes");
+} finally { await real.mf.dispose(); }
 
 console.log(`${checks} T03 checks, ${failed} failed`);
 if (failed) process.exit(1);

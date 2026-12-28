@@ -105,6 +105,8 @@ try {
     };
     const a = await dumpAll(ctx, "test-loader-secret");
     const b = await dumpAll(ctx2, "test-loader-secret");
+    ok(a.request_receipts.length > 0 && b.request_receipts.length === 0, "kept answers aren't in the export", b.request_receipts);
+    a.request_receipts = [];
     ok(JSON.stringify(a) === JSON.stringify(b), "restored table rows match source export", { source: a.tasks_task?.length, restored: b.tasks_task?.length });
     // restore named run also works; corrupt latest pointer is rejected
     rr = await ctx2.call("POST", "_load/restore", { run: detail.run }, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });

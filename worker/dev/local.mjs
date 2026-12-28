@@ -66,10 +66,11 @@ export const offline = {
 	},
 };
 
-export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false, autoOpen = true } = {}) {
+export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false, autoOpen = true, port } = {}) {
 	const envMap = { EXPORTS: { type: "r2", name: "vtodo-test-files" }, TEST_MODE: "1", ...env };
 	const mf = new Miniflare({
 		...(https ? { https: true } : {}),
+		...(port !== undefined ? { host: "127.0.0.1", port } : {}),
 		...(persist ? { resourcePersistencePath: persist } : {}),
 		workers: [{
 			dev: offline,
@@ -109,5 +110,6 @@ export async function start({ persist, loader = "test-loader-secret", omitLoader
 		try { json = JSON.parse(text); } catch {}
 		return { status: res.status, text, json, headers: res.headers };
 	}
-	return { mf, call };
+	const url = port !== undefined ? (await mf.ready).href.replace(/\/$/, "") : null;
+	return { mf, call, url };
 }
