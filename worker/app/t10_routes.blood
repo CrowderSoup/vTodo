@@ -304,6 +304,18 @@ pub fn t10_with_receipt(req: artery.Request, pairs: Vec<(str, str)>) -> Vec<(str
     out
 }
 
+pub fn t10_receipt_args(req: artery.Request, args_json: str) -> str needs { artery.RequestData } {
+    let rid = req.header("x-vtodo-request-id") ?? ""
+    if rid.len() == 0 { return args_json.clone() }
+    let t = args_json.trim()
+    if !t.ends_with("}") { return args_json.clone() }
+    let inner = t[0..t.len() - 1].trim()
+    if inner == "{" {
+        return "{\"_request_id\":${t00_jstr(rid)},\"_receipt_now\":${t00_jstr(t04_now_iso(req))}}"
+    }
+    "${inner},\"_request_id\":${t00_jstr(rid)},\"_receipt_now\":${t00_jstr(t04_now_iso(req))}}"
+}
+
 fn t10_base_pairs(req: artery.Request, v: std.json.Value, workspace_id: i64, task_id: i64) -> Vec<(str, str)> needs { artery.RequestData } {
     let uid = t00_i64_arg(v.clone(), "id", 0)
     let tz = t00_str_arg(v.clone(), "timezone", "UTC")
@@ -314,7 +326,7 @@ fn t10_base_pairs(req: artery.Request, v: std.json.Value, workspace_id: i64, tas
         ("now", t00_jstr(t04_now_iso(req.clone()))), ("now_epoch", t00_jnum(t04_now_i64(req))),
         ("timezone", t00_jstr(tz)), ("source", t00_jstr(src)),
     ]
-    t10_with_receipt(req, pairs)
+    pairs
 }
 
 fn t10_result_ok(out: str) -> (bool, std.json.Value) {
@@ -505,7 +517,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         if method == "POST" {
             let body = t10_json_body(req.clone())
             let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
-            let out = Data.t10_task_create(obj, args)?
+            let out = Data.t10_task_create(obj, t10_receipt_args(req.clone(), args))?
             let (ok, v) = t10_result_ok(out.clone())
             if !ok { return .Some(t10_map_domain_error(v, "create")) }
             let task = t00_at(v, "task")
@@ -540,7 +552,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, 0), false, false, ["lease_seconds"])
-        let out = Data.t10_claim_next(obj, args)?
+        let out = Data.t10_claim_next(obj, t10_receipt_args(req.clone(), args))?
         let (ok, v) = t10_result_ok(out.clone())
         if !ok { return .Some(t10_map_domain_error(v, "claim")) }
         let task = t00_at(v, "task")
@@ -717,14 +729,14 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         if method == "PATCH" {
             let body = t10_json_body(req.clone())
             let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
-            let out = Data.t10_task_update(obj, args)?
+            let out = Data.t10_task_update(obj, t10_receipt_args(req.clone(), args))?
             let (ok, v) = t10_result_ok(out.clone())
             if !ok { return .Some(t10_map_domain_error(v, "update")) }
             return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
         }
         if method == "DELETE" {
             let args = t10_merge_body(t10_empty_obj(), t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-            let out = Data.t10_task_delete(obj, args)?
+            let out = Data.t10_task_delete(obj, t10_receipt_args(req.clone(), args))?
             let (ok, v) = t10_result_ok(out.clone())
             if !ok { return .Some(t10_map_domain_error(v, "delete")) }
             let _ = t14_process_outbox()?
@@ -736,7 +748,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_prepare_args(t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["new_status","lease_seconds"]))
-        let out = Data.t10_task_move(obj, args)?
+        let out = Data.t10_task_move(obj, t10_receipt_args(req.clone(), args))?
         let (ok, v) = t10_result_ok(out.clone())
         if !ok { return .Some(t10_map_domain_error(v, "move")) }
         return .Some(t10_api_json(200, t02_json_encode_value(t00_at(v, "task"), false)))
@@ -745,7 +757,7 @@ fn t10_task_route(req: artery.Request, origin: str, path: str, method: str) -> O
         if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
         let body = t10_json_body(req.clone())
         let args = t10_merge_body(body, t10_base_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
-        let out = if action == "claim" { Data.t10_claim(obj, args)? } else { Data.t10_release(obj, args)? }
+        let out = if action == "claim" { Data.t10_claim(obj, t10_receipt_args(req.clone(), args))? } else { Data.t10_release(obj, t10_receipt_args(req.clone(), args))? }
         let (ok, v) = t10_result_ok(out.clone())
         if !ok {
             if t00_str_arg(v.clone(), "error", "") == "claimed" {
