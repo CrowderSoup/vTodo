@@ -451,7 +451,9 @@ export default {
 		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
 		const idemRaw = (request.headers.get("idempotency-key") ?? "").trim();
 		const idem = idemRaw.length > 0 && idemRaw.length <= 200 ? idemRaw : "";
-		headers.set("x-vtodo-request-id", idem || crypto.randomUUID());
+		headers.delete("x-vtodo-client-key");
+		headers.set("x-vtodo-request-id", crypto.randomUUID());
+		if (idem) headers.set("x-vtodo-client-key", idem);
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
 		let appMethod = request.method;

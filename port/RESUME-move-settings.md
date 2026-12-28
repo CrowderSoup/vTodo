@@ -110,20 +110,24 @@ All work is committed locally on `blood`; nothing pushed/deployed. Hard stop 09:
 
 ## Open / not fully proven (report honestly)
 
-1. **T7 MED** API/MCP write receipts (HARD-PARTS §1.1) — not started; open.
-2. **T5 MED** slow loops (bulk move web/t11, ical import, reorder) — not started; open.
-3. `worker/dev/check_t23.mjs` currently fails at its first settings-page session
-   check on this tree before reaching the T4/T8 checks, so T4/T8 were built and
-   code-reviewed but their modified T23 script did not run end-to-end. Fix that
-   stale session/now fixture before relying on it.
-4. T6/T9/T12/T8/S? fixes have no dedicated new comparison test committed; they
-   build and `node dev/prove.mjs` passed (675 checks) but need focused regression
-   tests. S1 only OAuth route subset was compared; rerun full `npm run prove`
-   before cutover. S3 accounts compare passed.
+1. **T7 MED** API/MCP write receipts (HARD-PARTS §1.1) — done: `fe4b508`
+   (receipts for writes), `1f72c71` (write-ops only, MCP child ids), and this
+   commit (client key scoped by sender/operation/path/body hash, rights
+   rechecked before replay, fresh MCP child id per inner call). `node
+   dev/check_t23.mjs` PASS (243 checks, including new T7 HTTP cases).
+2. **T5 MED** slow loops (bulk move web/t11, ical import, reorder) — done:
+   `08ace30` (set-based loops, bounded live events), `b6b638e` (bulk import
+   activity row ids).
+3. `worker/dev/check_t23.mjs` now passes end-to-end (243 checks); the earlier
+   session/now fixture is fixed in `bb61a18`.
+4. T6/T9/T12/T8/S? fixes have focused comparison tests committed (`37d2174`,
+   `782a776`, `55061a4`, `3095d31`, `20c7948`); S1/S3 passed their compare
+   suites (`18d5a12`, `fa5d989`). Re-run full `npm run prove` before cutover.
 5. Full `check_pages.py` screenshot sweep completed before review edits; rerun on
    final tree before cutover (do not start long runs near shutdown).
 6. `check_t21.py`/`check_t22.py`/`check_t05_admission.py` passed after their
-   changes; no long suites started after 09:12.
+   changes; move follow-ups committed: `835ede2`, `d712461`, `76405fd`,
+   `0053513`, `2283100`.
 
 ## Cleanup / handoff
 

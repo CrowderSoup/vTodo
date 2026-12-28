@@ -686,6 +686,87 @@ try {
   r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "clear" }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200, "clear drop after commit", r.text);
 
+  // ---- T7 HIGH: a client key counts with sender, operation, path and body hash; rights rechecked ----
+  await sqlStatements([
+    "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (8,'!',NULL,0,'drawer','Drawer','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
+    "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok8','2026-01-01T00:00:00Z',8)",
+    "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (701,'member','2026-01-01T00:00:00Z',8,15)",
+    "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (9,'!',NULL,0,'helper','Helper','',1,0,'2026-01-01T00:00:00Z','UTC','agent',1)",
+  ]);
+  const member15 = { authorization: "Token tok2", "x-workspace-id": "15", "x-vtodo-now": String(NOW) };
+  let nKey = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Keyed owner task" }, idemHeaders("same-key-two-users"));
+  ok(r.status === 201 && r.json?.id > 0, "first user's keyed task created", r.text);
+  const ownerKeyedId = r.json.id;
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Keyed owner task" }, { ...member15, "idempotency-key": "same-key-two-users" });
+  ok(r.status === 201 && r.json?.id > 0 && r.json.id !== ownerKeyedId && (await taskCount()) === nKey + 2,
+    "another user with the same key gets their own new task", r.text);
+  const beforeBodyKey = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Keyed body one" }, idemHeaders("same-key-other-body"));
+  const bodyOneId = r.json?.id;
+  ok(r.status === 201 && bodyOneId > 0, "keyed task one created", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Keyed body two" }, idemHeaders("same-key-other-body"));
+  ok(r.status === 201 && r.json?.id !== bodyOneId && r.json?.title === "Keyed body two" && (await taskCount()) === beforeBodyKey + 2,
+    "same user, same key, another body is a new request", r.text);
+  const pathA = (await ctx.call("POST", "api/v1/tasks/", { title: "Path task A" }, auth15)).json?.id;
+  const pathB = (await ctx.call("POST", "api/v1/tasks/", { title: "Path task B" }, auth15)).json?.id;
+  r = await ctx.call("PATCH", `api/v1/tasks/${pathA}/`, { title: "Path changed" }, { ...auth15, "idempotency-key": "same-key-two-paths" });
+  ok(r.status === 200 && r.json?.id === pathA, "first keyed path update works", r.text);
+  r = await ctx.call("PATCH", `api/v1/tasks/${pathB}/`, { title: "Path changed" }, { ...auth15, "idempotency-key": "same-key-two-paths" });
+  ok(r.status === 200 && r.json?.id === pathB && r.json?.title === "Path changed", "same key and body on another path is a new request", r.text);
+
+  const drawerHeaders = { authorization: "Token tok8", "x-workspace-id": "15", "x-vtodo-now": String(NOW), "idempotency-key": "withdrawn-rights-key" };
+  const beforeWithdraw = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Before withdrawal" }, drawerHeaders);
+  ok(r.status === 201 && r.json?.id > 0, "task before rights withdrawal", r.text);
+  await sqlStatements(["DELETE FROM workspaces_membership WHERE id = 701"]);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Before withdrawal" }, drawerHeaders);
+  ok(r.status === 404 && (await taskCount()) === beforeWithdraw + 1, "rights withdrawn between: normal refusal, no stored answer", r.text);
+
+  await sqlStatements([
+    "INSERT OR REPLACE INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (98,'Drawer','personal','2026-01-01T00:00:00Z',8)",
+    "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (702,'owner','2026-01-01T00:00:00Z',8,98)",
+    "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (98,'To Do','todo',0,'',0,98,8)",
+  ]);
+  const drawerPersonal = { authorization: "Token tok8", "x-vtodo-now": String(NOW), "idempotency-key": "personal-withdrawn-key" };
+  const beforePersonal = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Personal before withdrawal" }, drawerPersonal);
+  ok(r.status === 201 && r.json?.id > 0, "task in personal workspace before withdrawal", r.text);
+  await sqlStatements(["DELETE FROM workspaces_membership WHERE id = 702"]);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Personal before withdrawal" }, drawerPersonal);
+  ok(r.status === 404 && (await taskCount()) === beforePersonal + 1, "personal workspace rights withdrawn: normal refusal, no stored answer", r.text);
+
+  const beforeActAs = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Act as helper" }, { ...auth15, "x-vtodo-act-as": "9", "idempotency-key": "act-as-rights-key" });
+  ok(r.status === 201 && r.json?.id > 0, "task while acting as agent", r.text);
+  await sqlStatements(["DELETE FROM workspaces_membership WHERE id = 2"]);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Act as helper" }, { ...auth15, "x-vtodo-act-as": "9", "idempotency-key": "act-as-rights-key" });
+  await sqlStatements(["INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (2,'owner','2026-01-01T00:00:00Z',1,15)"]);
+  ok(r.status === 404 && (await taskCount()) === beforeActAs + 1, "act-as rights withdrawn: normal refusal, no stored answer", r.text);
+
+  const beforeActAsKey = await taskCount();
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Act key task" }, idemHeaders("same-key-act-as"));
+  const plainKeyedId = r.json?.id;
+  ok(r.status === 201 && plainKeyedId > 0, "keyed task without act-as", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Act key task" }, { ...auth15, "x-vtodo-act-as": "9", "idempotency-key": "same-key-act-as" });
+  ok(r.status === 201 && r.json?.id !== plainKeyedId && (await taskCount()) === beforeActAsKey + 2,
+    "same key while acting as an agent is a new request", r.text);
+
+  // Two equal inner calls in one MCP request without a key must both run (second refuses as already linked).
+  const mcpNoKey = { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW) };
+  r = await ctx.call("POST", "mcp", JSON.parse(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_task", arguments: { id: 103, workspace: 15, add_blocked_by: [105, 105] } } })), mcpNoKey);
+  ok(r.status === 200 && r.text.includes("already blocks"), "two equal MCP tool calls in one request both happen without a key", r.text.slice(0, 700));
+
+  // A stored answer is not served while the app is closed.
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Closed retry task" }, idemHeaders("closed-key"));
+  ok(r.status === 201 && r.json?.id > 0, "keyed task before closing", r.text);
+  r = await ctx.call("POST", "_load/close", {});
+  ok(r.status === 200 && r.json?.closed === true, "close before receipt replay", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", { title: "Closed retry task" }, idemHeaders("closed-key"));
+  ok(r.status === 503 && /closed/.test(r.text), "closed app refuses receipt replay with 503", `${r.status} ${r.text}`);
+  r = await ctx.call("POST", "_load/reopen", {});
+  ok(r.status === 200 && r.json?.reopened === true, "reopen after closed receipt check", r.text);
+
   // ---- T10: import checks write role inside the object operation ----
   await sqlStatements([
     "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (7,'!',NULL,0,'viewer','Viewer','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
