@@ -10,14 +10,51 @@ import { Miniflare, Response, fetch as mfFetch } from "miniflare";
 export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
 
+function limitedShim() {
+	let s = read("build/shim.mjs");
+	const importLine = 'import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./do_limits.js";\n';
+	s = importLine + s;
+	const putOld = 'try{return y.kv.put(s(i,f),s(d,m)),0}catch(k){return o(String(k?.message??k)),-2}';
+	const putNew = 'try{checkDOValueBytes("key",f);checkDOValueBytes("value",m);return y.kv.put(s(i,f),s(d,m)),0}catch(k){return o(String(k?.message??k)),-2}';
+	if (!s.includes(putOld)) throw new Error("local shim: st_put pattern missing");
+	s = s.replace(putOld, putNew);
+	const getOld = 'try{const m=d.kv.get(s(i,f));return m==null?-1:o(typeof m=="string"?m:JSON.stringify(m))}catch(m){return o(String(m?.message??m)),-2}';
+	const getNew = 'try{const __g=d.kv.get(s(i,f));if(__g==null)return -1;const __gs=typeof __g=="string"?__g:JSON.stringify(__g);checkDOValueBytes("value",new TextEncoder().encode(__gs).length);return o(__gs)}catch(m){return o(String(m?.message??m)),-2}';
+	if (!s.includes(getOld)) throw new Error("local shim: st_get pattern missing");
+	s = s.replace(getOld, getNew);
+	const sqlOld = 'try{const S=k.sql.exec(s(i,f),...gt(b(d,m)));if(y)return o(Tt(S.columnNames,[...S.raw()]));for(const O of S.raw());const x=S.rowsWritten??0,';
+	const sqlNew = 'try{const __v=gt(b(d,m));checkDORowValues(__v);const S=k.sql.exec(s(i,f),...__v);if(y){const __rs=[...S.raw()];checkDOValueRows(__rs);return o(Tt(S.columnNames,__rs))}for(const O of S.raw())checkDORowValues(O);const x=S.rowsWritten??0,';
+	if (!s.includes(sqlOld)) throw new Error("local shim: st_sql pattern missing");
+	s = s.replace(sqlOld, sqlNew);
+	return s;
+}
+
+const localEntry = `import app, { Data } from "./worker.js";
+export { Data };
+export default {
+  async fetch(request, env, ctx) {
+    const limit = 30000000;
+    const cl = request.headers.get("content-length");
+    if (cl !== null && Number(cl) > limit) return new Response("request body over 30 MB\\n", { status: 413, headers: { "content-type": "text/plain" } });
+    if (cl === null && request.body && !["GET", "HEAD"].includes(request.method)) {
+      const n = (await request.clone().arrayBuffer()).byteLength;
+      if (n > limit) return new Response("request body over 30 MB\\n", { status: 413, headers: { "content-type": "text/plain" } });
+    }
+    return app.fetch(request, env, ctx);
+  },
+  scheduled: (event, env, ctx) => app.scheduled(event, env, ctx),
+};`;
+
 export function manifest() {
 	return {
-		mainModule: "worker.js",
+		mainModule: "local_entry.js",
 		modules: {
+			"local_entry.js": { type: "esm", contents: localEntry },
+			"build/do_limits.js": { type: "esm", contents: fs.readFileSync(path.join(root, "../../vSuite-blood/common/dev/d1_limits.mjs"), "utf8") },
 			"worker.js": { type: "esm", contents: read("worker.js") },
 			"gate_exempt.mjs": { type: "esm", contents: read("gate_exempt.mjs") },
 			"build/worker.js": { type: "esm", contents: read("build/worker.js") },
-			"build/shim.mjs": { type: "esm", contents: read("build/shim.mjs") },
+			"build/shim.mjs": { type: "esm", contents: limitedShim() },
 			"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
 			"build/static.mjs": { type: "esm", contents: read("build/static.mjs") },
 			"vendor/vsuite/js/fetch.mjs": { type: "esm", contents: read("vendor/vsuite/js/fetch.mjs") },

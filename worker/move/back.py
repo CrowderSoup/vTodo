@@ -30,6 +30,10 @@ class BackVerifyFailed(Exception):
         super().__init__(f"back verification failed: {result['problem_count']} problem(s)")
 
 
+class BackBaselineFailed(Exception):
+    pass
+
+
 def pk_text(v):
     if v is None:
         return ""
@@ -85,8 +89,14 @@ def main():
         raise SystemExit("back refused: close the new app first (it is still open)")
     if not st.get("ever_opened"):
         raise SystemExit("back refused: the new app has never been opened")
-    baseline = obj.back_baseline(args.url, token)
-    if not isinstance(baseline, dict) or not isinstance(baseline.get("tables"), dict):
+    baselines = obj.back_baseline(args.url, token)
+    if not isinstance(baselines, dict):
+        raise SystemExit("back refused: the new app has no move snapshot baseline; load the move with the updated load.py first")
+    for slot_name in ("complete", "pending"):
+        b = baselines.get(slot_name)
+        if b is not None and (not isinstance(b, dict) or not isinstance(b.get("tables"), dict)):
+            raise SystemExit(f"back refused: the move snapshot {slot_name} baseline has an unexpected shape")
+    if baselines.get("complete") is None and baselines.get("pending") is None:
         raise SystemExit("back refused: the new app has no move snapshot baseline; load the move with the updated load.py first")
     # Read the whole object state before opening any DB transaction.
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -172,16 +182,10 @@ def main():
     old_hashes = {}
     old_row_nums = {}
     old_values = {}
-    old_changed = []
-    base_tables = baseline["tables"]
     for t in old_tables:
         cols = target[t]["columns"]
         pk = target[t]["pk"]
         pi = cols.index(pk)
-        pairs = base_tables.get(t)
-        if not isinstance(pairs, list):
-            raise SystemExit(f"back refused: the move snapshot baseline has no table {t}")
-        bmap = {str(p): str(h) for p, h in pairs}
         rows = old_rows.get(t, [])
         omap = {}
         onums = {}
@@ -191,14 +195,38 @@ def main():
             omap[k] = exp.row_hash(r)
             onums[k] = row_no
             ovals[k] = r
-        bnums = {k: i + 1 for i, k in enumerate(sorted(bmap))}
-        for k in sorted(set(bmap) | set(omap)):
-            if omap.get(k) != bmap.get(k):
-                old_changed.append((t, onums.get(k, bnums.get(k))))
         old_keys[t] = set(omap)
         old_hashes[t] = omap
         old_row_nums[t] = onums
         old_values[t] = ovals
+
+    def conflicts_against(candidate):
+        if candidate is None:
+            return None
+        tabs = candidate.get("tables")
+        if not isinstance(tabs, dict):
+            return None
+        changed = []
+        for t in old_tables:
+            pairs = tabs.get(t)
+            if not isinstance(pairs, list):
+                return None
+            bmap = {str(p): str(h) for p, h in pairs}
+            omap = old_hashes[t]
+            bnums = {k: i + 1 for i, k in enumerate(sorted(bmap))}
+            for k in sorted(set(bmap) | set(omap)):
+                if omap.get(k) != bmap.get(k):
+                    changed.append((t, old_row_nums[t].get(k, bnums.get(k))))
+        return changed
+
+    complete_conf = conflicts_against(baselines.get("complete"))
+    pending_conf = conflicts_against(baselines.get("pending"))
+    if complete_conf is not None and len(complete_conf) == 0:
+        old_changed = []
+    elif pending_conf is not None and len(pending_conf) == 0:
+        old_changed = []
+    else:
+        old_changed = pending_conf if pending_conf is not None else (complete_conf or [])
     if old_changed:
         for t, row_no in old_changed:
             print(f"CONFLICT {t} row {row_no}", file=sys.stderr)
@@ -291,12 +319,21 @@ def main():
                 pk = target[t]["pk"]
                 pi = cols.index(pk)
                 new_baseline["tables"][t] = [[pk_text(r[pi]), exp.row_hash(r)] for r in item["rows"]]
+            try:
+                obj.put_back_baseline(args.url, token, new_baseline, "pending")
+            except Exception as e:
+                raise BackBaselineFailed(str(e))
     except BackVerifyFailed as e:
         raise SystemExit(str(e))
+    except BackBaselineFailed as e:
+        raise SystemExit(f"back refused: pending baseline could not be saved; transaction rolled back: {e}")
+    if os.environ.get("VTODO_TEST_CUT_BEFORE_PROMOTE") == "1":
+        print("cut after Postgres commit before baseline promotion (test)", file=sys.stderr)
+        raise SystemExit(3)
     try:
-        obj.put_back_baseline(args.url, token, new_baseline)
+        obj.promote_back_baseline(args.url, token)
     except Exception as e:
-        raise SystemExit(f"back applied and verified, but the new app's baseline could not be updated: {e}")
+        raise SystemExit(f"back applied and verified, pending baseline kept; promoting it failed: {e}")
     if verified is not None:
         plan["verified_rows"] = verified["rows"]
         plan["verified_tables"] = verified["tables"]

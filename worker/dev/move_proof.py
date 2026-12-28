@@ -620,10 +620,17 @@ with connection.cursor() as c:
     c.execute("DROP TRIGGER IF EXISTS vtodo_proof_back_fail ON tasks_task")
     c.execute("DROP FUNCTION IF EXISTS vtodo_proof_back_fail()")
 """)
+        cut = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False, env_override={**back_env, "VTODO_TEST_CUT_BEFORE_PROMOTE": "1"})
+        ok("cut after Postgres commit before baseline promotion stops with a pending baseline",
+           cut.returncode == 3 and "cut after Postgres commit before baseline promotion" in (cut.stderr + cut.stdout), (cut.returncode, cut.stderr[-300:]))
+        after_cut = dj(env, f"from apps.tasks.models import Task; print('NEW', Task.objects.filter(pk={new_id}, title='Changed in new app').exists())")
+        ok("the old database has the committed changes after that cut", "NEW True" in after_cut, after_cut)
         t0 = time.time()
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], env_override=back_env)
         back_res = json.loads(r.stdout)
         times["back_ms"] = int((time.time() - t0) * 1000)
+        ok("back after that cut accepts the pending baseline, changes nothing and promotes it",
+           back_res["dry_run"] is False and back_res.get("rows_insert") == 0 and back_res.get("rows_update") == 0 and back_res.get("rows_delete") == 0, back_res)
         ok("back applies whole state and verifies", back_res["dry_run"] is False and back_res.get("verified_rows", 0) > 0, back_res)
         check = dj(env, f"""
 from apps.tasks.models import Task, TaskComment, Project

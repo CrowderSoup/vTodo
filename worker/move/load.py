@@ -128,7 +128,18 @@ def main():
         return 0
     expected = {t["name"]: t["count"] for t in manifest["tables"]}
     sequences = {t["name"]: t["sequence"] for t in manifest["tables"] if t.get("sequence")}
-    fin = call(args.url, token, "POST", "_load/finish", {"run": args.run, "expected": json.dumps(expected, separators=(",", ":")), "sequences": json.dumps(sequences, separators=(",", ":")), "baseline": obj.baseline_chunks(manifest)})
+    chunks, baseline_sha = obj.baseline_parts(manifest)
+    begin_base = call(args.url, token, "POST", "_load/back_baseline", {"action": "begin", "slot": "complete"})
+    if not begin_base.get("ok"):
+        raise SystemExit(f"baseline begin refused: {begin_base}")
+    for idx, chunk in enumerate(chunks):
+        part = call(args.url, token, "POST", "_load/back_baseline", {"action": "chunk", "slot": "complete", "index": idx, "chunk": chunk})
+        if not part.get("ok"):
+            raise SystemExit(f"baseline chunk {idx} refused: {part}")
+    commit = call(args.url, token, "POST", "_load/back_baseline", {"action": "commit", "slot": "complete", "count": len(chunks), "sha": baseline_sha})
+    if not commit.get("ok"):
+        raise SystemExit(f"baseline commit refused: {commit}")
+    fin = call(args.url, token, "POST", "_load/finish", {"run": args.run, "expected": json.dumps(expected, separators=(",", ":")), "sequences": json.dumps(sequences, separators=(",", ":"))})
     if not fin.get("ok"):
         raise SystemExit(f"finish refused: {fin}")
     print(f"finished: {fin['tables']} tables, {fin['rows']} rows, {fin['sequences']} sequences seeded ({steps} new steps, {calls} calls)")

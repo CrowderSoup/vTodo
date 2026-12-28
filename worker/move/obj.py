@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import time
 import urllib.error
@@ -119,7 +120,7 @@ def reopen_app(base: str, token: str):
     return parsed
 
 
-BASELINE_CHUNK = 50000
+BASELINE_CHUNK = 1_000_000
 
 
 def baseline_text(manifest):
@@ -132,21 +133,54 @@ def baseline_chunks(manifest):
     return json.dumps([text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)], ensure_ascii=True, separators=(",", ":"))
 
 
+def baseline_payload(manifest):
+    text = baseline_text(manifest)
+    chunks = [text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)]
+    return json.dumps(chunks, ensure_ascii=True, separators=(",", ":")), hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def baseline_parts(manifest):
+    text = baseline_text(manifest)
+    chunks = [text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)]
+    return chunks, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _baseline_slot(data, name):
+    slot = data.get(name) or {}
+    if not isinstance(slot, dict):
+        raise RuntimeError(f"back baseline {name} has an unexpected shape")
+    if not slot.get("present"):
+        return None
+    chunks = slot.get("chunks")
+    if not isinstance(chunks, list):
+        raise RuntimeError(f"back baseline {name} has no chunks")
+    text = "".join(str(c) for c in chunks)
+    sha = str(slot.get("sha") or "")
+    if not sha or hashlib.sha256(text.encode("utf-8")).hexdigest() != sha:
+        raise RuntimeError(f"back baseline {name} checksum is wrong")
+    try:
+        return json.loads(text)
+    except Exception as e:
+        raise RuntimeError(f"back baseline {name} is not JSON: {e}")
+
+
 def back_baseline(base: str, token: str):
     data = require_ok(base, token, "GET", "/_load/back_baseline")
     if data.get("ok") is not True:
         raise RuntimeError(f"back baseline: {data}")
-    if not data.get("present"):
-        return None
-    try:
-        return json.loads("".join(data.get("chunks") or []))
-    except Exception as e:
-        raise RuntimeError(f"back baseline is not JSON: {e}")
+    return {"complete": _baseline_slot(data, "complete"), "pending": _baseline_slot(data, "pending")}
 
 
-def put_back_baseline(base: str, token: str, baseline):
+def put_back_baseline(base: str, token: str, baseline, slot="pending"):
     text = json.dumps(baseline, ensure_ascii=True, separators=(",", ":"))
     chunks = [text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)]
-    data = require_ok(base, token, "POST", "/_load/back_baseline", {"chunks": json.dumps(chunks, ensure_ascii=True, separators=(",", ":"))})
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    data = require_ok(base, token, "POST", "/_load/back_baseline", {"chunks": json.dumps(chunks, ensure_ascii=True, separators=(",", ":")), "slot": slot, "sha": sha})
     if data.get("ok") is not True:
         raise RuntimeError(f"put back baseline: {data}")
+
+
+def promote_back_baseline(base: str, token: str):
+    data = require_ok(base, token, "POST", "/_load/back_baseline", {"action": "promote"})
+    if data.get("ok") is not True or data.get("promoted") is not True:
+        raise RuntimeError(f"promote back baseline: {data}")

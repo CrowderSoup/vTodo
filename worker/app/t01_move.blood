@@ -142,42 +142,108 @@ pub fn t01_reset_load(o: artery.Durable, run: str) -> str needs { artery.Storage
     t00_jobj([("ok", "true"), ("reset", "true"), ("run", t00_jstr(run.clone()))])
 }
 
-pub fn t01_backbase_save(o: artery.Durable, chunks_json: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
-    let .Some(doc) = t02_json_parse(chunks_json) else { return false }
-    let .List { items } = doc else { return false }
+fn t01_backbase_clear(o: artery.Durable, slot: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
     let old_keys: Vec<str> = []
-    for st in o.list(artery.StorageList { prefix: "load:backbase:", start: "", limit: 0 })? {
+    for st in o.list(artery.StorageList { prefix: "load:backbase:${slot}:", start: "", limit: 0 })? {
         old_keys.push(st.key.clone())
     }
     for key in old_keys { let _ = o.delete(key)? }
+    true
+}
+
+fn t01_backbase_write(o: artery.Durable, slot: str, parts: Vec<str>, sha: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let _ = t01_backbase_clear(o, slot.clone())?
     let mut_idx: i64 = 0
+    for i in 0..parts.len() {
+        o.put("load:backbase:${slot}:${mut_idx}", parts[i].clone())?
+        mut_idx += 1
+    }
+    o.put("load:backbase:${slot}:sha", sha)?
+    o.put("load:backbase:${slot}:count", "${mut_idx}")?
+    true
+}
+
+pub fn t01_backbase_save(o: artery.Durable, chunks_json: str, slot: str, sha: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    if slot != "complete" && slot != "pending" { return false }
+    if sha.len() != 64 { return false }
+    let .Some(doc) = t02_json_parse(chunks_json) else { return false }
+    let .List { items } = doc else { return false }
+    let parts: Vec<str> = []
     for i in 0..items.len() {
         let chunk = match items[i].clone() {
             std.json.Value.Str { value } => value,
             _ => return false,
         }
-        if chunk.len() == 0 || chunk.len() > 120000 { return false }
-        o.put("load:backbase:${mut_idx}", chunk.clone())?
-        mut_idx += 1
+        if chunk.len() == 0 || chunk.len() > 1000000 { return false }
+        parts.push(chunk.clone())
     }
-    if mut_idx == 0 { return false }
-    o.put("load:backbase:count", "${mut_idx}")?
-    true
+    if parts.len() == 0 { return false }
+    t01_backbase_write(o, slot, parts, sha)?
+}
+
+fn t01_backbase_one(o: artery.Durable, slot: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let count_txt = o.get("load:backbase:${slot}:count")? ?? ""
+    if count_txt.len() == 0 {
+        return t00_jobj([("present", "false"), ("chunks", "[]"), ("sha", "\"\"")])
+    }
+    let count: i64 = try { std.num.parse_i64(count_txt)? } catch { _ => return t00_jobj([("present", "false"), ("chunks", "[]"), ("sha", "\"\"")]) }
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let c = o.get("load:backbase:${slot}:${i}")? ?? ""
+        if c.len() == 0 { return t00_jobj([("present", "false"), ("chunks", "[]"), ("sha", "\"\"")]) }
+        parts.push(t00_jstr(c))
+    }
+    let sha = o.get("load:backbase:${slot}:sha")? ?? ""
+    t00_jobj([("present", "true"), ("chunks", t00_jarr(parts)), ("sha", t00_jstr(sha))])
+}
+
+pub fn t01_backbase_part(o: artery.Durable, slot: str, action: str, index: i64, chunk: str, count: i64, sha: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if slot != "complete" && slot != "pending" { return t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline slot"))]) }
+    if action == "begin" {
+        let _ = t01_backbase_clear(o, slot)?
+        return t00_jobj([("ok", "true")])
+    }
+    if action == "chunk" {
+        if index < 0 || chunk.len() == 0 || chunk.len() > 1000000 { return t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline chunk"))]) }
+        o.put("load:backbase:${slot}:${index}", chunk)?
+        return t00_jobj([("ok", "true")])
+    }
+    if action == "commit" {
+        if count <= 0 || sha.len() != 64 { return t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline commit"))]) }
+        for i in 0..count {
+            let c = o.get("load:backbase:${slot}:${i}")? ?? ""
+            if c.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("baseline chunk missing"))]) }
+        }
+        o.put("load:backbase:${slot}:sha", sha)?
+        o.put("load:backbase:${slot}:count", "${count}")?
+        return t00_jobj([("ok", "true")])
+    }
+    t00_jobj([("ok", "false"), ("error", t00_jstr("unknown baseline action"))])
 }
 
 pub fn t01_backbase_get(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let count_txt = o.get("load:backbase:count")? ?? ""
+    t00_jobj([("ok", "true"), ("complete", t01_backbase_one(o, "complete")?), ("pending", t01_backbase_one(o, "pending")?)])
+}
+
+pub fn t01_backbase_promote(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let count_txt = o.get("load:backbase:pending:count")? ?? ""
     if count_txt.len() == 0 {
-        return t00_jobj([("ok", "true"), ("present", "false"), ("chunks", "[]")])
+        return t00_jobj([("ok", "true"), ("promoted", "false")])
     }
-    let count: i64 = try { std.num.parse_i64(count_txt)? } catch { _ => return t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline count"))]) }
+    let count: i64 = try { std.num.parse_i64(count_txt)? } catch { _ => return t00_jobj([("ok", "false"), ("error", t00_jstr("bad pending baseline count"))]) }
     let parts: Vec<str> = []
     for i in 0..count {
-        let c = o.get("load:backbase:${i}")? ?? ""
-        if c.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("baseline chunk missing"))]) }
-        parts.push(t00_jstr(c))
+        let c = o.get("load:backbase:pending:${i}")? ?? ""
+        if c.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("pending baseline chunk missing"))]) }
+        parts.push(c.clone())
     }
-    t00_jobj([("ok", "true"), ("present", "true"), ("chunks", t00_jarr(parts))])
+    let sha = o.get("load:backbase:pending:sha")? ?? ""
+    if sha.len() != 64 {
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("pending baseline checksum is missing"))])
+    }
+    let _ = t01_backbase_write(o, "complete".clone(), parts, sha)?
+    let _ = t01_backbase_clear(o, "pending".clone())?
+    t00_jobj([("ok", "true"), ("promoted", "true")])
 }
 
 pub fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
