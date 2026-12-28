@@ -1,6 +1,7 @@
 // Shared local harness: builds nothing, starts one Miniflare at a time with a sqlite-backed Data
 // Durable Object and disposes it in finally. Set persistDir to keep its SQLite file between starts.
 import fs from "node:fs";
+import http from "node:http";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +34,29 @@ export const offline = {
 		type: "fetcher",
 		handler: async (request) => {
 			const url = new URL(request.url);
-			if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return mfFetch(request);
+			if (url.hostname === "127.0.0.1" || url.hostname === "localhost") {
+				const bodyIn = request.method === "GET" || request.method === "HEAD" ? Buffer.alloc(0) : Buffer.from(await request.arrayBuffer());
+				const headersIn = {};
+				for (const [k, v] of request.headers) headersIn[k] = v;
+				const once = () => new Promise((resolve, reject) => {
+					const r = http.request({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: request.method, headers: headersIn }, (res) => {
+						const chunks = [];
+						res.on("data", (c) => chunks.push(c));
+						res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+						res.on("error", (e) => reject(e));
+					});
+					r.on("error", (e) => reject(e));
+					if (bodyIn.length) r.write(bodyIn);
+					r.end();
+				});
+				let out;
+				try { out = await once(); }
+				catch (e) { out = await once(); }
+				const h = new Headers();
+				for (const [k, v] of Object.entries(out.headers)) if (Array.isArray(v)) for (const one of v) h.append(k, one); else if (v !== undefined) h.set(k, String(v));
+				const noBody = [204, 205, 304].includes(out.status) || out.body.length === 0;
+				return new Response(noBody ? null : out.body, { status: out.status, headers: h });
+			}
 			if (url.hostname === "www.googleapis.com" && url.pathname.endsWith("/certs")) {
 				return new Response(JSON.stringify({ keys: [] }), { headers: { "content-type": "application/json" } });
 			}
