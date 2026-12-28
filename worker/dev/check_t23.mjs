@@ -664,6 +664,16 @@ try {
   ok(r.status === 200 && (await taskCount()) === n0 + 2, "MCP create without key creates normally", r.text);
   r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "clear" }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200, "clear drop after commit", r.text);
+
+  // ---- T10: import checks write role inside the object operation ----
+  await sqlStatements([
+    "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (7,'!',NULL,0,'viewer','Viewer','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
+    "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (700,'viewer','2026-01-01T00:00:00Z',7,15)",
+  ]);
+  const beforeImp = (await dump("tasks_task")).length;
+  r = await ctx.call("POST", "_test/domain", { op: "t13_import", args: JSON.stringify({ user_id: 7, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: "[]", warnings_json: "[]" }) }, { "x-vtodo-now": String(NOW) });
+  ok(r.status === 200 && r.json?.ok === false && r.json?.error === "forbidden", "import refuses viewer inside object op", r.text);
+  ok((await dump("tasks_task")).length === beforeImp, "viewer import wrote nothing");
   // no legacy SSE path
   r = await ctx.call("GET", "api/sync/stream/", undefined, {});
   ok(r.status === 404, "no legacy SSE path", `${r.status} ${r.text.slice(0, 120)}`);
