@@ -711,6 +711,223 @@ def run_extra(b):
     return failed
 
 
+UI_STATES = [
+    ("project-list", "/projects/30/?view=list"),
+    ("project-board", "/projects/30/?view=board"),
+    ("workspace-open", "/workspaces/14/?view=list"),
+    ("workspace-inbox", "/workspaces/14/inbox/?view=list"),
+    ("workspace-new", "/workspaces/new/"),
+    ("workspace-new-error", "/workspaces/new/"),
+    ("project-menu", "/projects/30/?view=list"),
+    ("new-project-menu", "/list/"),
+    ("project-delete-dialog", "/projects/30/?view=list"),
+    ("attachment-unavailable", "/tasks/100/attachments/500/"),
+]
+
+UI_JS = r"""
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const pw = await import(pathToFileURL(cfg.playwright).href);
+const chromium = pw.chromium ?? pw.default?.chromium;
+const browser = await chromium.launch({ headless: true, args: ["--disable-gpu", "--font-render-hinting=none", "--force-color-profile=srgb"], ...(cfg.chrome ? { executablePath: cfg.chrome } : {}) });
+const errors = [];
+try {
+  for (const j of cfg.jobs) {
+    const ctx = await browser.newContext({
+      viewport: { width: j.width, height: j.height },
+      colorScheme: j.theme, reducedMotion: "reduce", locale: "en-US", timezoneId: "UTC",
+      extraHTTPHeaders: { "x-vtodo-now": String(cfg.nowSec) },
+    });
+    await ctx.addCookies([{ name: "sessionid", value: j.cookie, url: j.base }]);
+    const page = await ctx.newPage();
+    const errs = [];
+    page.on("pageerror", (e) => errs.push("pageerror: " + e.message));
+    page.on("console", (m) => { if (m.type() === "error" && !m.text().startsWith("Failed to load resource:")) errs.push("console: " + m.text()); });
+    await page.addInitScript(() => {
+      window.addEventListener("securitypolicyviolation", (e) => console.error("CSP violation: " + e.violatedDirective + " " + e.blockedURI));
+    });
+    try {
+      await page.goto(j.base + j.path, { waitUntil: "load", timeout: 60000 });
+      await page.evaluate(() => document.fonts ? document.fonts.ready : null);
+      await page.waitForTimeout(120);
+      if (j.state === "workspace-new-error") {
+        await page.locator("#workspace-name").fill("   ");
+        const [resp] = await Promise.all([
+          page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/workspaces/new/"), { timeout: 15000 }),
+          page.locator("button[type=submit]").click(),
+        ]);
+        if (resp.status() !== 200) errs.push("form error status " + resp.status());
+        await page.waitForLoadState("load");
+        await page.evaluate(() => document.fonts ? document.fonts.ready : null);
+        await page.waitForTimeout(120);
+      } else if (j.state === "project-menu") {
+        await page.locator("details.project-menu > summary").click();
+        await page.waitForTimeout(100);
+      } else if (j.state === "new-project-menu") {
+        if (j.width < 900) {
+          await page.locator("[data-sidebar-toggle]").click();
+          await page.waitForTimeout(120);
+        }
+        await page.locator("details.new-project > summary").first().click();
+        await page.waitForTimeout(100);
+      } else if (j.state === "project-delete-dialog") {
+        await page.locator("details.project-menu > summary").click();
+        await page.waitForTimeout(80);
+        await page.locator('form[hx-post$="/delete/"] button').click();
+        await page.waitForSelector("#confirm-modal[open]", { timeout: 5000 });
+        await page.waitForTimeout(120);
+      }
+    } catch (e) {
+      errs.push("action: " + e.message);
+    }
+    fs.mkdirSync(path.dirname(j.out), { recursive: true });
+    await page.screenshot({ path: j.out, animations: "disabled", caret: "hide", fullPage: false });
+    await ctx.close();
+    if (errs.length) errors.push({ key: j.key, side: j.side, errors: errs.slice(0, 6) });
+  }
+} finally {
+  await browser.close();
+}
+console.log(JSON.stringify(errors));
+"""
+
+
+def run_browser_checks(b, meta):
+    """Leak test and real-browser screenshots for this package's pages against Django."""
+    failed = 0
+
+    def check(name, ok, detail=""):
+        nonlocal failed
+        failed += 0 if ok else 1
+        log(f"UI {'PASS' if ok else 'FAIL'} {name}" + (f": {detail}" if not ok else ""))
+
+    b.reset()
+    # Leak test over this package's pages for every person, following same-site redirects.
+    roles = [("owner", "owner"), ("member", "member"), ("viewer (viewer role)", "viewer"),
+             ("person outside workspace", "outsider"), ("agent", "agent"), ("signed out", None)]
+    paths = ["/workspaces/new/", "/projects/30/", "/projects/33/", "/workspaces/14/", "/workspaces/14/inbox/"]
+    marker_allowed = {m["word"]: set(m["allowed"]) for m in meta["markers"]}
+    responses = {"django": [], "worker": []}
+
+    def fetch_follow(side, path, role_key, hx=False):
+        out = []
+        cur = path
+        for _ in range(3):
+            case = {"path": cur, "role": role_key, "method": "GET"}
+            if hx:
+                case.update({"hx-request": True, "hx_current_url": path, "hx_target": "#task-list-content"})
+            resp = b.send(side, case)
+            out.append((cur, resp))
+            loc = next((v for k, v in resp["headers"] if k.lower() == "location"), "")
+            if resp["status"] not in (301, 302, 307, 308) or not loc:
+                break
+            if loc.startswith("http://") or loc.startswith("https://"):
+                if not loc.startswith("http://127.0.0.1:"):
+                    break
+            u = urllib.parse.urlsplit(loc)
+            nxt = u.path + ("?" + u.query if u.query else "")
+            if nxt == cur or nxt.startswith("/login"):
+                break
+            cur = nxt
+        return out
+
+    for role_label, role_key in roles:
+        for p in paths:
+            for hx in (False, True):
+                for side in ("django", "worker"):
+                    for req_path, resp in fetch_follow(side, p, role_key, hx):
+                        responses[side].append((role_key, p, req_path, hx, resp))
+    leak_checks = 0
+    leak_bad = False
+    for side in ("django", "worker"):
+        for role_key, p, req_path, hx, resp in responses[side]:
+            role_label = next(lbl for lbl, k in roles if k == role_key)
+            hay = resp["body"] if isinstance(resp["body"], bytes) else str(resp["body"]).encode()
+            hay += b"\n" + "\n".join(f"{k}: {v}" for k, v in resp["headers"]).encode("utf-8", "replace")
+            for word, allowed in marker_allowed.items():
+                if role_label in allowed or (role_key in allowed):
+                    continue
+                leak_checks += 1
+                if word.encode() in hay:
+                    leak_bad = True
+                    check(f"leak {word} {side} {p} {req_path} {role_label}", False)
+    for m in meta["markers"]:
+        if not m["allowed"]:
+            continue
+        for side in ("django", "worker"):
+            seen = any(
+                m["word"].encode() in (r["body"] if isinstance(r["body"], bytes) else str(r["body"]).encode())
+                for rk, _, _, _, r in responses[side] if rk in m["allowed"]
+            )
+            if not seen:
+                leak_bad = True
+                check(f"marker sanity {m['word']} {side}", False)
+    check(f"leak markers in {leak_checks} page/header responses", not leak_bad)
+
+    # Screenshots: every page/state for owner in phone/laptop/1920 and light/dark on both sides.
+    pw_path = next((p for p in cp.PLAYWRIGHT_CANDIDATES if p and os.path.exists(p)), "")
+    chrome = next((p for p in cp.CHROME_CANDIDATES if p and os.path.exists(p)), "")
+    if not pw_path:
+        check("playwright module found", False)
+        b.reset()
+        return failed
+    out_dir = WORK / "project-shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (WORK / "project_ui.mjs").write_text(UI_JS)
+    for v in b.vups.values():
+        v.mode = "500"
+    jobs, keys = [], []
+    owner = meta["sessions"]["owner"]
+    for state, path_ in UI_STATES:
+        for vname, w, h in cp.VIEWPORTS:
+            for theme in cp.THEMES:
+                key = f"{state}-{vname}-{theme}"
+                keys.append((key, state, vname, theme))
+                for side, port, cookie in (("django", b.servers.django_port, owner["django"]),
+                                           ("worker", b.servers.worker_port, owner["port"])):
+                    jobs.append({
+                        "key": key, "state": state, "side": side, "path": path_, "base": f"http://127.0.0.1:{port}",
+                        "cookie": cookie, "width": w, "height": h, "theme": theme,
+                        "out": str(out_dir / side / (key + ".png")),
+                    })
+    cfg = {"playwright": pw_path, "chrome": chrome, "jobs": jobs, "nowSec": cp.FIXED_SEC}
+    cfg_path = WORK / "project_ui.json"
+    cfg_path.write_text(json.dumps(cfg))
+    r = cp.run(["node", str(WORK / "project_ui.mjs"), str(cfg_path)], cwd=ROOT, timeout=3000)
+    for v in b.vups.values():
+        v.mode = ""
+    if r.returncode != 0:
+        check("browser run", False, f"exit {r.returncode}: {(r.stdout or '')[-600:]} {(r.stderr or '')[-600:]}")
+    else:
+        try:
+            errs = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except Exception as err:
+            errs = []
+            check("browser output parsed", False, str(err))
+        check("browser console/CSP/page errors", not errs, str(errs[:3]))
+    shots = 0
+    for key, state, vname, theme in keys:
+        op = out_dir / "django" / (key + ".png")
+        wp = out_dir / "worker" / (key + ".png")
+        if not op.exists() or not wp.exists():
+            check(f"screenshot {key} exists", False)
+            continue
+        res = cp.compare_png(op, wp)
+        shots += 1
+        if res.get("error"):
+            check(f"screenshot {key}", False, res["error"])
+        elif res["pixels"]:
+            if res["max_delta"] <= 2 and res["pixels"] <= 16:
+                log(f"UI ALLOWED antialias {key}: {res['pixels']}px, max delta {res['max_delta']}")
+            else:
+                check(f"screenshot {key}", False, f"pixels={res['pixels']} bbox={res['bbox']} max_delta={res['max_delta']}")
+    log(f"UI screenshots compared: {shots} pairs ({len(UI_STATES)} states x phone/laptop/1920 x light/dark)")
+    b.reset()
+    return failed
+
+
 def main():
     args = sys.argv[1:]
     only = [args[i + 1] for i, a in enumerate(args) if a == "--only" and i + 1 < len(args)]
@@ -825,10 +1042,14 @@ def main():
             log(f"seconds: reset {bench.took[0]:.0f}, requests {bench.took[1]:.0f}, state {bench.took[2]:.0f} {[round(x, 1) for x in bench.split]}; Django 500s allowed: {len(DJANGO_500)}")
             log(f"project comparisons: {total} cases, {total - len(failed)} equal, {len(failed)} different")
         extra = 0
+        ui_failed = 0
         if "--extra" in args or not only:
             extra = run_extra(bench)
             log(f"extra checks: {extra} failed")
-        return 1 if failed or extra else 0
+            if "--ui" in args or not only:
+                ui_failed = run_browser_checks(bench, meta)
+                log(f"ui checks: {ui_failed} failed")
+        return 1 if failed or extra or ui_failed else 0
     finally:
         if helper:
             helper.stop()
