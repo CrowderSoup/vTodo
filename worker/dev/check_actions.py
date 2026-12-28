@@ -1381,7 +1381,12 @@ def main():
             raise RuntimeError(f"createdb template failed:\n{r.stdout}\n{r.stderr}")
         servers = ActionsServers(work=WORK, pg_name=pg_name, pg_port=pg_port)
         servers.start_django()
-        servers.start_worker()
+        servers.start_worker(
+            vupload_url=os.environ.get("VTODO_CHECK_VUPLOAD_URL", ""),
+            vupload_key=os.environ.get("VTODO_CHECK_VUPLOAD_KEY", ""),
+            vupload_fake_url=os.environ.get("VTODO_CHECK_VUPLOAD_FAKE_URL", ""),
+            vupload_origin=os.environ.get("VTODO_CHECK_VUPLOAD_ORIGIN", ""),
+        )
         log(f"Django 127.0.0.1:{servers.django_port} and Worker 127.0.0.1:{servers.worker_port} ready")
         r = cp.run([
             VENV_PY, os.path.join(ROOT, "move", "load.py"), "--url", f"http://127.0.0.1:{servers.worker_port}",

@@ -18,6 +18,7 @@ const readyPath = opt("--ready", path.join(state, "ready"));
 const vuploadUrl = opt("--vupload-url", "");
 const vuploadKey = opt("--vupload-key", "");
 const vuploadFakeUrl = opt("--vupload-fake-url", "");
+const vuploadOrigin = opt("--vupload-origin", "") || "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com";
 const env = {
 	LOADER_TOKEN: { type: "text", value: "test-loader-secret" },
 	LOADER_TESTING: { type: "text", value: "1" },
@@ -30,7 +31,7 @@ const env = {
 	TIME_ZONE: { type: "text", value: opt("--time-zone", "UTC") },
 	ADMIN_EMAILS: { type: "text", value: opt("--admin-emails", "owner@example.test") },
 	ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
-	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com" },
+	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: vuploadOrigin },
 	SENTRY_BROWSER_DSN: { type: "text", value: "" },
 	FIXED_UPSTREAM: { type: "text", value: fixedNow },
 	VUPLOAD_URL: { type: "text", value: vuploadUrl },

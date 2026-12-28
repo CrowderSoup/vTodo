@@ -391,7 +391,7 @@ class Servers:
         self.django_proc = None
         self.worker_proc = None
 
-    def start_worker(self, vupload_url="", vupload_key="", vupload_fake_url=""):
+    def start_worker(self, vupload_url="", vupload_key="", vupload_fake_url="", vupload_origin=""):
         env = os.environ.copy()
         env["PATH"] = os.path.expanduser("~/.blood/bin") + os.pathsep + env.get("PATH", "")
         ready = self.work / "worker-ready"
@@ -414,6 +414,7 @@ class Servers:
             "--vupload-url", vupload_url,
             "--vupload-key", vupload_key,
             "--vupload-fake-url", vupload_fake_url,
+            "--vupload-origin", vupload_origin,
         ]
         logf = open(self.work / "worker.log", "w")
         self.worker_proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)

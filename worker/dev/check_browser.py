@@ -13,10 +13,15 @@ Worker may log none that isn't the browser reporting an answer Django gives too.
 """
 from __future__ import annotations
 
+import hashlib
+import http.server
 import importlib.util
 import json
 import os
 import sys
+import threading
+import urllib.parse
+import uuid
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -141,6 +146,26 @@ const FLOWS = {
     if (await ok.count()) await ok.click();
     await settle(page);
     return [page, [a, await seen(page)]];
+  },
+  async "comments-file"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    await openPanel(page, 100);
+    await page.locator(`${panel} input[data-comment-file-input]`).setInputFiles({
+      name: "browser-note.txt", mimeType: "text/plain", buffer: Buffer.from("hello from the browser\n"),
+    });
+    await page.waitForTimeout(150);
+    const a = await seen(page);
+    await page.locator(`${panel} #task-comment-form textarea[name="body"]`).fill("Comment with a new file");
+    await page.locator(`${panel} #task-comment-form [type="submit"]`).click();
+    await settle(page);
+    const b = await seen(page);
+    await page.locator(`${panel} [hx-post$="/comments/"][hx-post$="/delete/"]`).last().click({ force: true });
+    await page.waitForTimeout(150);
+    const ok = page.locator("#confirm-modal [data-confirm], dialog[open] [data-confirm-accept], dialog[open] button.btn-danger").first();
+    if (await ok.count()) await ok.click();
+    await settle(page);
+    return [page, [a, b, await seen(page)]];
   },
   async "dependencies"(side) {
     const page = await open(side, "owner");
@@ -377,6 +402,22 @@ async function side(name) {
       return { errors, seen: seenList };
     } catch (e) { return { errors: [], seen: [], failed: String(e.message || e).slice(0, 600) }; }
   }
+  if (cfg.kind === "leaks") {
+    const rows = [];
+    const errors = [];
+    const roles = ["owner", "member", "viewer", "outsider", "agent"];
+    const paths = ["/board/", "/list/", "/my-work/", "/my-work/later/", "/calendar/?year=2026&month=11&everyone=1", "/calendar/undated/?everyone=1"];
+    for (const role of roles) for (const path of paths) {
+      try {
+        const page = await open(name, role);
+        await go(page, path);
+        rows.push({ role, path, html: await page.content() });
+        errors.push(...page.errors.map((e) => `${role} ${path}: ${e}`));
+        await page.ctx.close();
+      } catch (e) { errors.push(`${role} ${path}: ${String(e.message || e).split("\n")[0].slice(0, 200)}`); }
+    }
+    return { rows, errors };
+  }
   const result = { errors: [], failed: "", shots: [] };
   for (const size of Object.keys(SIZES)) for (const theme of ["light", "dark"]) {
     const page = await open(name, "owner", size, theme);
@@ -409,7 +450,7 @@ fs.writeFileSync(cfg.result, JSON.stringify(out));
 """
 
 FLOW_NAMES = [
-    "board-drag", "list-bulk", "list-bulk-move", "comments", "dependencies", "keyboard",
+    "board-drag", "list-bulk", "list-bulk-move", "comments", "comments-file", "dependencies", "keyboard",
     "two-people", "lost-answer", "mywork", "calendar-drag", "calendar-panel",
 ]
 
@@ -486,6 +527,45 @@ def browser_checks(servers, helper, meta):
             problems += probs
 
     if "--flows" not in ARGS:
+        res = run("leaks", "")
+        d, w = res["django"], res["worker"]
+        probs = []
+        markers = meta.get("markers", [])
+        allowed_by_marker = {m["word"]: set(m["allowed"]) for m in markers}
+        leak_checks = 0
+        for side, r in (("django", d), ("worker", w)):
+            if r.get("failed"):
+                probs.append(f"leaks: {side} failed: {r['failed'][:500]}")
+            for e in r.get("errors", []):
+                probs.append(f"leaks: {side} console/page error: {e[:300]}")
+            for row in r.get("rows", []):
+                for word, allowed in allowed_by_marker.items():
+                    if row["role"] in allowed:
+                        continue
+                    leak_checks += 1
+                    if word in row["html"]:
+                        probs.append(f"leaks: marker {word} leaked to {side} {row['role']} on {row['path']}")
+        for m in markers:
+            if not m["allowed"]:
+                continue
+            for side, r in (("django", d), ("worker", w)):
+                seen_m = any(
+                    m["word"] in row["html"]
+                    for row in r.get("rows", [])
+                    if row["role"] in m["allowed"]
+                )
+                if not seen_m:
+                    probs.append(f"leaks: marker sanity {m['word']} not visible to allowed roles in {side} browser pages")
+        dset = {(row["role"], row["path"]) for row in d.get("rows", [])}
+        wset = {(row["role"], row["path"]) for row in w.get("rows", [])}
+        if dset != wset:
+            probs.append(f"leaks: pages reached differ django={sorted(dset - wset)[:3]} worker={sorted(wset - dset)[:3]}")
+        ca.log(f"{'PASS' if not probs else 'FAIL'} leaks: {len(markers)} markers checked in {leak_checks} browser page DOMs")
+        for p in probs[:30]:
+            ca.log("    " + p)
+        problems += probs
+
+    if "--flows" not in ARGS:
         reset()
         res = run("shots", "")
         d, w = res["django"], res["worker"]
@@ -514,6 +594,91 @@ def browser_checks(servers, helper, meta):
     return problems
 
 
+def start_fake_vupload():
+    files = {}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def _json(self, code, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.send_header("access-control-allow-origin", "*")
+            self.end_headers()
+            self.wfile.write(data)
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("access-control-allow-origin", "*")
+            self.send_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.send_header("access-control-allow-headers", "content-type, authorization")
+            self.send_header("content-length", "0")
+            self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("content-length", "0") or "0")
+            raw = self.rfile.read(n) if n else b""
+            if self.path == "/v1/uploads":
+                try:
+                    body = json.loads(raw or b"{}")
+                except Exception:
+                    body = {}
+                key = f"{body.get('owner', '')}/{body.get('filename', 'x.txt')}/{body.get('size', 0)}"
+                fid = str(uuid.uuid5(uuid.NAMESPACE_URL, "vtodo-browser-vupload:" + key))
+                f = {"id": fid, "owner": body.get("owner", ""), "filename": body.get("filename", "x.txt"), "content_type": body.get("content_type", "text/plain"), "size": int(body.get("size") or 0), "status": "pending"}
+                files[fid] = f
+                self._json(201, {"file": f, "upload_url": f"{self.server.base}/bucket/{fid}", "upload_method": "PUT", "upload_headers": {"Content-Type": f["content_type"]}, "expires_at": "2030-01-01T00:00:00Z"})
+                return
+            if self.path.startswith("/v1/files/") and self.path.endswith("/complete"):
+                fid = self.path[len("/v1/files/"):-len("/complete")]
+                f = files.get(fid)
+                if not f:
+                    self._json(404, {"error": {"code": "not_found", "message": "no such file"}})
+                    return
+                f["status"] = "ready"
+                self._json(200, f)
+                return
+            self._json(404, {"error": {"code": "not_found", "message": "no such endpoint"}})
+        def do_GET(self):
+            if self.path.startswith("/v1/files/") and self.path.endswith("/url"):
+                fid = self.path[len("/v1/files/"):-len("/url")]
+                f = files.get(fid)
+                if not f:
+                    self._json(404, {"error": {"code": "not_found", "message": "no such file"}})
+                    return
+                self._json(200, {"url": f"{self.server.base}/bucket/{fid}", "expires_at": "2030-01-01T00:00:00Z"})
+                return
+            if self.path.startswith("/v1/files/"):
+                fid = self.path[len("/v1/files/"):]
+                f = files.get(fid)
+                if not f:
+                    self._json(404, {"error": {"code": "not_found", "message": "no such file"}})
+                    return
+                self._json(200, f)
+                return
+            self._json(404, {"error": {"code": "not_found", "message": "no such endpoint"}})
+        def do_PUT(self):
+            n = int(self.headers.get("content-length", "0") or "0")
+            if n:
+                self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.send_header("access-control-allow-origin", "*")
+            self.end_headers()
+        def do_DELETE(self):
+            if self.path.startswith("/v1/files/"):
+                fid = self.path[len("/v1/files/"):]
+                files.pop(fid, None)
+                self._json(200, {"deleted": True})
+                return
+            self._json(404, {"error": {"code": "not_found", "message": "no such endpoint"}})
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    srv.base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv
+
+
 def main():
     ca.CASES = []
     ca.EXTRA_SEEDS = [os.path.join(HERE, "seed_t20.py")]
@@ -521,7 +686,30 @@ def main():
     ca.PG_PREFIX = "vtodo-browser-pg"
     ca.run_extra_checks = browser_checks
     sys.argv = [sys.argv[0], "--extra"] + [a for a in ARGS if a in ("--no-build", "--keep")]
-    return ca.main()
+    fake = start_fake_vupload()
+    keys = {
+        "VUPLOAD_URL": fake.base, "VUPLOAD_APP_KEY": "dev-vupload-key",
+        "VUPLOAD_UPLOAD_ORIGIN": fake.base,
+        "VTODO_CHECK_VUPLOAD_URL": "https://vupload.internal",
+        "VTODO_CHECK_VUPLOAD_KEY": "dev-vupload-key",
+        "VTODO_CHECK_VUPLOAD_FAKE_URL": fake.base,
+        "VTODO_CHECK_VUPLOAD_ORIGIN": fake.base,
+    }
+    old = {k: os.environ.get(k) for k in keys}
+    os.environ.update(keys)
+    try:
+        return ca.main()
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        try:
+            fake.shutdown()
+            fake.server_close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
