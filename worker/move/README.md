@@ -74,3 +74,16 @@ uses `ensure_ascii=True`, unlike the compact UTF-8 form used for HTTP/MCP JSON.
 `/_load/*` requires `x-loader-token` matching `LOADER_TOKEN`; if `LOADER_TOKEN` is empty every
 loader route is 404 (disabled by default). `/_load/test/*` routes additionally require
 `LOADER_TESTING=1` and exist for the T01 proof (mutation/corruption, next-id, receipt cleanup).
+
+## Move day notes
+
+- The new app answers 503 to normal requests until `open.py` verifies every table and sequence
+  against the old database and opens it. `open.py` runs that one final check itself; a separate
+  `verify.py` first would do the same work twice while the app is closed. Once opened (also after
+  `close.py`), load/open keep refusing; there is no force option.
+- 03:00 UTC is the nightly export time. Do not count on adding a temporary schedule less than about
+  15 minutes ahead: Cloudflare did not fire one deployed 3 minutes ahead, while 15 to 20 minutes
+  ahead worked. Plan the move to finish before 03:00 UTC instead of keeping the app closed for a
+  temporary schedule.
+- `worker/move/README.md` and `port/CUTOVER.md` are the vTodo runbook; vSuite-blood/WINDOW-1.md
+  orders vTodo together with vUpload and vHub.
