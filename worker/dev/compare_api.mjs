@@ -4177,7 +4177,7 @@ async function runMcp() {
 		const get = (t) => parts.find((p) => p.type === t).value;
 		return `${get("year")}-${get("month")}-${get("day")}`;
 	};
-	const serverToday = localDate(new Date());
+	const serverToday = new Date().toISOString().slice(0, 10);
 	const tzChoices = [
 		{ name: "plus", zone: "Pacific/Kiritimati", token: seed.mcp_extra.tzplus },
 		{ name: "minus", zone: "Pacific/Pago_Pago", token: seed.mcp_extra.tzminus },
@@ -4185,9 +4185,9 @@ async function runMcp() {
 	const tzChoice = tzChoices.find((c) => dateInZone(c.zone) !== serverToday) ?? tzChoices[0];
 	const tzLocalToday = dateInZone(tzChoice.zone);
 	const tzDue = tzLocalToday > serverToday ? serverToday : tzLocalToday;
-	await mcpReq(g, `create tz task (${tzChoice.name})`, { token: tzChoice.token, body: toolCallBody("create_task", { title: "Timezone due task", due_date: tzDue }, 1) });
 	allow("mcp", "resource read tz today", "MCP today resource uses the caller account timezone; Django uses the server date", "port/BUGS.md #10");
 	allow("mcp", "resource read tz overdue", "MCP overdue resource uses the caller account timezone; Django uses the server date", "port/BUGS.md #10");
+	await mcpReq(g, `create tz task (${tzChoice.name})`, { token: tzChoice.token, body: toolCallBody("create_task", { title: "Timezone due task", due_date: tzDue }, 1) });
 	await mcpReq(g, "resource read tz today", { token: tzChoice.token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "vtodo://tasks/today" } }) });
 	await mcpReq(g, "resource read tz overdue", { token: tzChoice.token, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "vtodo://tasks/overdue" } }) });
 
