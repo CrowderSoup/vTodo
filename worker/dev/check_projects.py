@@ -417,6 +417,11 @@ def build_cases():
 
     matrix("att-finish", "/tasks/100/attachments/finish/", form=[("file_id", UP_OK)])
     D = "/tasks/100/attachments/finish/"
+    # How attachments.js sends it.
+    for role in ROLES:
+        add(f"att-finish-multipart-{role or 'signed-out'}", D, role, form=[("file_id", UP_OK)], multipart=True)
+    add("project-new-multipart", "/projects/new/", "owner", form=[("workspace", "14"), ("name", "Multi & part + é")], multipart=True)
+    add("member-add-multipart", "/workspaces/members/add/", "owner", form=[("email", "newcomer@example.test"), ("role", "viewer")], multipart=True)
     ids = {
         "none": None, "blank": "", "text": "abc", "unknown": "cccccccc-0000-4000-8000-000000000001", "empty": UP_EMPTY, "bad": UP_BAD, "other-ws": UP_OTHER,
         "ready": UP_READY, "name": UP_NAME, "upper": UP_OK.upper(), "hex": UP_OK.replace("-", ""), "braces": "{" + UP_OK + "}", "urn": "urn:uuid:" + UP_OK,

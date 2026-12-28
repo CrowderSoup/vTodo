@@ -232,6 +232,7 @@ def main():
             for _rl, role in ROLES:
                 c.pair_post("/settings/fields/", role, "/settings/fields/", {"name": "Effort", "kind": "select", "options": "Low, High"}, label=f"/settings/fields/ [{role or 'signed out'}]")
             c.pair_post("/settings/fields/", "owner", "/settings/fields/", {"name": "Effort", "kind": "select", "options": "Low, High", "ask_reason": "1"}, hx=True, label="/settings/fields/ [owner] create")
+            c.pair_post("/settings/fields/", "owner", "/settings/fields/", {"name": "Multi & part + é", "kind": "select", "options": "Low, High", "__multipart__": "1"}, hx=True, label="/settings/fields/ [owner] create multipart")
             # duplicate, blank, long, bad kind, no option
             c.pair_post("/settings/fields/", "owner", "/settings/fields/", {"name": "effort", "kind": "text"}, label="/settings/fields/ [owner] duplicate")
             c.pair_post("/settings/fields/", "owner", "/settings/fields/", {"name": "  ", "kind": "text"}, label="/settings/fields/ [owner] blank")

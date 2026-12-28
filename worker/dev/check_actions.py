@@ -352,7 +352,7 @@ def compare_tables(django_dump, worker_dump, schema, move_export, json_cols_set)
         if a == b:
             continue
         if len(a) != len(b):
-            probs.append(f"table {tname}: django {len(a)} rows worker {len(b)} rows")
+            probs.append(f"table {tname}: django {len(a)} rows worker {len(b)} rows, only on one side: {[('django', r) for r in a if r not in b][:2] + [('worker', r) for r in b if r not in a][:2]}"[:900])
         else:
             probs.append(f"table {tname}: rows differ")
         n = min(len(a), len(b))
@@ -478,8 +478,11 @@ def build_request(case, role, meta, *, side):
             pairs = list(form)
         if mode == "form":
             pairs.append(("csrfmiddlewaretoken", CSRF_TOKEN))
-        body = urllib.parse.urlencode(pairs, doseq=True)
-        ct = "application/x-www-form-urlencoded"
+        if case.get("multipart"):
+            body, ct = multipart_body(pairs)
+        else:
+            body = urllib.parse.urlencode(pairs, doseq=True)
+            ct = "application/x-www-form-urlencoded"
     for k in ("hx-request", "hx-current-url", "hx-target", "hx-target-", "x-workspace-id"):
         if case.get("hx-request") and k == "hx-request":
             hdr["hx-request"] = "true"
@@ -752,6 +755,13 @@ CASES = [
      "form": [("board_id", "14"), ("due", ["today", "bogus"]), ("field_f10", ["opt-critical", "opt-normal"]), ("q", "")]},
 ]
 
+def multipart_body(pairs):
+    """A form as a script's FormData sends it."""
+    mark = "----vtodo-form-boundary"
+    parts = [f'--{mark}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in pairs]
+    return ("".join(parts) + f"--{mark}--\r\n").encode(), f"multipart/form-data; boundary={mark}"
+
+
 def _c(name, path, role, **kw):
     d = {"name": name, "path": path, "role": role}
     d.update(kw)
@@ -896,6 +906,10 @@ for label, role, path in [
 for role in ("owner", "member", "viewer", "outsider", "agent", None):
     _c(f"task-create-{role}", "/board/tasks/create/", role, form=[("title", "New web task")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
 _c("task-create-done", "/board/tasks/create/", "owner", form=[("title", "Done creation"), ("status", "done")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+for mode in ("no_token", "form", "no_cookie"):
+    _c(f"task-create-multipart-{mode}", "/board/tasks/create/", "owner", csrf=mode, multipart=True, form=[("title", "Multi & part + é 🚀 100%"), ("status", "todo"), ("tags", "a, b=c")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
+_c("bulk-multipart", "/list/bulk/", "owner", multipart=True, form=[("board_id", "14"), ("action", "due"), ("task_ids", "100"), ("task_ids", "109"), ("due", "today")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
+_c("task-create-multipart", "/board/tasks/create/", "owner", multipart=True, form=[("title", "Multi & part + é 🚀 100%"), ("status", "todo"), ("tags", "a, b=c")], hx_request=True, hx_current_url="http://127.0.0.1/board/")
 _c("task-create-backlog", "/board/tasks/create/", "member", form=[("title", "Backlog creation"), ("status", "backlog")], hx_request=True, hx_current_url="http://127.0.0.1/list/")
 _c("task-create-badstatus", "/board/tasks/create/", "owner", form=[("title", "Bad status creation"), ("status", "nope")])
 _c("task-create-blank-title", "/board/tasks/create/", "owner", form=[("title", "   ")])

@@ -232,33 +232,23 @@ const FLOWS = {
     return [page, [a, after]];
   },
   async "comments-file"(side) {
-    // A new upload on the fake vUpload; the comment form finishes it (the start/finish
-    // browser routes belong to the attachments page slice, not this one).
-    const payload = "hello from the browser\n";
-    const res = await fetch(cfg.vuploadBase + "/v1/uploads", {
-      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer dev-vupload-key" },
-      body: JSON.stringify({ owner: "workspace:14", filename: "browser-note.txt", content_type: "text/plain", size: Buffer.byteLength(payload) }),
-    });
-    require(res.ok, `fake vUpload create failed: ${res.status}`);
-    const up = await res.json();
-    const put = await fetch(up.upload_url, { method: "PUT", headers: up.upload_headers, body: payload });
-    require(put.ok, `fake vUpload PUT failed: ${put.status}`);
-    const fid = up.file.id;
-
+    // The page's own way: pick a file; sending the comment asks the start address, sends the file
+    // to the (fake) vUpload, and the comment's own address finishes it.
+    const asked = [];
     const page = await open(side, "owner");
+    page.on("response", (r) => { if (r.request().method() !== "GET") asked.push(`${r.request().method()} ${new URL(r.url()).pathname.replace(/[0-9a-f-]{36}/, "<id>")} ${r.status()}`); });
     await go(page, "/board/");
     await openPanel(page, 111);
-    require((await page.locator(`${panel} input[data-comment-file-input]`).count()) === 1, "comment file input is absent");
-    await page.evaluate((fileId) => {
-      const form = document.getElementById("task-comment-form");
-      form.dataset.fileIds = fileId;
-      const names = form.querySelector("[data-comment-file-names]");
-      if (names) names.textContent = "browser-note.txt";
-    }, fid);
+    const file = (name, text) => ({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
+    const pick = page.locator(`${panel} input[data-comment-file-input]`);
+    require((await pick.count()) === 1, "comment file input is absent");
+    await pick.setInputFiles(file("browser-note.txt", "hello from the browser\n"));
+    await settle(page);
     await setEditor(page, 'textarea[name="body"]', "Comment with a new file");
     const a = await seen(page);
     require(a[1].includes("browser-note.txt"), "comment file was not selected");
     await page.locator(`${panel} #task-comment-form [type="submit"]`).click();
+    await page.waitForFunction(() => document.getElementById("task-comments")?.innerText.includes("browser-note.txt"), null, { timeout: 15000 }).catch(() => {});
     await settle(page);
     const b = await seen(page);
     const ctext = async () => {
@@ -274,7 +264,15 @@ const FLOWS = {
     await settle(page);
     const after = await seen(page);
     require(!(await ctext()).includes("Comment with a new file"), `comment with file was not deleted: ${JSON.stringify(await ctext())}`);
-    return [page, [a, b, after]];
+    // A file on the task itself: start, the upload, and the finish address.
+    await page.locator(`${panel} input[data-attachment-input]`).setInputFiles(file("task-note.txt", "a file on the task\n"));
+    await page.waitForFunction((sel) => document.querySelector(sel)?.innerText.includes("task-note.txt"), panel, { timeout: 15000 });
+    await settle(page);
+    const added = await seen(page);
+    for (const want of ["POST /tasks/111/attachments/start/ 201", "PUT /bucket/<id> 200", "POST /tasks/111/attachments/finish/ 200", "POST /board/tasks/111/comments/ 200"])
+      require(asked.includes(want), `${want} wasn't asked: ${JSON.stringify(asked)}`);
+    require(asked.filter((x) => x.includes("/start/")).length === 2, `two starts: ${JSON.stringify(asked)}`);
+    return [page, [a, b, after, added, asked]];
   },
   async "dependencies"(side) {
     const page = await open(side, "owner");
@@ -560,10 +558,13 @@ async function side(name) {
     const rows = [];
     const errors = [];
     const roles = ["owner", "member", "viewer", "outsider", "agent"];
-    const paths = ["/board/", "/list/", "/my-work/", "/my-work/later/", "/calendar/?year=2026&month=11&everyone=1", "/calendar/undated/?everyone=1"];
+    const paths = ["/board/", "/list/", "/my-work/", "/my-work/later/", "/calendar/?year=2026&month=11&everyone=1", "/calendar/undated/?everyone=1",
+      // Where the seed's device, OAuth app and waitlist markers do belong.
+      "/settings/", "/admin-panel/"];
     browser = await launchBrowser();
     try {
       for (const role of roles) for (const path of paths) {
+        if (path === "/admin-panel/" && role !== "owner") continue; // a 403, checked in check_t22
         try {
           const page = await open(name, role);
           await go(page, path);
@@ -701,7 +702,9 @@ def browser_checks(servers, helper, meta):
             if d["seen"] != w["seen"]:
                 for i, (a, b) in enumerate(zip(d["seen"], w["seen"])):
                     if a != b:
-                        probs.append(f"{name}: step {i} shows differently\n      django={json.dumps(a)[:700]}\n      worker={json.dumps(b)[:700]}")
+                        a, b = json.dumps(a), json.dumps(b)
+                        at = max(0, next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), 0) - 150)
+                        probs.append(f"{name}: step {i} shows differently\n      django={a[at:at + 700]}\n      worker={b[at:at + 700]}")
                         break
             dd = helper.call({"cmd": "dump"})
             wd = ca.dump_worker(servers.worker_port)

@@ -29,6 +29,7 @@ from pair_fixture import (  # noqa: E402
 )
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "vSuite-blood", "common", "dev"))
 from compare import norm_html  # noqa: E402
+import check_actions as ca  # noqa: E402
 
 TOKEN = "A" * 32
 WRONG = "B" * 32
@@ -111,8 +112,11 @@ class Checker:
                 fields["csrfmiddlewaretoken"] = val
         elif csrf == "missing":
             pass
-        body = urllib.parse.urlencode(fields)
-        headers["content-type"] = "application/x-www-form-urlencoded"
+        if fields.pop("__multipart__", None):
+            body, headers["content-type"] = ca.multipart_body(list(fields.items()))
+        else:
+            body = urllib.parse.urlencode(fields)
+            headers["content-type"] = "application/x-www-form-urlencoded"
         port = self.pair.servers.django_port if side == "django" else self.pair.servers.worker_port
         resp = fetch(port, path, cookie=jar.header(), headers=headers, method="POST", body=body)
         if update_jar:
@@ -669,6 +673,7 @@ def main():
                 anon = rkey is None
                 for csrf in ("missing", "wrong", "short", "nocookie"):
                     c.pair_post("/admin-panel/signup-mode/", role, "/admin-panel/signup-mode/", {"signup_mode": "open"}, csrf=csrf, anon=anon)
+                    c.pair_post("/admin-panel/signup-mode/", role, "/admin-panel/signup-mode/", {"signup_mode": "open", "__multipart__": "1"}, csrf=csrf, anon=anon, label=f"/admin-panel/signup-mode/ [{role or 'signed out'}] multipart csrf={csrf}")
                     c.pair_post("/admin-panel/invites/", role, "/admin-panel/invites/", {"email": "x@example.test"}, csrf=csrf, anon=anon)
                 c.pair_post("/admin-panel/signup-mode/", role, "/admin-panel/signup-mode/", {"signup_mode": "open"}, csrf="valid", hx=True, anon=anon)
                 c.pair_post("/admin-panel/invites/", role, "/admin-panel/invites/", {"email": "x@example.test"}, csrf="valid", hx=True, anon=anon)
