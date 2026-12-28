@@ -159,16 +159,37 @@ try {
 	eq((await request(mf, `${NEW}/static/missing.css`)).res.status, 404, "static missing 404");
 	// Compression is checked over the real HTTP front below, like a browser sees it.
 	// Hashed alias produced by tools/static.mjs with Django's manifest naming.
-	const { staticFiles } = await import(path.join(root, "build", "static.mjs"));
+	const video = fs.readFileSync(path.join(root, "static/landing/blocked.mp4"));
+	const { staticFiles, staticData } = await import(path.join(root, "build", "static.mjs"));
+	ok(!!staticData && typeof staticData === "object", "static bytes live in one shared table");
+	ok(!Object.values(staticFiles).some((e) => Object.hasOwn(e, "b")), "static metadata carries no inline bytes");
+	const plainVideo = staticFiles["landing/blocked.mp4"];
+	const hashedVideo = Object.keys(staticFiles).find((k) => staticFiles[k].n === "landing/blocked.mp4" && staticFiles[k].i === 1);
+	ok(!!plainVideo && !!hashedVideo && plainVideo.k === staticFiles[hashedVideo].k, "plain and hashed video share one stored copy");
+	if (staticData && plainVideo) ok(Buffer.from(staticData[plainVideo.k], "base64").equals(video), "stored video bytes are exact");
+	const bundleBytes = fs.statSync(path.join(root, "build", "static.mjs")).size;
+	ok(bundleBytes < 20_000_000, `static bundle holds each file once (${bundleBytes} bytes)`);
 	const hashed = Object.keys(staticFiles).find((k) => staticFiles[k].n === "app.css" && staticFiles[k].i === 1);
 	if (hashed) {
 		const h = await request(mf, `${NEW}/static/${hashed}`);
 		eq(h.res.status, 200, `static hashed ${hashed}`);
 		eq(h.res.headers.get("cache-control"), "max-age=315360000, public, immutable", "static hashed cache");
-		ok(Buffer.from(h.bytes).equals(Buffer.from(staticFiles[hashed].b, "base64")), "static hashed bytes");
+		ok(Buffer.from(h.bytes).equals(Buffer.from(staticData[staticFiles[hashed].k], "base64")), "static hashed bytes");
+	}
+	if (hashedVideo) {
+		const hvHead = await request(mf, `${NEW}/static/${hashedVideo}`, { method: "HEAD" });
+		eq(hvHead.res.status, 200, "hashed video HEAD");
+		eq(hvHead.res.headers.get("content-length"), String(video.length), "hashed video HEAD length");
+		eq(hvHead.res.headers.get("content-type"), "video/mp4", "hashed video type");
+		eq(hvHead.res.headers.get("cache-control"), "max-age=315360000, public, immutable", "hashed video cache");
+		ok(hvHead.bytes.length === 0, "hashed video HEAD has no body");
+		const hvRange = await request(mf, `${NEW}/static/${hashedVideo}`, { headers: { range: "bytes=10-59" } });
+		eq(hvRange.res.status, 206, "hashed video range 206");
+		eq(hvRange.res.headers.get("content-range"), `bytes 10-59/${video.length}`, "hashed video content-range");
+		eq(hvRange.res.headers.get("content-length"), "50", "hashed video range length");
+		ok(Buffer.from(hvRange.bytes).equals(video.subarray(10, 60)), "hashed video range bytes");
 	}
 	eq((await request(mf, `${NEW}/static/not-a-file.js`)).res.status, 404, "static missing html 404");
-	const video = fs.readFileSync(path.join(root, "static/landing/blocked.mp4"));
 	const part = await request(mf, `${NEW}/static/landing/blocked.mp4`, { headers: { range: "bytes=0-99" } });
 	eq(part.res.status, 206, "video range 206");
 	eq(part.res.headers.get("content-range"), `bytes 0-99/${video.length}`, "video content-range");

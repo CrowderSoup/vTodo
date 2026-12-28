@@ -3,7 +3,7 @@
 // class exported from build/worker.js.
 import app from "./build/worker.js";
 import { Data as BaseData } from "./build/worker.js";
-import { staticFiles } from "./build/static.mjs";
+import { staticFiles, staticData } from "./build/static.mjs";
 import { installOutboundFetch } from "./vendor/vsuite/js/fetch.mjs";
 import { openSse } from "./vendor/vsuite/js/sse.mjs";
 import { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_RECEIPT } from "./gate_exempt.mjs";
@@ -80,12 +80,13 @@ const decode = (b64) => {
 	return out;
 };
 const cache = new Map();
-function bytesOf(name, entry) {
-	if (entry.b.length > 1_000_000) {
-		if (!cache.has(name)) cache.set(name, decode(entry.b));
-		return cache.get(name);
+function bytesOf(entry) {
+	const b64 = staticData[entry.k];
+	if (b64.length > 1_000_000) {
+		if (!cache.has(entry.k)) cache.set(entry.k, decode(b64));
+		return cache.get(entry.k);
 	}
-	return decode(entry.b);
+	return decode(b64);
 }
 function secHeaders(headers, url, env, frame = true) {
 	headers.set("x-content-type-options", "nosniff");
@@ -130,7 +131,7 @@ function serveStatic(request, url, env) {
 		return new Response(null, { status: 405, headers });
 	}
 	const entry = staticFiles[name];
-	const all = bytesOf(name, entry);
+	const all = bytesOf(entry);
 	const headers = new Headers({
 		"content-type": entry.t,
 		"cache-control": entry.i ? "max-age=315360000, public, immutable" : "max-age=60, public",

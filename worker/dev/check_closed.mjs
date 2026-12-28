@@ -79,6 +79,8 @@ try {
     ok(r.status === 200 && r.text === "OK", `closed health ${p} = ${r.status} ${r.text.slice(0, 80)}`);
   }
   const closedCheck = async (label) => {
+    const bigStatic = await ctx.call("GET", "static/landing/blocked.mp4", undefined, H);
+    ok(bigStatic.status === 503 && bigStatic.headers.get("retry-after") === "30", `${label} big static: status ${bigStatic.status}`);
     for (const [p, method] of routes) {
       if (p === "/up" || p === "/up/" || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state")) continue;
       const body = method === "GET" ? undefined : bodyFor(p);
