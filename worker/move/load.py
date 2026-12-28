@@ -19,6 +19,8 @@ from pathlib import Path
 
 
 TIMING = []
+# Cloudflare refuses Python's own user agent (403, error 1010).
+USER_AGENT = "vtodo-move/1"
 
 
 def call(base, token, method, path, body=None):
@@ -35,6 +37,7 @@ def call(base, token, method, path, body=None):
 def _call(base, token, method, path, body=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(base.rstrip("/") + "/" + path.lstrip("/"), data=data, method=method)
+    req.add_header("user-agent", USER_AGENT)
     req.add_header("x-loader-token", token)
     if data is not None:
         req.add_header("content-type", "application/json")

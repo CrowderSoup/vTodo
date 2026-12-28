@@ -35,6 +35,8 @@ TMP = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir
 TOKEN = "move-proof-loader-token-0123456789"
 COUNT = 0
 FAILS = []
+# Cloudflare refuses Python's own user agent (403, error 1010).
+USER_AGENT = "vtodo-move/1"
 
 
 def log(msg=""):
@@ -83,7 +85,7 @@ def run(cmd, *, cwd=None, env=None, timeout=600, check=True):
 
 
 def http(method, url, body=None, headers=None, timeout=120):
-    h = dict(headers or {})
+    h = {"user-agent": USER_AGENT, **(headers or {})}
     data = None
     if body is not None:
         data = json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -234,7 +236,7 @@ def run_timing(args):
             base = f"http://127.0.0.1:{worker_port}"
             for _ in range(200):
                 try:
-                    urllib.request.urlopen(base + "/up/", timeout=1).read()
+                    urllib.request.urlopen(urllib.request.Request(base + "/up/", headers={"user-agent": USER_AGENT}), timeout=1).read()
                     break
                 except Exception:
                     time.sleep(0.1)
@@ -408,7 +410,7 @@ print("ok")
         base = f"http://127.0.0.1:{worker_port}"
         for _ in range(200):
             try:
-                urllib.request.urlopen(base + "/up/", timeout=1).read()
+                urllib.request.urlopen(urllib.request.Request(base + "/up/", headers={"user-agent": USER_AGENT}), timeout=1).read()
                 break
             except Exception:
                 time.sleep(0.1)

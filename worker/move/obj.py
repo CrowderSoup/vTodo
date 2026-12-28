@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 
 CALL_TIMES = []
+# Cloudflare refuses Python's own user agent (403, error 1010).
+USER_AGENT = "vtodo-move/1"
 
 
 def timing_mark():
@@ -32,6 +34,7 @@ def call(base: str, token: str, method: str, path: str, body=None, timeout: int 
     started = time.perf_counter()
     data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(base.rstrip("/") + "/" + path.lstrip("/"), data=data, method=method)
+    req.add_header("user-agent", USER_AGENT)
     req.add_header("x-loader-token", token)
     if data is not None:
         req.add_header("content-type", "application/json")
