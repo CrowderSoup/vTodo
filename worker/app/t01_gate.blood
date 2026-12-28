@@ -15,12 +15,87 @@ fn t01_wrapper_arg_field(args: str, key: str) -> str {
     ""
 }
 
+fn t01_gate_sha(data: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(data)))
+}
+
+fn t01_receipt_role(o: artery.Durable, actor: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    if actor <= 0 || ws <= 0 { return "".clone() }
+    let rows = o.sql("SELECT kind, parent_id, is_active FROM users_user WHERE id = ?", [t00_value(actor)])?
+    if rows.len() == 0 || rows[0].int("is_active") == 0 { return "missing".clone() }
+    let kind = rows[0].text("kind")
+    let acc = if kind == "agent" { rows[0].int("parent_id") } else { actor }
+    if kind == "agent" {
+        let prow = o.sql("SELECT is_active FROM users_user WHERE id = ?", [t00_value(acc)])?
+        if prow.len() == 0 || prow[0].int("is_active") == 0 { return "parent_missing".clone() }
+    }
+    let mr = o.sql("SELECT role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [t00_value(ws), t00_value(acc)])?
+    if mr.len() == 0 { return "none".clone() }
+    let role = mr[0].text("role")
+    if kind == "agent" && role == "owner" { "member".clone() } else { role }
+}
+
+fn t01_receipt_args_obj(args_json: str) -> Option<std.json.Value> {
+    let parts = args_json.split("\n")
+    if parts.len() == 0 { return .None }
+    let .Some(.Str { value: raw }) = t00_parse(parts[0].clone()) else { return .None }
+    t00_parse(raw)
+}
+
+fn t01_receipt_rights(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(args) = t01_receipt_args_obj(args_json) else { return "bad".clone() }
+    let ids: Vec<i64> = []
+    for key in ["user_id", "actor_id", "viewer_id", "account_id", "acting_as", "act_as"] {
+        let id = t00_i64_arg(args.clone(), key.clone(), 0)
+        if id > 0 && !ids.contains(id) { ids.push(id) }
+    }
+    let actor = {
+        let a = t00_i64_arg(args.clone(), "actor_id", 0)
+        if a > 0 { a } else {
+            let u = t00_i64_arg(args.clone(), "user_id", 0)
+            if u > 0 { u } else { t00_i64_arg(args.clone(), "viewer_id", 0) }
+        }
+    }
+    let ws_ids: Vec<i64> = []
+    for key in ["workspace_id", "source_workspace_id", "target_workspace_id", "active_workspace_id"] {
+        let ws = t00_i64_arg(args.clone(), key.clone(), 0)
+        if ws > 0 && !ws_ids.contains(ws) { ws_ids.push(ws) }
+    }
+    let parts: Vec<str> = []
+    for id in ids {
+        let rows = o.sql("SELECT is_active, kind, parent_id FROM users_user WHERE id = ?", [t00_value(id)])?
+        if rows.len() == 0 { parts.push("u${id}:missing") } else {
+            let parent = if rows[0].is_null("parent_id") { 0 } else { rows[0].int("parent_id") }
+            let p_active: i64 = 0
+            if parent > 0 {
+                let pr = o.sql("SELECT is_active FROM users_user WHERE id = ?", [t00_value(parent)])?
+                if pr.len() > 0 { p_active = pr[0].int("is_active") }
+            }
+            parts.push("u${id}:${rows[0].int("is_active")}:${rows[0].text("kind")}:${parent}:${p_active}")
+        }
+    }
+    for ws in ws_ids { parts.push("w${ws}:${t01_receipt_role(o, actor, ws)?}") }
+    if ws_ids.len() == 0 && actor > 0 {
+        // No workspace header: operations use the actor's personal workspace.
+        let urow = o.sql("SELECT kind, parent_id FROM users_user WHERE id = ?", [t00_value(actor)])?
+        if urow.len() > 0 {
+            let owner = if urow[0].text("kind") == "agent" { urow[0].int("parent_id") } else { actor }
+            let prow = o.sql("SELECT id FROM workspaces_workspace WHERE kind = 'personal' AND owner_id = ? LIMIT 1", [t00_value(owner)])?
+            if prow.len() > 0 { parts.push("personal:${t01_receipt_role(o, actor, prow[0].int("id"))?}") }
+        }
+    }
+    t01_gate_sha(std.text.join(parts, ","))
+}
+
 /// Runs one guarded object operation, using request_receipts when the write was given a
 /// request id. Errors are answered normally so the receipt records the exact first answer.
 pub fn t01_obj_receipt_dispatch(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage, artery.Sockets, artery.Vars, ExportFiles } fails { artery.BindingError } {
     let rid = t01_wrapper_arg_field(args.clone(), "_request_id")
     if rid.len() == 0 { return t01_gate_dispatch(o, op, args)? }
-    let key = "${op}:${rid}"
+    // Rights withdrawn since the first answer change this key, so the operation runs
+    // again and answers with its normal refusal instead of the stored answer.
+    let rights = t01_receipt_rights(o, args.clone())?
+    let key = "${op}:${rid}:${rights}"
     let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(key.clone())])?
     if prior.len() > 0 { return prior[0].text("answer") }
     let out = t01_gate_dispatch(o, op, args.clone())?

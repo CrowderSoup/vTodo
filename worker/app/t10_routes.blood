@@ -289,8 +289,33 @@ fn t10_merge_body(body: std.json.Value, base: Vec<(str, str)>, map_project: bool
     t00_jobj(pairs)
 }
 
-pub fn t10_receipt_pairs(req: artery.Request) -> Vec<(str, str)> needs { artery.RequestData } {
+fn t10_receipt_sha(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+fn t10_receipt_path(req: artery.Request) -> str {
+    let url = req.url.clone()
+    let from = url.find("://") ?? 0
+    let slash = url.find_from("/", from + 3) ?? url.len()
+    if from > 0 && slash < url.len() { url[slash..url.len()].clone() } else { url.clone() }
+}
+
+/// The Worker's random request id is for retries inside one request. A client's key
+/// only counts with the credential, acting agent, path and body hash it was sent with.
+pub fn t10_receipt_id(req: artery.Request) -> str needs { artery.RequestData } {
     let rid = req.header("x-vtodo-request-id") ?? ""
+    if rid.len() == 0 { return "" }
+    let ck = req.header("x-vtodo-client-key") ?? ""
+    if ck.len() == 0 { return rid.clone() }
+    let auth = req.header("authorization") ?? ""
+    let cookie = req.header("cookie") ?? ""
+    let act = req.header("x-vtodo-act-as") ?? ""
+    let cred = t10_receipt_sha(std.bytes.of_str("${auth}|${cookie}"))
+    let path = t10_receipt_path(req.clone())
+    let body = t10_receipt_sha(req.body.clone())
+    t10_receipt_sha(std.bytes.of_str("${ck}|${cred}|${act}|${path}|${body}"))
+}
+
+pub fn t10_receipt_pairs(req: artery.Request) -> Vec<(str, str)> needs { artery.RequestData } {
+    let rid = t10_receipt_id(req.clone())
     if rid.len() == 0 { return [] }
     let pairs: Vec<(str, str)> = [
         ("_request_id", t00_jstr(rid)), ("_receipt_now", t00_jstr(t04_now_iso(req))),
@@ -305,7 +330,7 @@ pub fn t10_with_receipt(req: artery.Request, pairs: Vec<(str, str)>) -> Vec<(str
 }
 
 pub fn t10_receipt_args(req: artery.Request, args_json: str) -> str needs { artery.RequestData } {
-    let rid = req.header("x-vtodo-request-id") ?? ""
+    let rid = t10_receipt_id(req.clone())
     if rid.len() == 0 { return args_json.clone() }
     let t = args_json.trim()
     if !t.ends_with("}") { return args_json.clone() }
