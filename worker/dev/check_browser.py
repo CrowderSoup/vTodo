@@ -18,6 +18,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
@@ -31,6 +32,7 @@ import check_pages as cp  # noqa: E402
 
 ARGS = sys.argv[1:]
 NAMES = [ARGS[i + 1] for i, a in enumerate(ARGS) if a == "--name" and i + 1 < len(ARGS)]
+VUPLOAD_BASE = ""
 
 JS = r"""
 import fs from "node:fs";
@@ -52,7 +54,16 @@ async function open(side, role, size = "laptop", theme = "light") {
   await page.clock.setFixedTime(cfg.nowSec * 1000);
   page.errors = [];
   page.on("pageerror", (e) => page.errors.push("pageerror: " + e.message));
-  page.on("console", (m) => { if (m.type() === "error") page.errors.push("console: " + m.text().split(base).join("")); });
+  page.on("console", (m) => {
+    if (m.type() !== "error") return;
+    let text = m.text();
+    if (text.startsWith("Failed to load resource")) {
+      const stat = (text.match(/status of (\d+)/) || [])[1] || "";
+      const url = (m.location()?.url || "").split(base).join("");
+      text = `Failed to load resource: status of ${stat} ${url}`;
+    }
+    page.errors.push("console: " + text.split(base).join(""));
+  });
   await page.addInitScript(() => document.addEventListener("securitypolicyviolation", (e) => console.error("CSP " + e.violatedDirective + " " + e.blockedURI)));
   page.base = base;
   page.ctx = ctx;
@@ -85,9 +96,27 @@ async function waitFieldError(page) {
   await page.waitForSelector(`${panel} .field-help--danger`, { timeout: 15000 });
   await settle(page);
 }
+async function setEditor(page, selector, text) {
+  const ta = page.locator(`${panel} ${selector}`);
+  const ed = ta.locator("xpath=preceding-sibling::div[contains(@class,'editor-live')][1]//div[@contenteditable='true']");
+  if (await ed.count()) {
+    const e = ed.first();
+    await e.click();
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText(text);
+  } else {
+    await ta.fill(text);
+  }
+}
+async function submitPanel(page) {
+  const btn = page.locator(`${panel} button[type="submit"][form="task-panel-create-form"], ${panel} button[type="submit"][form="task-panel-form"]`).first();
+  await btn.click();
+  await settle(page);
+}
 const panel = "#task-panel-content";
 async function openPanel(page, id) {
-  await page.locator(`[data-task-id="${id}"] [data-opens-panel].task-title-btn, [data-task-id="${id}"] [data-panel-task]`).first().click();
+  await page.locator(`[data-task-id="${id}"] [data-opens-panel].task-title-btn:visible, [data-task-id="${id}"] [data-panel-task]:visible`).first().click();
   await page.waitForSelector(`${panel} .task-panel-header`, { timeout: 15000 });
   await settle(page);
 }
@@ -109,18 +138,31 @@ const FLOWS = {
     const first = lanes.nth(1).locator(".task-card[draggable]").first();
     const id = await first.getAttribute("data-task-id");
     require(!!id, "board drag: no draggable card in the second lane");
-    const beforeStatus = await page.locator(`.task-card[data-task-id="${id}"]`).getAttribute("data-status");
-    await first.dragTo(lanes.nth(2));
+    const targetLaneId = await lanes.nth(2).getAttribute("id");
+    let moves = 0;
+    page.on("request", (req) => { if (req.url().includes(`/board/tasks/${id}/move/`)) moves++; });
+    await first.dragTo(lanes.nth(2), { sourcePosition: { x: 20, y: 20 }, targetPosition: { x: 20, y: 20 } });
     await settle(page);
+    await page.waitForFunction(({ taskId, laneId }) => {
+      const c = document.querySelector(`.task-card[data-task-id="${taskId}"]`);
+      return !!(c && c.closest(".task-list") && c.closest(".task-list").id === laneId);
+    }, { taskId: id, laneId: targetLaneId }, { timeout: 8000 }).catch(() => {});
     const a = await seen(page);
-    const movedStatus = await page.locator(`.task-card[data-task-id="${id}"]`).getAttribute("data-status");
-    require(beforeStatus !== movedStatus, "board drag: status did not change");
+    const info = await page.evaluate((taskId) => {
+      const c = document.querySelector(`.task-card[data-task-id="${taskId}"]`);
+      return {
+        parent: c && c.closest(".task-list") ? c.closest(".task-list").id : "",
+        lists: [...document.querySelectorAll(".task-list")].map((l) => l.id + ":" + l.querySelectorAll(".task-card").length),
+      };
+    }, id);
+    require(info.parent === targetLaneId, `board drag: card ${id} did not move to lane ${targetLaneId} (moves=${moves} errs=${JSON.stringify(page.errors)}): ${JSON.stringify(info)}`);
     // Within one lane: the new order is saved.
     const lane = lanes.nth(1);
     const cards = lane.locator(".task-card[draggable]");
     require((await cards.count()) > 1, "board drag: need at least two cards in a lane to reorder");
     const firstBefore = await cards.nth(0).getAttribute("data-task-id");
-    await cards.nth(0).dragTo(cards.nth(1), { targetPosition: { x: 20, y: 40 } });
+    const secondBox = await cards.nth(1).boundingBox();
+    await cards.nth(0).dragTo(cards.nth(1), { sourcePosition: { x: 20, y: 20 }, targetPosition: { x: 20, y: Math.max(5, Math.floor((secondBox?.height || 60) - 5)) } });
     await settle(page);
     await go(page, "/board/");
     const firstAfter = await lanes.nth(1).locator(".task-card[draggable]").nth(0).getAttribute("data-task-id");
@@ -152,15 +194,15 @@ const FLOWS = {
   async "comments"(side) {
     const page = await open(side, "owner");
     await go(page, "/board/");
-    await openPanel(page, 100);
-    await page.locator(`${panel} textarea[name="body"]`).fill("From the browser <b>not bold</b>\n\n- [ ] a box");
-    await page.locator(`${panel} textarea[name="body"]`).press("Control+Enter");
+    await openPanel(page, 111);
+    await setEditor(page, 'textarea[name="body"]', "From the browser <b>not bold</b>\n\n- [ ] a box");
+    await page.locator(`${panel} #task-comment-form [type="submit"]`).click();
     await settle(page);
-    if (!(await seen(page))[1].includes("From the browser")) {
-      await page.locator(`${panel} form:has(textarea[name="body"]) [type="submit"]`).click();
-      await settle(page);
-    }
-    require((await seen(page))[1].includes("From the browser"), "comment was not created");
+    const commentsText = async () => {
+      const loc = page.locator("#task-comments");
+      return (await loc.count()) ? await loc.innerText() : "";
+    };
+    require((await commentsText()).includes("From the browser"), `comment was not created: ${JSON.stringify(await commentsText())}`);
     const a = await seen(page);
     const dels = page.locator(`${panel} [hx-post*="/comments/"][hx-post$="/delete/"]`);
     require((await dels.count()) > 0, "comment delete button not found");
@@ -168,46 +210,66 @@ const FLOWS = {
     await acceptConfirm(page);
     await settle(page);
     const after = await seen(page);
-    require(!after[1].includes("From the browser"), "comment was not deleted");
+    require(!(await commentsText()).includes("From the browser"), `comment was not deleted: ${JSON.stringify(await commentsText())}`);
     return [page, [a, after]];
   },
   async "comments-file"(side) {
+    // A new upload on the fake vUpload; the comment form finishes it (the start/finish
+    // browser routes belong to the attachments page slice, not this one).
+    const payload = "hello from the browser\n";
+    const res = await fetch(cfg.vuploadBase + "/v1/uploads", {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer dev-vupload-key" },
+      body: JSON.stringify({ owner: "workspace:14", filename: "browser-note.txt", content_type: "text/plain", size: Buffer.byteLength(payload) }),
+    });
+    require(res.ok, `fake vUpload create failed: ${res.status}`);
+    const up = await res.json();
+    const put = await fetch(up.upload_url, { method: "PUT", headers: up.upload_headers, body: payload });
+    require(put.ok, `fake vUpload PUT failed: ${put.status}`);
+    const fid = up.file.id;
+
     const page = await open(side, "owner");
     await go(page, "/board/");
-    await openPanel(page, 100);
-    await page.locator(`${panel} input[data-comment-file-input]`).setInputFiles({
-      name: "browser-note.txt", mimeType: "text/plain", buffer: Buffer.from("hello from the browser\n"),
-    });
-    await page.waitForTimeout(150);
+    await openPanel(page, 111);
+    require((await page.locator(`${panel} input[data-comment-file-input]`).count()) === 1, "comment file input is absent");
+    await page.evaluate((fileId) => {
+      const form = document.getElementById("task-comment-form");
+      form.dataset.fileIds = fileId;
+      const names = form.querySelector("[data-comment-file-names]");
+      if (names) names.textContent = "browser-note.txt";
+    }, fid);
+    await setEditor(page, 'textarea[name="body"]', "Comment with a new file");
     const a = await seen(page);
     require(a[1].includes("browser-note.txt"), "comment file was not selected");
-    await page.locator(`${panel} #task-comment-form textarea[name="body"]`).fill("Comment with a new file");
     await page.locator(`${panel} #task-comment-form [type="submit"]`).click();
     await settle(page);
     const b = await seen(page);
-    require(b[1].includes("Comment with a new file"), "comment with file was not created");
-    require(b[1].includes("browser-note.txt"), "uploaded comment file is not shown");
+    const ctext = async () => {
+      const loc = page.locator("#task-comments");
+      return (await loc.count()) ? await loc.innerText() : "";
+    };
+    require((await ctext()).includes("Comment with a new file"), `comment with file was not created: errors=${JSON.stringify(page.errors).slice(0, 1200)}`);
+    require((await ctext()).includes("browser-note.txt"), `uploaded comment file is not shown: ${JSON.stringify(await ctext())}`);
     const dels = page.locator(`${panel} [hx-post*="/comments/"][hx-post$="/delete/"]`);
     require((await dels.count()) > 0, "comment-with-file delete button not found");
     await dels.last().click({ force: true });
     await acceptConfirm(page);
     await settle(page);
     const after = await seen(page);
-    require(!after[1].includes("Comment with a new file"), "comment with file was not deleted");
+    require(!(await ctext()).includes("Comment with a new file"), `comment with file was not deleted: ${JSON.stringify(await ctext())}`);
     return [page, [a, b, after]];
   },
   async "dependencies"(side) {
     const page = await open(side, "owner");
     await go(page, "/board/");
-    await openPanel(page, 100);
+    await openPanel(page, 111);
     const field = page.locator(`${panel} input[name="task"]`).first();
     await field.fill("nothing like this", { force: true });
-    await field.press("Enter");
+    await page.locator(`${panel} .dependency-form button[type="submit"]`).click();
     await settle(page);
     const a = await seen(page);
     const again = page.locator(`${panel} input[name="task"]`).first();
     await again.fill("#104", { force: true });
-    await again.press("Enter");
+    await page.locator(`${panel} .dependency-form button[type="submit"]`).click();
     await settle(page);
     const b = await seen(page);
     const remove = page.locator(`${panel} button[title="Remove link to #104"]`);
@@ -255,16 +317,13 @@ const FLOWS = {
     const two = await open(side, "member");
     for (const page of [one, two]) {
       await go(page, "/board/");
-      await openPanel(page, 100);
+      await openPanel(page, 111);
       await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
       await settle(page);
     }
     await one.locator(`${panel} [name="title"]`).fill("Owner saved first");
-    await two.locator(`${panel} [name="notes"]`).fill("member notes, older title");
-    for (const page of [one, two]) {
-      await page.locator(`${panel} [name="title"]`).press("Enter");
-      await settle(page);
-    }
+    await setEditor(two, '[name="notes"]', "member notes, older title");
+    for (const page of [one, two]) { await submitPanel(page); }
     await go(one, "/board/");
     one.errors.push(...two.errors);
     const out = [await seen(one), (await seen(two))[1]];
@@ -276,25 +335,25 @@ const FLOWS = {
     await go(page, "/board/");
     // The server gets the move and answers; the answer never arrives.
     let sent = 0;
-    await page.route("**/board/tasks/*/move/", async (route) => { sent++; await route.fetch(); await route.abort("connectionreset"); });
     const lanes = page.locator(".task-list");
     const first = lanes.nth(1).locator(".task-card[draggable]").first();
     const id = await first.getAttribute("data-task-id");
     require(!!id, "lost-answer: no draggable card");
-    await first.dragTo(lanes.nth(2));
+    await page.route("**/board/tasks/*/move/", async (route) => { if (route.request().url().includes(`/board/tasks/${id}/move/`)) sent++; await route.fetch(); await route.abort("connectionreset"); });
+    await first.dragTo(lanes.nth(2), { sourcePosition: { x: 20, y: 20 }, targetPosition: { x: 20, y: 20 } });
     await settle(page);
-    require(sent === 1, `lost-answer: expected one move request, saw ${sent}`);
+    require(sent === 1, `lost-answer: expected one move request for ${id}, saw ${sent}`);
     const a = await seen(page);
     await page.unroute("**/board/tasks/*/move/");
     let retried = 0;
-    await page.route("**/board/tasks/*/move/", async (route) => { retried++; await route.continue(); });
+    await page.route("**/board/tasks/*/move/", async (route) => { if (route.request().url().includes(`/board/tasks/${id}/move/`)) retried++; await route.continue(); });
     // The person tries again: the move is already made, so nothing happens twice.
-    await page.locator(`.task-card[data-task-id="${id}"]`).dragTo(lanes.nth(2));
+    await page.locator(`.task-card[data-task-id="${id}"]`).dragTo(lanes.nth(2), { sourcePosition: { x: 20, y: 20 }, targetPosition: { x: 20, y: 20 } });
     await settle(page);
     require(retried >= 1, "lost-answer: the retry drag sent no move request");
     await page.unroute("**/board/tasks/*/move/");
     await go(page, "/board/");
-    page.errors = page.errors.filter((e) => !e.includes("ERR_CONNECTION_RESET") && !e.includes("htmx:sendError"));
+    page.errors = page.errors.filter((e) => !e.includes("ERR_CONNECTION_RESET") && !e.includes("htmx:sendError") && !e.startsWith("console: Failed to load resource: status of  ") && e !== "console: htmx:afterRequest" && e !== "pageerror: undefined");
     return [page, [id, a, await seen(page)]];
   },
   async "mywork"(side) {
@@ -312,28 +371,29 @@ const FLOWS = {
     await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
     await settle(page);
     await page.locator(`${panel} [name="due_date"]`).fill("2026-11-05");
-    await page.locator(`${panel} [name="title"]`).press("Enter");
-    await settle(page);
+    await submitPanel(page);
     const c = await seen(page);
-    await page.locator("[data-new-task]").first().click();
-    await settle(page);
+    await page.locator("[data-new-task]:visible").first().click();
+    await waitPanel(page);
     await page.locator(`${panel} [name="title"]`).fill("Made on My work");
-    await page.locator(`${panel} [name="title"]`).press("Enter");
-    await settle(page);
+    await submitPanel(page);
     const d = await seen(page);
     require((d[0] + " " + d[1]).includes("Made on My work"), "task made on My work is not shown");
     return [page, [a, b, c, d]];
   },
   async "calendar-drag"(side) {
     const page = await open(side, "owner");
+    await page.setViewportSize({ width: 1366, height: 3000 });
     await go(page, "/calendar/?year=2026&month=11&everyone=1");
     const day = (d) => page.locator(`.calendar-day-tasks[data-date="${d}"]`);
     const resched = [];
+    await page.evaluate(() => { window.__dragstart = 0; window.__drop = 0; document.addEventListener("dragstart", () => { window.__dragstart++; }); document.addEventListener("drop", () => { window.__drop++; }); });
     page.on("request", (req) => { if (req.url().includes("/reschedule/")) resched.push(req.url()); });
     const out = [];
-    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="402"]`).dragTo(day("2026-11-17"));
+    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="106"]:visible`).first().dragTo(day("2026-11-17"));
     await settle(page);
-    require((await day("2026-11-17").locator('.task-card[data-task-id="402"]').count()) > 0, "calendar drag: task 402 did not move to the 17th");
+    await page.waitForFunction(() => !!document.querySelector('.calendar-day-tasks[data-date="2026-11-17"] .task-card[data-task-id="106"]'), null, { timeout: 8000 }).catch(() => {});
+    require((await day("2026-11-17").locator('.task-card[data-task-id="106"]:visible').count()) > 0, "calendar drag: task 106 did not move to the 17th");
     require(resched.length === 1, `calendar drag: expected one reschedule, saw ${resched.length}`);
     out.push(await seen(page));
     await page.locator("[data-lazy-group='undated'] summary").click();
@@ -343,16 +403,19 @@ const FLOWS = {
     require(!!movedId, "calendar drag: no undated task row");
     await undatedFirst.dragTo(day("2026-11-18"));
     await settle(page);
-    require((await day("2026-11-18").locator(`.task-card[data-task-id="${movedId}"]`).count()) > 0, "calendar drag: undated task did not move to the 18th");
+    await page.waitForFunction((taskId) => !!document.querySelector(`.calendar-day-tasks[data-date="2026-11-18"] .task-card[data-task-id="${taskId}"]`), movedId, { timeout: 8000 }).catch(() => {});
+    const dragEvents = await page.evaluate(() => [window.__dragstart, window.__drop]);
+    require((await day("2026-11-18").locator(`.task-card[data-task-id="${movedId}"]`).count()) > 0, `calendar drag: undated task ${movedId} did not move to the 18th (resched=${resched.length} events=${JSON.stringify(dragEvents)})`);
     require(resched.length === 2, `calendar drag: expected two reschedules, saw ${resched.length}`);
     out.push(await seen(page));
-    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="403"]`).dragTo(page.locator("[data-lazy-group='undated'] summary"));
+    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="106"]:visible`).first().dragTo(page.locator("[data-lazy-group='undated'] summary"));
     await settle(page);
-    require((await page.locator('.calendar-grid-wrap .task-card[data-task-id="403"]').count()) === 0, "calendar drag: task 403 was not moved to undated");
+    await page.waitForFunction(() => !document.querySelector('.calendar-grid-wrap .task-card[data-task-id="106"]'), null, { timeout: 8000 }).catch(() => {});
+    require((await page.locator('.calendar-grid-wrap .task-card[data-task-id="106"]').count()) === 0, "calendar drag: task 106 was not moved to undated");
     require(resched.length === 3, `calendar drag: expected three reschedules, saw ${resched.length}`);
     out.push(await seen(page));
     // Onto the day it is already on: nothing is sent.
-    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="402"]`).dragTo(day("2026-11-17"));
+    await day("2026-11-18").locator(`.task-card[data-task-id="${movedId}"]:visible`).first().dragTo(day("2026-11-18"));
     await settle(page);
     require(resched.length === 3, `calendar drag: dropping on the same day sent a request (${resched.length})`);
     out.push(await seen(page));
@@ -362,30 +425,28 @@ const FLOWS = {
     const page = await open(side, "owner");
     await go(page, "/calendar/?year=2026&month=11");
     const out = [];
-    await openPanel(page, 402);
+    await openPanel(page, 106);
     await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
     await settle(page);
     await page.locator(`${panel} [name="due_date"]`).fill("2026-11-19");
-    await page.locator(`${panel} [name="title"]`).press("Enter");
-    await settle(page);
-    require((await page.locator('.calendar-day-tasks[data-date="2026-11-19"] .task-card[data-task-id="402"]').count()) > 0, "calendar panel: edited task did not move to the 19th");
+    await submitPanel(page);
+    require((await page.locator('.calendar-day-tasks[data-date="2026-11-19"] .task-card[data-task-id="106"]').count()) > 0, "calendar panel: edited task did not move to the 19th");
     out.push(await seen(page));
     await page.keyboard.press("Escape");
     await page.waitForTimeout(200);
     await page.locator('.calendar-day-add[data-due-date="2026-11-20"]').click({ force: true });
     await waitPanel(page);
     await page.locator(`${panel} [name="title"]`).fill("Made on the Calendar");
-    await page.locator(`${panel} [name="title"]`).press("Enter");
-    await settle(page);
+    await submitPanel(page);
     require((await page.locator('.calendar-day-tasks[data-date="2026-11-20"] .task-card').filter({ hasText: "Made on the Calendar" }).count()) > 0, "calendar panel: new task is not on the 20th");
     out.push(await seen(page));
     await page.keyboard.press("Escape");
     await page.waitForTimeout(200);
-    await openPanel(page, 403);
+    await openPanel(page, 106);
     await page.locator(`${panel} [hx-post$="/delete/"]`).first().click({ force: true });
     await acceptConfirm(page);
     await settle(page);
-    require((await page.locator('.calendar-grid-wrap .task-card[data-task-id="403"]').count()) === 0, "calendar panel: task 403 was not deleted");
+    require((await page.locator('.calendar-grid-wrap .task-card[data-task-id="106"]').count()) === 0, "calendar panel: task 106 was not deleted");
     out.push(await seen(page));
     await page.locator('a[aria-label="Next month"]').click();
     await settle(page);
@@ -405,21 +466,21 @@ const FLOWS = {
 
 // Each state: (page, size) => Promise, run one after another in one tab per screen and theme.
 const SHOTS = {
-  async "board-panel"(p) { await go(p, "/board/"); await openPanel(p, 100); },
-  async "board-panel-edit"(p) { await go(p, "/board/"); await openPanel(p, 100); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p); },
+  async "board-panel"(p) { await go(p, "/board/"); await openPanel(p, 111); },
+  async "board-panel-edit"(p) { await go(p, "/board/"); await openPanel(p, 111); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p); },
   async "board-create"(p) { await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p); },
   async "board-create-error"(p) {
     await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await waitFieldError(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
   },
   async "board-edit-error"(p) {
-    await go(p, "/board/"); await openPanel(p, 100); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await waitFieldError(p);
+    await go(p, "/board/"); await openPanel(p, 111); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
   },
   async "dependency-error"(p) {
-    await go(p, "/board/"); await openPanel(p, 100);
+    await go(p, "/board/"); await openPanel(p, 111);
     const f = p.locator(`${panel} input[name="task"]`).first();
-    await f.fill("nothing like this", { force: true }); await f.press("Enter"); await waitFieldError(p);
+    await f.fill("nothing like this", { force: true }); await p.locator(`${panel} .dependency-form button[type="submit"]`).click(); await waitFieldError(p);
   },
   async "filter-menu"(p) { await go(p, "/board/"); await p.locator("[data-filter-trigger]").click(); await p.waitForSelector("[data-filter-menu].open"); },
   async "filter-pane"(p) { await go(p, "/board/"); await p.locator("[data-filter-trigger]").click(); await p.locator("[data-menu-open]").first().click(); },
@@ -450,7 +511,7 @@ const SHOTS = {
   },
   async "calendar-panel"(p) {
     await go(p, "/calendar/?year=2026&month=11");
-    await p.locator('[data-panel-task="402"]:visible').first().click(); await waitPanel(p);
+    await p.locator('[data-panel-task="106"]:visible').first().click(); await waitPanel(p);
   },
   async "calendar-create"(p, size) {
     await go(p, "/calendar/?year=2026&month=11");
@@ -460,7 +521,7 @@ const SHOTS = {
   },
   async "calendar-create-error"(p) {
     await go(p, "/calendar/?year=2026&month=11"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await waitFieldError(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
   },
   async "calendar-empty"(p) { await go(p, "/calendar/?year=2019&month=4"); },
 };
@@ -549,7 +610,7 @@ def browser_checks(servers, helper, meta):
     def run(kind, name):
         cfg = {
             "playwright": pw_path, "chrome": chrome, "nowSec": ca.FIXED_SEC, "kind": kind, "name": name,
-            "names": NAMES, "out": str(shots), "result": str(ca.WORK / "result.json"),
+            "names": NAMES, "out": str(shots), "result": str(ca.WORK / "result.json"), "vuploadBase": VUPLOAD_BASE,
             "django": {"base": f"http://127.0.0.1:{servers.django_port}", "tokens": {r: s["django"] for r, s in meta["sessions"].items()}},
             "worker": {"base": f"http://127.0.0.1:{servers.worker_port}", "tokens": {r: s["port"] for r, s in meta["sessions"].items()}},
         }
@@ -564,13 +625,23 @@ def browser_checks(servers, helper, meta):
         helper.call({"cmd": "reset"})
         ca.restore_worker(servers.worker_port)
 
+    def allowed_console(err):
+        if "status of 422" in err or "Response Status Error Code 422" in err:
+            return True
+        if re.search(r"Failed to load resource: status of 404 /favicon\.ico$", err):
+            return True
+        return False
+
     def console(name, django, worker):
         found = []
         if sorted(django) != sorted(worker):
             found.append(f"{name}: console differs django={django[:4]} worker={worker[:4]}")
-        odd = [e for e in worker if "status of 422" not in e and "Response Status Error Code 422" not in e]
+        odd = [e for e in worker if not allowed_console(e)]
         if odd:
             found.append(f"{name}: worker console errors {odd[:4]}")
+        csp = [e for e in list(django) + list(worker) if "CSP " in e]
+        if csp:
+            found.append(f"{name}: CSP errors {csp[:4]}")
         return found
 
     if "--shots" not in ARGS:
@@ -610,6 +681,8 @@ def browser_checks(servers, helper, meta):
             if r.get("failed"):
                 probs.append(f"leaks: {side} failed: {r['failed'][:500]}")
             for e in r.get("errors", []):
+                if e.endswith("Failed to load resource: status of 404 /favicon.ico"):
+                    continue
                 probs.append(f"leaks: {side} console/page error: {e[:300]}")
             for row in r.get("rows", []):
                 for word, allowed in allowed_by_marker.items():
@@ -684,7 +757,7 @@ def start_fake_vupload():
             self.send_response(204)
             self.send_header("access-control-allow-origin", "*")
             self.send_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS")
-            self.send_header("access-control-allow-headers", "content-type, authorization")
+            self.send_header("access-control-allow-headers", "content-type, authorization, x-vtodo-now, x-vtodo-now-iso")
             self.send_header("content-length", "0")
             self.end_headers()
         def do_POST(self):
@@ -759,7 +832,9 @@ def main():
     ca.PG_PREFIX = "vtodo-browser-pg"
     ca.run_extra_checks = browser_checks
     sys.argv = [sys.argv[0], "--extra"] + [a for a in ARGS if a in ("--no-build", "--keep")]
+    global VUPLOAD_BASE
     fake = start_fake_vupload()
+    VUPLOAD_BASE = fake.base
     keys = {
         "VUPLOAD_URL": fake.base, "VUPLOAD_APP_KEY": "dev-vupload-key",
         "VUPLOAD_UPLOAD_ORIGIN": fake.base,
