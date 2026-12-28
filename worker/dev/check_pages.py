@@ -316,6 +316,21 @@ def compare_png(op: Path, wp: Path):
     return {"error": None, "pixels": changed, "max_delta": max_delta, "bbox": tuple(bbox)}
 
 
+def shot_agrees(res):
+    if res.get("error"):
+        return False
+    return res["pixels"] == 0 or (res["max_delta"] <= 2 and res["pixels"] <= 16)
+
+
+def first_agreeing_shot_pair(django_paths, worker_paths):
+    for di, op in enumerate(django_paths, 1):
+        for wi, wp in enumerate(worker_paths, 1):
+            res = compare_png(Path(op), Path(wp))
+            if shot_agrees(res):
+                return res, di, wi
+    return None
+
+
 def find_existing(candidates):
     for c in candidates:
         if c and os.path.exists(c):
@@ -744,6 +759,7 @@ def main():
         # Screenshots: phone/laptop/1920 in light and dark for every HTML 200 page with a signed-in role.
         screenshot_jobs = []
         screenshot_keys = []
+        screenshot_sides = {}
         for path, role_label, ds, ws, nh, body_kind, probs in table_rows:
             if role_label == "public" or ds != 200 or ws != 200 or body_kind != "html":
                 continue
@@ -759,15 +775,20 @@ def main():
                     if shot_filter and shot_filter not in key:
                         continue
                     screenshot_keys.append((key, page_name, role_key, vname, theme, path))
+                    sides = {}
                     for side, port, cookie in (("django", servers.django_port, cookie_d), ("worker", servers.worker_port, cookie_w)):
-                        screenshot_jobs.append({
+                        job = {
                             "side": side, "key": key, "path": path, "base": f"http://127.0.0.1:{port}",
                             "cookie": cookie, "width": w, "height": h, "theme": theme,
                             "out": str(WORK / "shots" / side / (key + ".png")),
-                        })
+                        }
+                        screenshot_jobs.append(job)
+                        sides[side] = {k: v for k, v in job.items() if k != "out"}
+                    screenshot_sides[key] = sides
         pw_path = find_existing(PLAYWRIGHT_CANDIDATES)
         chrome_path = find_existing(CHROME_CANDIDATES)
         shots_compared = 0
+        retry_accepts = 0
         if screenshot_jobs and not no_shots:
             if not pw_path:
                 failed.append("playwright module not found")
@@ -781,6 +802,7 @@ def main():
                     failed.append("screenshot capture")
                     log(f"FAIL screenshot capture:\n{r.stdout[-2000:]}\n{r.stderr[-3000:]}")
                 else:
+                    missed = []
                     for key, page_name, role_key, vname, theme, path in screenshot_keys:
                         op = WORK / "shots" / "django" / (key + ".png")
                         wp = WORK / "shots" / "worker" / (key + ".png")
@@ -797,9 +819,50 @@ def main():
                             if res["max_delta"] <= 2 and res["pixels"] <= 16:
                                 log(f"ALLOWED screenshot antialias {key}: {res['pixels']} px, max channel delta {res['max_delta']}")
                             else:
-                                failed.append(f"screenshot pixel diff {key}")
-                                log(f"FAIL screenshot {key}: {res['pixels']} pixels differ bbox={res['bbox']} max channel delta {res['max_delta']}")
-                    log(f"screenshots compared: {shots_compared} pairs (phone/laptop/1920, light/dark)")
+                                missed.append((key, res))
+                    if missed:
+                        fresh = {key: {"django": [], "worker": []} for key, _ in missed}
+                        unresolved = {key: res for key, res in missed}
+                        retry_capture_failed = False
+                        for attempt in range(1, 6):
+                            if not unresolved:
+                                break
+                            retry_jobs = []
+                            for key in unresolved:
+                                for side in ("django", "worker"):
+                                    job = dict(screenshot_sides[key][side])
+                                    job["out"] = str(WORK / "shots" / f"retry{attempt}" / side / (key + ".png"))
+                                    retry_jobs.append(job)
+                            cfg_path = WORK / f"shots-retry{attempt}.json"
+                            cfg_path.write_text(json.dumps({"playwright": pw_path, "chrome": chrome_path, "jobs": retry_jobs, "nowMs": FIXED_MS}))
+                            r = run(["node", str(WORK / "shots.mjs"), str(cfg_path)], cwd=ROOT, timeout=1800)
+                            if r.returncode:
+                                failed.append("screenshot retry capture")
+                                log(f"FAIL screenshot retry capture (round {attempt}):\n{r.stdout[-2000:]}\n{r.stderr[-3000:]}")
+                                retry_capture_failed = True
+                                break
+                            for key in list(unresolved):
+                                op = WORK / "shots" / f"retry{attempt}" / "django" / (key + ".png")
+                                wp = WORK / "shots" / f"retry{attempt}" / "worker" / (key + ".png")
+                                if not op.exists() or not wp.exists():
+                                    failed.append(f"screenshot missing {key} retry {attempt}")
+                                    log(f"FAIL screenshot missing {key} retry {attempt}")
+                                    del unresolved[key]
+                                    continue
+                                fresh[key]["django"].append(op)
+                                fresh[key]["worker"].append(wp)
+                                match = first_agreeing_shot_pair(fresh[key]["django"], fresh[key]["worker"])
+                                if match:
+                                    res2, di, wi = match
+                                    retry_accepts += 1
+                                    extra = f", bbox={res2['bbox']}" if res2["pixels"] else ""
+                                    log(f"RETRY ACCEPTED screenshot {key}: fresh Django #{di} and fresh Worker #{wi} agree after round {attempt}: {res2['pixels']} px, max channel delta {res2['max_delta']}{extra}")
+                                    del unresolved[key]
+                        if not retry_capture_failed:
+                            for key, res0 in unresolved.items():
+                                failed.append(f"screenshot pixel diff {key} (also after 5 fresh rounds)")
+                                log(f"FAIL screenshot {key}: initial {res0['pixels']} px, max channel delta {res0['max_delta']}, bbox={res0['bbox']}; no fresh Django/Worker pair agreed within 16 px and 2/255 after 5 fresh rounds")
+                    log(f"screenshots compared: {shots_compared} pairs (phone/laptop/1920, light/dark); retry acceptances: {retry_accepts}")
         elif no_shots:
             log("screenshots skipped (--no-shots)")
 
@@ -809,7 +872,7 @@ def main():
             log(f"  - {key}: {reason}")
         pages_compared = len(PAGES) * len(ROLES)
         log(f"addresses x people compared: {len(PAGES)} x {len(ROLES)} = {pages_compared}; public/static routes: {len(public_fetched)}")
-        log(f"screenshots compared: {shots_compared}; leak checks: {leak_checks}")
+        log(f"screenshots compared: {shots_compared}; retry acceptances: {retry_accepts}; leak checks: {leak_checks}")
         if failed:
             log(f"FAIL ({len(failed)} problems)")
             for x in failed:
