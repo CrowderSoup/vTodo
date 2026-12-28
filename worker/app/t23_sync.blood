@@ -116,6 +116,18 @@ fn t23_snapshot_from_meta(meta_raw: str) -> str {
     ])
 }
 
+fn t23_meta_core(v: std.json.Value) -> str {
+    let due_time = match t00_val_at(v.clone(), "due_time") { .Some(.Str { value }) => value, _ => "" }
+    let dur = t23_json_int(v, "duration_minutes")
+    t00_jobj([
+        ("title", t00_jstr(t23_json_str_or_empty(v.clone(), "title"))),
+        ("notes", t00_jstr(t23_json_str_or_empty(v.clone(), "notes"))),
+        ("due_date", t00_jstr(t23_json_str_or_empty(v, "due_date"))),
+        ("due_time", if due_time.len() > 0 { t00_jstr(due_time) } else { t00_jnull() }),
+        ("duration_minutes", if dur < 0 { t00_jnull() } else { t00_jnum(dur) }),
+    ])
+}
+
 fn t23_sync_fail(cid: i64, err: str, auth_fail: bool, now: str) -> T23SyncCounts needs { Data } fails { artery.BindingError } {
     let obj = Data.named("vTodo")
     let args = t00_jobj([("id", t00_jnum(cid)), ("error", t00_jstr(t23_cut(err.clone(), 500))), ("now", t00_jstr(now))])
@@ -171,14 +183,25 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
         }
         let .Some(task_v) = found else { continue }
         if !seen.contains(tid) { seen.push(tid) }
-        let (payload, new_snap) = t23_gcal_payload_snapshot(task_v, raw_tz.clone())?
+        let (payload, new_snap) = t23_gcal_payload_snapshot(task_v.clone(), raw_tz.clone())?
         if t23_snapshot_from_meta(meta.clone()) != new_snap {
-            let path = "/calendars/${cal_enc}/events/${artery.url_encode(ext)}"
-            let r = t23_google_cal(mut_refresh.clone(), "PUT", path, .Some(payload))?
-            if !r.ok { return t23_sync_fail(cid, r.err, r.auth_fail, now_iso.clone())? }
+            // Old Django metadata lacks timezone/snapshot_version. Its event payload can be
+            // reconstructed: Django always localized due_time as UTC. All-day events and UTC
+            // owners therefore already match; only non-UTC timed events need one PUT (same id).
+            let meta_v = t00_parse(meta.clone()) ?? std.json.Value.Null
+            let legacy = t23_json_str_or_empty(meta_v.clone(), "timezone").len() == 0 && t23_json_int(meta_v.clone(), "snapshot_version") < 0
+            let new_v = t00_parse(new_snap.clone()) ?? std.json.Value.Null
+            let core_same = legacy && t23_meta_core(meta_v) == t23_meta_core(new_v)
+            let all_day = t23_json_str_or_empty(task_v, "due_time").len() == 0
+            let skip_put = core_same && (all_day || t23_zone_or_utc(raw_tz.clone()) == "UTC")
+            if !skip_put {
+                let path = "/calendars/${cal_enc}/events/${artery.url_encode(ext)}"
+                let r = t23_google_cal(mut_refresh.clone(), "PUT", path, .Some(payload))?
+                if !r.ok { return t23_sync_fail(cid, r.err, r.auth_fail, now_iso.clone())? }
+                counts.updated += 1
+            }
             let ua = t00_jobj([("id", t00_jnum(lid)), ("metadata", t00_jstr(new_snap)), ("now", t00_jstr(now_iso.clone()))])
             let _ = Data.t23_gcal_link_update(obj, ua)?
-            counts.updated += 1
         }
     }
     for task in tasks {

@@ -286,14 +286,35 @@ try {
   resetCalls();
   r = await sched({ action: "google", nowMs: NOW * 1000 + 360000 });
   ok(callsTo("/events").length === 0, "new timezone snapshot stable");
-  // old Django metadata without zone/version updates once
+  // old Django metadata without zone/version: UTC owner does not resend the event
   await sqlStatements(["UPDATE integrations_externallink SET metadata='{\"title\":\"Renew passport NOW\",\"notes\":\"notes\",\"due_date\":\"2026-07-04\",\"due_time\":\"09:00:00\",\"duration_minutes\":45}' WHERE task_id=100"]);
   resetCalls();
   r = await sched({ action: "google", nowMs: NOW * 1000 + 420000 });
-  ok(callsTo("/events").length === 1, "old metadata snapshot shifts/updates once", r.text);
+  ok(callsTo("/events").length === 0, "old UTC metadata does not resend linked event", r.text);
+  links = await dump("integrations_externallink");
+  const upgraded = JSON.parse(links.find((l) => l[6] === 100)[5]);
+  ok(upgraded.timezone === "UTC" && upgraded.snapshot_version === 2, "old UTC metadata upgraded without PUT", upgraded);
+  resetCalls();
+  r = await sched({ action: "google", nowMs: NOW * 1000 + 450000 });
+  ok(callsTo("/events").length === 0, "upgraded metadata stable", r.text);
+  // non-UTC old metadata: all-day not resent, timed updated once by PUT on same event id (no POST/duplicate)
+  await sqlStatements([
+    "UPDATE users_user SET timezone='America/Denver' WHERE id=1",
+    "UPDATE integrations_externallink SET metadata='{\"title\":\"Renew passport NOW\",\"notes\":\"notes\",\"due_date\":\"2026-07-04\",\"due_time\":\"09:00:00\",\"duration_minutes\":45}' WHERE task_id=100",
+    "UPDATE integrations_externallink SET metadata='{\"title\":\"All day task\",\"notes\":\"\",\"due_date\":\"2026-08-01\",\"due_time\":null,\"duration_minutes\":null}' WHERE task_id=101",
+    "UPDATE integrations_externallink SET metadata='{\"title\":\"Winter DST\",\"notes\":\"\",\"due_date\":\"2027-01-15\",\"due_time\":\"09:00:00\",\"duration_minutes\":null,\"timezone\":\"America/Denver\",\"snapshot_version\":2}' WHERE task_id=102",
+  ]);
+  const eventCountBeforeLegacy = state.events.size;
+  const timedExternal = [...state.events.entries()].find(([, e]) => e.summary === "Renew passport NOW")?.[0];
   resetCalls();
   r = await sched({ action: "google", nowMs: NOW * 1000 + 480000 });
-  ok(callsTo("/events").length === 0, "upgraded metadata stable");
+  const legacyPuts = callsTo("/events/").filter((c) => c.method === "PUT");
+  const legacyPosts = callsTo("/events").filter((c) => c.method === "POST");
+  ok(legacyPuts.length === 1 && legacyPosts.length === 0 && legacyPuts[0].url.endsWith("/" + timedExternal), "old non-UTC metadata updates one timed event by PUT, never creates duplicates", state.calls.map((c) => c.method + " " + c.url));
+  ok(state.events.size === eventCountBeforeLegacy && state.events.has(timedExternal), "event count and id unchanged after old metadata sync");
+  resetCalls();
+  r = await sched({ action: "google", nowMs: NOW * 1000 + 500000 });
+  ok(callsTo("/events").length === 0, "old metadata upgraded stable", r.text);
   // archive task retires event + link
   await sqlStatements(["UPDATE tasks_task SET is_archived=1 WHERE id=102"]);
   const winterEvt = [...links].find((l) => l[6] === 102);
