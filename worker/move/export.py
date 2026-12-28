@@ -287,6 +287,59 @@ def topo_groups(names, edges):
     return out
 
 
+def snapshot_connection(connection):
+    """Read all old-database tables on an existing connection (also inside its transaction).
+
+    Returns normalized row lists in the same shape verify needs, without writing files or
+    calling any subprocess. Port-only tables are skipped.
+    """
+    from django.apps import apps
+    json_cols = set()
+    temp_cols = set(EXTRA_DATETIME)
+    for model in apps.get_models(include_auto_created=True):
+        table = model._meta.db_table
+        for field in model._meta.local_fields:
+            col = field.column
+            cls = field.__class__.__name__
+            if cls == "JSONField":
+                json_cols.add((table, col))
+            if cls in ("DateTimeField", "DateField", "TimeField"):
+                temp_cols.add((table, col))
+    target, order = target_schema()
+    new_tables = {"auth_account_links", "request_receipts"}
+    out = []
+    with connection.cursor() as cursor:
+        source_tables = set(connection.introspection.table_names(cursor))
+        missing = sorted(set(target) - source_tables - new_tables)
+        if missing:
+            raise RuntimeError(f"source DB lacks tables: {', '.join(missing)}")
+        extra_tables = sorted(source_tables - set(target))
+        if extra_tables:
+            raise RuntimeError(f"source DB has unexpected tables: {', '.join(extra_tables)}")
+        for group in order:
+            for tname in group:
+                if tname in new_tables:
+                    continue
+                info = target[tname]
+                cols = info["columns"]
+                pk = info["pk"]
+                src_cols = [d.name for d in connection.introspection.get_table_description(cursor, tname)]
+                if set(src_cols) != set(cols):
+                    raise RuntimeError(f"column mismatch for {tname}: source={src_cols} target={cols}")
+                sel = ", ".join(f'"{c}"' for c in cols)
+                cursor.execute(f'SELECT {sel} FROM "{tname}" ORDER BY "{pk}"')
+                rows = []
+                while True:
+                    batch = cursor.fetchmany(500)
+                    if not batch:
+                        break
+                    for raw in batch:
+                        rows.append([normalize(tname, cols[i], raw[i], json_cols, temp_cols) for i in range(len(cols))])
+                seq = table_sequence(connection, cursor, tname, pk, cols, info.get("auto", False))
+                out.append({"name": tname, "pk": pk, "columns": cols, "rows": rows, "sequence": seq})
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)

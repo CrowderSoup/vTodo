@@ -23,6 +23,12 @@ import obj  # noqa: E402
 NEW_TABLES = {"auth_account_links", "request_receipts"}
 
 
+class BackVerifyFailed(Exception):
+    def __init__(self, result):
+        self.result = result
+        super().__init__(f"back verification failed: {result['problem_count']} problem(s)")
+
+
 def pk_text(v):
     if v is None:
         return ""
@@ -167,52 +173,57 @@ def main():
         return 0
 
     quote = connection.ops.quote_name
-    with transaction.atomic():
-        with connection.cursor() as cur:
-            for t in reversed(flat):
-                pk = target[t]["pk"]
-                for key in deletes[t]:
-                    cur.execute(f'DELETE FROM {quote(t)} WHERE {quote(pk)} = %s', [key])
-            for t in flat:
-                pk = target[t]["pk"]
-                cols = target[t]["columns"]
-                placeholders = []
-                for c in cols:
-                    ph, _ = cast_sql(t, c, None)
-                    placeholders.append(ph)
-                updates_sql = ", ".join(f'{quote(c)} = EXCLUDED.{quote(c)}' for c in cols if c != pk)
-                action = f'DO UPDATE SET {updates_sql}' if updates_sql else "DO NOTHING"
-                sql = f'INSERT INTO {quote(t)} ({", ".join(quote(c) for c in cols)}) VALUES ({", ".join(placeholders)}) ON CONFLICT ({quote(pk)}) {action}'
-                for row in inserts[t] + updates[t]:
-                    params = []
-                    for i, c in enumerate(cols):
-                        _, val = cast_sql(t, c, row[i])
-                        params.append(val)
-                    cur.execute(sql, params)
-            for t in old_tables:
-                if not target[t].get("auto"):
-                    continue
-                cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", [t])
-                row = cur.fetchone()
-                if not row or not row[0]:
-                    continue
-                seq_name = row[0]
-                val = obj_seqs.get(t, 0)
-                if val >= 1:
-                    cur.execute("SELECT setval(%s::regclass, %s, true)", [seq_name, val])
-                else:
-                    cur.execute("SELECT setval(%s::regclass, 1, false)", [seq_name])
+    verified = None
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                for t in reversed(flat):
+                    pk = target[t]["pk"]
+                    for key in deletes[t]:
+                        cur.execute(f'DELETE FROM {quote(t)} WHERE {quote(pk)} = %s', [key])
+                for t in flat:
+                    pk = target[t]["pk"]
+                    cols = target[t]["columns"]
+                    placeholders = []
+                    for c in cols:
+                        ph, _ = cast_sql(t, c, None)
+                        placeholders.append(ph)
+                    updates_sql = ", ".join(f'{quote(c)} = EXCLUDED.{quote(c)}' for c in cols if c != pk)
+                    action = f'DO UPDATE SET {updates_sql}' if updates_sql else "DO NOTHING"
+                    sql = f'INSERT INTO {quote(t)} ({", ".join(quote(c) for c in cols)}) VALUES ({", ".join(placeholders)}) ON CONFLICT ({quote(pk)}) {action}'
+                    for row in inserts[t] + updates[t]:
+                        params = []
+                        for i, c in enumerate(cols):
+                            _, val = cast_sql(t, c, row[i])
+                            params.append(val)
+                        cur.execute(sql, params)
+                for t in old_tables:
+                    if not target[t].get("auto"):
+                        continue
+                    cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", [t])
+                    row = cur.fetchone()
+                    if not row or not row[0]:
+                        continue
+                    seq_name = row[0]
+                    val = obj_seqs.get(t, 0)
+                    if val >= 1:
+                        cur.execute("SELECT setval(%s::regclass, %s, true)", [seq_name, val])
+                    else:
+                        cur.execute("SELECT setval(%s::regclass, 1, false)", [seq_name])
 
-    if not args.no_verify:
-        import verify
-        res = verify.run_verify(args.url, token, old_only=True, allow_new_sessions=True, quiet=True)
-        if not res["ok"]:
-            for p in res["problems"]:
-                print("back verify: " + p, file=sys.stderr)
-            raise SystemExit(f"back verification failed: {res['problem_count']} problem(s)")
-        plan["verified_rows"] = res["rows"]
-        plan["verified_tables"] = res["tables"]
-        plan["verified_sequences"] = res["sequences"]
+            if not args.no_verify:
+                import verify
+                verified = verify.run_verify(args.url, token, old_only=True, allow_new_sessions=True, quiet=True, connection=connection)
+                if not verified["ok"]:
+                    for p in verified["problems"]:
+                        print("back verify: " + p, file=sys.stderr)
+                    raise BackVerifyFailed(verified)
+    except BackVerifyFailed as e:
+        raise SystemExit(str(e))
+    if verified is not None:
+        plan["verified_rows"] = verified["rows"]
+        plan["verified_tables"] = verified["tables"]
+        plan["verified_sequences"] = verified["sequences"]
     plan["dry_run"] = False
     print(json.dumps(plan, separators=(",", ":")))
     return 0

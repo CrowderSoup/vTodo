@@ -481,7 +481,11 @@ print("ok")
 
         # ---- Mutate whole state through the new app (create/update/comment/project/delete) ----
         shared = {"x-workspace-id": "14", "authorization": "Token " + api_token}
-        created = http("POST", base + "/api/v1/tasks/", body={"title": "Made in new app", "notes": "proof", "due_date": "2026-12-31", "due_time": "09:30", "tags": ["new"]}, headers=shared)
+        created = http("POST", base + "/api/v1/tasks/", body={
+            "title": "Made in new app", "notes": "proof", "due_date": "2026-12-31", "due_time": "09:30", "tags": ["new"],
+            "custom_fields": {"Waiting on": 2, "Notes": "proof field", "Priority": "Normal", "Score": 2.5, "Flag": True, "When": "2026-10-01"},
+            "field_reasons": {"Waiting on": "need member"},
+        }, headers=shared)
         ok("create task in new app", created[0] == 201 and created[1].get("id", 0) > 0, created[:3])
         new_id = created[1]["id"]
         patched = http("PATCH", base + f"/api/v1/tasks/{new_id}/", body={"title": "Changed in new app", "status": "in_progress"}, headers=shared)
@@ -520,6 +524,18 @@ print("ok")
         r = py_script(MOVE / "close.py", ["--url", base, "--token", TOKEN])
         ok("closed again before going back", json.loads(r.stdout).get("closed") is True, r.stdout)
 
+        # Typed comparison: same instant/JSON value written differently is equal; real changes differ.
+        cmp_code = (
+            "import sys; sys.path.insert(0, " + repr(str(MOVE)) + "); import verify\n"
+            "print('TS1', verify.cmp_cell('2026-01-01T00:00:00.001Z') == verify.cmp_cell('2026-01-01T00:00:00.001000Z'))\n"
+            "print('TS2', verify.cmp_cell('2026-01-01T00:00:00Z') == verify.cmp_cell('2026-01-01T00:00:00.000000Z'))\n"
+            "print('TS3', verify.cmp_cell('2026-01-01T00:00:00.001Z') != verify.cmp_cell('2026-01-01T00:00:00.002Z'))\n"
+            "print('JSON', verify.cmp_cell('{\"b\":2,\"a\":1}') == verify.cmp_cell('{\"a\": 1, \"b\": 2}'))\n"
+            "print('JSONDIFF', verify.cmp_cell('{\"a\":1}') != verify.cmp_cell('{\"a\":2}'))\n"
+        )
+        rc = run([str(PY), "-c", cmp_code], cwd=str(REPO), env=env)
+        ok("typed compare accepts timestamp and JSON spelling differences only", all(x in rc.stdout for x in ("TS1 True", "TS2 True", "TS3 True", "JSON True", "JSONDIFF True")), rc.stdout + rc.stderr)
+
         # ---- Way back: dry run checks, then apply and verify old server whole state ----
         old_task_100 = dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())")
         ok("old server still has seeded task before back", old_task_100.strip().splitlines()[-1] == "True", old_task_100)
@@ -527,6 +543,31 @@ print("ok")
         dry = json.loads(r.stdout)
         ok("back dry run finds changes without writing", dry["dry_run"] is True and dry["rows_insert"] + dry["rows_update"] + dry["rows_delete"] > 0 and dry["skipped_new_tables"], dry)
         ok("back dry run left old DB untouched", dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())").strip().splitlines()[-1] == "True")
+        # A real mismatch found during verification rolls the whole back transaction back.
+        dj(env, f"""
+from django.db import connection
+with connection.cursor() as c:
+    c.execute("CREATE OR REPLACE FUNCTION vtodo_proof_back_fail() RETURNS trigger AS $$ BEGIN IF NEW.id = {new_id} THEN NEW.title := 'changed by trigger'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql")
+    c.execute("DROP TRIGGER IF EXISTS vtodo_proof_back_fail ON tasks_task")
+    c.execute("CREATE TRIGGER vtodo_proof_back_fail BEFORE INSERT OR UPDATE ON tasks_task FOR EACH ROW EXECUTE FUNCTION vtodo_proof_back_fail()")
+""")
+        rf = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False)
+        ok("back verification failure exits nonzero", rf.returncode != 0 and "back verification failed" in (rf.stderr + rf.stdout), (rf.returncode, rf.stderr[-300:]))
+        unchanged = dj(env, f"""
+from apps.tasks.models import Task, TaskComment, Project
+print('NEW', Task.objects.filter(pk={new_id}).exists())
+print('OLD100', Task.objects.filter(pk=100).exists())
+print('COMMENT', TaskComment.objects.filter(task_id={new_id}).exists())
+print('PROJECT', Project.objects.filter(name='Proof Project').exists())
+""")
+        for line in unchanged.splitlines(): log("  " + line)
+        ok("failed back verification rolled back every write", "NEW False" in unchanged and "OLD100 True" in unchanged and "COMMENT False" in unchanged and "PROJECT False" in unchanged, unchanged)
+        dj(env, """
+from django.db import connection
+with connection.cursor() as c:
+    c.execute("DROP TRIGGER IF EXISTS vtodo_proof_back_fail ON tasks_task")
+    c.execute("DROP FUNCTION IF EXISTS vtodo_proof_back_fail()")
+""")
         t0 = time.time()
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"])
         back_res = json.loads(r.stdout)

@@ -8,8 +8,10 @@ Exit 0 only when every check ran and matched.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -67,11 +69,53 @@ def fresh_export(out_dir: Path, env=None):
     return json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
+_ISO_TS = re.compile(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$")
+
+
+def _moment(v):
+    if not isinstance(v, str):
+        return None
+    m = _ISO_TS.match(v.strip())
+    if not m:
+        return None
+    date, clock, frac, off = m.groups()
+    micro = (frac or "").ljust(6, "0")[:6]
+    zone = off or "Z"
+    if zone == "Z":
+        zone = "+00:00"
+    try:
+        t = dt.datetime.fromisoformat(f"{date}T{clock}.{micro}{zone}")
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.timezone.utc)
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _json_value(v):
+    if not isinstance(v, str):
+        return None
+    t = v.strip()
+    if not t or t[0] not in "[{":
+        return None
+    try:
+        return ("j", json.dumps(json.loads(t), sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+    except Exception:
+        return None
+
+
 def cmp_cell(v):
-    # Postgres/psycopg emits zero microseconds as .000000Z; the Worker API writes Z.
-    if isinstance(v, str) and v.endswith(".000000Z"):
-        return v[:-8] + "Z"
-    return v
+    # Postgres/psycopg emits timestamps with six fractional digits; the Worker API may write
+    # no fraction or a shorter one. Compare moments, not spelling. JSON columns store the same
+    # value with different key order after Postgres jsonb; compare parsed values.
+    if isinstance(v, str):
+        ts = _moment(v)
+        if ts is not None:
+            return ("ts", ts)
+        j = _json_value(v)
+        if j is not None:
+            return j
+    return ("v", v)
 
 
 def sequence_floor(seq):
@@ -81,9 +125,9 @@ def sequence_floor(seq):
     return lv if seq.get("is_called") else lv - 1
 
 
-def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=False, env=None, snapshot_dir=None, quiet=False):
-    owned = snapshot_dir is None
-    tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)) if owned else Path(snapshot_dir)
+def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=False, env=None, snapshot_dir=None, quiet=False, connection=None):
+    owned = snapshot_dir is None and connection is None
+    tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)) if owned else (Path(snapshot_dir) if snapshot_dir is not None else None)
     if owned:
         os.chmod(tmp, 0o700)
     old_handlers = {}
@@ -102,13 +146,23 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
     tables_checked = 0
     mark = obj.timing_mark()
     try:
-        manifest = fresh_export(tmp, env=env)
+        if connection is not None:
+            import export as exp
+            source_tables = exp.snapshot_connection(connection)
+        else:
+            manifest = fresh_export(tmp, env=env)
+            source_tables = [
+                {"name": t["name"], "pk": t["pk"], "columns": t["columns"],
+                 "rows": read_rows(tmp / "tables" / f"{t['name']}.jsonl", t["count"]),
+                 "sequence": t.get("sequence")}
+                for t in manifest["tables"]
+            ]
         obj_seqs = obj.sequences(base, token)
-        for t in manifest["tables"]:
+        for t in source_tables:
             name = t["name"]
             if old_only and name in NEW_TABLES:
                 continue
-            fresh = read_rows(tmp / "tables" / f"{name}.jsonl", t["count"])
+            fresh = t["rows"]
             cols, rows = obj.dump_table(base, token, name)
             if cols != t["columns"]:
                 problems.append(f"{name}: columns differ: object={cols} old={t['columns']}")
@@ -154,7 +208,7 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
             if len(problems) > 100:
                 break
         # Every serial sequence value from the old database must be seeded exactly.
-        for t in manifest["tables"]:
+        for t in source_tables:
             name = t["name"]
             if old_only and name in NEW_TABLES:
                 continue
@@ -180,7 +234,7 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
             "problem_count": len(problems),
             "tables": tables_checked,
             "rows": total_rows,
-            "sequences": sum(1 for t in manifest["tables"] if t.get("sequence") and not (old_only and t["name"] in NEW_TABLES)),
+            "sequences": sum(1 for t in source_tables if t.get("sequence") and not (old_only and t["name"] in NEW_TABLES)),
             **obj.timing_since(mark),
         }
     finally:
