@@ -3352,6 +3352,16 @@ async function runAccounts() {
 	const rawSessCsrf = (u) => ({ kind: "rawcookie", django: `csrftoken=comparecsrftoken0123456789abcdef; sessionid=${seed.users[u].session.django}`, port: `__Host-csrftoken=comparecsrftoken0123456789abcdef; __Host-sessionid=${seed.users[u].session.port}` });
 	await compare(g, "task create session cookie csrf cookie no token", { method: "POST", path: "/api/v1/tasks/", auth: rawSessCsrf("member"), headers: csrfHeaders, body: { title: "csrf should refuse" } });
 	await compare(g, "signout POST session no csrf", { method: "POST", path: "/api/v1/auth/sign-out/", auth: rawSess("owner"), headers: csrfHeaders });
+	const refuse = async (label, headers) => expectStatus(g, label, await compare(g, label, { method: "POST", path: "/api/v1/tasks/", auth: rawSessCsrf("member"), headers, body: { title: "csrf should refuse" } }), 403);
+	await refuse("session wrong csrf token", { ...csrfHeaders, "x-csrftoken": "wrongwrongwrongwrongwrongwrong12" });
+	await refuse("session short csrf token", { ...csrfHeaders, "x-csrftoken": "short" });
+	await refuse("session foreign origin", { ...csrfHeaders, origin: "https://evil.example", "x-csrftoken": "comparecsrftoken0123456789abcdef" });
+	await refuse("session no origin no referer", { "x-workspace-id": "14", "x-csrftoken": "comparecsrftoken0123456789abcdef" });
+	for (const [method, path] of [["PATCH", "/api/v1/tasks/100/"], ["PUT", "/api/v1/tasks/100/"], ["POST", "/api/v1/tasks/100/comments/"], ["POST", "/api/v1/tasks/reorder/"]]) {
+		const label = `session no csrf ${method} ${path}`;
+		expectStatus(g, label, await compare(g, label, { method, path, auth: rawSess("owner"), headers: csrfHeaders, body: { title: "x", body: "x", order: [100] } }), 403);
+	}
+	expectStatus(g, "session with csrf writes", await compare(g, "session with csrf writes", { method: "POST", path: "/api/v1/tasks/", auth: rawSessCsrf("member"), headers: { ...csrfHeaders, "x-csrftoken": "comparecsrftoken0123456789abcdef" }, body: { title: "csrf accepted" } }), 201);
 	await compare(g, "signout POST oauth", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner", "oauth") });
 	await compare(g, "me before device signout", { path: "/api/v1/me/", auth: makeAuth("owner-agent", "device") });
 	await compare(g, "signout POST device token", { method: "POST", path: "/api/v1/auth/sign-out/", auth: makeAuth("owner-agent", "device") });
