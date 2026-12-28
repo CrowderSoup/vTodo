@@ -1006,6 +1006,7 @@ def main():
         servers.start_worker()
         step(os.path.join(ROOT, "move", "load.py"), "--url", f"http://127.0.0.1:{servers.worker_port}", "--dump", str(dump),
              "--token", LOADER["x-loader-token"], "--run", f"projects-{os.getpid()}", "--batch", "40")
+        ca.open_worker(servers.worker_port)
         stmts = ["INSERT OR REPLACE INTO django_session (session_key, session_data, expire_date) VALUES ('%s', '%s', '%s')"
                  % (s["key"], s["data"].replace("'", "''"), s["expires"]) for s in meta["worker_sessions"]]
         r = ca.fetch_raw(servers.worker_port, "POST", "/_load/test/migration",

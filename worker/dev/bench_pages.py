@@ -82,6 +82,8 @@ def main():
         servers.start_django(); servers.start_worker()
         rr = cp.run([cp.VENV_PY, str(Path(cp.ROOT)/"move"/"load.py"), "--url", f"http://127.0.0.1:{servers.worker_port}", "--dump", str(dump), "--token", "test-loader-secret", "--run", f"bench-{os.getpid()}", "--batch", "200"], cwd=cp.APP, env=db_env)
         if rr.returncode: raise RuntimeError(rr.stdout + rr.stderr)
+        import check_actions as ca
+        ca.open_worker(servers.worker_port)
         stmts = []
         for ws in meta["worker_sessions"]:
             data = ws["data"].replace("'", "''")

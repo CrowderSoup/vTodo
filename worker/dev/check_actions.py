@@ -1294,6 +1294,13 @@ def run_ui_checks(servers, meta):
     return probs
 
 
+def open_worker(port):
+    """Until it is opened, the app answers 503 to everything."""
+    r = fetch_raw(port, "POST", "/_load/open", {"x-loader-token": "test-loader-secret", "content-type": "application/json"}, body="{}")
+    if r["status"] != 200:
+        raise RuntimeError(f"open failed {r['status']}: {r['body'][:400]!r}")
+
+
 def main():
     cp.wait_memory(3.0)
     args = sys.argv[1:]
@@ -1395,6 +1402,7 @@ def main():
         if r.returncode:
             raise RuntimeError(f"load failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
         log(r.stdout.strip())
+        open_worker(servers.worker_port)
         stmts = []
         for ws in meta["worker_sessions"]:
             data = ws["data"].replace("'", "''")
