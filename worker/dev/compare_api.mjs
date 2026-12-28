@@ -998,7 +998,7 @@ function mapJsonTimesToLocal(j, zone) {
 }
 function normIcsNow(text) {
 	if (typeof text !== "string") return text;
-	return text.replace(/(DTSTAMP|COMPLETED):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z/g, (m, name, y, mo, d, h, mi, s) => {
+	return text.replace(/(DTSTAMP|COMPLETED|CREATED):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z/g, (m, name, y, mo, d, h, mi, s) => {
 		const sec = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s) / 1000;
 		if (sec >= activeNow - 300 && sec <= activeNow + 90000) return `${name}:<now>Z`;
 		return m;
