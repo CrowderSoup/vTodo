@@ -36,6 +36,9 @@ try {
     "INSERT OR REPLACE INTO auth_account_links (id,issuer,sub,user_id,created_at) VALUES (1,'https://id.crowder.cloud','sub-1',1,'2026-01-01T00:00:00Z')",
     "INSERT OR REPLACE INTO request_receipts (id,answer,created_at) VALUES ('r1','42','2026-01-01T00:00:00Z')",
     "INSERT OR REPLACE INTO attachments_pendingdeletion (id,kind,target,attempts,last_error,created_at) VALUES (1,'file','00000000-0000-0000-0000-000000000001',0,'','2026-01-01T00:00:00Z')",
+    "INSERT OR REPLACE INTO waitlist_waitlistentry (id,email,joined_at) VALUES (1,'a@example.test','2026-01-01T00:00:00Z')",
+    "INSERT OR REPLACE INTO waitlist_waitlistentry (id,email,joined_at) VALUES (5,'gone@example.test','2026-01-01T00:00:00Z')",
+    "DELETE FROM waitlist_waitlistentry WHERE id=5",
   ];
   let r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: 99500, name: "export_seed", statements: stmts }]) }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && r.json.ok === true, "seed export data", r.text);
@@ -73,6 +76,9 @@ try {
   ok(latest.run === detail.run && latest.manifest === `exports/${detail.run}/manifest.json` && latest.manifest_sha256 === detail.manifest_sha256, "latest pointer matches export", latest);
   const manifest = JSON.parse(files[`exports/${detail.run}/manifest.json`].toString("utf8"));
   ok(manifest.version === 2 && manifest.rows === detail.rows && manifest.tables.length === 45, "manifest v2 with 45 tables", { v: manifest.version, rows: manifest.rows, n: manifest.tables.length });
+  ok(Array.isArray(manifest.sequences) && manifest.sequences.length === 42, "manifest carries all 42 id-table sequences", manifest.sequences?.length);
+  const waitSeq = manifest.sequences.find((x) => x.name === "waitlist_waitlistentry");
+  ok(waitSeq && waitSeq.last_value === "5" && waitSeq.is_called === true, "manifest keeps a sequence ahead of MAX(id)", waitSeq);
   const taskTable = manifest.tables.find((t) => t.table === "tasks_task");
   ok(taskTable && taskTable.rows === 12 && taskTable.pieces.length >= 2, "large table split into bounded pieces", taskTable);
   for (const t of manifest.tables) {
@@ -109,9 +115,13 @@ try {
     ok(a.request_receipts.length > 0 && b.request_receipts.length === 0, "kept answers aren't in the export", b.request_receipts);
     a.request_receipts = [];
     ok(JSON.stringify(a) === JSON.stringify(b), "restored table rows match source export", { source: a.tasks_task?.length, restored: b.tasks_task?.length });
+    const seqA = await ctx.call("GET", "_load/sequences", undefined, { "x-loader-token": "test-loader-secret" });
+    const seqB = await ctx2.call("GET", "_load/sequences", undefined, { "x-loader-token": "test-loader-secret" });
+    ok(JSON.stringify(seqA.json?.sequences) === JSON.stringify(seqB.json?.sequences), "restored sqlite_sequence values match source", { a: seqA.json?.sequences, b: seqB.json?.sequences });
+    ok(seqB.json?.sequences?.some((s) => s.name === "waitlist_waitlistentry" && s.seq === "5"), "restored sequence stays ahead of MAX(id)", seqB.json?.sequences?.find((s) => s.name === "waitlist_waitlistentry"));
     // restore after the app has been opened is refused without touching the live rows
     const made = await ctx2.call("POST", "api/v1/tasks/", { title: "After open" }, { authorization: "Token tok1", "x-workspace-id": "14", "x-vtodo-now": String(NOW) });
-    ok(made.status === 201, "new task after open", made.text);
+    ok(made.status === 201 && made.json?.id === 112, "new task after open continues above the restored sequence", made.text);
     const afterOpen = await ctx2.call("POST", "_load/dump", { table: "tasks_task", after: "", limit: 100 }, { "x-loader-token": "test-loader-secret" });
     ok(afterOpen.json.rows.length === 13, "13 tasks after the post-open write", afterOpen.json.rows.length);
     rr = await ctx2.call("POST", "_load/restore", { run: detail.run }, { "x-loader-token": "test-loader-secret", "x-vtodo-now": String(NOW) });

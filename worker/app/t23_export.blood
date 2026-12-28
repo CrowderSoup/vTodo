@@ -145,6 +145,21 @@ fn t23_export_digest_step(prev: Vec<u8>, line: str) -> Vec<u8> {
 
 fn t23_export_sha_hex(bytes: [u8]) -> str { std.enc.hex_str(t23_export_sha_vec(bytes)) }
 
+fn t23_export_sequences_json(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence", [])?
+    let parts: Vec<str> = []
+    for table in t01_id_tables() {
+        let mut_seq = "0".clone()
+        for r in rows.clone() {
+            if r.text("name") == table { mut_seq = r.text("seq") }
+        }
+        parts.push(t00_jobj([
+            ("name", t00_jstr(table)), ("last_value", t00_jstr(mut_seq)), ("is_called", t00_jbool(true)),
+        ]))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
 fn t23_export_drop_snaps(o: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap_%'", [])?
     for r in rows { let _ = o.exec("DROP TABLE IF EXISTS \"${r.text("name")}\"", [])? }
@@ -242,7 +257,8 @@ fn t23_export_do(o: artery.Durable, run: str, created: str, tables: Vec<str>, st
         let _ = o.exec("DROP TABLE IF EXISTS \"${snap}\"", [])?
     }
     let tables_json = t23_export_join(manifest_parts.clone(), ",")
-    let manifest = "{\"version\":2,\"run\":${t00_jstr(run.clone())},\"created_at\":${t00_jstr(created.clone())},\"tables\":[${tables_json}],\"rows\":${total_rows}}"
+    let sequences_json = t23_export_sequences_json(o)?
+    let manifest = "{\"version\":2,\"run\":${t00_jstr(run.clone())},\"created_at\":${t00_jstr(created.clone())},\"tables\":[${tables_json}],\"rows\":${total_rows},\"sequences\":${sequences_json}}"
     let mbytes = std.bytes.of_str(manifest.clone())
     let msha = t23_export_sha_hex(mbytes.clone())
     let mkey = "${prefix}manifest.json"
@@ -471,10 +487,33 @@ pub fn t23_export_restore(o: artery.Durable, args_json: str) -> str needs { arte
         }
         mut_tables += 1
     }
-    let manifest_rows = t00_i64_arg(manifest, "rows", -1)
+    let manifest_rows = t00_i64_arg(manifest.clone(), "rows", -1)
     if manifest_rows >= 0 && mut_rows != manifest_rows {
         let _ = o.exec("PRAGMA foreign_keys = ON", [])?
         return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest total rows mismatch")), ("status", t00_jnum(422))])
+    }
+    let seq_items = t00_list_items(t00_at(manifest, "sequences"))
+    let _ = o.exec("DELETE FROM sqlite_sequence", [])?
+    for table in t01_id_tables() {
+        let mut_found: bool = false
+        let mut_floor: i64 = 0
+        for sv in seq_items.clone() {
+            if t00_str_arg(sv.clone(), "name", "") == table {
+                mut_found = true
+                let lv_txt = t00_str_arg(sv.clone(), "last_value", "0")
+                let lv: i64 = try { std.num.parse_i64(lv_txt.clone())? } catch { _ => -1 }
+                let called = t00_value_bool(t00_at(sv, "is_called")) ?? false
+                mut_floor = if called { lv } else { lv - 1 }
+                break
+            }
+        }
+        if !mut_found || mut_floor < 0 {
+            let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+            return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest sequence missing or invalid ${table}")), ("status", t00_jnum(422))])
+        }
+        if mut_floor > 0 {
+            let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES ('${table}', ${mut_floor})", [])?
+        }
     }
     let _ = o.exec("PRAGMA foreign_keys = ON", [])?
     o.put("load:finished", "1".clone())?
