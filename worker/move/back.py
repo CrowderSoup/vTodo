@@ -94,6 +94,7 @@ def main():
     django.setup()
     from django.db import connection, transaction
     import export as exp
+    import verify
     target, groups = exp.target_schema()
     old_tables = [t for t in target if t not in NEW_TABLES]
     flat = [t for g in groups for t in g if t in old_tables]
@@ -170,6 +171,7 @@ def main():
     old_keys = {}
     old_hashes = {}
     old_row_nums = {}
+    old_values = {}
     old_changed = []
     base_tables = baseline["tables"]
     for t in old_tables:
@@ -183,10 +185,12 @@ def main():
         rows = old_rows.get(t, [])
         omap = {}
         onums = {}
+        ovals = {}
         for row_no, r in enumerate(rows, 1):
             k = pk_text(r[pi])
             omap[k] = exp.row_hash(r)
             onums[k] = row_no
+            ovals[k] = r
         bnums = {k: i + 1 for i, k in enumerate(sorted(bmap))}
         for k in sorted(set(bmap) | set(omap)):
             if omap.get(k) != bmap.get(k):
@@ -194,11 +198,14 @@ def main():
         old_keys[t] = set(omap)
         old_hashes[t] = omap
         old_row_nums[t] = onums
+        old_values[t] = ovals
     if old_changed:
         for t, row_no in old_changed:
             print(f"CONFLICT {t} row {row_no}", file=sys.stderr)
         print("back refused: the old database changed since the move snapshot or last way back; nothing written", file=sys.stderr)
         raise SystemExit(2)
+    def same_row(a, b):
+        return len(a) == len(b) and all(verify.cmp_cell(x) == verify.cmp_cell(y) for x, y in zip(a, b))
     deletes = {}
     inserts = {}
     updates = {}
@@ -209,7 +216,10 @@ def main():
         new_keys = {pk_text(r[pi]) for r in obj_rows[t]}
         deletes[t] = sorted(old_keys[t] - new_keys)
         inserts[t] = [r for r in obj_rows[t] if pk_text(r[pi]) not in old_keys[t]]
-        updates[t] = [r for r in obj_rows[t] if pk_text(r[pi]) in old_keys[t]]
+        updates[t] = [r for r in obj_rows[t]
+                      if pk_text(r[pi]) in old_keys[t]
+                      and obj_hashes[t][pk_text(r[pi])] != old_hashes[t][pk_text(r[pi])]
+                      and not same_row(r, old_values[t][pk_text(r[pi])])]
     plan = {
         "step": "back",
         "dry_run": not args.apply,

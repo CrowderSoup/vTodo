@@ -592,6 +592,8 @@ for key, val in state.items():
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN], env_override=back_env)
         dry = json.loads(r.stdout)
         ok("back dry run finds changes without writing", dry["dry_run"] is True and dry["rows_insert"] + dry["rows_update"] + dry["rows_delete"] > 0 and dry["skipped_new_tables"], dry)
+        ok("back dry run counts only real updates and reports deletions",
+           dry["rows_update"] == 4 and dry["rows_delete"] == 5 and dry["rows_update"] + dry["rows_insert"] + dry["rows_delete"] < manifest["total_rows"], dry)
         ok("back dry run left old DB untouched", dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())").strip().splitlines()[-1] == "True")
         # A real mismatch found during verification rolls the whole back transaction back.
         dj(env, f"""
@@ -630,6 +632,7 @@ from django.contrib.sessions.models import Session
 from django.test import Client
 print('T100', Task.objects.filter(pk=100).exists())
 print('NEW', Task.objects.filter(pk={new_id}, title='Changed in new app', notes='proof').exists())
+print('CHANGED_OLD', Task.objects.filter(pk=101, title='Changed old task in new app').exists())
 print('COMMENT', TaskComment.objects.filter(task_id={new_id}, body='new comment from port').exists())
 print('PROJECT', Project.objects.filter(name='Proof Project').exists())
 print('RECEIPT', WaitlistEntry.objects.filter(email='receipt-proof@example.test').count())
@@ -644,6 +647,7 @@ print('OAUTH_ME', r2.status_code, r2.json().get('id') if r2.status_code == 200 e
             log("  " + line)
         ok("deleted task is gone from old DB", "T100 False" in check, check)
         ok("new/changed task arrived in old DB", "NEW True" in check, check)
+        ok("existing task changed in the new app was updated in old DB", "CHANGED_OLD True" in check, check)
         ok("new comment arrived in old DB", "COMMENT True" in check, check)
         ok("new project arrived in old DB", "PROJECT True" in check, check)
         ok("receipt-created waitlist row arrived in old DB once", "RECEIPT 1" in check, check)
@@ -669,6 +673,8 @@ print('SEQ', last_value, is_called)
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], env_override=back_env)
         back2 = json.loads(r.stdout)
         ok("going back twice with old app untouched succeeds", back2.get("dry_run") is False and back2.get("verified_rows") == back_res.get("verified_rows"), (r.returncode, back2))
+        ok("second way back counts no inserts, updates or deletions",
+           back2.get("rows_insert") == 0 and back2.get("rows_update") == 0 and back2.get("rows_delete") == 0, back2)
         # An old-side change since the last way back stops the next one before writing.
         dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=101).update(title='SECRET-OLD-SINCE-LAST')")
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False, env_override=back_env)
