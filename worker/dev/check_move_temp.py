@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MOVE = HERE.parent / "move"
 PY = sys.executable
-WORK = Path(tempfile.mkdtemp(prefix="vtodo-move-temp-check-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None))
+WORK = Path(tempfile.mkdtemp(prefix="vtodo-move-temp-check-", dir=os.environ.get("VTODO_TMP") or ("/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)))
 checks = 0
 fails = []
 def ok(cond, msg):

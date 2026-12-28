@@ -24,13 +24,13 @@ const freePort = () => new Promise((resolve) => {
   s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const work = fs.mkdtempSync("/tmp/opencode/vtodo-export-now-");
+const work = fs.mkdtempSync(`${process.env.VTODO_TMP || "/tmp/opencode"}/vtodo-export-now-`);
 const tokenFile = path.join(work, "token");
 fs.writeFileSync(tokenFile, "loadtok\n");
 
 async function start(extra = {}) {
   const port = await freePort();
-  const state = fs.mkdtempSync("/tmp/opencode/vtodo-export-now-state-");
+  const state = fs.mkdtempSync(`${process.env.VTODO_TMP || "/tmp/opencode"}/vtodo-export-now-state-`);
   const env = {
     EXPORTS: { type: "r2", name: "vtodo-test-files", dev: { experimentalS3Credentials: { accessKeyId: "test-access", secretAccessKey: "test-secret" } } },
     TEST_MODE: { type: "text", value: "1" },

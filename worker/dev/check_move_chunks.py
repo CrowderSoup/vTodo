@@ -28,7 +28,7 @@ MOVE = WORKER / "move"
 PY = ROOT / ".venv" / "bin" / "python"
 if not PY.exists():
     PY = Path(sys.executable)
-TMP = Path("/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir())
+TMP = Path(os.environ.get("VTODO_TMP") or ("/tmp/opencode" if os.path.isdir("/tmp/opencode") else tempfile.gettempdir()))
 TOKEN = "chunks-loader-token-0123456789"
 LIMIT = 5 * 1024 * 1024
 

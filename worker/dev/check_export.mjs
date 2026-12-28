@@ -23,7 +23,7 @@ const ctx = await start({
   autoOpen: true,
   env: { TEST_MODE: "1", R2_FAULT_PUT: "", R2_FAULT_GET: "" },
 });
-const tmp = fs.mkdtempSync("/tmp/opencode/vtodo-export-");
+const tmp = fs.mkdtempSync(`${process.env.VTODO_TMP || "/tmp/opencode"}/vtodo-export-`);
 try {
   // Seed a few rows; 12 x 100 KB notes make tasks_task span more than one bounded piece.
   const stmts = [

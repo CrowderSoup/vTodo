@@ -52,7 +52,7 @@ def ok(cond, msg):
         fails.append(msg)
         print("FAIL", msg)
 
-tmp = Path(tempfile.mkdtemp(prefix="vtodo-move-agent-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None))
+tmp = Path(tempfile.mkdtemp(prefix="vtodo-move-agent-", dir=os.environ.get("VTODO_TMP") or ("/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)))
 try:
     (tmp / "manifest.json").write_text(json.dumps({"sha256": "h", "tables": [], "order": [], "total_rows": 0}))
 

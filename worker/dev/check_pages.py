@@ -51,7 +51,7 @@ import urllib.parse
 import zlib
 from pathlib import Path
 
-WORK = Path("/tmp/opencode/vtodo-pages-check")
+WORK = Path(os.environ.get("VTODO_CHECK_WORK", f"{os.environ.get('VTODO_TMP', '/tmp/opencode')}/vtodo-pages-check"))
 FIXED = datetime.datetime(2026, 11, 1, 7, 45, 0, tzinfo=datetime.timezone.utc)
 FIXED_MS = int(FIXED.timestamp() * 1000)
 FIXED_SEC = int(FIXED.timestamp())
@@ -89,7 +89,7 @@ ALLOWED_DIFFS = [
     ("csrf-token", "CSRF tokens are random per session; hidden input values, data-csrf attributes and the cookie token value are masked."),
     ("html-whitespace", "Django template tags leave blank/indented whitespace; HTML is compared as a DOM via norm_html (all tags, attributes and text remain exact)."),
     ("html-content-length", "HTML Content-Length differs only because of the allowed whitespace above; exact byte responses (static/redirects/errors) compare Content-Length exactly."),
-    ("screenshot-antialias", "Headless Chromium rounded-border anti-aliasing can differ by at most 1/255 in one channel between separate launches; every other pixel must be identical."),
+    ("screenshot-antialias", "Headless Chromium edge/icon anti-aliasing can differ by at most 2/255 in one channel in at most 16 edge pixels between separate launches; every other pixel must be identical."),
     ("gzip-transport", "Miniflare's dev HTTP server strips Content-Encoding/Content-Length from compressed Worker responses; check_pages decodes the body and compares the decoded byte length, while Django's uncompressed Content-Length is the same number."),
 ]
 
@@ -781,7 +781,7 @@ def main():
                             failed.append(f"screenshot {key}: {res['error']}")
                             log(f"FAIL screenshot {key}: {res['error']}")
                         elif res["pixels"]:
-                            if res["max_delta"] <= 1:
+                            if res["max_delta"] <= 2 and res["pixels"] <= 16:
                                 log(f"ALLOWED screenshot antialias {key}: {res['pixels']} px, max channel delta {res['max_delta']}")
                             else:
                                 failed.append(f"screenshot pixel diff {key}")

@@ -41,6 +41,39 @@ pub fn t19_json_put(text: str, key: str, value_json: str) -> str {
     }
 }
 
+/// Set one board's filter config in the session's board_filter map, keeping every other
+/// board and every unknown key. Returns the session text unchanged when nothing differs.
+pub fn t19_session_board_config(session_text: str, board_id: i64, config_json: str) -> str {
+    let .Some(doc) = t00_parse(session_text.clone()) else { return session_text.clone() }
+    let is_obj = match doc.clone() { .Object { .. } => true, _ => false }
+    if !is_obj { return session_text.clone() }
+    let old_all = match t00_val_at(doc.clone(), "board_filter") {
+        .Some(v) => t02_json_encode_value(v, false),
+        .None => "".clone(),
+    }
+    let old_cfg = match t00_val_at(doc.clone(), "board_filter") {
+        .Some(bf) => match t00_val_at(bf, "${board_id}") {
+            .Some(cfg) => t02_json_encode_value(cfg, false),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    if old_cfg == config_json { return session_text.clone() }
+    if old_cfg.len() > 0 && config_json.len() > 0 {
+        let .Some(oa) = t00_parse(old_cfg.clone()) else { return session_text.clone() }
+        let .Some(ob) = t00_parse(config_json.clone()) else { return session_text.clone() }
+        if t19_json_same(oa, ob) { return session_text.clone() }
+    }
+    let new_all = if old_all.len() > 0 { t19_json_put(old_all.clone(), "${board_id}", config_json) } else { t19_json_put("{}".clone(), "${board_id}", config_json) }
+    t19_json_put(session_text, "board_filter", new_all)
+}
+
+/// Django TaskFilter.save_board_filter: compare the whole normalized filter config and write
+/// nothing when it is identical.
+pub fn t19_session_save_filter(session_text: str, board_id: i64, config_json: str) -> str {
+    t19_session_board_config(session_text, board_id, config_json)
+}
+
 fn t19_json_get_str(text: str, key: str) -> str {
     let .Some(doc) = t00_parse(text.clone()) else { return "" }
     t00_str_arg(doc, key, "")
@@ -99,6 +132,17 @@ fn t19_sort_spaces(items: Vec<T19Space>) -> Vec<T19Space> {
     out
 }
 
+/// Postgres/glibc en_US collation used by Django's Lower("name") ordering ignores ASCII
+/// punctuation and spaces at the primary level ("<Renamed>" sorts as "renamed").
+fn t19_project_primary(s: str) -> str {
+    let out = ""
+    for c in t00_fold(s).chars() {
+        let punct = c < 48 || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 191 && c >= 123) || c == 0xa0 || (c >= 0x2000 && c <= 0x206f) || (c >= 0x3000 && c <= 0x303f)
+        if !punct { out.push_scalar(c) }
+    }
+    out
+}
+
 fn t19_sort_projects(items: Vec<T19Proj>) -> Vec<T19Proj> {
     let out: Vec<T19Proj> = []
     for item in items {
@@ -106,8 +150,11 @@ fn t19_sort_projects(items: Vec<T19Proj>) -> Vec<T19Proj> {
         let inserted = false
         for j in 0..out.len() {
             if !inserted {
-                let c = t19_cmp_str(t00_fold(item.name.clone()), t00_fold(out[j].name.clone()))
-                if c < 0 || (c == 0 && item.id < out[j].id) {
+                let a = t19_project_primary(item.name.clone())
+                let b = t19_project_primary(out[j].name.clone())
+                let c = t19_cmp_str(a, b)
+                let c2 = if c == 0 { t19_cmp_str(t00_fold(item.name.clone()), t00_fold(out[j].name.clone())) } else { c }
+                if c2 < 0 || (c2 == 0 && item.id < out[j].id) {
                     next.push(item.clone())
                     next.push(out[j].clone())
                     inserted = true
@@ -136,7 +183,157 @@ fn t19_cmp_str(a: str, b: str) -> i64 { t19_cmp_utf8(a, b) }
 
 fn t19_role_can_write(role: str) -> bool { role == "owner" || role == "member" }
 
+fn t19_task_from_row(r: artery.Row) -> T19Task {
+    let due_date: str = if r.is_null("due_date") { "".clone() } else { r.text("due_date") }
+    let due_time: str = if r.is_null("due_time") { "".clone() } else { r.text("due_time") }
+    let completed_at: str = if r.is_null("completed_at") { "".clone() } else { r.text("completed_at") }
+    let rec: i64 = if r.is_null("recurrence_days") { 0 } else { r.int("recurrence_days") }
+    let fv = r.text("field_values")
+    let fr = r.text("field_reasons")
+    T19Task {
+        id: r.int("id"), title: r.text("title"), notes: r.text("notes"), status: r.text("status"),
+        order: r.int("ord"), due_date: due_date, due_time: due_time,
+        tags: t19_parse_tags(r.text("tags")),
+        created_at: r.text("created_at"), updated_at: r.text("updated_at"),
+        completed: completed_at.len() > 0, completed_at: completed_at,
+        previous_status: r.text("previous_status"), recurrence_days: rec,
+        recurrence_from: r.text("recurrence_from"),
+        project_id: if r.is_null("project_id") { 0 } else { r.int("project_id") },
+        assignee_id: if r.is_null("assignee_id") { 0 } else { r.int("assignee_id") },
+        field_values: if fv.len() > 0 { fv } else { "{}".clone() },
+        field_reasons: if fr.len() > 0 { fr } else { "{}".clone() },
+        blocker_count: r.int("blocker_count"), attach_count: r.int("attach_count"),
+    }
+}
+
+/// Task JSON sent to the Worker. Notes are left out of every Board/List payload
+/// (they are never rendered there and can be very large); the object applies q
+/// against notes itself before returning rows.
+fn t19_task_struct_json(t: T19Task) -> str {
+    let tags: Vec<str> = []
+    for tag in t.tags.clone() { tags.push(t00_jstr(tag)) }
+    let tag_array = "[${std.text.join(tags, ",")}]"
+    t00_jobj([
+        ("id", t00_jnum(t.id)), ("title", t00_jstr(t.title.clone())),
+        ("notes", t00_jstr("")), ("status", t00_jstr(t.status.clone())),
+        ("order", t00_jnum(t.order)),
+        ("due_date", if t.due_date.len() > 0 { t00_jstr(t.due_date.clone()) } else { t00_jnull() }),
+        ("due_time", if t.due_time.len() > 0 { t00_jstr(t.due_time.clone()) } else { t00_jnull() }),
+        ("tags", t00_jstr(tag_array)),
+        ("created_at", t00_jstr(t.created_at.clone())),
+        ("updated_at", t00_jstr(t.updated_at.clone())),
+        ("completed_at", if t.completed_at.len() > 0 { t00_jstr(t.completed_at.clone()) } else { t00_jnull() }),
+        ("previous_status", t00_jstr(t.previous_status.clone())),
+        ("recurrence_days", t00_jnum(t.recurrence_days)),
+        ("recurrence_from", t00_jstr(t.recurrence_from.clone())),
+        ("project_id", t00_jnum(t.project_id)), ("assignee_id", t00_jnum(t.assignee_id)),
+        ("field_values", t00_jstr(t.field_values.clone())),
+        ("field_reasons", t00_jstr(t.field_reasons.clone())),
+        ("blocker_count", t00_jnum(t.blocker_count)),
+        ("attach_count", t00_jnum(t.attach_count)),
+    ])
+}
+
+fn t19_field_token_sql(key: str) -> str {
+    let path = "'$.${key}'"
+    "(CASE WHEN json_type(t.field_values, ${path}) IS NULL THEN '' WHEN json_type(t.field_values, ${path}) = 'true' THEN 'yes' WHEN json_type(t.field_values, ${path}) = 'false' THEN 'False' WHEN json_type(t.field_values, ${path}) IN ('integer','real') THEN CAST(json_extract(t.field_values, ${path}) AS TEXT) WHEN json_type(t.field_values, ${path}) = 'text' THEN json_extract(t.field_values, ${path}) ELSE '' END)"
+}
+
+fn t19_project_sql(project: str, where: str, params: Vec<artery.Value>) -> (str, Vec<artery.Value>) {
+    let out = where.clone()
+    let ps = params.clone()
+    if project == "inbox" {
+        out = "${out} AND t.project_id IS NULL"
+    } else if project.len() > 0 {
+        let pid: i64 = try { std.num.parse_i64(project.clone())? } catch { _ => 0 }
+        out = "${out} AND t.project_id = ?"
+        ps.push(t00_value(pid))
+    }
+    (out, ps)
+}
+
+/// Filter and order in the object: scope stats and menu tags are small aggregate
+/// queries; only matching tasks (without notes) cross to the Worker, already sorted.
+fn t19_query_tasks(o: artery.Durable, ws: i64, filter: T19Filter, today: str, is_list: bool) -> (Vec<artery.Row>, i64, i64, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
+    let (scope_sql, scope_params) = t19_project_sql(filter.project.clone(), "t.workspace_id = ? AND t.is_archived = 0", [t00_value(ws)])
+    let srows = o.sql("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.completed_at IS NOT NULL THEN 1 ELSE 0 END),0) AS done FROM tasks_task t WHERE ${scope_sql}", scope_params.clone())?
+    let mut_total: i64 = 0
+    let mut_done: i64 = 0
+    if srows.len() > 0 {
+        mut_total = srows[0].int("n")
+        mut_done = srows[0].int("done")
+    }
+    let tagrows = o.sql("SELECT DISTINCT je.value AS tag FROM tasks_task t, json_each(t.tags) je WHERE ${scope_sql} ORDER BY je.value", scope_params.clone())?
+    let scope_tags: Vec<str> = []
+    for r in tagrows { scope_tags.push(r.text("tag")) }
+
+    let mut_where = "${scope_sql}".clone()
+    let params: Vec<artery.Value> = []
+    for p in scope_params { params.push(p.clone()) }
+    if is_list && !filter.show_done { mut_where = "${mut_where} AND t.completed_at IS NULL" }
+
+    // Inclusive tags (AND) / excluded tags (OR) when parameter budget allows; the
+    // object-side t19_filter_matches below is always the final exact check.
+    if filter.tags.len() > 0 && params.len() + filter.tags.len() < 90 {
+        for tag in filter.tags.clone() {
+            mut_where = "${mut_where} AND EXISTS (SELECT 1 FROM json_each(t.tags) WHERE json_each.value = ?)"
+            params.push(t00_textv(tag.clone()))
+        }
+    }
+    if filter.exclude_tags.len() > 0 && params.len() + filter.exclude_tags.len() < 90 {
+        for tag in filter.exclude_tags.clone() {
+            mut_where = "${mut_where} AND NOT EXISTS (SELECT 1 FROM json_each(t.tags) WHERE json_each.value = ?)"
+            params.push(t00_textv(tag.clone()))
+        }
+    }
+    if filter.due.len() > 0 {
+        let due_parts: Vec<str> = []
+        let week_end = t19_date_add_days(today.clone(), 7)
+        for d in filter.due.clone() {
+            if d == "overdue" {
+                due_parts.push("(t.due_date IS NOT NULL AND t.due_date < ?)".clone())
+                params.push(t00_textv(today.clone()))
+            } else if d == "today" {
+                due_parts.push("t.due_date = ?".clone())
+                params.push(t00_textv(today.clone()))
+            } else if d == "this_week" {
+                due_parts.push("(t.due_date IS NOT NULL AND t.due_date >= ? AND t.due_date <= ?)".clone())
+                params.push(t00_textv(today.clone()))
+                params.push(t00_textv(week_end.clone()))
+            }
+        }
+        if due_parts.len() > 0 { mut_where = "${mut_where} AND (${std.text.join(due_parts, " OR ")})" }
+    }
+    for pair in filter.fields.clone() {
+        if params.len() + pair.1.len() >= 90 { continue }
+        let expr = t19_field_token_sql(pair.0.clone())
+        let vals: Vec<str> = []
+        for v in pair.1.clone() {
+            vals.push("?".clone())
+            params.push(t00_textv(v.clone()))
+        }
+        if vals.len() > 0 { mut_where = "${mut_where} AND ${expr} IN (${std.text.join(vals, ", ")})" }
+    }
+    if filter.q.len() > 0 && params.len() + 2 < 95 {
+        let mut_ascii = true
+        for b in std.bytes.of_str(filter.q.clone()) { if b >= 128 { mut_ascii = false } }
+        if mut_ascii {
+            let pat = "%${t19_lower(filter.q.clone())}%"
+            mut_where = "${mut_where} AND (LOWER(t.title) LIKE ? OR LOWER(t.notes) LIKE ?)"
+            params.push(t00_textv(pat.clone()))
+            params.push(t00_textv(pat.clone()))
+        }
+    }
+    let sql = "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM tasks_task t LEFT JOIN (SELECT d.blocked_id AS id, COUNT(*) AS c FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE b.workspace_id = ? AND b.is_archived = 0 AND b.completed_at IS NULL GROUP BY d.blocked_id) dep ON dep.id = t.id LEFT JOIN (SELECT a.task_id AS id, COUNT(*) AS c FROM attachments_attachment a JOIN tasks_task ta ON ta.id = a.task_id WHERE ta.workspace_id = ? GROUP BY a.task_id) att ON att.id = t.id WHERE ${mut_where} ORDER BY t.\"order\", t.created_at, t.id"
+    let all_params: Vec<artery.Value> = [t00_value(ws), t00_value(ws)]
+    for p in params { all_params.push(p.clone()) }
+    let rows = o.sql(sql, all_params)?
+    (rows, mut_total, mut_done, scope_tags)
+}
+
 pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let b0rows = o.sql("SELECT CAST(julianday('now') * 86400000 AS INTEGER) AS ms", [])?
+    let mut_b0: i64 = if b0rows.len() > 0 { b0rows[0].int("ms") } else { 0 }
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let page = t00_str_arg(args.clone(), "page", "")
@@ -158,57 +355,42 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     let u = urows[0].clone()
     if u.int("is_active") == 0 { return t00_jobj([("ok", "false"), ("auth", "false")]) }
     let is_agent = u.text("kind") == "agent"
-    let account = if is_agent { if u.is_null("parent_id") { 0 } else { u.int("parent_id") } } else { uid }
 
     // Memberships: an agent acts in its parent's workspaces, at most as member.
-    let mrows = o.sql("SELECT w.id AS ws_id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.id", [t00_value(account)])?
+    // The rules themselves live only in t10_spaces / t10_resolve_active.
+    let shared_spaces = t10_spaces(o, uid)?
     let spaces: Vec<T19Space> = []
-    for r in mrows {
-        let role0 = r.text("role")
-        let role = if is_agent && role0 == "owner" { "member".clone() } else { role0 }
-        spaces.push(T19Space { ws_id: r.int("ws_id"), name: r.text("name"), kind: r.text("kind"), role: role, can_write: t19_role_can_write(role.clone()) })
+    for i in 0..shared_spaces.len() {
+        let s = shared_spaces[i].clone()
+        spaces.push(T19Space { ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write })
     }
     let sorted_spaces = t19_sort_spaces(spaces)
+    if sorted_spaces.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
 
     let mut_sess = sess_raw.clone()
-    let mut_active: i64 = 0
-    let mut_role = ""
-    // explicit X-Workspace-Id
-    if ws_header.len() > 0 {
-        let ok_num = ws_header.len() > 0
-        for i in 0..ws_header.len() { let c = ws_header.byte(i); if c < 48 || c > 57 { return t00_jobj([("ok", "false"), ("status", "404")]) } }
-        let _ = ok_num
-        let wanted: i64 = try { std.num.parse_i64(ws_header.clone())? } catch { _ => 0 }
-        let mut_found = false
-        for s in sorted_spaces.clone() { if s.ws_id == wanted { mut_active = s.ws_id; mut_role = s.role.clone(); mut_found = true } }
-        if !mut_found { return t00_jobj([("ok", "false"), ("status", "404")]) }
-    } else {
-        let stored_raw = t00_str_arg(sess_doc.clone(), "active_workspace_id", "")
-        let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
-        let mut_found = false
-        if stored > 0 {
-            for s in sorted_spaces.clone() {
-                if s.ws_id == stored { mut_active = s.ws_id; mut_role = s.role.clone(); mut_found = true }
+    let stored_raw = t00_str_arg(sess_doc.clone(), "active_workspace_id", "")
+    let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
+    let active = t10_resolve_active(o, uid, ws_header.clone(), stored)?
+    if !active.found || active.ws_id <= 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
+    let snapshot = t00_value_bool(t00_at(args.clone(), "snapshot")) ?? false
+    let target_ws = t00_i64_arg(args.clone(), "target_workspace_id", 0)
+    let mut_active = active.ws_id
+    let mut_role = active.role.clone()
+    let mut_can_write = active.can_write
+    let mut_can_admin = active.can_admin
+    let active_ws_name = active.name.clone()
+    let active_kind = active.kind.clone()
+    if target_ws > 0 && target_ws != active.ws_id {
+        for sp in sorted_spaces.clone() {
+            if sp.ws_id == target_ws {
+                mut_active = sp.ws_id
+                mut_role = sp.role.clone()
             }
         }
-        if !mut_found {
-            // personal workspace of the account
-            let prows = o.sql("SELECT id FROM workspaces_workspace WHERE owner_id = ? AND kind = 'personal' LIMIT 1", [t00_value(account)])?
-            if prows.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
-            let pid = prows[0].int("id")
-            let mut_pfound = false
-            for s in sorted_spaces.clone() { if s.ws_id == pid { mut_active = pid; mut_role = s.role.clone(); mut_pfound = true } }
-            if !mut_pfound { return t00_jobj([("ok", "false"), ("status", "404")]) }
-            mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(mut_active))
-        }
     }
-    let active_space = sorted_spaces[0].clone()
-    let mut_active_space = active_space
-    for s in sorted_spaces.clone() { if s.ws_id == mut_active { mut_active_space = s.clone() } }
-    let mut_can_write = mut_active_space.can_write
-    let mut_can_admin = mut_role == "owner"
-    if is_agent { mut_can_admin = false }
-    let active_ws_name = mut_active_space.name.clone()
+    if active.changed && ws_header.len() == 0 {
+        mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(active.ws_id))
+    }
 
     let brows = o.sql("SELECT id, name FROM boards_board WHERE workspace_id = ? LIMIT 1", [t00_value(mut_active)])?
     if brows.len() == 0 { return t00_jobj([("ok", "false"), ("status", "404")]) }
@@ -229,7 +411,8 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     }
     let mut_filter_cfg = bf_raw.clone()
     if page == "list" && query.len() >= 0 {
-        // ?q= searches this workspace's list and is saved in the session filter.
+        // ?q= searches this workspace's list and is saved in this board's session filter.
+        // Other boards' filters and unknown keys stay untouched; identical config writes nothing.
         let pairs = t12_query_pairs(query.clone())
         let mut_has_q = false
         let mut_q = ""
@@ -237,15 +420,18 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
             if p.key == "q" { mut_has_q = true; mut_q = vsuite.trim(p.val.clone()) }
         }
         if mut_has_q {
-            mut_filter_cfg = t19_json_put(mut_filter_cfg, "q", t00_jstr(mut_q))
-            let new_bf = t19_json_put("{}".clone(), "${board_id}", mut_filter_cfg.clone())
-            mut_sess = t19_json_put(mut_sess, "board_filter", new_bf)
-            let _ = new_bf
+            let old_filter = t19_filter_from_text(mut_filter_cfg.clone())
+            let new_filter = t19_filter_with_q(old_filter, mut_q)
+            let new_cfg = t19_filter_to_config(new_filter)
+            // Django saves the whole normalized config, not just q; only when it differs.
+            let old_sess = mut_sess.clone()
+            mut_sess = t19_session_board_config(mut_sess, board_id, new_cfg.clone())
+            if mut_sess != old_sess { mut_filter_cfg = new_cfg }
         }
     }
     // Board/List call remember_view; set when changed.
     let last_view = t00_str_arg(sess_doc.clone(), "vtodo_last_view", "")
-    if page == "board" || page == "list" {
+    if !snapshot && (page == "board" || page == "list") {
         if last_view != page {
             mut_sess = t19_json_put(mut_sess, "vtodo_last_view", t00_jstr(page.clone()))
         }
@@ -262,7 +448,19 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         },
         _ => {},
     }
-    if mut_messages.len() > 0 { mut_sess = t19_json_put(mut_sess, "_messages", "[]".clone()) }
+    if !snapshot && mut_messages.len() > 0 {
+        // Django's message storage removes the key once its messages were shown.
+        match t00_parse(mut_sess.clone()) {
+            .Some(.Object { keys, values }) => {
+                let pairs: Vec<(str, str)> = []
+                for i in 0..keys.len() {
+                    if keys[i] != "_messages" { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
+                }
+                mut_sess = t00_jobj(pairs)
+            },
+            _ => {},
+        }
+    }
 
     // Persist session only if changed.
     let session_changed = mut_sess != sess_raw
@@ -294,13 +492,26 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         }
     }
 
-    // Build sidebar project nav per workspace.
+    // Build sidebar project nav per workspace in two aggregate reads total
+    // (projects and open-task counts), instead of two queries per workspace.
+    let ws_marks: Vec<str> = []
+    let ws_params: Vec<artery.Value> = []
+    for sp in sorted_spaces.clone() {
+        ws_marks.push("?".clone())
+        ws_params.push(t00_value(sp.ws_id))
+    }
+    let ws_in = std.text.join(ws_marks, ",")
+    let all_projects = o.sql("SELECT workspace_id, id, name, color, is_archived FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (${ws_in}) ORDER BY workspace_id, id", ws_params.clone())?
+    let all_counts = o.sql("SELECT t.workspace_id AS ws_id, t.project_id AS project_id, COUNT(*) AS n FROM tasks_task t LEFT JOIN tasks_taskstatus st ON st.workspace_id = t.workspace_id AND st.slug = t.status WHERE t.workspace_id IN (${ws_in}) AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(st.is_done, 0) = 0 GROUP BY t.workspace_id, t.project_id", ws_params.clone())?
     let nav_parts: Vec<str> = []
     for s in sorted_spaces.clone() {
-        let prows = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(s.ws_id)])?
-        let counts = o.sql("SELECT t.project_id AS project_id, COUNT(*) AS n FROM tasks_task t WHERE t.workspace_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL AND t.status NOT IN (SELECT s.slug FROM tasks_taskstatus s WHERE s.workspace_id = t.workspace_id AND s.is_done = 1) GROUP BY t.project_id", [t00_value(s.ws_id)])?
+        let prows: Vec<artery.Row> = []
+        for i in 0..all_projects.len() { let r = all_projects[i].clone(); if r.int("workspace_id") == s.ws_id { prows.push(r) } }
+        let counts: Vec<artery.Row> = []
+        for i in 0..all_counts.len() { let r = all_counts[i].clone(); if r.int("ws_id") == s.ws_id { counts.push(r) } }
         let plist: Vec<T19Proj> = []
-        for p in prows {
+        for i in 0..prows.len() {
+            let p = prows[i].clone()
             let pid = p.int("id")
             plist.push(T19Proj {
                 id: pid, name: p.text("name"), color: p.text("color"),
@@ -340,73 +551,74 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     }
 
     // Statuses, custom fields and people.
-    let strows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(mut_active)])?
+    let strows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(active.ws_id)])?
     let st_parts: Vec<str> = []
-    for r in strows {
+    let st_typed: Vec<T19Status> = []
+    for i in 0..strows.len() {
+        let r = strows[i].clone()
         st_parts.push(t00_jobj([
             ("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))),
             ("slug", t00_jstr(r.text("slug"))), ("order", t00_jnum(r.int("order"))),
             ("color", t00_jstr(r.text("color"))), ("is_done", t00_jbool(r.int("is_done") != 0)),
         ]))
+        st_typed.push(T19Status { id: r.int("id"), name: r.text("name"), slug: r.text("slug"), order: r.int("order"), color: r.text("color"), is_done: r.int("is_done") != 0 })
     }
     let frows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(mut_active)])?
     let f_parts: Vec<str> = []
-    for r in frows {
+    let f_typed: Vec<T19Field> = []
+    for i in 0..frows.len() {
+        let r = frows[i].clone()
         f_parts.push(t00_jobj([
             ("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))),
             ("kind", t00_jstr(r.text("kind"))), ("options", t00_jstr(r.text("options"))),
             ("ask_reason", t00_jbool(r.int("ask_reason") != 0)), ("order", t00_jnum(r.int("order"))),
         ]))
+        f_typed.push(T19Field { id: r.int("id"), name: r.text("name"), kind: r.text("kind"), options: t19_parse_options(r.text("options")), ask_reason: r.int("ask_reason") != 0, order: r.int("order") })
     }
     let urows2 = o.sql("SELECT DISTINCT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, CASE WHEN (u.kind = 'human' AND EXISTS (SELECT 1 FROM workspaces_membership m WHERE m.workspace_id = ? AND m.user_id = u.id AND m.role IN ('owner','member'))) OR (u.kind = 'agent' AND EXISTS (SELECT 1 FROM workspaces_membership m WHERE m.workspace_id = ? AND m.user_id = u.parent_id AND m.role IN ('owner','member'))) THEN 1 ELSE 0 END AS assignable FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))) OR u.id IN (SELECT t.assignee_id FROM tasks_task t WHERE t.workspace_id = ? AND t.is_archived = 0 AND t.assignee_id IS NOT NULL) OR u.id IN (SELECT CAST(je.value AS INTEGER) FROM tasks_task t JOIN json_each(t.field_values) je JOIN tasks_taskfield tf ON tf.workspace_id = t.workspace_id AND ('f' || tf.id) = je.key WHERE t.workspace_id = ? AND t.is_archived = 0 AND tf.kind = 'person' AND CAST(je.value AS INTEGER) > 0)) ORDER BY u.kind, u.display_name, u.id", [t00_value(mut_active), t00_value(mut_active), t00_value(mut_active), t00_value(mut_active), t00_value(mut_active), t00_value(mut_active)])?
     let u_parts: Vec<str> = []
-    for r in urows2 {
+    let u_typed: Vec<T19User> = []
+    for i in 0..urows2.len() {
+        let r = urows2[i].clone()
         u_parts.push(t00_jobj([
             ("id", t00_jnum(r.int("id"))), ("username", t00_jstr(r.text("username"))),
             ("display_name", t00_jstr(r.text("display_name"))), ("kind", t00_jstr(r.text("kind"))),
             ("assignable", t00_jbool(r.int("assignable") != 0)),
         ]))
+        u_typed.push(T19User { id: r.int("id"), username: r.text("username"), display_name: r.text("display_name"), kind: r.text("kind"), assignable: r.int("assignable") != 0 })
     }
 
     // Active workspace's projects (including archived for task chips).
     let aprops = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ?", [t00_value(mut_active)])?
     let aprops_parts: Vec<str> = []
-    for r in aprops {
+    for i in 0..aprops.len() {
+        let r = aprops[i].clone()
         aprops_parts.push(t00_jobj([
             ("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))),
             ("color", t00_jstr(r.text("color"))), ("is_archived", t00_jbool(r.int("is_archived") != 0)),
         ]))
     }
 
-    // Tasks for the active workspace: only non-archived tasks, with the annotations the
-    // board/list use. The Worker applies the viewer's filter/sort/group.
-    let trows = o.sql("SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, (SELECT COUNT(*) FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE d.blocked_id = t.id AND b.is_archived = 0 AND b.completed_at IS NULL) AS blocker_count, (SELECT COUNT(*) FROM attachments_attachment a WHERE a.task_id = t.id) AS attach_count FROM tasks_task t WHERE t.workspace_id = ? AND t.is_archived = 0 ORDER BY t.\"order\", t.created_at, t.id", [t00_value(mut_active)])?
-    let t_parts: Vec<str> = []
-    for r in trows {
-        let due_date: str = if r.is_null("due_date") { "".clone() } else { r.text("due_date") }
-        let due_time: str = if r.is_null("due_time") { "".clone() } else { r.text("due_time") }
-        let completed: str = if r.is_null("completed_at") { "".clone() } else { r.text("completed_at") }
-        let proj: i64 = if r.is_null("project_id") { 0 } else { r.int("project_id") }
-        let assignee: i64 = if r.is_null("assignee_id") { 0 } else { r.int("assignee_id") }
-        let rec: i64 = if r.is_null("recurrence_days") { 0 } else { r.int("recurrence_days") }
-        t_parts.push(t00_jobj([
-            ("id", t00_jnum(r.int("id"))), ("title", t00_jstr(r.text("title"))),
-            ("notes", t00_jstr(r.text("notes"))), ("status", t00_jstr(r.text("status"))),
-            ("order", t00_jnum(r.int("ord"))),
-            ("due_date", if due_date.len() > 0 { t00_jstr(due_date) } else { t00_jnull() }),
-            ("due_time", if due_time.len() > 0 { t00_jstr(due_time) } else { t00_jnull() }),
-            ("tags", t00_jstr(r.text("tags"))), ("created_at", t00_jstr(r.text("created_at"))),
-            ("updated_at", t00_jstr(r.text("updated_at"))),
-            ("completed_at", if completed.len() > 0 { t00_jstr(completed) } else { t00_jnull() }),
-            ("previous_status", t00_jstr(r.text("previous_status"))),
-            ("recurrence_days", t00_jnum(rec)), ("recurrence_from", t00_jstr(r.text("recurrence_from"))),
-            ("project_id", t00_jnum(proj)), ("assignee_id", t00_jnum(assignee)),
-            ("field_values", t00_jstr(r.text("field_values"))),
-            ("field_reasons", t00_jstr(r.text("field_reasons"))),
-            ("blocker_count", t00_jnum(r.int("blocker_count"))),
-            ("attach_count", t00_jnum(r.int("attach_count"))),
-        ]))
+    // The Worker's filter: the object filters and orders rows (SQL narrows on
+    // JSON tags/fields/due/project/q; Blood applies the exact final predicate),
+    // leaves notes out, and returns scope counts/tags as aggregate rows.
+    let today = t00_str_arg(args.clone(), "today", now_iso[0..10].clone())
+    let app_filter = t19_filter_from_text(mut_filter_cfg.clone())
+    let (raw_rows, total_tasks, done_tasks, scope_tags) = t19_query_tasks(o, mut_active, app_filter.clone(), today.clone(), page == "list")?
+    let mut_tasks_final: Vec<T19Task> = []
+    for i in 0..raw_rows.len() {
+        let t = t19_task_from_row(raw_rows[i].clone())
+        if !t19_filter_matches(app_filter.clone(), t.clone(), today.clone()) { continue }
+        if page == "list" && !app_filter.show_done && t.completed { continue }
+        mut_tasks_final.push(t.clone())
     }
+    if page == "list" || app_filter.sort != "manual" {
+        mut_tasks_final = t19_sort_tasks(mut_tasks_final, app_filter.sort.clone(), app_filter.sort_dir.clone(), st_typed.clone(), u_typed.clone(), f_typed.clone())
+    }
+    let t_parts: Vec<str> = []
+    for i in 0..mut_tasks_final.len() { t_parts.push(t19_task_struct_json(mut_tasks_final[i].clone())) }
+    let scope_tag_json: Vec<str> = []
+    for tag in scope_tags.clone() { scope_tag_json.push(t00_jstr(tag)) }
 
     // Site admin: a verified EmailIdentity whose email is in ADMIN_EMAILS.
     let admin_raw = t00_str_arg(args.clone(), "admin_emails", "")
@@ -430,7 +642,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     ])
     let active_ws_json = t00_jobj([
         ("id", t00_jnum(mut_active)), ("name", t00_jstr(active_ws_name)),
-        ("kind", t00_jstr(mut_active_space.kind.clone())),
+        ("kind", t00_jstr(active_kind.clone())),
     ])
     let shell = t00_jobj([
         ("project_nav", t00_jarr(nav_parts)),
@@ -443,6 +655,16 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         ("is_site_admin", t00_jbool(mut_is_admin)),
         ("messages", t00_jarr(mut_messages)),
     ])
+    let b1rows = o.sql("SELECT CAST(julianday('now') * 86400000 AS INTEGER) AS ms", [])?
+    let mut_b1: i64 = if b1rows.len() > 0 { b1rows[0].int("ms") } else { mut_b0 }
+    let mut_out_bytes: i64 = 0
+    for x in t_parts.clone() { mut_out_bytes += x.len().to_i64() }
+    let bench_json = t00_jobj([
+        ("object_ms", t00_jnum(mut_b1 - mut_b0)),
+        ("rows_read", t00_jnum(raw_rows.len().to_i64())),
+        ("tasks_returned", t00_jnum(mut_tasks_final.len().to_i64())),
+        ("task_json_bytes", t00_jnum(mut_out_bytes)),
+    ])
     let page_json = t00_jobj([
         ("kind", t00_jstr(page.clone())),
         ("board_id", t00_jnum(board_id)), ("board_name", t00_jstr(board_name)),
@@ -452,6 +674,11 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         ("users", t00_jarr(u_parts)),
         ("projects", t00_jarr(aprops_parts)),
         ("tasks", t00_jarr(t_parts)),
+        ("precomputed", t00_jbool(true)),
+        ("total_tasks", t00_jnum(total_tasks)),
+        ("done_tasks", t00_jnum(done_tasks)),
+        ("scope_tags", t00_jarr(scope_tag_json)),
+        ("bench", bench_json),
     ])
     t00_jobj([
         ("ok", "true"), ("auth", "true"), ("session_changed", t00_jbool(session_changed)),

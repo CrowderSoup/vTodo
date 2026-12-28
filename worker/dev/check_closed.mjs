@@ -50,6 +50,7 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
       routes.set(p, method);
     }
   }
+  for (const m of src.matchAll(/"(\/__test\/[^"]+)"/g)) routes.set(m[1], "POST");
 }
 for (const p of ["/", "/up", "/up/", "/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/board/", "/list/", "/api/v1/tasks/", "/o/token/", "/o/authorize/", "/integrations/google-calendar/callback/", "/integrations/google-calendar/connect/", "/integrations/google-calendar/disconnect/", "/settings/calendar/", "/api/v1/events/", "/api/_test/scheduled", "/api/_test/t23_state/", "/static/app.css"]) routes.set(p, routes.get(p) ?? (p === "/integrations/google-calendar/disconnect/" || p === "/api/_test/scheduled" ? "POST" : "GET"));
 

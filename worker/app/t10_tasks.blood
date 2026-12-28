@@ -91,27 +91,50 @@ fn t10_project_name(o: artery.Durable, id: i64) -> str needs { artery.Storage } 
     if rows.len() == 0 { "" } else { rows[0].text("name") }
 }
 
-fn t10_account_of(o: artery.Durable, user_id: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+/// The one version of the permission rules: every page, API route, MCP tool and
+/// operation asks these functions, never its own copy.
+pub struct T10Space {
+    pub ws_id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+}
+
+pub struct T10Active {
+    pub ws_id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+    pub found: bool = false
+    pub changed: bool = false
+}
+
+pub fn t10_account_of(o: artery.Durable, user_id: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT kind, parent_id, is_active FROM users_user WHERE id = ?", [t00_value(user_id)])?
     if rows.len() == 0 { return 0 }
     if rows[0].int("is_active") == 0 { return 0 }
-    if rows[0].text("kind") == "agent" { return rows[0].int("parent_id") }
+    if rows[0].text("kind") == "agent" {
+        if rows[0].is_null("parent_id") { return 0 }
+        return rows[0].int("parent_id")
+    }
     user_id
 }
 
-fn t10_membership_role(o: artery.Durable, user_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let uid = t00_i64_arg(std.json.Value.Null, "x", 0)
-    let _ = uid
+pub fn t10_membership_role(o: artery.Durable, user_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let acc = t10_account_of(o, user_id)?
     if acc <= 0 { return "" }
     let rows = o.sql("SELECT m.role AS role, u.kind AS kind FROM workspaces_membership m JOIN users_user u ON u.id = ? WHERE m.workspace_id = ? AND m.user_id = ? LIMIT 1", [t00_value(user_id), t00_value(ws), t00_value(acc)])?
     if rows.len() == 0 { return "" }
     let role = rows[0].text("role")
-    if rows[0].text("kind") == "agent" && role == "owner" { return "member" }
+    if rows[0].text("kind") == "agent" && role == "owner" { return "member".clone() }
     role
 }
 
-fn t10_personal_ws(o: artery.Durable, user_id: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+pub fn t10_personal_ws(o: artery.Durable, user_id: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
     let acc = t10_account_of(o, user_id)?
     if acc <= 0 { return 0 }
     let rows = o.sql("SELECT id FROM workspaces_workspace WHERE kind = 'personal' AND owner_id = ? LIMIT 1", [t00_value(acc)])?
@@ -162,8 +185,55 @@ pub fn t10_counts_refresh(o: artery.Durable) -> str needs { artery.Storage } fai
     t00_ok([])
 }
 
-fn t10_can_write(role: str) -> bool { role == "owner" || role == "member" }
-fn t10_can_admin(role: str) -> bool { role == "owner" }
+pub fn t10_can_read(role: str) -> bool { role == "owner" || role == "member" || role == "viewer" }
+pub fn t10_can_write(role: str) -> bool { role == "owner" || role == "member" }
+pub fn t10_can_admin(role: str) -> bool { role == "owner" }
+
+/// Every workspace the person (or their agent, as its parent's account) can act in.
+pub fn t10_spaces(o: artery.Durable, user_id: i64) -> Vec<T10Space> needs { artery.Storage } fails { artery.BindingError } {
+    let acc = t10_account_of(o, user_id)?
+    if acc <= 0 { return [] }
+    let agent = acc != user_id
+    let rows = o.sql("SELECT w.id AS ws_id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.id", [t00_value(acc)])?
+    let out: Vec<T10Space> = []
+    for r in rows {
+        let role0 = r.text("role")
+        let role = if agent && role0 == "owner" { "member".clone() } else { role0 }
+        out.push(T10Space {
+            ws_id: r.int("ws_id"), name: r.text("name"), kind: r.text("kind"), role: role.clone(),
+            can_write: t10_can_write(role.clone()), can_admin: t10_can_admin(role),
+        })
+    }
+    out
+}
+
+fn t10_active_of(s: T10Space, changed: bool) -> T10Active {
+    T10Active {
+        ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(),
+        can_write: s.can_write, can_admin: s.can_admin, found: true, changed,
+    }
+}
+
+/// Resolve the active workspace exactly like Django access.resolve_request_workspace:
+/// explicit X-Workspace-Id if a member (else not found), then the session's stored id
+/// if still a member, else the account's personal workspace and `changed=true`.
+pub fn t10_resolve_active(o: artery.Durable, user_id: i64, ws_header: str, stored_id: i64) -> T10Active needs { artery.Storage } fails { artery.BindingError } {
+    let spaces = t10_spaces(o, user_id)?
+    if ws_header.len() > 0 {
+        let mut_digits = ws_header.len() > 0
+        for i in 0..ws_header.len() { let c = ws_header.byte(i); if c < 48 || c > 57 { mut_digits = false } }
+        if !mut_digits { return T10Active {} }
+        let wanted: i64 = try { std.num.parse_i64(ws_header.clone())? } catch { _ => 0 }
+        for i in 0..spaces.len() { let s = spaces[i].clone(); if s.ws_id == wanted { return t10_active_of(s, false) } }
+        return T10Active {}
+    }
+    if stored_id > 0 {
+        for i in 0..spaces.len() { let s = spaces[i].clone(); if s.ws_id == stored_id { return t10_active_of(s, false) } }
+    }
+    let pid = t10_personal_ws(o, user_id)?
+    for i in 0..spaces.len() { let s = spaces[i].clone(); if s.ws_id == pid { return t10_active_of(s, true) } }
+    T10Active {}
+}
 
 fn t10_assignable(o: artery.Durable, ws: i64, user_id: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
     if user_id <= 0 { return false }

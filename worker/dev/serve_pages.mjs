@@ -10,7 +10,7 @@ const args = process.argv.slice(2);
 const opt = (name, fallback = "") => { const i = args.indexOf(name); return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback; };
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(opt("--port", "8890"));
-const state = opt("--state", "") || fs.mkdtempSync("/tmp/opencode/vtodo-pages-state-");
+const state = opt("--state", "") || fs.mkdtempSync(`${process.env.VTODO_TMP || "/tmp/opencode"}/vtodo-pages-state-`);
 const publicUrl = opt("--public-url", `http://127.0.0.1:${port}`);
 const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
 const fixedNow = opt("--fixed-now", "");
@@ -40,6 +40,12 @@ const env = {
 	SENTRY_BROWSER_DSN: { type: "text", value: "" },
 	FIXED_UPSTREAM: { type: "text", value: fixedNow },
 };
+// check_projects.py runs a fake vUpload on this machine; without it attachments stay switched off.
+if (process.env.CHECK_VUPLOAD_FAKE_URL) {
+	env.VUPLOAD_URL = { type: "text", value: "https://vupload.internal" };
+	env.VUPLOAD_APP_KEY = { type: "text", value: "dev-vupload-key" };
+	env.VUPLOAD_FAKE_URL = { type: "text", value: process.env.CHECK_VUPLOAD_FAKE_URL };
+}
 const mf = new Miniflare({
 	host: "127.0.0.1",
 	port,

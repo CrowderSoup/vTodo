@@ -380,9 +380,11 @@ export default {
 		}
 	},
 	async fetch(request, env, ctx) {
+		const benchStart = Date.now();
+		const benchWant = env.TEST_MODE === "1" && request.headers.get("x-bench") === "1";
 		envSingleton = env;
 		const url = new URL(request.url);
-		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/") || url.pathname.startsWith("/api/_test/");
+		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/__test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/") || url.pathname.startsWith("/api/_test/");
 		if (url.pathname.startsWith("/__vtodo/")) {
 			const h = new Headers({ "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "no-store" });
 			return new Response("not found\n", { status: 404, headers: h });
@@ -411,6 +413,8 @@ export default {
 			if (name === "x-vtodo-act-as" || name === "x-vtodo-client") continue;
 			headers.delete(name);
 		}
+		// Measuring and fault headers are for tests only.
+		if (env.TEST_MODE !== "1") for (const name of [...headers.keys()]) if (name.startsWith("x-bench") || name.startsWith("x-test-")) headers.delete(name);
 		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
 		const idemRaw = (request.headers.get("idempotency-key") ?? "").trim();
 		const idem = idemRaw.length > 0 && idemRaw.length <= 200 ? idemRaw : "";
@@ -454,13 +458,23 @@ export default {
 			liveHeaders.set("referrer-policy", "same-origin");
 			return new Response(sse.body, { status: sse.status, headers: liveHeaders });
 		}
-		const response = await app.fetch(internal, env, ctx);
+		let response;
+		try {
+			response = await app.fetch(internal, env, ctx);
+		} catch (err) {
+			// Storage/object trouble is an error (503), never a 500 or a sign-in redirect.
+			const headers = new Headers({ "content-type": "text/plain; charset=utf-8", "retry-after": "30", "cache-control": "no-store" });
+			secHeaders(headers, url, env, true);
+			if (benchWant) headers.set("x-bench-worker-ms", String(Date.now() - benchStart));
+			return new Response("Service temporarily unavailable\n", { status: 503, headers });
+		}
 		const { out, tasks } = cleanHeaders(response);
 		for (const task of tasks) {
 			if (task === "mail") ctx.waitUntil(Promise.resolve().catch(() => {}));
 		}
 		if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 		if (!out.has("referrer-policy")) out.set("referrer-policy", "same-origin");
+		if (benchWant) out.set("x-bench-worker-ms", String(Date.now() - benchStart));
 		return finishResponse(request, response, out, env.LOADER_TESTING === "1");
 	},
 };

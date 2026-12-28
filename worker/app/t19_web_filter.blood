@@ -436,7 +436,7 @@ fn t19_sort_people_for_menu(people: Vec<T19User>, viewer: i64) -> Vec<T19User> {
     out
 }
 
-pub fn t19_filter_menu(f: T19Filter, fields: Vec<T19Field>, users: Vec<T19User>, viewer: i64, tasks: Vec<T19Task>, include_due: bool) -> Vec<T19MenuEntry> {
+pub fn t19_filter_menu(f: T19Filter, fields: Vec<T19Field>, users: Vec<T19User>, viewer: i64, scope_tags: Vec<str>, include_due: bool) -> Vec<T19MenuEntry> {
     let entries: Vec<T19MenuEntry> = []
     // people sorted once
     let mut_assignable: Vec<T19User> = []
@@ -471,14 +471,12 @@ pub fn t19_filter_menu(f: T19Filter, fields: Vec<T19Field>, users: Vec<T19User>,
             entries.push(t19_menu_make(key.clone(), "field_${key}".clone(), tf.name.clone(), "i-checkbox".clone(), choices, mut_picked))
         }
     }
-    // tags: sorted unique of tags on tasks union picked tags, by casefold
+    // tags: sorted unique of tags in scope union picked tags, by casefold
     let mut_tagset: Vec<str> = []
-    for t in tasks.clone() {
-        for tag in t.tags.clone() {
-            let mut_found = false
-            for x in mut_tagset.clone() { if x == tag { mut_found = true } }
-            if !mut_found { mut_tagset.push(tag.clone()) }
-        }
+    for tag in scope_tags {
+        let mut_found = false
+        for x in mut_tagset.clone() { if x == tag { mut_found = true } }
+        if !mut_found { mut_tagset.push(tag.clone()) }
     }
     for tag in f.tags.clone() {
         let mut_found = false
@@ -503,4 +501,103 @@ pub fn t19_filter_menu(f: T19Filter, fields: Vec<T19Field>, users: Vec<T19User>,
     for tag in sorted_tags { tag_choices.push((tag.clone(), "#${tag}".clone(), "".clone())) }
     entries.push(t19_menu_make("tags".clone(), "tags".clone(), "Tags".clone(), "i-tag".clone(), tag_choices, f.tags.clone()))
     entries
+}
+
+pub fn t19_filter_with_q(f: T19Filter, q: str) -> T19Filter {
+    let out = f.clone()
+    out.q = vsuite.trim(q.clone())
+    out
+}
+
+pub fn t19_filter_with_project(f: T19Filter, project: str) -> T19Filter {
+    let out = f.clone()
+    out.project = t19_clean_project(project)
+    out
+}
+
+/// Django TaskFilter.to_config(), same keys/order and normalized values.
+pub fn t19_filter_to_config(f: T19Filter) -> str {
+    let tags: Vec<str> = []
+    for x in f.tags.clone() { tags.push(t00_jstr(x)) }
+    let ex: Vec<str> = []
+    for x in f.exclude_tags.clone() { ex.push(t00_jstr(x)) }
+    let due: Vec<str> = []
+    for x in f.due.clone() { due.push(t00_jstr(x)) }
+    let hl: Vec<str> = []
+    for x in f.hidden_lanes.clone() { hl.push(t00_jstr(x)) }
+    let cg: Vec<str> = []
+    for x in f.collapsed_groups.clone() { cg.push(t00_jstr(x)) }
+    let hp: Vec<str> = []
+    for x in f.hidden_props.clone() { hp.push(t00_jstr(x)) }
+    let field_parts: Vec<str> = []
+    let mut_fields: Vec<(str, Vec<str>)> = []
+    for pair in f.fields.clone() { mut_fields.push(pair.clone()) }
+    // T19Filter.fields is sorted by key; keep that order (Python sorted output).
+    for pair in mut_fields {
+        let vals: Vec<str> = []
+        for v in pair.1 { vals.push(t00_jstr(v)) }
+        field_parts.push("${t00_jstr(pair.0)}:[${std.text.join(vals, ",")}]")
+    }
+    let fields_json = "{${std.text.join(field_parts, ",")}}"
+    t00_jobj([
+        ("tags", "[${std.text.join(tags, ",")}]"),
+        ("exclude_tags", "[${std.text.join(ex, ",")}]"),
+        ("due", "[${std.text.join(due, ",")}]"),
+        ("q", t00_jstr(f.q.clone())),
+        ("hidden_lanes", "[${std.text.join(hl, ",")}]"),
+        ("show_done", t00_jbool(f.show_done)),
+        ("sort", t00_jstr(f.sort.clone())),
+        ("sort_dir", t00_jstr(f.sort_dir.clone())),
+        ("group", t00_jstr(f.group.clone())),
+        ("collapsed_groups", "[${std.text.join(cg, ",")}]"),
+        ("project", t00_jstr(f.project.clone())),
+        ("fields", fields_json),
+        ("hidden_props", "[${std.text.join(hp, ",")}]"),
+        ("columns", t00_jstr(f.columns.clone())),
+    ])
+}
+
+/// Python dict/list equality for session config comparisons (key order ignored).
+pub fn t19_json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                match try { std.num.parse_f64(av.text.clone())? } catch { _ => return av.text == bv.text } {
+                    af => match try { std.num.parse_f64(bv.text.clone())? } catch { _ => return av.text == bv.text } {
+                        bf => return af == bf,
+                    },
+                }
+            },
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() { if !t19_json_same(ai[i].clone(), bi[i].clone()) { return false } }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let mut_found = false
+                    for j in 0..bk.len() {
+                        if ak[i] == bk[j] {
+                            if !t19_json_same(av[i].clone(), bv[j].clone()) { return false }
+                            mut_found = true
+                            break
+                        }
+                    }
+                    if !mut_found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
 }
