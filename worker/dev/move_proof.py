@@ -449,7 +449,10 @@ print("ok")
         times["verify_ms"] = int((time.time() - t0) * 1000)
         dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=100).update(title='OLD SERVER CHANGED')")
         r = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"], check=False)
-        ok("verify fails when old server row differs from object", r.returncode != 0 and "OLD SERVER CHANGED" in (r.stderr + r.stdout), (r.returncode, (r.stderr or r.stdout)[-300:]))
+        out = r.stderr + r.stdout
+        ok("verify fails naming table, row number and column, never the old/new values",
+           r.returncode != 0 and "tasks_task" in out and "row " in out and "title" in out and "OLD SERVER CHANGED" not in out,
+           (r.returncode, out[-300:]))
         r = py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN], check=False)
         st = http("GET", base + "/_load/state", headers=loader_h)[1]
         ok("open refuses and has no force option when verification fails", r.returncode != 0 and st["open"] is False, (r.returncode, (r.stderr or r.stdout)[-300:]))

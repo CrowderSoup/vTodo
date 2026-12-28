@@ -176,31 +176,35 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
                 problems.append(f"{name}: primary key {pk} missing from columns")
                 continue
             pi = cols.index(pk)
-            old_map = {}
-            for r in fresh:
+            old_map, old_rowno = {}, {}
+            for row_no, r in enumerate(fresh, 1):
                 k = pk_text(r[pi])
                 if k in old_map:
-                    problems.append(f"{name}: duplicate old pk {k}")
+                    problems.append(f"{name}: duplicate old primary key at row {row_no}")
+                    continue
                 old_map[k] = r
-            new_map = {}
-            for r in rows:
+                old_rowno[k] = row_no
+            new_map, new_rowno = {}, {}
+            for row_no, r in enumerate(rows, 1):
                 k = pk_text(r[pi])
                 if k in new_map:
-                    problems.append(f"{name}: duplicate object pk {k}")
+                    problems.append(f"{name}: duplicate object primary key at row {row_no}")
+                    continue
                 new_map[k] = r
+                new_rowno[k] = row_no
             only_old = [k for k in old_map if k not in new_map]
             only_new = [k for k in new_map if k not in old_map]
             if only_old:
-                problems.append(f"{name}: {len(only_old)} row(s) missing from object, e.g. {only_old[:5]}")
+                problems.append(f"{name}: {len(only_old)} row(s) missing from object at old row(s) {[old_rowno[k] for k in only_old[:5]]}")
             if only_new:
-                problems.append(f"{name}: {len(only_new)} extra row(s) in object, e.g. {only_new[:5]}")
+                problems.append(f"{name}: {len(only_new)} extra row(s) in object at object row(s) {[new_rowno[k] for k in only_new[:5]]}")
             for k in old_map:
                 if k not in new_map:
                     continue
                 a, b = old_map[k], new_map[k]
                 if [cmp_cell(x) for x in a] != [cmp_cell(x) for x in b]:
                     diff_cols = [cols[i] for i in range(len(cols)) if cmp_cell(a[i]) != cmp_cell(b[i])]
-                    problems.append(f"{name} {k} differs in {diff_cols[:8]}: old={[a[cols.index(c)] for c in diff_cols[:3]]} object={[b[cols.index(c)] for c in diff_cols[:3]]}")
+                    problems.append(f"{name} row {old_rowno[k]} differs in columns {diff_cols[:8]}")
             total_rows += len(old_map)
             tables_checked += 1
             if not quiet:
@@ -217,13 +221,13 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
                 continue
             want = sequence_floor(seq)
             if want is not None and want < 0:
-                problems.append(f"sequence {name}: invalid old state {seq}")
+                problems.append(f"sequence {name}: invalid old state")
                 continue
             got = obj_seqs.get(name, 0)
             if want is None:
                 continue
             if got != want:
-                problems.append(f"sequence {name}: object={got} old={want} (last_value={seq['last_value']} is_called={seq['is_called']})")
+                problems.append(f"sequence {name}: differs")
                 if len(problems) > 100:
                     break
         if len(problems) > 100:
