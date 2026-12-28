@@ -121,6 +121,15 @@ priv fn t01_cell_value(cell: std.json.Value) -> Option<artery.Value> {
     }
 }
 
+/// An id cell as text; empty for NULL and anything that isn't an id.
+priv fn t01_id_text(cell: std.json.Value) -> str {
+    match cell {
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
 priv fn t01_canonical_cell(out: str, v: artery.Value) -> str {
     match v {
         artery.Value.Null => "${out}n;",
@@ -707,11 +716,24 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
         // Validate every row/cell BEFORE the first write. An atomic operation keeps
         // whatever it wrote when it answers normally, even with ok:false.
         let prepared: Vec<Vec<artery.Value>> = []
+        // Two tables name each other: a renewed access token names the refresh token it came from, and that one
+        // names its access token. The first of the two goes in without the name; t01_load_finish fills it in.
+        let later_col: str = if table == "oauth2_provider_accesstoken" { "source_refresh_token_id" } else { "" }
+        let later: Vec<str> = []
         for rowval in rows {
             let .List { items: cells } = rowval else { return T01Result { ok: false, error: "row must be a list", table: table.clone(), cursor: cursor, loaded: loaded } }
             if cells.len() != cols.len() { return T01Result { ok: false, error: "row has ${cells.len()} cells, expected ${cols.len()}", table: table.clone(), cursor: cursor, loaded: loaded } }
             let vals: Vec<artery.Value> = []
             for k in 0..cells.len() {
+                if later_col.len() > 0 && cols[k] == later_col {
+                    let named = t01_id_text(cells[k].clone())
+                    if named.len() > 0 {
+                        // Column 0 is the row's own id in every table with an id.
+                        later.push("[${t00_jstr(t01_id_text(cells[0].clone()))},${t00_jstr(named)}]")
+                        vals.push(artery.Value.Null)
+                        continue
+                    }
+                }
                 match t01_cell_value(cells[k].clone()) {
                     .Some(v) => vals.push(v),
                     .None => return T01Result { ok: false, error: "unsupported value in row", table: table.clone(), cursor: cursor, loaded: loaded },
@@ -726,6 +748,7 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
             inserted += 1
         }
         let new_loaded = loaded + inserted
+        if later.len() > 0 { o.put("load:later:${cursor}", t00_jarr(later))? }
         o.put("load:table:${table}:loaded", "$new_loaded")?
         o.put(step_key, hash)?
         T01Result { ok: true, table: table.clone(), cursor: cursor, loaded: new_loaded, inserted: inserted, replayed: false }
@@ -759,6 +782,14 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
             rows += got
         }
         if problems.len() > 0 { return T01Finish { ok: false, error: "row count mismatch:${problems}", tables: tables, rows: rows } }
+        for st in o.list(artery.StorageList { prefix: "load:later:", start: "", limit: 0 })? {
+            let .Some(ldoc) = t02_json_parse(st.value.clone()) else { return T01Finish { ok: false, error: "kept references are not JSON", tables: tables, rows: rows } }
+            let .List { items: pairs } = ldoc else { return T01Finish { ok: false, error: "kept references are not a list", tables: tables, rows: rows } }
+            for pi in 0..pairs.len() {
+                let .List { items: two } = pairs[pi].clone() else { return T01Finish { ok: false, error: "a kept reference is not a pair", tables: tables, rows: rows } }
+                let _ = o.exec("UPDATE oauth2_provider_accesstoken SET source_refresh_token_id = ? WHERE id = ?", [t(t01_id_text(two[1].clone())), t(t01_id_text(two[0].clone()))])?
+            }
+        }
         let fkrows = o.sql("PRAGMA foreign_key_check", [])?
         if fkrows.len() > 0 { return T01Finish { ok: false, error: "foreign_key_check returned ${fkrows.len()} violation(s)", tables: tables, rows: rows } }
         let .Some(seq_doc) = t02_json_parse(sequences_json) else { return T01Finish { ok: false, error: "sequences are not JSON", tables: tables, rows: rows } }

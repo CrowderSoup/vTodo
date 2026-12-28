@@ -222,6 +222,20 @@ def main():
         "token_family": "fedcba9876543210fedcba9876543210", "token_checksum": sha256(refresh_token),
         "resource": json.dumps(["https://todo.crowder.cloud/mcp"]),
     })
+    # A renewed sign-in, as every real client makes: the new access token names the old refresh token,
+    # which comes in a later table, and the new refresh token names the new access token.
+    insert(con, "oauth2_provider_accesstoken", {
+        "id": 2401, "token": access_token + "-renewed", "expires": TS, "scope": "tasks",
+        "application_id": 2200, "user_id": U, "created": TS, "updated": TS,
+        "source_refresh_token_id": 2500, "id_token_id": None, "token_checksum": sha256(access_token + "-renewed"),
+        "resource": json.dumps(["https://todo.crowder.cloud/mcp"]),
+    })
+    insert(con, "oauth2_provider_refreshtoken", {
+        "id": 2501, "token": refresh_token + "-renewed", "access_token_id": 2401, "application_id": 2200,
+        "user_id": U, "created": TS, "updated": TS, "revoked": None,
+        "token_family": "fedcba9876543210fedcba9876543210", "token_checksum": sha256(refresh_token + "-renewed"),
+        "resource": json.dumps(["https://todo.crowder.cloud/mcp"]),
+    })
     insert(con, "oauth2_provider_devicegrant", {
         "id": 2600, "device_code": "dev-✨", "user_code": "USER✨", "interval": 5,
         "expires": TS, "status": "pending", "client_id": "vchat", "last_checked": TS,

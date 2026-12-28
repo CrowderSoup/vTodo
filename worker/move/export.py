@@ -58,6 +58,12 @@ EXTRA_DATETIME = {
 TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$")
 
 
+# Tables that only the live database still has. Any other unknown table stops the move.
+NOT_MOVED = {
+    "indieauth_indieauthidentity": "first sign-in method, replaced by Google in March 2026 (a9be9b2); nothing reads it. It stays in the old database.",
+}
+
+
 def norm_datetime(v):
     if isinstance(v, dt.datetime):
         if v.tzinfo is None:
@@ -245,6 +251,11 @@ def table_sequence(connection, cursor, table, pk, columns, auto):
             quoted = quote_qualified(seq)
             cursor.execute(f"SELECT last_value, is_called FROM {quoted}")
             lv, called = cursor.fetchone()
+            cursor.execute(f'SELECT COALESCE(MAX("{pk}"), 0) FROM "{table}"')
+            max_id = int(cursor.fetchone()[0] or 0)
+            if (int(lv) if called else int(lv) - 1) < max_id:
+                # A row that was made with a fixed id (Django's one row of settings) doesn't move the counter.
+                return {"last_value": str(max_id), "is_called": True}
             return {"last_value": str(int(lv)), "is_called": bool(called)}
     elif connection.vendor == "sqlite":
         try:
@@ -313,7 +324,7 @@ def snapshot_connection(connection):
         missing = sorted(set(target) - source_tables - new_tables)
         if missing:
             raise RuntimeError(f"source DB lacks tables: {', '.join(missing)}")
-        extra_tables = sorted(source_tables - set(target))
+        extra_tables = sorted(source_tables - set(target) - set(NOT_MOVED))
         if extra_tables:
             raise RuntimeError(f"source DB has unexpected tables: {', '.join(extra_tables)}")
         for group in order:
@@ -375,7 +386,7 @@ def main():
         missing = sorted(set(target) - source_tables - {"auth_account_links", "request_receipts"})
         if missing:
             raise SystemExit(f"source DB lacks tables: {', '.join(missing)}")
-        extra_tables = sorted(source_tables - set(target))
+        extra_tables = sorted(source_tables - set(target) - set(NOT_MOVED))
         if extra_tables:
             raise SystemExit(f"source DB has unexpected tables: {', '.join(extra_tables)}")
 

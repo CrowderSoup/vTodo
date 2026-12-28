@@ -10,23 +10,27 @@ import { Miniflare, Response, fetch as mfFetch } from "miniflare";
 export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
 
+// The built shim with Cloudflare's limits in front of the object's storage. A release build is minified and a
+// --debug build isn't, so the calls are found by their form and not by their names; as many as expected have to be there.
 function limitedShim() {
 	let s = read("build/shim.mjs");
-	const importLine = 'import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./do_limits.js";\n';
-	s = importLine + s;
-	const putOld = 'try{return y.kv.put(s(i,f),s(d,m)),0}catch(k){return o(String(k?.message??k)),-2}';
-	const putNew = 'try{checkDOValueBytes("key",f);checkDOValueBytes("value",m);return y.kv.put(s(i,f),s(d,m)),0}catch(k){return o(String(k?.message??k)),-2}';
-	if (!s.includes(putOld)) throw new Error("local shim: st_put pattern missing");
-	s = s.replace(putOld, putNew);
-	const getOld = 'try{const m=d.kv.get(s(i,f));return m==null?-1:o(typeof m=="string"?m:JSON.stringify(m))}catch(m){return o(String(m?.message??m)),-2}';
-	const getNew = 'try{const __g=d.kv.get(s(i,f));if(__g==null)return -1;const __gs=typeof __g=="string"?__g:JSON.stringify(__g);checkDOValueBytes("value",new TextEncoder().encode(__gs).length);return o(__gs)}catch(m){return o(String(m?.message??m)),-2}';
-	if (!s.includes(getOld)) throw new Error("local shim: st_get pattern missing");
-	s = s.replace(getOld, getNew);
-	const sqlOld = 'try{const S=k.sql.exec(s(i,f),...gt(b(d,m)));if(y)return o(Tt(S.columnNames,[...S.raw()]));for(const O of S.raw());const x=S.rowsWritten??0,';
-	const sqlNew = 'try{const __v=gt(b(d,m));checkDORowValues(__v);const S=k.sql.exec(s(i,f),...__v);if(y){const __rs=[...S.raw()];checkDOValueRows(__rs);return o(Tt(S.columnNames,__rs))}for(const O of S.raw())checkDORowValues(O);const x=S.rowsWritten??0,';
-	if (!s.includes(sqlOld)) throw new Error("local shim: st_sql pattern missing");
-	s = s.replace(sqlOld, sqlNew);
-	return s;
+	const id = "[\\w$]+", str = `${id}\\((${id}),\\s*(${id})\\)`;
+	const every = (what, times, form, by) => {
+		const n = [...s.matchAll(new RegExp(form, "g"))].length;
+		if (n !== times) throw new Error(`local shim: ${what} found ${n} times, expected ${times}`);
+		s = s.replace(new RegExp(form, "g"), by);
+	};
+	every("st_put", 1, `(${id})\\.kv\\.put\\((${str}),\\s*(${str})\\)`,
+		(_, st, key, _kp, kn, value, _vp, vn) => `(checkDOValueBytes("key",${kn}),checkDOValueBytes("value",${vn}),${st}.kv.put(${key},${value}))`);
+	every("st_get", 1, `(${id})\\.kv\\.get\\((${str})\\)`, (_, st, key) => `__limitedValue(${st}.kv.get(${key}))`);
+	every("st_sql", 2, /* whole answers and cursors */ `\\.sql\\.exec\\((${str}),\\s*\\.\\.\\.(${id}\\(${str}\\))\\)`,
+		(_, sql, _qp, _qn, values) => `.sql.exec(${sql},...__limitedRow(${values}))`);
+	every("st_sql rows", 1, `\\[\\.\\.\\.(${id})\\.raw\\(\\)\\]`, (_, cur) => `__limitedRows([...${cur}.raw()])`);
+	return `import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./do_limits.js";
+const __limitedValue = (v) => { if (v !== undefined && v !== null) checkDOValueBytes("value", new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v)).length); return v; };
+const __limitedRow = (v) => { checkDORowValues(v); return v; };
+const __limitedRows = (v) => { checkDOValueRows(v); return v; };
+` + s;
 }
 
 const localEntry = `import app, { Data } from "./worker.js";
