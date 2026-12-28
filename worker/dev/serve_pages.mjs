@@ -15,6 +15,9 @@ const publicUrl = opt("--public-url", `http://127.0.0.1:${port}`);
 const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
 const fixedNow = opt("--fixed-now", "");
 const readyPath = opt("--ready", path.join(state, "ready"));
+const vuploadUrl = opt("--vupload-url", "");
+const vuploadKey = opt("--vupload-key", "");
+const vuploadFakeUrl = opt("--vupload-fake-url", "");
 const env = {
 	LOADER_TOKEN: { type: "text", value: "test-loader-secret" },
 	LOADER_TESTING: { type: "text", value: "1" },
@@ -30,6 +33,9 @@ const env = {
 	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com" },
 	SENTRY_BROWSER_DSN: { type: "text", value: "" },
 	FIXED_UPSTREAM: { type: "text", value: fixedNow },
+	VUPLOAD_URL: { type: "text", value: vuploadUrl },
+	VUPLOAD_APP_KEY: { type: "text", value: vuploadKey },
+	VUPLOAD_FAKE_URL: { type: "text", value: vuploadFakeUrl },
 };
 const mf = new Miniflare({
 	host: "127.0.0.1",

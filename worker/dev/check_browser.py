@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Drive Django and the Worker in real browsers, the same way, and compare.
+
+Uses check_actions.py's servers and seed plus seed_t20.py's rows. Two parts:
+  flows: drag, bulk, comments, dependencies, keyboard, two people, a lost answer, My work
+         and Calendar changes; every table and session must end up the same on both sides.
+  shots: every panel, menu and form error on a phone, a laptop and a wide screen, light and
+         dark; the pictures must be the same.
+No page may log an error or break its Content-Security-Policy on one side only, and the
+Worker may log none that isn't the browser reporting an answer Django gives too.
+
+  python3 worker/dev/check_browser.py [--no-build] [--flows | --shots] [--name TEXT]... [--keep]
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check_actions as ca  # noqa: E402
+import check_pages as cp  # noqa: E402
+
+ARGS = sys.argv[1:]
+NAMES = [ARGS[i + 1] for i, a in enumerate(ARGS) if a == "--name" and i + 1 < len(ARGS)]
+
+JS = r"""
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const pw = await import(pathToFileURL(cfg.playwright).href);
+const chromium = pw.chromium ?? pw.default?.chromium;
+const browser = await chromium.launch({ headless: true, args: ["--disable-gpu", "--font-render-hinting=none", "--force-color-profile=srgb"], ...(cfg.chrome ? { executablePath: cfg.chrome } : {}) });
+const SIZES = { phone: [390, 844], laptop: [1366, 768], wide: [1920, 1080] };
+
+async function open(side, role, size = "laptop", theme = "light") {
+  const base = cfg[side].base;
+  const ctx = await browser.newContext({
+    viewport: { width: SIZES[size][0], height: SIZES[size][1] }, colorScheme: theme, reducedMotion: "reduce",
+    locale: "en-US", timezoneId: "America/Denver", extraHTTPHeaders: { "x-vtodo-now": String(cfg.nowSec) },
+  });
+  await ctx.addCookies([{ name: "sessionid", value: cfg[side].tokens[role], url: base }]);
+  const page = await ctx.newPage();
+  await page.clock.setFixedTime(cfg.nowSec * 1000);
+  page.errors = [];
+  page.on("pageerror", (e) => page.errors.push("pageerror: " + e.message));
+  page.on("console", (m) => { if (m.type() === "error") page.errors.push("console: " + m.text().split(base).join("")); });
+  await page.addInitScript(() => document.addEventListener("securitypolicyviolation", (e) => console.error("CSP " + e.violatedDirective + " " + e.blockedURI)));
+  page.base = base;
+  page.ctx = ctx;
+  page.on("dialog", (d) => d.accept());
+  return page;
+}
+
+// Wait until the page has no request in flight and htmx has settled.
+async function settle(page) {
+  await page.waitForLoadState("networkidle");
+  await page.waitForFunction(() => !document.querySelector(".htmx-request, .htmx-swapping, .htmx-settling"), null, { timeout: 15000 });
+  await page.waitForTimeout(150);
+}
+async function go(page, path) {
+  await page.goto(page.base + path, { waitUntil: "load", timeout: 60000 });
+  await page.evaluate(() => document.fonts ? document.fonts.ready : null);
+  await settle(page);
+}
+const panel = "#task-panel-content";
+async function openPanel(page, id) {
+  await page.locator(`[data-task-id="${id}"] [data-opens-panel].task-title-btn, [data-task-id="${id}"] [data-panel-task]`).first().click();
+  await page.waitForSelector(`${panel} .task-panel-header`, { timeout: 15000 });
+  await settle(page);
+}
+const card = (id) => `.task-card[data-task-id="${id}"], .task-row[data-task-id="${id}"]`;
+
+// What a person sees of the page, for comparing flows without pictures.
+async function seen(page) {
+  return page.evaluate(() => {
+    const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+    return [clean(document.querySelector("main")?.innerText), clean(document.querySelector("#task-panel-content")?.innerText), clean(document.querySelector("#toast")?.innerText), location.pathname + location.search];
+  });
+}
+
+const FLOWS = {
+  async "board-drag"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    const lanes = page.locator(".task-list");
+    const first = lanes.nth(1).locator(".task-card[draggable]").first();
+    const id = await first.getAttribute("data-task-id");
+    await first.dragTo(lanes.nth(2));
+    await settle(page);
+    const a = await seen(page);
+    // Within one lane: the new order is saved.
+    const lane = lanes.nth(1);
+    const cards = lane.locator(".task-card[draggable]");
+    if ((await cards.count()) > 1) await cards.nth(0).dragTo(cards.nth(1), { targetPosition: { x: 20, y: 40 } });
+    await settle(page);
+    await go(page, "/board/");
+    return [page, [id, a, await seen(page)]];
+  },
+  async "list-bulk"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/list/");
+    const rows = page.locator(".task-row[data-task-id]");
+    await rows.nth(0).click({ modifiers: ["Shift"], position: { x: 8, y: 8 } });
+    await rows.nth(2).click({ modifiers: ["Shift"], position: { x: 8, y: 8 } });
+    await page.waitForTimeout(150);
+    const a = await seen(page);
+    await page.locator('[data-bulk-action="status"]').selectOption({ index: 2 });
+    await settle(page);
+    return [page, [a, await seen(page)]];
+  },
+  async "list-bulk-move"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/list/");
+    const rows = page.locator(".task-row[data-task-id]");
+    await rows.nth(1).click({ modifiers: ["Shift"], position: { x: 8, y: 8 } });
+    await page.waitForTimeout(100);
+    await page.locator('[data-bulk-action="move"], [data-bulk-action="project"]').first().selectOption({ index: 1 });
+    await settle(page);
+    return [page, [await seen(page)]];
+  },
+  async "comments"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    await openPanel(page, 100);
+    await page.locator(`${panel} textarea[name="body"]`).fill("From the browser <b>not bold</b>\n\n- [ ] a box");
+    await page.locator(`${panel} textarea[name="body"]`).press("Control+Enter");
+    await settle(page);
+    if (!(await seen(page))[1].includes("From the browser")) {
+      await page.locator(`${panel} form:has(textarea[name="body"]) [type="submit"]`).click();
+      await settle(page);
+    }
+    const a = await seen(page);
+    const del = page.locator(`${panel} [hx-post*="/comments/"][hx-post$="/delete/"]`).last();
+    await del.click({ force: true });
+    await page.waitForTimeout(150);
+    const ok = page.locator("#confirm-modal [data-confirm], dialog[open] [data-confirm-accept], dialog[open] button.btn-danger").first();
+    if (await ok.count()) await ok.click();
+    await settle(page);
+    return [page, [a, await seen(page)]];
+  },
+  async "dependencies"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    await openPanel(page, 100);
+    const field = page.locator(`${panel} input[name="task"]`).first();
+    await field.fill("nothing like this", { force: true });
+    await field.press("Enter");
+    await settle(page);
+    const a = await seen(page);
+    const again = page.locator(`${panel} input[name="task"]`).first();
+    await again.fill("#104", { force: true });
+    await again.press("Enter");
+    await settle(page);
+    const b = await seen(page);
+    const remove = page.locator(`${panel} [hx-post$="/dependencies/"][hx-vals*="remove"]`).first();
+    if (await remove.count()) await remove.click({ force: true });
+    await settle(page);
+    return [page, [a, b, await seen(page)]];
+  },
+  async "keyboard"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    await page.keyboard.press("f");
+    await page.waitForSelector("[data-filter-menu].open");
+    await page.keyboard.type("week");
+    await page.keyboard.press("Enter");
+    await settle(page);
+    const a = await seen(page);
+    await page.keyboard.press("Escape");
+    await page.locator("body").click({ position: { x: 600, y: 700 } });
+    await page.keyboard.press("v");
+    await page.waitForURL(/\/list\//);
+    await settle(page);
+    const b = await seen(page);
+    await page.keyboard.press("/");
+    await page.waitForSelector("[data-filter-menu].open");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await settle(page);
+    return [page, [a, b, await seen(page)]];
+  },
+  async "two-people"(side) {
+    const one = await open(side, "owner");
+    const two = await open(side, "member");
+    for (const page of [one, two]) {
+      await go(page, "/board/");
+      await openPanel(page, 100);
+      await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
+      await settle(page);
+    }
+    await one.locator(`${panel} [name="title"]`).fill("Owner saved first");
+    await two.locator(`${panel} [name="notes"]`).fill("member notes, older title");
+    for (const page of [one, two]) {
+      await page.locator(`${panel} [name="title"]`).press("Enter");
+      await settle(page);
+    }
+    await go(one, "/board/");
+    one.errors.push(...two.errors);
+    const out = [await seen(one), (await seen(two))[1]];
+    await two.ctx.close();
+    return [one, out];
+  },
+  async "lost-answer"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/board/");
+    // The server gets the move and answers; the answer never arrives.
+    await page.route("**/board/tasks/*/move/", async (route) => { await route.fetch(); await route.abort("connectionreset"); });
+    const lanes = page.locator(".task-list");
+    const first = lanes.nth(1).locator(".task-card[draggable]").first();
+    const id = await first.getAttribute("data-task-id");
+    await first.dragTo(lanes.nth(2));
+    await settle(page);
+    const a = await seen(page);
+    await page.unroute("**/board/tasks/*/move/");
+    // The person tries again: the move is already made, so nothing happens twice.
+    await page.locator(`.task-card[data-task-id="${id}"]`).dragTo(lanes.nth(2)).catch(() => {});
+    await settle(page);
+    await go(page, "/board/");
+    page.errors = page.errors.filter((e) => !e.includes("ERR_CONNECTION_RESET") && !e.includes("htmx:sendError"));
+    return [page, [id, a, await seen(page)]];
+  },
+  async "mywork"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/my-work/");
+    await page.locator(`.task-row[data-task-id="412"] .task-row-check`).click();
+    await settle(page);
+    const a = await seen(page);
+    await page.locator("[data-lazy-group='later'] summary").click();
+    await settle(page);
+    await page.locator("[data-lazy-group='later'] .lazy-more button").click();
+    await settle(page);
+    const b = await seen(page);
+    await openPanel(page, 400);
+    await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
+    await settle(page);
+    await page.locator(`${panel} [name="due_date"]`).fill("2026-11-05");
+    await page.locator(`${panel} [name="title"]`).press("Enter");
+    await settle(page);
+    const c = await seen(page);
+    await page.locator("[data-new-task]").first().click();
+    await settle(page);
+    await page.locator(`${panel} [name="title"]`).fill("Made on My work");
+    await page.locator(`${panel} [name="title"]`).press("Enter");
+    await settle(page);
+    return [page, [a, b, c, await seen(page)]];
+  },
+  async "calendar-drag"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/calendar/?year=2026&month=11&everyone=1");
+    const day = (d) => page.locator(`.calendar-day-tasks[data-date="${d}"]`);
+    const out = [];
+    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="402"]`).dragTo(day("2026-11-17"));
+    await settle(page);
+    out.push(await seen(page));
+    await page.locator("[data-lazy-group='undated'] summary").click();
+    await settle(page);
+    await page.locator(`[data-lazy-group='undated'] .task-row[draggable]`).first().dragTo(day("2026-11-18"));
+    await settle(page);
+    out.push(await seen(page));
+    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="403"]`).dragTo(page.locator("[data-lazy-group='undated'] summary"));
+    await settle(page);
+    out.push(await seen(page));
+    // Onto the day it is already on: nothing is sent.
+    await page.locator(`.calendar-grid-wrap .task-card[data-task-id="402"]`).dragTo(day("2026-11-17"));
+    await settle(page);
+    out.push(await seen(page));
+    return [page, out];
+  },
+  async "calendar-panel"(side) {
+    const page = await open(side, "owner");
+    await go(page, "/calendar/?year=2026&month=11");
+    const out = [];
+    await openPanel(page, 402);
+    await page.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click();
+    await settle(page);
+    await page.locator(`${panel} [name="due_date"]`).fill("2026-11-19");
+    await page.locator(`${panel} [name="title"]`).press("Enter");
+    await settle(page);
+    out.push(await seen(page));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+    await page.locator('.calendar-day-add[data-due-date="2026-11-20"]').click({ force: true });
+    await settle(page);
+    await page.locator(`${panel} [name="title"]`).fill("Made on the Calendar");
+    await page.locator(`${panel} [name="title"]`).press("Enter");
+    await settle(page);
+    out.push(await seen(page));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(200);
+    await openPanel(page, 403);
+    await page.locator(`${panel} [hx-post$="/delete/"]`).first().click({ force: true });
+    await page.waitForTimeout(200);
+    const ok = page.locator("#confirm-modal [data-confirm], dialog[open] [data-confirm-accept], dialog[open] button.btn-danger").first();
+    if (await ok.count()) await ok.click();
+    await settle(page);
+    out.push(await seen(page));
+    await page.locator('a[aria-label="Next month"]').click();
+    await settle(page);
+    out.push(await seen(page));
+    await page.locator("#calendar-scope").selectOption("ws:10");
+    await settle(page);
+    out.push(await seen(page));
+    await page.locator('input[name="everyone"]').check();
+    await settle(page);
+    out.push(await seen(page));
+    return [page, out];
+  },
+};
+
+// Each state: (page, size) => Promise, run one after another in one tab per screen and theme.
+const SHOTS = {
+  async "board-panel"(p) { await go(p, "/board/"); await openPanel(p, 100); },
+  async "board-panel-edit"(p) { await go(p, "/board/"); await openPanel(p, 100); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await settle(p); },
+  async "board-create"(p) { await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await settle(p); },
+  async "board-create-error"(p) {
+    await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await settle(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await settle(p);
+  },
+  async "board-edit-error"(p) {
+    await go(p, "/board/"); await openPanel(p, 100); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await settle(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await settle(p);
+  },
+  async "dependency-error"(p) {
+    await go(p, "/board/"); await openPanel(p, 100);
+    const f = p.locator(`${panel} input[name="task"]`).first();
+    await f.fill("nothing like this", { force: true }); await f.press("Enter"); await settle(p);
+  },
+  async "filter-menu"(p) { await go(p, "/board/"); await p.locator("[data-filter-trigger]").click(); await p.waitForSelector("[data-filter-menu].open"); },
+  async "filter-pane"(p) { await go(p, "/board/"); await p.locator("[data-filter-trigger]").click(); await p.locator("[data-menu-open]").first().click(); },
+  async "display-menu"(p) { await go(p, "/list/"); await p.locator('button[aria-label="Display"]').click(); await p.waitForSelector(".display-popover.open"); },
+  async "list-selecting"(p, size) {
+    await go(p, "/list/"); await p.locator('button[aria-label="Display"]').click(); await p.locator("[data-select-start]").click();
+    await p.locator(".task-row[data-task-id]").first().click({ position: { x: 8, y: 8 } }); await p.waitForTimeout(150);
+  },
+  async "mywork"(p) { await go(p, "/my-work/"); },
+  async "mywork-later"(p) { await go(p, "/my-work/"); await p.locator("[data-lazy-group='later'] summary").click(); await settle(p); await p.locator("[data-lazy-group='later']").scrollIntoViewIfNeeded(); },
+  async "mywork-panel"(p) { await go(p, "/my-work/"); await openPanel(p, 400); },
+  async "mywork-create"(p) { await go(p, "/my-work/"); await p.locator("[data-new-task]:visible").first().click(); await settle(p); },
+  async "calendar"(p) { await go(p, "/calendar/?year=2026&month=11"); },
+  async "calendar-everyone"(p) { await go(p, "/calendar/?year=2026&month=11&everyone=1"); },
+  async "calendar-more"(p, size) {
+    await go(p, "/calendar/?year=2026&month=11");
+    if (size !== "phone") await p.locator(".calendar-day-more").first().click();
+  },
+  async "calendar-undated"(p) { await go(p, "/calendar/?year=2026&month=11"); await p.locator("[data-lazy-group='undated'] summary").click(); await settle(p); await p.locator("[data-lazy-group='undated']").scrollIntoViewIfNeeded(); },
+  async "calendar-panel"(p) {
+    await go(p, "/calendar/?year=2026&month=11");
+    await p.locator('[data-panel-task="402"]:visible').first().click(); await p.waitForSelector(`${panel} .task-panel-header`); await settle(p);
+  },
+  async "calendar-create"(p, size) {
+    await go(p, "/calendar/?year=2026&month=11");
+    if (size === "phone") await p.locator("[data-new-task]:visible").first().click();
+    else await p.locator('.calendar-day-add[data-due-date="2026-11-20"]').click({ force: true });
+    await settle(p);
+  },
+  async "calendar-create-error"(p) {
+    await go(p, "/calendar/?year=2026&month=11"); await p.locator("[data-new-task]:visible").first().click(); await settle(p);
+    await p.locator(`${panel} [name="title"]`).fill("   "); await p.locator(`${panel} [name="title"]`).press("Enter"); await settle(p);
+  },
+  async "calendar-empty"(p) { await go(p, "/calendar/?year=2019&month=4"); },
+};
+
+const out = {};
+async function side(name) {
+  if (cfg.kind === "flow") {
+    try {
+      const [page, seenList] = await FLOWS[cfg.name](name);
+      const errors = page.errors;
+      await page.ctx.close();
+      return { errors, seen: seenList };
+    } catch (e) { return { errors: [], seen: [], failed: String(e.message || e).slice(0, 600) }; }
+  }
+  const result = { errors: [], failed: "", shots: [] };
+  for (const size of Object.keys(SIZES)) for (const theme of ["light", "dark"]) {
+    const page = await open(name, "owner", size, theme);
+    page.setDefaultTimeout(8000);
+    for (const [state, steps] of Object.entries(SHOTS)) {
+      if (cfg.names.length && !cfg.names.some((n) => state.includes(n))) continue;
+      const key = `${state}-${size}-${theme}`;
+      const before = page.errors.length;
+      try {
+        await steps(page, size);
+        await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+        await page.mouse.move(0, 0);
+        await page.waitForTimeout(250);
+        await page.screenshot({ path: `${cfg.out}/${name}-${key}.png`, animations: "disabled", caret: "hide" });
+        result.shots.push(key);
+      } catch (e) { result.failed += `${key}: ${String(e.message || e).split("\n")[0].slice(0, 200)}\n`; }
+      for (const err of page.errors.slice(before)) result.errors.push(`${state}: ${err}`);
+    }
+    await page.ctx.close();
+  }
+  return result;
+}
+try {
+  out.django = await side("django");
+  out.worker = await side("worker");
+} finally {
+  await browser.close();
+}
+fs.writeFileSync(cfg.result, JSON.stringify(out));
+"""
+
+FLOW_NAMES = [
+    "board-drag", "list-bulk", "list-bulk-move", "comments", "dependencies", "keyboard",
+    "two-people", "lost-answer", "mywork", "calendar-drag", "calendar-panel",
+]
+
+
+def browser_checks(servers, helper, meta):
+    problems = []
+    pw_path = next((p for p in cp.PLAYWRIGHT_CANDIDATES if p and os.path.exists(p)), "")
+    if not pw_path:
+        return ["playwright module not found"]
+    chrome = next((p for p in cp.CHROME_CANDIDATES if p and os.path.exists(p)), "")
+    shots = ca.WORK / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    script = ca.WORK / "browser.mjs"
+    script.write_text(JS)
+
+    schema = helper.call({"cmd": "meta"})
+    json_cols = {tuple(x) for x in schema["json_cols"]}
+    schema["temp_cols_set"] = {tuple(x) for x in schema["temp_cols"]}
+    spec = importlib.util.spec_from_file_location("vtodo_move_export", os.path.join(ca.ROOT, "move", "export.py"))
+    move_export = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(move_export)
+
+    def run(kind, name):
+        cfg = {
+            "playwright": pw_path, "chrome": chrome, "nowSec": ca.FIXED_SEC, "kind": kind, "name": name,
+            "names": NAMES, "out": str(shots), "result": str(ca.WORK / "result.json"),
+            "django": {"base": f"http://127.0.0.1:{servers.django_port}", "tokens": {r: s["django"] for r, s in meta["sessions"].items()}},
+            "worker": {"base": f"http://127.0.0.1:{servers.worker_port}", "tokens": {r: s["port"] for r, s in meta["sessions"].items()}},
+        }
+        (ca.WORK / "cfg.json").write_text(json.dumps(cfg))
+        Path(cfg["result"]).unlink(missing_ok=True)
+        r = cp.run(["node", str(script), str(ca.WORK / "cfg.json")], cwd=ca.ROOT, timeout=1500)
+        if r.returncode or not Path(cfg["result"]).exists():
+            raise RuntimeError(f"browser script failed ({r.returncode}): {(r.stderr or '')[-1500:]}")
+        return json.loads(Path(cfg["result"]).read_text())
+
+    def reset():
+        helper.call({"cmd": "reset"})
+        ca.restore_worker(servers.worker_port)
+
+    def console(name, django, worker):
+        found = []
+        if sorted(django) != sorted(worker):
+            found.append(f"{name}: console differs django={django[:4]} worker={worker[:4]}")
+        odd = [e for e in worker if "status of 422" not in e and "Response Status Error Code 422" not in e]
+        if odd:
+            found.append(f"{name}: worker console errors {odd[:4]}")
+        return found
+
+    if "--shots" not in ARGS:
+        for name in FLOW_NAMES:
+            if NAMES and not any(n in name for n in NAMES):
+                continue
+            reset()
+            res = run("flow", name)
+            d, w = res["django"], res["worker"]
+            probs = []
+            for side, r in (("django", d), ("worker", w)):
+                if r.get("failed"):
+                    probs.append(f"{name}: {side} flow failed: {r['failed']}")
+            probs += console(name, d["errors"], w["errors"])
+            if d["seen"] != w["seen"]:
+                for i, (a, b) in enumerate(zip(d["seen"], w["seen"])):
+                    if a != b:
+                        probs.append(f"{name}: step {i} shows differently\n      django={json.dumps(a)[:700]}\n      worker={json.dumps(b)[:700]}")
+                        break
+            dd = helper.call({"cmd": "dump"})
+            wd = ca.dump_worker(servers.worker_port)
+            probs += [f"{name}: {p}" for p in ca.compare_sessions(dd, wd, meta)]
+            probs += [f"{name}: {p}" for p in ca.compare_tables(dd, wd, schema, move_export, json_cols)][:6]
+            ca.log(f"{'PASS' if not probs else 'FAIL'} flow {name}")
+            for p in probs:
+                ca.log("    " + p[:1500])
+            problems += probs
+
+    if "--flows" not in ARGS:
+        reset()
+        res = run("shots", "")
+        d, w = res["django"], res["worker"]
+        probs = []
+        for side, r in (("django", d), ("worker", w)):
+            if r.get("failed"):
+                probs.append(f"shots: {side} could not reach:\n{r['failed'][:2000]}")
+        probs += console("shots", d["errors"], w["errors"])
+        same = 0
+        for key in sorted(set(d["shots"]) | set(w["shots"])):
+            op, wp = shots / f"django-{key}.png", shots / f"worker-{key}.png"
+            if not op.exists() or not wp.exists():
+                probs.append(f"shot {key}: missing on one side")
+                continue
+            got = cp.compare_png(op, wp)
+            if got.get("error"):
+                probs.append(f"shot {key}: {got['error']}")
+            elif got["pixels"] and (got["max_delta"] > 2 or got["pixels"] > 16):
+                probs.append(f"shot {key}: {got['pixels']} pixels differ, bbox={got['bbox']} max_delta={got['max_delta']}")
+            else:
+                same += 1
+        ca.log(f"{'PASS' if not probs else 'FAIL'} screenshots: {same} of {len(set(d['shots']) | set(w['shots']))} pairs the same")
+        for p in probs[:60]:
+            ca.log("    " + p)
+        problems += probs
+    return problems
+
+
+def main():
+    ca.CASES = []
+    ca.EXTRA_SEEDS = [os.path.join(HERE, "seed_t20.py")]
+    ca.WORK = Path(os.environ.get("VTODO_CHECK_WORK", "/tmp/opencode/vtodo-browser-check"))
+    ca.PG_PREFIX = "vtodo-browser-pg"
+    ca.run_extra_checks = browser_checks
+    sys.argv = [sys.argv[0], "--extra"] + [a for a in ARGS if a in ("--no-build", "--keep")]
+    return ca.main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
