@@ -65,6 +65,7 @@ def main():
     db.parent.mkdir(parents=True, exist_ok=True)
     os.environ["DATABASE_URL"] = f"sqlite:///{db}"
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ.setdefault("DB_POOL", "False")  # one connection is enough; the pool's threads hold up the exit by 20 s
     os.environ.setdefault("SECRET_KEY", "ci-only-test-key-not-production")
     os.environ.setdefault("INTEGRATIONS_ENCRYPTION_KEY", "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=")
     import django

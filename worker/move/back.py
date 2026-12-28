@@ -100,6 +100,7 @@ def main():
         raise SystemExit("back refused: the new app has no move snapshot baseline; load the move with the updated load.py first")
     # Read the whole object state before opening any DB transaction.
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ.setdefault("DB_POOL", "False")  # one connection is enough; the pool's threads hold up the exit by 20 s
     import django
     django.setup()
     from django.db import connection, transaction

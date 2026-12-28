@@ -361,6 +361,7 @@ def main():
     tables_dir.mkdir(exist_ok=True)
 
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    os.environ.setdefault("DB_POOL", "False")  # one connection is enough; the pool's threads hold up the exit by 20 s
     # Move export is a one-shot CLI; avoid psycopg pool shutdown threads taking ~20s at exit.
     os.environ.setdefault("DB_POOL", "False")
     import django
