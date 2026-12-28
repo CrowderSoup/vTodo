@@ -618,6 +618,52 @@ try {
   ok(live.length === 1 && live[0].at === atNow, "import update emits updated live event", live);
   await s1Live.cancel();
   await s2Live.cancel();
+
+  // ---- T7: API and MCP write receipts; Idempotency-Key dedupes only when sent ----
+  const taskCount = async () => (await dump("tasks_task")).length;
+  const createBody = { title: "Receipt task" };
+  const idemHeaders = (key) => ({ ...auth15, "idempotency-key": key });
+  let n0 = await taskCount();
+  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "t10_task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
+  ok(r.status === 200 && r.json?.ok === true, "arm drop after commit", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", createBody, idemHeaders("api-key-1"));
+  ok(r.status === 201 && r.json?.id > 0, "API create with key survives lost response after commit", r.text);
+  const idemId = r.json?.id;
+  ok((await taskCount()) === n0 + 1, "lost response applied once", await taskCount());
+  r = await ctx.call("POST", "api/v1/tasks/", createBody, idemHeaders("api-key-1"));
+  ok(r.status === 201 && r.json?.id === idemId, "same Idempotency-Key returns first answer", r.text);
+  ok((await taskCount()) === n0 + 1, "same Idempotency-Key creates no duplicate", await taskCount());
+  r = await ctx.call("POST", "api/v1/tasks/", createBody, auth15);
+  const plainId = r.json?.id;
+  ok(r.status === 201 && plainId > 0 && (await taskCount()) === n0 + 2, "no key creates normally", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", createBody, auth15);
+  ok(r.status === 201 && r.json?.id !== plainId && (await taskCount()) === n0 + 3, "two deliberate equal tasks without key are kept", r.text);
+  r = await ctx.call("POST", "api/v1/tasks/", createBody, idemHeaders("api-key-2"));
+  ok(r.status === 201 && r.json?.id !== idemId, "different key creates a new task", r.text);
+  ok((await taskCount()) === n0 + 4, "different key counts once", await taskCount());
+
+  await sqlStatements([
+    "INSERT OR REPLACE INTO oauth2_provider_application (id,redirect_uris,client_type,authorization_grant_type,client_secret,name,user_id,skip_authorization,created,updated,algorithm,post_logout_redirect_uris,hash_client_secret,allowed_origins,registration_source,cimd_expires_at,client_id) VALUES (1,'https://client.example/cb','confidential','authorization-code','secret','T7 Test',NULL,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','RS256','',1,'','manual',NULL,'t7-app')",
+    "INSERT OR REPLACE INTO oauth2_provider_accesstoken (id,token,expires,scope,application_id,user_id,created,updated,source_refresh_token_id,id_token_id,token_checksum,resource) VALUES (701,'oauth-t7','2030-01-01T00:00:00Z','tasks',1,1,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z',NULL,NULL,'t7-checksum','[\"https://todo.crowder.cloud/mcp\"]')",
+  ]);
+  const mcpHeaders = (key) => ({
+    accept: "application/json, text/event-stream", "content-type": "application/json",
+    authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW), "idempotency-key": key,
+  });
+  const mcpCall = () => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_task", arguments: { title: "MCP receipt task" } } });
+  n0 = await taskCount();
+  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "t10_task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
+  ok(r.status === 200 && r.json?.ok === true, "arm MCP drop after commit", r.text);
+  r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), mcpHeaders("mcp-key-1"));
+  ok(r.status === 200 && r.text.includes("MCP receipt task"), "MCP create with key survives lost response after commit", r.text);
+  const mcpAnswer = r.text;
+  ok((await taskCount()) === n0 + 1, "MCP lost response applied once", await taskCount());
+  r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), mcpHeaders("mcp-key-1"));
+  ok(r.status === 200 && r.text === mcpAnswer && (await taskCount()) === n0 + 1, "same MCP key returns first answer without duplicate", r.text);
+  r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW) });
+  ok(r.status === 200 && (await taskCount()) === n0 + 2, "MCP create without key creates normally", r.text);
+  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "clear" }, { "x-vtodo-now": String(NOW) });
+  ok(r.status === 200, "clear drop after commit", r.text);
   // no legacy SSE path
   r = await ctx.call("GET", "api/sync/stream/", undefined, {});
   ok(r.status === 404, "no legacy SSE path", `${r.status} ${r.text.slice(0, 120)}`);

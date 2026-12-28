@@ -2,6 +2,37 @@
 /// call as the operation, then dispatch. Generated dispatch is in t01_gate_gen.blood.
 namespace vtodo
 
+fn t01_wrapper_arg_field(args: str, key: str) -> str {
+    let parts = args.split("\n")
+    if parts.len() == 0 { return "" }
+    let .Some(.Str { value: arg0_raw }) = t00_parse(parts[0].clone()) else { return "" }
+    let .Some(.Object { keys, values }) = t00_parse(arg0_raw) else { return "" }
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            match values[i].clone() { .Str { value } => return value, _ => {} }
+        }
+    }
+    ""
+}
+
+/// Runs one guarded object operation, using request_receipts when the write was given a
+/// request id. Errors are answered normally so the receipt records the exact first answer.
+pub fn t01_obj_receipt_dispatch(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage, artery.Sockets, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let rid = t01_wrapper_arg_field(args.clone(), "_request_id")
+    if rid.len() == 0 { return t01_gate_dispatch(o, op, args)? }
+    let key = "${op}:${rid}"
+    let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(key.clone())])?
+    if prior.len() > 0 { return prior[0].text("answer") }
+    let out = t01_gate_dispatch(o, op, args.clone())?
+    let now_iso = t01_wrapper_arg_field(args, "_receipt_now")
+    if now_iso.len() > 0 {
+        let _ = o.exec("INSERT OR REPLACE INTO request_receipts (id, answer, created_at) VALUES (?, ?, ?)", [t00_textv(key), t00_textv(out.clone()), t00_textv(now_iso)])?
+    } else {
+        let _ = o.exec("INSERT OR REPLACE INTO request_receipts (id, answer, created_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))", [t00_textv(key), t00_textv(out.clone())])?
+    }
+    out
+}
+
 pub fn t01_obj_gate_reason(o: artery.Durable, op: str) -> Option<str> needs { artery.Storage } fails { artery.BindingError } {
     let _ = op
     let ever = (o.get("move:ever_opened")? ?? "") == "1"

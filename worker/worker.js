@@ -13,6 +13,7 @@ let envSingleton = null;
 // Test-only barrier: holds one guarded object call in the Worker before it reaches the
 // object, so the closed gate can be raced against a request already past the route check.
 const gateHold = { op: "", reached: false, release: null, objectCalls: 0 };
+const dropAfterCommit = { op: "", count: 0 };
 const gateHoldEnabled = (env) => env?.TEST_MODE === "1" && env?.LOADER_TESTING === "1";
 function takeGateHold(env, op) {
 	if (!gateHoldEnabled(env) || !gateHold.op || gateHold.op !== op) return null;
@@ -240,7 +241,25 @@ export class Data extends BaseData {
 		if (held) await held;
 		const wrapperOp = GATE_WAIT.has(op) ? "t01_obj_call_wait" : "t01_obj_call";
 		const wrappedArgs = JSON.stringify(op) + "\n" + JSON.stringify(args);
-		const [ok, out] = await super.artery(wrapperOp, wrappedArgs, name);
+		let writable = false;
+		try {
+			const first = String(args).split("\n")[0];
+			const encoded = JSON.parse(first);
+			const parsed = typeof encoded === "string" ? JSON.parse(encoded) : encoded;
+			writable = !!(parsed && typeof parsed === "object" && typeof parsed._request_id === "string" && parsed._request_id.length > 0);
+		} catch {}
+		let ok = false, out = "";
+		for (let attempt = 0; attempt < 4; attempt++) {
+			try { [ok, out] = await super.artery(wrapperOp, wrappedArgs, name); }
+			catch (e) { ok = false; out = String(e?.message ?? e); }
+			if (ok && writable && dropAfterCommit.count > 0 && dropAfterCommit.op === op) {
+				dropAfterCommit.count--;
+				ok = false;
+				out = "test: response lost after commit";
+			}
+			if (ok || !writable || attempt === 3) break;
+			await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+		}
 		if (!ok) return [ok, out];
 		let inner;
 		try { inner = JSON.parse(out); } catch { return [false, "vtodo-bad-wrapper"]; }
@@ -281,6 +300,28 @@ export class Data extends BaseData {
 			try { await this.ctx.storage.setAlarm(Date.now() + 60000); } catch {}
 		}
 	}
+}
+async function dropAfterCommitControl(request, env) {
+	const h = new Headers({ "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+	if (!gateHoldEnabled(env)) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: h });
+	const want = env.LOADER_TOKEN ?? "";
+	if (!want) return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: h });
+	if ((request.headers.get("x-loader-token") ?? "") !== want) return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: h });
+	if (request.method === "GET") return new Response(JSON.stringify(dropAfterCommit), { status: 200, headers: h });
+	if (request.method !== "POST") return new Response(JSON.stringify({ error: "method" }), { status: 405, headers: h });
+	let body = {};
+	try { body = await request.json(); } catch { return new Response(JSON.stringify({ error: "bad_json" }), { status: 400, headers: h }); }
+	if (body.action === "arm") {
+		dropAfterCommit.op = String(body.op ?? "");
+		dropAfterCommit.count = Math.max(1, Number(body.count ?? 1) || 1);
+		return new Response(JSON.stringify({ ok: true, ...dropAfterCommit }), { status: 200, headers: h });
+	}
+	if (body.action === "clear") {
+		dropAfterCommit.op = "";
+		dropAfterCommit.count = 0;
+		return new Response(JSON.stringify({ ok: true }), { status: 200, headers: h });
+	}
+	return new Response(JSON.stringify({ error: "action" }), { status: 400, headers: h });
 }
 async function closedGate(url, env, ctx) {
 	const gu = new URL(url.href);
@@ -351,6 +392,7 @@ export default {
 			return new Response("not found\n", { status: 404, headers: h });
 		}
 		if (url.pathname === "/api/_test/gate-hold") return await gateHoldControl(request, env);
+		if (url.pathname === "/api/_test/drop-after-commit") return await dropAfterCommitControl(request, env);
 		if (url.pathname.startsWith("/static/")) {
 			const gr = await closedGate(url, env, ctx);
 			if (gr && gr.status === 503) {
@@ -370,6 +412,9 @@ export default {
 			headers.delete(name);
 		}
 		const nowSec = /^\d{1,12}$/.test(testNow) ? Number(testNow) : Math.floor(Date.now() / 1000);
+		const idemRaw = (request.headers.get("idempotency-key") ?? "").trim();
+		const idem = idemRaw.length > 0 && idemRaw.length <= 200 ? idemRaw : "";
+		headers.set("x-vtodo-request-id", idem || crypto.randomUUID());
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
 		let appMethod = request.method;
