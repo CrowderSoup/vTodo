@@ -40,7 +40,10 @@ import { pathToFileURL } from "node:url";
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const pw = await import(pathToFileURL(cfg.playwright).href);
 const chromium = pw.chromium ?? pw.default?.chromium;
-const browser = await chromium.launch({ headless: true, args: ["--disable-gpu", "--font-render-hinting=none", "--force-color-profile=srgb"], ...(cfg.chrome ? { executablePath: cfg.chrome } : {}) });
+let browser = null;
+async function launchBrowser() {
+  return chromium.launch({ headless: true, args: ["--disable-gpu", "--font-render-hinting=none", "--force-color-profile=srgb", "--num-raster-threads=1", "--disable-partial-raster", "--disable-composited-antialiasing"], ...(cfg.chrome ? { executablePath: cfg.chrome } : {}) });
+}
 const SIZES = { phone: [390, 844], laptop: [1366, 768], wide: [1920, 1080] };
 
 async function open(side, role, size = "laptop", theme = "light") {
@@ -113,6 +116,21 @@ async function submitPanel(page) {
   const btn = page.locator(`${panel} button[type="submit"][form="task-panel-create-form"], ${panel} button[type="submit"][form="task-panel-form"]`).first();
   await btn.click();
   await settle(page);
+}
+async function newTaskButton(page) {
+  const btn = page.locator(".page-head .new-task-btn:visible, .bottombar [data-new-task]:visible, [data-new-task]:visible").first();
+  await btn.click();
+  await waitPanel(page);
+}
+async function triggerFieldError(page) {
+  const sel = page.locator(`${panel} select[name="field_f12"]`).first();
+  await sel.selectOption({ index: 1 });
+  await page.evaluate(() => {
+    const f = document.querySelector("#task-panel-create-form, #task-panel-form");
+    if (f) f.noValidate = true;
+  });
+  await submitPanel(page);
+  await waitFieldError(page);
 }
 const panel = "#task-panel-content";
 async function openPanel(page, id) {
@@ -468,14 +486,14 @@ const FLOWS = {
 const SHOTS = {
   async "board-panel"(p) { await go(p, "/board/"); await openPanel(p, 111); },
   async "board-panel-edit"(p) { await go(p, "/board/"); await openPanel(p, 111); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p); },
-  async "board-create"(p) { await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p); },
+  async "board-create"(p) { await go(p, "/board/"); await newTaskButton(p); },
   async "board-create-error"(p) {
-    await go(p, "/board/"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
+    await go(p, "/board/"); await newTaskButton(p);
+    await p.locator(`${panel} [name="title"]`).fill("Needs a reason"); await triggerFieldError(p);
   },
   async "board-edit-error"(p) {
     await go(p, "/board/"); await openPanel(p, 111); await p.locator(`${panel} [hx-get$="/panel/edit/"]`).first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
+    await p.locator(`${panel} [name="title"]`).fill("Needs a reason"); await triggerFieldError(p);
   },
   async "dependency-error"(p) {
     await go(p, "/board/"); await openPanel(p, 111);
@@ -497,7 +515,7 @@ const SHOTS = {
     await p.locator("[data-lazy-group='later']").scrollIntoViewIfNeeded();
   },
   async "mywork-panel"(p) { await go(p, "/my-work/"); await openPanel(p, 400); },
-  async "mywork-create"(p) { await go(p, "/my-work/"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p); },
+  async "mywork-create"(p) { await go(p, "/my-work/"); await newTaskButton(p); },
   async "calendar"(p) { await go(p, "/calendar/?year=2026&month=11"); },
   async "calendar-everyone"(p) { await go(p, "/calendar/?year=2026&month=11&everyone=1"); },
   async "calendar-more"(p, size) {
@@ -520,8 +538,8 @@ const SHOTS = {
     await waitPanel(p);
   },
   async "calendar-create-error"(p) {
-    await go(p, "/calendar/?year=2026&month=11"); await p.locator("[data-new-task]:visible").first().click(); await waitPanel(p);
-    await p.locator(`${panel} [name="title"]`).fill("   "); await submitPanel(p); await waitFieldError(p);
+    await go(p, "/calendar/?year=2026&month=11"); await newTaskButton(p);
+    await p.locator(`${panel} [name="title"]`).fill("Needs a reason"); await triggerFieldError(p);
   },
   async "calendar-empty"(p) { await go(p, "/calendar/?year=2019&month=4"); },
 };
@@ -529,48 +547,71 @@ const SHOTS = {
 const out = {};
 async function side(name) {
   if (cfg.kind === "flow") {
+    browser = await launchBrowser();
     try {
       const [page, seenList] = await FLOWS[cfg.name](name);
       const errors = page.errors;
       await page.ctx.close();
       return { errors, seen: seenList };
     } catch (e) { return { errors: [], seen: [], failed: String(e.message || e).slice(0, 600) }; }
+    finally { try { await browser.close(); } catch (e) {} }
   }
   if (cfg.kind === "leaks") {
     const rows = [];
     const errors = [];
     const roles = ["owner", "member", "viewer", "outsider", "agent"];
     const paths = ["/board/", "/list/", "/my-work/", "/my-work/later/", "/calendar/?year=2026&month=11&everyone=1", "/calendar/undated/?everyone=1"];
-    for (const role of roles) for (const path of paths) {
-      try {
-        const page = await open(name, role);
-        await go(page, path);
-        rows.push({ role, path, html: await page.content() });
-        errors.push(...page.errors.map((e) => `${role} ${path}: ${e}`));
-        await page.ctx.close();
-      } catch (e) { errors.push(`${role} ${path}: ${String(e.message || e).split("\n")[0].slice(0, 200)}`); }
-    }
+    browser = await launchBrowser();
+    try {
+      for (const role of roles) for (const path of paths) {
+        try {
+          const page = await open(name, role);
+          await go(page, path);
+          rows.push({ role, path, html: await page.content() });
+          errors.push(...page.errors.map((e) => `${role} ${path}: ${e}`));
+          await page.ctx.close();
+        } catch (e) { errors.push(`${role} ${path}: ${String(e.message || e).split("\n")[0].slice(0, 200)}`); }
+      }
+    } finally { try { await browser.close(); } catch (e) {} }
     return { rows, errors };
   }
   const result = { errors: [], failed: "", shots: [] };
   for (const size of Object.keys(SIZES)) for (const theme of ["light", "dark"]) {
-    const page = await open(name, "owner", size, theme);
-    page.setDefaultTimeout(8000);
     for (const [state, steps] of Object.entries(SHOTS)) {
       if (cfg.names.length && !cfg.names.some((n) => state.includes(n))) continue;
+      browser = await launchBrowser();
+      const page = await open(name, "owner", size, theme);
+      page.setDefaultTimeout(8000);
       const key = `${state}-${size}-${theme}`;
       const before = page.errors.length;
       try {
         await steps(page, size);
-        await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+        await page.evaluate(() => {
+          if (document.activeElement) document.activeElement.blur();
+          if (!document.getElementById("__shot_no_motion")) {
+            const st = document.createElement("style");
+            st.id = "__shot_no_motion";
+            st.textContent = "*,*::before,*::after{transition:none!important;animation:none!important}";
+            document.head.appendChild(st);
+          }
+        });
         await page.mouse.move(0, 0);
-        await page.waitForTimeout(250);
+        await page.waitForTimeout(450);
         await page.screenshot({ path: `${cfg.out}/${name}-${key}.png`, animations: "disabled", caret: "hide" });
+        if (cfg.debugRects) {
+          const rects = await page.evaluate(() => [...document.querySelectorAll("*")].map((el) => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            return [el.tagName, el.id, String(el.className || "").slice(0, 80), Math.round(r.x * 100) / 100, Math.round(r.y * 100) / 100, Math.round(r.width * 100) / 100, Math.round(r.height * 100) / 100, cs.color, cs.backgroundColor, cs.borderTopLeftRadius];
+          }));
+          fs.writeFileSync(`/tmp/opencode/rects_${name}_${key}.json`, JSON.stringify(rects));
+        }
         result.shots.push(key);
       } catch (e) { result.failed += `${key}: ${String(e.message || e).split("\n")[0].slice(0, 200)}\n`; }
       for (const err of page.errors.slice(before)) result.errors.push(`${state}: ${err}`);
+      try { await page.ctx.close(); } catch (e) {}
+      try { await browser.close(); } catch (e) {}
     }
-    await page.ctx.close();
   }
   return result;
 }
@@ -578,7 +619,7 @@ try {
   out.django = await side("django");
   out.worker = await side("worker");
 } finally {
-  await browser.close();
+  try { if (browser) await browser.close(); } catch (e) {}
 }
 fs.writeFileSync(cfg.result, JSON.stringify(out));
 """
@@ -611,6 +652,7 @@ def browser_checks(servers, helper, meta):
         cfg = {
             "playwright": pw_path, "chrome": chrome, "nowSec": ca.FIXED_SEC, "kind": kind, "name": name,
             "names": NAMES, "out": str(shots), "result": str(ca.WORK / "result.json"), "vuploadBase": VUPLOAD_BASE,
+            "debugRects": os.environ.get("VTODO_DEBUG_RECTS") == "1",
             "django": {"base": f"http://127.0.0.1:{servers.django_port}", "tokens": {r: s["django"] for r, s in meta["sessions"].items()}},
             "worker": {"base": f"http://127.0.0.1:{servers.worker_port}", "tokens": {r: s["port"] for r, s in meta["sessions"].items()}},
         }
