@@ -141,6 +141,72 @@ try {
   listed = await bucket.list({ prefix: "exports/" });
   const latest1 = JSON.parse(Buffer.from(await (await bucket.get("exports/latest.json")).arrayBuffer()).toString("utf8")).run;
   ok(latest1 !== latest0 && listed.objects.some((o) => o.key === `exports/${latest1}/manifest.json`), "command exported a new published run", { latest0, latest1 });
+  // The object is restarted while the timer request is held after the claim and before
+  // the first piece; the held request then ends. The stale claim must be taken over by
+  // the next minute tick, state must show failed rather than running, a new ask works,
+  // old pieces are removed, and export_now.py says what it is waiting for.
+  {
+    const bucket = await good.mf.getR2Bucket("EXPORTS");
+    const scheduled = () => good.mf.getWorker().then((w) => w.scheduled({ cron: "* * * * *", scheduledTime: new Date() }));
+    const beforeRun = JSON.parse(Buffer.from(await (await bucket.get("exports/latest.json")).arrayBuffer()).toString("utf8")).run;
+    const H = { "x-loader-token": "loadtok" };
+    let r = await good.call("POST", "api/_test/gate-hold", { action: "arm", op: "t23_export_run" }, H);
+    ok(r.status === 200 && r.json?.ok === true, "arm hold before export run", r.text);
+    const pending = good.call("POST", "api/_test/scheduled", { action: "export", nowMs: Date.now() }, H).catch((e) => ({ status: 0, error: String(e) }));
+    let reached = false;
+    for (let i = 0; i < 200; i++) {
+      const g = await good.call("GET", "api/_test/gate-hold", undefined, H);
+      if (g.json?.reached === true) { reached = true; break; }
+      await sleep(10);
+    }
+    ok(reached, "timer reached the hold after claiming the export");
+    const baseNow = Math.floor(Date.now() / 1000);
+    r = await good.call("POST", "_load/export_now", { action: "state" }, { ...H, "x-vtodo-now": String(baseNow) });
+    ok(r.status === 200 && r.json?.state === "running" && r.json?.phase === "claimed" && typeof r.json?.run === "string", "claim is tied to a run and phase", r.text);
+    const deadRun = r.json.run;
+    r = await good.call("POST", "api/_test/gate-hold", { action: "abort" }, H);
+    ok(r.status === 200 && r.json?.aborted === true, "held timer request ended", r.text);
+    await pending;
+    await good.mf.unsafeEvictDurableObject("vtodo-blood", "Data", { name: "vTodo" });
+    // Put partial pieces under the dead run, as a restart during export would leave.
+    await bucket.put(`exports/${deadRun}/tasks_task.0.ndjson`, Buffer.from("{\"id\":1}\n"));
+    r = await good.call("POST", "_load/export_now", { action: "state" }, { ...H, "x-vtodo-now": String(baseNow + 31) });
+    ok(r.status === 200 && r.json?.state === "failed" && /stopped before it finished/.test(r.json?.error) && r.json?.waiting.includes("nothing"),
+      "stale running export becomes failed after its lease, with a reason", r.text);
+    r = await good.call("POST", "_load/export_now", { action: "ask" }, { ...H, "x-vtodo-now": String(baseNow + 31) });
+    ok(r.status === 202 && r.json?.state === "asked", "a new ask is accepted after the lease instead of waiting 8 minutes", r.text);
+    r = await good.call("POST", "_load/export_now", { action: "state" }, { ...H, "x-vtodo-now": String(baseNow + 31) });
+    ok(r.status === 200 && r.json?.state === "asked" && /minute timer/.test(r.json?.waiting), "state says it waits for the minute timer", r.text);
+    r = await good.call("POST", "api/_test/scheduled", { action: "scheduled", nowMs: (baseNow + 31) * 1000 }, H);
+    const ex = r.json?.jobs?.find((j) => j.job === "export");
+    ok(r.status === 200 && ex?.ok === true && ex?.detail?.ok === true, "timer takes over the stale claim the same night", r.text.slice(0, 500));
+    const afterRun = JSON.parse(Buffer.from(await (await bucket.get("exports/latest.json")).arrayBuffer()).toString("utf8")).run;
+    ok(afterRun !== beforeRun && afterRun !== deadRun && ex?.detail?.run === afterRun, "takeover publishes a new run", { beforeRun, deadRun, afterRun });
+    const left = await bucket.list({ prefix: `exports/${deadRun}/` });
+    ok(left.objects.length === 0, "dead run pieces are removed", left.objects.map((o) => o.key));
+    r = await good.call("POST", "_load/export_now", { action: "state" }, { ...H, "x-vtodo-now": String(baseNow + 31) });
+    ok(r.status === 200 && r.json?.state === "done" && r.json?.error === "", "state is done after takeover", r.text);
+  }
+
+  // export_now.py says what it is waiting for while an export is asked and running.
+  {
+    const H = { "x-loader-token": "loadtok" };
+    let r = await good.call("POST", "_load/export_now", { action: "ask" }, H);
+    ok(r.status === 202, "ask for the waiting-message test", r.text);
+    const child = spawn(py, [path.join(root, "move", "export_now.py"), "--url", good.base, "--bucket", "vtodo-test-files", "--token-file", tokenFile, "--wait", "1"], {
+      cwd: root,
+      env: { ...process.env, R2_ENDPOINT: `${good.base}/cdn-cgi/local/r2/s3`, R2_ACCESS_KEY_ID: "test-access", R2_SECRET_ACCESS_KEY: "test-secret" },
+    });
+    let out = "";
+    child.stdout.on("data", (b) => { out += b; });
+    const finished = finish(child);
+    await sleep(2600);
+    ok(out.includes("asked; it starts within a minute") && out.includes("asked: waiting for the minute timer to start the export"),
+      "export_now.py says it waits for the minute timer", out);
+    await (await good.mf.getWorker()).scheduled({ cron: "* * * * *", scheduledTime: new Date() });
+    const done = await finished;
+    ok(done.code === 0 && out.includes("export ok: vtodo run="), "waiting command finishes ok after the timer", `${done.code} ${out} ${done.err}`);
+  }
 } finally {
   await good.mf.dispose();
   fs.rmSync(good.state, { recursive: true, force: true });
@@ -177,6 +243,6 @@ const routesSrc = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "u
 ok(routesSrc.includes("fn load_export_now") && routesSrc.includes("guard(req.clone(), false)") && routesSrc.includes("artery.equal(a, b)"),
   "export_now is protected by the constant-time loader guard");
 const jobsSrc = fs.readFileSync(path.join(root, "app", "t23_jobs.blood"), "utf8");
-ok(jobsSrc.includes('t23_job_claim_key(T23_JOB_EXPORT.clone())') && jobsSrc.includes('t23_job_set_next(o, T23_JOB_EXPORT.clone(), mut_now)'),
+ok(jobsSrc.includes('t23_export_claim_key()') && jobsSrc.includes('t23_job_set_next(o, T23_JOB_EXPORT.clone(), mut_now)'),
   "ask marks the timer's export job and checks its claim lock");
 console.log(`${checks} export-now checks`);

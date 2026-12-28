@@ -12,7 +12,7 @@ import { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_RECEIPT } from "./gate_exem
 let envSingleton = null;
 // Test-only barrier: holds one guarded object call in the Worker before it reaches the
 // object, so the closed gate can be raced against a request already past the route check.
-const gateHold = { op: "", reached: false, release: null, objectCalls: 0 };
+const gateHold = { op: "", reached: false, release: null, reject: null, objectCalls: 0 };
 const dropAfterCommit = { op: "", count: 0 };
 // Test-only: how long each object call of the request with x-bench ran inside the object.
 let benchOps = null;
@@ -21,7 +21,7 @@ function takeGateHold(env, op) {
 	if (!gateHoldEnabled(env) || !gateHold.op || gateHold.op !== op) return null;
 	gateHold.op = "";
 	gateHold.reached = true;
-	return new Promise((resolve) => { gateHold.release = resolve; });
+	return new Promise((resolve, reject) => { gateHold.release = resolve; gateHold.reject = reject; });
 }
 installOutboundFetch({
 	timeoutMs: 10000,
@@ -392,19 +392,26 @@ async function gateHoldControl(request, env) {
 	if (action === "arm") {
 		const op = String(body?.op ?? "");
 		if (!op || gateHold.op || gateHold.release) return new Response(JSON.stringify({ error: "busy" }), { status: 409, headers: h });
-		gateHold.op = op; gateHold.reached = false; gateHold.release = null;
+		gateHold.op = op; gateHold.reached = false; gateHold.release = null; gateHold.reject = null;
 		return new Response(JSON.stringify({ ok: true, armed: op }), { status: 200, headers: h });
 	}
 	if (action === "release") {
 		const had = !!gateHold.release;
 		const release = gateHold.release;
-		gateHold.release = null;
+		gateHold.release = null; gateHold.reject = null;
 		if (release) release();
 		return new Response(JSON.stringify({ ok: true, released: had }), { status: 200, headers: h });
 	}
+	if (action === "abort") {
+		const had = !!gateHold.reject;
+		const reject = gateHold.reject;
+		gateHold.release = null; gateHold.reject = null; gateHold.op = ""; gateHold.reached = false;
+		if (reject) reject(new Error("held request ended"));
+		return new Response(JSON.stringify({ ok: true, aborted: had }), { status: 200, headers: h });
+	}
 	if (action === "reset") {
 		const release = gateHold.release;
-		gateHold.release = null; gateHold.op = ""; gateHold.reached = false; gateHold.objectCalls = 0;
+		gateHold.release = null; gateHold.reject = null; gateHold.op = ""; gateHold.reached = false; gateHold.objectCalls = 0;
 		if (release) release();
 		return new Response(JSON.stringify({ ok: true }), { status: 200, headers: h });
 	}

@@ -21,6 +21,89 @@ pub fn t23_job_interval(job: str) -> i64 {
 fn t23_job_key(job: str) -> str { "t23:job:${job}" }
 fn t23_job_claim_key(job: str) -> str { "t23:job:${job}:claim" }
 
+pub const T23_EXPORT_CLAIM_LEASE_MS: i64 = 30000;
+pub fn t23_export_claim_key() -> str { "t23:job:export:claim" }
+fn t23_export_cleanup_key() -> str { "t23:export:cleanup" }
+
+struct T23ExportClaim {
+    pub present: bool = false
+    pub run: str = ""
+    pub started_ms: i64 = 0
+    pub heartbeat_ms: i64 = 0
+    pub until_ms: i64 = 0
+    pub phase: str = ""
+}
+
+pub fn t23_export_claim_parse(raw: str) -> T23ExportClaim {
+    if raw.len() == 0 { return T23ExportClaim {} }
+    if vsuite.trim(raw.clone()).starts_with("{") {
+        let .Some(v) = t00_parse(raw.clone()) else { return T23ExportClaim {} }
+        let until = t00_i64_arg(v.clone(), "lease_until_ms", 0)
+        if until <= 0 { return T23ExportClaim {} }
+        return T23ExportClaim {
+            present: true,
+            run: t00_str_arg(v.clone(), "run", ""),
+            started_ms: t00_i64_arg(v.clone(), "started_ms", 0),
+            heartbeat_ms: t00_i64_arg(v.clone(), "heartbeat_ms", 0),
+            until_ms: until,
+            phase: t00_str_arg(v, "phase", ""),
+        }
+    }
+    let n: i64 = try { std.num.parse_i64(raw.clone())? } catch { _ => 0 }
+    if n > 0 { return T23ExportClaim { present: true, until_ms: n } }
+    T23ExportClaim {}
+}
+
+pub fn t23_export_claim_json(run: str, started_ms: i64, heartbeat_ms: i64, until_ms: i64, phase: str) -> str {
+    t00_jobj([
+        ("run", t00_jstr(run)), ("started_ms", t00_jnum(started_ms)),
+        ("heartbeat_ms", t00_jnum(heartbeat_ms)), ("lease_until_ms", t00_jnum(until_ms)),
+        ("phase", t00_jstr(phase)),
+    ])
+}
+
+fn t23_export_run_safe(run: str) -> bool {
+    if run.len() == 0 || run.len() > 120 { return false }
+    for i in 0..run.len() {
+        let c = run.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45) { return false }
+    }
+    true
+}
+
+fn t23_export_queue_cleanup(o: artery.Durable, run: str) needs { artery.Storage } fails { artery.BindingError } {
+    if !t23_export_run_safe(run.clone()) { return }
+    let cur = o.get(t23_export_cleanup_key())? ?? ""
+    for p in cur.split(",") { if vsuite.trim(p.clone()) == run { return } }
+    let next = if cur.len() == 0 { run.clone() } else { "${cur},${run}" }
+    o.put(t23_export_cleanup_key(), next)?
+}
+
+fn t23_export_new_run(o: artery.Durable, now_ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let iso = t23_iso_from_ms(o, now_ms)?
+    let stamp = ""
+    if iso.len() >= 19 {
+        for c in iso[0..19].chars() {
+            if c == '-' || c == ':' { continue }
+            stamp.push_scalar(c)
+        }
+    }
+    let nrows = o.sql("SELECT lower(hex(randomblob(4))) AS h", [])?
+    let nonce = if nrows.len() > 0 { nrows[0].text("h") } else { "00000000" }
+    "${stamp}-${nonce}"
+}
+
+fn t23_export_waiting_text(state: str, c: T23ExportClaim) -> str {
+    if state == "asked" { return "the minute timer to start the export" }
+    if state == "running" {
+        if c.phase.len() > 0 { return "the export to finish (${c.phase})" }
+        return "the export to finish"
+    }
+    if state == "failed" { return "nothing; the export failed" }
+    if state == "done" { return "nothing; the export is published" }
+    "the export to be asked for"
+}
+
 pub fn t23_iso_from_ms(o: artery.Durable, ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch') AS t", [t00_value(ms)])?
     if rows.len() == 0 { return "1970-01-01T00:00:00.000Z" }
@@ -127,7 +210,13 @@ pub fn t23_jobs_plan(o: artery.Durable, args_json: str) -> str needs { artery.St
         for job in t23_job_names() {
             let raw = t23_job_state_json(o, job.clone())?
             let .Some(sv) = t00_parse(raw) else { continue }
-            if t00_i64_arg(sv, "next_run_ms", 0) <= mut_now { selected.push(t00_jstr(job.clone())) }
+            let mut_due = t00_i64_arg(sv, "next_run_ms", 0) <= mut_now
+            if !mut_due && job == T23_JOB_EXPORT {
+                let cr = o.get(t23_export_claim_key())? ?? ""
+                let ec = t23_export_claim_parse(cr)
+                if ec.present && ec.until_ms <= mut_now { mut_due = true }
+            }
+            if mut_due { selected.push(t00_jstr(job.clone())) }
         }
     }
     let states: Vec<str> = []
@@ -157,18 +246,39 @@ pub fn t23_job_claim(o: artery.Durable, args_json: str) -> str needs { artery.St
     if t23_job_interval(job.clone()) == 0 { return t00_err("unknown_job") }
     t23_jobs_ensure(o, mut_now)?
     let claim_raw = o.get(t23_job_claim_key(job.clone()))? ?? "0"
-    let claim_until: i64 = try { std.num.parse_i64(claim_raw)? } catch { _ => 0 }
-    if claim_until > mut_now {
-        return t00_ok([("job", t00_jstr(job)), ("claimed", "false"), ("busy", "true"), ("claim_until_ms", t00_jnum(claim_until))])
+    let mut_claim_until: i64 = 0
+    let mut_stale_run = ""
+    let mut_active_claim = T23ExportClaim {}
+    if job == T23_JOB_EXPORT {
+        let ec = t23_export_claim_parse(claim_raw.clone())
+        mut_active_claim = ec.clone()
+        mut_claim_until = ec.until_ms
+        if ec.present && ec.until_ms > mut_now {
+            return t00_ok([("job", t00_jstr(job)), ("claimed", "false"), ("busy", "true"), ("claim_until_ms", t00_jnum(mut_claim_until)), ("waiting", t00_jstr(t23_export_waiting_text("running".clone(), ec)))])
+        }
+        if ec.present && ec.run.len() > 0 { mut_stale_run = ec.run.clone() }
+    } else {
+        mut_claim_until = try { std.num.parse_i64(claim_raw)? } catch { _ => 0 }
+        if mut_claim_until > mut_now {
+            return t00_ok([("job", t00_jstr(job)), ("claimed", "false"), ("busy", "true"), ("claim_until_ms", t00_jnum(mut_claim_until))])
+        }
     }
-    let lease_until = mut_now + 480000
-    o.put(t23_job_claim_key(job.clone()), "${lease_until}")?
+    let _ = mut_active_claim
+    let mut_lease_until = mut_now + 480000
+    if job == T23_JOB_EXPORT {
+        if mut_stale_run.len() > 0 { t23_export_queue_cleanup(o, mut_stale_run.clone())? }
+        let run = t23_export_new_run(o, mut_now)?
+        mut_lease_until = mut_now + T23_EXPORT_CLAIM_LEASE_MS
+        o.put(t23_export_claim_key(), t23_export_claim_json(run, mut_now, mut_now, mut_lease_until, "claimed".clone()))?
+    } else {
+        o.put(t23_job_claim_key(job.clone()), "${mut_lease_until}")?
+    }
     t23_job_set_next(o, job.clone(), mut_now + t23_job_interval(job.clone()))?
     if job == T23_JOB_EXPORT {
         o.put("t23:export_now:state", "running".clone())?
         o.put("t23:export_now:error", "".clone())?
     }
-    t00_ok([("job", t00_jstr(job)), ("claimed", "true"), ("busy", "false"), ("claim_until_ms", t00_jnum(lease_until)), ("state", t23_job_state_json(o, job)?)])
+    t00_ok([("job", t00_jstr(job)), ("claimed", "true"), ("busy", "false"), ("claim_until_ms", t00_jnum(mut_lease_until)), ("state", t23_job_state_json(o, job)?)])
 }
 
 pub fn t23_job_finish(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -264,10 +374,10 @@ pub fn t23_export_ask(o: artery.Durable, args_json: str) -> str needs { artery.S
         return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("vTodo isn't open: an export is only made of an app that is"))])
     }
     t23_jobs_ensure(o, mut_now)?
-    let claim_raw = o.get(t23_job_claim_key(T23_JOB_EXPORT.clone()))? ?? "0"
-    let claim_until: i64 = try { std.num.parse_i64(claim_raw)? } catch { _ => 0 }
-    if claim_until > mut_now {
-        return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("an export is running"))])
+    let claim_raw = o.get(t23_export_claim_key())? ?? ""
+    let ec = t23_export_claim_parse(claim_raw)
+    if ec.present && ec.until_ms > mut_now {
+        return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("an export is running")), ("waiting", t00_jstr(t23_export_waiting_text("running".clone(), ec)))])
     }
     o.put("t23:export_now:state", "asked".clone())?
     o.put("t23:export_now:error", "".clone())?
@@ -276,8 +386,23 @@ pub fn t23_export_ask(o: artery.Durable, args_json: str) -> str needs { artery.S
 }
 
 pub fn t23_export_now_state(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let _ = args_json
-    let state = o.get("t23:export_now:state")? ?? "none"
-    let err = o.get("t23:export_now:error")? ?? ""
-    t00_jobj([("ok", "true"), ("state", t00_jstr(state)), ("error", t00_jstr(err))])
+    let mut_now = if t00_parse(args_json.clone()) is .Some(v) { t00_i64_arg(v, "now_ms", 0) } else { 0 }
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    let mut_state = o.get("t23:export_now:state")? ?? "none"
+    let mut_err = o.get("t23:export_now:error")? ?? ""
+    let cr = o.get(t23_export_claim_key())? ?? ""
+    let ec = t23_export_claim_parse(cr)
+    if mut_state == "running" && (!ec.present || ec.until_ms <= mut_now) {
+        mut_state = "failed".clone()
+        mut_err = "the export stopped before it finished; the minute timer will try again".clone()
+        o.put("t23:export_now:state", mut_state.clone())?
+        o.put("t23:export_now:error", mut_err.clone())?
+    }
+    let waiting = t23_export_waiting_text(mut_state.clone(), ec.clone())
+    t00_jobj([
+        ("ok", "true"), ("state", t00_jstr(mut_state)), ("error", t00_jstr(mut_err)),
+        ("waiting", t00_jstr(waiting)),
+        ("phase", if ec.phase.len() > 0 { t00_jstr(ec.phase) } else { t00_jnull() }),
+        ("run", if ec.run.len() > 0 { t00_jstr(ec.run) } else { t00_jnull() }),
+    ])
 }
