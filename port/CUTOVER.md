@@ -9,6 +9,35 @@ before a load has started. `open.py` compares every row and every sequence with 
 the old database and opens only when all of them match; there is no force option. Once opened
 (also after `close.py`) load and open refuse forever. The old server and database are only read.
 
+## Antigen mapping tool (for the window program and the operator)
+
+The tool is **`worker/move/mapping.py`** (run with vTodo's `.venv/bin/python`, after
+`open.py` and before the first backup and the names):
+
+```sh
+.venv/bin/python worker/move/mapping.py --url "$VTODO" --token-file "$TT" \
+  --mapping /path/to/antigen-mapping.json
+```
+
+It reads the reviewed mapping file (the vHub-style `{"issuer": ..., "accounts": [...]}`
+file, also accepting plain lists, `links`, or a dict) and matches each entry to a vTodo
+human account by verified email first, then username, then an explicit vTodo `account_id`
+(an `account_id` from another app's mapping is ignored when an email or username is
+given). It shows the matches and stops before writing anything if any human account is
+unmatched, an entry matches nobody, two entries match one account or sub, an existing
+link conflicts, or an email match is doubtful. With no problems it asks for a deliberate
+`yes` on stdin; the window program can pass `--yes` (or type `yes`) to apply. It prints
+`applied N link(s)` and is safe to run twice (`applied 0` the second time; `unlinked: true`
+entries and agents are left unlinked). The window program may therefore call it as:
+
+```sh
+.venv/bin/python worker/move/mapping.py --url "$VTODO" --token-file "$TT" \
+  --mapping "$MAPPING" --yes
+```
+
+The existing `/_load/admin/mapping-review` and `/_load/admin/mapping-apply` routes remain
+the protected door it uses.
+
 ## 1. Days before (nobody waits)
 
 - [ ] The proofs pass on the commit that is deployed: `worker/dev/move_proof.py`,
