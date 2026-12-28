@@ -153,7 +153,7 @@ post("complete-recurring-member", "/my-work/tasks/106/complete/", "member", **HX
 post("complete-recurring-agent", "/my-work/tasks/412/complete/", "agent", **HXMW)
 post("complete-nohx", "/my-work/tasks/400/complete/")
 post("complete-other-workspace-header", "/my-work/tasks/400/complete/", workspace_header=14, **HXMW)
-post("complete-bad-workspace-header", "/my-work/tasks/400/complete/", workspace_header=999, **HXMW)
+post("complete-bad-workspace-header", "/my-work/tasks/400/complete/", workspace_header=999, allow_bug=["#16"], **HXMW)
 for mode in ("no_cookie", "wrong", "no_token", "form"):
     post(f"complete-csrf-{mode}", "/my-work/tasks/400/complete/", csrf=mode, **HXMW)
 post("complete-signedout-csrf", "/my-work/tasks/400/complete/", None, csrf="no_cookie")

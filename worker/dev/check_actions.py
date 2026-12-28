@@ -1481,6 +1481,9 @@ def main():
                 if "#12" in allow and (pr.startswith("status: django=500") or pr.startswith("html differs") or pr.startswith("content-type") or pr.startswith("header content-") or pr.startswith("header vary") or pr.startswith("header set-cookie") or pr.startswith("header x-") or pr.startswith("header cross-")):
                     if new["status"] in (422, 200):
                         ok = True
+                if "#16" in allow and (pr.startswith("table tasks_task row") or pr.startswith("table tasks_task: rows differ") or pr.startswith("table tasks_taskactivity")):
+                    if new["status"] == 404:
+                        ok = True
                 if ok:
                     allowed_here.append((pr, allow))
                 else:
