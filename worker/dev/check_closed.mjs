@@ -46,7 +46,7 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
     const method = m[1].toUpperCase();
     const p = m[2];
     if (p.includes("*")) continue;
-    if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/t02/") || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state")) {
+    if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/t02/") || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state") || p.startsWith("/_load/admin/")) {
       routes.set(p, method);
     }
   }
