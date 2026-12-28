@@ -41,10 +41,10 @@ Time inside the object, fastest of four, on a busy machine:
 | Board / List / My work / Calendar | 46 / 47 / 13 / 11 ms |
 | project, workspace and settings pages | up to 30 ms |
 | calendar export, 20,000 tasks (4.2 MB) | 73 ms (was 289) |
-| change / move / delete one task on the board | 68 / 57 / 58 ms (was 155 / 126 / 146) |
+| change / move / delete one task on the board | 46 / 33 / 33 ms (was 155 / 126 / 146) |
 | list bulk with 200 tasks: due, status, complete, move | 33 to 37 ms (was a 503 above about 95 tasks) |
 
 With all 20,000 tasks unfinished on one board every action works, but the answer is the whole
-board (18 MB of HTML): the page takes 270 ms in the object, a change of one task about 500 ms.
+board (18 MB of HTML): the page takes 270 ms in the object, a change of one task 260 to 290 ms.
 Django sends the same page. An answer over 1 MB is kept in parts in `request_receipts`,
 because one value in the object's SQLite can't be over 2 MB.
