@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 
@@ -21,6 +20,7 @@ ROOT = os.path.dirname(WORKER)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(ROOT), "vSuite-blood", "common", "backup"))
 import restore
+import backup as common_backup
 import export as move_export
 
 
@@ -37,7 +37,7 @@ class Object:
     def call(self, path, body=None, method="POST", allow_gzip=False):
         def once():
             data = None if body is None else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            headers = {"x-loader-token": self.key, "user-agent": "vsuite-restore/1"}
+            headers = {"x-loader-token": self.key, "user-agent": "vtodo-move/1"}
             if data is not None:
                 headers["content-type"] = "application/json"
             req = urllib.request.Request(f"{self.url}/_load/{path}", data=data, method=method, headers=headers)
@@ -208,12 +208,26 @@ class VTodo(restore.App):
         if not manifest_key:
             raise restore.RestoreError("the backup export has no manifest")
         meta = files[manifest_key]
-        tmpdir = "/tmp/opencode" if os.path.isdir("/tmp/opencode") else None
-        with tempfile.TemporaryDirectory(prefix="vtodo-restore-meta-", dir=tmpdir) as td:
-            path = os.path.join(td, "manifest.json")
-            b.fetch("exports", meta, path)
-            with open(path, encoding="utf-8") as f:
-                manifest = json.load(f)
+        digest = str(meta.get("sha256", ""))
+        if not digest:
+            raise restore.RestoreError("the backup export manifest has no checksum")
+        if b.offsite:
+            path = b.folder / "vtodo" / "exports" / f"{digest}.age"
+            if not path.exists():
+                raise restore.RestoreError("the backup export manifest file is missing")
+            data = common_backup.age_decrypt_bytes(path, b.identity, b.age)
+        else:
+            path = b.folder / "vtodo" / "exports" / f"{digest}.bin"
+            try:
+                data = path.read_bytes()
+            except OSError as e:
+                raise restore.RestoreError(f"the backup export manifest file is missing: {e}")
+        if hashlib.sha256(data).hexdigest() != digest or (meta.get("size") is not None and len(data) != int(meta["size"])):
+            raise restore.RestoreError("the backup export manifest checksum or size is wrong")
+        try:
+            manifest = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            raise restore.RestoreError(f"the backup export manifest is not JSON: {e}")
         self.backup_run = run
         self.manifest_sha = str(meta.get("sha256", ""))
         manifest_tables = {t.get("table") for t in manifest.get("tables", []) if isinstance(t, dict) and t.get("table")}

@@ -27,7 +27,7 @@ def post(url, key, path, body):
     data = json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         url.rstrip("/") + "/" + path.lstrip("/"), data=data, method="POST",
-        headers={"content-type": "application/json", "x-loader-token": key, "user-agent": "vtodo-mapping/1"},
+        headers={"content-type": "application/json", "x-loader-token": key, "user-agent": "vtodo-move/1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
