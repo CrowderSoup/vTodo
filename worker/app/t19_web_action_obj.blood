@@ -220,7 +220,7 @@ pub fn t19_obj_dependencies(o: artery.Durable, task_id: i64, ws: i64) -> str nee
 }
 
 pub fn t19_obj_assignee_options(o: artery.Durable, viewer_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
+    let rows = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
     let me_idx: i64 = -1
     let list: Vec<str> = []
     for i in 0..rows.len() {
@@ -270,30 +270,10 @@ pub fn t19_obj_known_tags(o: artery.Durable, ws: i64) -> str needs { artery.Stor
 }
 
 fn t19_obj_project_options(o: artery.Durable, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(ws)])?
-    let ids: Vec<i64> = []
-    let names: Vec<str> = []
-    for i in 0..rows.len() { ids.push(rows[i].int("id")); names.push(rows[i].text("name")) }
-    // sort by lower(name), keep id order ties (Project Meta ordering Lower(name))
-    let order: Vec<i64> = []
-    for i in 0..ids.len() {
-        let item = i.to_i64()
-        let next: Vec<i64> = []
-        let inserted = false
-        for j in 0..order.len() {
-            if !inserted {
-                let a = t19_lower(names[item.to_u64()].clone())
-                let b = t19_lower(names[order[j].to_u64()].clone())
-                if t19_cmp_utf8(a, b) < 0 { next.push(item); inserted = true }
-            }
-            next.push(order[j])
-        }
-        if !inserted { next.push(item) }
-        order = next
-    }
+    let rows = t00_sort_rows(o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(ws)])?, "name".clone(), true, "".clone(), false)
     let out: Vec<str> = []
-    for idx in order {
-        out.push(t00_jobj([("id", t00_jnum(ids[idx.to_u64()])), ("name", t00_jstr(names[idx.to_u64()].clone()))]))
+    for r in rows {
+        out.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name")))]))
     }
     t00_jarr(out)
 }
@@ -314,7 +294,7 @@ pub fn t19_obj_field_inputs(o: artery.Durable, viewer_id: i64, ws: i64, fv_text:
     let fv_doc = t00_parse(fv_text.clone()) ?? std.json.Value.Null
     let fr_doc = t00_parse(fr_text.clone()) ?? std.json.Value.Null
     let posted_doc = t00_parse(posted_json.clone()) ?? (t00_parse("{}") ?? std.json.Value.Null)
-    let people_rows = o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
+    let people_rows = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
     let items: Vec<str> = []
     for fi in 0..fields.len() {
         let f = fields[fi].clone()
@@ -499,33 +479,17 @@ pub fn t19_obj_active_scope(o: artery.Durable, sess: std.json.Value, active_ws: 
     (bid, f.project.clone())
 }
 
-fn t19_obj_lower_name(s: str) -> str { t19_lower(s.clone()) }
-
 pub fn t19_obj_project_nav(o: artery.Durable, uid: i64, active_ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let spaces = t10_spaces(o, uid)?
-    // sort by (kind != personal, lower(name))
-    let sorted: Vec<T10Space> = []
+    // Python sorted by (kind != personal, lower(name)): code-point order, keys once.
+    let keys: Vec<T00Keyed> = []
     for i in 0..spaces.len() {
-        let item = spaces[i].clone()
-        let next: Vec<T10Space> = []
-        let mut_ins = false
-        for j in 0..sorted.len() {
-            if !mut_ins {
-                let a_personal = item.kind != "personal"
-                let b_personal = sorted[j].kind != "personal"
-                let mut_before = false
-                if a_personal != b_personal { mut_before = !a_personal && b_personal }
-                else { mut_before = t19_cmp_utf8(t19_obj_lower_name(item.name.clone()), t19_obj_lower_name(sorted[j].name.clone())) < 0 }
-                if mut_before { next.push(item.clone()); mut_ins = true }
-            }
-            next.push(sorted[j].clone())
-        }
-        if !mut_ins { next.push(item.clone()) }
-        sorted = next
+        let first = if spaces[i].kind == "personal" { "0".clone() } else { "1".clone() }
+        keys.push(T00Keyed { idx: i.to_i64(), k1: first, k2: t19_lower(spaces[i].name.clone()), id: spaces[i].ws_id })
     }
     let out: Vec<str> = []
-    for i in 0..sorted.len() {
-        let s = sorted[i].clone()
+    for ki in t00_keyed_order(keys) {
+        let s = spaces[ki.to_u64()].clone()
         let prows = t20m_projects(o, t00_jarr([t00_jnum(s.ws_id)]))?
         let pj: Vec<str> = []
         for j in 0..prows.len() {
@@ -654,7 +618,7 @@ fn t19_obj_dependencies_ctx(o: artery.Durable, task_id: i64, ws: i64) -> str nee
 }
 
 fn t19_obj_assignees_ctx(o: artery.Durable, viewer_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
+    let rows = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
     // Django assignable_users ordering? then sorted key u.pk != user.pk (stable) => viewer first, rest in queryset order
     let items: Vec<str> = []
     let me_items: Vec<str> = []
@@ -757,7 +721,7 @@ pub fn t19_obj_field_inputs_json(o: artery.Durable, ws: i64, fv_text: str, fr_te
     let fv_doc = t00_parse(fv_text.clone()) ?? std.json.Value.Null
     let fr_doc = t00_parse(fr_text.clone()) ?? std.json.Value.Null
     let posted_doc = t00_parse(posted_json.clone()) ?? std.json.Value.Null
-    let people = o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
+    let people = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
     let items: Vec<str> = []
     for i in 0..rows.len() {
         let r = rows[i].clone()
@@ -901,7 +865,7 @@ pub fn t19_obj_create_ctx(o: artery.Durable, uid: i64, active_ws: i64, can_write
         }
         mut_project_value = mut_pv
     }
-    let prows = o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0 ORDER BY lower(name), id", [t00_value(active_ws)])?
+    let prows = t00_sort_rows(o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(active_ws)])?, "name".clone(), true, "".clone(), false)
     let proj_opts: Vec<str> = []
     for i in 0..prows.len() { proj_opts.push(t00_jobj([("id", t00_jnum(prows[i].int("id"))), ("name", t00_jstr(prows[i].text("name")))])) }
     let inputs = t19_obj_field_inputs_json(o, active_ws, "{}".clone(), "{}".clone(), posted_fields_json)?

@@ -9,8 +9,8 @@ fn t15_user_name(row: artery.Row) -> str {
 fn t15_role_read(role: str) -> bool { t10_can_read(role) }
 
 fn t15_assignable_rows(o: artery.Durable, ws: i64) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, u.parent_id AS parent_id FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')))) ORDER BY u.kind, u.display_name, u.id", [t00_value(ws), t00_value(ws)])?
-    rows
+    let rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, u.parent_id AS parent_id FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?
+    t00_sort_rows(rows, "kind".clone(), false, "display_name".clone(), false)
 }
 
 fn t15_assignee_json(r: artery.Row) -> str {
@@ -138,33 +138,6 @@ fn t15_project_json_exact(o: artery.Durable, r: artery.Row) -> str needs { arter
     ])
 }
 
-fn t15_sort_key(raw: str) -> str {
-    let out = ""
-    for c in raw.chars() {
-        if c >= 65 && c <= 90 { out.push_scalar(c + 32) }
-        else if c >= 224 && c <= 229 { out.push("a") }
-        else if c == 230 { out.push("ae") }
-        else if c == 231 { out.push("c") }
-        else if c >= 232 && c <= 235 { out.push("e") }
-        else if c >= 236 && c <= 239 { out.push("i") }
-        else if c == 241 { out.push("n") }
-        else if c >= 242 && c <= 246 || c == 248 { out.push("o") }
-        else if c >= 249 && c <= 252 { out.push("u") }
-        else if c == 253 || c == 255 { out.push("y") }
-        else if c == 223 { out.push("ss") }
-        else if c >= 192 && c <= 197 { out.push("a") }
-        else if c == 198 { out.push("ae") }
-        else if c == 199 { out.push("c") }
-        else if c >= 200 && c <= 203 { out.push("e") }
-        else if c >= 204 && c <= 207 { out.push("i") }
-        else if c == 209 { out.push("n") }
-        else if c >= 210 && c <= 214 || c == 216 { out.push("o") }
-        else if c >= 217 && c <= 220 { out.push("u") }
-        else if c == 221 { out.push("y") }
-        else { out.push_scalar(c) }
-    }
-    out
-}
 
 pub fn t15_projects_list(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
@@ -181,30 +154,9 @@ pub fn t15_projects_list(o: artery.Durable, args_json: str) -> str needs { arter
         o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(active)])?
     }
     let counts = t15_open_counts(o, active)?
-    // sort by Lower(name) (Python/Postgres case-insensitive), then id
-    let sorted: Vec<u64> = []
-    let all_idx: Vec<u64> = []
-    for i in 0..rows.len() { all_idx.push(i) }
-    while sorted.len() < all_idx.len() {
-        let mut_best: u64 = 0
-        let mut_found = false
-        for idx in all_idx.clone() {
-            let mut_used = false
-            for s in sorted.clone() { if s == idx { mut_used = true } }
-            if mut_used { continue }
-            if !mut_found { mut_best = idx; mut_found = true }
-            else {
-                let a = rows[idx].clone(); let b = rows[mut_best].clone()
-                let ak = t15_sort_key(a.text("name")); let bk = t15_sort_key(b.text("name"))
-                let less = if ak != bk { ak < bk } else { a.int("id") < b.int("id") }
-                if less { mut_best = idx }
-            }
-        }
-        sorted.push(mut_best)
-    }
+    let sorted_rows = t00_sort_rows(rows, "name".clone(), true, "".clone(), false)
     let items: Vec<str> = []
-    for idx in sorted {
-        let r = rows[idx].clone()
+    for r in sorted_rows {
         let pid = r.int("id")
         let n = t15_open_count_for(counts.clone(), pid)
         items.push(t00_jobj([

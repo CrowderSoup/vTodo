@@ -41,7 +41,7 @@ def main():
     from apps.users.models import User
     from apps.emailauth.models import EmailIdentity
     from apps.workspaces.models import Workspace, Membership
-    from apps.boards.models import Board
+    from apps.boards.models import Board, SavedFilter
     from apps.tasks.models import (
         Task, TaskStatus, TaskField, Project, TaskDependency, TaskComment, TaskActivity,
     )
@@ -58,6 +58,14 @@ def main():
         (5, "owner-agent", "Owner Agent", "America/Denver", "agent", 1),
         (6, "tzplus", "TZ Plus", "Pacific/Kiritimati", "human", None),
         (7, "tzminus", "TZ Minus", "Pacific/Pago_Pago", "human", None),
+        (8, "agent-vhub", "vHub", "America/Denver", "agent", 1),
+        (9, "agent-webstead", "Webstead", "America/Denver", "agent", 1),
+        (10, "agent-books", "📚 Book List", "America/Denver", "agent", 1),
+        (11, "agent-health", "Health", "America/Denver", "agent", 1),
+        (12, "agent-eclair", "Éclair", "America/Denver", "agent", 1),
+        (13, "agent-eagle", "Eagle", "America/Denver", "agent", 1),
+        (14, "agent-asa-acute", "Ása", "America/Denver", "agent", 1),
+        (15, "agent-asa-grave", "Àsa", "America/Denver", "agent", 1),
     ]
     # Raw inserts: a normal User post_save creates a personal workspace, board,
     # statuses and fields with auto ids, which would collide with the fixed ids below.
@@ -86,6 +94,14 @@ def main():
         (14, "Team", "shared", None, utc(2024, 1, 2, 3, 4, 5, 654321)),
         (15, "Personal", "personal", 6, utc(2024, 1, 1)),
         (16, "Personal", "personal", 7, utc(2024, 1, 1)),
+        (17, "vHub", "shared", None, utc(2024, 1, 10)),
+        (18, "Webstead", "shared", None, utc(2024, 1, 11)),
+        (19, "📚 Book List", "shared", None, utc(2024, 1, 12)),
+        (20, "Health", "shared", None, utc(2024, 1, 13)),
+        (21, "Éclair", "shared", None, utc(2024, 1, 14)),
+        (22, "Eagle", "shared", None, utc(2024, 1, 15)),
+        (23, "Ása", "shared", None, utc(2024, 1, 16)),
+        (24, "Àsa", "shared", None, utc(2024, 1, 17)),
     ]
     for wid, name, kind, owner, created in ws_rows:
         Workspace.objects.create(id=wid, name=name, kind=kind, owner_id=owner)
@@ -97,6 +113,14 @@ def main():
         (1, 10, 1, "owner"), (2, 11, 2, "owner"), (3, 12, 3, "owner"), (4, 13, 4, "owner"),
         (5, 14, 1, "owner"), (6, 14, 2, "member"), (7, 14, 3, "viewer"),
         (8, 15, 6, "owner"), (9, 16, 7, "owner"),
+        (10, 17, 1, "owner"), (11, 17, 2, "member"),
+        (12, 18, 1, "owner"), (13, 18, 2, "member"),
+        (14, 19, 1, "owner"), (15, 19, 2, "member"),
+        (16, 20, 1, "owner"), (17, 20, 2, "member"),
+        (18, 21, 1, "owner"), (19, 21, 2, "member"),
+        (20, 22, 1, "owner"), (21, 22, 2, "member"),
+        (22, 23, 1, "owner"), (23, 23, 2, "member"),
+        (24, 24, 1, "owner"), (25, 24, 2, "member"),
     ]
     for mid, wid, uid, role in memberships:
         Membership.objects.create(id=mid, workspace_id=wid, user_id=uid, role=role)
@@ -131,6 +155,16 @@ def main():
         (14, "Flag", "checkbox", [], False, 4),
         (15, "When", "date", [], False, 5),
         (16, "Notes", "text", [], False, 6),
+        (17, "Picks", "select", [
+            {"id": "opt-vhub", "label": "vHub", "color": "rose"},
+            {"id": "opt-webstead", "label": "Webstead", "color": "sky"},
+            {"id": "opt-books", "label": "📚 Book List", "color": "sage"},
+            {"id": "opt-health", "label": "Health", "color": "teal"},
+            {"id": "opt-eclair", "label": "Éclair", "color": "plum"},
+            {"id": "opt-eagle", "label": "Eagle", "color": "copper"},
+            {"id": "opt-asa-a", "label": "Ása", "color": "marigold"},
+            {"id": "opt-asa-g", "label": "Àsa", "color": "slate"},
+        ], False, 7),
     ]
     for fid, name, kind, opts, ask, order in shared_fields:
         f = TaskField.objects.create(
@@ -144,6 +178,16 @@ def main():
             {"id": "p-low", "label": "Low", "color": "slate"},
         ], False, 0),
         (21, "Waiting on", "person", [], True, 1),
+        (22, "Picks", "select", [
+            {"id": "opt-vhub", "label": "vHub", "color": "rose"},
+            {"id": "opt-webstead", "label": "Webstead", "color": "sky"},
+            {"id": "opt-books", "label": "📚 Book List", "color": "sage"},
+            {"id": "opt-health", "label": "Health", "color": "teal"},
+            {"id": "opt-eclair", "label": "Éclair", "color": "plum"},
+            {"id": "opt-eagle", "label": "Eagle", "color": "copper"},
+            {"id": "opt-asa-a", "label": "Ása", "color": "marigold"},
+            {"id": "opt-asa-g", "label": "Àsa", "color": "slate"},
+        ], False, 2),
     ]
     for fid, name, kind, opts, ask, order in owner_fields:
         TaskField.objects.create(id=fid, workspace_id=10, name=name, kind=kind, options=opts,
@@ -156,12 +200,46 @@ def main():
         (31, 14, "Old Project", "slate", True, 1, utc(2024, 1, 6)),
         (32, 10, "Mine", "teal", False, 1, utc(2024, 1, 7)),
         (33, 11, "Member Stuff", "rose", False, 2, utc(2024, 1, 8)),
+        (45, 14, "vHub", "teal", False, 1, utc(2024, 1, 20)),
+        (46, 14, "Webstead", "rose", False, 1, utc(2024, 1, 21)),
+        (47, 14, "📚 Book List", "marigold", False, 1, utc(2024, 1, 22)),
+        (48, 14, "Health", "sage", False, 1, utc(2024, 1, 23)),
+        (49, 14, "Éclair", "plum", False, 1, utc(2024, 1, 24)),
+        (50, 14, "Eagle", "sky", False, 1, utc(2024, 1, 25)),
+        (51, 14, "Ása", "copper", False, 1, utc(2024, 1, 26)),
+        (52, 14, "Àsa", "slate", False, 1, utc(2024, 1, 27)),
+        (55, 14, "vHub Archive", "teal", True, 1, utc(2024, 1, 30)),
+        (56, 14, "Webstead Archive", "rose", True, 1, utc(2024, 1, 31)),
+        (57, 14, "📚 Book List Archive", "marigold", True, 1, utc(2024, 2, 1)),
+        (58, 14, "Health Archive", "sage", True, 1, utc(2024, 2, 2)),
+        (59, 14, "Éclair Archive", "plum", True, 1, utc(2024, 2, 3)),
+        (60, 14, "Eagle Archive", "sky", True, 1, utc(2024, 2, 4)),
+        (61, 14, "Ása Archive", "copper", True, 1, utc(2024, 2, 5)),
+        (62, 14, "Àsa Archive", "slate", True, 1, utc(2024, 2, 6)),
+        (65, 10, "vHub", "teal", False, 1, utc(2024, 2, 10)),
+        (66, 10, "Webstead", "rose", False, 1, utc(2024, 2, 11)),
+        (67, 10, "📚 Book List", "marigold", False, 1, utc(2024, 2, 12)),
+        (68, 10, "Health", "sage", False, 1, utc(2024, 2, 13)),
+        (69, 10, "Éclair", "plum", False, 1, utc(2024, 2, 14)),
+        (70, 10, "Eagle", "sky", False, 1, utc(2024, 2, 15)),
+        (71, 10, "Ása", "copper", False, 1, utc(2024, 2, 16)),
+        (72, 10, "Àsa", "slate", False, 1, utc(2024, 2, 17)),
     ]
     for pid, wid, name, color, arch, by, created in projects:
         Project.objects.create(id=pid, workspace_id=wid, name=name, color=color,
                                is_archived=arch, created_by_id=by)
         Project.objects.filter(pk=pid).update(created_at=created)
     seed["projects"] = {"shared": 30, "shared_archived": 31, "owner_personal": 32}
+
+    # ── Saved filters (names exercise PostgreSQL en_US ordering) ──────────────
+    filter_names = ["vHub", "Webstead", "📚 Book List", "Health", "Éclair", "Eagle", "Ása", "Àsa"]
+    sfid = 60
+    for board_id, base in ((10, 60), (14, 70)):
+        for i, name in enumerate(filter_names):
+            sid = base + i
+            SavedFilter.objects.create(id=sid, board_id=board_id, name=name, filter_config={})
+            SavedFilter.objects.filter(pk=sid).update(created_at=utc(2024, 2, 20, 0, i))
+    seed["saved_filters"] = [60 + i for i in range(len(filter_names))]
 
     # ── Tasks ────────────────────────────────────────────────────────────────
     task_defs = [

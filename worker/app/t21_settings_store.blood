@@ -93,7 +93,8 @@ fn t21_social_item(provider: str) -> str {
 }
 
 fn t21_agents_json(o: artery.Durable, uid: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.date_joined AS date_joined, (SELECT MAX(d.last_used_at) FROM api_devicetoken d WHERE d.user_id = u.id) AS last_used_at FROM users_user u WHERE u.parent_id = ? AND u.kind = 'agent' ORDER BY u.display_name COLLATE NOCASE, u.id", [t00_value(uid)])?
+    let raw_rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.date_joined AS date_joined, (SELECT MAX(d.last_used_at) FROM api_devicetoken d WHERE d.user_id = u.id) AS last_used_at FROM users_user u WHERE u.parent_id = ? AND u.kind = 'agent'", [t00_value(uid)])?
+    let rows = t00_sort_rows(raw_rows, "display_name".clone(), false, "".clone(), false)
     let items: Vec<str> = []
     for r in rows {
         let lu: str = if r.is_null("last_used_at") { "null".clone() } else { t00_jstr(r.text("last_used_at")) }
@@ -153,7 +154,8 @@ fn t21_hidden_labels(config_json: str, statuses: std.json.Value) -> Vec<str> {
 }
 
 fn t21_saved_filters_json(o: artery.Durable, board_id: i64, statuses: std.json.Value) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT id, name, filter_config FROM boards_savedfilter WHERE board_id = ? ORDER BY name, id", [t00_value(board_id)])?
+    let raw_rows = o.sql("SELECT id, name, filter_config FROM boards_savedfilter WHERE board_id = ?", [t00_value(board_id)])?
+    let rows = t00_sort_rows(raw_rows, "name".clone(), false, "".clone(), false)
     let items: Vec<str> = []
     for r in rows {
         let cfg = r.text("filter_config")
@@ -187,7 +189,8 @@ fn t21_members_json(o: artery.Durable, ws: i64) -> str needs { artery.Storage } 
 }
 
 fn t21_workspaces_json(o: artery.Durable, uid: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT w.id AS id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.kind, w.name", [t00_value(uid)])?
+    let raw_rows = o.sql("SELECT w.id AS id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ?", [t00_value(uid)])?
+    let rows = t00_sort_rows(raw_rows, "kind".clone(), false, "name".clone(), false)
     let items: Vec<str> = []
     for r in rows {
         items.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))), ("kind", t00_jstr(r.text("kind"))), ("role", t00_jstr(r.text("role")))]))
@@ -196,7 +199,8 @@ fn t21_workspaces_json(o: artery.Durable, uid: i64) -> str needs { artery.Storag
 }
 
 fn t21_archived_projects_json(o: artery.Durable, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT id, name, color FROM tasks_project WHERE workspace_id = ? AND is_archived = 1 ORDER BY lower(name), id", [t00_value(ws)])?
+    let raw_rows = o.sql("SELECT id, name, color FROM tasks_project WHERE workspace_id = ? AND is_archived = 1", [t00_value(ws)])?
+    let rows = t00_sort_rows(raw_rows, "name".clone(), true, "".clone(), false)
     let items: Vec<str> = []
     for r in rows { items.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))), ("color", t00_jstr(r.text("color")))])) }
     t00_jarr(items)
@@ -292,8 +296,15 @@ fn t21_ws_payload(o: artery.Durable, w: T21Ws, page: str, now_iso: str) -> str n
             if others.len() > 0 {
                 mut_reason = "Other people are in this workspace. Remove them first, so nobody loses access to these tasks.".clone()
             } else {
-                let wss = o.sql("SELECT w.id AS id, w.name AS name, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ? ORDER BY w.kind, w.name", [t00_value(w.uid)])?
-                for r in wss {
+                let wss = o.sql("SELECT w.id AS id, w.name AS name, w.kind AS kind, m.role AS role FROM workspaces_membership m JOIN workspaces_workspace w ON w.id = m.workspace_id WHERE m.user_id = ?", [t00_value(w.uid)])?
+                let wk: Vec<T00Keyed> = []
+                for i in 0..wss.len() {
+                    let r = wss[i].clone()
+                    let first = if r.text("kind") == "personal" { "0".clone() } else { "1".clone() }
+                    wk.push(T00Keyed { idx: i.to_i64(), k1: first, k2: t19_lower(r.text("name")), id: r.int("id") })
+                }
+                for oi in t00_keyed_order(wk) {
+                    let r = wss[oi.to_u64()].clone()
                     let wid = r.int("id")
                     if wid == w.ws { continue }
                     let role = r.text("role")

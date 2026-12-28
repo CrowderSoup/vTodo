@@ -46,6 +46,14 @@ users = {
     "viewer": (3, "viewer", "Zoë 🪷", "Asia/Tokyo", "human", None, "viewer@example.test"),
     "outsider": (4, "outsider", "Sam Stranger", "Pacific/Honolulu", "human", None, "outsider@example.test"),
     "agent": (5, "owner-agent", "Aaron's Helper", "America/Denver", "agent", 1, "owner-agent@example.test"),
+    "vhub_agent": (8, "agent-vhub", "vHub", "America/Denver", "agent", 1, None),
+    "webstead_agent": (9, "agent-webstead", "Webstead", "America/Denver", "agent", 1, None),
+    "books_agent": (10, "agent-books", "📚 Book List", "America/Denver", "agent", 1, None),
+    "health_agent": (11, "agent-health", "Health", "America/Denver", "agent", 1, None),
+    "eclair_agent": (12, "agent-eclair", "Éclair", "America/Denver", "agent", 1, None),
+    "eagle_agent": (13, "agent-eagle", "Eagle", "America/Denver", "agent", 1, None),
+    "asa_a_agent": (14, "agent-asa-acute", "Ása", "America/Denver", "agent", 1, None),
+    "asa_g_agent": (15, "agent-asa-grave", "Àsa", "America/Denver", "agent", 1, None),
 }
 
 with connection.cursor() as cur:
@@ -68,6 +76,14 @@ with connection.cursor() as cur:
         (12, "ZMARKVIEWER5512 Personal", "personal", 3, ts(2024, 1, 1, 0, 0, 4)),
         (13, "Outsider Personal", "personal", 4, ts(2024, 1, 1, 0, 0, 5)),
         (14, "Team", "shared", None, ts(2024, 1, 2, 3, 4, 5, 654321)),
+        (17, "vHub", "shared", None, ts(2024, 1, 10)),
+        (18, "Webstead", "shared", None, ts(2024, 1, 11)),
+        (19, "📚 Book List", "shared", None, ts(2024, 1, 12)),
+        (20, "Health", "shared", None, ts(2024, 1, 13)),
+        (21, "Éclair", "shared", None, ts(2024, 1, 14)),
+        (22, "Eagle", "shared", None, ts(2024, 1, 15)),
+        (23, "Ása", "shared", None, ts(2024, 1, 16)),
+        (24, "Àsa", "shared", None, ts(2024, 1, 17)),
     ]
     for wid, name, kind, owner, created in ws_rows:
         cur.execute(
@@ -86,6 +102,22 @@ with connection.cursor() as cur:
         (5, 14, 1, "owner", ts(2024, 1, 3, 10, 20, 34, 123456)),
         (6, 14, 2, "member", ts(2024, 1, 3, 10, 20, 35, 123456)),
         (7, 14, 3, "viewer", ts(2024, 1, 3, 10, 20, 36, 123456)),
+        (10, 17, 1, "owner", ts(2024, 1, 3, 10, 20, 37, 123456)),
+        (11, 17, 2, "member", ts(2024, 1, 3, 10, 20, 38, 123456)),
+        (12, 18, 1, "owner", ts(2024, 1, 3, 10, 20, 39, 123456)),
+        (13, 18, 2, "member", ts(2024, 1, 3, 10, 20, 40, 123456)),
+        (14, 19, 1, "owner", ts(2024, 1, 3, 10, 20, 41, 123456)),
+        (15, 19, 2, "member", ts(2024, 1, 3, 10, 20, 42, 123456)),
+        (16, 20, 1, "owner", ts(2024, 1, 3, 10, 20, 43, 123456)),
+        (17, 20, 2, "member", ts(2024, 1, 3, 10, 20, 44, 123456)),
+        (18, 21, 1, "owner", ts(2024, 1, 3, 10, 20, 45, 123456)),
+        (19, 21, 2, "member", ts(2024, 1, 3, 10, 20, 46, 123456)),
+        (20, 22, 1, "owner", ts(2024, 1, 3, 10, 20, 47, 123456)),
+        (21, 22, 2, "member", ts(2024, 1, 3, 10, 20, 48, 123456)),
+        (22, 23, 1, "owner", ts(2024, 1, 3, 10, 20, 49, 123456)),
+        (23, 23, 2, "member", ts(2024, 1, 3, 10, 20, 50, 123456)),
+        (24, 24, 1, "owner", ts(2024, 1, 3, 10, 20, 51, 123456)),
+        (25, 24, 2, "member", ts(2024, 1, 3, 10, 20, 52, 123456)),
     ]
     for mid, wid, uid, role, joined in memberships:
         cur.execute(
@@ -98,7 +130,8 @@ with connection.cursor() as cur:
         ("Backlog", "backlog", 0, "", False), ("To Do", "todo", 1, "", False),
         ("In Progress", "in_progress", 2, "#123456", False), ("Done", "done", 3, "#00aa00", True),
     ]
-    for wi, wid in enumerate([10, 11, 12, 13, 14]):
+    all_ws_ids = [10, 11, 12, 13, 14, 17, 18, 19, 20, 21, 22, 23, 24]
+    for wi, wid in enumerate(all_ws_ids):
         base = wi * 4 + 1
         for si, (name, slug, order, color, is_done) in enumerate(status_defs):
             cur.execute(
@@ -123,11 +156,31 @@ with connection.cursor() as cur:
         (14, 14, "Flag", "checkbox", [], False, 4),
         (15, 14, "When", "date", [], False, 5),
         (16, 14, "Notes", "text", [], False, 6),
+        (17, 14, "Picks", "select", [
+            {"id": "opt-vhub", "label": "vHub", "color": "rose"},
+            {"id": "opt-webstead", "label": "Webstead", "color": "sky"},
+            {"id": "opt-books", "label": "📚 Book List", "color": "sage"},
+            {"id": "opt-health", "label": "Health", "color": "teal"},
+            {"id": "opt-eclair", "label": "Éclair", "color": "plum"},
+            {"id": "opt-eagle", "label": "Eagle", "color": "copper"},
+            {"id": "opt-asa-a", "label": "Ása", "color": "marigold"},
+            {"id": "opt-asa-g", "label": "Àsa", "color": "slate"},
+        ], False, 7),
         (20, 10, "Priority", "select", [
             {"id": "p-high", "label": "High", "color": "rose"},
             {"id": "p-low", "label": "Low", "color": "slate"},
         ], False, 0),
         (21, 10, "Waiting on", "person", [], True, 1),
+        (22, 10, "Picks", "select", [
+            {"id": "opt-vhub", "label": "vHub", "color": "rose"},
+            {"id": "opt-webstead", "label": "Webstead", "color": "sky"},
+            {"id": "opt-books", "label": "📚 Book List", "color": "sage"},
+            {"id": "opt-health", "label": "Health", "color": "teal"},
+            {"id": "opt-eclair", "label": "Éclair", "color": "plum"},
+            {"id": "opt-eagle", "label": "Eagle", "color": "copper"},
+            {"id": "opt-asa-a", "label": "Ása", "color": "marigold"},
+            {"id": "opt-asa-g", "label": "Àsa", "color": "slate"},
+        ], False, 2),
     ]
     for fid, wid, name, kind, opts, ask, order in fields:
         cur.execute(
@@ -144,6 +197,30 @@ with connection.cursor() as cur:
         (42, 11, "Member Stuff", "rose", False, 2, ts(2024, 1, 10)),
         (43, 12, "Viewer Things", "plum", False, 3, ts(2024, 1, 11)),
         (44, 13, "Outsider Things", "sky", False, 4, ts(2024, 1, 12)),
+        (45, 14, "vHub", "teal", False, 1, ts(2024, 1, 20)),
+        (46, 14, "Webstead", "rose", False, 1, ts(2024, 1, 21)),
+        (47, 14, "📚 Book List", "marigold", False, 1, ts(2024, 1, 22)),
+        (48, 14, "Health", "sage", False, 1, ts(2024, 1, 23)),
+        (49, 14, "Éclair", "plum", False, 1, ts(2024, 1, 24)),
+        (50, 14, "Eagle", "sky", False, 1, ts(2024, 1, 25)),
+        (51, 14, "Ása", "copper", False, 1, ts(2024, 1, 26)),
+        (52, 14, "Àsa", "slate", False, 1, ts(2024, 1, 27)),
+        (55, 14, "vHub Archive", "teal", True, 1, ts(2024, 1, 30)),
+        (56, 14, "Webstead Archive", "rose", True, 1, ts(2024, 1, 31)),
+        (57, 14, "📚 Book List Archive", "marigold", True, 1, ts(2024, 2, 1)),
+        (58, 14, "Health Archive", "sage", True, 1, ts(2024, 2, 2)),
+        (59, 14, "Éclair Archive", "plum", True, 1, ts(2024, 2, 3)),
+        (60, 14, "Eagle Archive", "sky", True, 1, ts(2024, 2, 4)),
+        (61, 14, "Ása Archive", "copper", True, 1, ts(2024, 2, 5)),
+        (62, 14, "Àsa Archive", "slate", True, 1, ts(2024, 2, 6)),
+        (65, 10, "vHub", "teal", False, 1, ts(2024, 2, 10)),
+        (66, 10, "Webstead", "rose", False, 1, ts(2024, 2, 11)),
+        (67, 10, "📚 Book List", "marigold", False, 1, ts(2024, 2, 12)),
+        (68, 10, "Health", "sage", False, 1, ts(2024, 2, 13)),
+        (69, 10, "Éclair", "plum", False, 1, ts(2024, 2, 14)),
+        (70, 10, "Eagle", "sky", False, 1, ts(2024, 2, 15)),
+        (71, 10, "Ása", "copper", False, 1, ts(2024, 2, 16)),
+        (72, 10, "Àsa", "slate", False, 1, ts(2024, 2, 17)),
     ]
     for pid, wid, name, color, arch, by, created in projects:
         cur.execute(
@@ -174,6 +251,22 @@ with connection.cursor() as cur:
         (30, 14, "Everything", {}, ts(2024, 2, 1)),
         (31, 14, "Urgent", member_filter, ts(2024, 2, 2)),
         (32, 10, "ZMARKSAVED6633 Personal view", {"tags": ["personal"]}, ts(2024, 2, 3)),
+        (60, 14, "vHub", {}, ts(2024, 2, 10)),
+        (61, 14, "Webstead", {}, ts(2024, 2, 11)),
+        (62, 14, "📚 Book List", {}, ts(2024, 2, 12)),
+        (63, 14, "Health", {}, ts(2024, 2, 13)),
+        (64, 14, "Éclair", {}, ts(2024, 2, 14)),
+        (65, 14, "Eagle", {}, ts(2024, 2, 15)),
+        (66, 14, "Ása", {}, ts(2024, 2, 16)),
+        (67, 14, "Àsa", {}, ts(2024, 2, 17)),
+        (70, 10, "vHub", {}, ts(2024, 2, 20)),
+        (71, 10, "Webstead", {}, ts(2024, 2, 21)),
+        (72, 10, "📚 Book List", {}, ts(2024, 2, 22)),
+        (73, 10, "Health", {}, ts(2024, 2, 23)),
+        (74, 10, "Éclair", {}, ts(2024, 2, 24)),
+        (75, 10, "Eagle", {}, ts(2024, 2, 25)),
+        (76, 10, "Ása", {}, ts(2024, 2, 26)),
+        (77, 10, "Àsa", {}, ts(2024, 2, 27)),
     ]
     for sid, bid, name, cfg, created in filters:
         cur.execute(
@@ -270,6 +363,14 @@ with connection.cursor() as cur:
         task_row(id=205, user_id=3, workspace_id=12, project_id=None, title="Viewer second", status="done", order=1, completed_at=ts(2024, 11, 7), previous_status="todo", created_at=ts(2024, 11, 6), updated_at=ts(2024, 11, 7)),
         task_row(id=206, user_id=4, workspace_id=13, project_id=44, title="Outsider task", status="todo", order=0, created_at=ts(2024, 11, 7), updated_at=ts(2024, 11, 8)),
         task_row(id=207, user_id=4, workspace_id=13, project_id=None, title="Outsider backlog", status="backlog", order=1, created_at=ts(2024, 11, 8), updated_at=ts(2024, 11, 9)),
+        task_row(id=300, user_id=1, workspace_id=17, project_id=None, title="Later in vHub", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 1), updated_at=ts(2024, 12, 2)),
+        task_row(id=301, user_id=1, workspace_id=18, project_id=None, title="Later in Webstead", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 3), updated_at=ts(2024, 12, 4)),
+        task_row(id=302, user_id=1, workspace_id=19, project_id=None, title="Later in 📚 Book List", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 5), updated_at=ts(2024, 12, 6)),
+        task_row(id=303, user_id=1, workspace_id=20, project_id=None, title="Later in Health", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 7), updated_at=ts(2024, 12, 8)),
+        task_row(id=304, user_id=1, workspace_id=21, project_id=None, title="Later in Éclair", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 9), updated_at=ts(2024, 12, 10)),
+        task_row(id=305, user_id=1, workspace_id=22, project_id=None, title="Later in Eagle", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 11), updated_at=ts(2024, 12, 12)),
+        task_row(id=306, user_id=1, workspace_id=23, project_id=None, title="Later in Ása", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 13), updated_at=ts(2024, 12, 14)),
+        task_row(id=307, user_id=1, workspace_id=24, project_id=None, title="Later in Àsa", status="todo", order=0, assignee_id=1, created_at=ts(2024, 12, 15), updated_at=ts(2024, 12, 16)),
     ]
 
     # Team tasks in total: the 19 specific ones above plus generated ids 1000...;
