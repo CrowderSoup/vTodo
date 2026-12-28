@@ -1,6 +1,11 @@
 # vTodo web pages, addresses and how to add one
 
-Status: the foundation is built in `worker/app/t03_*.blood` and `worker/app/t19_*.blood`: Django static hashing/headers/CSP/error pages, old→new host routing, the base frame (sidebar, workspaces/projects, app switcher, messages, theme, CSRF, session settings, HTMX partial/trigger helpers) and the rendered **Board** (`/board/`) and **List** (`/list/`) pages for every state/filter/saved-view/sort/group/fold with 2,000 tasks. Remaining page slices build on these helpers.
+Status 2026-12-28: every page, form and address is built and joined on branch `join`. What went on purpose: `/accounts/*`, `/admin/*` and `/o/applications/*` (404).
+
+- Every operation that writes is one atomic call through the closed gate and has a receipt: from the Worker's call wrapper (`worker.js`, `callObject`), or its own for the web actions (`t01_web_receipt_key`: person, operation and the whole request, looked up after the sign-in check, kept for ten minutes). `tools/gen_gate.mjs` finds the writers in the code and refuses a new one that is neither.
+- `dev/check_links.py` asks every address of Django's resolver on both sides and walks all pages as every person: links, forms, HTMX, `data-*` addresses and what the scripts name.
+- A web form may come as `multipart/form-data` too: read it with `t19_form_text`.
+- Never build `IN (?, ?, …)` from a list: SQLite in the object takes 100 bound values. Use `json_each(?)`.
 
 ## How to add a web page
 
