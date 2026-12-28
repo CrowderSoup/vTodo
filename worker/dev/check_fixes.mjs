@@ -162,6 +162,34 @@ try {
 	const app = dcr.json;
 	const badDcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Bad", grant_types: ["urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none" }) });
 	eq(badDcr.status, 400, "DCR rejects device_code grant");
+	// L1: client registration cannot choose the receipt id or time and throw away everyone's receipts.
+	const dumpTable = async (table) => {
+		const r = await req(mf, `${base}/_load/dump`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ table, after: "", limit: 1000 }) });
+		ok(r.status === 200 && r.json?.ok === true, `dump ${table}`);
+		return r.json?.rows ?? [];
+	};
+	const seedReceipt = async (id, version) => {
+		const r = await req(mf, `${base}/_load/test/migration`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ migrations: JSON.stringify([{ version, name: "receipt_keep", statements: [`INSERT OR REPLACE INTO request_receipts (id,answer,created_at) VALUES ('${id}','old','2030-01-01T00:00:00Z')`] }]) }) });
+		ok(r.status === 200 && r.json?.ok === true, `seed receipt ${id}`);
+	};
+	await seedReceipt("keep-post", 99300);
+	const evilDcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Evil", redirect_uris: ["https://client.example/evil"], grant_types: ["authorization_code", "refresh_token"], token_endpoint_auth_method: "none", _request_id: "chosen-post", _receipt_now: "9999-12-31T00:00:00Z", now: "1999-01-01T00:00:00Z" }) });
+	eq(evilDcr.status, 201, "DCR with reserved keys still registers");
+	let receipts = await dumpTable("request_receipts");
+	ok(JSON.stringify(receipts).includes("keep-post"), "DCR POST body does not delete old receipts");
+	ok(!JSON.stringify(receipts).includes("chosen-post"), "DCR POST body _request_id is not a receipt id");
+	ok(!JSON.stringify(receipts).includes("9999-12-31"), "DCR POST body _receipt_now is not used");
+	let apps = await dumpTable("oauth2_provider_application");
+	ok(!JSON.stringify(apps).includes("1999-01-01"), "DCR POST body now is not used");
+	await seedReceipt("keep-put", 99301);
+	const evilPut = await req(mf, `${base}/o/register/${evilDcr.json.client_id}/`, { method: "PUT", headers: { authorization: `Bearer ${evilDcr.json.registration_access_token}`, "content-type": "application/json" }, body: JSON.stringify({ client_name: "Evil2", redirect_uris: ["https://client.example/evil2"], grant_types: ["authorization_code", "refresh_token"], token_endpoint_auth_method: "none", _request_id: "chosen-put", _receipt_now: "9999-12-31T00:00:00Z", now: "1999-01-01T00:00:00Z" }) });
+	eq(evilPut.status, 200, "DCR PUT with reserved keys still updates");
+	receipts = await dumpTable("request_receipts");
+	ok(JSON.stringify(receipts).includes("keep-put"), "DCR PUT body does not delete old receipts");
+	ok(!JSON.stringify(receipts).includes("chosen-put"), "DCR PUT body _request_id is not a receipt id");
+	ok(!JSON.stringify(receipts).includes("9999-12-31"), "DCR PUT body _receipt_now is not used");
+	apps = await dumpTable("oauth2_provider_application");
+	ok(!JSON.stringify(apps).includes("1999-01-01"), "DCR PUT body now is not used");
 	const verifier = "verifier-" + "x".repeat(50);
 	const challenge = b64u(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
 	const cookie = "__Host-sessionid=sess-a";
