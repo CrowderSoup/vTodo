@@ -72,6 +72,8 @@ const baseEnv = {
 	ALLOWED_HOSTS: "localhost,127.0.0.1,testserver,todo.crowder.cloud,vtodo.crowdersoup.com",
 	VTODO_API_URL: "https://todo.crowder.cloud",
 	VTODO_MCP_PUBLIC_URL: "https://todo.crowder.cloud/mcp",
+	// Google sign-in is configured on both sides; its certificates are stand-ins (nothing leaves).
+	GOOGLE_CLIENT_ID: "compare-google-client",
 	CSRF_TRUSTED_ORIGINS: "https://todo.crowder.cloud,https://vtodo.crowdersoup.com",
 	DJANGO_SETTINGS_MODULE: "compare_settings",
 	PYTHONPATH: `${dev}:${repo}`,
@@ -173,6 +175,7 @@ async function startWorker(port) {
 					TEST_MODE: { type: "text", value: "1" },
 					SECRET_KEY: { type: "text", value: baseEnv.SECRET_KEY },
 					ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
+					GOOGLE_CLIENT_ID: { type: "text", value: baseEnv.GOOGLE_CLIENT_ID },
 					VTODO_PUBLIC_URL: { type: "text", value: "https://todo.crowder.cloud" },
 					VUPLOAD_URL: { type: "text", value: "https://vupload.internal" },
 					VUPLOAD_APP_KEY: { type: "text", value: "dev-vupload-key" },
@@ -3511,6 +3514,20 @@ async function runPublicClient() {
 	await introspect("device access revoked", rotated.access, false);
 }
 
+// Sign-in tokens that are no tokens at all. Google's certificates are a local stand-in.
+async function runGoogleToken() {
+	const g = group("google token");
+	const headers = { "x-forwarded-for": "203.0.113.130", "cf-connecting-ip": "203.0.113.130" };
+	const post = (label, body, extra = {}) => compare(g, label, { method: "POST", path: "/api/v1/auth/google/", headers: { ...headers, ...extra }, body });
+	for (const [label, token] of [
+		["no dot", "nope"], ["one dot", "a.b"], ["empty middle", "a..c"], ["only dots", ".."], ["four parts", "a.b.c.d"],
+		["not base64", "!!.!!.!!"], ["payload not JSON", "eyJhbGciOiJSUzI1NiJ9.bm9wZQ.c2ln"], ["payload a list", "eyJhbGciOiJSUzI1NiJ9.W10.c2ln"],
+	]) expectStatus(g, label, await post(label, { id_token: token, device_name: "x" }), 401);
+	await post("token a number", { id_token: 5 });
+	await post("body a list", []);
+	await post("body not JSON", "{", { "content-type": "application/json" });
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -4447,6 +4464,7 @@ async function main() {
 	if (want("oauthrevoke")) await runOAuthRevoke();
 	if (want("oauthdevice")) await runOAuthDevice();
 	if (want("publicclient")) await runPublicClient();
+	if (want("googletoken")) await runGoogleToken();
 	if (want("accounts")) await runAccounts();
 	if (want("knownbugs")) await runKnownBugs();
 	if (want("mcp")) await runMcpBugs();
