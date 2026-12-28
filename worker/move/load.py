@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+import obj
 
 
 TIMING = []
@@ -127,7 +128,7 @@ def main():
         return 0
     expected = {t["name"]: t["count"] for t in manifest["tables"]}
     sequences = {t["name"]: t["sequence"] for t in manifest["tables"] if t.get("sequence")}
-    fin = call(args.url, token, "POST", "_load/finish", {"run": args.run, "expected": json.dumps(expected, separators=(",", ":")), "sequences": json.dumps(sequences, separators=(",", ":"))})
+    fin = call(args.url, token, "POST", "_load/finish", {"run": args.run, "expected": json.dumps(expected, separators=(",", ":")), "sequences": json.dumps(sequences, separators=(",", ":")), "baseline": obj.baseline_chunks(manifest)})
     if not fin.get("ok"):
         raise SystemExit(f"finish refused: {fin}")
     print(f"finished: {fin['tables']} tables, {fin['rows']} rows, {fin['sequences']} sequences seeded ({steps} new steps, {calls} calls)")

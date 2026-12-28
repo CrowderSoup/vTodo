@@ -85,6 +85,9 @@ def main():
         raise SystemExit("back refused: close the new app first (it is still open)")
     if not st.get("ever_opened"):
         raise SystemExit("back refused: the new app has never been opened")
+    baseline = obj.back_baseline(args.url, token)
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("tables"), dict):
+        raise SystemExit("back refused: the new app has no move snapshot baseline; load the move with the updated load.py first")
     # Read the whole object state before opening any DB transaction.
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
     import django
@@ -103,16 +106,36 @@ def main():
         cur.execute("SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public'")
         for tbl, col, udt in cur.fetchall():
             kinds.setdefault(tbl, {})[col] = udt
+    from django.apps import apps
+    json_cols = set()
+    temp_cols = set(exp.EXTRA_DATETIME)
+    for model in apps.get_models(include_auto_created=True):
+        table = model._meta.db_table
+        for field in model._meta.local_fields:
+            col = field.column
+            cls = field.__class__.__name__
+            if cls == "JSONField":
+                json_cols.add((table, col))
+            if cls in ("DateTimeField", "DateField", "TimeField"):
+                temp_cols.add((table, col))
+
+    def row_digest(table, cols, row):
+        cells = [exp.normalize(table, cols[i], row[i], json_cols, temp_cols) for i in range(len(cols))]
+        return exp.row_hash(cells)
     obj_rows = {}
     obj_seqs = obj.sequences(args.url, token)
+    obj_hashes = {}
     for t in old_tables:
         cols = target[t]["columns"]
+        pk = target[t]["pk"]
+        pi = cols.index(pk)
         _, rows = obj.dump_table(args.url, token, t)
         if t == "django_session":
             key_i = cols.index("session_key")
             rows = [r for r in rows if len(str(r[key_i])) <= 40]
         rows = order_self(rows, cols, target[t].get("self_refs", {}))
         obj_rows[t] = rows
+        obj_hashes[t] = {pk_text(r[pi]): row_digest(t, cols, r) for r in rows}
     skipped_new = {}
     for t in NEW_TABLES:
         _, rows = obj.dump_table(args.url, token, t)
@@ -142,12 +165,40 @@ def main():
             return "%s::bytea", val
         return "%s", val
 
-    with connection.cursor() as cur:
-        old_keys = {}
-        for t in old_tables:
-            pk = target[t]["pk"]
-            cur.execute(f'SELECT CAST("{pk}" AS TEXT) FROM "{t}"')
-            old_keys[t] = {r[0] for r in cur.fetchall()}
+    old_snapshot = exp.snapshot_connection(connection)
+    old_rows = {t["name"]: t["rows"] for t in old_snapshot}
+    old_keys = {}
+    old_hashes = {}
+    old_row_nums = {}
+    old_changed = []
+    base_tables = baseline["tables"]
+    for t in old_tables:
+        cols = target[t]["columns"]
+        pk = target[t]["pk"]
+        pi = cols.index(pk)
+        pairs = base_tables.get(t)
+        if not isinstance(pairs, list):
+            raise SystemExit(f"back refused: the move snapshot baseline has no table {t}")
+        bmap = {str(p): str(h) for p, h in pairs}
+        rows = old_rows.get(t, [])
+        omap = {}
+        onums = {}
+        for row_no, r in enumerate(rows, 1):
+            k = pk_text(r[pi])
+            omap[k] = exp.row_hash(r)
+            onums[k] = row_no
+        bnums = {k: i + 1 for i, k in enumerate(sorted(bmap))}
+        for k in sorted(set(bmap) | set(omap)):
+            if omap.get(k) != bmap.get(k):
+                old_changed.append((t, onums.get(k, bnums.get(k))))
+        old_keys[t] = set(omap)
+        old_hashes[t] = omap
+        old_row_nums[t] = onums
+    if old_changed:
+        for t, row_no in old_changed:
+            print(f"CONFLICT {t} row {row_no}", file=sys.stderr)
+        print("back refused: the old database changed since the move snapshot or last way back; nothing written", file=sys.stderr)
+        raise SystemExit(2)
     deletes = {}
     inserts = {}
     updates = {}
@@ -175,6 +226,7 @@ def main():
 
     quote = connection.ops.quote_name
     verified = None
+    new_baseline = None
     try:
         with transaction.atomic():
             with connection.cursor() as cur:
@@ -219,8 +271,22 @@ def main():
                     for p in verified["problems"]:
                         print("back verify: " + p, file=sys.stderr)
                     raise BackVerifyFailed(verified)
+            final_snapshot = exp.snapshot_connection(connection)
+            new_baseline = {"tables": {}}
+            for item in final_snapshot:
+                t = item["name"]
+                if t not in old_tables:
+                    continue
+                cols = target[t]["columns"]
+                pk = target[t]["pk"]
+                pi = cols.index(pk)
+                new_baseline["tables"][t] = [[pk_text(r[pi]), exp.row_hash(r)] for r in item["rows"]]
     except BackVerifyFailed as e:
         raise SystemExit(str(e))
+    try:
+        obj.put_back_baseline(args.url, token, new_baseline)
+    except Exception as e:
+        raise SystemExit(f"back applied and verified, but the new app's baseline could not be updated: {e}")
     if verified is not None:
         plan["verified_rows"] = verified["rows"]
         plan["verified_tables"] = verified["tables"]

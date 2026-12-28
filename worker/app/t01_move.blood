@@ -142,6 +142,44 @@ pub fn t01_reset_load(o: artery.Durable, run: str) -> str needs { artery.Storage
     t00_jobj([("ok", "true"), ("reset", "true"), ("run", t00_jstr(run.clone()))])
 }
 
+pub fn t01_backbase_save(o: artery.Durable, chunks_json: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let .Some(doc) = t02_json_parse(chunks_json) else { return false }
+    let .List { items } = doc else { return false }
+    let old_keys: Vec<str> = []
+    for st in o.list(artery.StorageList { prefix: "load:backbase:", start: "", limit: 0 })? {
+        old_keys.push(st.key.clone())
+    }
+    for key in old_keys { let _ = o.delete(key)? }
+    let mut_idx: i64 = 0
+    for i in 0..items.len() {
+        let chunk = match items[i].clone() {
+            std.json.Value.Str { value } => value,
+            _ => return false,
+        }
+        if chunk.len() == 0 || chunk.len() > 120000 { return false }
+        o.put("load:backbase:${mut_idx}", chunk.clone())?
+        mut_idx += 1
+    }
+    if mut_idx == 0 { return false }
+    o.put("load:backbase:count", "${mut_idx}")?
+    true
+}
+
+pub fn t01_backbase_get(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let count_txt = o.get("load:backbase:count")? ?? ""
+    if count_txt.len() == 0 {
+        return t00_jobj([("ok", "true"), ("present", "false"), ("chunks", "[]")])
+    }
+    let count: i64 = try { std.num.parse_i64(count_txt)? } catch { _ => return t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline count"))]) }
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let c = o.get("load:backbase:${i}")? ?? ""
+        if c.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("baseline chunk missing"))]) }
+        parts.push(t00_jstr(c))
+    }
+    t00_jobj([("ok", "true"), ("present", "true"), ("chunks", t00_jarr(parts))])
+}
+
 pub fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     // json_array is exact here: the reviewed 45-table schema has only INTEGER and TEXT columns
     // (no REAL/BLOB affinity to round or reject); dev/check_dump.mjs checks the schema and extremes.

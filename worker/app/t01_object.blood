@@ -223,7 +223,11 @@ pub service Data {
     fn t01_reset_load(o: artery.Durable, run: str) -> str fails { artery.BindingError };
 
     @artery.atomic
-    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str) -> T01Finish fails { artery.BindingError };
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str, baseline_json: str) -> T01Finish fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_back_baseline_put(o: artery.Durable, chunks_json: str) -> str fails { artery.BindingError };
+    fn t01_back_baseline_get(o: artery.Durable) -> str fails { artery.BindingError };
 
     fn t01_load_status(o: artery.Durable, run: str) -> str fails { artery.BindingError };
 
@@ -597,6 +601,10 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
     }
 
     fn t01_reset_load(o: artery.Durable, run: str) -> str fails { artery.BindingError } { t01_reset_load(o, run)? }
+    fn t01_back_baseline_put(o: artery.Durable, chunks_json: str) -> str fails { artery.BindingError } {
+        if t01_backbase_save(o, chunks_json)? { t00_jobj([("ok", "true")]) } else { t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline chunks"))]) }
+    }
+    fn t01_back_baseline_get(o: artery.Durable) -> str fails { artery.BindingError } { t01_backbase_get(o)? }
     fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str fails { artery.BindingError } { t01_dump_table(o, table, after, limit)? }
     fn t01_dump_sequences(o: artery.Durable) -> str fails { artery.BindingError } { t01_dump_sequences(o)? }
     fn t23_jobs_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_jobs_state(o, args_json)? }
@@ -715,7 +723,7 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
         T01Result { ok: true, table: table.clone(), cursor: cursor, loaded: new_loaded, inserted: inserted, replayed: false }
     }
 
-    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str) -> T01Finish fails { artery.BindingError } {
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str, baseline_json: str) -> T01Finish fails { artery.BindingError } {
         if (o.get("move:ever_opened")? ?? "") == "1" { return T01Finish { ok: false, error: "already open" } }
         let current = o.get("load:run")? ?? ""
         if current.len() == 0 || current != run { return T01Finish { ok: false, error: "wrong or missing run" } }
@@ -776,6 +784,9 @@ pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, a
         }
         if missing_seq.len() > 0 { return T01Finish { ok: false, error: "missing sequences: ${std.text.join(missing_seq, ",")}", tables: tables, rows: rows } }
         if low_seq.len() > 0 { return T01Finish { ok: false, error: "sequence lower than max id: ${std.text.join(low_seq, ",")}", tables: tables, rows: rows } }
+        if baseline_json.len() > 0 {
+            if !t01_backbase_save(o, baseline_json.clone())? { return T01Finish { ok: false, error: "move snapshot baseline is invalid", tables: tables, rows: rows } }
+        }
         t10_ws_counts_refresh(o)?
         o.put("load:finished", "1")?
         T01Finish { ok: true, tables: tables, rows: rows, sequences: seqs }

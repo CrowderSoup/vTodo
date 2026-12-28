@@ -497,6 +497,8 @@ print("ok")
         ok("comment in new app", comment[0] == 201, comment[:3])
         proj = http("POST", base + "/api/v1/projects/", body={"name": "Proof Project", "color": "teal"}, headers=shared)
         ok("project in new app", proj[0] == 201, proj[:3])
+        patched_old = http("PATCH", base + "/api/v1/tasks/101/", body={"title": "Changed old task in new app"}, headers=shared)
+        ok("patch existing seeded task in new app", patched_old[0] == 200 and patched_old[1].get("title") == "Changed old task in new app", patched_old[:3])
         deleted = http("DELETE", base + "/api/v1/tasks/100/", headers=shared)
         ok("delete seeded task in new app", deleted[0] == 204, deleted[:3])
         # Port-only rows: session key > 40 chars and an auth_account_links row.
@@ -544,6 +546,49 @@ print("ok")
         back_env = {k: v for k, v in env.items() if k != "PYTHONPATH"}
         old_task_100 = dj(env, "from apps.tasks.models import Task; print(Task.objects.filter(pk=100).exists())")
         ok("old server still has seeded task before back", old_task_100.strip().splitlines()[-1] == "True", old_task_100)
+
+        # Old-side additions, changes and deletions since the move snapshot stop back before any write.
+        owner_session = seed["users"]["owner"]["session"]["django"]
+        member_session = seed["users"]["member"]["session"]["django"]
+        session_state = work / "proof_old_sessions.json"
+        dj(env, f"""
+import datetime, json
+from django.contrib.sessions.models import Session
+state = {{}}
+for key in ({owner_session!r}, {member_session!r}):
+    s = Session.objects.get(session_key=key)
+    state[key] = {{"data": s.session_data, "expire": s.expire_date.isoformat()}}
+open({str(session_state)!r}, "w").write(json.dumps(state))
+Session.objects.create(session_key="proof-old-added-session", session_data="SECRET-OLD-ADDED", expire_date=datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc))
+Session.objects.filter(session_key={member_session!r}).delete()
+Session.objects.filter(session_key={owner_session!r}).update(session_data="SECRET-OLD-CHANGED")
+""")
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False, env_override=back_env)
+        old_out = r.stderr + r.stdout
+        conflicts = [ln for ln in old_out.splitlines() if ln.startswith("CONFLICT ")]
+        ok("back refuses old-side added, changed and deleted rows since the move snapshot, naming only table and row",
+           r.returncode == 2 and len(conflicts) == 3 and all(re.fullmatch(r"CONFLICT django_session row \d+", ln) for ln in conflicts)
+           and "SECRET-OLD" not in old_out and owner_session not in old_out and member_session not in old_out
+           and f"CONFLICT tasks_task row " not in old_out, (r.returncode, old_out[-800:], conflicts))
+        untouched = dj(env, f"""
+from django.contrib.sessions.models import Session
+from apps.tasks.models import Task
+print("NEWABSENT", not Task.objects.filter(pk={new_id}).exists())
+print("ADDED", Session.objects.filter(session_key="proof-old-added-session", session_data="SECRET-OLD-ADDED").exists())
+print("CHANGED", Session.objects.filter(session_key={owner_session!r}, session_data="SECRET-OLD-CHANGED").exists())
+print("DELETED", not Session.objects.filter(session_key={member_session!r}).exists())
+""")
+        ok("refused old-side changes stopped before writing anything in old Postgres",
+           all(x in untouched for x in ("NEWABSENT True", "ADDED True", "CHANGED True", "DELETED True")), untouched)
+        dj(env, f"""
+import datetime, json
+from django.contrib.sessions.models import Session
+state = json.load(open({str(session_state)!r}))
+Session.objects.filter(session_key="proof-old-added-session").delete()
+for key, val in state.items():
+    Session.objects.update_or_create(session_key=key, defaults={{"session_data": val["data"], "expire_date": datetime.datetime.fromisoformat(val["expire"])}})
+""")
+
         r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN], env_override=back_env)
         dry = json.loads(r.stdout)
         ok("back dry run finds changes without writing", dry["dry_run"] is True and dry["rows_insert"] + dry["rows_update"] + dry["rows_delete"] > 0 and dry["skipped_new_tables"], dry)
@@ -619,6 +664,22 @@ print('SEQ', last_value, is_called)
         line = seq_ok.strip().splitlines()[-1]
         parts = line.split()
         ok("old Postgres sequence continues above new object ids", parts[0] == "SEQ" and int(parts[1]) >= new_id and parts[2] in ("t", "True"), seq_ok)
+
+        # Going back again with the old app untouched stays possible.
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], env_override=back_env)
+        back2 = json.loads(r.stdout)
+        ok("going back twice with old app untouched succeeds", back2.get("dry_run") is False and back2.get("verified_rows") == back_res.get("verified_rows"), (r.returncode, back2))
+        # An old-side change since the last way back stops the next one before writing.
+        dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=101).update(title='SECRET-OLD-SINCE-LAST')")
+        r = py_script(MOVE / "back.py", ["--url", base, "--token", TOKEN, "--apply"], check=False, env_override=back_env)
+        last_out = r.stderr + r.stdout
+        last_conflicts = [ln for ln in last_out.splitlines() if ln.startswith("CONFLICT ")]
+        ok("second way back refuses an old-side change since the last way back, naming only table and row",
+           r.returncode == 2 and len(last_conflicts) == 1 and re.fullmatch(r"CONFLICT tasks_task row \d+", last_conflicts[0])
+           and "SECRET-OLD-SINCE-LAST" not in last_out, (r.returncode, last_out[-500:], last_conflicts))
+        kept = dj(env, "from apps.tasks.models import Task; print(Task.objects.get(pk=101).title)")
+        ok("refused second way back left the old-side change untouched", kept.strip().splitlines()[-1] == "SECRET-OLD-SINCE-LAST", kept)
+        dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=101).update(title='Changed old task in new app')")
 
         log("TIMES " + json.dumps(times))
         log(f"closed seconds: {times.get('closed_seconds')}")

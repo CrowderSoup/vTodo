@@ -117,3 +117,36 @@ def reopen_app(base: str, token: str):
     if status != 200 or not parsed or parsed.get("ok") is not True:
         raise RuntimeError(f"reopen refused: HTTP {status} {text[:400]}")
     return parsed
+
+
+BASELINE_CHUNK = 50000
+
+
+def baseline_text(manifest):
+    data = {"tables": {t["name"]: t["rows"] for t in manifest["tables"]}}
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+
+
+def baseline_chunks(manifest):
+    text = baseline_text(manifest)
+    return json.dumps([text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)], ensure_ascii=True, separators=(",", ":"))
+
+
+def back_baseline(base: str, token: str):
+    data = require_ok(base, token, "GET", "/_load/back_baseline")
+    if data.get("ok") is not True:
+        raise RuntimeError(f"back baseline: {data}")
+    if not data.get("present"):
+        return None
+    try:
+        return json.loads("".join(data.get("chunks") or []))
+    except Exception as e:
+        raise RuntimeError(f"back baseline is not JSON: {e}")
+
+
+def put_back_baseline(base: str, token: str, baseline):
+    text = json.dumps(baseline, ensure_ascii=True, separators=(",", ":"))
+    chunks = [text[i:i + BASELINE_CHUNK] for i in range(0, len(text), BASELINE_CHUNK)]
+    data = require_ok(base, token, "POST", "/_load/back_baseline", {"chunks": json.dumps(chunks, ensure_ascii=True, separators=(",", ":"))})
+    if data.get("ok") is not True:
+        raise RuntimeError(f"put back baseline: {data}")
