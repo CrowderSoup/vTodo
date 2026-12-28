@@ -238,13 +238,13 @@ const FLOWS = {
     await page.keyboard.press("/");
     await page.waitForSelector("[data-filter-menu].open");
     await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("Enter");
-    await page.waitForTimeout(200);
     const focused = await page.evaluate(() => {
       const a = document.activeElement;
       return !!(a && a.matches && a.matches("[data-menu-open], [data-menu-option], [data-filter-search]"));
     });
     require(focused, "keyboard: ArrowDown from Filter did not move focus to a menu item");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await settle(page);
