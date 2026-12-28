@@ -18,6 +18,9 @@ IDs. Run the proof with `npm run prove` from `worker/`.
   Each step carries `run`, `table`, `cursor` and raw JSON row text; repeating a step after a
   timeout/restart is idempotent (same cursor and row SHA-256 => `replayed` with no insert), while a
   changed step is refused. `--stop-after N` stops halfway; rerun the same command to resume.
+  Steps hold at most 3,000 rows and 5 MB (default one page of 2,000 rows); verify and back read
+  rows in the same bounded pages through `/_load/dump`. `open.py` runs the one final full check
+  against the old database itself, so a separate `verify.py` before it is not needed.
 - `make_fixture.py` — test-only synthetic Django database with every table filled and odd values.
 - `t02_cases.py` — Python reference cases for T02 (time zones, Fernet, PBKDF2, Django signing, JSON).
 - Run `dev/move_proof.py --timing` for the separate real-path timings (old app stopped; fresh

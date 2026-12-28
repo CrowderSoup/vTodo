@@ -72,7 +72,7 @@ def state(base: str, token: str):
     return require_ok(base, token, "GET", "/_load/state")
 
 
-def dump_table(base: str, token: str, table: str, limit: int = 100):
+def dump_table(base: str, token: str, table: str, limit: int = 2000):
     cols = None
     rows = []
     after = ""

@@ -69,8 +69,8 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--token-file", default="")
     ap.add_argument("--run", required=True)
-    ap.add_argument("--batch", type=int, default=100)
-    ap.add_argument("--max-bytes", type=int, default=256 * 1024)
+    ap.add_argument("--batch", type=int, default=2000, help="rows per step (1,000 to 3,000; default 2,000)")
+    ap.add_argument("--max-bytes", type=int, default=5 * 1024 * 1024, help="row JSON bytes per step (at most 5 MB)")
     ap.add_argument("--stop-after", type=int, default=0, help="stop after this many step calls (0 = all)")
     ap.add_argument("--no-finish", action="store_true")
     ap.add_argument("--verify", action="store_true")
@@ -90,6 +90,8 @@ def main():
 
     calls = 0
     steps = 0
+    batch_rows = max(1, min(args.batch, 3000))
+    batch_bytes = max(1, min(args.max_bytes, 5 * 1024 * 1024))
     for tname in order:
         t = by_name.get(tname)
         if not t or t["count"] == 0:
@@ -104,9 +106,9 @@ def main():
                 return 0
             chunk = []
             chunk_bytes = 2
-            while i < len(lines) and len(chunk) < args.batch:
+            while i < len(lines) and len(chunk) < batch_rows:
                 one = len(lines[i].encode("utf-8")) + (1 if chunk else 0)
-                if chunk and chunk_bytes + one > args.max_bytes:
+                if chunk and chunk_bytes + one > batch_bytes:
                     break
                 chunk.append(lines[i])
                 chunk_bytes += one
@@ -140,7 +142,7 @@ def main():
             total = 0
             while True:
                 page = call(args.url, token, "POST", "_load/verify", {
-                    "table": t["name"], "pk": t["pk"], "after": after, "max_bytes": 4 * 1024 * 1024,
+                    "table": t["name"], "pk": t["pk"], "after": after, "max_bytes": 5 * 1024 * 1024,
                 })
                 if not page.get("ok"):
                     raise SystemExit(f"verify refused {t['name']}: {page}")

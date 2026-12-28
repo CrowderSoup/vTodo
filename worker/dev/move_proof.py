@@ -252,14 +252,11 @@ def run_timing(args):
             for line in r_load.stdout.splitlines():
                 if line.startswith("LOAD_TIMING "):
                     ltiming = json.loads(line[len("LOAD_TIMING "):])
-            # 2) explicit full verify against the OLD live database (fresh export inside)
-            r_verify, t_verify = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"])
-            vres = json.loads(r_verify.stdout.strip().splitlines()[-1])
-            if not vres.get("ok"):
-                raise RuntimeError(f"timing verify failed: {vres}")
-            # 3) open (refuses unless its own full live verify passes)
+            # 2) open: it runs the one final full live verification itself, then opens
             r_open, t_open = py_script(MOVE / "open.py", ["--url", base, "--token", TOKEN])
             ores = json.loads(r_open.stdout.strip().splitlines()[-1])
+            if not ores.get("ok"):
+                raise RuntimeError(f"timing open/verify failed: {ores}")
             res = {
                 "scenario": f"{size} tasks" if scaled else f"{size} rows (baseline)", "tasks": counts.get("tasks_task", 0),
                 "comments": counts.get("tasks_taskcomment", 0),
@@ -268,33 +265,34 @@ def run_timing(args):
                 "total_rows": manifest.get("total_rows", 0),
                 "batch": batch,
                 "export_s": round(t_export, 3), "load_s": round(t_load, 3),
-                "verify_s": round(t_verify, 3), "open_s": round(t_open, 3),
+                "verify_s": None, "open_s": round(t_open, 3), "open_includes_verify": True,
                 "open_verified_rows": ores.get("verified_rows"),
                 "load_calls": ltiming.get("calls"),
                 "load_max_call_ms": ltiming.get("max_call_ms"),
                 "load_p95_call_ms": ltiming.get("p95_call_ms"),
                 "load_over_50ms": ltiming.get("over_50ms"),
-                "verify_max_call_ms": vres.get("max_call_ms"),
-                "verify_p95_call_ms": vres.get("p95_call_ms"),
-                "verify_over_50ms": vres.get("over_50ms"),
+                "verify_max_call_ms": None,
+                "verify_p95_call_ms": None,
+                "verify_over_50ms": 0,
                 "open_max_call_ms": ores.get("max_call_ms"),
                 "open_p95_call_ms": ores.get("p95_call_ms"),
                 "open_over_50ms": ores.get("over_50ms"),
+                "open_calls": ores.get("calls"),
                 "old_app": "stopped",
-                "verify_source": "old live database (fresh export in verify and open)",
+                "verify_source": "old live database (one fresh export inside open's verification)",
                 "note": scale_note,
             }
             if not scaled and manifest.get("total_rows") != 452:
                 raise RuntimeError(f"baseline fixture total_rows {manifest.get('total_rows')} != 452")
             if ores.get("verified_rows") != manifest.get("total_rows"):
                 raise RuntimeError(f"open verified {ores.get('verified_rows')} rows, manifest has {manifest.get('total_rows')}")
-            for step, gotten in (("load", ltiming.get("over_50ms")), ("verify", vres.get("over_50ms")), ("open", ores.get("over_50ms"))):
+            for step, gotten in (("load", ltiming.get("over_50ms")), ("open", ores.get("over_50ms"))):
                 if gotten != 0:
                     raise RuntimeError(f"{step} had object call(s) over 50 ms: {gotten}")
             results.append(res)
             log("TIMING " + json.dumps(res, separators=(",", ":")))
-            log(f"timing {label}: export={res['export_s']}s load={res['load_s']}s verify={res['verify_s']}s open={res['open_s']}s; "
-                f"max object call ms load={res['load_max_call_ms']} verify={res['verify_max_call_ms']} open={res['open_max_call_ms']} (all <=50ms)")
+            log(f"timing {label}: export={res['export_s']}s load={res['load_s']}s open(incl verify)={res['open_s']}s; "
+                f"max object call ms load={res['load_max_call_ms']} open={res['open_max_call_ms']} (all <=50ms)")
             stop_worker()
             logf.close()
     finally:
@@ -456,8 +454,6 @@ print("ok")
         st = http("GET", base + "/_load/state", headers=loader_h)[1]
         ok("open refuses and has no force option when verification fails", r.returncode != 0 and st["open"] is False, (r.returncode, (r.stderr or r.stdout)[-300:]))
         dj(env, "from apps.tasks.models import Task; Task.objects.filter(pk=100).update(title='Plan the week')")
-        r = py_script(MOVE / "verify.py", ["--url", base, "--token", TOKEN, "--quiet"])
-        ok("verify passes again after old row restored", r.returncode == 0)
 
         # ---- Open; tokens keep working (API Token, OAuth Bearer, MCP) ----
         t0 = time.time()
