@@ -29,13 +29,13 @@ from pair_fixture import Pair, ROOT, APP, VENV_PY, FIXED_SEC, fetch, log, run  #
 PER_SHAPE = 3  # how many addresses of one shape are asked per person
 # Taken away on purpose: 404 on the Worker (port/PAGES.md, RULES.md).
 GONE = [
-    (r"^/admin/", "Django admin pages go"),
     (r"^/accounts/", "Google and Pocket ID sign-in pages go, everyone signs in with Antigen"),
     (r"^/o/applications/", "decided 2026-12-26: vTodo's /o/applications/* goes"),
     (r"^/__debug__/", "Django's debug toolbar"),
 ]
 # Another status on purpose. Reported, and an error when it isn't needed any more.
 OTHER = {}
+OPENER = re.compile(r"^/(workspaces|projects)/\d+/")
 ROLES = ["owner", "member", "viewer", "outsider", "agent", None]
 
 RESOLVER = r'''
@@ -106,7 +106,7 @@ class Sides:
     def __init__(self, pair):
         self.pair = pair
 
-    def ask(self, side, role, method, url, headers=None, body=None):
+    def ask(self, side, role, method, url, headers=None, body=None, token=False):
         port = self.pair.servers.django_port if side == "django" else self.pair.servers.worker_port
         jar = self.pair.cookiejar(role, side)
         h = dict(headers or {})
@@ -114,7 +114,12 @@ class Sides:
             body = body if body is not None else ""
             h.setdefault("content-type", "application/x-www-form-urlencoded")
             h.setdefault("origin", f"http://127.0.0.1:{port}")
-        r = fetch(port, urllib.parse.quote(url, safe="/?&=%:+,~@!$'()*;-._"), jar.header() or None, h, method, body)
+        cookie = jar.header() or ""
+        if token:
+            secret = "k" * 32
+            cookie = "; ".join([c for c in cookie.split("; ") if c and not c.startswith("csrftoken=")] + [f"csrftoken={secret}"])
+            h["x-csrftoken"] = secret
+        r = fetch(port, urllib.parse.quote(url, safe="/?&=%:+,~@!$'()*;-._"), cookie or None, h, method, body)
         hs = {k.lower(): v for k, v in r["headers"]}
         return r["status"], hs, r["body"]
 
@@ -142,8 +147,8 @@ def fill(pattern, ids):
     for prefix, key in ids["by_path"]:
         if p.startswith(prefix):
             for name, value in key.items():
-                p = re.sub(r"<(?:\w+:)?%s>" % name, value, p)
                 p = re.sub(r"\(\?P<%s>(?:\[[^\]]*\]|\\d|[^()])+\)" % name, value, p)
+                p = re.sub(r"<(?:\w+:)?%s>" % name, value, p)
     return p
 
 
@@ -216,7 +221,13 @@ def walk(pair, sides, show):
                 other_used.add((method, pattern))
                 check((old, new) == want[:2], f"{method} {url}: Django {old}, Worker {new}, expected {want}")
             else:
-                check(old == new, f"{method} {url}: Django {old}, Worker {new}")
+                note = ""
+                if old == 403 and new != 403 and method == "POST":
+                    # Django looks at the form token before the method, the Worker after it. Only the
+                    # refusal of a request no page makes differs; with a token both have to agree.
+                    old, new = (sides.ask(s, "owner", method, url, token=True)[0] for s in ("django", "worker"))
+                    note = " (with a form token)"
+                check(old == new, f"{method} {url}{note}: Django {old}, Worker {new}")
             proven = proven or new != 404
             if show:
                 log(f"  {method} {url} {old}/{new}")
@@ -242,14 +253,30 @@ def walk(pair, sides, show):
         queue = deque((u, "Django's list") for u in start if not re.search(r"^/(api|o)/|sign-out|logout", u))
         asked, pages, per = set(), set(), {}
         static = 0
-        while queue:
-            item = queue.popleft()
+        # Opening a workspace or project changes what every page shows. So those wait until the
+        # rest is done, and after each one the pages are walked again.
+        openers, opened = deque(), set()
+        limit = PER_SHAPE
+        while queue or openers:
+            if not queue:
+                item = openers.popleft()
+                asked.clear()
+                per.clear()
+                limit = 1
+                queue.extend((u, item[0]) for u in ("/board/", "/list/", "/my-work/", "/calendar/", "/settings/", "/settings/board/"))
+            else:
+                item = queue.popleft()
+                if OPENER.search(item[0]):
+                    if item[0] not in opened and sum(shape(item[0]) == shape(u) for u in opened) < PER_SHAPE:
+                        opened.add(item[0])
+                        openers.append(item)
+                    continue
             url, source = item[0], item[1]
             method = item[2] if len(item) > 2 else "GET"
             hx = len(item) > 3 and item[3]
             key = (method, url, hx)
             sh = (method, shape(url), hx)
-            if key in asked or per.get(sh, 0) >= PER_SHAPE:
+            if key in asked or per.get(sh, 0) >= limit:
                 continue
             asked.add(key)
             per[sh] = per.get(sh, 0) + 1
@@ -257,9 +284,11 @@ def walk(pair, sides, show):
             headers = {"hx-request": "true", "hx-current-url": "http://site/board/"} if hx else {}
             st, hs, body = sides.ask("worker", role, method, url, headers)
             check(st < 500 or st == 503 and "/attachments/" in url, f"{method} {url} for {who}, from {source}: {st}")
-            if st == 404 or method != "GET":
+            # Always both, so that both sessions stay the same.
+            if not url.startswith("/static/") or st == 404:
                 old = sides.ask("django", role, method, url, headers)[0]
-                check(old == st, f"{method} {url} for {who}, from {source}: Django {old}, Worker {st}")
+                if not (method == "POST" and old == 403 and st == 405):
+                    check(old == st, f"{method} {url} for {who}, from {source}{' (HTMX)' if hx else ''}: Django {old}, Worker {st}")
                 if source != "Django's list":
                     check(st != 404, f"{method} {url} for {who}, from {source}: leads nowhere on either side")
             if method != "GET":
@@ -293,7 +322,12 @@ def walk(pair, sides, show):
         if f.endswith(".js") and f != "telemetry.js":
             text = open(os.path.join(ROOT, "static", f), encoding="utf-8").read()
             named |= {(f, m) for m in re.findall(r"[\"'`](/[a-z][a-z0-9/_.-]*)[\"'`]", text)}
+    routes = [re.sub(r"\(\?P<\w+>[^)]*\)|<[^>]*>", "*", p).replace("^", "").replace("$", "") for p in patterns]
     for f, url in sorted(named):
+        # A script also names the pieces it puts around a task's number.
+        if any(r.startswith(url + "*") or f"*{url}" in r for r in routes):
+            check(True, url)
+            continue
         old, new = (sides.ask(s, "owner", "GET", url)[0] for s in ("django", "worker"))
         check(old == new and new != 404, f"{url} in {f}: Django {old}, Worker {new}")
     log(f"  scripts name {len(named)} addresses")
