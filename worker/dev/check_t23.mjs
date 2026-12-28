@@ -24,6 +24,7 @@ const COOKIE = (token) => `__Host-sessionid=${token}`;
 const state = {
   tokenThrows: false, noRefresh: false, createCalendarFails: false, delayMs: 0,
   eventApiFail: false, events: new Map(), nextEvent: 1, calls: [], vupload: new Map(), uploadFail: new Set(),
+  uploads: new Map(), uploadSeq: 0,
   heartbeats: [],
 };
 const server = http.createServer(async (req, res) => {
@@ -70,6 +71,27 @@ const server = http.createServer(async (req, res) => {
     }
     m = /^\/api\/calendars\/([^/]+)$/.exec(req.url);
     if (m && req.method === "DELETE") { if (state.eventApiFail && req.url.includes("cal-11")) { send(500, { error: "boom" }); return; } send(204); return; }
+    if (req.url.startsWith("/bucket/") && req.method === "PUT") { send(200, { ok: true }); return; }
+    if (req.url === "/v1/uploads" && req.method === "POST") {
+      const bodyIn = JSON.parse(body);
+      const id = `00000000-0000-4000-8000-${String(++state.uploadSeq).padStart(12, "0")}`;
+      const up = { id, owner: bodyIn.owner, filename: bodyIn.filename, content_type: bodyIn.content_type, size: bodyIn.size, status: "ready" };
+      state.uploads.set(id, up);
+      send(201, { file: { ...up, status: "pending" }, upload_url: `${base}/bucket/${id}`, upload_method: "PUT", upload_headers: { "Content-Type": bodyIn.content_type }, expires_at: "2030-01-01T00:00:00Z" });
+      return;
+    }
+    m = /^\/v1\/files\/([^/]+)\/complete$/.exec(req.url);
+    if (m && req.method === "POST") {
+      const up = state.uploads.get(m[1]);
+      if (!up) { send(404, { error: { code: "not_found", message: "no file" } }); return; }
+      send(200, up); return;
+    }
+    m = /^\/v1\/files\/([^/]+)$/.exec(req.url);
+    if (m && req.method === "GET") {
+      const up = state.uploads.get(m[1]);
+      if (!up) { send(404, { error: { code: "not_found", message: "no file" } }); return; }
+      send(200, up); return;
+    }
     if (req.url.startsWith("/v1/files/") && req.method === "DELETE") {
       const id = req.url.slice("/v1/files/".length);
       if (state.uploadFail.has(id)) { send(500, { error: { code: "error", message: "nope" } }); return; }
@@ -139,6 +161,8 @@ try {
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (101,'All day task','','todo',1,'2026-08-01','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','', NULL,NULL,14,NULL,NULL,NULL,'u2',NULL,'{}','{}')",
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (102,'Winter DST','','todo',2,'2027-01-15','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','', '09:00:00',NULL,14,NULL,NULL,NULL,'u3',NULL,'{}','{}')",
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (103,'Shared task','','todo',0,'2026-07-05','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','', '10:00:00',30,15,NULL,NULL,NULL,'u4',NULL,'{}','{}')",
+    "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (105,'Dependency blocker','','todo',1,'2026-07-05','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','', '10:00:00',30,15,NULL,NULL,NULL,'u6',NULL,'{}','{}')",
+    "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (106,'Moves workspace','','todo',2,'2026-07-05','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','', '10:00:00',30,15,NULL,NULL,NULL,'u7',NULL,'{}','{}')",
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (104,'Done task','','done',3,'2026-07-06','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-07-01T00:00:00Z',1,0,NULL,'completion','', '11:00:00',30,14,NULL,NULL,NULL,'u5',NULL,'{}','{}')",
   ]);
 
@@ -488,6 +512,18 @@ try {
   await sse2b.readMore(350);
   ok(!/"workspace_id":14/.test(sse2b.buf), "user outside personal workspace gets no live event", sse2b.buf);
   await sse2b.cancel();
+  // a reconnect's replay goes to the stream that reconnected, not to the person's other streams
+  const drain = async (stream, ms) => { const end = Date.now() + ms; while (Date.now() < end) await stream.readMore(400); };
+  const changes = (stream) => (stream.buf.match(/event: change/g) || []).length;
+  const steady = await openSse("sess2");
+  await drain(steady, 600);
+  const seen = changes(steady);
+  const again = await openSse("sess2", { "last-event-id": "0" });
+  await drain(again, 600);
+  await drain(steady, 600);
+  ok(seen > 0 && changes(again) > 0 && changes(steady) === seen, "replay reaches only the stream that reconnected", { seen, steady: changes(steady), again: changes(again) });
+  await again.cancel();
+  await steady.cancel();
   // outsider user3 gets neither live shared events nor replay
   const sse3 = await openSse("sess3");
   await ctx.call("POST", "api/v1/tasks/", { title: "Shared live 2" }, { authorization: "Token tok1", "x-workspace-id": "15", "x-vtodo-now": String(NOW) });
@@ -498,6 +534,90 @@ try {
   await sse3b.readMore(350);
   ok(!/"workspace_id":(14|15)/.test(sse3b.buf), "user without rights gets no replay", sse3b.buf);
   await sse3b.cancel();
+
+  // ---- live events for moves, reorder, dependencies, claims, attachments and imports ----
+  const liveSeq = async () => (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json.seq;
+  const streamEvents = (stream) => [...stream.buf.matchAll(/event: change\ndata: (\{.*\})\n(?:id: \d+\n)?\n/g)].map((m) => JSON.parse(m[1]));
+  const waitEvents = async (stream, after, pred, count, timeout = 3000) => {
+    const end = Date.now() + timeout;
+    for (;;) {
+      const got = streamEvents(stream).filter((e) => e.seq > after && pred(e));
+      if (got.length >= count) return got;
+      if (Date.now() >= end) return got;
+      await stream.readMore(Math.max(1, end - Date.now()));
+    }
+  };
+  const liveBase = await liveSeq();
+  const s1Live = await openSse("sess1", { "last-event-id": String(liveBase) });
+  const s2Live = await openSse("sess2", { "last-event-id": String(liveBase) });
+  const auth15 = { authorization: "Token tok1", "x-workspace-id": "15", "x-vtodo-now": String(NOW) };
+  const atNow = "2027-01-15T08:00:00Z";
+  let before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/reorder/", { order: [106, 105, 103] }, auth15);
+  ok(r.status === 204, "reorder for live event", r.text);
+  let live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "reordered" && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].id === 0 && live[0].at === atNow, "reorder emits reordered live event", live);
+
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/103/blocked-by/", { task: 105 }, auth15);
+  ok(r.status === 201, "dependency add for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "linked" && e.workspace_id === 15, 2);
+  ok(live.length === 2 && live.map((e) => e.id).sort((a, b) => a - b).join(",") === "103,105" && live.every((e) => e.at === atNow), "dependency add emits linked events for both tasks", live);
+
+  before = await liveSeq();
+  r = await ctx.call("DELETE", "api/v1/tasks/103/blocked-by/105/", undefined, auth15);
+  ok(r.status === 200, "dependency remove for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "unlinked" && e.workspace_id === 15, 2);
+  ok(live.length === 2 && live.map((e) => e.id).sort((a, b) => a - b).join(",") === "103,105", "dependency remove emits unlinked events for both tasks", live);
+
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/103/claim/", { lease_seconds: 600 }, auth15);
+  ok(r.status === 200 && r.json?.claimed_by === 1, "claim for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "updated" && e.id === 103 && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].at === atNow, "claim emits updated live event", live);
+
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/103/release/", {}, auth15);
+  ok(r.status === 200 && r.json?.claimed_by === null, "release for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "updated" && e.id === 103 && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].at === atNow, "release emits updated live event", live);
+
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/move-workspace/", { ids: [106], workspace: 14 }, auth15);
+  ok(r.status === 200 && r.json?.workspace === 14, "move for live event", r.text);
+  live = await waitEvents(s1Live, before, (e) => e.kind === "task" && e.action === "moved" && e.id === 106 && e.workspace_id === 14, 1);
+  ok(live.length === 1 && live[0].at === atNow, "move emits moved live event to target workspace", live);
+
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/103/attachments/start/", { filename: "live.txt", content_type: "text/plain", size: 5 }, auth15);
+  ok(r.status === 201 && r.json?.file_id, "attachment start for live event", r.text);
+  const liveFileId = r.json.file_id;
+  r = await ctx.call("POST", "api/v1/tasks/103/attachments/finish/", { file_id: liveFileId }, auth15);
+  ok(r.status === 201 && r.json?.id, "attachment finish for live event", r.text);
+  const liveAttId = r.json.id;
+  live = await waitEvents(s2Live, before, (e) => e.kind === "attachment" && e.action === "created" && e.id === liveAttId && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].at === atNow, "attachment finish emits created live event", live);
+
+  before = await liveSeq();
+  r = await ctx.call("DELETE", `api/v1/attachments/${liveAttId}/`, undefined, auth15);
+  ok(r.status === 204, "attachment delete for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "attachment" && e.action === "deleted" && e.id === liveAttId && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].at === atNow, "attachment delete emits deleted live event", live);
+
+  const ics1 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VTODO\r\nUID:live-import-1\r\nSUMMARY:Imported one\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/import/", { ics: ics1 }, auth15);
+  ok(r.status === 200 && r.json?.created === 1, "import create for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "created" && e.workspace_id === 15 && e.id > 106, 1);
+  ok(live.length === 1 && live[0].at === atNow, "import create emits created live event", live);
+  const importedId = live[0]?.id;
+  before = await liveSeq();
+  r = await ctx.call("POST", "api/v1/tasks/import/", { ics: ics1.replace("Imported one", "Imported two") }, auth15);
+  ok(r.status === 200 && r.json?.updated === 1, "import update for live event", r.text);
+  live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "updated" && e.id === importedId && e.workspace_id === 15, 1);
+  ok(live.length === 1 && live[0].at === atNow, "import update emits updated live event", live);
+  await s1Live.cancel();
+  await s2Live.cancel();
   // no legacy SSE path
   r = await ctx.call("GET", "api/sync/stream/", undefined, {});
   ok(r.status === 404, "no legacy SSE path", `${r.status} ${r.text.slice(0, 120)}`);
