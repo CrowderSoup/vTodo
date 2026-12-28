@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
+import { Miniflare, Response, fetch as mfFetch } from "miniflare";
 
 export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
@@ -25,12 +25,31 @@ export function manifest() {
 	};
 }
 
+// No test may contact a real server. Loopback stand-ins pass, Google's certificates are
+// answered here (an empty key set), and everything else is refused and remembered.
+export const refused = [];
+export const offline = {
+	outboundService: {
+		type: "fetcher",
+		handler: async (request) => {
+			const url = new URL(request.url);
+			if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return mfFetch(request);
+			if (url.hostname === "www.googleapis.com" && url.pathname.endsWith("/certs")) {
+				return new Response(JSON.stringify({ keys: [] }), { headers: { "content-type": "application/json" } });
+			}
+			refused.push(request.url);
+			return new Response("refused: tests stay on this laptop", { status: 599 });
+		},
+	},
+};
+
 export async function start({ persist, loader = "test-loader-secret", omitLoader = false, testing = "1", env = {}, compatibilityDate = "2026-12-22", https = false, autoOpen = true } = {}) {
 	const envMap = { EXPORTS: { type: "r2", name: "vtodo-test-files" }, TEST_MODE: "1", ...env };
 	const mf = new Miniflare({
 		...(https ? { https: true } : {}),
 		...(persist ? { resourcePersistencePath: persist } : {}),
 		workers: [{
+			dev: offline,
 			config: {
 				name: "vtodo-blood",
 				compatibilityDate,

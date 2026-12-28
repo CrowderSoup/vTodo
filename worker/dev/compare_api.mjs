@@ -11,7 +11,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { Miniflare } from "miniflare";
-import { manifest, root, start as startLocal } from "./local.mjs";
+import { manifest, offline, refused, root, start as startLocal } from "./local.mjs";
 
 const dev = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(root, "..");
@@ -162,6 +162,7 @@ async function startWorker(port) {
 		port,
 		host: "127.0.0.1",
 		workers: [{
+			dev: offline,
 			config: {
 				name: "vtodo-blood",
 				compatibilityDate: "2026-12-22",
@@ -3383,6 +3384,123 @@ async function runKnownBugs() {
 	});
 }
 
+// ── Rows made the same way on both sides, and calls Django has no route for ──
+/// A comparison is empty when both sides fail the same way; say what Django must answer.
+function expectStatus(g, label, res, status) {
+	if (res.d.status === status && res.w.status === status) return res;
+	g.diffs++;
+	g.details.push({ label, diffs: [] });
+	log(`DIFF [${g.name}] ${label}: expected ${status}, django=${res.d.status} worker=${res.w.status} ${res.w.text.slice(0, 200)}`);
+	return res;
+}
+
+function expectSame(g, label, django, worker) {
+	g.cases++;
+	const diffs = [];
+	collectDiffs(django, worker, "value", diffs);
+	if (!diffs.length) return;
+	g.diffs++;
+	g.details.push({ label, diffs });
+	log(`DIFF [${g.name}] ${label}`);
+	for (const x of diffs.slice(0, 12)) log(`  ${x.path}: django=${JSON.stringify(x.django)} worker=${JSON.stringify(x.worker)}`);
+}
+
+// Not spawnSync: blocking the loop lets the Worker drop the pooled connections unnoticed.
+async function djangoPy(code) {
+	return (await runAsync(py, ["manage.py", "shell", "-v", "0", "-c", code], { cwd: repo, env: api.env })).trim();
+}
+
+let migration = 100100;
+async function workerSql(statements) {
+	const res = await fetch(`http://127.0.0.1:${api.workerPort}/_load/test/migration`, {
+		method: "POST",
+		headers: { "x-loader-token": "test-loader-secret", "content-type": "application/json" },
+		body: JSON.stringify({ migrations: JSON.stringify([{ version: migration++, name: "compare_rows", statements }]) }),
+	});
+	const out = await res.json();
+	if (!res.ok || out.ok !== true) throw new Error(`adding Worker rows failed: ${res.status} ${JSON.stringify(out)}`);
+}
+
+/// The same INSERTs on both sides; Django's sequences then go on from the highest id, as SQLite's do.
+async function bothSql(statements, tables) {
+	const script = [
+		"import json", "from django.db import connection",
+		`statements = json.loads(${JSON.stringify(JSON.stringify(statements))})`,
+		"with connection.cursor() as c:",
+		"    for s in statements: c.execute(s)",
+		`    for t in ${JSON.stringify(tables)}: c.execute(f"SELECT setval(pg_get_serial_sequence('{t}', 'id'), (SELECT MAX(id) FROM {t}))")`,
+	].join("\n");
+	await djangoPy(script);
+	await workerSql(statements);
+}
+
+async function workerOp(op, args) {
+	const res = await fetch(`http://127.0.0.1:${api.workerPort}/_test/domain`, {
+		method: "POST",
+		headers: { "x-loader-token": "test-loader-secret", "content-type": "application/json" },
+		body: JSON.stringify({ op, args: JSON.stringify(args) }),
+	});
+	let buf = Buffer.from(await res.arrayBuffer());
+	for (let i = 0; i < 3 && buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b; i++) buf = gunzipSync(buf);
+	return JSON.parse(buf.toString("utf8"));
+}
+
+// Clients without a secret of their own, with rows as Django makes them: the secret is
+// random and stored hashed, so nobody can ever send it.
+async function runPublicClient() {
+	const g = group("public client");
+	const opts = { norm: normOAuth };
+	const ip = { "x-forwarded-for": "203.0.113.120", "cf-connecting-ip": "203.0.113.120" };
+	const basic = `Basic ${Buffer.from("conf-app:compare-secret").toString("base64")}`;
+	const sideOf = (o, side) => (side === "django" ? o.d : o.w);
+	const hash = await djangoPy([
+		"from django.contrib.auth.hashers import make_password",
+		"from oauth2_provider.models import Application",
+		"import secrets",
+		"h = make_password(secrets.token_urlsafe(64), hasher='client_secret_pbkdf2_sha256')",
+		"Application.objects.filter(client_id='vchat').update(client_secret=h, hash_client_secret=True)",
+		"a = Application.objects.get(client_id='public-app')",
+		"assert a.client_type == 'public' and a.hash_client_secret and a.client_secret.startswith('client_secret_pbkdf2_'), 'public-app secret is not hashed'",
+		"print(h)",
+	].join("\n"));
+	await workerSql([`UPDATE oauth2_provider_application SET client_secret='${hash}', hash_client_secret=1 WHERE client_id='vchat'`]);
+	const call = (label, path, form, extra = {}) => compare(g, label, (side) => ({
+		method: "POST", path, form: typeof form === "function" ? form(side) : form, headers: { ...ip, ...(extra.headers ?? {}) }, ...(extra.auth ? { auth: extra.auth } : {}),
+	}), opts);
+	const tokens = (res) => ({
+		access: { d: res.d.json?.access_token, w: res.w.json?.access_token },
+		refresh: { d: res.d.json?.refresh_token, w: res.w.json?.refresh_token },
+	});
+	const introspect = async (label, token, active) => {
+		const res = await call(label, "/o/introspect/", (side) => ({ token: sideOf(token, side) }), { headers: { authorization: basic } });
+		expectSame(g, `${label}: active`, active, res.w.json?.active ?? null);
+	};
+
+	// code exchange, refresh, revoke
+	const code = await authorizeCode(g, "public code", { client_id: "public-app", redirect_uri: "https://public.example.test/cb" });
+	const form = (side) => ({ grant_type: "authorization_code", code: sideOf(code.code, side), redirect_uri: "https://public.example.test/cb", client_id: "public-app", code_verifier: PKCE_VERIFIER });
+	expectStatus(g, "public wrong body secret", await call("public wrong body secret", "/o/token/", (side) => ({ ...form(side), client_secret: "guess" })), 401);
+	expectStatus(g, "public wrong basic secret", await call("public wrong basic secret", "/o/token/", form, { headers: { authorization: `Basic ${Buffer.from("public-app:guess").toString("base64")}` } }), 401);
+	const issued = tokens(expectStatus(g, "public code exchange", await call("public code exchange", "/o/token/", form), 200));
+	const second = tokens(expectStatus(g, "public refresh", await call("public refresh", "/o/token/", (side) => ({ grant_type: "refresh_token", refresh_token: sideOf(issued.refresh, side), client_id: "public-app" })), 200));
+	await introspect("public rotated access works", second.access, true);
+	expectStatus(g, "public revoke access", await call("public revoke access", "/o/revoke_token/", (side) => ({ token: sideOf(second.access, side), client_id: "public-app" })), 200);
+	await introspect("public access revoked", second.access, false);
+	expectStatus(g, "public revoke refresh", await call("public revoke refresh", "/o/revoke_token/", (side) => ({ token: sideOf(second.refresh, side), client_id: "public-app", token_type_hint: "refresh_token" })), 200);
+	expectStatus(g, "public refresh after revoke", await call("public refresh after revoke", "/o/token/", (side) => ({ grant_type: "refresh_token", refresh_token: sideOf(second.refresh, side), client_id: "public-app" })), 400);
+
+	// device flow
+	const start = expectStatus(g, "device start", await call("device start", "/o/device-authorization/", { client_id: "vchat", scope: "tasks" }), 200);
+	const device = { d: start.d.json?.device_code, w: start.w.json?.device_code };
+	const user = { d: start.d.json?.user_code, w: start.w.json?.user_code };
+	await call("device approve", "/o/device/", (side) => ({ user_code: sideOf(user, side), action: "approve" }), { auth: makeAuth("owner", "session") });
+	const got = tokens(expectStatus(g, "device token", await call("device token", "/o/token/", (side) => ({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: sideOf(device, side), client_id: "vchat" })), 200));
+	const rotated = tokens(expectStatus(g, "device refresh", await call("device refresh", "/o/token/", (side) => ({ grant_type: "refresh_token", refresh_token: sideOf(got.refresh, side), client_id: "vchat" })), 200));
+	await introspect("device access works", rotated.access, true);
+	expectStatus(g, "device revoke", await call("device revoke", "/o/revoke_token/", (side) => ({ token: sideOf(rotated.refresh, side), client_id: "vchat" })), 200);
+	await introspect("device access revoked", rotated.access, false);
+}
+
 async function runReading() {
 	const g = group("reading tasks");
 	const shared = { "x-workspace-id": "14" };
@@ -4318,6 +4436,7 @@ async function main() {
 	if (want("oauthintrospect")) await runOAuthIntrospect();
 	if (want("oauthrevoke")) await runOAuthRevoke();
 	if (want("oauthdevice")) await runOAuthDevice();
+	if (want("publicclient")) await runPublicClient();
 	if (want("accounts")) await runAccounts();
 	if (want("knownbugs")) await runKnownBugs();
 	if (want("mcp")) await runMcpBugs();
@@ -4333,6 +4452,10 @@ try {
 	await cleanup();
 }
 
+if (refused.length) {
+	console.error(`the Worker tried to leave this laptop: ${refused.slice(0, 5).join(" ")}`);
+	failed = true;
+}
 let totalCases = 0, totalDiffs = 0, totalAllowed = 0;
 for (const g of groups) {
 	totalCases += g.cases;
