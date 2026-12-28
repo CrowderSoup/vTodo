@@ -56,7 +56,8 @@ fn t19_a_ok(status: i64, action_json: str, snapshot_json: str) -> str {
     t00_jobj([("ok", "true"), ("status", t00_jnum(status)), ("action", action_json.clone()), ("snapshot", snapshot_json.clone())])
 }
 
-fn t19_snapshot(token: str, view: str, query: str, now_iso: str, ws_header: str, today: str, admin: str, target_ws: i64 = 0) -> std.json.Value needs { artery.Storage } fails { artery.BindingError } {
+/// The page as JSON text: it goes on as it is, reading and writing it again would double the time.
+fn t19_snapshot(o: artery.Durable, token: str, view: str, query: str, now_iso: str, ws_header: str, today: str, admin: str, target_ws: i64 = 0) -> str needs { artery.Storage } fails { artery.BindingError } {
     // snapshot is read by calling t19_web_page after the mutation, still inside this atomic call
     let page = if view == "list" { "list".clone() } else if view == "board" { "board".clone() } else { "t20".clone() }
     if page == "board" || page == "list" {
@@ -66,10 +67,9 @@ fn t19_snapshot(token: str, view: str, query: str, now_iso: str, ws_header: str,
             ("admin_emails", t00_jstr(admin.clone())), ("today", t00_jstr(today.clone())),
             ("snapshot", "true"), ("target_workspace_id", t00_jnum(target_ws)),
         ])
-        let out = t19_web_page(Data.named("vTodo"), args)?
-        return t00_parse(out) ?? std.json.Value.Null
+        return t19_web_page(o, args)?
     }
-    std.json.Value.Null
+    "null"
 }
 
 fn t19_board_of(o: artery.Durable, board_id: i64) -> (i64, bool) needs { artery.Storage } fails { artery.BindingError } {
@@ -275,8 +275,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
     }
     let request_id = t00_str_arg(args.clone(), "request_id", "")
     if request_id.len() > 0 {
-        let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(request_id.clone())])?
-        if prior.len() > 0 { return prior[0].text("answer") }
+        if t01_receipt_get(o, request_id.clone())? is .Some(prior) { return prior }
     }
     let token = t00_str_arg(args.clone(), "token", "")
     let action = t00_str_arg(args.clone(), "action", "")
@@ -487,9 +486,9 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
         }
         let rview = if action == "group_toggle" { "list".clone() } else { view.clone() }
-        let sn = t19_snapshot(token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
+        let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
         let kind = if action == "filter" && t19_p_has(params.clone(), "q") { "filter_plain".clone() } else if action == "filter" { "filter_sync".clone() } else { action.clone() }
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr(kind)), ("sync_q", t00_jstr(mut_f.q.clone())), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), t02_json_encode_value(sn, false));
+        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr(kind)), ("sync_q", t00_jstr(mut_f.q.clone())), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), sn);
     } else if action == "saved_filter_save" || action == "saved_filter_load" || action == "saved_filter_delete" {
         let board: i64 = t19_parse_i(t19_p_get(params.clone(), "board_id"), 0)
         let pk: i64 = t19_parse_i(t19_p_get(params.clone(), "pk"), 0)
@@ -534,9 +533,9 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             }
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
-        let sn = t19_snapshot(token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_ws)?;
+        let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_ws)?;
         let kind = if action == "saved_filter_load" { "saved_filter_load".clone() } else { action.clone() }
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr(kind)), ("sync_q", t00_jstr(sync_q.clone())), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), t02_json_encode_value(sn, false));
+        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr(kind)), ("sync_q", t00_jstr(sync_q.clone())), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), sn);
     } else if action == "lane_hide" {
         let lane_key = t19_p_get(params.clone(), "lane_key")
         let (lkind, lpk, _lval) = t19_parse_lane_key(lane_key.clone())
@@ -566,8 +565,8 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
-        let sn = t19_snapshot(token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_lws)?;
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("lane_hide")), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), t02_json_encode_value(sn, false));
+        let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_lws)?;
+        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("lane_hide")), ("view", t00_jstr(rview)), ("session_changed", t00_jbool(mut_sess != sess_raw))]), sn);
     } else if action == "archive_done" {
         let board_id = t19_parse_i(t19_p_get(params.clone(), "board_id"), 0)
         let (bws, found) = t19_board_of(o, board_id)?
@@ -582,8 +581,8 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             t10_activity(o, r.int("id"), r.int("id"), if r.is_null("user_id") { 0 } else { r.int("user_id") }, bws, uid, "web".clone(), "archived", "", "", "", now.clone())?
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
-        let sn = t19_snapshot(token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
-        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("archive_done")), ("view", t00_jstr(rview)), ("session_changed", "false")]), t02_json_encode_value(sn, false));
+        let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
+        mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("archive_done")), ("view", t00_jstr(rview)), ("session_changed", "false")]), sn);
     } else if action == "panel_create" && method != "GET" && method != "HEAD" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
         let f_title = vsuite.trim(t19_p_get(params.clone(), "title"))
@@ -721,11 +720,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                     let cal = t20c_context(o, uid, ws, can_write, today.clone(), t20c_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
                     mut_pairs2.push(("calendar", cal.clone()))
                 } else if view == "list" {
-                    let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                    mut_snapshot = t02_json_encode_value(sn, false)
+                    let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                    mut_snapshot = sn
                 } else {
-                    let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                    mut_snapshot = t02_json_encode_value(sn, false)
+                    let sn = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                    mut_snapshot = sn
                 }
                 mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), mut_snapshot);
             }
@@ -884,8 +883,8 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         let mut_before_max: i64 = if before_max_row.len() > 0 { before_max_row[0].int("m") } else { 0 }
         let mut_before_snap = "null".clone()
         if view == "board" {
-            let snb = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_before_snap = t02_json_encode_value(snb, false)
+            let snb = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_before_snap = snb
         }
         let mut_pairs: Vec<(str, str)> = [
             ("user_id", t00_jnum(uid)), ("actor_id", t00_jnum(uid)), ("workspace_id", t00_jnum(ws)), ("task_id", t00_jnum(task_id)),
@@ -947,11 +946,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 let cal = t20c_context(o, uid, ws, can_write, today.clone(), t20c_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
                 mut_pairs2.push(("calendar", cal.clone()))
             } else if view == "list" {
-                let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
             } else {
-                let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
                 mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
                 mut_pairs2.push(("touched_pks", t00_jarr([t00_jnum(task_id)])))
             }
@@ -966,8 +965,8 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         let new_status = t19_p_get(params.clone(), "new_status")
         let mut_before_snap = "null".clone()
         if view == "board" {
-            let snb = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_before_snap = t02_json_encode_value(snb, false)
+            let snb = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_before_snap = snb
         }
         let mut_spawned: i64 = 0
         let mut_field_error = false
@@ -1036,11 +1035,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 let cal = t20c_context(o, uid, ws, can_write, today.clone(), t20c_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
                 mut_pairs2.push(("calendar", cal.clone()))
             } else if view == "list" {
-                let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
             } else {
-                let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
                 mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
                 let mut_pks: Vec<str> = [t00_jnum(task_id)]
                 if mut_spawned > 0 { mut_pks.push(t00_jnum(mut_spawned)) }
@@ -1055,8 +1054,8 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         let .Some(_t) = t19_task_in_active(o, task_id, ws)? else { return t19_a_err(404, "No Task matches the given query.") }
         let mut_before_snap = "null".clone()
         if view == "board" {
-            let snb = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_before_snap = t02_json_encode_value(snb, false)
+            let snb = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_before_snap = snb
         }
         let files_before = o.sql("SELECT file_id FROM attachments_attachment WHERE task_id = ? ORDER BY id DESC", [t00_value(task_id)])?
         let mp_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM attachments_pendingdeletion", [])?
@@ -1087,11 +1086,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         } else if view == "calendar" {
             mut_pairs2.push(("calendar", t20c_context(o, uid, ws, can_write, today.clone(), t20c_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?))
         } else if view == "list" {
-            let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_snapshot = t02_json_encode_value(sn, false)
+            let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_snapshot = sn
         } else if view == "board" {
-            let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_snapshot = t02_json_encode_value(sn, false)
+            let sn = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+            mut_snapshot = sn
             mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
         }
         mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), mut_snapshot);
@@ -1319,11 +1318,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 let cal = t20c_context(o, uid, ws, can_write, today.clone(), t20c_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
                 mut_pairs2.push(("calendar", cal.clone()))
             } else if view == "list" {
-                let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
             } else {
-                let sn = t19_snapshot(token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = t02_json_encode_value(sn, false)
+                let sn = t19_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
+                mut_snapshot = sn
             }
             mut_resp = t19_a_ok(200, t00_jobj(mut_pairs2), mut_snapshot);
         }
@@ -1520,12 +1519,12 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             let mut_trig_parts: Vec<(str, str)> = [("vtodoToast", t02_json_quote(mut_toast.clone(), true))]
             if action == "bulk" && mut_done && bulk_action != "unused" { mut_trig_parts.push(("vtodoSelectDone", "true".clone())) }
             let trig = t19_action_json_header(mut_trig_parts)
-            let sn = t19_snapshot(token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), board_ws)?;
+            let sn = t19_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), board_ws)?;
             mut_resp = t19_a_ok(200, t00_jobj([
                 ("kind", t00_jstr(action.clone())), ("toast", t00_jstr(mut_toast.clone())),
                 ("done", t00_jbool(mut_done)), ("trigger", t00_jstr(trig.clone())),
                 ("view", t00_jstr("list")), ("session_changed", "false"),
-            ]), t02_json_encode_value(sn, false));
+            ]), sn);
         }
     } else if action == "reorder" {
         if !can_write { return t19_a_err(403, "You can't change this workspace.") }
@@ -1591,7 +1590,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
     }
 
     if request_id.len() > 0 {
-        let _ = o.exec("INSERT OR REPLACE INTO request_receipts (id, answer, created_at) VALUES (?,?,?)", [t00_textv(request_id), t00_textv(mut_resp.clone()), t00_textv(now_iso.clone())])?
+        t01_receipt_put(o, request_id, mut_resp.clone(), now_iso.clone())?
     }
     mut_resp
 }

@@ -3,6 +3,7 @@
 // the drawing of HTML, which the Worker does. Median of three calls, the first one not counted.
 //   node dev/check_t5_web.mjs [--show]
 import crypto from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { start } from "./local.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
@@ -13,11 +14,12 @@ let checks = 0;
 const slow = [], broken = [];
 const cookie = `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`;
 async function ask(method, path, fields) {
-  const headers = { cookie, origin, "x-csrftoken": csrf, "x-vtodo-now": String(NOW), "x-bench": "1", "accept-encoding": "identity" };
+  const headers = { cookie, origin, "x-csrftoken": csrf, "x-vtodo-now": String(NOW), "x-bench": "1" };
   let body;
   if (method === "POST") { const json = typeof fields === "string"; headers["content-type"] = json ? "application/json" : "application/x-www-form-urlencoded"; body = json ? fields : new URLSearchParams(fields ?? {}).toString(); }
   const r = await ctx.mf.dispatchFetch(`${origin}/${path}`, { method, headers, body, redirect: "manual" });
-  const text = await r.text();
+  const bytes = Buffer.from(await r.arrayBuffer());
+  const text = (bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString();
   return { status: r.status, text, trigger: r.headers.get("hx-trigger"), ops: (r.headers.get("x-bench-ops") ?? "").split(" ").filter(Boolean).map((x) => { const [op, ms] = x.split("="); return [op, Number(ms)]; }) };
 }
 // `make(i)` gives the address and fields of call i, so a write always has something to change.
@@ -125,6 +127,16 @@ try {
   await measure("new agent", "POST", (i) => ["settings/agents/create/", { name: `Agent ${i}` }]);
   await measure("archive done", "POST", () => ["board/archive-done/", B]);
   await measure("fold workspace", "POST", (i) => ["workspaces/fold/", { target: "14" }]);
+  // All 20,000 on the board: too much for 100 ms, but every action has to work. Its answer is
+  // far over the 2 MB that one value in the object's SQLite can be.
+  await seed([`UPDATE tasks_task SET is_archived = 0, completed_at = NULL, status = 'todo' WHERE workspace_id = 15`]);
+  for (const [p, fields] of [["board/", null], ["list/", null], [`board/tasks/${open(3)}/move/`, { new_status: "backlog", status: "backlog", order: "0" }], [`board/tasks/${open(3)}/panel/update/`, { title: "Big", status: "todo" }],
+    ["board/filter/", { board_id: "15" }], ["list/bulk/", { board_id: "15", action: "complete", task_ids: String(open(3)) }], [`my-work/tasks/${open(3)}/complete/`, {}], [`board/tasks/${open(4)}/delete/`, {}]]) {
+    const r = await ask(fields ? "POST" : "GET", p, fields ?? undefined);
+    checks++;
+    if (r.status !== 200) broken.push(`20,000 on the board, ${p}: ${r.status} ${r.text.slice(0, 100)}`);
+    else if (show) console.log(`20,000 on the board, ${p}: ${r.ops.map((x) => x.join(" ")).join(", ")} (${r.text.length} bytes)`);
+  }
 } finally {
   await ctx.mf.dispose();
 }
