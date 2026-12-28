@@ -602,6 +602,7 @@ class Bench:
 # One change per action, used for the retry, 503, closed and withdrawn-rights checks.
 CHANGES = [
     ("project create", "/projects/new/", "member", {"form": [("workspace", "14"), ("name", "Once")]}, "tasks_project", 1),
+    ("attachment start", "/tasks/100/attachments/start/", "member", {"json": {"filename": "a.txt", "content_type": "text/plain", "size": 3}}, "tasks_task", 0),
     ("project edit", "/projects/30/edit/", "member", {"form": [("name", "Once")]}, "tasks_project", 0),
     ("project archive", "/projects/30/archive/", "member", {"form": []}, "tasks_project", 0),
     ("project delete", "/projects/30/delete/", "member", {"form": []}, "tasks_project", -1),
@@ -641,11 +642,13 @@ def run_extra(b):
         n0 = len(b.table(table))
         plain = b.send("worker", case)
         want = worker_rows()
+        plain_calls = list(b.vups["worker"].calls)
         b.reset()
         got = b.send("worker", case, {**LOADER, "x-test-fault": "after:1"})
         n1 = len(b.table(table))
-        check(f"{name}: lost answer, done once", got["status"] == plain["status"] and not ca.compare_response(plain, got) and n1 == n0 + delta and worker_rows() == want,
-              f"{plain['status']}/{got['status']} rows {n0}->{n1}")
+        got_calls = list(b.vups["worker"].calls)
+        check(f"{name}: lost answer, done once", got["status"] == plain["status"] and not ca.compare_response(plain, got) and n1 == n0 + delta and worker_rows() == want and got_calls == plain_calls,
+              f"{plain['status']}/{got['status']} rows {n0}->{n1} vup {len(plain_calls)}/{len(got_calls)}")
         b.reset()
         before = worker_rows()
         got = b.send("worker", case, {**LOADER, "x-test-fault": "before:9"})
@@ -756,7 +759,7 @@ try {
         await page.locator("#workspace-name").fill("   ");
         const [resp] = await Promise.all([
           page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/workspaces/new/"), { timeout: 15000 }),
-          page.locator("button[type=submit]").click(),
+          page.getByRole("button", { name: "Create workspace" }).click(),
         ]);
         if (resp.status() !== 200) errs.push("form error status " + resp.status());
         await page.waitForLoadState("load");
