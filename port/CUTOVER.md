@@ -61,7 +61,9 @@ before opening vTodo; browser attachment uploads need the new vUpload.
 ```
 
 The load is repeatable and resumes after an interruption by running the same command. If it says
-another run is active, do not start over; that run is kept until it is finished or given up.
+another run is active because a newer export must replace it, give that started run up first:
+`.venv/bin/python worker/move/reset.py $TO --run <started run>`, then export and load with a new
+`$RUN`. The app stays closed and reset refuses once it has ever been opened, also after `close.py`.
 
 ## 4. Verify and open, then look
 

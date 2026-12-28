@@ -21,6 +21,9 @@ IDs. Run the proof with `npm run prove` from `worker/`.
   Steps hold at most 3,000 rows and 5 MB (default one page of 2,000 rows); verify and back read
   rows in the same bounded pages through `/_load/dump`. `open.py` runs the one final full check
   against the old database itself, so a separate `verify.py` before it is not needed.
+- `reset.py` — gives up a started load (`--run` names it) so `load.py` can load a newer export
+  under a new `--run`; emptied tables and load state stay closed. Refused once the app has ever
+  been opened, also after `close.py`; there is no force option.
 - `make_fixture.py` — test-only synthetic Django database with every table filled and odd values.
 - `t02_cases.py` — Python reference cases for T02 (time zones, Fernet, PBKDF2, Django signing, JSON).
 - Run `dev/move_proof.py --timing` for the separate real-path timings (old app stopped; fresh

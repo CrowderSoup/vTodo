@@ -17,7 +17,7 @@ export const EXEMPT = [
   // lifecycle: schema creation runs before the closed flags exist
   "init",
   // load / restore (loader token required)
-  "t01_load_begin", "t01_load_step", "t01_load_finish", "t01_load_status", "t01_load_active", "t23_export_restore",
+  "t01_load_begin", "t01_load_step", "t01_reset_load", "t01_load_finish", "t01_load_status", "t01_load_active", "t23_export_restore",
   // move / rollback
   "t01_move_gate", "t01_move_status", "t01_move_open", "t01_move_close", "t01_move_reopen",
   // dump / verify / schema
