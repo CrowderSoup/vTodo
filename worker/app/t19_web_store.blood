@@ -74,6 +74,16 @@ pub fn t19_session_save_filter(session_text: str, board_id: i64, config_json: st
     t19_session_board_config(session_text, board_id, config_json)
 }
 
+/// Remove a key from a JSON object, keeping the other keys (Django deletes _messages when used up).
+pub fn t19_json_without(text: str, key: str) -> str {
+    let .Some(.Object { keys, values }) = t00_parse(text.clone()) else { return text.clone() }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] != key { out.push("${t02_json_quote(keys[i].clone(), false)}:${t02_json_encode_value(values[i].clone(), false)}") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
 fn t19_json_get_str(text: str, key: str) -> str {
     let .Some(doc) = t00_parse(text.clone()) else { return "" }
     t00_str_arg(doc, key, "")
@@ -132,40 +142,13 @@ fn t19_sort_spaces(items: Vec<T19Space>) -> Vec<T19Space> {
     out
 }
 
-/// Postgres/glibc en_US collation used by Django's Lower("name") ordering ignores ASCII
-/// punctuation and spaces at the primary level ("<Renamed>" sorts as "renamed").
-fn t19_project_primary(s: str) -> str {
-    let out = ""
-    for c in t00_fold(s).chars() {
-        let punct = c < 48 || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 191 && c >= 123) || c == 0xa0 || (c >= 0x2000 && c <= 0x206f) || (c >= 0x3000 && c <= 0x303f)
-        if !punct { out.push_scalar(c) }
-    }
-    out
-}
-
+/// Project.Meta: by Lower("name") in Postgres' collation, the same order as t20m_projects.
 fn t19_sort_projects(items: Vec<T19Proj>) -> Vec<T19Proj> {
+    let keys: Vec<T20mName> = []
+    for i in 0..items.len() { keys.push(T20mName { id: i.to_i64(), key: t20m_collate_key(items[i].name.clone()) }) }
+    keys.sort_by { (a: T20mName, b: T20mName) -> std.Ordering => t20m_order(a.key.clone(), items[a.id.to_u64()].id, b.key.clone(), items[b.id.to_u64()].id) }
     let out: Vec<T19Proj> = []
-    for item in items {
-        let next: Vec<T19Proj> = []
-        let inserted = false
-        for j in 0..out.len() {
-            if !inserted {
-                let a = t19_project_primary(item.name.clone())
-                let b = t19_project_primary(out[j].name.clone())
-                let c = t19_cmp_str(a, b)
-                let c2 = if c == 0 { t19_cmp_str(t00_fold(item.name.clone()), t00_fold(out[j].name.clone())) } else { c }
-                if c2 < 0 || (c2 == 0 && item.id < out[j].id) {
-                    next.push(item.clone())
-                    next.push(out[j].clone())
-                    inserted = true
-                    continue
-                }
-            }
-            next.push(out[j].clone())
-        }
-        if !inserted { next.push(item.clone()) }
-        out = next
-    }
+    for k in keys { out.push(items[k.id.to_u64()].clone()) }
     out
 }
 
@@ -448,19 +431,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
         },
         _ => {},
     }
-    if !snapshot && mut_messages.len() > 0 {
-        // Django's message storage removes the key once its messages were shown.
-        match t00_parse(mut_sess.clone()) {
-            .Some(.Object { keys, values }) => {
-                let pairs: Vec<(str, str)> = []
-                for i in 0..keys.len() {
-                    if keys[i] != "_messages" { pairs.push((keys[i].clone(), t02_json_encode_value(values[i].clone(), false))) }
-                }
-                mut_sess = t00_jobj(pairs)
-            },
-            _ => {},
-        }
-    }
+    if !snapshot && mut_messages.len() > 0 { mut_sess = t19_json_without(mut_sess.clone(), "_messages") }
 
     // Persist session only if changed.
     let session_changed = mut_sess != sess_raw

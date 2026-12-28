@@ -66,6 +66,11 @@ PAGES = [
     ("settings-board", "/settings/board/"),
     ("settings-api", "/settings/api/"),
     ("settings-calendar", "/settings/calendar/"),
+    ("mywork", "/my-work/"),
+    ("later", "/my-work/later/"),
+    ("calendar", "/calendar/"),
+    ("calendar-everyone", "/calendar/?everyone=1"),
+    ("undated", "/calendar/undated/?everyone=1"),
 ]
 
 PUBLIC_PATHS = [
@@ -418,10 +423,14 @@ class Servers:
         self.django_proc = None
         self.worker_proc = None
 
-    def start_worker(self):
+    def start_worker(self, vupload_url="", vupload_key="", vupload_fake_url="", vupload_origin=""):
         env = os.environ.copy()
         env["PATH"] = os.path.expanduser("~/.blood/bin") + os.pathsep + env.get("PATH", "")
         ready = self.work / "worker-ready"
+        try:
+            ready.unlink(missing_ok=True)
+        except Exception:
+            pass
         state = self.work / "worker-state"
         args = [
             "node", os.path.join(ROOT, "dev", "serve_pages.mjs"),
@@ -434,6 +443,10 @@ class Servers:
             "--admin-emails", "owner@example.test",
             "--fixed-now", str(FIXED_MS),
             "--ready", str(ready),
+            "--vupload-url", vupload_url,
+            "--vupload-key", vupload_key,
+            "--vupload-fake-url", vupload_fake_url,
+            "--vupload-origin", vupload_origin,
         ]
         logf = open(self.work / "worker.log", "w")
         self.worker_proc = subprocess.Popen(args, cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)

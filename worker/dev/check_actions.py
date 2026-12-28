@@ -33,7 +33,9 @@ APP = os.path.dirname(ROOT)
 sys.path.insert(0, HERE)
 import check_pages as cp  # noqa: E402
 
-WORK = Path(os.environ.get("VTODO_ACTIONS_CHECK_WORK", f"{os.environ.get('VTODO_TMP', '/tmp/opencode')}/vtodo-actions-check"))
+WORK = Path(os.environ.get("VTODO_ACTIONS_CHECK_WORK", f"{os.environ.get('VTODO_TMP', '/tmp/opencode')}/vtodo-actions-check-web"))
+PG_PREFIX = "vtodo-actions-pg"
+EXTRA_SEEDS = []  # more seed scripts, run after seed_pages.py and before the export
 FIXED = cp.FIXED
 FIXED_MS = cp.FIXED_MS
 FIXED_SEC = cp.FIXED_SEC
@@ -593,6 +595,109 @@ def run_extra_checks(servers, helper, meta):
     print("EXTRA 503 Retry-After path present:", "PASS" if r503 else "FAIL")
     if not r503:
         problems.append("503 path missing in worker.js")
+    # T2: a brand-new uploaded file on a body-less comment is finished in the Worker, attached, and comment kept.
+    import http.server, threading, urllib.request
+    fake = {"files": {}, "calls": []}
+    class FakeVup(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def _json(self, code, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def do_POST(self):
+            n = int(self.headers.get("content-length", "0") or "0")
+            raw = self.rfile.read(n) if n else b""
+            fake["calls"].append(("POST", self.path))
+            if self.path == "/v1/uploads":
+                try:
+                    body = json.loads(raw or b"{}")
+                except Exception:
+                    body = {}
+                fid = str(uuid.uuid4())
+                f = {"id": fid, "owner": body.get("owner", ""), "filename": body.get("filename", "x.txt"), "content_type": body.get("content_type", "text/plain"), "size": int(body.get("size") or 0), "status": "pending"}
+                fake["files"][fid] = f
+                self._json(201, {"file": f, "upload_url": f"http://127.0.0.1:{fake['port']}/bucket/{fid}", "upload_method": "PUT", "upload_headers": {"Content-Type": f["content_type"]}, "expires_at": "2030-01-01T00:00:00Z"})
+                return
+            if self.path.startswith("/v1/files/") and self.path.endswith("/complete"):
+                fid = self.path[len("/v1/files/"):-len("/complete")]
+                f = fake["files"].get(fid)
+                if not f:
+                    self._json(404, {"error": {"code": "not_found", "message": "no such file"}})
+                    return
+                f["status"] = "ready"
+                self._json(200, f)
+                return
+            self._json(404, {"error": {"code": "not_found", "message": "no such endpoint"}})
+        def do_GET(self):
+            fake["calls"].append(("GET", self.path))
+            if self.path.startswith("/v1/files/"):
+                fid = self.path[len("/v1/files/"):]
+                f = fake["files"].get(fid)
+                if not f:
+                    self._json(404, {"error": {"code": "not_found", "message": "no such file"}})
+                    return
+                self._json(200, f)
+                return
+            self._json(404, {"error": {"code": "not_found", "message": "no such endpoint"}})
+        def do_PUT(self):
+            n = int(self.headers.get("content-length", "0") or "0")
+            if n:
+                self.rfile.read(n)
+            fake["calls"].append(("PUT", self.path))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+    fake_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVup)
+    fake["port"] = fake_srv.server_address[1]
+    th = threading.Thread(target=fake_srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        reset_both()
+        # create an upload in the fake vUpload and PUT bytes
+        req = urllib.request.Request(f"http://127.0.0.1:{fake['port']}/v1/uploads", data=json.dumps({"owner": "workspace:14", "filename": "brand-new.txt", "content_type": "text/plain", "size": 5}).encode(), headers={"content-type": "application/json", "authorization": "Bearer dev-vupload-key"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            up = json.loads(resp.read().decode())
+        fid = up["file"]["id"]
+        urea = urllib.request.Request(up["upload_url"], data=b"hello", headers={"content-type": "text/plain"}, method="PUT")
+        with urllib.request.urlopen(urea, timeout=10) as _:
+            pass
+        # restart Worker with fake vUpload enabled
+        if servers.worker_proc and servers.worker_proc.poll() is None:
+            try:
+                os.killpg(servers.worker_proc.pid, signal.SIGTERM)
+                servers.worker_proc.wait(10)
+            except Exception:
+                pass
+        servers.start_worker(vupload_url="https://vupload.internal", vupload_key="dev-vupload-key", vupload_fake_url=f"http://127.0.0.1:{fake['port']}")
+        r = send_worker("owner", "POST", "/board/tasks/100/comments/", [("body", ""), ("file_ids", fid)])
+        cols, idx, rows = worker_table("attachments_attachment")
+        matches = [row for row in rows if row[idx["file_id"]] == fid]
+        cols2, idx2, rows_c = worker_table("tasks_taskcomment")
+        body = r["body"].decode("utf-8", "replace")
+        t2ok = (r["status"] == 200 and len(matches) == 1 and matches[0][idx["comment_id"]] is not None and matches[0][idx["task_id"]] == 100 and "brand-new.txt" in body and "attachment-error" not in body and len(rows_c) == 2)
+        if not t2ok:
+            problems.append(f"T2 file-only comment upload: status {r['status']} atts {len(matches)} comments {len(rows_c)} html_error={'attachment-error' in body} calls={fake['calls']}")
+        print("EXTRA T2 new file on file-only comment finished in Worker and kept:", "PASS" if t2ok else "FAIL", len(matches), len(rows_c))
+        reset_both()
+        # restore normal Worker (attachments disabled) for UI checks
+        if servers.worker_proc and servers.worker_proc.poll() is None:
+            try:
+                os.killpg(servers.worker_proc.pid, signal.SIGTERM)
+                servers.worker_proc.wait(10)
+            except Exception:
+                pass
+        servers.start_worker()
+    finally:
+        try:
+            fake_srv.shutdown()
+            fake_srv.server_close()
+        except Exception:
+            pass
+
     # T1 coding faults: reschedule must read form body, complete bool ok, project scope encode once.
     reset_both()
     r = send_worker("owner", "POST", "/calendar/tasks/100/reschedule/", [("due_date", "2026-11-09")])
@@ -1203,7 +1308,7 @@ def main():
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True)
     failed = []
-    pg_name = f"vtodo-actions-pg-{os.getpid()}-{os.urandom(2).hex()}"
+    pg_name = f"{PG_PREFIX}-{os.getpid()}-{os.urandom(2).hex()}"
     pg_port = cp.free_port()
     servers = None
     helper = None
@@ -1261,6 +1366,11 @@ def main():
         if r.returncode:
             raise RuntimeError(f"seed failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}")
         log(r.stdout.strip())
+        for extra in EXTRA_SEEDS:
+            r = cp.run([VENV_PY, extra], cwd=APP, env=db_env)
+            if r.returncode:
+                raise RuntimeError(f"seed {extra} failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}")
+            log(r.stdout.strip())
         meta = json.loads((WORK / "meta.json").read_text())
         dump = WORK / "dump"
         r = cp.run([VENV_PY, os.path.join(ROOT, "move", "export.py"), "--out", str(dump)], cwd=APP, env=db_env)
@@ -1271,7 +1381,12 @@ def main():
             raise RuntimeError(f"createdb template failed:\n{r.stdout}\n{r.stderr}")
         servers = ActionsServers(work=WORK, pg_name=pg_name, pg_port=pg_port)
         servers.start_django()
-        servers.start_worker()
+        servers.start_worker(
+            vupload_url=os.environ.get("VTODO_CHECK_VUPLOAD_URL", ""),
+            vupload_key=os.environ.get("VTODO_CHECK_VUPLOAD_KEY", ""),
+            vupload_fake_url=os.environ.get("VTODO_CHECK_VUPLOAD_FAKE_URL", ""),
+            vupload_origin=os.environ.get("VTODO_CHECK_VUPLOAD_ORIGIN", ""),
+        )
         log(f"Django 127.0.0.1:{servers.django_port} and Worker 127.0.0.1:{servers.worker_port} ready")
         r = cp.run([
             VENV_PY, os.path.join(ROOT, "move", "load.py"), "--url", f"http://127.0.0.1:{servers.worker_port}",
@@ -1301,6 +1416,8 @@ def main():
         spec.loader.exec_module(move_export)
         snapshot_worker(servers.worker_port)
         base_django = helper.call({"cmd": "dump"})
+        base_django_norm = normalize_django_tables(base_django, json_cols_set)
+        base_worker_norm = normalize_worker_tables(dump_worker(servers.worker_port), schema_meta, move_export, json_cols_set)
 
         if extra_only:
             ex_probs = run_extra_checks(servers, helper, meta)
@@ -1333,8 +1450,17 @@ def main():
                 hd["origin"] = f"http://127.0.0.1:{servers.django_port}"
                 hw["origin"] = f"http://127.0.0.1:{servers.worker_port}"
             old = fetch_raw(servers.django_port, case.get("method", "POST"), case["path"], hd, bd)
+            unfixed = ""
+            if case.get("django_reference"):
+                # A documented Django bug: it must still be there, and the Worker must answer
+                # exactly what Django answers for the reference request.
+                if old["status"] != 500:
+                    unfixed = f"django no longer answers 500 ({old['status']}); drop django_reference"
+                old = fetch_raw(servers.django_port, case.get("method", "POST"), case["django_reference"], hd, bd)
             new = fetch_raw(servers.worker_port, case.get("method", "POST"), case["path"], hw, bw)
             probs = compare_response(old, new)
+            if unfixed:
+                probs.append(unfixed)
             dd = helper.call({"cmd": "dump"})
             wd = dump_worker(servers.worker_port)
             spar = compare_sessions(dd, wd, meta)
@@ -1346,6 +1472,16 @@ def main():
                 allow = ["#1"]
             if case["name"] == "task-update-bad-rec":
                 allow = ["#12"]
+            if "#18" in allow:
+                # BUGS.md #18: Django changes the task (and records activity) before its 404;
+                # the port must answer 404 and leave task and activity exactly as before.
+                dnow = normalize_django_tables(dd, json_cols_set)
+                wnow = normalize_worker_tables(wd, schema_meta, move_export, json_cols_set)
+                for tn in ("tasks_task", "tasks_taskactivity"):
+                    if wnow.get(tn) != base_worker_norm.get(tn):
+                        probs.append(f"BUG #18 worker changed {tn}")
+                    if dnow.get(tn) == base_django_norm.get(tn):
+                        probs.append(f"BUG #18 django no longer changes {tn}")
             allowed_here = []
             kept = []
             for pr in probs:
@@ -1361,6 +1497,9 @@ def main():
                         ok = True
                 if "#12" in allow and (pr.startswith("status: django=500") or pr.startswith("html differs") or pr.startswith("content-type") or pr.startswith("header content-") or pr.startswith("header vary") or pr.startswith("header set-cookie") or pr.startswith("header x-") or pr.startswith("header cross-")):
                     if new["status"] in (422, 200):
+                        ok = True
+                if "#18" in allow and (pr.startswith("table tasks_task row") or pr.startswith("table tasks_task: rows differ") or pr.startswith("table tasks_taskactivity")):
+                    if new["status"] == 404:
                         ok = True
                 if ok:
                     allowed_here.append((pr, allow))

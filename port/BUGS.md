@@ -106,3 +106,15 @@ Verification note: "Verified" means a throwaway pytest test was run against the 
 - **Where:** `apps/boards/views_projects.py:107-109` (`ProjectCreateView.post`: `int(raw) if raw.isdigit() else None`), `apps/workspaces/views.py:28-32` (`SwitchWorkspaceView.post`). Python's `str.isdigit()` is true for `²` (and other Unicode digits such as `١٢`), but `int("²")` raises `ValueError`; both views only guard with `isdigit()`. The same pattern is in `apps/tasks/projects.py:128-132` (`project_for_task`) and other `isdigit()` + `int()` call sites found by grep.
 - **How to show (verified with `worker/dev/check_projects.py`):** signed-in POST `/projects/new/` with `workspace=%C2%B2` (form field `workspace=²`) or POST `/workspaces/switch/` with `workspace=%C2%B2` returns Django's 500 page. The tables are unchanged.
 - **Right behaviour:** accept only ASCII decimal digits (or use `str.isascii() and str.isdigit()`/try `int`) and answer the same 404/400 as any other invalid id. The port answers 404 for `/projects/new/` (missing workspace) and `/workspaces/switch/`.
+
+## 17. My work and Calendar: odd query values answer 500
+
+- **Where:** `apps/boards/views_my_work.py:page_number` (`raw.isdigit()` then `int(raw)`); `apps/boards/views_calendar.py` `_parse_scope` (same pair) and `_normalize_year_month`/`build_calendar_context` (no range check before `monthdatescalendar`).
+- **How to show (verified, `worker/dev/check_t20.py`):** `GET /my-work/later/?page=²`, `GET /my-work/later/?page=99999999999999999999`, `GET /calendar/?year=99999&month=1`, `year=0`, `year=-5`, `year=9999&month=12`, `year=1&month=1` each answer 500.
+- **Right behaviour:** a page number that isn't one is page 1, a huge one is an empty page, and a month that can't be drawn is today's month. The port does that.
+
+## 18. Ticking off or dragging with a made-up `X-Workspace-Id` changes the task, then answers 404
+
+- **Where:** `MyWorkCompleteView` and `TaskRescheduleView` check the task's own workspace, change the task, and only then draw the page, which resolves the active workspace from the header.
+- **How to show (read only):** POST `/my-work/tasks/<pk>/complete/` with `X-Workspace-Id: 999`: the task is done and the answer is 404.
+- **Right behaviour:** refuse before changing anything. The port answers 404 and leaves the task.

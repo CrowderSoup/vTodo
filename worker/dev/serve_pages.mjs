@@ -15,6 +15,10 @@ const publicUrl = opt("--public-url", `http://127.0.0.1:${port}`);
 const oldOrigin = opt("--old-origin", "http://vtodo.old.localhost");
 const fixedNow = opt("--fixed-now", "");
 const readyPath = opt("--ready", path.join(state, "ready"));
+const vuploadUrl = opt("--vupload-url", "");
+const vuploadKey = opt("--vupload-key", "");
+const vuploadFakeUrl = opt("--vupload-fake-url", "");
+const vuploadOrigin = opt("--vupload-origin", "") || "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com";
 const env = {
 	EXPORTS: { type: "r2", name: "vtodo-pages-exports" },
 	LOADER_TOKEN: { type: "text", value: opt("--loader-token", "test-loader-secret") },
@@ -36,9 +40,12 @@ const env = {
 	ANTIGEN_CLIENT_ID: { type: "text", value: opt("--antigen-client-id", "vtodo-test-client") },
 	ANTIGEN_CLIENT_SECRET: { type: "text", value: opt("--antigen-client-secret", "vtodo-test-secret") },
 	ANDROID_APP_LINK_FINGERPRINTS: { type: "text", value: "" },
-	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com" },
+	VUPLOAD_UPLOAD_ORIGIN: { type: "text", value: vuploadOrigin },
 	SENTRY_BROWSER_DSN: { type: "text", value: "" },
 	FIXED_UPSTREAM: { type: "text", value: fixedNow },
+	VUPLOAD_URL: { type: "text", value: vuploadUrl },
+	VUPLOAD_APP_KEY: { type: "text", value: vuploadKey },
+	VUPLOAD_FAKE_URL: { type: "text", value: vuploadFakeUrl },
 };
 // check_projects.py runs a fake vUpload on this machine; without it attachments stay switched off.
 if (process.env.CHECK_VUPLOAD_FAKE_URL) {
