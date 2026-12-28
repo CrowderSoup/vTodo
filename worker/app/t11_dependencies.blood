@@ -368,6 +368,14 @@ pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.S
         for x in mut_remaining { if x != mut_best { next.push(x) } }
         mut_remaining = next
     }
+    // Django moves all or nothing: check every task before the first write.
+    for tid in ordered.clone() {
+        let tr = o.sql("SELECT workspace_id FROM tasks_task WHERE id = ?", [t00_value(tid)])?
+        if tr.len() == 0 { return t00_err("task_not_found") }
+        let from = t11_role(o, actor_id, tr[0].int("workspace_id"))?
+        if from == "" { return t00_err("workspace_not_found") }
+        if !(from == "owner" || from == "member") { return t00_err("forbidden") }
+    }
     let moved: Vec<str> = []
     let moved_ids: Vec<i64> = []
     for tid in ordered {
@@ -378,7 +386,10 @@ pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.S
         let wanted_proj = if mut_project > 0 { mut_project } else { 0 }
         if tws == mut_target && tproj == wanted_proj { continue }
         let (ok, err) = t11_move_one(o, tid, actor_id, mut_target, wanted_proj, source.clone(), now.clone())?
-        if !ok { return t00_err(err) }
+        if !ok {
+            o.rollback()?
+            return t00_err(err)
+        }
         moved.push(t00_jnum(tid))
         moved_ids.push(tid)
     }
@@ -389,24 +400,6 @@ pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.S
 fn t11_contains(xs: Vec<str>, want: str) -> bool {
     for x in xs { if x == want { return true } }
     false
-}
-
-fn t11_slugify(raw: str) -> str {
-    let low = vsuite.lower(raw)
-    let out = ""
-    let gap = false
-    for i in 0..low.len() {
-        let c = low.byte(i)
-        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
-        if ok {
-            if gap && out.len() > 0 { out.push("-") }
-            gap = false
-            out.push(low[i..i + 1].clone())
-        } else {
-            gap = true
-        }
-    }
-    out
 }
 
 pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
@@ -434,7 +427,7 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
     for t in tasks.clone() {
         if !t.is_null("pid") {
             let pn = if t.is_null("pname") { "" } else { t.text("pname") }
-            let slug = t11_slugify(pn)
+            let slug = t13_slugify(pn)
             if slug.len() > 0 {
                 let tag_json = if t.is_null("tags") { "[]".clone() } else { t.text("tags") }
                 let .Some(tv) = t00_parse(tag_json) else { return t00_err("bad_tags") }
@@ -454,6 +447,7 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
             mut_suffix += 1
         }
     }
+    mut_name = t09_head_chars(mut_name, 100)
     let prow = t08_create_project(o, t00_jobj([("workspace_id", t00_jnum(target_ws)), ("name", t00_jstr(mut_name.clone())), ("created_by_id", t00_jnum(actor_id)), ("now", t00_jstr(now.clone()))]))?
     let .Some(pv) = t00_parse(prow) else { return t00_err("project_create_failed") }
     if !(t00_value_bool(t00_at(pv.clone(), "ok")) ?? false) { return t00_err(t00_str_arg(pv, "error", "project_create_failed")) }
@@ -463,7 +457,7 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
         let tid = t.int("id")
         if !t.is_null("pid") {
             let pn = if t.is_null("pname") { "" } else { t.text("pname") }
-            let slug = t11_slugify(pn)
+            let slug = t13_slugify(pn)
             if slug.len() > 0 {
                 let tag_json = if t.is_null("tags") { "[]".clone() } else { t.text("tags") }
                 let .Some(tv) = t00_parse(tag_json.clone()) else { return t00_err("bad_tags") }
@@ -481,10 +475,16 @@ pub fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str needs { arte
             }
         }
         let (ok, err) = t11_move_one(o, tid, actor_id, target_ws, project_id, source_label.clone(), now.clone())?
-        if !ok { return t00_err(err) }
+        if !ok {
+            o.rollback()?
+            return t00_err(err)
+        }
     }
     let del = t08_delete_workspace(o, t00_jobj([("workspace_id", t00_jnum(source_ws)), ("now", t00_jstr(now.clone()))]))?
-    let .Some(dv) = t00_parse(del) else { return t00_err("delete_failed") }
-    if !(t00_value_bool(t00_at(dv, "ok")) ?? false) { return t00_err("delete_failed") }
+    let deleted = match t00_parse(del) { .Some(dv) => t00_value_bool(t00_at(dv, "ok")) ?? false, .None => false }
+    if !deleted {
+        o.rollback()?
+        return t00_err("delete_failed")
+    }
     t00_ok([("project_id", t00_jnum(project_id)), ("project_name", t00_jstr(mut_name)), ("workspace_id", t00_jnum(source_ws))])
 }

@@ -3458,6 +3458,71 @@ async function workerOp(op, args) {
 	return JSON.parse(buf.toString("utf8"));
 }
 
+async function runFold() {
+	const g = group("fold and move");
+	const at = (n) => `'2025-01-01T00:00:${String(n).padStart(2, "0")}Z'`;
+	const workspace = (id, name, extra = []) => [
+		`INSERT INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (${id},'${name}','shared',${at(0)},NULL)`,
+		`INSERT INTO boards_board (id,name,created_at,workspace_id,user_id) VALUES (${id},'${name} Board',${at(0)},${id},1)`,
+		`INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (${id},'owner',${at(0)},1,${id})`,
+		...["backlog", "todo", "in_progress", "done"].map((slug, i) => `INSERT INTO tasks_taskstatus (id,name,slug,"order",color,is_done,workspace_id,user_id) VALUES (${id * 10 + i},'${slug}','${slug}',${i},'',${slug === "done" ? "TRUE" : "FALSE"},${id},NULL)`),
+		...extra,
+	];
+	const project = (id, ws, name) => `INSERT INTO tasks_project (id,workspace_id,name,color,is_archived,created_by_id,created_at) VALUES (${id},${ws},'${name.replaceAll("'", "''")}','teal',FALSE,1,${at(1)})`;
+	const task = (id, ws, order, created, o = {}) => `INSERT INTO tasks_task (id,title,notes,status,"order",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (${id},'Task ${id}','','${o.done ? "done" : "todo"}',${order},NULL,'${o.tags ?? "[]"}',${at(created)},${at(created)},${o.done ? at(9) : "NULL"},1,${o.archived ? "TRUE" : "FALSE"},NULL,'completion','',NULL,NULL,${ws},${o.assignee ?? "NULL"},${o.claimed ? "'2030-01-01T00:00:00Z'" : "NULL"},${o.claimed ? 1 : "NULL"},'fold-${id}',${o.project ?? "NULL"},'{}','{}')`;
+	await bothSql([
+		...workspace(500, "Side Job"),
+		...workspace(501, "Looking Only", [`INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (502,'viewer',${at(0)},2,501)`]),
+		project(600, 500, "Tom's Café"),
+		project(601, 500, "R&D — Phase_2  Øre"),
+		project(602, 10, "side job"),
+		// manual order is neither the id order nor the creation order
+		task(5000, 500, 5, 1, { project: 600, tags: '["home"]' }),
+		task(5001, 500, 4, 2, { project: 601, assignee: 1, claimed: true }),
+		task(5002, 500, 3, 3, { done: true, project: 600, tags: '["toms-cafe"]' }),
+		task(5003, 500, 2, 5),
+		task(5004, 500, 2, 4, { archived: true, project: 601 }),
+		task(5005, 500, 0, 6, { assignee: 1 }),
+		task(5100, 501, 1, 1),
+		task(5101, 11, 0, 1),
+		`INSERT INTO tasks_taskdependency (id,blocker_id,blocked_id,created_by_id,created_at) VALUES (700,5000,5001,1,${at(1)})`,
+	], ["workspaces_workspace", "boards_board", "workspaces_membership", "tasks_taskstatus", "tasks_project", "tasks_task", "tasks_taskdependency"]);
+	await compareTables("fold setup");
+	const now = () => new Date().toISOString();
+
+	// A move that is refused for one of its tasks moves none of them.
+	const refusal = await djangoPy([
+		"from apps.users.models import User",
+		"from apps.tasks.models import Task",
+		"from apps.workspaces.models import Workspace",
+		"from apps.tasks.moving import move_to_workspace, MoveError",
+		"try:",
+		"    move_to_workspace(User.objects.get(pk=2), list(Task.objects.filter(pk__in=[5100, 5101])), Workspace.objects.get(pk=14), source='web')",
+		"except MoveError as e:",
+		"    print(e.status)",
+	].join("\n"));
+	const refused_ = await workerOp("t11_move_tasks", { actor_id: 2, target_workspace_id: 14, task_ids: [5101, 5100], source: "web", now: now() });
+	expectSame(g, "half-forbidden move is refused", { status: refusal, ok: false }, { status: refused_.ok === false ? "403" : "200", ok: refused_.ok });
+	await compareTables("half-forbidden move");
+
+	await djangoPy([
+		"from apps.users.models import User",
+		"from apps.workspaces.models import Workspace",
+		"from apps.tasks.projects import fold_workspace_into_project",
+		"fold_workspace_into_project(user=User.objects.get(pk=1), source=Workspace.objects.get(pk=500), target=Workspace.objects.get(pk=10), source_label='web')",
+	].join("\n"));
+	const folded = await workerOp("t11_fold_workspace", { actor_id: 1, source_workspace_id: 500, target_workspace_id: 10, source: "web", now: now() });
+	expectSame(g, "fold", { ok: true, name: "Side Job 2" }, { ok: folded.ok, name: folded.project_name });
+	// Django sends the file deletion right after its commit; the port's row waits for the outbox job.
+	const asked = () => vup.deletedOwners.filter((o) => o === "workspace:500").length;
+	expectSame(g, "Django deleted the folded workspace's files", 1, asked());
+	await (await fetch(`http://127.0.0.1:${api.workerPort}/api/_test/scheduled`, {
+		method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "outbox", nowMs: Date.now() }),
+	})).arrayBuffer();
+	expectSame(g, "the port's outbox deleted them too", 2, asked());
+	await compareTables("fold");
+}
+
 // Clients without a secret of their own, with rows as Django makes them: the secret is
 // random and stored hashed, so nobody can ever send it.
 async function runPublicClient() {
@@ -4456,6 +4521,7 @@ async function main() {
 	if (want("movews")) await runMoveWs();
 	if (want("activity")) await runActivity();
 	if (want("mcp")) await runMcp();
+	if (want("fold")) await runFold();
 	if (want("oauthmeta")) await runOAuthMeta();
 	if (want("oauthdcr")) await runOAuthDcr();
 	if (want("oauthauth")) await runOAuthAuthorize();
