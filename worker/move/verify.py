@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,19 @@ def read_rows(path: Path, count: int):
 
 def fresh_export(out_dir: Path, env=None):
     cmd = [sys.executable, str(HERE / "export.py"), "--out", str(out_dir)]
-    r = subprocess.run(cmd, cwd=str(ROOT), env=env or os.environ.copy(), capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"fresh export failed: {(r.stderr or r.stdout)[-1500:]}")
+    proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env or os.environ.copy(), capture_output=True, text=True)
+    try:
+        stdout, stderr = proc.communicate()
+    except BaseException:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+            proc.wait()
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(f"fresh export failed: {(stderr or stdout)[-1500:]}")
     return json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
@@ -73,6 +84,18 @@ def sequence_floor(seq):
 def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=False, env=None, snapshot_dir=None, quiet=False):
     owned = snapshot_dir is None
     tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)) if owned else Path(snapshot_dir)
+    if owned:
+        os.chmod(tmp, 0o700)
+    old_handlers = {}
+    if owned:
+        def _stop(signum, frame):
+            raise SystemExit(128 + signum)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                old_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _stop)
+            except Exception:
+                pass
     problems = []
     reported = 0
     total_rows = 0
@@ -164,6 +187,11 @@ def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=Fals
         if owned:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
 
 
 def main():
