@@ -127,7 +127,8 @@ def sequence_floor(seq):
 
 def run_verify(base: str, token: str, *, old_only=False, allow_new_sessions=False, env=None, snapshot_dir=None, quiet=False, connection=None):
     owned = snapshot_dir is None and connection is None
-    tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)) if owned else (Path(snapshot_dir) if snapshot_dir is not None else None)
+    tmp_base = os.environ.get("VTODO_TMP") or ("/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)
+    tmp = Path(tempfile.mkdtemp(prefix="vtodo-verify-", dir=tmp_base)) if owned else (Path(snapshot_dir) if snapshot_dir is not None else None)
     if owned:
         os.chmod(tmp, 0o700)
     old_handlers = {}
