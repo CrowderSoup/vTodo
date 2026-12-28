@@ -33,7 +33,7 @@ APP = os.path.dirname(ROOT)
 sys.path.insert(0, HERE)
 import check_pages as cp  # noqa: E402
 
-WORK = Path("/tmp/opencode/vtodo-actions-check")
+WORK = Path(os.environ.get("VTODO_ACTIONS_CHECK_WORK", "/tmp/opencode/vtodo-actions-check"))
 FIXED = cp.FIXED
 FIXED_MS = cp.FIXED_MS
 FIXED_SEC = cp.FIXED_SEC
