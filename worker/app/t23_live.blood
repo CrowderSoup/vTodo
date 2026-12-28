@@ -52,6 +52,43 @@ pub fn t23_live_emit(o: artery.Durable, workspace_id: i64, kind: str, action: st
     seq
 }
 
+/// Records many changes in one pass: recipients and sequence loaded once. The replay
+/// ring keeps the latest 500 events, as single emits do, and live subscribers get those.
+pub fn t23_live_emit_many(o: artery.Durable, workspace_id: i64, kind: str, action: str, ids: Vec<i64>, now: str) -> i64 needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    if workspace_id <= 0 || ids.len() == 0 { return 0 }
+    let prev_raw = o.get("t23:live:seq")? ?? "0"
+    let prev: i64 = try { std.num.parse_i64(prev_raw)? } catch { _ => 0 }
+    let total = ids.len().to_i64()
+    let final_seq = prev + total
+    let first_keep = if final_seq > 500 { final_seq - 499 } else { 1 }
+    let recipients = t23_live_recipients(o, workspace_id)?
+    for idx in 0..ids.len() {
+        let seq = prev + idx.to_i64() + 1
+        if seq < first_keep { continue }
+        let ref_id = ids[idx]
+        let ev = t00_jobj([
+            ("seq", t00_jnum(seq)), ("workspace_id", t00_jnum(workspace_id)),
+            ("kind", t00_jstr(kind.clone())), ("action", t00_jstr(action.clone())),
+            ("id", t00_jnum(ref_id)), ("at", t00_jstr(now.clone())),
+        ])
+        o.put(t23_live_event_key(seq), ev.clone())?
+        let wire = "${ev}\nid: ${seq}"
+        for uid in recipients.clone() {
+            let _ = vsuite.live_publish(o, "user:${uid}", wire.clone())?
+        }
+    }
+    if prev > 0 {
+        let old = prev - 499
+        if old < 1 { old = 1 }
+        while old <= prev && old < first_keep {
+            let _ = o.delete(t23_live_event_key(old))?
+            old += 1
+        }
+    }
+    o.put("t23:live:seq", "${final_seq}")?
+    final_seq
+}
+
 fn t23_live_replay_one(o: artery.Durable, uid: i64, reply_tag: str, ev: str) -> bool needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
     let .Some(v) = t00_parse(ev.clone()) else { return false }
     let ws = t00_i64_arg(v.clone(), "workspace_id", 0)

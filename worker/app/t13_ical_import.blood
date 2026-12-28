@@ -160,6 +160,29 @@ fn t13_item_field_changes(row: artery.Row, item: std.json.Value, force_open: boo
     (changes, base)
 }
 
+fn t13_merge_strs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0
+    let j = 0
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] { out.push(a[i].clone()); i += 1 } else { out.push(b[j].clone()); j += 1 }
+    }
+    while i < a.len() { out.push(a[i].clone()); i += 1 }
+    while j < b.len() { out.push(b[j].clone()); j += 1 }
+    out
+}
+
+fn t13_sort_strs(xs: Vec<str>) -> Vec<str> {
+    if xs.len() <= 1 { return xs.clone() }
+    let mid = xs.len() / 2
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for i in 0..xs.len() {
+        if i < mid { left.push(xs[i].clone()) } else { right.push(xs[i].clone()) }
+    }
+    t13_merge_strs(t13_sort_strs(left), t13_sort_strs(right))
+}
+
 fn t13_exists(rows: Vec<artery.Row>, uid: str) -> bool {
     for r in rows { if r.text("ical_uid") == uid { return true } }
     false
@@ -385,7 +408,8 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     let source = t00_str_arg(args.clone(), "source", "api")
     let dry_run = t00_value_bool(t00_at(args.clone(), "dry_run")) ?? false
     if ws <= 0 { return t00_err("workspace_not_found") }
-    let .Some(items_doc) = t00_parse(t00_str_arg(args.clone(), "items_json", "[]")) else { return t00_err("bad_items") }
+    let items_json_raw = t00_str_arg(args.clone(), "items_json", "[]")
+    let .Some(items_doc) = t00_parse(items_json_raw.clone()) else { return t00_err("bad_items") }
     let .List { items } = items_doc else { return t00_err("bad_items") }
     let warn_doc = t00_parse(t00_str_arg(args.clone(), "warnings_json", "[]")) ?? std.json.Value.Null
     let warnings: Vec<str> = []
@@ -410,7 +434,26 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
             mut_force_open = true
         }
     }
-    let existing = o.sql("SELECT id, title, notes, status, previous_status, \"order\", due_date, due_time, duration_minutes, tags, is_archived, recurrence_days, recurrence_from, ical_uid, completed_at, created_at, updated_at, user_id FROM tasks_task WHERE workspace_id = ? ORDER BY id", [t00_value(ws)])?
+    let uid_parts: Vec<str> = []
+    let sorted_uids: Vec<str> = []
+    for i in 0..items.len() {
+        if t13_has_uid(items[i].clone()) {
+            let u = t13_item_uid(items[i].clone())
+            if u.len() > 0 {
+                uid_parts.push(t00_jstr(u.clone()))
+                if !(t00_value_bool(t00_at(items[i].clone(), "is_override")) ?? false) { sorted_uids.push(u) }
+            }
+        }
+    }
+    let uid_arr = t00_jarr(uid_parts)
+    let existing: Vec<artery.Row> = if uid_parts.len() > 0 {
+        o.sql("SELECT id, title, notes, status, previous_status, \"order\", due_date, due_time, duration_minutes, tags, is_archived, recurrence_days, recurrence_from, ical_uid, completed_at, created_at, updated_at, user_id FROM tasks_task WHERE workspace_id = ? AND ical_uid IN (SELECT value FROM json_each(?)) ORDER BY id", [t00_value(ws), t00_textv(uid_arr)])?
+    } else { [] }
+    let dup_uids: Vec<str> = []
+    let sorted = t13_sort_strs(sorted_uids)
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] && !t11_contains(dup_uids.clone(), sorted[i].clone()) { dup_uids.push(sorted[i].clone()) }
+    }
     let plans: Vec<T13Plan> = []
     let seen_uids: Vec<str> = []
     for i in 0..items.len() {
@@ -425,7 +468,7 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
             continue
         }
         let mut_dup = false
-        if uid_has {
+        if uid_has && dup_uids.len() > 0 {
             for s in seen_uids.clone() { if s == uid { mut_dup = true } }
         }
         if uid_has && mut_dup {
@@ -433,8 +476,13 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
             plans.push(T13Plan { action: "skip".clone(), title: title, uid: uid, uid_present: uid_has, changes: [], reason: "duplicate UID".clone() })
             continue
         }
-        if uid_has { seen_uids.push(uid.clone()) }
-        let row_opt: Option<artery.Row> = if uid_has { t13_find_row(existing.clone(), uid.clone()) } else { .None }
+        if uid_has && dup_uids.len() > 0 { seen_uids.push(uid.clone()) }
+        let row_opt: Option<artery.Row> = .None
+        if uid_has {
+            for j in 0..existing.len() {
+                if existing[j].text("ical_uid") == uid { row_opt = .Some(existing[j].clone()); break }
+            }
+        }
         match row_opt {
             .None => {
                 if !uid_has {
@@ -454,6 +502,28 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
     }
     if !dry_run {
         let mut_order = t10_ws_count_read(o, ws)?
+        let all_create = true
+        let n_create: i64 = 0
+        for p in plans.clone() {
+            if p.action == "create" { n_create += 1 }
+            else if p.action != "skip" { all_create = false }
+        }
+        if all_create && n_create > 0 && n_create == items.len().to_i64() {
+            let open_slug = t13_open_slug(statuses.clone())
+            let done_slug = t13_done_slug(statuses.clone())
+            let before_rows = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
+            let before: i64 = if before_rows.len() > 0 { before_rows[0].int("m") } else { 0 }
+            let _ = o.exec("INSERT INTO tasks_task (title, notes, status, \"order\", due_date, due_time, duration_minutes, tags, field_values, field_reasons, ical_uid, is_archived, recurrence_days, recurrence_from, previous_status, created_at, updated_at, completed_at, user_id, workspace_id, claim_expires_at, claimed_by_id, assignee_id, project_id) SELECT json_extract(it.value, '$.title'), COALESCE(json_extract(it.value, '$.notes'), ''), CASE WHEN json_extract(it.value, '$.done') = 1 THEN ? ELSE ? END, ? + CAST(it.key AS INTEGER), json_extract(it.value, '$.due_date'), json_extract(it.value, '$.due_time'), json_extract(it.value, '$.duration_minutes'), COALESCE(json_extract(it.value, '$.tags'), '[]'), '{}', '{}', CASE WHEN json_extract(it.value, '$.uid') IS NOT NULL AND json_extract(it.value, '$.uid') <> '' THEN json_extract(it.value, '$.uid') ELSE lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(2))) || '-' || lower(hex(randomblob(6))) END, json_extract(it.value, '$.is_archived'), json_extract(it.value, '$.recurrence_days'), CASE WHEN COALESCE(json_extract(it.value, '$.recurrence_from'), '') = '' THEN 'completion' ELSE json_extract(it.value, '$.recurrence_from') END, '', COALESCE(json_extract(it.value, '$.created_at'), ?), ?, CASE WHEN json_extract(it.value, '$.done') = 1 THEN COALESCE(json_extract(it.value, '$.completed_at'), ?) ELSE NULL END, ?, ?, NULL, NULL, NULL, NULL FROM json_each(?) it ORDER BY CAST(it.key AS INTEGER)", [
+                t00_textv(done_slug), t00_textv(open_slug), t00_value(mut_order), t00_textv(now.clone()), t00_textv(now.clone()), t00_textv(now.clone()), t00_value(user_id), t00_value(ws), t00_textv(items_json_raw),
+            ])?
+            t10_ws_count_set(o, ws, mut_order + n_create)?
+            let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) SELECT t.id, ?, 'created', '', '', CASE WHEN length(t.title) > 255 THEN substr(t.title, 1, 254) || '…' ELSE t.title END, ?, ?, t.id, ?, ? FROM tasks_task t WHERE t.id > ? AND t.id <= ? ORDER BY t.id", [
+                t00_textv(vsuite.lower(source.clone())), t00_textv(now.clone()), t00_value(user_id), t00_value(ws), t00_value(user_id), t00_value(before), t00_value(before + n_create),
+            ])?
+            let new_ids: Vec<i64> = []
+            for k in 0..n_create { new_ids.push(before + k + 1) }
+            let _ = t23_live_emit_many(o, ws, "task".clone(), "created".clone(), new_ids, now.clone())?
+        } else {
         for i in 0..items.len() {
             let plan = plans[i].clone()
             let item = items[i].clone()
@@ -463,7 +533,11 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
                 let _ = t23_live_emit(o, ws, "task".clone(), "created".clone(), new_id, now.clone())?
             } else if plan.action == "update" {
                 let uid = t13_item_uid(item.clone())
-                match t13_find_row(existing.clone(), uid) {
+                let found: Option<artery.Row> = .None
+                for j in 0..existing.len() {
+                    if existing[j].text("ical_uid") == uid { found = .Some(existing[j].clone()); break }
+                }
+                match found {
                     .Some(row) => {
                         let row_id = row.int("id")
                         t13_update_task(o, row, item, plan.changes.clone(), mut_force_open, statuses.clone(), user_id, ws, source.clone(), now.clone())?
@@ -472,6 +546,7 @@ pub fn t13_import(o: artery.Durable, args_json: str) -> str needs { artery.Stora
                     .None => {},
                 }
             }
+        }
         }
     }
     let mut_created: i64 = 0

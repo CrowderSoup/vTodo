@@ -334,69 +334,216 @@ pub fn t11_move_tasks(o: artery.Durable, args_json: str) -> str needs { artery.S
     if !(trole == "owner" || trole == "member") { return t00_err("cannot_add") }
     let ids: Vec<std.json.Value> = t00_list_items(t00_at(args.clone(), "task_ids"))
     let tid_list: Vec<i64> = []
+    let id_parts: Vec<str> = []
     for i in 0..ids.len() {
         let tid = t00_value_i64(ids[i].clone()) ?? -999999
         if tid == -999999 { continue }
-        if source_ws > 0 {
-            let tr = o.sql("SELECT workspace_id FROM tasks_task WHERE id = ?", [t00_value(tid)])?
-            if tr.len() == 0 || tr[0].int("workspace_id") != source_ws { return t00_err("task_not_found") }
-        }
         tid_list.push(tid)
+        id_parts.push("${tid}")
     }
-    // Django's queryset is ordered by Task Meta ("order", "created_at"); moved list follows that.
-    let ordered: Vec<i64> = []
-    let mut_remaining = tid_list.clone()
-    while mut_remaining.len() > 0 {
-        let best = mut_remaining[0]
-        let brows = o.sql("SELECT \"order\" AS o, created_at AS c FROM tasks_task WHERE id = ?", [t00_value(best)])?
-        if brows.len() == 0 { return t00_err("task_not_found") }
-        let bo = brows[0].int("o")
-        let bc = brows[0].text("c")
-        let mut_best = best
-        let mut_bo = bo
-        let mut_bc = bc
-        for k in 1..mut_remaining.len() {
-            let cand = mut_remaining[k]
-            let cr = o.sql("SELECT \"order\" AS o, created_at AS c FROM tasks_task WHERE id = ?", [t00_value(cand)])?
-            if cr.len() == 0 { return t00_err("task_not_found") }
-            let co = cr[0].int("o")
-            let cc = cr[0].text("c")
-            if co < mut_bo || (co == mut_bo && cc < mut_bc) { mut_best = cand; mut_bo = co; mut_bc = cc }
+    if tid_list.len() == 0 {
+        return t00_ok([("moved", t00_jarr([])), ("workspace_id", t00_jnum(mut_target)), ("project_id", t00_jnum(if mut_project > 0 { mut_project } else { 0 }))])
+    }
+    let ids_json = "[${std.text.join(id_parts, ",")}]"
+    let rows = o.sql("SELECT t.id AS id, t.user_id AS user_id, t.project_id AS project_id, t.workspace_id AS ws, t.field_values AS field_values, t.field_reasons AS field_reasons, t.assignee_id AS assignee_id FROM tasks_task t WHERE CAST(t.id AS TEXT) IN (SELECT CAST(value AS TEXT) FROM json_each(?)) ORDER BY t.\"order\", t.created_at, t.id", [t00_textv(ids_json)])?
+    if rows.len() != tid_list.len() { return t00_err("task_not_found") }
+    // Validate every task's source workspace and role before the first write.
+    let seen_ws: Vec<(i64, str)> = []
+    let all_same_source = source_ws > 0
+    for r in rows.clone() {
+        let tws = r.int("ws")
+        if source_ws > 0 && tws != source_ws { return t00_err("task_not_found") }
+        let role_cached = false
+        for pw in seen_ws.clone() {
+            if pw.0 == tws {
+                role_cached = true
+                if pw.1 == "" { return t00_err("workspace_not_found") }
+                if !(pw.1 == "owner" || pw.1 == "member") { return t00_err("forbidden") }
+            }
         }
-        ordered.push(mut_best)
-        let next: Vec<i64> = []
-        for x in mut_remaining { if x != mut_best { next.push(x) } }
-        mut_remaining = next
+        if !role_cached {
+            let role = t11_role(o, actor_id, tws)?
+            seen_ws.push((tws, role.clone()))
+            if role == "" { return t00_err("workspace_not_found") }
+            if !(role == "owner" || role == "member") { return t00_err("forbidden") }
+        }
     }
-    // Django moves all or nothing: check every task before the first write.
-    for tid in ordered.clone() {
-        let tr = o.sql("SELECT workspace_id FROM tasks_task WHERE id = ?", [t00_value(tid)])?
-        if tr.len() == 0 { return t00_err("task_not_found") }
-        let from = t11_role(o, actor_id, tr[0].int("workspace_id"))?
-        if from == "" { return t00_err("workspace_not_found") }
-        if !(from == "owner" || from == "member") { return t00_err("forbidden") }
+    let wanted_proj = if mut_project > 0 { mut_project } else { 0 }
+    let mut_moved: Vec<str> = []
+    let mut_moved_ids: Vec<i64> = []
+    if all_same_source && rows.len() > 0 {
+        let old_ws = source_ws
+        let same_ws = old_ws == mut_target
+        let ws_rows = o.sql("SELECT id, name FROM workspaces_workspace WHERE id IN (?, ?)", [t00_value(old_ws), t00_value(mut_target)])?
+        let old_name = ""
+        let target_name = ""
+        for w in ws_rows {
+            if w.int("id") == old_ws { old_name = w.text("name") }
+            if w.int("id") == mut_target { target_name = w.text("name") }
+        }
+        let old_count = t10_ws_count_read(o, old_ws)?
+        let target_count = t10_ws_count_read(o, mut_target)?
+        let mut_next_order = 0
+        if !same_ws {
+            let maxrow = o.sql("SELECT COALESCE(MAX(\"order\"), 0) AS m FROM tasks_task WHERE workspace_id = ?", [t00_value(mut_target)])?
+            mut_next_order = (if maxrow.len() > 0 { maxrow[0].int("m") } else { 0 }) + 1
+        }
+        let assignee_cache: Vec<(i64, i64)> = []
+        let proj_names: Vec<(i64, str)> = []
+        let update_parts: Vec<str> = []
+        let act_parts: Vec<str> = []
+        let live_ids: Vec<i64> = []
+        let moved_n: i64 = 0
+        for r in rows {
+            let tid = r.int("id")
+            let tproj: i64 = if r.is_null("project_id") { 0 } else { r.int("project_id") }
+            let owner: i64 = if r.is_null("user_id") { 0 } else { r.int("user_id") }
+            if same_ws {
+                if tproj == wanted_proj { continue }
+                update_parts.push(t00_jobj([("id", t00_jnum(tid)), ("project", t00_jnum(wanted_proj))]))
+                let opn = if tproj > 0 {
+                    let pn = ""
+                    for pr in proj_names.clone() { if pr.0 == tproj { pn = pr.1.clone() } }
+                    if pn.len() == 0 {
+                        let rr = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(tproj)])?
+                        if rr.len() > 0 { pn = rr[0].text("name") }
+                        proj_names.push((tproj, pn.clone()))
+                    }
+                    pn
+                } else { "" }
+                let npn = if wanted_proj > 0 {
+                    let pn = ""
+                    for pr in proj_names.clone() { if pr.0 == wanted_proj { pn = pr.1.clone() } }
+                    if pn.len() == 0 {
+                        let rr = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(wanted_proj)])?
+                        if rr.len() > 0 { pn = rr[0].text("name") }
+                        proj_names.push((wanted_proj, pn.clone()))
+                    }
+                    pn
+                } else { "" }
+                act_parts.push(t00_jobj([
+                    ("task", t00_jnum(tid)), ("owner", t00_jnum(owner)), ("action", t00_jstr("updated")),
+                    ("field", t00_jstr("project")), ("old", t00_jstr(t11_trunc(opn))), ("new", t00_jstr(t11_trunc(npn))),
+                ]))
+                live_ids.push(tid)
+                mut_moved.push(t00_jnum(tid))
+                mut_moved_ids.push(tid)
+                continue
+            }
+            let fv = if r.is_null("field_values") { "{}".clone() } else { r.text("field_values") }
+            let fr = if r.is_null("field_reasons") { "{}".clone() } else { r.text("field_reasons") }
+            let nfv = "{}".clone()
+            let nfr = "{}".clone()
+            if fv != "{}" || fr != "{}" {
+                let (a1, a2) = t11_carry(o, old_ws, mut_target, fv, fr)?
+                nfv = a1
+                nfr = a2
+            }
+            let old_assignee: i64 = if r.is_null("assignee_id") { 0 } else { r.int("assignee_id") }
+            let mut_assignee = old_assignee
+            if old_assignee > 0 {
+                let ar: i64 = -1
+                for ac in assignee_cache.clone() { if ac.0 == old_assignee { ar = ac.1 } }
+                if ar < 0 {
+                    ar = if t11_role(o, old_assignee, mut_target)? == "" { 0 } else { 1 }
+                    assignee_cache.push((old_assignee, ar))
+                }
+                if ar == 0 { mut_assignee = 0 }
+            }
+            update_parts.push(t00_jobj([
+                ("id", t00_jnum(tid)), ("project", t00_jnum(wanted_proj)), ("order", t00_jnum(mut_next_order)),
+                ("fv", t00_jstr(nfv)), ("fr", t00_jstr(nfr)), ("assignee", t00_jnum(mut_assignee)),
+            ]))
+            mut_next_order += 1
+            act_parts.push(t00_jobj([
+                ("task", t00_jnum(tid)), ("owner", t00_jnum(owner)), ("action", t00_jstr("updated")),
+                ("field", t00_jstr("workspace")), ("old", t00_jstr(t11_trunc(old_name.clone()))), ("new", t00_jstr(t11_trunc(target_name.clone()))),
+            ]))
+            if tproj != wanted_proj {
+                let opn = if tproj > 0 {
+                    let pn = ""
+                    for pr in proj_names.clone() { if pr.0 == tproj { pn = pr.1.clone() } }
+                    if pn.len() == 0 {
+                        let rr = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(tproj)])?
+                        if rr.len() > 0 { pn = rr[0].text("name") }
+                        proj_names.push((tproj, pn.clone()))
+                    }
+                    pn
+                } else { "" }
+                let npn = if wanted_proj > 0 {
+                    let pn = ""
+                    for pr in proj_names.clone() { if pr.0 == wanted_proj { pn = pr.1.clone() } }
+                    if pn.len() == 0 {
+                        let rr = o.sql("SELECT name FROM tasks_project WHERE id = ?", [t00_value(wanted_proj)])?
+                        if rr.len() > 0 { pn = rr[0].text("name") }
+                        proj_names.push((wanted_proj, pn.clone()))
+                    }
+                    pn
+                } else { "" }
+                act_parts.push(t00_jobj([
+                    ("task", t00_jnum(tid)), ("owner", t00_jnum(owner)), ("action", t00_jstr("updated")),
+                    ("field", t00_jstr("project")), ("old", t00_jstr(t11_trunc(opn))), ("new", t00_jstr(t11_trunc(npn))),
+                ]))
+            }
+            if mut_assignee != old_assignee {
+                let urow = o.sql("SELECT display_name, username FROM users_user WHERE id = ?", [t00_value(old_assignee)])?
+                let oname = if urow.len() > 0 { if urow[0].text("display_name").len() > 0 { urow[0].text("display_name") } else { urow[0].text("username") } } else { "" }
+                act_parts.push(t00_jobj([
+                    ("task", t00_jnum(tid)), ("owner", t00_jnum(owner)), ("action", t00_jstr("updated")),
+                    ("field", t00_jstr("assignee")), ("old", t00_jstr(t11_trunc(oname))), ("new", t00_jstr("")),
+                ]))
+            }
+            live_ids.push(tid)
+            mut_moved.push(t00_jnum(tid))
+            mut_moved_ids.push(tid)
+            moved_n += 1
+        }
+        if update_parts.len() > 0 {
+            let upd_json = t00_jarr(update_parts)
+            if same_ws {
+                let _ = o.exec("UPDATE tasks_task SET project_id = CASE WHEN json_extract(j.value, '$.project') > 0 THEN json_extract(j.value, '$.project') ELSE NULL END, updated_at = ? FROM json_each(?) j WHERE tasks_task.id = CAST(json_extract(j.value, '$.id') AS INTEGER)", [t00_textv(now.clone()), t00_textv(upd_json)])?
+            } else {
+                let _ = o.exec("UPDATE tasks_task SET workspace_id = ?, project_id = CASE WHEN json_extract(j.value, '$.project') > 0 THEN json_extract(j.value, '$.project') ELSE NULL END, \"order\" = json_extract(j.value, '$.order'), claimed_by_id = NULL, claim_expires_at = NULL, field_values = json_extract(j.value, '$.fv'), field_reasons = json_extract(j.value, '$.fr'), assignee_id = CASE WHEN json_extract(j.value, '$.assignee') > 0 THEN json_extract(j.value, '$.assignee') ELSE NULL END, updated_at = ? FROM json_each(?) j WHERE tasks_task.id = CAST(json_extract(j.value, '$.id') AS INTEGER)", [t00_value(mut_target), t00_textv(now.clone()), t00_textv(upd_json)])?
+            }
+        }
+        if act_parts.len() > 0 {
+            let act_json = t00_jarr(act_parts)
+            let _ = o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) SELECT json_extract(j.value, '$.task'), ?, json_extract(j.value, '$.action'), json_extract(j.value, '$.field'), json_extract(j.value, '$.old'), json_extract(j.value, '$.new'), ?, ?, json_extract(j.value, '$.task'), ?, CASE WHEN json_extract(j.value, '$.owner') > 0 THEN json_extract(j.value, '$.owner') ELSE NULL END FROM json_each(?) j ORDER BY CAST(j.key AS INTEGER)", [t00_textv(vsuite.lower(source.clone())), t00_textv(now.clone()), t00_value(actor_id), t00_value(mut_target), t00_textv(act_json)])?
+        }
+        if live_ids.len() > 0 {
+            let _ = t23_live_emit_many(o, mut_target, "task".clone(), "moved".clone(), live_ids, now.clone())?
+        }
+        if !same_ws {
+            if mut_moved_ids.len() > 0 {
+                let mp: Vec<str> = []
+                for id in mut_moved_ids.clone() { mp.push("${id}") }
+                let mjson = "[${std.text.join(mp, ",")}]"
+                let _ = o.exec("UPDATE attachments_attachment SET workspace_id = ? WHERE task_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))", [t00_value(mut_target), t00_textv(mjson.clone())])?
+                let _ = o.exec("UPDATE tasks_taskactivity SET workspace_id = ? WHERE workspace_id = ? AND task_pk IN (SELECT CAST(value AS TEXT) FROM json_each(?))", [t00_value(mut_target), t00_value(old_ws), t00_textv(mjson)])?
+            }
+            t10_ws_count_set(o, old_ws, old_count - moved_n)?
+            t10_ws_count_set(o, mut_target, target_count + moved_n)?
+        }
+        t11_drop_cross(o, mut_moved_ids, actor_id, source, now)?
+        return t00_ok([("moved", t00_jarr(mut_moved)), ("workspace_id", t00_jnum(mut_target)), ("project_id", t00_jnum(if mut_project > 0 { mut_project } else { 0 }))])
     }
-    let moved: Vec<str> = []
-    let moved_ids: Vec<i64> = []
-    for tid in ordered {
-        let tr = o.sql("SELECT workspace_id, project_id FROM tasks_task WHERE id = ?", [t00_value(tid)])?
-        if tr.len() == 0 { return t00_err("task_not_found") }
-        let tws = tr[0].int("workspace_id")
-        let tproj = if tr[0].is_null("project_id") { 0 } else { tr[0].int("project_id") }
-        let wanted_proj = if mut_project > 0 { mut_project } else { 0 }
+    // Mixed/unknown source workspace: preserve order and move each task atomically after validation.
+    for r in rows {
+        let tid = r.int("id")
+        let tws = r.int("ws")
+        let tproj: i64 = if r.is_null("project_id") { 0 } else { r.int("project_id") }
         if tws == mut_target && tproj == wanted_proj { continue }
         let (ok, err) = t11_move_one(o, tid, actor_id, mut_target, wanted_proj, source.clone(), now.clone())?
         if !ok {
             o.rollback()?
             return t00_err(err)
         }
-        moved.push(t00_jnum(tid))
-        moved_ids.push(tid)
+        mut_moved.push(t00_jnum(tid))
+        mut_moved_ids.push(tid)
     }
-    t11_drop_cross(o, moved_ids, actor_id, source, now)?
-    t00_ok([("moved", t00_jarr(moved)), ("workspace_id", t00_jnum(mut_target)), ("project_id", t00_jnum(if mut_project > 0 { mut_project } else { 0 }))])
+    t11_drop_cross(o, mut_moved_ids, actor_id, source, now)?
+    t00_ok([("moved", t00_jarr(mut_moved)), ("workspace_id", t00_jnum(mut_target)), ("project_id", t00_jnum(if mut_project > 0 { mut_project } else { 0 }))])
 }
-
 fn t11_contains(xs: Vec<str>, want: str) -> bool {
     for x in xs { if x == want { return true } }
     false
