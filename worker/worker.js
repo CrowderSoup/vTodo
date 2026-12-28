@@ -14,6 +14,8 @@ let envSingleton = null;
 // object, so the closed gate can be raced against a request already past the route check.
 const gateHold = { op: "", reached: false, release: null, objectCalls: 0 };
 const dropAfterCommit = { op: "", count: 0 };
+// Test-only: how long each object call of the request with x-bench ran inside the object.
+let benchOps = null;
 const gateHoldEnabled = (env) => env?.TEST_MODE === "1" && env?.LOADER_TESTING === "1";
 function takeGateHold(env, op) {
 	if (!gateHoldEnabled(env) || !gateHold.op || gateHold.op !== op) return null;
@@ -292,7 +294,10 @@ export class Data extends BaseData {
 		if (held) await held;
 		const wrapperOp = GATE_WAIT.has(op) ? "t01_obj_call_wait" : "t01_obj_call";
 		const wrappedArgs = JSON.stringify(op) + "\n" + JSON.stringify(args);
+		const began = benchOps ? performance.now() : 0;
 		const [ok, out] = await super.artery(wrapperOp, wrappedArgs, name);
+		if (benchOps) benchOps.push(`${op}=${(performance.now() - began).toFixed(1)}`);
+		if (!ok && this.env.TEST_MODE === "1") console.error(`${op} failed:`, String(out).slice(0, 300));
 		if (!ok) return [ok, out];
 		let inner;
 		try { inner = JSON.parse(out); } catch { return [false, "vtodo-bad-wrapper"]; }
@@ -415,6 +420,7 @@ export default {
 	async fetch(request, env, ctx) {
 		const benchStart = Date.now();
 		const benchWant = env.TEST_MODE === "1" && request.headers.get("x-bench") === "1";
+		benchOps = benchWant ? [] : null;
 		envSingleton = env;
 		const url = new URL(request.url);
 		const isTestPath = url.pathname.startsWith("/_test/") || url.pathname.startsWith("/__test/") || url.pathname.startsWith("/_load/test/") || url.pathname.startsWith("/t02/") || url.pathname.startsWith("/api/_test/");
@@ -500,7 +506,7 @@ export default {
 			// Storage/object trouble is an error (503), never a 500 or a sign-in redirect.
 			const headers = new Headers({ "content-type": "text/plain; charset=utf-8", "retry-after": "30", "cache-control": "no-store" });
 			secHeaders(headers, url, env, true);
-			if (benchWant) headers.set("x-bench-worker-ms", String(Date.now() - benchStart));
+			if (benchWant) { headers.set("x-bench-worker-ms", String(Date.now() - benchStart)); headers.set("x-bench-ops", (benchOps ?? []).join(" ")); }
 			return new Response("Service temporarily unavailable\n", { status: 503, headers });
 		}
 		const { out, tasks } = cleanHeaders(response);
@@ -509,7 +515,7 @@ export default {
 		}
 		if (!out.has("x-content-type-options")) out.set("x-content-type-options", "nosniff");
 		if (!out.has("referrer-policy")) out.set("referrer-policy", "same-origin");
-		if (benchWant) out.set("x-bench-worker-ms", String(Date.now() - benchStart));
+		if (benchWant) { out.set("x-bench-worker-ms", String(Date.now() - benchStart)); out.set("x-bench-ops", (benchOps ?? []).join(" ")); }
 		return finishResponse(request, response, out, env.LOADER_TESTING === "1");
 	},
 };

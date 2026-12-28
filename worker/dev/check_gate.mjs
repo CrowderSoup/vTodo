@@ -320,6 +320,30 @@ try {
     ok(!/owner|permission|not found|can't/i.test(kept.match(/_messages.*/)?.[0] ?? ""), "leave a workspace: no refusal shown", kept.slice(0, 400));
   }
 
+  // Nobody can choose the id of a web action's receipt: the same id sent in every place a
+  // request has, by the same and by another person, does the work each time.
+  {
+    await seed([`INSERT INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess77")}','{"user_id":77}','2030-01-01T00:00:00Z')`], seedVersion++);
+    await keep({ active_workspace_id: 14 });
+    const chosen = "chosen-by-a-client";
+    const sent = (who, fields) => ({ method: "POST", body: new URLSearchParams({ ...fields, _request_id: chosen, request_id: chosen }).toString(),
+      headers: { ...webHeaders, cookie: `__Host-sessionid=${who}; __Host-csrftoken=${csrf}`, "content-type": "application/x-www-form-urlencoded",
+        "idempotency-key": chosen, "x-test-request-id": chosen, "x-vtodo-request-id": chosen, "x-vtodo-client-key": chosen, "x-request-id": chosen } });
+    for (const [name, p, fields, table] of [
+      ["t20_act", "workspaces/new/", { name: "Chosen" }, "workspaces_workspace"],
+      ["t19_action", "board/tasks/panel/create/", { title: "Chosen", status: "todo" }, "tasks_task"],
+      ["t21_agent_create", "settings/agents/create/", { name: "Chosen" }, "users_user"],
+    ]) for (const who of ["sess1", "sess77", "sess1"]) {
+      if (name === "t19_action" && who === "sess77") continue; // Bo has no board in this seed
+      const n0 = (await snapshot())[table].length;
+      const r = await raw(p, sent(who, fields));
+      const n1 = (await snapshot())[table].length;
+      ok(r.status < 400 && n1 === n0 + 1, `${name}: a chosen id does nothing for ${who} (${r.status}, ${n0} -> ${n1})`, r.text.slice(0, 200));
+    }
+    const kept = JSON.stringify((await snapshot()).request_receipts ?? "");
+    ok(kept.length > 2 && !kept.includes(chosen), "no receipt has a chosen id");
+  }
+
   // Job finish race (scheduled purge job held at t23_job_finish)
   await race("job finish", "t23_job_finish", () =>
     raw("api/_test/scheduled", { method: "POST", headers: { ...JSONL, "x-vtodo-now": String(NOW) }, body: JSON.stringify({ action: "purge", nowMs: NOW * 1000 }) }));
