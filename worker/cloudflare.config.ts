@@ -1,15 +1,23 @@
 import { bindings, defineConfig, exports } from "cf/config";
 
 // One SQLite-backed Durable Object holds every vTodo table. No D1 for vTodo.
+// The addresses: names that are this Worker's own, and old names (pattern as in "old.example/*") that only reach it once their DNS goes through Cloudflare.
+const list = (s?: string) => (s || "").split(/[\s,]+/).filter(Boolean);
+const domains = list(process.env.VTODO_DOMAINS), routes = list(process.env.VTODO_ROUTES);
+
 export default defineConfig({
 	worker: {
 		name: process.env.VTODO_WORKER || "vtodo-blood",
 		compatibilityDate: "2026-12-22",
 		entrypoint: "./worker.js",
+		workersDev: false,
+		previewUrls: false,
 		exports: {
 			Data: exports.durableObject({ storage: "sqlite" }),
 		},
+		...(domains.length ? { domains } : {}),
 		triggers: [
+			...routes.map((pattern) => ({ type: "fetch" as const, pattern })),
 			{ type: "scheduled", schedule: "* * * * *" },
 		],
 		env: {
