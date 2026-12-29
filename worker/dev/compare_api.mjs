@@ -4106,6 +4106,7 @@ async function runMcp() {
 	await mcpReq(g, "device oauth token", { token: "oauth-device-owner", body: rpcBody("tools/list") });
 	await mcpReq(g, "session auth not bearer", { noAuth: true, headers: { cookie: `sessionid=${seed.users.owner.session.django}` }, body: rpcBody("tools/list") });
 	await mcpReq(g, "GET mcp no sse", { method: "GET", headers: { accept: "application/json" } });
+	allow("mcp", "GET mcp sse", "405 instead of an idle stream: a Worker's empty stream ends at once and clients asked again every second", "2026-12-29, seen live; vPages answers the same");
 	await mcpReq(g, "GET mcp sse", { method: "GET", headers: { accept: "text/event-stream" }});
 	await mcpReq(g, "DELETE mcp", { method: "DELETE" });
 	await mcpReq(g, "PUT mcp", { method: "PUT", body: "{}" });
