@@ -9,4 +9,4 @@ The app writes an export of every table to its R2 bucket each night. Both tools 
 
 They talk to `/_load/*`, which needs the header `x-loader-token` to match `LOADER_TOKEN` and is 404
 when that isn't set. `/_load/test/*` also needs `LOADER_TESTING=1`. A new object answers 503 to
-everything else until it is opened. `dev/check_restore.py` tests the whole way.
+everything else until it is opened. `tests/checks/restore.py` tests the whole way.

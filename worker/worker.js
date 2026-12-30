@@ -181,7 +181,7 @@ function addVary(headers, value) {
 }
 function miniflareSkipGzip(request, response) {
 	// Miniflare's dev HTTP server re-compresses any response that carries Content-Encoding,
-	// so pages and assets requested by a browser in check_pages skip the Worker's gzip (the
+	// so pages and assets requested by a browser in the tests skip the Worker's gzip (the
 	// Miniflare/Cloudflare front then compresses them for clients that accept gzip).
 	const type = (response.headers.get("content-type") ?? "").toLowerCase();
 	return request.url.includes("/static/") || type.startsWith("text/html");

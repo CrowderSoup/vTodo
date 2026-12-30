@@ -1,9 +1,9 @@
-// T03 exit checks: addresses, host sorting, headers, metadata, assetlinks, static + Range, CSRF.
+// Both addresses of the app and what each answers: redirects from the old one, metadata, headers, static files with Range, compression, CSRF.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { start, root } from "./local.mjs";
+import { start, root } from "../local.mjs";
 
 let checks = 0, failed = 0;
 function ok(cond, name) {
@@ -158,7 +158,7 @@ try {
 	eq((await request(mf, `${NEW}/static/app.css`, { method: "POST" })).res.status, 405, "static POST 405");
 	eq((await request(mf, `${NEW}/static/missing.css`)).res.status, 404, "static missing 404");
 	// Compression is checked over the real HTTP front below, like a browser sees it.
-	// Hashed alias produced by tools/static.mjs with Django's manifest naming.
+	// Hashed alias from tools/static.mjs.
 	const video = fs.readFileSync(path.join(root, "static/landing/blocked.mp4"));
 	const { staticFiles, staticData } = await import(path.join(root, "build", "static.mjs"));
 	ok(!!staticData && typeof staticData === "object", "static bytes live in one shared table");
@@ -269,5 +269,5 @@ try {
 	ok(plain.raw.equals(fs.readFileSync(path.join(root, "static/app.css"))), "identity request has the exact bytes");
 } finally { await real.mf.dispose(); }
 
-console.log(`${checks} T03 checks, ${failed} failed`);
+console.log(`${checks} address checks, ${failed} failed`);
 if (failed) process.exit(1);

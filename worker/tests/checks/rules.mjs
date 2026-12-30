@@ -3,10 +3,9 @@
 // the key on the loader and test routes. Needs a built Worker (npm run build). No network.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const root = path.resolve(import.meta.dirname, "../..");
 let checks = 0;
 function ok(cond, msg) {
 	checks++;
@@ -22,7 +21,7 @@ async function runDomain() {
 	};
 	try {
 		const now = "2026-01-01T00:00:00.000000Z";
-		// T08: bootstrap personal workspaces, statuses, default fields
+		// bootstrap personal workspaces, statuses, default fields
 		const ada = await dom("t08_create_human", { id: 1001, username: "ada", display_name: "Ada", timezone: "America/Denver", now });
 		ok(ada.ok === true, "create ada");
 		const bo = await dom("t08_create_human", { id: 1002, username: "bo", display_name: "Bo", timezone: "Asia/Tokyo", now });
@@ -58,7 +57,7 @@ async function runDomain() {
 		const p2 = await dom("t08_create_project", { workspace_id: ws, name: "Cars", color: "", created_by_id: 1002, now });
 		ok(p2.ok === true && p2.color === "teal", "second project gets next least-used color");
 		ok((await dom("t08_create_project", { workspace_id: ws, name: "Bad", color: "red", created_by_id: 1002, now })).error === "bad_color", "bad project color refused");
-		// Unicode case folding like Postgres (SQLite lower/LIKE only fold ASCII)
+		// Unicode case folding (SQLite's lower and LIKE only fold ASCII)
 		ok((await dom("t08_create_project", { workspace_id: ws, name: "Équipe", created_by_id: 1002, now })).ok === true, "create Équipe");
 		ok((await dom("t08_create_project", { workspace_id: ws, name: "équipe", created_by_id: 1002, now })).error === "project_exists", "É/é project duplicate refused");
 		ok((await dom("t08_create_project", { workspace_id: ws, name: "España", created_by_id: 1002, now })).ok === true, "create España");
@@ -76,7 +75,7 @@ async function runDomain() {
 		const task = taskProbe.task_id;
 		ok((await dom("t08_delete_project", { project_id: p2.project_id })).moved_to_inbox === 1, "deleting project with task counts move");
 
-		// T09: field creation, duplicates, options merge ids, move, presets, values/reasons/comments
+		// field creation, duplicates, options merge ids, move, presets, values/reasons/comments
 		const fieldsSnap = (await dom("t08_snapshot", { workspace_id: ws })).fields;
 		const byName = Object.fromEntries(fieldsSnap.map((f) => [f.name, f]));
 		const priorityId = byName.Priority.id;
@@ -161,38 +160,37 @@ async function runDomain() {
 		ok(clearFlag.ok === true && clearFlag.changed === 1, "checkbox no clears value");
 		ok(JSON.parse((await dom("t09_snapshot_task", { task_id: task })).field_values)[`f${flag.id}`] === undefined, "checkbox cleared");
 
-		// Fix 7: member removal matches Django: only the Membership row goes; assignments, claims,
-		// saved views, agents and personal fallback stay (Django's service deletes membership and
-		// its only signal clears the per-request memo; no DB rows for those are changed).
+		// removing a member takes only the membership: what they were assigned or claimed,
+		// saved views and agents stay, and they fall back to their personal workspace.
 		const eve = await dom("t08_create_human", { id: 1005, username: "eve", display_name: "Eve", timezone: "UTC", now });
 		const frank = await dom("t08_create_human", { id: 1006, username: "frank", display_name: "Frank", timezone: "UTC", now });
 		const teamW = await dom("t08_create_shared", { owner_id: 1006, name: "Team", now });
 		const teamWs = teamW.workspace_id;
 		await dom("t08_add_member", { workspace_id: teamWs, user_id: 1005, role: "member", now });
 		const agent = await dom("t08_probe_agent", { id: 1010, parent_id: 1005, username: "eve-agent", now });
-		ok(agent.ok === true, "fix7 agent created");
+		ok(agent.ok === true, "agent created");
 		const assignedTask = await dom("t08_probe_task", { workspace_id: teamWs, title: "Assigned", user_id: 1006, assignee_id: 1005, claimed_by_id: 1005, claim_expires_at: "2026-01-01T00:15:00.000000Z", now, seq: "fix7" });
 		const saved = await dom("t08_probe_saved_filter", { workspace_id: teamWs, name: "Eve view", now });
-		ok(saved.ok === true, "fix7 saved view created");
+		ok(saved.ok === true, "saved view created");
 		const beforeMem = await dom("t08_effective_memberships", { user_id: 1005 });
 		const beforeAgent = await dom("t08_effective_memberships", { user_id: 1010 });
-		ok(beforeMem.memberships.some((m) => m.workspace_id === teamWs && m.role === "member"), "fix7 eve member before");
-		ok(beforeAgent.memberships.some((m) => m.workspace_id === teamWs && m.role === "member" && m.agent === true), "fix7 agent derives parent membership");
+		ok(beforeMem.memberships.some((m) => m.workspace_id === teamWs && m.role === "member"), "eve member before");
+		ok(beforeAgent.memberships.some((m) => m.workspace_id === teamWs && m.role === "member" && m.agent === true), "agent derives parent membership");
 		const beforeResolve = await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs });
-		ok(beforeResolve.workspace_id === teamWs && beforeResolve.fallback === false, "fix7 stored workspace resolves while member");
-		ok((await dom("t08_remove_member", { workspace_id: teamWs, user_id: 1005 })).ok === true, "fix7 remove member");
+		ok(beforeResolve.workspace_id === teamWs && beforeResolve.fallback === false, "stored workspace resolves while member");
+		ok((await dom("t08_remove_member", { workspace_id: teamWs, user_id: 1005 })).ok === true, "remove member");
 		const snapAfter = await dom("t08_snapshot", { workspace_id: teamWs });
 		const taskAfter = snapAfter.tasks.find((t) => t.id === assignedTask.task_id);
-		ok(taskAfter.assignee_id === 1005 && taskAfter.claimed_by_id === 1005 && taskAfter.claim_expires_at === "2026-01-01T00:15:00.000000Z", "fix7 assignments and claims untouched like Django");
-		ok(snapAfter.saved_filters.some((f) => f.id === saved.saved_filter_id && f.name === "Eve view"), "fix7 saved views untouched like Django");
-		ok(snapAfter.members.every((m) => m.user_id !== 1005) && snapAfter.members.some((m) => m.user_id === 1006 && m.role === "owner"), "fix7 membership row gone, owner remains");
+		ok(taskAfter.assignee_id === 1005 && taskAfter.claimed_by_id === 1005 && taskAfter.claim_expires_at === "2026-01-01T00:15:00.000000Z", "assignments and claims untouched");
+		ok(snapAfter.saved_filters.some((f) => f.id === saved.saved_filter_id && f.name === "Eve view"), "saved views untouched");
+		ok(snapAfter.members.every((m) => m.user_id !== 1005) && snapAfter.members.some((m) => m.user_id === 1006 && m.role === "owner"), "membership row gone, owner remains");
 		const afterMem = await dom("t08_effective_memberships", { user_id: 1005 });
 		const afterAgent = await dom("t08_effective_memberships", { user_id: 1010 });
-		ok(!afterMem.memberships.some((m) => m.workspace_id === teamWs) && afterMem.memberships.some((m) => m.workspace_id === eve.workspace_id), "fix7 removed member keeps personal workspace only");
-		ok(!afterAgent.memberships.some((m) => m.workspace_id === teamWs), "fix7 agent loses derived access without deleting agent");
-		ok((await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs })).workspace_id === eve.workspace_id, "fix7 active workspace falls back to Personal like Django");
+		ok(!afterMem.memberships.some((m) => m.workspace_id === teamWs) && afterMem.memberships.some((m) => m.workspace_id === eve.workspace_id), "removed member keeps personal workspace only");
+		ok(!afterAgent.memberships.some((m) => m.workspace_id === teamWs), "agent loses derived access without deleting agent");
+		ok((await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs })).workspace_id === eve.workspace_id, "active workspace falls back to Personal");
 		const eveAgentRow = (await dom("t08_effective_memberships", { user_id: 1010 }));
-		ok(eveAgentRow.account_id === 1005, "fix7 agent account remains parented");
+		ok(eveAgentRow.account_id === 1005, "agent account remains parented");
 
 		// handoff and workspace deletion outbox
 		const carol = await dom("t08_create_human", { id: 1003, username: "carol", display_name: "Carol", timezone: "UTC", now });
@@ -224,86 +222,86 @@ async function runDomain() {
 		ok(!pending2.some((p) => p.target === `workspace:${movedW.workspace_id}`), "no owner deletion when files moved away");
 		ok((await dom("t08_snapshot", { workspace_id: movedW.workspace_id })).error === "workspace_not_found", "deleted workspace gone");
 	} finally { await ctx.mf.dispose(); }
-	console.log(`PASS T08/T09 domain proof (${checks} checks so far)`);
+	console.log(`PASS workspaces, projects and fields (${checks} checks so far)`);
 }
 
-async function runFix1() {
+async function refusedWrite() {
 	// An error answer from an atomic write must not keep earlier inserts.
 	const ctx = await start({ autoOpen: false });
 	try {
 		const now = "2026-01-01T00:00:00.000000Z";
-		const begin = await ctx.call("POST", "_load/begin", { run: "fix1", manifest_hash: "h" });
-		ok(begin.json.ok === true, "fix1 begin");
+		const begin = await ctx.call("POST", "_load/begin", { run: "run-1", manifest_hash: "h" });
+		ok(begin.json.ok === true, "begin");
 		const row = `[7,"a@example.com","${now}"]`;
 		// first row valid, second row wrong cell count: the operation must refuse and keep nothing
-		const bad = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row},[8]]` });
-		ok(bad.json && bad.json.ok === false, "fix1 invalid second row refused");
+		const bad = await ctx.call("POST", "_load/step", { run: "run-1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row},[8]]` });
+		ok(bad.json && bad.json.ok === false, "invalid second row refused");
 		// retrying cursor 0 with the valid row must work (no duplicate left behind)
-		const good = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row}]` });
-		ok(good.json && good.json.ok === true && good.json.inserted === 1, `fix1 retry after refused step ${JSON.stringify(good.json ?? good.text)}`);
+		const good = await ctx.call("POST", "_load/step", { run: "run-1", table: "waitlist_waitlistentry", cursor: 0, rows: `[${row}]` });
+		ok(good.json && good.json.ok === true && good.json.inserted === 1, `retry after refused step ${JSON.stringify(good.json ?? good.text)}`);
 		// unsupported cell value in a later row must also leave nothing
-		const badType = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"],[10,{"bad":true},"${now}"]]` });
-		ok(badType.json && badType.json.ok === false, "fix1 unsupported later cell refused");
-		const good2 = await ctx.call("POST", "_load/step", { run: "fix1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"]]` });
-		ok(good2.json && good2.json.ok === true && good2.json.inserted === 1, "fix1 retry after refused unsupported value");
+		const badType = await ctx.call("POST", "_load/step", { run: "run-1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"],[10,{"bad":true},"${now}"]]` });
+		ok(badType.json && badType.json.ok === false, "unsupported later cell refused");
+		const good2 = await ctx.call("POST", "_load/step", { run: "run-1", table: "waitlist_waitlistentry", cursor: 1, rows: `[[9,"b@example.com","${now}"]]` });
+		ok(good2.json && good2.json.ok === true && good2.json.inserted === 1, "retry after refused unsupported value");
 	} finally { await ctx.mf.dispose(); }
-	console.log(`PASS Fix 1 atomic error rollback (${checks} checks so far)`);
+	console.log(`PASS a refused write keeps nothing (${checks} checks so far)`);
 }
 
-async function runFix2() {
+async function migrations() {
 	const ctx = await start();
 	try {
 		const before = (await ctx.call("GET", "_load/schema")).json;
-		ok(before.migrations.length === 1 && before.migrations[0] === "t01_init" && before.tables === 45, "fix2 initial migration recorded");
+		ok(before.migrations.length === 1 && before.migrations[0] === "t01_init" && before.tables === 45, "initial migration recorded");
 		const bad = {
 			migrations: JSON.stringify([
-				{ version: 9001, name: "bad_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)", "THIS IS NOT VALID SQL"] },
+				{ version: 9001, name: "bad_test_migration", statements: ["CREATE TABLE new_table (id INTEGER PRIMARY KEY)", "THIS IS NOT VALID SQL"] },
 			]),
 		};
 		const res = await ctx.call("POST", "_load/test/migration", bad);
-		ok(res.status === 500, `fix2 failed migration fails loudly (status ${res.status})`);
+		ok(res.status === 500, `failed migration fails loudly (status ${res.status})`);
 		const after = (await ctx.call("GET", "_load/schema")).json;
-		ok(after.tables === 45, `fix2 failed migration rolled back its table (tables ${after.tables})`);
-		ok(!after.migrations.includes("bad_test_migration") && after.migrations.length === 1, `fix2 failed migration not recorded: ${JSON.stringify(after.migrations)}`);
+		ok(after.tables === 45, `failed migration rolled back its table (tables ${after.tables})`);
+		ok(!after.migrations.includes("bad_test_migration") && after.migrations.length === 1, `failed migration not recorded: ${JSON.stringify(after.migrations)}`);
 		// a later valid migration still applies once, version recorded
 		const good = await ctx.call("POST", "_load/test/migration", {
-			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)"] }]),
+			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE new_table (id INTEGER PRIMARY KEY)"] }]),
 		});
-		ok(good.status === 200 && good.json.ok === true, "fix2 valid migration applies");
+		ok(good.status === 200 && good.json.ok === true, "valid migration applies");
 		const goodAgain = await ctx.call("POST", "_load/test/migration", {
-			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE fix2_tmp (id INTEGER PRIMARY KEY)"] }]),
+			migrations: JSON.stringify([{ version: 9002, name: "good_test_migration", statements: ["CREATE TABLE new_table (id INTEGER PRIMARY KEY)"] }]),
 		});
-		ok(goodAgain.status === 200 && goodAgain.json.ok === true && goodAgain.json.last === "", "fix2 migration runs once");
+		ok(goodAgain.status === 200 && goodAgain.json.ok === true && goodAgain.json.last === "", "migration runs once");
 	} finally { await ctx.mf.dispose(); }
-	console.log(`PASS Fix 2 numbered migrations, loud failure (${checks} checks so far)`);
+	console.log(`PASS migrations (${checks} checks so far)`);
 }
 
-async function runFix4() {
+async function endOfLoad() {
 	const sql = fs.readFileSync(path.join(root, "migrations", "0001_t01_init.sql"), "utf8");
 	const schemaTables = [...sql.matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]);
-	ok(schemaTables.length === 45, "fix4 parsed 45 schema tables");
+	ok(schemaTables.length === 45, "parsed 45 schema tables");
 	const ctx = await start({ autoOpen: false });
 	const domCall = async (url, body) => (await ctx.call("POST", url, body)).json;
 	try {
-		await domCall("_load/begin", { run: "fix4", manifest_hash: "h" });
+		await domCall("_load/begin", { run: "run-1", manifest_hash: "h" });
 		// expected counts missing one schema table must be refused (no writes/finish)
 		const missing = {};
 		for (const t of schemaTables) if (t !== "request_receipts") missing[t] = 0;
-		const resMissing = await domCall("_load/finish", { run: "fix4", expected: JSON.stringify(missing), sequences: "{}" });
-		ok(resMissing.ok === false && String(resMissing.error).includes("missing schema tables"), `fix4 missing schema table refused: ${JSON.stringify(resMissing)}`);
+		const resMissing = await domCall("_load/finish", { run: "run-1", expected: JSON.stringify(missing), sequences: "{}" });
+		ok(resMissing.ok === false && String(resMissing.error).includes("missing schema tables"), `missing schema table refused: ${JSON.stringify(resMissing)}`);
 		// force an FK violation via the test-only connection pragma, then finish must refuse it
 		const fk = await domCall("_load/test/fk-off", {});
-		ok(fk.ok === true && fk.fk === "off", `fix4 test fk off ${JSON.stringify(fk)}`);
+		ok(fk.ok === true && fk.fk === "off", `test fk off ${JSON.stringify(fk)}`);
 		const badRow = `[[1,"orphan@example.com",1,"2026-01-01T00:00:00.000000Z",999999]]`;
-		const loaded = await domCall("_load/step", { run: "fix4", table: "emailauth_emailidentity", cursor: 0, rows: badRow });
-		ok(loaded.ok === true, `fix4 orphan row loaded while FK off: ${JSON.stringify(loaded)}`);
+		const loaded = await domCall("_load/step", { run: "run-1", table: "emailauth_emailidentity", cursor: 0, rows: badRow });
+		ok(loaded.ok === true, `orphan row loaded while FK off: ${JSON.stringify(loaded)}`);
 		const expected = {};
 		for (const t of schemaTables) expected[t] = 0;
 		expected.emailauth_emailidentity = 1;
-		const resFk = await domCall("_load/finish", { run: "fix4", expected: JSON.stringify(expected), sequences: "{}" });
-		ok(resFk.ok === false && String(resFk.error).includes("foreign_key_check"), `fix4 foreign_key_check refused: ${JSON.stringify(resFk)}`);
+		const resFk = await domCall("_load/finish", { run: "run-1", expected: JSON.stringify(expected), sequences: "{}" });
+		ok(resFk.ok === false && String(resFk.error).includes("foreign_key_check"), `foreign_key_check refused: ${JSON.stringify(resFk)}`);
 	} finally { await ctx.mf.dispose(); }
-	console.log(`PASS Fix 4 finish checks schema completeness and foreign_key_check (${checks} checks so far)`);
+	console.log(`PASS the checks at the end of a load (${checks} checks so far)`);
 }
 
 async function runReceiptTtl() {
@@ -324,13 +322,11 @@ async function runReceiptTtl() {
 	console.log(`PASS Receipts expire after ten minutes (${checks} checks so far)`);
 }
 
-async function runFix8() {
+async function loaderKey() {
 	const routes = [
 		["POST", "_load/begin", { run: "x", manifest_hash: "h" }],
 		["POST", "_load/step", { run: "x", table: "waitlist_waitlistentry", cursor: 0, rows: "[]" }],
 		["POST", "_load/finish", { run: "x", expected: "{}", sequences: "{}" }],
-		["POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 100 }],
-		["GET", "_load/status?run=x", undefined],
 		["GET", "_load/schema", undefined],
 		["POST", "_load/test/change", { id: "7", email: "x@example.com" }],
 		["POST", "_load/test/delete", { id: "7" }],
@@ -348,9 +344,9 @@ async function runFix8() {
 		try {
 			for (const [method, url, body] of routes) {
 				const noHdr = await ctx.call(method, url, body, { "x-loader-token": "" });
-				ok(noHdr.status === 404, `fix8 ${JSON.stringify(cfg)} ${url} no token -> 404 (${noHdr.status})`);
+				ok(noHdr.status === 404, `${JSON.stringify(cfg)} ${url} no token -> 404 (${noHdr.status})`);
 				const some = await ctx.call(method, url, body, { "x-loader-token": "anything" });
-				ok(some.status === 404, `fix8 ${JSON.stringify(cfg)} ${url} with token -> 404 (${some.status})`);
+				ok(some.status === 404, `${JSON.stringify(cfg)} ${url} with token -> 404 (${some.status})`);
 			}
 		} finally { await ctx.mf.dispose(); }
 	}
@@ -358,26 +354,26 @@ async function runFix8() {
 	try {
 		for (const [method, url, body] of routes) {
 			const noHdr = await ctx.call(method, url, body, { "x-loader-token": "" });
-			ok(noHdr.status === 403, `fix8 missing header ${url} -> 403 (${noHdr.status})`);
+			ok(noHdr.status === 403, `missing header ${url} -> 403 (${noHdr.status})`);
 			for (const bad of ["x", "wrong", "right-token-12", "right-token-1234", "right-token-124"]) {
 				const r = await ctx.call(method, url, body, { "x-loader-token": bad });
-				ok(r.status === 403, `fix8 wrong token ${url} (${bad}) -> 403 (${r.status})`);
+				ok(r.status === 403, `wrong token ${url} (${bad}) -> 403 (${r.status})`);
 			}
 		}
 		// correct token works for a route (schema)
 		const good = await ctx.call("GET", "_load/schema", undefined, { "x-loader-token": "right-token-123" });
-		ok(good.status === 200, "fix8 correct token works");
+		ok(good.status === 200, "correct token works");
 	} finally { await ctx.mf.dispose(); }
 	// structural check: token comparison uses hashed constant-time equal, never direct string !=.
 	const src = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
-	ok(src.includes("cf.equal(a, b)") && !src.includes("got != want"), "fix8 constant-time token comparison in use");
-	console.log(`PASS Fix 8 loader/test routes 404 without secret and constant-time compare (${checks} checks so far)`);
+	ok(src.includes("cf.equal(a, b)") && !src.includes("got != want"), "constant-time token comparison in use");
+	console.log(`PASS the key of the loader and test routes (${checks} checks so far)`);
 }
 
 await runDomain();
-await runFix1();
-await runFix2();
-await runFix4();
-await runFix8();
+await refusedWrite();
+await migrations();
+await endOfLoad();
+await loaderKey();
 await runReceiptTtl();
 console.log(`${checks} domain checks`);

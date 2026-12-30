@@ -1,10 +1,9 @@
-// T23 exit checks: Google Calendar (local due_time, zone snapshot), scheduled jobs,
-// bounded outbox with failure isolation, heartbeat only after success, and SSE with
-// user rights, reconnect and eviction-safe heartbeats.
+// Google Calendar, the scheduled jobs and the queue of files to delete, live updates (who gets them, reconnecting), and
+// that a repeated API or MCP call does its work once.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 let checks = 0;
 const ok = (cond, msg, more = "") => {
@@ -295,7 +294,7 @@ try {
   resetCalls();
   r = await sched({ action: "google", nowMs: NOW * 1000 + 360000 });
   ok(callsTo("/events").length === 0, "new timezone snapshot stable");
-  // old Django metadata without zone/version: UTC owner does not resend the event
+  // metadata from the old app, without zone or version: UTC owner does not resend the event
   await sqlStatements(["UPDATE integrations_externallink SET metadata='{\"title\":\"Renew passport NOW\",\"notes\":\"notes\",\"due_date\":\"2026-07-04\",\"due_time\":\"09:00:00\",\"duration_minutes\":45}' WHERE task_id=100"]);
   resetCalls();
   r = await sched({ action: "google", nowMs: NOW * 1000 + 420000 });
@@ -649,7 +648,7 @@ try {
   await s1Live.cancel();
   await s2Live.cancel();
 
-  // ---- T7: API and MCP write receipts; Idempotency-Key dedupes only when sent ----
+  // ---- API and MCP write receipts; Idempotency-Key dedupes only when sent ----
   const taskCount = async () => (await dump("tasks_task")).length;
   const createBody = { title: "Receipt task" };
   const idemHeaders = (key) => ({ ...auth15, "idempotency-key": key });
@@ -674,11 +673,11 @@ try {
 
   await sqlStatements([
     "INSERT OR REPLACE INTO oauth2_provider_application (id,redirect_uris,client_type,authorization_grant_type,client_secret,name,user_id,skip_authorization,created,updated,algorithm,post_logout_redirect_uris,hash_client_secret,allowed_origins,registration_source,cimd_expires_at,client_id) VALUES (1,'https://client.example/cb','confidential','authorization-code','secret','T7 Test',NULL,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','RS256','',1,'','manual',NULL,'t7-app')",
-    "INSERT OR REPLACE INTO oauth2_provider_accesstoken (id,token,expires,scope,application_id,user_id,created,updated,source_refresh_token_id,id_token_id,token_checksum,resource) VALUES (701,'oauth-t7','2030-01-01T00:00:00Z','tasks',1,1,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z',NULL,NULL,'t7-checksum','[\"https://todo.crowder.cloud/mcp\"]')",
+    "INSERT OR REPLACE INTO oauth2_provider_accesstoken (id,token,expires,scope,application_id,user_id,created,updated,source_refresh_token_id,id_token_id,token_checksum,resource) VALUES (701,'oauth-repeat','2030-01-01T00:00:00Z','tasks',1,1,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z',NULL,NULL,'t7-checksum','[\"https://todo.crowder.cloud/mcp\"]')",
   ]);
   const mcpHeaders = (key) => ({
     accept: "application/json, text/event-stream", "content-type": "application/json",
-    authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW), "idempotency-key": key,
+    authorization: "Bearer oauth-repeat", "x-vtodo-now": String(NOW), "idempotency-key": key,
   });
   const mcpCall = () => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_task", arguments: { title: "MCP receipt task" } } });
   n0 = await taskCount();
@@ -690,12 +689,12 @@ try {
   ok((await taskCount()) === n0 + 1, "MCP lost response applied once", await taskCount());
   r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), mcpHeaders("mcp-key-1"));
   ok(r.status === 200 && r.text === mcpAnswer && (await taskCount()) === n0 + 1, "same MCP key returns first answer without duplicate", r.text);
-  r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW) });
+  r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-repeat", "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && (await taskCount()) === n0 + 2, "MCP create without key creates normally", r.text);
   r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "clear" }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200, "clear drop after commit", r.text);
 
-  // ---- T7 HIGH: a client key counts with sender, operation, path and body hash; rights rechecked ----
+  // ---- a client key counts with sender, operation, path and body hash; rights rechecked ----
   await sqlStatements([
     "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (8,'!',NULL,0,'drawer','Drawer','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
     "INSERT OR REPLACE INTO authtoken_token (key,created,user_id) VALUES ('tok8','2026-01-01T00:00:00Z',8)",
@@ -762,7 +761,7 @@ try {
     "same key while acting as an agent is a new request", r.text);
 
   // Two equal inner calls in one MCP request without a key must both run (second refuses as already linked).
-  const mcpNoKey = { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-t7", "x-vtodo-now": String(NOW) };
+  const mcpNoKey = { accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer oauth-repeat", "x-vtodo-now": String(NOW) };
   r = await ctx.call("POST", "mcp", JSON.parse(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_task", arguments: { id: 103, workspace: 15, add_blocked_by: [105, 105] } } })), mcpNoKey);
   ok(r.status === 200 && r.text.includes("already blocks"), "two equal MCP tool calls in one request both happen without a key", r.text.slice(0, 700));
 
@@ -776,7 +775,7 @@ try {
   r = await ctx.call("POST", "_load/reopen", {});
   ok(r.status === 200 && r.json?.reopened === true, "reopen after closed receipt check", r.text);
 
-  // ---- T10: import checks write role inside the object operation ----
+  // ---- import checks write role inside the object operation ----
   await sqlStatements([
     "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (7,'!',NULL,0,'viewer','Viewer','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (700,'viewer','2026-01-01T00:00:00Z',7,15)",
@@ -800,10 +799,10 @@ try {
   ok(r.status === 404, "internal scheduled path is not public");
 
 } catch (e) {
-  console.error("T23 CHECK ERROR:", e?.message ?? e);
+  console.error("CHECK ERROR:", e?.message ?? e);
   process.exitCode = 1;
 } finally {
-  console.log(`${checks} T23 checks`);
+  console.log(`${checks} job checks`);
   server.close();
   await ctx.mf.dispose();
 }

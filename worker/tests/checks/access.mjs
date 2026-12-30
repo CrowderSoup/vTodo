@@ -1,8 +1,9 @@
-// Committed checks for fixes 1-12, sign-in/linking, DCR/OAuth PKCE/refresh/device/revocation.
+// Who may do what through the API and object operations (outsiders, viewers, the workspace header), claiming tasks, and
+// how programs get in: registering an OAuth client, code with PKCE, refreshing, device sign-in and revoking.
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { start, root } from "./local.mjs";
+import { start, root } from "../local.mjs";
 
 let checks = 0, failed = 0;
 const ok = (c, n) => { checks++; if (!c) { failed++; console.error("FAIL", n); } };
@@ -21,7 +22,7 @@ async function req(mf, url, opts = {}) {
 const L = { "x-loader-token": "test-loader-secret" };
 const dom = async (mf, op, args, h = {}) => (await req(mf, "http://localhost/_test/domain", { method: "POST", headers: { ...L, "content-type": "application/json", ...h }, body: JSON.stringify({ op, args: JSON.stringify(args) }) })).json;
 
-// Fix 7: secrets have no default and sign-in refuses without one.
+// secrets have no default and sign-in refuses without one.
 {
 	const { mf } = await start();
 	try {
@@ -34,7 +35,7 @@ const dom = async (mf, op, args, h = {}) => (await req(mf, "http://localhost/_te
 const { mf } = await start({ autoOpen: false, env: { SECRET_KEY: "test-secret-key" } });
 const base = "http://localhost";
 try {
-	// fix 8: loader sequences: missing and lower than MAX are refused.
+	// loader sequences: missing and lower than MAX are refused.
 	const seqTables = [...fs.readFileSync(path.join(root, "migrations/0001_t01_init.sql"), "utf8").matchAll(/CREATE TABLE "([^"]+)" \("id" INTEGER PRIMARY KEY AUTOINCREMENT/g)].map((m) => m[1]);
 	ok(seqTables.length === 42, `42 id tables parsed (${seqTables.length})`);
 	const emptyExpected = {};
@@ -53,21 +54,12 @@ try {
 	ok(fin.ok === false && String(fin.error).includes("sequence lower than max id"), `low sequence refused: ${JSON.stringify(fin)}`);
 	await req(mf, `${base}/_load/open`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ test_open: true }) });
 
-	// Setup four people and shared workspace.
-	const h1 = await dom(mf, "t08_create_human", { id: 1, username: "u1", display_name: "Owner", timezone: "UTC", now: "2026-01-01T00:00:00Z" });
-	for (const [id, name] of [[2, "Member"], [3, "Viewer"], [4, "Outsider"]]) await dom(mf, "t08_create_human", { id, username: `u${id}`, display_name: name, timezone: "UTC", now: "2026-01-01T00:00:00Z" });
-	const shared = (await dom(mf, "t08_create_shared", { owner_id: 1, name: "Shared", now: "2026-01-01T00:00:00Z" })).workspace_id;
-	await dom(mf, "t08_add_member", { workspace_id: shared, user_id: 2, role: "member", now: "2026-01-01T00:00:00Z" });
-	await dom(mf, "t08_add_member", { workspace_id: shared, user_id: 3, role: "viewer", now: "2026-01-01T00:00:00Z" });
+	// Four people, and a workspace with the first three.
 	const tok = {};
 	for (const id of [1, 2, 3, 4]) {
-		const g = await dom(mf, "t04_google_sign_in", { email: `u${id}@example.com`, email_verified: true, name: `U${id}`, device_name: "Phone", now: "2026-01-01T00:00:00Z" });
-		// Google sign-in created its own account; link that account's email to our t08 ids not needed: use returned user id for permissions.
-		tok[id] = g;
+		tok[id] = await dom(mf, "t04_google_sign_in", { email: `u${id}@example.com`, email_verified: true, name: `U${id}`, device_name: "Phone", now: "2026-01-01T00:00:00Z" });
 	}
-	// Map actual users by email: use t04 auth on created tokens; tests use actual user ids from tokens.
 	const uid = (k) => tok[k].user_id;
-	// Recreate workspace using actual accounts? t08 users separate from Google accounts. Simpler make all via Google, share ws owned by uid1.
 	const ws = (await dom(mf, "t08_create_shared", { owner_id: uid(1), name: "Team", now: "2026-01-01T00:00:00Z" })).workspace_id;
 	await dom(mf, "t08_add_member", { workspace_id: ws, user_id: uid(2), role: "member", now: "2026-01-01T00:00:00Z" });
 	await dom(mf, "t08_add_member", { workspace_id: ws, user_id: uid(3), role: "viewer", now: "2026-01-01T00:00:00Z" });
@@ -78,13 +70,8 @@ try {
 	const t1 = await create(1, ws, { title: "Shared task" });
 	ok(t1.id > 0, "owner creates shared task");
 
-	// fix 3: X-Workspace-Id is enforced on single task.
-	const personal1 = (await dom(mf, "t04_google_sign_in", { email: "u1@example.com", email_verified: true, name: "U1", device_name: "P2", now: "2026-01-02T00:00:00Z" })); // same user new token
-	const pws = (await dom(mf, "t10_tasks_list", { viewer_id: uid(1), now: "2026-01-01T00:00:00Z" })).length >= 0 ? (await dom(mf, "t04_auth_api", { token: tok[1].token, now: "2026-01-01T00:00:00Z" })).account_id : 0;
+	// X-Workspace-Id is enforced on single task.
 	let r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, 0), ...frozen } });
-	// wrong workspace header: use t08 personal workspace of user uid1 drawn via creating task without header then reading its workspace by list? Use shared id+1 nonexistent safe:
-	const personalWsId = (await req(mf, `${base}/api/v1/tasks/`, { method: "POST", headers: { ...H(1, 0), ...frozen, "content-type": "application/json" }, body: JSON.stringify({ title: "Personal" }) })).json.id;
-	// get personal workspace id by query? t10 returns task; fetch via object domain list gives no workspace id. Use different existing workspace: create another shared owned by uid1.
 	const otherWs = (await dom(mf, "t08_create_shared", { owner_id: uid(1), name: "Other", now: "2026-01-01T00:00:00Z" })).workspace_id;
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, otherWs), ...frozen } });
 	eq(r.status, 404, "single task wrong X-Workspace-Id 404");
@@ -95,7 +82,7 @@ try {
 	r = await req(mf, `${base}/api/v1/tasks/`, { headers: { ...H(1), "x-workspace-id": "garbage", ...frozen } });
 	eq(r.status, 404, "garbage workspace header 404");
 
-	// fix 2: outsider gets 404 for existing and missing ids across endpoints.
+	// outsider gets 404 for existing and missing ids across endpoints.
 	for (const [m, suffix, body] of [["PATCH", "", { title: "Hack" }], ["DELETE", "", undefined], ["POST", "/move/", { new_status: "done" }], ["POST", "/claim/", {}], ["POST", "/release/", {}], ["POST", "/blocked-by/", { task: 999999 }]]) {
 		for (const id of [t1.id, 999999]) {
 			const r2 = await req(mf, `${base}/api/v1/tasks/${id}/${suffix}`, { method: m, headers: { ...H(4, ws), ...frozen, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
@@ -103,7 +90,7 @@ try {
 		}
 	}
 
-	// fix 4: viewer cannot claim/release; claim/release leave updated_at unchanged.
+	// viewer cannot claim/release; claim/release leave updated_at unchanged.
 	const before = (await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, ws), ...frozen } })).json;
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/claim/`, { method: "POST", headers: { ...H(3, ws), ...frozen, "content-type": "application/json" }, body: "{}" });
 	eq(r.status, 403, "viewer claim 403");
@@ -112,12 +99,12 @@ try {
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/claim/`, { method: "POST", headers: { ...H(2, ws), ...frozen, "content-type": "application/json" }, body: JSON.stringify({ lease_seconds: 60 }) });
 	eq(r.status, 200, "member claim 200");
 	eq(r.json.updated_at, before.updated_at, "claim does not change updated_at");
-	// fix 1: claim live at same second, lapsed later (lapsed reads unclaimed)
+	// claim live at same second, lapsed later (lapsed reads unclaimed)
 	eq(r.json.claimed_by, uid(2), "claim live shown");
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(2, ws), "x-vtodo-now": String(now + 3600) } });
 	eq(r.json.claimed_by, null, "lapsed claim shown as unclaimed");
 
-	// fix 6: viewer 0 has no access.
+	// viewer 0 has no access.
 	for (const [op, args] of [
 		["t10_task_get", { task_id: t1.id, viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
 		["t10_tasks_list", { viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
@@ -128,17 +115,17 @@ try {
 		else eq(o.ok, false, `${op} viewer 0 denied`);
 	}
 
-	// fix 5: claim-next skips tasks held by self and done-status raw tasks.
+	// claim-next skips tasks held by self and done-status raw tasks.
 	const t2 = await create(2, ws, { title: "Assigned task", assignee: uid(2) });
 	r = await req(mf, `${base}/api/v1/tasks/${t2.id}/claim/`, { method: "POST", headers: { ...H(2, ws), ...frozen, "content-type": "application/json" }, body: JSON.stringify({ lease_seconds: 60 }) });
 	eq(r.status, 200, "member claims assigned task");
 	const cn = await req(mf, `${base}/api/v1/tasks/claim-next/`, { method: "POST", headers: { ...H(2, ws), ...frozen, "content-type": "application/json" }, body: "{}" });
 	ok(cn.status === 204 || (cn.json && cn.json.id !== t2.id), "claim-next skips task already held by self");
 
-	// fix 11 & 12: Django-shaped errors, unknown body fields ignored.
+	// errors name the field, unknown body fields ignored.
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/claim/`, { method: "POST", headers: { ...H(2, ws), ...frozen, "content-type": "application/json" }, body: JSON.stringify({ lease_seconds: true }) });
 	eq(r.status, 400, "bad lease 400");
-	ok(r.json && r.json.lease_seconds && !String(r.text).includes("bad_lease"), "lease error uses Django field shape");
+	ok(r.json && r.json.lease_seconds && !String(r.text).includes("bad_lease"), "a wrong lease is told under its field");
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { method: "PATCH", headers: { ...H(1, ws), ...frozen, "content-type": "application/json" }, body: JSON.stringify({ title: "Renamed", totally_unknown: 1 }) });
 	eq(r.status, 200, "unknown field ignored");
 	eq(r.json.title, "Renamed", "known field updated");
@@ -152,9 +139,6 @@ try {
 	eq(a.account, g.user_id, "verified email first-sign-in links existing account");
 	const a2 = await dom(mf, "t04_sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-3", email: "known@example.com", email_verified: true, name: "X", now: "2026-01-01T00:00:00Z" });
 	eq(a2.ok, false, "email already linked to another sub refused");
-	// mapping conflict refusal
-	const map = await dom(mf, "t04_apply_mapping", { links: [{ issuer: "https://id.crowder.cloud", sub: "ant-sub-2", account: g.user_id + 999 }], now: "2026-01-01T00:00:00Z" });
-	eq(map.ok, false, "mapping to missing account refused");
 
 	// DCR, code+PKCE, refresh grace, parallel refresh, device flow, revocation.
 	const dcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Test", redirect_uris: ["https://client.example/cb"], grant_types: ["authorization_code", "refresh_token"], token_endpoint_auth_method: "none" }) });
@@ -162,7 +146,7 @@ try {
 	const app = dcr.json;
 	const badDcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Bad", grant_types: ["urn:ietf:params:oauth:grant-type:device_code"], token_endpoint_auth_method: "none" }) });
 	eq(badDcr.status, 400, "DCR rejects device_code grant");
-	// L1: client registration cannot choose the receipt id or time and throw away everyone's receipts.
+	// client registration cannot choose the receipt id or time and throw away everyone's receipts.
 	const dumpTable = async (table) => {
 		const r = await req(mf, `${base}/_load/dump`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ table, after: "", limit: 1000 }) });
 		ok(r.status === 200 && r.json?.ok === true, `dump ${table}`);
@@ -243,5 +227,5 @@ try {
 	eq(me.status, 401, "revoked access token refused");
 } finally { await mf.dispose(); }
 
-console.log(`${checks} regression/OAuth checks, ${failed} failed`);
+console.log(`${checks} access checks, ${failed} failed`);
 if (failed) process.exit(1);

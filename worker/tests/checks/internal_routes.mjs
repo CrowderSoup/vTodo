@@ -2,9 +2,9 @@
 // Route list is scanned from app/*.blood, so a new test route is covered.
 import fs from "node:fs";
 import path from "node:path";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(import.meta.dirname, "../..");
 let checks = 0, failed = 0;
 const ok = (c, msg) => { checks++; if (!c) { failed++; console.error("FAIL", msg); } };
 
@@ -38,7 +38,6 @@ const bodyFor = (p) => {
   if (p === "/_load/begin") return { run: "token-test", manifest_hash: "h" };
   if (p === "/_load/step") return { run: "token-test", table: "waitlist_waitlistentry", cursor: 0, rows: "[]" };
   if (p === "/_load/finish") return { run: "token-test", expected: "{}", sequences: "{}" };
-  if (p === "/_load/verify") return { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 100 };
   if (p === "/_load/dump") return { table: "waitlist_waitlistentry", after: "", limit: 5 };
   if (p === "/_load/restore") return { run: "" };
   if (p === "/_test/domain") return { op: "unknown_op", args: "{}" };
@@ -48,8 +47,7 @@ const req = async (ctx, method, p, token, overrideBody) => {
   const headers = {};
   headers["x-loader-token"] = token ?? "";
   const body = method === "GET" ? undefined : (overrideBody ?? bodyFor(p));
-  const actual = p === "/_load/status" ? "/_load/status?run=token-test" : p;
-  const r = await ctx.call(method, actual.replace(/^\//, ""), body, headers);
+  const r = await ctx.call(method, p.replace(/^\//, ""), body, headers);
   return r;
 };
 

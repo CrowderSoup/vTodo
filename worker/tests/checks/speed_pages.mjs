@@ -1,16 +1,15 @@
-// T5 for the web pages: every object call a page or web action makes stays under 100 ms with
-// 20,000 tasks in one workspace. Timed inside the object (x-bench-ops, worker.js), so without
-// the drawing of HTML, which the Worker does. The fastest of four calls
-// after a first one: other programs on this machine can only make a call look slower.
-//   node dev/check_t5_web.mjs [--show]
+// Every object call of a page or web action takes less than 100 ms with 20,000 tasks in one workspace. Timed inside the
+// object (x-bench-ops, worker.js), so without drawing the HTML. The fastest of four calls after a first one: other
+// programs on this machine can only make a call look slower.
+//   node tests/checks/speed_pages.mjs [--show]
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const csrf = "c".repeat(32), origin = "https://todo.crowder.cloud", T = "'2026-01-01T00:00:00Z'";
-const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "t5-web-secret-key-0123456789abcdef" } });
+const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "speed-pages-secret-key-0123456789abcdef" } });
 let checks = 0;
 const slow = [], broken = [];
 const cookie = `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`;
@@ -48,7 +47,7 @@ async function measure(name, method, make, want = [200, 204, 302]) {
 try {
   let version = 95100;
   const seed = async (statements) => {
-    const r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: version++, name: "t5_web", statements }]) }, { "x-vtodo-now": String(NOW) });
+    const r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: version++, name: "speed_pages", statements }]) }, { "x-vtodo-now": String(NOW) });
     if (r.status !== 200) throw new Error(`seed: ${r.text}`);
   };
   const range = (n) => `WITH RECURSIVE a(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM a WHERE x < ${n - 1})`;
@@ -147,5 +146,5 @@ try {
 }
 for (const b of broken) console.log(`FAIL ${b}`);
 for (const s of slow) console.log(`SLOW ${s}`);
-console.log(`${checks} T5 web checks, ${broken.length} failed, ${slow.length} over ${LIMIT} ms`);
+console.log(`${checks} page speed checks, ${broken.length} failed, ${slow.length} over ${LIMIT} ms`);
 process.exit(broken.length || slow.length ? 1 : 0);

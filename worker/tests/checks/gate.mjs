@@ -1,12 +1,11 @@
-// Point 1: one in-object closed gate over every non-exempt object operation.
-// (a) held-request races: close after the route check, release, expect 503 + no table changes.
-// (b) every service operation is gated or in the explicit load/move/dump/verify exception list.
+// Nothing is written while the app is closed, and nothing twice: every operation is in its table with a receipt or a reason
+// why not, and requests held on their way are let go after closing, or lose their answer.
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { start, root } from "./local.mjs";
+import { start, root } from "../local.mjs";
 
 let checks = 0, failed = 0;
 const ok = (cond, msg, more = "") => {
@@ -17,18 +16,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
 // ---- (b) the tables of operations ----
-const { EXEMPT, GATED, WAITING, WRITERS, RECEIPT, OWN_RECEIPT, NO_RECEIPT } = await import(new URL("../gate_exempt.mjs", import.meta.url));
+const { EXEMPT, GATED, WAITING, WRITERS, RECEIPT, OWN_RECEIPT, NO_RECEIPT } = await import(new URL("../../gate_exempt.mjs", import.meta.url));
 const allowedExempt = (name) =>
   name === "init" ||
   name.startsWith("t01_load_") ||
-  name === "t01_reset_load" ||
   name === "t23_export_restore" ||
   name === "t23_export_ask" ||
   name === "t23_export_now_state" ||
   name.startsWith("t01_move_") ||
-  ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
+  ["t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
 for (const name of EXEMPT) ok(allowedExempt(name) && !GATED.has(name), `exception ${name} is only load/move/dump/verify/health/bootstrap`);
-ok(EXEMPT.size === 21, `exception list size stays explicit (${EXEMPT.size})`);
+ok(EXEMPT.size === 18, `exception list size stays explicit (${EXEMPT.size})`);
 ok(GATED.size >= 150, `the other operations are found (${GATED.size})`);
 // Every operation that writes is atomic and has a receipt, or a written reason why not.
 ok(WRITERS.size > 110, `operations that write are found in the code (${WRITERS.size})`);

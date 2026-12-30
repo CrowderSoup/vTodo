@@ -1,9 +1,7 @@
-// Point 3: dump_table uses name_ok, and every column in the 45-table schema is exact
-// under json_array (only INTEGER/TEXT; no REAL/BLOB affinity to round or reject).
+// The dump of a table, which the backup check compares: every table and column, and the largest numbers and odd texts exactly.
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
-import { start, root } from "./local.mjs";
+import { start, root } from "../local.mjs";
 
 let checks = 0, failed = 0;
 const ok = (cond, msg, more = "") => {
@@ -68,13 +66,6 @@ const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "du
 const LOADER = { "x-loader-token": "test-loader-secret" };
 const JSONL = { ...LOADER, "content-type": "application/json" };
 const sqlStr = (v) => "'" + v.replaceAll("'", "''") + "'";
-const sha = (s) => crypto.createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
-const canon = (cells) => cells.map((v) => {
-  if (v === null) return "n;";
-  if (typeof v === "number" || typeof v === "bigint") return `i${v};`;
-  const b = Buffer.byteLength(v, "utf8");
-  return `s${b}:${v};`;
-}).join("");
 try {
   let r = await ctx.call("POST", "_load/dump", { table: "a".repeat(129), after: "", limit: 5 }, LOADER);
   ok(r.status === 200 && r.json?.ok === false && r.json?.error === "unknown table", "dump rejects toolong table name", r.text);
@@ -116,19 +107,6 @@ try {
   ok(r.status === 200 && r.json?.ok === true, "dump extreme text row");
   const ses = r.json.rows.find((row) => row[0] === "extreme-text");
   ok(Array.isArray(ses) && ses[1] === weird && ses[2] === "2030-01-01T00:00:00Z", "dump preserves extreme TEXT exactly");
-
-  // Verify hashes use the documented canonical bytes for these extremes.
-  r = await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 4 * 1024 * 1024 }, LOADER);
-  ok(r.status === 200 && r.json?.ok === true, "verify extreme table ok", r.text.slice(0, 200));
-  const hashes = new Map(r.json.pks.map((pk, i) => [String(pk), String(r.json.hashes[i])]));
-  for (const [id, email] of [[I64_MAX, "max@example.test"], [I64_MIN, "min@example.test"], [SAFE_EDGE, "edge@example.test"]]) {
-    const want = sha(canon([BigInt(id), email, "2026-01-01T00:00:00Z"]));
-    ok(hashes.get(id) === want, `verify hash exact for integer ${id}`, hashes.get(id));
-  }
-  r = await ctx.call("POST", "_load/verify", { table: "django_session", pk: "session_key", after: "", max_bytes: 4 * 1024 * 1024 }, LOADER);
-  ok(r.status === 200 && r.json?.ok === true, "verify extreme text ok");
-  const sh = new Map(r.json.pks.map((pk, i) => [String(pk), String(r.json.hashes[i])]));
-  ok(sh.get("extreme-text") === sha(canon(["extreme-text", weird, "2030-01-01T00:00:00Z"])), "verify hash exact for extreme TEXT");
 } finally {
   await ctx.mf.dispose();
 }

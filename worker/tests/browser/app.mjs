@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { test as base, expect } from "@playwright/test";
-import { start } from "../dev/local.mjs";
+import { start } from "../local.mjs";
 
 export { expect };
 /** Sunday 1 November 2026, 1:45 at night in Denver: the day the clocks go back. */

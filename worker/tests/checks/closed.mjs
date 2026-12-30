@@ -1,12 +1,12 @@
-// Closed-until-open state over every address in dev/routes.txt and every test/helper route
+// Closed-until-open state over every address in routes.txt and every test/helper route
 // registered in app/*.blood. Add a new address to routes.txt.
 import fs from "node:fs";
 import path from "node:path";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const root = path.resolve(import.meta.dirname, "../..");
 const routes = new Map();
-for (const p of fs.readFileSync(path.join(root, "dev", "routes.txt"), "utf8").split("\n").filter(Boolean)) routes.set(p, "GET");
+for (const p of fs.readFileSync(path.join(import.meta.dirname, "routes.txt"), "utf8").split("\n").filter(Boolean)) routes.set(p, "GET");
 // Test/helper routes from the table in t01_routes.blood.
 for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");

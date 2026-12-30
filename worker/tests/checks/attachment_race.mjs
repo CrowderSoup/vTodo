@@ -1,9 +1,9 @@
-// Point 7: attach -> delete attachment -> finish the same upload before the outbox
-// runs must not leave attachment metadata whose file bytes are gone.
+// Attach a file, delete the attachment, then finish the same upload before the queue has run: no attachment may stay
+// whose file is gone.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 let checks = 0;
 const ok = (cond, msg, more = "") => {

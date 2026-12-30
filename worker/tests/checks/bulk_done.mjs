@@ -1,7 +1,6 @@
-// L3: bulk Complete chooses the workspace's own is_done status, not a status
-// whose slug happens to be "done". A workspace with only "finished" done status.
+// Bulk Complete uses the status the workspace marks as done, also when its slug isn't "done".
 import crypto from "node:crypto";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 let checks = 0;
 const ok = (cond, msg, more = "") => {

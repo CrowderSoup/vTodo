@@ -1,5 +1,5 @@
-// Test-only local Worker for dev/check_restore.py: persistent state, fixed port, closed.
-import { start } from "./local.mjs";
+// Test-only local Worker for restore.py: persistent state, fixed port, closed.
+import { start } from "../local.mjs";
 
 const [persist, portText] = process.argv.slice(2);
 const port = Number(portText);

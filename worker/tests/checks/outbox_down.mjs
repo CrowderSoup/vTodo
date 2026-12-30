@@ -1,8 +1,6 @@
-// L2: when vUpload is unreachable, the outbox stops after the first queued file,
-// like Django's process_pending_deletions, instead of trying every row while the
-// person waits. Later rows keep their zero attempts for the timer's next try.
+// When vUpload can't be reached, deleting files stops at the first one instead of trying each while the person waits. The rest keep their tries.
 import http from "node:http";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 let checks = 0;
 const ok = (cond, msg, more = "") => {

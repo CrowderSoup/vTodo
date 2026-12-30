@@ -1,14 +1,12 @@
-// Nightly export/restore: verified FORMAT.md v2 export into the EXPORTS R2 binding,
-// bounded NDJSON pieces, common check_export.py validation, and restore into a fresh object.
+// The nightly export to R2, checked with the tool that all apps share, and restored into an empty object.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "../..");
 const checkPy = path.resolve(root, "..", "..", "vSuite-blood", "common", "backup", "check_export.py");
 let checks = 0;
 const ok = (cond, msg, more = "") => {

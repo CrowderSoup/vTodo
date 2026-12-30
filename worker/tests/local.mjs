@@ -11,7 +11,7 @@ export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
 
 const localEntry = `import app, { Data as Real } from "./worker.js";
-import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./d1_limits.js";
+import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./limits.js";
 
 // Cloudflare's limits in front of the object's storage, which Miniflare doesn't have.
 const enc = new TextEncoder();
@@ -51,7 +51,7 @@ export function manifest() {
 		mainModule: "local_entry.js",
 		modules: {
 			"local_entry.js": { type: "esm", contents: localEntry },
-			"d1_limits.js": { type: "esm", contents: read("dev/d1_limits.mjs") },
+			"limits.js": { type: "esm", contents: read("tests/limits.mjs") },
 			"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
 			...Object.fromEntries(["worker.js", "gate_exempt.mjs", "fetch.mjs", "sse.mjs", "build/static.mjs", "packages/cf_host/cloudflare.js", "packages/cf_host/blood-worker.js"]
 				.map((f) => [f, { type: "esm", contents: read(f) }])),

@@ -1,6 +1,5 @@
-// Local vTodo stand-in limits: request body over 30 MB is refused, and object KV values and
-// SQLite row/values over 2 MB are refused before reaching storage.
-import { start } from "./local.mjs";
+// The stand-ins for Cloudflare's limits work: a request over 30 MB, and a value or row over 2 MB in the object, are refused.
+import { start } from "../local.mjs";
 
 let checks = 0, failed = 0;
 const ok = (name, cond, more = "") => {

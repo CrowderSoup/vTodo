@@ -1,8 +1,6 @@
-// Point 6: 2,000 vs 20,000 tasks performance. Fixed-size operations must stay
-// bounded (indexed lookups, cached workspace task count) while output-sized
-// list/page responses are measured and reported for comparison.
+// What one task costs doesn't grow from 2,000 to 20,000 tasks. Lists and pages grow with what they show, and are measured.
 import crypto from "node:crypto";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 const sizes = [2000, 20000];
 const results = {};

@@ -1,7 +1,7 @@
 // Calendar imports up to the 2 MB the app promises, through the API as a person sends them. One value or
 // row in the object's SQLite can be at most 2,000,000 bytes, and a file's tasks as JSON are larger than the file.
 import crypto from "node:crypto";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 const NOW = "'2026-01-01T00:00:00Z'";
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");

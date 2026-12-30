@@ -22,8 +22,9 @@ reached through a service binding.
 - `static/` — images, scripts and styles, served under hashed names
 - `tools/` — generators the build runs, plus `gen_slug.py` and `gen_zones.py`, run by hand
 - `move/` — restoring from a backup, see [move/README.md](move/README.md)
-- `dev/` — the checks
-- `browser/` — the browser tests, their made-up data and their pictures
+- `tests/checks/` — checks of the built Worker, each a program of its own
+- `tests/browser/` — the browser tests, their made-up data and their pictures
+- `tests/local.mjs` — starts the Worker on this machine for both, with Cloudflare's limits (`limits.mjs`)
 
 `app/*_gen.blood`, `app/t03_web_assets.blood` and `gate_exempt.mjs` are generated: commit them, but
 don't edit them.
@@ -41,16 +42,17 @@ and no reason why not in `tools/gen_gate.mjs`.
 
 ## Checks
 
-`npm run check` runs what CI runs: the unit tests, then the checks in `ci/test.sh` against the built
-Worker in Miniflare. Build first. Not in CI:
+`npm run check` runs what CI runs: the unit tests (`npm test`; they are next to the
+code in `app/` and `packages/`), then `tests/checks/` against the built Worker in Miniflare. Build
+first; one check is `node tests/checks/rules.mjs`. Not in CI:
 
-- `dev/check_export.mjs`, `dev/check_export_now.mjs`, `dev/check_restore.py` — the nightly export and
+- `tests/checks/export.mjs`, `export_now.mjs` and `restore.py` — the nightly export and
   restoring it. They need `vSuite-blood` next to this repository
-- `dev/check_perf.mjs`, `dev/check_t5_web.mjs` — timings with 20,000 tasks
+- `tests/checks/speed_sizes.mjs`, `speed_pages.mjs` — timings with 20,000 tasks
 
 `npm run browser` uses the built app in a real browser, also in CI: what people do in it
-(`browser/flows.spec.mjs`), and pictures of its pages on a phone and a laptop
-(`browser/pictures.spec.mjs`). It needs Docker, because pictures depend on the machine's fonts. When a
+(`tests/browser/flows.spec.mjs`), and pictures of its pages on a phone and a laptop
+(`tests/browser/pictures.spec.mjs`). It needs Docker, because pictures depend on the machine's fonts. When a
 page is meant to look different, take new pictures and commit them:
 
     npm run browser -- --update-snapshots

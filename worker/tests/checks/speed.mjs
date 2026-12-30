@@ -1,9 +1,8 @@
-// T5: slow loops — object calls stay under 300 ms at 20,000 tasks for bulk move 500,
-// reorder 500, and a 2 MB calendar import (~100 VTODOs with long notes).
-import { start } from "./local.mjs";
+// With 20,000 tasks, moving 500, reordering 500 and importing a 2 MB calendar each take the object less than 300 ms.
+import { start } from "../local.mjs";
 const NOW = 1800000000;
 const limit = 300; // about 40 ms on a laptop, and three times that on the build machine
-const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "t5-bench-secret-key-0123456789abcdef" } });
+const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "speed-secret-key-0123456789abcdef" } });
 let checks = 0;
 const ok = (cond, msg) => { checks++; if (!cond) throw new Error(msg); };
 const objCall = async (op, args) => {
@@ -46,20 +45,20 @@ try {
   ok(reordered.json?.reordered === true, "reorder 500 result");
 
   // 2 MB calendar: ~100 VTODOs with 20.5 KB descriptions
-  const head = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t5//EN\r\n";
+  const head = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//speed//EN\r\n";
   const tail = "END:VCALENDAR\r\n";
   const target = 2050000;
   const notePad = "n".repeat(20500);
   let ics = head;
   let n = 0;
   while (ics.length + tail.length < target) {
-    ics += `BEGIN:VTODO\r\nUID:t5-${n}\r\nSUMMARY:Bench ${n}\r\nDESCRIPTION:${notePad}\r\nDUE;VALUE=DATE:20261231\r\nEND:VTODO\r\n`;
+    ics += `BEGIN:VTODO\r\nUID:speed-${n}\r\nSUMMARY:Bench ${n}\r\nDESCRIPTION:${notePad}\r\nDUE;VALUE=DATE:20261231\r\nEND:VTODO\r\n`;
     n++;
   }
   ics += tail;
   ok(ics.length > 2000000 && ics.length < 2097152, `calendar size ${ics.length}`);
   const items = [];
-  for (let i = 0; i < n; i++) items.push({ uid: `t5-${i}`, title: `Bench ${i}`, notes: notePad, tags: [], due_date: "2026-12-31", due_time: null, duration_minutes: null, recurrence_days: null, recurrence_from: null, recurrence_known: true, done: false, completed_at: null, is_archived: false, created_at: null, is_override: false });
+  for (let i = 0; i < n; i++) items.push({ uid: `speed-${i}`, title: `Bench ${i}`, notes: notePad, tags: [], due_date: "2026-12-31", due_time: null, duration_minutes: null, recurrence_days: null, recurrence_from: null, recurrence_known: true, done: false, completed_at: null, is_archived: false, created_at: null, is_override: false });
   const imported = await objCall("t13_import", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: JSON.stringify(items), warnings_json: "[]" });
   ok(imported.json?.created === n, `import created ${imported.json?.created} of ${n}`);
 
@@ -67,7 +66,7 @@ try {
   ok(moved.ms <= limit, `bulk move object call ${moved.ms.toFixed(1)} ms > ${limit}`);
   ok(reordered.ms <= limit, `reorder object call ${reordered.ms.toFixed(1)} ms > ${limit}`);
   ok(imported.ms <= limit, `import object call ${imported.ms.toFixed(1)} ms > ${limit}`);
-  console.log(`${checks} T5 checks`);
+  console.log(`${checks} speed checks`);
 } finally {
   await ctx.mf.dispose();
 }

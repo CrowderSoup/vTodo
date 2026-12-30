@@ -2,7 +2,7 @@
 // the whole way through, and every answer that has to be refused.
 import crypto from "node:crypto";
 import http from "node:http";
-import { start } from "./local.mjs";
+import { start } from "../local.mjs";
 
 let checks = 0, failed = 0;
 const ok = (cond, msg, more = "") => {

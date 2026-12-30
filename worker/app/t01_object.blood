@@ -24,19 +24,6 @@ pub struct T01Finish {
 }
 
 @derive(std.Json)
-pub struct T01VerifyPage {
-    pub ok: bool,
-    pub error: str = "",
-    pub table: str = "",
-    pub after: str = "",
-    pub next_after: str = "",
-    pub done: bool = false,
-    pub pks: Vec<str> = [],
-    pub hashes: Vec<str> = [],
-    pub bytes: i64 = 0,
-}
-
-@derive(std.Json)
 pub struct T01Seq {
     pub ok: bool,
     pub error: str = "",
@@ -125,34 +112,6 @@ priv fn t01_id_text(cell: std.json.Value) -> str {
     }
 }
 
-priv fn t01_json_cell_canonical(v: std.json.Value) -> str {
-    match v {
-        std.json.Value.Null => "n;",
-        std.json.Value.Str { value } => "s${value.len()}:${value};",
-        std.json.Value.Bool { value } => if value { "i1;" } else { "i0;" },
-        std.json.Value.Number { value } => {
-            let t = value.text.clone()
-            let mut_float: bool = false
-            for i in 0..t.len() {
-                let c = t.byte(i)
-                if c == '.' || c == 'e' || c == 'E' { mut_float = true }
-            }
-            if mut_float { "r${t};" } else { "i${t};" }
-        },
-        _ => "x;",
-    }
-}
-
-priv fn t01_json_pk_text(v: std.json.Value) -> str {
-    match v {
-        std.json.Value.Null => "",
-        std.json.Value.Str { value } => value.clone(),
-        std.json.Value.Number { value } => value.text.clone(),
-        std.json.Value.Bool { value } => if value { "1" } else { "0" },
-        _ => "",
-    }
-}
-
 pub fn t01_apply_migrations(o: cf.Durable, migrations: Vec<T01Migration>) -> str needs { cf.Storage } fails { cf.BindingError } {
     let mut_last: str = ""
     for m in migrations {
@@ -208,19 +167,6 @@ pub struct T01FinishIn {
     pub run: str
     pub expected: str
     pub sequences: str = ""
-}
-
-@derive(std.Json)
-pub struct T01RunIn {
-    pub run: str = ""
-}
-
-@derive(std.Json)
-pub struct T01VerifyIn {
-    pub table: str
-    pub pk: str
-    pub after: str = ""
-    pub max_bytes: i64 = 4194304
 }
 
 @derive(std.Json)
@@ -425,66 +371,6 @@ pub fn t01_load_finish(o: cf.Durable, run: str, expected_json: str, sequences_js
     t10_ws_counts_refresh(o)?
     o.put("load:finished", "1")?
     T01Finish { ok: true, tables: tables, rows: rows, sequences: seqs }
-}
-
-pub fn t01_load_status(o: cf.Durable, run: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let current = o.get("load:run")? ?? ""
-    let finished: str = o.get("load:finished")? ?? ""
-    let out = std.json.object()
-    out.push("run", std.json.Value.Str { value: current.clone() })
-    out.push("finished", std.json.Value.Bool { value: finished == "1" })
-    out.push("matches", std.json.Value.Bool { value: current == run })
-    std.json.encode<std.json.Value>(out.finish())
-}
-
-pub fn t01_verify_table(o: cf.Durable, table: str, pk: str, after: str, max_bytes: i64) -> T01VerifyPage needs { cf.Storage } fails { cf.BindingError } {
-    if !t01_safe_name(table) || !t01_table_exists(o, table)? { return T01VerifyPage { ok: false, error: "unknown table", table: table.clone(), after: after.clone() } }
-    if !t01_safe_name(pk) { return T01VerifyPage { ok: false, error: "bad pk", table: table.clone(), after: after.clone() } }
-    let cols = t01_columns(o, table)?
-    let mut_pk_idx: i64 = -1
-    let col_sql: Vec<str> = []
-    for i in 0..cols.len() {
-        col_sql.push("\"${cols[i]}\"")
-        if cols[i] == pk { mut_pk_idx = i.to_i64() }
-    }
-    if mut_pk_idx < 0 { return T01VerifyPage { ok: false, error: "no such pk column", table: table.clone(), after: after.clone() } }
-    let cap: i64 = 5 * 1024 * 1024
-    let limit_bytes: i64 = if max_bytes <= 0 || max_bytes > cap { cap } else { max_bytes }
-    let fetch_limit: i64 = 3000
-    let pk_select = "\"${pk}\""
-    let rows: Vec<cf.Row> = []
-    if after.len() == 0 {
-        rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" ORDER BY ${pk_select} LIMIT ?", [cf.Value.Int { value: fetch_limit }])?
-    } else {
-        rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" WHERE ${pk_select} > ? ORDER BY ${pk_select} LIMIT ?", [t(after.clone()), cf.Value.Int { value: fetch_limit }])?
-    }
-    let pks: Vec<str> = []
-    let hashes: Vec<str> = []
-    let mut_bytes: i64 = 0
-    let mut_next: str = after.clone()
-    let mut_done: bool = rows.len().to_i64() < fetch_limit
-    for row in rows {
-        let jtxt = row.text("__j")
-        let pk_txt = row.text("__pk")
-        let est: i64 = jtxt.len().to_i64() + pk_txt.len().to_i64() + 80
-        if pks.len() > 0 && mut_bytes + est > limit_bytes { mut_done = false; break }
-        let .Some(doc) = t01_parse(jtxt.clone()) else { return T01VerifyPage { ok: false, error: "row JSON could not be parsed", table: table.clone(), after: after.clone() } }
-        let .List { items } = doc else { return T01VerifyPage { ok: false, error: "row JSON is not a list", table: table.clone(), after: after.clone() } }
-        let canon: str = ""
-        let mut_row_pk: str = ""
-        for i in 0..items.len() {
-            let cv = items[i].clone()
-            canon = "${canon}${t01_json_cell_canonical(cv.clone())}"
-            if i.to_i64() == mut_pk_idx { mut_row_pk = t01_json_pk_text(cv) }
-        }
-        pks.push(mut_row_pk.clone())
-        hashes.push(t01_sha256_hex(canon))
-        mut_next = mut_row_pk
-        mut_bytes += est
-    }
-    if pks.len().to_i64() < fetch_limit && mut_done { mut_done = true }
-    let next_after = if mut_done { "".clone() } else { mut_next.clone() }
-    T01VerifyPage { ok: true, table: table.clone(), after: after.clone(), next_after: next_after, done: mut_done, pks: pks, hashes: hashes, bytes: mut_bytes }
 }
 
 pub fn t01_schema_counts(o: cf.Durable) -> T01Count needs { cf.Storage } fails { cf.BindingError } {

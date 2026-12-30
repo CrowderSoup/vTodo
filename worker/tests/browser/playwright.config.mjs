@@ -4,9 +4,9 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
 	testDir: ".",
-	outputDir: "../build/browser/results",
+	outputDir: "../../build/browser/results",
 	snapshotPathTemplate: "{testDir}/pictures/{arg}{ext}",
-	reporter: [["list"], ["html", { outputFolder: "../build/browser/report", open: "never" }]],
+	reporter: [["list"], ["html", { outputFolder: "../../build/browser/report", open: "never" }]],
 	workers: Number(process.env.BROWSER_WORKERS || 3),
 	fullyParallel: true,
 	forbidOnly: Boolean(process.env.CI),

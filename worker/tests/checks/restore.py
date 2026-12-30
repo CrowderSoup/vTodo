@@ -6,7 +6,7 @@ import gzip, json, os, shutil, socket, subprocess, sys, tempfile, time, urllib.e
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-WORKER = HERE.parent
+WORKER = HERE.parents[1]
 REPO = WORKER.parents[1]
 COMMON = REPO / "vSuite-blood" / "common" / "backup"
 sys.path.insert(0, str(COMMON))

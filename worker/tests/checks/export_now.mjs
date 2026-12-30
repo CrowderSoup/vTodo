@@ -1,15 +1,13 @@
-// F: the operator has the nightly export made right after opening (move/export_now.py),
-// key protected, POST only, no export data in answers, same timer job/lock, and the
-// command waits until published and passes check_export.py.
+// The nightly export made right away (move/export_now.py): it needs the key, says nothing about the data, uses the same job
+// as the night, and the command waits until the export is there and complete.
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
-import { manifest } from "./local.mjs";
+import { manifest } from "../local.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const root = path.resolve(import.meta.dirname, "../..");
 const py = "python3";
 let checks = 0;
 const ok = (cond, msg, more = "") => {
