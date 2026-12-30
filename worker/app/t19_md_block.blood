@@ -1,0 +1,964 @@
+/// Block processors matching Python-Markdown 3.10.2 (fenced_code + tables).
+namespace vtodo
+
+fn t19_md_drop_first(blocks: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..blocks.len() { out.push(blocks[i].clone()) }
+    out
+}
+
+fn t19_md_prepend(blocks: Vec<str>, s: str) -> Vec<str> {
+    let out: Vec<str> = [s.clone()]
+    for b in blocks { out.push(b.clone()) }
+    out
+}
+
+fn t19_md_state_is(doc: T19MdDoc, st: str) -> bool {
+    let n = doc.state.len()
+    n > 0 && doc.state[n - 1] == st
+}
+
+fn t19_md_state_set(mut doc: T19MdDoc, st: str) { doc.state.push(st.clone()) }
+fn t19_md_state_reset(mut doc: T19MdDoc) { if doc.state.len() > 0 { doc.state = t19_md_vstr_slice(doc.state.clone(), 0, doc.state.len() - 1) } }
+
+pub fn t19_md_parse_chunk(mut doc: T19MdDoc, parent: u64, text: str) {
+    let blocks = text.split("\n\n")
+    t19_md_parse_blocks(mut doc, parent, blocks)
+}
+
+pub fn t19_md_parse_blocks(mut doc: T19MdDoc, parent: u64, blocks_in: Vec<str>) {
+    if doc.depth >= 100 {
+        // Stay safely bounded on deeply nested hostile input; Python-Markdown itself stops near its recursion limit.
+        let text = std.text.join(blocks_in, "\n\n")
+        if t19_md_strip(text.clone()).len() > 0 {
+            let p = t19_md_add_child(mut doc, parent, "p")
+            doc.nodes[p].text = t19_md_lstrip(text)
+        }
+        return
+    }
+    doc.depth += 1
+    t19_md_parse_blocks_inner(mut doc, parent, blocks_in)
+    doc.depth -= 1
+}
+
+fn t19_md_parse_blocks_inner(mut doc: T19MdDoc, parent: u64, blocks_in: Vec<str>) {
+    let blocks = blocks_in.clone()
+    while blocks.len() > 0 {
+        let block = blocks[0].clone()
+        // Empty (100)
+        if block.len() == 0 || block.starts_with("\n") {
+            let rest = t19_md_drop_first(blocks)
+            let filler: str = if block.len() == 0 { "\n\n".clone() } else { "\n".clone() }
+            let mut_rest = rest
+            if block.len() > 0 {
+                let the_rest = block[1..block.len()].clone()
+                if the_rest.len() > 0 { mut_rest = t19_md_prepend(mut_rest, the_rest) }
+            }
+            if t19_md_last_child(doc, parent) is .Some(sib) {
+                if doc.nodes[sib].tag == "pre" && doc.nodes[sib].children.len() > 0 {
+                    let code = doc.nodes[sib].children[0]
+                    if doc.nodes[code].tag == "code" {
+                        doc.nodes[code].text = t19_md_cat(doc.nodes[code].text.clone(), filler.clone())
+                        doc.nodes[code].text_atomic = true
+                    }
+                }
+            }
+            blocks = mut_rest
+            continue
+        }
+        // Indent (90)
+        if block.starts_with("    ") && !t19_md_state_is(doc, "detabbed") && (doc.nodes[parent].tag == "li" || (doc.nodes[parent].children.len() > 0 && {
+            let lc = doc.nodes[parent].children[doc.nodes[parent].children.len() - 1]
+            doc.nodes[lc].tag == "ul" || doc.nodes[lc].tag == "ol"
+        })) {
+            let mut_rest = t19_md_drop_first(blocks)
+            // get_level
+            let ind = 0u64
+            let k = 0u64
+            while k + 4 <= block.len() && t19_md_match_at(block.clone(), k, "    ") { ind += 1; k += 4 }
+            let indent_level = ind
+            let lvl: i64 = if t19_md_state_is(doc, "list") { 1 } else { 0 }
+            let cur_parent = parent
+            while indent_level.to_i64() > lvl {
+                if t19_md_last_child(doc, cur_parent) is .Some(child) {
+                    let ct = doc.nodes[child].tag.clone()
+                    if ct == "ul" || ct == "ol" || ct == "li" {
+                        if ct == "ul" || ct == "ol" { lvl += 1 }
+                        cur_parent = child
+                    } else { break }
+                } else { break }
+            }
+            // looseDetab level
+            let drop_n = (lvl * 4).to_u64()
+            let lines = block.split("\n")
+            let dl: Vec<str> = []
+            for line in lines {
+                if drop_n > 0 && line.starts_with(" ".repeat(drop_n)) {
+                    dl.push(line[drop_n..line.len()].clone())
+                } else { dl.push(line.clone()) }
+            }
+            let detabbed = std.text.join(dl, "\n")
+            t19_md_state_set(mut doc, "detabbed")
+            if doc.nodes[parent].tag == "li" {
+                let last = t19_md_last_child(doc, parent)
+                if last is .Some(ch) && (doc.nodes[ch].tag == "ul" || doc.nodes[ch].tag == "ol") {
+                    t19_md_parse_blocks(mut doc, ch, [detabbed.clone()])
+                } else {
+                    t19_md_parse_blocks(mut doc, parent, [detabbed.clone()])
+                }
+            } else {
+                let sib = cur_parent
+                if doc.nodes[sib].tag == "li" {
+                    t19_md_parse_blocks(mut doc, sib, [detabbed.clone()])
+                } else if doc.nodes[sib].children.len() > 0 && {
+                    let lc = doc.nodes[sib].children[doc.nodes[sib].children.len() - 1]
+                    doc.nodes[lc].tag == "li"
+                } {
+                    let lc = doc.nodes[sib].children[doc.nodes[sib].children.len() - 1]
+                    if doc.nodes[lc].text.len() > 0 {
+                        let p = t19_md_node_new(mut doc, "p")
+                        doc.nodes[p].text = doc.nodes[lc].text.clone()
+                        doc.nodes[lc].text = ""
+                        t19_md_insert_child(mut doc, lc, 0, p)
+                    }
+                    t19_md_parse_chunk(mut doc, lc, detabbed)
+                } else {
+                    let li = t19_md_add_child(mut doc, sib, "li")
+                    t19_md_parse_blocks(mut doc, li, [detabbed.clone()])
+                }
+            }
+            t19_md_state_reset(mut doc)
+            blocks = mut_rest
+            continue
+        }
+        // Code block (80)
+        if block.starts_with("    ") {
+            let rest = t19_md_drop_first(blocks)
+            let mut_rest = rest
+            let sib = t19_md_last_child(doc, parent)
+            let detab_block = ""
+            let detab_rest = ""
+            // detab(block) default 4
+            let lines = block.split("\n")
+            let kept: Vec<str> = []
+            let left: Vec<str> = []
+            let stopped = false
+            let idx: u64 = 0
+            while idx < lines.len() {
+                let line = lines[idx].clone()
+                if stopped { left.push(line.clone()) }
+                else if line.starts_with("    ") { kept.push(line[4..line.len()].clone()) }
+                else if t19_md_strip(line.clone()).len() == 0 { kept.push("".clone()) }
+                else { stopped = true; left.push(line.clone()) }
+                idx += 1
+            }
+            detab_block = std.text.join(kept, "\n")
+            detab_rest = std.text.join(left, "\n")
+            let append = false
+            let code_id: u64 = 0
+            if sib is .Some(s) && doc.nodes[s].tag == "pre" && doc.nodes[s].children.len() > 0 && doc.nodes[doc.nodes[s].children[0]].tag == "code" {
+                code_id = doc.nodes[s].children[0]
+                append = true
+            }
+            if append {
+                let escaped = t19_md_code_escape(t19_md_rstrip(detab_block.clone()))
+                doc.nodes[code_id].text = t19_md_cat3(t19_md_cat(doc.nodes[code_id].text.clone(), "\n".clone()), escaped.clone(), "\n".clone())
+                doc.nodes[code_id].text_atomic = true
+            } else {
+                let pre = t19_md_add_child(mut doc, parent, "pre")
+                code_id = t19_md_add_child(mut doc, pre, "code")
+                let escaped = t19_md_code_escape(t19_md_rstrip(detab_block.clone()))
+                doc.nodes[code_id].text = t19_md_cat(escaped.clone(), "\n".clone())
+                doc.nodes[code_id].text_atomic = true
+            }
+            if detab_rest.len() > 0 { mut_rest = t19_md_prepend(mut_rest, detab_rest) }
+            blocks = mut_rest
+            continue
+        }
+        // Table (75)
+        {
+            let tb = t19_md_table_test(block.clone())
+            if tb.ok {
+                blocks = t19_md_table_run(mut doc, parent, blocks, tb.border, tb.separator)
+                continue
+            }
+        }
+        // Hash header (70)
+        {
+            let hm = t19_md_hashheader_find(block.clone())
+            if hm.found {
+                let rest = t19_md_drop_first(blocks)
+                let mut_rest = rest
+                if hm.before.len() > 0 { t19_md_parse_blocks(mut doc, parent, [hm.before.clone()]) }
+                let h = t19_md_add_child(mut doc, parent, "h${hm.level}")
+                doc.nodes[h].text = hm.header.clone()
+                doc.nodes[h].text_atomic = false
+                if hm.after.len() > 0 {
+                    let after = hm.after.clone()
+                    if t19_md_state_is(doc, "looselist") { after = t19_md_loose_detab(after, 1) }
+                    mut_rest = t19_md_prepend(mut_rest, after)
+                }
+                blocks = mut_rest
+                continue
+            }
+        }
+        // Setext header (60)
+        if block.contains("\n") {
+            let nl = block.find("\n") ?? block.len()
+            let line1 = block[0..nl].clone()
+            let rest_after = block[nl + 1..block.len()].clone()
+            let nl2 = rest_after.find("\n") ?? rest_after.len()
+            let line2 = rest_after[0..nl2].clone()
+            let t2 = t19_md_rstrip(line2.clone())
+            let is_sep = t2.len() > 0
+            if is_sep {
+                let c0 = t2.byte(0)
+                if c0 != 61 && c0 != 45 { is_sep = false }
+                for i in 0..t2.len() { let c = t2.byte(i); if c != 61 && c != 45 { is_sep = false } }
+            }
+            if is_sep {
+                let rest = t19_md_drop_first(blocks)
+                let level: i64 = if t2.byte(0) == 61 { 1 } else { 2 }
+                let h = t19_md_add_child(mut doc, parent, "h${level}")
+                doc.nodes[h].text = t19_md_strip(line1.clone())
+                let tail_start = nl + 1 + nl2 + 1
+                let mut_rest = rest
+                if tail_start < block.len() {
+                    let after = block[tail_start..block.len()].clone()
+                    // lines[2:] joins; if block ended after line2 no tail. Preserve remaining including split behavior
+                    if nl2 < rest_after.len() || tail_start < block.len() {
+                        let after2 = if nl2 < rest_after.len() { rest_after[nl2 + 1..rest_after.len()].clone() } else { "".clone() }
+                        if after2.len() > 0 { mut_rest = t19_md_prepend(mut_rest, after2) }
+                    }
+                }
+                blocks = mut_rest
+                continue
+            }
+        }
+        // HR (50)
+        {
+            let hr = t19_md_hr_find(block.clone())
+            if hr.found {
+                let mut_rest = t19_md_drop_first(blocks)
+                let pre = t19_md_rstrip_nl(block[0..hr.start].clone())
+                if pre.len() > 0 { t19_md_parse_blocks(mut doc, parent, [pre]) }
+                let _ = t19_md_add_child(mut doc, parent, "hr")
+                let post = t19_md_lstrip_nl(block[hr.end..block.len()].clone())
+                if post.len() > 0 { mut_rest = t19_md_prepend(mut_rest, post) }
+                blocks = mut_rest
+                continue
+            }
+        }
+        // OList (40), UList (30)
+        if t19_md_olist_test(block.clone()) || t19_md_ulist_test(block.clone()) {
+            let is_ol = t19_md_olist_test(block.clone())
+            blocks = t19_md_list_run(mut doc, parent, blocks, is_ol)
+            continue
+        }
+        // Block quote (20)
+        if t19_md_quote_find(block.clone()) is .Some(qm) {
+            let mut_rest = t19_md_drop_first(blocks)
+            let before = block[0..qm.start].clone()
+            t19_md_parse_blocks(mut doc, parent, [before])
+            // block from m.start (includes \n if match was after newline)
+            let from_q = block[qm.start..block.len()].clone()
+            let qlines = from_q.split("\n")
+            let cleaned: Vec<str> = []
+            for line in qlines { cleaned.push(t19_md_quote_clean(line.clone())) }
+            let qblock = std.text.join(cleaned, "\n")
+            let quote: u64 = 0
+            let have_quote = false
+            if t19_md_last_child(doc, parent) is .Some(s) {
+                if doc.nodes[s].tag == "blockquote" { quote = s; have_quote = true }
+            }
+            if !have_quote { quote = t19_md_add_child(mut doc, parent, "blockquote") }
+            t19_md_state_set(mut doc, "blockquote")
+            t19_md_parse_chunk(mut doc, quote, qblock)
+            t19_md_state_reset(mut doc)
+            blocks = mut_rest
+            continue
+        }
+        // Reference (15)
+        {
+            let rem = t19_md_drop_first(blocks)
+            let rm = t19_md_reference_find(block.clone())
+            if rm.found {
+                let id = t19_md_py_lower(t19_md_strip(rm.label.clone()))
+                let lk = rm.link.clone()
+                let ls: u64 = 0
+                while ls < lk.len() && lk.byte(ls) == 60 { ls += 1 }
+                let le: u64 = lk.len()
+                while le > ls && lk.byte(le - 1) == 62 { le -= 1 }
+                let link = lk[ls..le].clone()
+                let has_title = rm.has_title
+                let title = rm.title.clone()
+                doc.refs.insert(id, T19MdRef { href: link, title, has_title })
+                let after = block[rm.end..block.len()].clone()
+                let before = block[0..rm.start].clone()
+                if t19_md_strip(before.clone()).len() > 0 {
+                    rem = t19_md_prepend(rem, t19_md_rstrip_nl(before))
+                }
+                if t19_md_strip(after.clone()).len() > 0 {
+                    rem = t19_md_prepend(rem, t19_md_lstrip_nl(after))
+                }
+                blocks = rem
+                continue
+            } else {
+                blocks = t19_md_prepend(rem, block.clone())
+            }
+        }
+        // Paragraph (10)
+        {
+            let rest = t19_md_drop_first(blocks)
+            if t19_md_strip(block.clone()).len() > 0 {
+                if t19_md_state_is(doc, "list") {
+                    if t19_md_last_child(doc, parent) is .Some(sib) {
+                        if doc.nodes[sib].tail.len() > 0 { doc.nodes[sib].tail = t19_md_cat3(doc.nodes[sib].tail.clone(), "\n".clone(), block.clone()) }
+                        else { doc.nodes[sib].tail = t19_md_cat("\n".clone(), block.clone()) }
+                    } else {
+                        if doc.nodes[parent].text.len() > 0 { doc.nodes[parent].text = t19_md_cat3(doc.nodes[parent].text.clone(), "\n".clone(), block.clone()) }
+                        else { doc.nodes[parent].text = t19_md_lstrip(block.clone()) }
+                    }
+                } else {
+                    let p = t19_md_add_child(mut doc, parent, "p")
+                    doc.nodes[p].text = t19_md_lstrip(block.clone())
+                }
+            }
+            blocks = rest
+            continue
+        }
+    }
+}
+
+pub fn t19_md_loose_detab(text: str, level: i64) -> str {
+    let drop_n = (level * 4).to_u64()
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    for line in lines {
+        if drop_n > 0 && line.starts_with(" ".repeat(drop_n)) { out.push(line[drop_n..line.len()].clone()) }
+        else { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+fn t19_md_lstrip_nl(s_in: str) -> str {
+    let s = s_in.clone()
+    let mut_i: u64 = 0
+    while mut_i < s.len() && s.byte(mut_i) == 10 { mut_i += 1 }
+    s[mut_i..s.len()].clone()
+}
+
+fn t19_md_rstrip_nl(s_in: str) -> str {
+    let s = s_in.clone()
+    let mut_b = s.len()
+    while mut_b > 0 && s.byte(mut_b - 1) == 10 { mut_b -= 1 }
+    s[0..mut_b].clone()
+}
+
+pub struct T19MdTableTest {
+    pub ok: bool,
+    pub border: i64,
+    pub separator: Vec<str>,
+}
+
+fn t19_md_ends_unescaped_pipe(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(n - 1) != 124 { return false }
+    let mut_i = n - 1
+    let mut_bs: u64 = 0
+    while mut_i > 0 && s.byte(mut_i - 1) == 92 { mut_i -= 1; mut_bs += 1 }
+    mut_bs % 2 == 0
+}
+
+fn t19_md_strip_trailing_pipe(s: str) -> str {
+    if !t19_md_ends_unescaped_pipe(s.clone()) { return s.clone() }
+    let n = s.len()
+    let mut_i = n - 1
+    let mut_bs: u64 = 0
+    while mut_i > 0 && s.byte(mut_i - 1) == 92 { mut_i -= 1; mut_bs += 1 }
+    // remove even number of backslash pairs and the pipe
+    let cut = mut_i - mut_bs
+    s[0..cut].clone()
+}
+
+fn t19_md_table_split_row(s: str, border: i64) -> Vec<str> {
+    let mut_row = s.clone()
+    if border != 0 {
+        if mut_row.starts_with("|") { mut_row = mut_row[1..mut_row.len()].clone() }
+        mut_row = t19_md_strip_trailing_pipe(mut_row)
+    }
+    t19_md_table_split(mut_row)
+}
+
+fn t19_md_table_split(row: str) -> Vec<str> {
+    let n = row.len()
+    let tics: Vec<i64> = []
+    let tic_starts: Vec<u64> = []
+    let tic_ends: Vec<u64> = []
+    let tic_esc: Vec<i64> = []
+    let pipes: Vec<u64> = []
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let b = row.byte(mut_i)
+        if b == 92 { // backslash sequences
+            if mut_i + 1 < n && row.byte(mut_i + 1) == 92 {
+                mut_i += 2
+                continue
+            }
+            if mut_i + 1 < n && row.byte(mut_i + 1) == 96 {
+                let st = mut_i
+                let mut_j = mut_i + 1
+                while mut_j < n && row.byte(mut_j) == 96 { mut_j += 1 }
+                let k = mut_j - (mut_i + 1)
+                tics.push(k.to_i64())
+                tic_starts.push(st)
+                tic_ends.push(mut_j - 1)
+                tic_esc.push(1)
+                mut_i = mut_j
+                continue
+            }
+            if mut_i + 1 < n && row.byte(mut_i + 1) == 124 {
+                mut_i += 2
+                continue
+            }
+            mut_i += 1
+            continue
+        }
+        if b == 96 {
+            let st = mut_i
+            let mut_j = mut_i
+            while mut_j < n && row.byte(mut_j) == 96 { mut_j += 1 }
+            tics.push((mut_j - st).to_i64())
+            tic_starts.push(st)
+            tic_ends.push(mut_j - 1)
+            tic_esc.push(0)
+            mut_i = mut_j
+            continue
+        }
+        if b == 124 { pipes.push(mut_i) }
+        mut_i += 1
+    }
+    // pair tics
+    let region_starts: Vec<u64> = []
+    let region_ends: Vec<u64> = []
+    let mut_pos: u64 = 0
+    while mut_pos < tics.len() {
+        let tic_size = tics[mut_pos] - tic_esc[mut_pos]
+        if tic_size == 0 { mut_pos += 1; continue }
+        let mut_found: i64 = -1
+        let mut_j = mut_pos + 1
+        while mut_j < tics.len() {
+            if tics[mut_j] == tic_size { mut_found = mut_j.to_i64(); break }
+            mut_j += 1
+        }
+        if mut_found >= 0 {
+            region_starts.push(tic_starts[mut_pos])
+            region_ends.push(tic_ends[mut_found.to_u64()])
+            mut_pos = mut_found.to_u64() + 1
+        } else { mut_pos += 1 }
+    }
+    let good_pipes: Vec<u64> = []
+    for pipe in pipes {
+        let mut_throw = false
+        for r in 0..region_starts.len() {
+            if pipe < region_starts[r] { break }
+            if region_starts[r] <= pipe && pipe <= region_ends[r] { mut_throw = true; break }
+        }
+        if !mut_throw { good_pipes.push(pipe) }
+    }
+    let out: Vec<str> = []
+    let mut_prev: u64 = 0
+    for pipe in good_pipes {
+        out.push(row[mut_prev..pipe].clone())
+        mut_prev = pipe + 1
+    }
+    out.push(row[mut_prev..n].clone())
+    out
+}
+
+pub fn t19_md_table_test(block: str) -> T19MdTableTest {
+    let mut_is_table = false
+    let mut_border: i64 = 0
+    let separator: Vec<str> = []
+    let lines = block.split("\n")
+    let rows: Vec<str> = []
+    for line in lines { rows.push(t19_md_strip_chars(line.clone(), 32)) }
+    if rows.len() > 1 {
+        let header0 = rows[0].clone()
+        if header0.starts_with("|") { mut_border = mut_border | 1 }
+        if t19_md_ends_unescaped_pipe(header0.clone()) { mut_border = mut_border | 2 }
+        let row = t19_md_table_split_row(header0.clone(), mut_border)
+        let row0_len = row.len()
+        mut_is_table = row0_len > 1
+        if !mut_is_table && row0_len == 1 && mut_border != 0 {
+            let idx: u64 = 1
+            while idx < rows.len() {
+                let r = rows[idx].clone()
+                let yes = r.starts_with("|") || t19_md_ends_unescaped_pipe(r.clone())
+                if !yes { mut_is_table = false; break }
+                mut_is_table = true
+                idx += 1
+            }
+            if rows.len() <= 1 { mut_is_table = false }
+        }
+        if mut_is_table {
+            let row2 = t19_md_table_split_row(rows[1].clone(), mut_border)
+            let ok = row2.len() == row0_len
+            if ok {
+                let joined = ""
+                for c in row2 { joined.push(c.clone()) }
+                for i in 0..joined.len() {
+                    let ch = joined.byte(i)
+                    if ch != 45 && ch != 58 && ch != 32 { ok = false }
+                }
+            }
+            if ok { return T19MdTableTest { ok: true, border: mut_border, separator: row2 } }
+            mut_is_table = false
+        }
+    }
+    T19MdTableTest { ok: mut_is_table, border: mut_border, separator }
+}
+
+fn t19_md_table_build_row(mut doc: T19MdDoc, parent: u64, row: str, align: Vec<str>, border: i64) {
+    let tr = t19_md_add_child(mut doc, parent, "tr")
+    let tag: str = if doc.nodes[parent].tag == "thead" { "th".clone() } else { "td".clone() }
+    let cells = t19_md_table_split_row(row, border)
+    for i in 0..align.len() {
+        let c = t19_md_add_child(mut doc, tr, tag.clone())
+        if i < cells.len() { doc.nodes[c].text = t19_md_strip_chars(cells[i].clone(), 32) }
+        else { doc.nodes[c].text = "" }
+        if align[i].len() > 0 { t19_md_attr_set(mut doc, c, "align", align[i].clone()) }
+    }
+}
+
+fn t19_md_table_run(mut doc: T19MdDoc, parent: u64, blocks: Vec<str>, border: i64, separator: Vec<str>) -> Vec<str> {
+    let block = blocks[0].clone()
+    let rest = t19_md_drop_first(blocks)
+    let lines = block.split("\n")
+    let header = t19_md_strip_chars(lines[0].clone(), 32)
+    let rows: Vec<str> = if lines.len() < 3 { [] } else { t19_md_vstr_slice(lines.clone(), 2, lines.len()) }
+    let align: Vec<str> = []
+    for c_in in separator {
+        let c = t19_md_strip_chars(c_in.clone(), 32)
+        let l = c.starts_with(":")
+        let r = c.ends_with(":")
+        if l && r { align.push("center".clone()) }
+        else if l { align.push("left".clone()) }
+        else if r { align.push("right".clone()) }
+        else { align.push("".clone()) }
+    }
+    let table = t19_md_add_child(mut doc, parent, "table")
+    let thead = t19_md_add_child(mut doc, table, "thead")
+    t19_md_table_build_row(mut doc, thead, header, align.clone(), border)
+    let tbody = t19_md_add_child(mut doc, table, "tbody")
+    if rows.len() == 0 {
+        let tr = t19_md_add_child(mut doc, tbody, "tr")
+        for _ in 0..align.len() { let _ = t19_md_add_child(mut doc, tr, "td") }
+    } else {
+        for row in rows {
+            t19_md_table_build_row(mut doc, tbody, t19_md_strip_chars(row.clone(), 32), align.clone(), border)
+        }
+    }
+    rest
+}
+
+pub struct T19MdHashHeader { pub found: bool, pub start: u64, pub end: u64, pub before: str, pub after: str, pub level: i64, pub header: str }
+
+pub fn t19_md_hashheader_find(block: str) -> T19MdHashHeader {
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        // check line starts with 1..6 '#'
+        let run: u64 = 0
+        while line_start + run < n && block.byte(line_start + run) == 35 { run += 1 }
+        if run >= 1 {
+            let level: i64 = if run > 6 { 6 } else { run.to_i64() }
+            let pos = line_start + level.to_u64()
+            let line_end = block.find_from("\n", pos) ?? n
+            // validate escape tokens and find trailing unescaped # run boundary
+            let ok = true
+            let i = pos
+            while i < line_end {
+                if block.byte(i) == 92 {
+                    if i + 1 >= line_end { ok = false; break }
+                    let step = 1 + t19_md_clen(block.clone(), i + 1)
+                    if i + step > line_end { ok = false; break }
+                    i += step
+                } else {
+                    i += t19_md_clen(block.clone(), i)
+                }
+            }
+            if ok {
+                // trailing # run start
+                let rstart = line_end
+                while rstart > pos && block.byte(rstart - 1) == 35 { rstart -= 1 }
+                let hstart = rstart
+                if rstart < line_end {
+                    let mut_bs: u64 = 0
+                    let mut_b = rstart
+                    while mut_b > pos && block.byte(mut_b - 1) == 92 { mut_bs += 1; mut_b -= 1 }
+                    if mut_bs % 2 == 1 { hstart = rstart + 1 }
+                }
+                let header_end = hstart
+                // escape validation of header prefix pos..header_end
+                let header = block[pos..header_end].clone()
+                let match_start: u64 = if line_start == 0 { 0 } else { line_start - 1 }
+                let match_end: u64 = if line_end < n { line_end + 1 } else { line_end }
+                let before = block[0..match_start].clone()
+                let after = if match_end <= n { block[match_end..n].clone() } else { "".clone() }
+                return T19MdHashHeader { found: true, start: match_start, end: match_end, before, after, level, header: t19_md_strip(header) }
+            }
+        }
+        if line_start >= n { break }
+        let next_nl = block.find_from("\n", line_start) ?? n
+        if next_nl >= n { break }
+        line_start = next_nl + 1
+    }
+    T19MdHashHeader { found: false, start: 0, end: 0, before: "", after: "", level: 0, header: "" }
+}
+
+pub struct T19MdHrFind { pub found: bool, pub start: u64, pub end: u64 }
+
+pub fn t19_md_hr_find(block: str) -> T19MdHrFind {
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end = block.find_from("\n", line_start) ?? n
+        let line = block[line_start..line_end].clone()
+        let i: u64 = 0
+        while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+        if i < line.len() {
+            let marker = line.byte(i)
+            if marker == 45 || marker == 95 || marker == 42 {
+                let count: u64 = 0
+                let spaces: u64 = 0
+                let ok = true
+                let j = i
+                while j < line.len() {
+                    let b = line.byte(j)
+                    if b == marker { count += 1; spaces = 0 }
+                    else if b == 32 {
+                        spaces += 1
+                        // internal spaces >2 fail only if another marker follows
+                        if spaces > 2 {
+                            // check if any marker later
+                            let k = j + 1
+                            while k < line.len() && line.byte(k) == 32 { k += 1 }
+                            if k < line.len() { ok = false; break }
+                            // trailing spaces fine
+                            j = line.len()
+                            break
+                        }
+                    } else { ok = false; break }
+                    j += 1
+                }
+                if ok && count >= 3 {
+                    return T19MdHrFind { found: true, start: line_start, end: line_end }
+                }
+            }
+        }
+        if line_start >= n { break }
+        let next_nl = block.find_from("\n", line_start) ?? n
+        if next_nl >= n { break }
+        line_start = next_nl + 1
+    }
+    T19MdHrFind { found: false, start: 0, end: 0 }
+}
+
+fn t19_md_digit_at(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    return b >= 48 && b <= 57
+}
+
+fn t19_md_olist_test(block: str) -> bool {
+    let i: u64 = 0
+    while i < block.len() && i < 3 && block.byte(i) == 32 { i += 1 }
+    let st = i
+    while i < block.len() && t19_md_digit_at(block.clone(), i) { i += 1 }
+    if i == st { return false }
+    if i >= block.len() || block.byte(i) != 46 { return false }
+    i += 1
+    let sp: u64 = 0
+    while i < block.len() && block.byte(i) == 32 { i += 1; sp += 1 }
+    sp >= 1
+}
+
+fn t19_md_ulist_test(block: str) -> bool {
+    let i: u64 = 0
+    while i < block.len() && i < 3 && block.byte(i) == 32 { i += 1 }
+    if i >= block.len() { return false }
+    let b = block.byte(i)
+    if b != 42 && b != 43 && b != 45 { return false }
+    i += 1
+    let sp: u64 = 0
+    while i < block.len() && block.byte(i) == 32 { i += 1; sp += 1 }
+    sp >= 1
+}
+
+fn t19_md_list_child_match(line: str) -> Option<(str, str)> {
+    // ^[ ]{0,3}((\d+\.)|[*+-])[ ]+(.*)
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+    if i >= line.len() { return .None }
+    let start_marker = i
+    let b = line.byte(i)
+    if b >= 48 && b <= 57 {
+        while i < line.len() && t19_md_digit_at(line.clone(), i) { i += 1 }
+        if i >= line.len() || line.byte(i) != 46 { return .None }
+        i += 1
+    } else if b == 42 || b == 43 || b == 45 {
+        i += 1
+    } else { return .None }
+    let sp: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp += 1 }
+    if sp == 0 { return .None }
+    .Some((line[start_marker..i].clone(), line[i..line.len()].clone()))
+}
+
+fn t19_md_list_indent_match(line: str) -> bool {
+    let i = 0u64
+    let sp: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp += 1 }
+    if sp < 4 || sp > 7 { return false }
+    if i >= line.len() { return false }
+    let b = line.byte(i)
+    if b >= 48 && b <= 57 {
+        while i < line.len() && t19_md_digit_at(line.clone(), i) { i += 1 }
+        if i >= line.len() || line.byte(i) != 46 { return false }
+        i += 1
+    } else if b == 42 || b == 43 || b == 45 { i += 1 }
+    else { return false }
+    let sp2: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp2 += 1 }
+    sp2 >= 1
+}
+
+fn t19_md_list_items(block: str) -> Vec<str> {
+    let lines = block.split("\n")
+    let items: Vec<str> = []
+    for line in lines {
+        let m = t19_md_list_child_match(line.clone())
+        if m is .Some(mm) {
+            items.push(mm.1.clone())
+        } else if t19_md_list_indent_match(line.clone()) {
+            let last = items.len() - 1
+            if items[last].starts_with("    ") { items[last] = t19_md_cat3(items[last].clone(), "\n".clone(), line.clone()) }
+            else { items.push(line.clone()) }
+        } else {
+            let last = items.len() - 1
+            items[last] = t19_md_cat3(items[last].clone(), "\n".clone(), line.clone())
+        }
+    }
+    items
+}
+
+fn t19_md_list_run(mut doc: T19MdDoc, parent: u64, blocks: Vec<str>, is_ol: bool) -> Vec<str> {
+    let block = blocks[0].clone()
+    let rest = t19_md_drop_first(blocks)
+    let items = t19_md_list_items(block)
+    let tag: str = if is_ol { "ol".clone() } else { "ul".clone() }
+    let sib = t19_md_last_child(doc, parent)
+    let lst: u64 = 0
+    let items2 = items.clone()
+    if sib is .Some(s) && (doc.nodes[s].tag == "ol" || doc.nodes[s].tag == "ul") {
+        lst = s
+        let last = doc.nodes[lst].children[doc.nodes[lst].children.len() - 1]
+        if doc.nodes[last].text.len() > 0 {
+            let p = t19_md_node_new(mut doc, "p")
+            doc.nodes[p].text = doc.nodes[last].text.clone()
+            doc.nodes[last].text = ""
+            t19_md_insert_child(mut doc, last, 0, p)
+        }
+        if t19_md_last_child(doc, last) is .Some(lch) {
+            if doc.nodes[lch].tail.len() > 0 {
+                let p = t19_md_add_child(mut doc, last, "p")
+                doc.nodes[p].text = t19_md_lstrip(doc.nodes[lch].tail.clone())
+                doc.nodes[lch].tail = ""
+            }
+        }
+        let li = t19_md_add_child(mut doc, lst, "li")
+        t19_md_state_set(mut doc, "looselist")
+        let firstitem = items2[0].clone()
+        items2 = t19_md_vstr_slice(items2.clone(), 1, items2.len())
+        t19_md_parse_blocks(mut doc, li, [firstitem])
+        t19_md_state_reset(mut doc)
+    } else if doc.nodes[parent].tag == "ol" || doc.nodes[parent].tag == "ul" {
+        lst = parent
+    } else {
+        lst = t19_md_add_child(mut doc, parent, tag)
+    }
+    t19_md_state_set(mut doc, "list")
+    for item in items2 {
+        if item.starts_with("    ") {
+            let last = doc.nodes[lst].children[doc.nodes[lst].children.len() - 1]
+            t19_md_parse_blocks(mut doc, last, [item.clone()])
+        } else {
+            let li = t19_md_add_child(mut doc, lst, "li")
+            t19_md_parse_blocks(mut doc, li, [item.clone()])
+        }
+    }
+    t19_md_state_reset(mut doc)
+    rest
+}
+
+pub struct T19MdQuoteMatch { pub found: bool, pub start: u64 }
+
+fn t19_md_quote_match_line(line: str) -> Option<u64> {
+    // (^|\n)[ ]{0,3}>[ ]?(.*) without newline in line; returns end position of '>' plus optional space? We need group2 start
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+    if i < line.len() && line.byte(i) == 62 {
+        i += 1
+        if i < line.len() && line.byte(i) == 32 { i += 1 }
+        .Some(i)
+    } else { .None }
+}
+
+pub fn t19_md_quote_find(block: str) -> Option<T19MdQuoteMatch> {
+    // search (^|\n)[ ]{0,3}>...
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end = block.find_from("\n", line_start) ?? n
+        let line = block[line_start..line_end].clone()
+        if t19_md_quote_match_line(line.clone()) is .Some(_) {
+            // match start includes preceding newline if not line 0
+            let mstart = if line_start == 0 { 0 } else { line_start - 1 }
+            return .Some(T19MdQuoteMatch { found: true, start: mstart })
+        }
+        if line_start >= n { break }
+        let nl = block.find_from("\n", line_start) ?? n
+        if nl >= n { break }
+        line_start = nl + 1
+    }
+    .None
+}
+
+fn t19_md_quote_clean(line: str) -> str {
+    if t19_md_strip(line.clone()) == ">" { return "".clone() }
+    if t19_md_quote_match_line(line.clone()) is .Some(pos) { return line[pos..line.len()].clone() }
+    line.clone()
+}
+
+pub struct T19MdRefMatch { pub found: bool, pub start: u64, pub end: u64, pub label: str, pub link: str, pub title: str, pub has_title: bool }
+
+fn t19_md_ref_try_title(block: str, pos_in: u64) -> Option<(bool, str)> {
+    let n = block.len()
+    let p = pos_in
+    if p < n && (block.byte(p) == 34 || block.byte(p) == 39) {
+        let q = block.byte(p)
+        let le = block.find_from("\n", p) ?? n
+        let e = le
+        let found = -1i64
+        while e > p + 1 {
+            e -= 1
+            if block.byte(e) == q {
+                let ok = true
+                let u = e + 1
+                while u < le {
+                    if block.byte(u) != 32 { ok = false; break }
+                    u += 1
+                }
+                if ok { found = e.to_i64(); break }
+            }
+        }
+        if found >= 0 {
+            let fe = found.to_u64()
+            return .Some((true, block[p + 1..fe].clone()))
+        }
+        return .None
+    }
+    if p < n && block.byte(p) == 40 {
+        let le = block.find_from("\n", p) ?? n
+        let e = le
+        let found = -1i64
+        while e > p + 1 {
+            e -= 1
+            if block.byte(e) == 41 {
+                let ok = true
+                let u = e + 1
+                while u < le {
+                    if block.byte(u) != 32 { ok = false; break }
+                    u += 1
+                }
+                if ok { found = e.to_i64(); break }
+            }
+        }
+        if found >= 0 {
+            let fe = found.to_u64()
+            return .Some((true, block[p + 1..fe].clone()))
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn t19_md_reference_find(block: str) -> T19MdRefMatch {
+    let n = block.len()
+    let try_line: u64 = 0
+    while try_line <= n {
+        let i = try_line
+        let sp = 0u64
+        while i < n && sp < 3 && block.byte(i) == 32 { i += 1; sp += 1 }
+        if i < n && block.byte(i) == 91 {
+            let lstart = i + 1
+            let j = lstart
+            let ok_label = true
+            while j < n && block.byte(j) != 93 {
+                if block.byte(j) == 91 { ok_label = false; break }
+                j += 1
+            }
+            if ok_label && j < n && block.byte(j) == 93 && j + 1 < n && block.byte(j + 1) == 58 {
+                let label = block[lstart..j].clone()
+                let k = j + 2
+                while k < n && block.byte(k) == 32 { k += 1 }
+                if k < n && block.byte(k) == 10 {
+                    k += 1
+                    while k < n && block.byte(k) == 32 { k += 1 }
+                }
+                let link_start = k
+                let link_max = k
+                while link_max < n {
+                    let cp = t19_md_cp(block.clone(), link_max)
+                    if t19_md_is_py_ws(cp) { break }
+                    link_max = t19_md_next(block.clone(), link_max)
+                }
+                if link_max > link_start {
+                    let link_end = link_max
+                    while link_end > link_start {
+                        let link = block[link_start..link_end].clone()
+                        let p = link_end
+                        while p < n && block.byte(p) == 32 { p += 1 }
+                        // try title on same line
+                        if t19_md_ref_try_title(block.clone(), p) is .Some(tr) {
+                            let le = block.find_from("\n", p) ?? n
+                            return T19MdRefMatch { found: true, start: try_line, end: le, label, link, title: tr.1, has_title: true }
+                        }
+                        // try newline then spaces then title
+                        if p < n && block.byte(p) == 10 {
+                            let q = p + 1
+                            while q < n && block.byte(q) == 32 { q += 1 }
+                            if t19_md_ref_try_title(block.clone(), q) is .Some(tr2) {
+                                let le2 = block.find_from("\n", q) ?? n
+                                return T19MdRefMatch { found: true, start: try_line, end: le2, label, link, title: tr2.1, has_title: true }
+                            }
+                        }
+                        // no title: only spaces then newline/end after link (and no optional newline consumed if next line nonblank)
+                        let u = link_end
+                        while u < n && block.byte(u) == 32 { u += 1 }
+                        if u >= n || block.byte(u) == 10 {
+                            return T19MdRefMatch { found: true, start: try_line, end: u, label, link, title: "", has_title: false }
+                        }
+                        link_end = t19_md_prev(block.clone(), link_end)
+                    }
+                }
+            }
+        }
+        if try_line >= n { break }
+        let nl = block.find_from("\n", try_line) ?? n
+        if nl >= n { break }
+        try_line = nl + 1
+    }
+    T19MdRefMatch { found: false, start: 0, end: 0, label: "", link: "", title: "", has_title: false }
+}

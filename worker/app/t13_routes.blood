@@ -1,0 +1,275 @@
+/// T13: API routes for iCalendar export and import (JSON and multipart).
+namespace vtodo
+
+struct T13FormPart {
+    pub name: str
+    pub filename: str
+    pub is_file: bool
+    pub text: str
+}
+
+fn t13_lower(s: str) -> str { vsuite.lower(s.clone()) }
+
+fn t13_ct_param(ct: str, key: str) -> str {
+    for part in ct.split(";") {
+        let p = part.trim()
+        let eq: u64 = p.find("=") ?? p.len()
+        if eq >= p.len() { continue }
+        let k = t13_lower(p[0..eq].trim().clone())
+        if k == key {
+            let v = p[eq + 1..p.len()].trim()
+            let start: u64 = if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 { 1 } else { 0 }
+            let end: u64 = if start == 1 { v.len() - 1 } else { v.len() }
+            return v[start..end].clone()
+        }
+    }
+    ""
+}
+
+fn t13_header_param_all(line: str) -> Vec<(str, str)> {
+    // line is full header value, e.g. form-data; name="file"; filename="a.ics"
+    let parts = t13_split_unquoted(line.clone(), 59)
+    let out: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let raw = parts[i].clone()
+        let eq: u64 = raw.find("=") ?? raw.len()
+        if eq >= raw.len() { continue }
+        let k = t13_lower(raw[0..eq].trim().clone())
+        let val = raw[eq + 1..raw.len()].trim()
+        let start: u64 = if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 { 1 } else { 0 }
+        let end: u64 = if start == 1 { val.len() - 1 } else { val.len() }
+        out.push((k, val[start..end].clone()))
+    }
+    out
+}
+
+fn t13_multipart_parts(body: str, boundary: str) -> Vec<T13FormPart> {
+    let out: Vec<T13FormPart> = []
+    let delim = "--${boundary}"
+    let mut_at: u64 = try { body.find(delim.clone())? } catch { _ => return out }
+    loop {
+        mut_at += delim.len()
+        let a_u = mut_at
+        if a_u >= body.len() || body[a_u..body.len()].starts_with("--") { break }
+        let head_start: u64 = body.find_from("\r\n", a_u) ?? body.len()
+        if head_start >= body.len() { break }
+        let head_end: u64 = body.find_from("\r\n\r\n", head_start) ?? body.len()
+        if head_end >= body.len() { break }
+        let next: u64 = body.find_from("\r\n${delim}", head_end + 4) ?? body.len()
+        if next >= body.len() { break }
+        let head = body[head_start + 2..head_end].clone()
+        let text = body[head_end + 4..next].clone()
+        let mut_name = ""
+        let mut_filename = ""
+        let mut_has_filename = false
+        for line in head.split("\r\n") {
+            let colon: u64 = line.find(":") ?? line.len()
+            if colon >= line.len() { continue }
+            let k = t13_lower(line[0..colon].trim().clone())
+            if k == "content-disposition" {
+                let params = t13_header_param_all(line[colon + 1..line.len()].clone())
+                for kv in params {
+                    if kv.0 == "name" { mut_name = kv.1.clone() }
+                    else if kv.0 == "filename" { mut_filename = kv.1.clone(); mut_has_filename = true }
+                }
+            }
+        }
+        if mut_name.len() > 0 {
+            out.push(T13FormPart { name: mut_name, filename: mut_filename, is_file: mut_has_filename, text: text })
+        }
+        mut_at = next + 2
+        if mut_at >= body.len() { break }
+    }
+    out
+}
+
+fn t13_urlencoded_parts(body: str) -> Vec<T13FormPart> {
+    let out: Vec<T13FormPart> = []
+    if body.len() == 0 { return out }
+    for pair in body.split("&") {
+        if pair.len() == 0 { continue }
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k = artery.url_decode(pair[0..eq].clone(), true)
+        let v = if eq < pair.len() { artery.url_decode(pair[eq + 1..pair.len()].clone(), true) } else { "" }
+        out.push(T13FormPart { name: k, filename: "".clone(), is_file: false, text: v })
+    }
+    out
+}
+
+fn t13_form_last_field(parts: Vec<T13FormPart>, name: str) -> Option<str> {
+    let mut_found: Option<str> = .None
+    for p in parts { if !p.is_file && p.name == name { mut_found = .Some(p.text.clone()) } }
+    mut_found
+}
+
+fn t13_form_file(parts: Vec<T13FormPart>, name: str) -> Option<T13FormPart> {
+    let mut_found: Option<T13FormPart> = .None
+    for p in parts { if p.is_file && p.name == name { mut_found = .Some(p.clone()) } }
+    mut_found
+}
+
+fn t13_bad_field(field: str, msg: str) -> artery.Response {
+    t10_api_json(400, t00_jobj([(field.clone(), t00_jarr([t00_jstr(msg.clone())]))]))
+}
+
+fn t13_bad_detail_arr(msg: str) -> artery.Response {
+    t10_api_json(400, t00_jobj([("detail", t00_jstr(msg))]))
+}
+
+fn t13_dry_run_value(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => value.text == "1",
+        .Str { value } => { let l = t13_lower(value.clone()); l == "1" || l == "true" },
+        _ => false,
+    }
+}
+
+fn t13_dry_run_str(s: str) -> bool {
+    let l = t13_lower(s.trim().clone())
+    l == "1" || l == "true"
+}
+
+pub fn t13_handle_export(req: artery.Request, auth: std.json.Value, ws_hdr: i64) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Intl } fails { artery.BindingError } {
+    let _ = req
+    let obj = Data.named("vTodo")
+    let args = t00_jobj([
+        ("viewer_id", t00_jnum(t00_i64_arg(auth.clone(), "id", 0))),
+        ("workspace_id", t00_jnum(ws_hdr)),
+    ])
+    let out = Data.t13_export_data(obj, args)?
+    let (ok, v) = t10_result_ok(out.clone())
+    if !ok { return .Some(t10_map_domain_error(v, "export")) }
+    let ws_name = t00_str_arg(v.clone(), "workspace_name", "")
+    let tasks_val = t00_at(v, "tasks")
+    let tasks: Vec<std.json.Value> = []
+    if tasks_val is .List { items } {
+        for i in 0..items.len() { tasks.push(items[i].clone()) }
+    }
+    let raw_tz = t00_str_arg(auth.clone(), "timezone", "")
+    let zone = if raw_tz.len() > 0 && t02_zone_valid(raw_tz.clone()) { raw_tz } else { "UTC".clone() }
+    let now_epoch = t04_now_i64(req)
+    let today = if now_epoch > 0 {
+        let wall = try { t02_epoch_to_wall(zone.clone(), now_epoch)? } catch { _ => return .Some(t10_api_detail(500, "Server error.")) }
+        if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01".clone() }
+    } else { "1970-01-01".clone() }
+    let body = t13_export_render(tasks, zone, today.clone())
+    let mut_slug = t13_slugify(ws_name)
+    if mut_slug.len() == 0 { mut_slug = "tasks".clone() }
+    let r = artery.Response.text(200, body)
+    r.headers.set("content-type", T13_CONTENT_TYPE)
+    r.headers.set("content-disposition", "attachment; filename=\"vtodo-${mut_slug}-${today}.ics\"")
+    .Some(r)
+}
+
+pub fn t13_handle_import(req: artery.Request, auth: std.json.Value, ws_hdr: i64) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Intl } fails { artery.BindingError } {
+    let obj = Data.named("vTodo")
+    let user_id = t00_i64_arg(auth.clone(), "id", 0)
+    let wr_args = t00_jobj([("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(ws_hdr))])
+    let wr_out = Data.t10_check_write(obj, wr_args)?
+    let (wok, wv) = t10_result_ok(wr_out)
+    if !wok { return .Some(t10_map_domain_error(wv, "import")) }
+    let active_ws = t00_i64_arg(wv, "workspace_id", 0)
+    let raw_tz = t00_str_arg(auth.clone(), "timezone", "")
+    let zone = if raw_tz.len() > 0 && t02_zone_valid(raw_tz.clone()) { raw_tz } else { "UTC".clone() }
+
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = t13_lower(ct_raw.clone())
+    let mut_text: str = ""
+    let mut_dry = false
+    let mut_have_text = false
+    if ct.starts_with("multipart/form-data") {
+        let boundary = t13_ct_param(ct_raw.clone(), "boundary".clone())
+        if boundary.len() == 0 { return .Some(t13_bad_field("file", "That file isn't UTF-8 text.")) }
+        // A multipart file's bytes must be valid UTF-8; check the whole body first.
+        let valid_utf8 = try { let _ = std.text.from_utf8(req.body.clone())?; true } catch { _ => false }
+        if !valid_utf8 { return .Some(t13_bad_field("file", "The file isn't UTF-8 text.")) }
+        let body = req.text()
+        let parts = t13_multipart_parts(body, boundary)
+        let file_opt = t13_form_file(parts.clone(), "file".clone())
+        match file_opt {
+            .Some(fpart) => {
+                let fsize: i64 = std.bytes.of_str(fpart.text.clone()).len().to_i64()
+                if fsize > T13_MAX_BYTES { return .Some(t13_bad_field("file", "That file is too big.")) }
+                let mut_ft = fpart.text.clone()
+                if mut_ft.starts_with("\u{feff}") { mut_ft = mut_ft[3..mut_ft.len()].clone() }
+                mut_text = mut_ft
+                mut_have_text = true
+            },
+            .None => {
+                match t13_form_last_field(parts.clone(), "ics".clone()) {
+                    .Some(s) => {
+                        if s.trim().len() > 0 { mut_text = s; mut_have_text = true }
+                    },
+                    .None => {},
+                }
+                if !mut_have_text { return .Some(t13_bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+            },
+        }
+        mut_dry = match t13_form_last_field(parts, "dry_run".clone()) { .Some(s) => t13_dry_run_str(s), .None => false }
+    } else if ct.starts_with("application/json") {
+        let body = req.text()
+        let .Some(doc) = t00_parse(body.clone()) else {
+            let msg = if body.trim() == "{" { "JSON parse error - Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".clone() }
+                else if body.trim().len() == 0 { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
+                else { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
+            return .Some(t10_api_json(400, t00_jobj([("detail", t00_jstr(msg))])))
+        }
+        if doc is .Object { .. } {
+            let ics_v = t00_at(doc.clone(), "ics")
+            match ics_v {
+                .Str { value } => {
+                    if value.trim().len() > 0 { mut_text = value; mut_have_text = true }
+                },
+                _ => {},
+            }
+            mut_dry = t13_dry_run_value(t00_at(doc, "dry_run"))
+        } else {
+            return .Some(t10_api_json(400, t00_jobj([("detail", t00_jstr("JSON parse error - Expecting a JSON object."))])))
+        }
+        if !mut_have_text { return .Some(t13_bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+    } else if ct.starts_with("application/x-www-form-urlencoded") {
+        let parts = t13_urlencoded_parts(req.text())
+        match t13_form_last_field(parts.clone(), "ics".clone()) {
+            .Some(s) => { if s.trim().len() > 0 { mut_text = s; mut_have_text = true } },
+            .None => {},
+        }
+        if !mut_have_text { return .Some(t13_bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+        mut_dry = match t13_form_last_field(parts, "dry_run".clone()) { .Some(s) => t13_dry_run_str(s), .None => false }
+    } else if ct.len() == 0 {
+        // No content type: treat like form (DRF accepts form data)
+        let parts = t13_urlencoded_parts(req.text())
+        match t13_form_last_field(parts.clone(), "ics".clone()) {
+            .Some(s) => { if s.trim().len() > 0 { mut_text = s; mut_have_text = true } },
+            .None => {},
+        }
+        if !mut_have_text { return .Some(t13_bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+        mut_dry = match t13_form_last_field(parts, "dry_run".clone()) { .Some(s) => t13_dry_run_str(s), .None => false }
+    } else {
+        let mt = ct.split(";")[0].trim().clone()
+        return .Some(t10_api_json(415, t00_jobj([("detail", t00_jstr("Unsupported media type \"${mt}\" in request."))])))
+    }
+
+    if std.bytes.of_str(mut_text.clone()).len().to_i64() > T13_MAX_BYTES {
+        return .Some(t13_bad_detail_arr("That file is too big. The limit is 2 MB."))
+    }
+    let parsed = try { t13_parse_ics(mut_text.clone(), zone)? } catch { _ => return .Some(t10_api_detail(500, "Server error.")) }
+    let .Some(pv) = t00_parse(parsed) else { return .Some(t10_api_detail(500, "Server error.")) }
+    if !(t00_value_bool(t00_at(pv.clone(), "ok")) ?? false) {
+        return .Some(t13_bad_detail_arr("That isn't an iCalendar (.ics) file."))
+    }
+    let items_json = t02_json_encode_value(t00_at(pv.clone(), "items"), false)
+    let warnings_json = t02_json_encode_value(t00_at(pv, "warnings"), false)
+    let source = t10_source_of(req.clone(), auth)
+    let args = t00_jobj(t10_with_receipt(req.clone(), [
+        ("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(active_ws)),
+        ("now", t00_jstr(t04_now_iso(req))), ("source", t00_jstr(source)),
+        ("dry_run", t00_jbool(mut_dry)), ("items_json", t00_jstr(items_json)),
+        ("warnings_json", t00_jstr(warnings_json)),
+    ]))
+    let out = Data.t13_import(obj, args)?
+    let .Some(ov) = t00_parse(out.clone()) else { return .Some(t10_api_detail(400, "Validation failed.")) }
+    let err = t00_str_arg(ov.clone(), "error", "")
+    if err.len() > 0 { return .Some(t10_map_domain_error(ov, "import")) }
+    .Some(t10_api_json(200, out))
+}

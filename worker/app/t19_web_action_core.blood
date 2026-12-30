@@ -1,0 +1,139 @@
+/// Shared helpers for web actions: params merging, Python-style JSON headers, path helpers.
+namespace vtodo
+
+/// Python json.dumps(value) with default separators (", ", ": ") and ensure_ascii=True.
+pub fn t19_py_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => t02_json_quote(value, true),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(t19_py_json(items[i].clone())) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                parts.push("${t02_json_quote(keys[i].clone(), true)}: ${t19_py_json(values[i].clone())}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+pub fn t19_py_json_get_str(v: std.json.Value, key: str) -> str {
+    match t00_val_at(v, key) {
+        .Some(.Str { value }) => value,
+        .Some(.Number { value }) => value.text,
+        .Some(.Bool { value }) => if value { "true".clone() } else { "false".clone() },
+        .None => "null".clone(),
+        _ => "null".clone(),
+    }
+}
+
+pub fn t19_action_json_header(pairs: Vec<(str, str)>) -> str {
+    // values are already JSON-encoded strings; keys escaped with Python formatting
+    let parts: Vec<str> = []
+    for p in pairs {
+        parts.push("${t02_json_quote(p.0.clone(), true)}: ${p.1.clone()}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// Extract the path component of an HX-Current-URL (or absolute URL).
+pub fn t19_hx_path(url: str) -> str {
+    if url.len() == 0 { return "".clone() }
+    let s = url.clone()
+    let scheme = s.find("://") ?? s.len()
+    let from: u64 = if scheme < s.len() { scheme + 3 } else { 0 }
+    let slash_at: u64 = s.find_from("/", from) ?? s.len()
+    if slash_at >= s.len() { return "/".clone() }
+    let rest = s[slash_at..s.len()].clone()
+    let q: u64 = rest.find("?") ?? rest.len()
+    let h: u64 = rest.find("#") ?? rest.len()
+    let end: u64 = if q < h { q } else { h }
+    rest[0..end].clone()
+}
+
+/// Merge form params (each key -> array) with address params (each key -> scalar/array).
+/// Address values win; form keys not in address are kept (as arrays, so get = last and
+/// getlist = all values works for both when looked up through t19_p_get / t19_p_list).
+pub fn t19_merge_params(form_json: str, addr_json: str) -> str {
+    let .Some(addr_doc) = t00_parse(addr_json.clone()) else { return form_json.clone() }
+    let .Some(form_doc) = t00_parse(form_json.clone()) else { return addr_json.clone() }
+    let out: Vec<(str, str)> = []
+    match form_doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let mut_replaced = false
+                let mut_aval = ""
+                match addr_doc.clone() {
+                    .Object { keys: ak, values: av } => {
+                        for j in 0..ak.len() {
+                            if ak[j] == k { mut_replaced = true; mut_aval = t02_json_encode_value(av[j].clone(), false) }
+                        }
+                    },
+                    _ => {},
+                }
+                if mut_replaced { out.push((k.clone(), mut_aval)) }
+                else { out.push((k.clone(), t02_json_encode_value(values[i].clone(), false))) }
+            }
+        },
+        _ => {},
+    }
+    match addr_doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let mut_present = false
+                for p in out.clone() { if p.0 == k { mut_present = true } }
+                if !mut_present { out.push((k.clone(), t02_json_encode_value(values[i].clone(), false))) }
+            }
+        },
+        _ => {},
+    }
+    let parts: Vec<str> = []
+    for p in out { parts.push("${t02_json_quote(p.0.clone(), false)}:${p.1.clone()}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Django's parse_lane_key: returns (kind, pk, value); kind "" when invalid.
+pub fn t19_parse_lane_key(key: str) -> (str, i64, str) {
+    let colon: u64 = key.find(":") ?? key.len()
+    if colon >= key.len() { return ("".clone(), 0, "".clone()) }
+    let kind = key[0..colon].clone()
+    let rest = key[colon + 1..key.len()].clone()
+    if kind == "status" {
+        if rest.len() > 0 {
+            let mut_ok = true
+            for i in 0..rest.len() { let c = rest.byte(i); if c < 48 || c > 57 { mut_ok = false } }
+            if mut_ok { return ("status".clone(), t19_parse_i(rest, 0), "".clone()) }
+        }
+        return ("".clone(), 0, "".clone())
+    }
+    if kind == "field" {
+        let c2: u64 = rest.find(":") ?? rest.len()
+        if c2 >= rest.len() { return ("".clone(), 0, "".clone()) }
+        let pk_txt = rest[0..c2].clone()
+        let val = rest[c2 + 1..rest.len()].clone()
+        if pk_txt.len() == 0 || val.len() > 64 { return ("".clone(), 0, "".clone()) }
+        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return ("".clone(), 0, "".clone()) } }
+        for i in 0..val.len() {
+            let c = val.byte(i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+            if !ok { return ("".clone(), 0, "".clone()) }
+        }
+        return ("field".clone(), t19_parse_i(pk_txt, 0), val)
+    }
+    ("".clone(), 0, "".clone())
+}
+
+pub fn t19_raw_member(o: artery.Durable, user_id: i64, ws: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    // Django's user_can_access_board / lane membership check uses Membership.objects.filter(user=user):
+    // an agent has no Membership rows of its own, so those actions answer 404 for agents.
+    let rows = o.sql("SELECT 1 AS y FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [t00_value(ws), t00_value(user_id)])?
+    rows.len() > 0
+}

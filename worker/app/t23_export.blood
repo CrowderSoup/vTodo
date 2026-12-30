@@ -1,0 +1,523 @@
+/// T23/T04: nightly verified logical export (FORMAT.md v2) into the EXPORTS R2 bucket,
+/// in bounded NDJSON pieces, plus restore into an empty object. A run is only published
+/// after every piece and the manifest are read back; exports/latest.json is written last.
+namespace vtodo
+
+pub const T23_EXPORT_PIECE_LIMIT: u64 = 1048576
+pub const T23_EXPORT_PAGE: i64 = 200
+pub const T23_EXPORT_PREFIX: str = "exports/"
+
+@derive(artery.R2) @artery.binding("EXPORTS")
+pub service ExportFiles {
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+}
+
+fn t23_files_get(key: str) -> Option<artery.Object> needs { ExportFiles, artery.Vars } fails { artery.BindingError } {
+    if (artery.Vars.get("R2_FAULT_GET") ?? "") == "1" { fail artery.BindingError { binding: "EXPORTS", reason: "injected R2 get failure" } }
+    ExportFiles.get(key)?
+}
+
+fn t23_files_put(key: str, body: [u8], ct: str) -> artery.ObjectInfo needs { ExportFiles, artery.Vars } fails { artery.BindingError } {
+    if (artery.Vars.get("R2_FAULT_PUT") ?? "") == "1" { fail artery.BindingError { binding: "EXPORTS", reason: "injected R2 put failure" } }
+    ExportFiles.put(key, body, ct)?
+}
+
+fn t23_files_delete(key: str) needs { ExportFiles, artery.Vars } fails { artery.BindingError } {
+    ExportFiles.delete(key)?
+}
+
+fn t23_export_beat(o: artery.Durable, run: str, started_ms: i64, beat_base_ms: i64, real_start_ms: i64, phase: str) needs { artery.Storage } fails { artery.BindingError } {
+    let now_real = t23_now_ms(o)?
+    let mut_elapsed = now_real - real_start_ms
+    if mut_elapsed < 0 { mut_elapsed = 0 }
+    let hb = beat_base_ms + mut_elapsed
+    let until = hb + T23_EXPORT_CLAIM_LEASE_MS
+    o.put(t23_export_claim_key(), t23_export_claim_json(run, started_ms, hb, until, phase))?
+}
+
+fn t23_export_latest_run(o: artery.Durable) -> str needs { ExportFiles, artery.Vars } fails { artery.BindingError } {
+    match t23_files_get("${T23_EXPORT_PREFIX}latest.json".clone())? {
+        .Some(l) => {
+            let txt = std.text.from_utf8_lossy(l.body.clone())
+            if t00_parse(txt.clone()) is .Some(v) { return t00_str_arg(v, "run", "") }
+            ""
+        },
+        .None => "",
+    }
+}
+
+fn t23_export_delete_prefix(o: artery.Durable, run: str) needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    if run.len() == 0 || run.len() > 120 { return }
+    for i in 0..run.len() {
+        let c = run.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45) { return }
+    }
+    if t23_export_latest_run(o)? == run { return }
+    let prefix = "${T23_EXPORT_PREFIX}${run}/"
+    let cursor = ""
+    let done = false
+    while !done {
+        let mut_page: Option<artery.R2Page> = .None
+        try { mut_page = .Some(ExportFiles.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?) } catch { artery.BindingError { .. } => { return } }
+        let page = match mut_page { .Some(p) => p, .None => return }
+        for obj in page.objects {
+            try { let _ = t23_files_delete(obj.key.clone())? } catch { artery.BindingError { .. } => {} }
+        }
+        if page.truncated && page.cursor.len() > 0 { cursor = page.cursor } else { done = true }
+    }
+}
+
+fn t23_export_cleanup_stale(o: artery.Durable) needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let raw = o.get("t23:export:cleanup")? ?? ""
+    if raw.len() == 0 { return }
+    for part in raw.split(",") {
+        let r = vsuite.trim(part.clone())
+        if r.len() > 0 { t23_export_delete_prefix(o, r)? }
+    }
+    o.put("t23:export:cleanup", "".clone())?
+}
+
+pub fn t23_export_next_night(now_ms: i64) -> i64 {
+    let day = now_ms / 86400000
+    let dst = day * 86400000 + 3 * 3600000
+    if dst <= now_ms { dst + 86400000 } else { dst }
+}
+
+fn t23_export_iso(o: artery.Durable, now_ms: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let iso = t23_iso_from_ms(o, now_ms)?
+    "${iso[0..19]}Z"
+}
+
+fn t23_export_join(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    for x in items {
+        if out.len() > 0 { out.push(sep.clone()) }
+        out.push(x.clone())
+    }
+    out
+}
+
+fn t23_export_tables(o: artery.Durable) -> Vec<str> needs { artery.Storage } fails { artery.BindingError } {
+    let out: Vec<str> = []
+    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta' AND name NOT LIKE 'export_snap_%' ORDER BY name", [])?
+    for r in rows { out.push(r.text("name")) }
+    out
+}
+
+fn t23_export_b64(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes, .Standard) }
+
+fn t23_export_value_json(v: artery.Value) -> str {
+    match v {
+        artery.Value.Null => "null".clone(),
+        artery.Value.Int { value } => "$value",
+        artery.Value.Real { value } => "$value",
+        artery.Value.Text { value } => t00_jstr(value),
+        artery.Value.Blob { value } => t00_jobj([("__b64", t00_jstr(t23_export_b64(value)))]),
+    }
+}
+
+fn t23_export_row_json(r: artery.Row) -> str {
+    let parts: Vec<str> = []
+    for i in 0..r.columns.len() {
+        let v = if i < r.values.len() { r.values[i].clone() } else { artery.Value.Null }
+        parts.push("${t00_jstr(r.columns[i].clone())}:${t23_export_value_json(v)}")
+    }
+    "{${t23_export_join(parts, ",")}}"
+}
+
+fn t23_export_sha_vec(data: [u8]) -> Vec<u8> {
+    let d = std.crypto.sha256(data)
+    let out: Vec<u8> = []
+    for b in d { out.push(b) }
+    out
+}
+
+fn t23_export_digest_step(prev: Vec<u8>, line: str) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for b in prev { all.push(b) }
+    for b in std.bytes.of_str(line) { all.push(b) }
+    all.push(10)
+    t23_export_sha_vec(all)
+}
+
+fn t23_export_sha_hex(bytes: [u8]) -> str { std.enc.hex_str(t23_export_sha_vec(bytes)) }
+
+fn t23_export_sequences_json(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence", [])?
+    let parts: Vec<str> = []
+    for table in t01_id_tables() {
+        let mut_seq = "0".clone()
+        for r in rows.clone() {
+            if r.text("name") == table { mut_seq = r.text("seq") }
+        }
+        parts.push(t00_jobj([
+            ("name", t00_jstr(table)), ("last_value", t00_jstr(mut_seq)), ("is_called", t00_jbool(true)),
+        ]))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn t23_export_drop_snaps(o: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap_%'", [])?
+    for r in rows { let _ = o.exec("DROP TABLE IF EXISTS \"${r.text("name")}\"", [])? }
+}
+
+fn t23_export_put_piece(o: artery.Durable, key: str, content: str, rows: i64) -> str needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let bytes = std.bytes.of_str(content.clone())
+    let size = bytes.len().to_i64()
+    let sha = t23_export_sha_hex(bytes.clone())
+    let _ = t23_files_put(key.clone(), bytes.clone(), "application/x-ndjson")?
+    let got = match t23_files_get(key.clone())? {
+        .Some(obj) => obj,
+        .None => { fail artery.BindingError { binding: "export", reason: "piece readback missing" } },
+    }
+    let back = got.body.clone()
+    if back.len().to_i64() != size || t23_export_sha_hex(back) != sha {
+        fail artery.BindingError { binding: "export", reason: "piece readback mismatch" }
+    }
+    t00_jobj([
+        ("key", t00_jstr(key)), ("rows", t00_jnum(rows)), ("bytes", t00_jnum(size)), ("file_sha256", t00_jstr(sha)),
+    ])
+}
+
+fn t23_export_cleanup_run(o: artery.Durable, run: str, old_latest: Option<Vec<u8>>) needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let _ = t23_export_drop_snaps(o)?
+    let prefix = "${T23_EXPORT_PREFIX}${run}/"
+    let cursor = ""
+    let done = false
+    while !done {
+        let page = ExportFiles.list(artery.R2List { prefix: prefix.clone(), cursor: cursor.clone(), limit: 1000, delimiter: "" })?
+        for obj in page.objects { try { t23_files_delete(obj.key.clone())? } catch { artery.BindingError { .. } => {} } }
+        if page.truncated && page.cursor.len() > 0 { cursor = page.cursor } else { done = true }
+    }
+    match old_latest {
+        .Some(bytes) => { try { let _ = t23_files_put("${T23_EXPORT_PREFIX}latest.json".clone(), bytes, "application/json")? } catch { artery.BindingError { .. } => {} } },
+        .None => { try { t23_files_delete("${T23_EXPORT_PREFIX}latest.json".clone())? } catch { artery.BindingError { .. } => {} } },
+    }
+}
+
+fn t23_export_do(o: artery.Durable, run: str, created: str, tables: Vec<str>, started_ms: i64, beat_base_ms: i64, real_start_ms: i64) -> str needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let prefix = "${T23_EXPORT_PREFIX}${run}/"
+    let manifest_parts: Vec<str> = []
+    let total_rows: i64 = 0
+    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "writing pieces".clone())?
+    for table in tables {
+        let snap = "export_snap_${table}"
+        let pk = t01_pk_of(table.clone())
+        let order = if pk.len() > 0 { "\"${pk}\"" } else { "rowid" }
+        let piece = ""
+        let piece_rows: i64 = 0
+        let piece_idx: i64 = 0
+        let table_rows: i64 = 0
+        let pieces: Vec<str> = []
+        let digest = t23_export_sha_vec(std.bytes.of_str(""))
+        let offset: i64 = 0
+        let done = false
+        while !done {
+            let rows = o.sql("SELECT * FROM \"${snap}\" ORDER BY ${order} LIMIT ? OFFSET ?", [t00_value(T23_EXPORT_PAGE), t00_value(offset)])?
+            if rows.len() == 0 { break }
+            for r in rows.clone() {
+                let line = t23_export_row_json(r.clone())
+                let line_len = line.len()
+                if piece.len() > 0 && piece.len() + line_len + 1 > T23_EXPORT_PIECE_LIMIT {
+                    let key = "${prefix}${table}.${piece_idx}.ndjson"
+                    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
+                    let pj = t23_export_put_piece(o, key, piece.clone(), piece_rows)?
+                    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
+                    pieces.push(pj)
+                    piece_idx += 1
+                    piece = ""
+                    piece_rows = 0
+                }
+                piece.push(line.clone())
+                piece.push("\n")
+                piece_rows += 1
+                table_rows += 1
+                digest = t23_export_digest_step(digest, line)
+            }
+            offset += rows.len().to_i64()
+            if rows.len().to_i64() < T23_EXPORT_PAGE { done = true }
+        }
+        if piece.len() > 0 {
+            let key = "${prefix}${table}.${piece_idx}.ndjson"
+            t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
+            let pj = t23_export_put_piece(o, key, piece.clone(), piece_rows)?
+            t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
+            pieces.push(pj)
+        }
+        let digest_hex = std.enc.hex_str(digest)
+        manifest_parts.push(t00_jobj([
+            ("table", t00_jstr(table.clone())), ("rows", t00_jnum(table_rows)),
+            ("row_digest", t00_jstr(digest_hex)), ("pieces", t00_jarr(pieces)),
+        ]))
+        total_rows += table_rows
+        let _ = o.exec("DROP TABLE IF EXISTS \"${snap}\"", [])?
+    }
+    let tables_json = t23_export_join(manifest_parts.clone(), ",")
+    let sequences_json = t23_export_sequences_json(o)?
+    let manifest = "{\"version\":2,\"run\":${t00_jstr(run.clone())},\"created_at\":${t00_jstr(created.clone())},\"tables\":[${tables_json}],\"rows\":${total_rows},\"sequences\":${sequences_json}}"
+    let mbytes = std.bytes.of_str(manifest.clone())
+    let msha = t23_export_sha_hex(mbytes.clone())
+    let mkey = "${prefix}manifest.json"
+    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "writing manifest".clone())?
+    let _ = t23_files_put(mkey.clone(), mbytes.clone(), "application/json")?
+    let mback = match t23_files_get(mkey.clone())? {
+        .Some(m) => m.body.clone(),
+        .None => { fail artery.BindingError { binding: "export", reason: "manifest readback missing" } },
+    }
+    if mback.len().to_i64() != mbytes.len().to_i64() || t23_export_sha_hex(mback) != msha {
+        fail artery.BindingError { binding: "export", reason: "manifest readback mismatch" }
+    }
+    let latest = "{\"version\":1,\"run\":${t00_jstr(run.clone())},\"manifest\":${t00_jstr(mkey.clone())},\"manifest_sha256\":${t00_jstr(msha.clone())},\"created_at\":${t00_jstr(created.clone())}}"
+    let lbytes = std.bytes.of_str(latest.clone())
+    let lkey = "${T23_EXPORT_PREFIX}latest.json"
+    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "publishing".clone())?
+    let _ = t23_files_put(lkey.clone(), lbytes.clone(), "application/json")?
+    let lback = match t23_files_get(lkey.clone())? {
+        .Some(l) => l.body.clone(),
+        .None => { fail artery.BindingError { binding: "export", reason: "latest readback missing" } },
+    }
+    if lback.len().to_i64() != lbytes.len().to_i64() || t23_export_sha_hex(lback) != t23_export_sha_hex(lbytes) {
+        fail artery.BindingError { binding: "export", reason: "latest readback mismatch" }
+    }
+    t23_export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "published".clone())?
+    t00_ok([
+        ("run", t00_jstr(run.clone())), ("rows", t00_jnum(total_rows)),
+        ("manifest", t00_jstr(mkey.clone())), ("manifest_sha256", t00_jstr(msha.clone())),
+        ("created_at", t00_jstr(created.clone())), ("tables", t00_jnum(manifest_parts.len().to_i64())),
+    ])
+}
+
+pub fn t23_export_run(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let mut_now = t00_i64_arg(args.clone(), "now_ms", 0)
+    if mut_now <= 0 { mut_now = t23_now_ms(o)? }
+    let real_start = t23_now_ms(o)?
+    let created = t23_export_iso(o, mut_now)?
+    let claim_raw = o.get(t23_export_claim_key())? ?? ""
+    let claim = t23_export_claim_parse(claim_raw)
+    let mut_run = claim.run.clone()
+    let mut_started = mut_now
+    if claim.present && claim.started_ms > 0 { mut_started = claim.started_ms }
+    if mut_run.len() == 0 {
+        let nonce_rows = o.sql("SELECT lower(hex(randomblob(4))) AS h", [])?
+        let nonce = if nonce_rows.len() > 0 { nonce_rows[0].text("h") } else { "00000000" }
+        let snap_stamp = ""
+        for c in created.clone().chars() {
+            if c == '-' || c == ':' { continue }
+            snap_stamp.push_scalar(c)
+        }
+        mut_run = "${snap_stamp}-${nonce}"
+    }
+    let run = mut_run.clone()
+    t23_export_beat(o, run.clone(), mut_started, mut_now, real_start, "preparing".clone())?
+    t23_export_cleanup_stale(o)?
+    let old_latest: Option<Vec<u8>> = match t23_files_get("${T23_EXPORT_PREFIX}latest.json".clone())? {
+        .Some(o1) => .Some(o1.body.clone()),
+        .None => .None,
+    }
+    let tables = t23_export_tables(o)?
+    let err_reason = ""
+    try {
+        let _ = t23_export_drop_snaps(o)?
+        for table in tables.clone() {
+            // Answers kept for ten minutes, whole pages among them: 200 of those rows were 31 MB and killed
+            // the object. A restored app doesn't need them, so the table is in the export without rows.
+            let some = if table == "request_receipts" { " WHERE 0" } else { "" }
+            let _ = o.exec("CREATE TABLE \"export_snap_${table}\" AS SELECT * FROM \"${table}\"${some}", [])?
+            t23_export_beat(o, run.clone(), mut_started, mut_now, real_start, "snapshot ${table}".clone())?
+        }
+        return t23_export_do(o, run.clone(), created.clone(), tables.clone(), mut_started, mut_now, real_start)?
+    } catch { artery.BindingError { reason } => { err_reason = reason } }
+    let _ = t23_export_cleanup_run(o, run.clone(), old_latest)?
+    t00_jobj([("ok", "false"), ("error", t00_jstr("export failed: ${err_reason}")), ("status", t00_jnum(503))])
+}
+
+fn t23_export_json_param(v: std.json.Value) -> artery.Value {
+    match v {
+        .Null => artery.Value.Null,
+        .Bool { value } => artery.Value.Int { value: if value { 1 } else { 0 } },
+        .Number { value } => {
+            let text = value.text.clone()
+            if (try std.num.parse_i64(text.clone())).ok() is .Some(i) {
+                artery.Value.Int { value: i }
+            } else {
+                let f = (try std.num.parse_f64(text)).ok() ?? 0.0
+                artery.Value.Real { value: f }
+            }
+        },
+        .Str { value } => artery.Value.Text { value: value.clone() },
+        .Object { .. } => {
+            let b64 = t00_str_arg(v.clone(), "__b64", "")
+            if b64.len() > 0 {
+                match (try std.enc.base64_decode_vec(b64, .Standard)).ok() {
+                    .Some(bytes) => artery.Value.Blob { value: bytes },
+                    .None => artery.Value.Null,
+                }
+            } else { artery.Value.Text { value: t02_json_encode_value(v, false) } }
+        },
+        _ => artery.Value.Text { value: t02_json_encode_value(v, false) },
+    }
+}
+
+fn t23_export_safe_table(o: artery.Durable, table: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    if table.len() == 0 || table.len() > 128 { return false }
+    for i in 0..table.len() {
+        let c = table.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return false }
+    }
+    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [t00_textv(table.clone())])?
+    rows.len() > 0
+}
+
+pub fn t23_export_restore(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Vars, ExportFiles } fails { artery.BindingError } {
+    if t01_move_ever(o)? {
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("the new app has been opened; restore is refused")), ("status", t00_jnum(409))])
+    }
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let run_arg = t00_str_arg(args, "run", "")
+    let mut_manifest_bytes: Vec<u8> = []
+    if run_arg.len() > 0 {
+        for i in 0..run_arg.len() {
+            let c = run_arg.byte(i)
+            let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45
+            if !okc { return t00_jobj([("ok", "false"), ("error", t00_jstr("invalid run")), ("status", t00_jnum(422))]) }
+        }
+        let key = "${T23_EXPORT_PREFIX}${run_arg}/manifest.json"
+        match t23_files_get(key.clone())? {
+            .Some(m) => { mut_manifest_bytes = m.body.clone() },
+            .None => { return t00_jobj([("ok", "false"), ("error", t00_jstr("export manifest missing")), ("status", t00_jnum(404))]) },
+        }
+    } else {
+        let latest_bytes = match t23_files_get("${T23_EXPORT_PREFIX}latest.json".clone())? {
+            .Some(l) => l.body.clone(),
+            .None => { return t00_jobj([("ok", "false"), ("error", t00_jstr("export latest missing")), ("status", t00_jnum(404))]) },
+        }
+        let .Some(lv) = t02_json_parse(std.text.from_utf8_lossy(latest_bytes)) else {
+            return t00_jobj([("ok", "false"), ("error", t00_jstr("invalid latest.json")), ("status", t00_jnum(422))])
+        }
+        let mkey = t00_str_arg(lv.clone(), "manifest", "")
+        let msha = t00_str_arg(lv, "manifest_sha256", "")
+        if mkey.len() == 0 || msha.len() != 64 { return t00_jobj([("ok", "false"), ("error", t00_jstr("invalid latest pointer")), ("status", t00_jnum(422))]) }
+        match t23_files_get(mkey.clone())? {
+            .Some(m) => { mut_manifest_bytes = m.body.clone() },
+            .None => { return t00_jobj([("ok", "false"), ("error", t00_jstr("export manifest missing")), ("status", t00_jnum(404))]) },
+        }
+        if t23_export_sha_hex(mut_manifest_bytes.clone()) != msha {
+            return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest sha256 mismatch")), ("status", t00_jnum(422))])
+        }
+    }
+    let .Some(manifest) = t02_json_parse(std.text.from_utf8_lossy(mut_manifest_bytes.clone())) else {
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("invalid manifest")), ("status", t00_jnum(422))])
+    }
+    if t00_i64_arg(manifest.clone(), "version", 0) != 2 {
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest version must be 2")), ("status", t00_jnum(422))])
+    }
+    let run = t00_str_arg(manifest.clone(), "run", "")
+    if run.len() == 0 { return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest run missing")), ("status", t00_jnum(422))]) }
+    let table_items = t00_list_items(t00_at(manifest.clone(), "tables"))
+    let mut_tables: i64 = 0
+    let mut_rows: i64 = 0
+    let _ = o.exec("PRAGMA foreign_keys = OFF", [])?
+    // Clear the tables named by the manifest before loading the verified rows.
+    for tv in table_items.clone() {
+        let table = t00_str_arg(tv.clone(), "table", "")
+        if !t23_export_safe_table(o, table.clone())? { let _ = o.exec("PRAGMA foreign_keys = ON", [])?; return t00_jobj([("ok", "false"), ("error", t00_jstr("unknown export table ${table}")), ("status", t00_jnum(422))]) }
+    }
+    for tv in table_items.clone() {
+        let table = t00_str_arg(tv.clone(), "table", "")
+        let _ = o.exec("DELETE FROM \"${table}\"", [])?
+    }
+    for tv in table_items {
+        let table = t00_str_arg(tv.clone(), "table", "")
+        let rows_expect = t00_i64_arg(tv.clone(), "rows", -1)
+        if rows_expect < 0 { let _ = o.exec("PRAGMA foreign_keys = ON", [])?; return t00_jobj([("ok", "false"), ("error", t00_jstr("table rows invalid")), ("status", t00_jnum(422))]) }
+        let row_digest_expect = t00_str_arg(tv.clone(), "row_digest", "")
+        let cols: Vec<str> = []
+        for cr in o.sql("PRAGMA table_info(\"${table}\")", [])? { cols.push(cr.text("name")) }
+        let insert_cols: Vec<str> = []
+        for c in cols.clone() { insert_cols.push("\"${c}\"") }
+        let ph: Vec<str> = []
+        for _ in cols.clone() { ph.push("?") }
+        let sql = "INSERT OR REPLACE INTO \"${table}\" (${t23_export_join(insert_cols, ", ")}) VALUES (${t23_export_join(ph, ", ")})"
+        let seen_rows: i64 = 0
+        let digest = t23_export_sha_vec(std.bytes.of_str(""))
+        for pv in t00_list_items(t00_at(tv.clone(), "pieces")) {
+            let key = t00_str_arg(pv.clone(), "key", "")
+            let pbytes_expect = t00_i64_arg(pv.clone(), "bytes", -1)
+            let prows_expect = t00_i64_arg(pv.clone(), "rows", -1)
+            let psha = t00_str_arg(pv.clone(), "file_sha256", "")
+            let obj = match t23_files_get(key.clone())? {
+                .Some(x) => x,
+                .None => { let _ = o.exec("PRAGMA foreign_keys = ON", [])?; return t00_jobj([("ok", "false"), ("error", t00_jstr("piece missing ${key}")), ("status", t00_jnum(422))]) },
+            }
+            let bytes = obj.body.clone()
+            if bytes.len().to_i64() != pbytes_expect || t23_export_sha_hex(bytes.clone()) != psha {
+                let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+                return t00_jobj([("ok", "false"), ("error", t00_jstr("piece checksum mismatch ${key}")), ("status", t00_jnum(422))])
+            }
+            let text = std.text.from_utf8_lossy(bytes)
+            let lines = text.split("\n")
+            let count: i64 = 0
+            for line in lines {
+                if vsuite.trim(line.clone()).len() == 0 { continue }
+                let .Some(rowv) = t02_json_parse(line.clone()) else {
+                    let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+                    return t00_jobj([("ok", "false"), ("error", t00_jstr("invalid JSON line in ${key}")), ("status", t00_jnum(422))])
+                }
+                let params: Vec<artery.Value> = []
+                for col in cols.clone() { params.push(t23_export_json_param(t00_at(rowv.clone(), col.clone()))) }
+                let _ = o.exec(sql.clone(), params)?
+                count += 1
+                seen_rows += 1
+                mut_rows += 1
+                digest = t23_export_digest_step(digest, line)
+            }
+            if count != prows_expect {
+                let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+                return t00_jobj([("ok", "false"), ("error", t00_jstr("piece row count mismatch ${key}")), ("status", t00_jnum(422))])
+            }
+        }
+        if seen_rows != rows_expect || std.enc.hex_str(digest) != row_digest_expect {
+            let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+            return t00_jobj([("ok", "false"), ("error", t00_jstr("table row count or digest mismatch ${table}")), ("status", t00_jnum(422))])
+        }
+        mut_tables += 1
+    }
+    let manifest_rows = t00_i64_arg(manifest.clone(), "rows", -1)
+    if manifest_rows >= 0 && mut_rows != manifest_rows {
+        let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+        return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest total rows mismatch")), ("status", t00_jnum(422))])
+    }
+    let seq_items = t00_list_items(t00_at(manifest, "sequences"))
+    let _ = o.exec("DELETE FROM sqlite_sequence", [])?
+    for table in t01_id_tables() {
+        let mut_found: bool = false
+        let mut_floor: i64 = 0
+        for sv in seq_items.clone() {
+            if t00_str_arg(sv.clone(), "name", "") == table {
+                mut_found = true
+                let lv_txt = t00_str_arg(sv.clone(), "last_value", "0")
+                let lv: i64 = try { std.num.parse_i64(lv_txt.clone())? } catch { _ => -1 }
+                let called = t00_value_bool(t00_at(sv, "is_called")) ?? false
+                mut_floor = if called { lv } else { lv - 1 }
+                break
+            }
+        }
+        if !mut_found || mut_floor < 0 {
+            let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+            return t00_jobj([("ok", "false"), ("error", t00_jstr("manifest sequence missing or invalid ${table}")), ("status", t00_jnum(422))])
+        }
+        if mut_floor > 0 {
+            let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES ('${table}', ${mut_floor})", [])?
+        }
+    }
+    let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+    o.put("load:finished", "1".clone())?
+    o.put("load:run", run.clone())?
+    t10_ws_counts_refresh(o)?
+    t00_ok([("run", t00_jstr(run)), ("tables", t00_jnum(mut_tables)), ("rows", t00_jnum(mut_rows))])
+}

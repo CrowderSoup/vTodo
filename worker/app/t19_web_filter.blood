@@ -1,0 +1,603 @@
+/// The task filter the Board and List share, parsed from the session config, with the
+/// Filter menu entries, chips, saved-view matching and counts.
+namespace vtodo
+
+pub struct T19Filter {
+    pub tags: Vec<str> = []
+    pub exclude_tags: Vec<str> = []
+    pub due: Vec<str> = []
+    pub q: str = ""
+    pub hidden_lanes: Vec<str> = []
+    pub show_done: bool = true
+    pub sort: str = "manual"
+    pub sort_dir: str = "asc"
+    pub group: str = "none"
+    pub collapsed_groups: Vec<str> = []
+    pub project: str = ""
+    pub fields: Vec<(str, Vec<str>)> = []
+    pub hidden_props: Vec<str> = []
+    pub columns: str = "status"
+}
+
+pub struct T19MenuOption {
+    pub value: str = ""
+    pub label: str = ""
+    pub color: str = ""
+    pub checked: bool = false
+}
+pub struct T19Picked {
+    pub value: str = ""
+    pub label: str = ""
+    pub color: str = ""
+}
+pub struct T19MenuEntry {
+    pub key: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub icon: str = ""
+    pub options: Vec<T19MenuOption> = []
+    pub picked: Vec<T19Picked> = []
+}
+
+fn t19_is_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() { let c = s.byte(i); if c < 48 || c > 57 { return false } }
+    true
+}
+
+fn t19_custom_key(value: str) -> bool {
+    let colon = value.clone().find(":") ?? value.len()
+    if colon >= value.len() { return false }
+    let kind = value[0..colon].clone()
+    let pk = value[colon + 1..value.len()].clone()
+    kind == "field" && t19_is_digits(pk)
+}
+
+fn t19_valid_lane_key(key: str) -> bool {
+    let colon = key.clone().find(":") ?? key.len()
+    if colon >= key.len() { return false }
+    let kind = key[0..colon].clone()
+    let rest = key[colon + 1..key.len()].clone()
+    if kind == "status" && t19_is_digits(rest.clone()) { return true }
+    if kind == "field" {
+        let c2 = rest.clone().find(":") ?? rest.len()
+        if c2 >= rest.len() { return false }
+        let pk = rest[0..c2].clone()
+        let value = rest[c2 + 1..rest.len()].clone()
+        if !t19_is_digits(pk.clone()) { return false }
+        if value.len() > 64 { return false }
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+            if !ok { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn t19_py_str(v: std.json.Value) -> str {
+    match v {
+        .Null => "None".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn t19_clean_list_values(values: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        let t = vsuite.trim(t19_py_str(v))
+        if t.len() == 0 { continue }
+        let mut_dup = false
+        for x in out.clone() { if x == t { mut_dup = true } }
+        if !mut_dup { out.push(t.clone()) }
+    }
+    out
+}
+
+fn t19_json_values_for_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } },
+        .Null => {},
+        .Str { value } => {
+            // Python's _clean_list over a string walks its characters.
+            let i: u64 = 0
+            while i < value.len() {
+                let d = std.text.decode_char(value.clone(), i)
+                out.push(.Str { value: value[i..i + d.len].clone() })
+                i += d.len
+            }
+        },
+        _ => out.push(v.clone()),
+    }
+    out
+}
+
+fn t19_clean_list(v: std.json.Value) -> Vec<str> {
+    t19_clean_list_values(t19_json_values_for_list(v))
+}
+
+fn t19_as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } },
+        .Null => {},
+        .Str { value } => { if value.len() > 0 { out.push(.Str { value: value.clone() }) } },
+        _ => out.push(v.clone()),
+    }
+    out
+}
+
+fn t19_trim_chars(s: str, max: u64) -> str {
+    if std.text.char_count(s.clone()) <= max { return s.clone() }
+    let out: str = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+fn t19_clean_project(value: str) -> str {
+    let t = vsuite.trim(value.clone())
+    if t == "inbox" || t19_is_digits(t.clone()) { return t }
+    "".clone()
+}
+
+fn t19_clean_due(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in t19_as_list(v) {
+        let t = vsuite.trim(t19_py_str(raw))
+        if t.len() == 0 { continue }
+        if t != "overdue" && t != "today" && t != "this_week" { continue }
+        let mut_dup = false
+        for x in out.clone() { if x == t { mut_dup = true } }
+        if !mut_dup { out.push(t.clone()) }
+    }
+    out
+}
+
+fn t19_clean_fields(v: std.json.Value, pairs: Vec<(str, Vec<str>)>) -> Vec<(str, Vec<str>)> {
+    let doc = v
+    let .Object { keys, values } = doc else { return [] }
+    let out: Vec<(str, Vec<str>)> = []
+    for i in 0..keys.len() {
+        let key = vsuite.trim(keys[i].clone())
+        if key.len() < 2 || key.byte(0) != 'f' { continue }
+        let mut_digits = true
+        for j in 1..key.len() { let c = key.byte(j); if c < 48 || c > 57 { mut_digits = false } }
+        if !mut_digits { continue }
+        let vals_raw = t19_as_list(values[i].clone())
+        let vals_clean: Vec<str> = []
+        for rv in vals_raw {
+            let t = t19_trim_chars(vsuite.trim(t19_py_str(rv)), 64)
+            if t.len() == 0 { continue }
+            let mut_dup = false
+            for x in vals_clean.clone() { if x == t { mut_dup = true } }
+            if !mut_dup { vals_clean.push(t.clone()) }
+        }
+        if vals_clean.len() > 0 { out.push((key, vals_clean)) }
+    }
+    // sorted by key (byte order / codepoint order)
+    let sorted: Vec<(str, Vec<str>)> = []
+    for item in out {
+        let next: Vec<(str, Vec<str>)> = []
+        let inserted = false
+        for j in 0..sorted.len() {
+            if !inserted && t19_cmp_utf8(item.0.clone(), sorted[j].0.clone()) < 0 {
+                next.push(item.clone())
+                inserted = true
+            }
+            next.push(sorted[j].clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        sorted = next
+    }
+    let _ = pairs
+    sorted
+}
+
+fn t19_valid_sort(s: str) -> bool {
+    s == "manual" || s == "due" || s == "status" || s == "assignee" || s == "title" || s == "created" || s == "updated"
+}
+fn t19_valid_group(s: str) -> bool {
+    s == "none" || s == "status" || s == "assignee" || s == "due" || s == "tag"
+}
+
+pub fn t19_filter_default() -> T19Filter { T19Filter {} }
+
+pub fn t19_filter_from_text(text: str) -> T19Filter {
+    let .Some(doc) = t00_parse(text.clone()) else { return T19Filter {} }
+    let is_obj = match doc { .Object { .. } => true, _ => false }
+    if !is_obj { return T19Filter {} }
+    let f = T19Filter {}
+    let tags = match t00_val_at(doc.clone(), "tags") { .Some(v) => t19_clean_list(v), .None => [] }
+    let exclude = match t00_val_at(doc.clone(), "exclude_tags") { .Some(v) => t19_clean_list(v), .None => [] }
+    let due = match t00_val_at(doc.clone(), "due") { .Some(v) => t19_clean_due(v), .None => [] }
+    let q = match t00_val_at(doc.clone(), "q") { .Some(v) => vsuite.trim(t19_py_str(v)), .None => "".clone() }
+    let hidden_raw = match t00_val_at(doc.clone(), "hidden_lanes") { .Some(v) => t19_clean_list(v), .None => [] }
+    let hidden_lanes: Vec<str> = []
+    for k in hidden_raw { if t19_valid_lane_key(k.clone()) { hidden_lanes.push(k.clone()) } }
+    let show_done = match t00_val_at(doc.clone(), "show_done") {
+        .Some(.Bool { value }) => value,
+        _ => true,
+    }
+    let sort_raw = match t00_val_at(doc.clone(), "sort") { .Some(v) => t19_py_str(v), .None => "".clone() }
+    let sort = if t19_valid_sort(sort_raw.clone()) || t19_custom_key(sort_raw.clone()) { sort_raw } else { "manual".clone() }
+    let dir_raw = match t00_val_at(doc.clone(), "sort_dir") { .Some(v) => t19_py_str(v), .None => "".clone() }
+    let sort_dir = if dir_raw == "desc" { "desc".clone() } else { "asc".clone() }
+    let group_raw = match t00_val_at(doc.clone(), "group") { .Some(v) => t19_py_str(v), .None => "".clone() }
+    let group = if t19_valid_group(group_raw.clone()) || t19_custom_key(group_raw.clone()) { group_raw } else { "none".clone() }
+    let collapsed = match t00_val_at(doc.clone(), "collapsed_groups") { .Some(v) => t19_clean_list(v), .None => [] }
+    let project = match t00_val_at(doc.clone(), "project") { .Some(v) => t19_clean_project(t19_py_str(v)), .None => "".clone() }
+    let field_pairs = match t00_val_at(doc.clone(), "fields") { .Some(v) => t19_clean_fields(v, []), .None => [] }
+    let props_raw = match t00_val_at(doc.clone(), "hidden_props") { .Some(v) => t19_clean_list(v), .None => [] }
+    let hidden_props: Vec<str> = []
+    for p in props_raw {
+        if p == "id" || p == "tags" || p == "fields" || p == "due" || p == "assignee" || p == "files" { hidden_props.push(p.clone()) }
+    }
+    let columns_raw = match t00_val_at(doc.clone(), "columns") { .Some(v) => t19_py_str(v), .None => "".clone() }
+    let columns = if t19_custom_key(columns_raw.clone()) { columns_raw } else { "status".clone() }
+    T19Filter {
+        tags: tags, exclude_tags: exclude, due: due, q: q, hidden_lanes: hidden_lanes,
+        show_done: show_done, sort: sort, sort_dir: sort_dir, group: group,
+        collapsed_groups: collapsed, project: project, fields: field_pairs,
+        hidden_props: hidden_props, columns: columns,
+    }
+}
+
+pub fn t19_filter_in_project(f: T19Filter, task: T19Task) -> bool {
+    if f.project == "inbox" { return task.project_id == 0 }
+    if f.project.len() > 0 {
+        let pid: i64 = try { std.num.parse_i64(f.project.clone())? } catch { _ => 0 }
+        return task.project_id == pid
+    }
+    true
+}
+
+fn t19_due_matches(due: str, due_date: str, today: str) -> bool {
+    if due == "overdue" { return due_date.len() > 0 && t19_cmp_utf8(due_date, today.clone()) < 0 }
+    if due == "today" { return due_date == today }
+    if due == "this_week" {
+        if due_date.len() == 0 { return false }
+        let end = t19_date_add_days(today.clone(), 7)
+        return t19_cmp_utf8(today.clone(), due_date.clone()) <= 0 && t19_cmp_utf8(due_date, end) <= 0
+    }
+    true
+}
+
+pub fn t19_filter_matches(f: T19Filter, task: T19Task, today: str) -> bool {
+    if !t19_filter_in_project(f.clone(), task.clone()) { return false }
+    if f.tags.len() > 0 && !t19_task_has_tags(task.clone(), f.tags.clone()) { return false }
+    if f.exclude_tags.len() > 0 && t19_task_has_any_tag(task.clone(), f.exclude_tags.clone()) { return false }
+    if f.due.len() > 0 {
+        let mut_ok = false
+        for d in f.due.clone() { if t19_due_matches(d, task.due_date.clone(), today.clone()) { mut_ok = true } }
+        if !mut_ok { return false }
+    }
+    if f.fields.len() > 0 {
+        for pair in f.fields.clone() {
+            let key = pair.0.clone()
+            let wanted = pair.1.clone()
+            let token = t19_task_token(task.clone(), key)
+            let mut_found = false
+            for w in wanted { if w == token { mut_found = true } }
+            if !mut_found { return false }
+        }
+    }
+    if f.q.len() > 0 {
+        let query = t19_lower(f.q.clone())
+        let title_low = t19_lower(task.title.clone())
+        let notes_low = t19_lower(task.notes.clone())
+        if !title_low.contains(query.clone()) && !notes_low.contains(query) { return false }
+    }
+    true
+}
+
+pub fn t19_filter_apply(f: T19Filter, tasks: Vec<T19Task>, today: str) -> Vec<T19Task> {
+    let out: Vec<T19Task> = []
+    for t in tasks { if t19_filter_matches(f.clone(), t.clone(), today.clone()) { out.push(t.clone()) } }
+    out
+}
+
+pub fn t19_filter_ignore(f: T19Filter, name: str, ignore: Vec<str>) -> bool {
+    for x in ignore { if x == name { return true } }
+    false
+}
+
+fn t19_identity_list(vals: Vec<str>, ignore: bool) -> str {
+    if ignore { return "[]".clone() }
+    let sorted = t19_sort_strs_utf8(vals)
+    let out = "["
+    let i: u64 = 0
+    while i < sorted.len() {
+        let v = sorted[i].clone()
+        out.push("${v.len()}:${v};")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn t19_sort_strs_utf8(vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in vals {
+        let next: Vec<str> = []
+        let inserted = false
+        for j in 0..out.len() {
+            if !inserted && t19_cmp_utf8(item.clone(), out[j].clone()) < 0 {
+                next.push(item.clone()); inserted = true
+            }
+            next.push(out[j].clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        out = next
+    }
+    out
+}
+
+fn t19_filter_identity(f: T19Filter, ignore: Vec<str>) -> str {
+    let s = "|"
+    // scalar helper: ignored field replaced by default
+    let tags = if t19_filter_ignore(f.clone(), "tags", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.tags.clone(), false) }
+    let excl = if t19_filter_ignore(f.clone(), "exclude_tags", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.exclude_tags.clone(), false) }
+    let due = if t19_filter_ignore(f.clone(), "due", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.due.clone(), false) }
+    let q = if t19_filter_ignore(f.clone(), "q", ignore.clone()) { "".clone() } else { f.q.clone() }
+    let show_done = if t19_filter_ignore(f.clone(), "show_done", ignore.clone()) { true } else { f.show_done }
+    let mut_fields = "[]".clone()
+    if !t19_filter_ignore(f.clone(), "fields", ignore.clone()) {
+        mut_fields = "[" 
+        for pair in f.fields.clone() {
+            mut_fields.push("${pair.0.clone()}=${t19_identity_list(pair.1.clone(), false)};")
+        }
+        mut_fields.push("]")
+    }
+    let sort = if t19_filter_ignore(f.clone(), "sort", ignore.clone()) { "manual".clone() } else { f.sort.clone() }
+    let sort_dir = if t19_filter_ignore(f.clone(), "sort_dir", ignore.clone()) { "asc".clone() } else { f.sort_dir.clone() }
+    let group = if t19_filter_ignore(f.clone(), "group", ignore.clone()) { "none".clone() } else { f.group.clone() }
+    let collapsed = if t19_filter_ignore(f.clone(), "collapsed_groups", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.collapsed_groups.clone(), false) }
+    let hidden_lanes = if t19_filter_ignore(f.clone(), "hidden_lanes", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.hidden_lanes.clone(), false) }
+    let hidden_props = if t19_filter_ignore(f.clone(), "hidden_props", ignore.clone()) { "[]".clone() } else { t19_identity_list(f.hidden_props.clone(), false) }
+    let columns = if t19_filter_ignore(f.clone(), "columns", ignore.clone()) { "status".clone() } else { f.columns.clone() }
+    let project = if t19_filter_ignore(f.clone(), "project", ignore.clone()) { "".clone() } else { f.project.clone() }
+    "${tags}|${excl}|${due}|${q}|${show_done}|${mut_fields}|${sort}|${sort_dir}|${group}|${collapsed}|${hidden_lanes}|${hidden_props}|${columns}|${project}"
+}
+
+pub fn t19_matching_saved_name(f: T19Filter, saved: Vec<(i64, str, str)>, ignore: Vec<str>) -> str {
+    let mine = t19_filter_identity(f, ignore.clone())
+    for item in saved {
+        let other = t19_filter_from_text(item.2.clone())
+        if mine == t19_filter_identity(other, ignore.clone()) { return item.1.clone() }
+    }
+    "".clone()
+}
+
+pub fn t19_active_count(f: T19Filter, ignore: Vec<str>) -> i64 {
+    let mut_n: i64 = 0
+    if !t19_filter_ignore(f.clone(), "tags", ignore.clone()) { mut_n += f.tags.len().to_i64() }
+    if !t19_filter_ignore(f.clone(), "exclude_tags", ignore.clone()) { mut_n += f.exclude_tags.len().to_i64() }
+    if !t19_filter_ignore(f.clone(), "due", ignore.clone()) && f.due.len() > 0 { mut_n += 1 }
+    if !t19_filter_ignore(f.clone(), "q", ignore.clone()) && f.q.len() > 0 { mut_n += 1 }
+    if !t19_filter_ignore(f.clone(), "show_done", ignore.clone()) && !f.show_done { mut_n += 1 }
+    if !t19_filter_ignore(f.clone(), "fields", ignore.clone()) { mut_n += f.fields.len().to_i64() }
+    mut_n
+}
+
+fn t19_casefold(s: str) -> str { t00_fold(s) }
+
+fn t19_menu_make(key: str, name: str, label: str, icon: str, choices: Vec<(str, str, str)>, picked: Vec<str>) -> T19MenuEntry {
+    let options: Vec<T19MenuOption> = []
+    let mut_picked: Vec<T19Picked> = []
+    for value in picked.clone() {
+        let mut_label = value.clone()
+        let mut_color = ""
+        for ch in choices.clone() {
+            if ch.0 == value { mut_label = ch.1.clone(); mut_color = ch.2.clone() }
+        }
+        mut_picked.push(T19Picked { value: value.clone(), label: mut_label, color: mut_color })
+    }
+    for ch in choices {
+        let mut_checked = false
+        for p in picked.clone() { if p == ch.0 { mut_checked = true } }
+        options.push(T19MenuOption { value: ch.0.clone(), label: ch.1.clone(), color: ch.2.clone(), checked: mut_checked })
+    }
+    T19MenuEntry { key: key.clone(), name: name.clone(), label: label.clone(), icon: icon.clone(), options: options, picked: mut_picked }
+}
+
+fn t19_sort_people_for_menu(people: Vec<T19User>, viewer: i64) -> Vec<T19User> {
+    let out: Vec<T19User> = []
+    for item in people {
+        let next: Vec<T19User> = []
+        let inserted = false
+        for j in 0..out.len() {
+            if !inserted {
+                let a_flag: i64 = if item.id != viewer { 1 } else { 0 }
+                let b_flag: i64 = if out[j].id != viewer { 1 } else { 0 }
+                let mut_before = false
+                if a_flag != b_flag { mut_before = a_flag < b_flag }
+                else {
+                    let an = if item.display_name.len() > 0 { item.display_name.clone() } else { item.username.clone() }
+                    let bn = if out[j].display_name.len() > 0 { out[j].display_name.clone() } else { out[j].username.clone() }
+                    mut_before = t19_cmp_utf8(t19_casefold(an), t19_casefold(bn)) < 0
+                }
+                if mut_before { next.push(item.clone()); inserted = true }
+            }
+            next.push(out[j].clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        out = next
+    }
+    out
+}
+
+pub fn t19_filter_menu(f: T19Filter, fields: Vec<T19Field>, users: Vec<T19User>, viewer: i64, scope_tags: Vec<str>, include_due: bool) -> Vec<T19MenuEntry> {
+    let entries: Vec<T19MenuEntry> = []
+    // people sorted once
+    let mut_assignable: Vec<T19User> = []
+    for u in users.clone() { if u.assignable { mut_assignable.push(u.clone()) } }
+    let people_sorted = t19_sort_people_for_menu(mut_assignable.clone(), viewer)
+    if include_due {
+        let choices: Vec<(str, str, str)> = [("overdue".clone(), "Overdue".clone(), "".clone()), ("today".clone(), "Due today".clone(), "".clone()), ("this_week".clone(), "Due this week".clone(), "".clone())]
+        entries.push(t19_menu_make("due".clone(), "due".clone(), "Due date".clone(), "i-clock".clone(), choices, f.due.clone()))
+    }
+    for tf in fields.clone() {
+        let key = "f${tf.id}"
+        if tf.kind == "select" {
+            let choices: Vec<(str, str, str)> = []
+            for o in tf.options.clone() { choices.push((o.id.clone(), o.label.clone(), o.color.clone())) }
+            let mut_picked: Vec<str> = []
+            for pair in f.fields.clone() { if pair.0 == key { for v in pair.1 { mut_picked.push(v.clone()) } } }
+            entries.push(t19_menu_make(key.clone(), "field_${key}".clone(), tf.name.clone(), "i-sort".clone(), choices, mut_picked))
+        } else if tf.kind == "person" {
+            let choices: Vec<(str, str, str)> = []
+            for p in people_sorted.clone() {
+                let pn = if p.display_name.len() > 0 { p.display_name.clone() } else { p.username.clone() }
+                let label = if p.id == viewer { "Me".clone() } else { pn }
+                choices.push(("${p.id}".clone(), label, "".clone()))
+            }
+            let mut_picked: Vec<str> = []
+            for pair in f.fields.clone() { if pair.0 == key { for v in pair.1 { mut_picked.push(v.clone()) } } }
+            entries.push(t19_menu_make(key.clone(), "field_${key}".clone(), tf.name.clone(), "i-user".clone(), choices, mut_picked))
+        } else if tf.kind == "checkbox" {
+            let choices: Vec<(str, str, str)> = [("yes".clone(), "Yes".clone(), "".clone())]
+            let mut_picked: Vec<str> = []
+            for pair in f.fields.clone() { if pair.0 == key { for v in pair.1 { mut_picked.push(v.clone()) } } }
+            entries.push(t19_menu_make(key.clone(), "field_${key}".clone(), tf.name.clone(), "i-checkbox".clone(), choices, mut_picked))
+        }
+    }
+    // tags: sorted unique of tags in scope union picked tags, by casefold
+    let mut_tagset: Vec<str> = []
+    for tag in scope_tags {
+        let mut_found = false
+        for x in mut_tagset.clone() { if x == tag { mut_found = true } }
+        if !mut_found { mut_tagset.push(tag.clone()) }
+    }
+    for tag in f.tags.clone() {
+        let mut_found = false
+        for x in mut_tagset.clone() { if x == tag { mut_found = true } }
+        if !mut_found { mut_tagset.push(tag.clone()) }
+    }
+    // stable sort by casefold
+    let sorted_tags: Vec<str> = []
+    for tag in mut_tagset {
+        let next: Vec<str> = []
+        let inserted = false
+        for j in 0..sorted_tags.len() {
+            if !inserted && t19_cmp_utf8(t19_casefold(tag.clone()), t19_casefold(sorted_tags[j].clone())) < 0 {
+                next.push(tag.clone()); inserted = true
+            }
+            next.push(sorted_tags[j].clone())
+        }
+        if !inserted { next.push(tag.clone()) }
+        sorted_tags = next
+    }
+    let tag_choices: Vec<(str, str, str)> = []
+    for tag in sorted_tags { tag_choices.push((tag.clone(), "#${tag}".clone(), "".clone())) }
+    entries.push(t19_menu_make("tags".clone(), "tags".clone(), "Tags".clone(), "i-tag".clone(), tag_choices, f.tags.clone()))
+    entries
+}
+
+pub fn t19_filter_with_q(f: T19Filter, q: str) -> T19Filter {
+    let out = f.clone()
+    out.q = vsuite.trim(q.clone())
+    out
+}
+
+pub fn t19_filter_with_project(f: T19Filter, project: str) -> T19Filter {
+    let out = f.clone()
+    out.project = t19_clean_project(project)
+    out
+}
+
+/// Django TaskFilter.to_config(), same keys/order and normalized values.
+pub fn t19_filter_to_config(f: T19Filter) -> str {
+    let tags: Vec<str> = []
+    for x in f.tags.clone() { tags.push(t00_jstr(x)) }
+    let ex: Vec<str> = []
+    for x in f.exclude_tags.clone() { ex.push(t00_jstr(x)) }
+    let due: Vec<str> = []
+    for x in f.due.clone() { due.push(t00_jstr(x)) }
+    let hl: Vec<str> = []
+    for x in f.hidden_lanes.clone() { hl.push(t00_jstr(x)) }
+    let cg: Vec<str> = []
+    for x in f.collapsed_groups.clone() { cg.push(t00_jstr(x)) }
+    let hp: Vec<str> = []
+    for x in f.hidden_props.clone() { hp.push(t00_jstr(x)) }
+    let field_parts: Vec<str> = []
+    let mut_fields: Vec<(str, Vec<str>)> = []
+    for pair in f.fields.clone() { mut_fields.push(pair.clone()) }
+    // T19Filter.fields is sorted by key; keep that order (Python sorted output).
+    for pair in mut_fields {
+        let vals: Vec<str> = []
+        for v in pair.1 { vals.push(t00_jstr(v)) }
+        field_parts.push("${t00_jstr(pair.0)}:[${std.text.join(vals, ",")}]")
+    }
+    let fields_json = "{${std.text.join(field_parts, ",")}}"
+    t00_jobj([
+        ("tags", "[${std.text.join(tags, ",")}]"),
+        ("exclude_tags", "[${std.text.join(ex, ",")}]"),
+        ("due", "[${std.text.join(due, ",")}]"),
+        ("q", t00_jstr(f.q.clone())),
+        ("hidden_lanes", "[${std.text.join(hl, ",")}]"),
+        ("show_done", t00_jbool(f.show_done)),
+        ("sort", t00_jstr(f.sort.clone())),
+        ("sort_dir", t00_jstr(f.sort_dir.clone())),
+        ("group", t00_jstr(f.group.clone())),
+        ("collapsed_groups", "[${std.text.join(cg, ",")}]"),
+        ("project", t00_jstr(f.project.clone())),
+        ("fields", fields_json),
+        ("hidden_props", "[${std.text.join(hp, ",")}]"),
+        ("columns", t00_jstr(f.columns.clone())),
+    ])
+}
+
+/// Python dict/list equality for session config comparisons (key order ignored).
+pub fn t19_json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                match try { std.num.parse_f64(av.text.clone())? } catch { _ => return av.text == bv.text } {
+                    af => match try { std.num.parse_f64(bv.text.clone())? } catch { _ => return av.text == bv.text } {
+                        bf => return af == bf,
+                    },
+                }
+            },
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() { if !t19_json_same(ai[i].clone(), bi[i].clone()) { return false } }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let mut_found = false
+                    for j in 0..bk.len() {
+                        if ak[i] == bk[j] {
+                            if !t19_json_same(av[i].clone(), bv[j].clone()) { return false }
+                            mut_found = true
+                            break
+                        }
+                    }
+                    if !mut_found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}

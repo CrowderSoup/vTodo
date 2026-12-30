@@ -1,0 +1,143 @@
+/// T23: committed live events for user-scoped SSE. Events are stored in object KV
+/// (bounded ring of 500) and broadcast only to the user channels with workspace
+/// access. The Worker holds the SSE stream; heartbeats never call the object.
+namespace vtodo
+
+fn t23_pad12(n: i64) -> str {
+    let s = "${n}"
+    let out = s.clone()
+    while out.len() < 12 { out = "0${out}" }
+    out
+}
+
+fn t23_live_event_key(seq: i64) -> str { "t23:live:event:${t23_pad12(seq)}" }
+
+fn t23_live_access(o: artery.Durable, ws: i64, uid: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    if ws <= 0 || uid <= 0 { return false }
+    let rows = o.sql("SELECT 1 AS y FROM workspaces_workspace WHERE id = ? AND owner_id = ? UNION SELECT 1 AS y FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [t00_value(ws), t00_value(uid), t00_value(ws), t00_value(uid)])?
+    rows.len() > 0
+}
+
+fn t23_live_recipients(o: artery.Durable, ws: i64) -> Vec<i64> needs { artery.Storage } fails { artery.BindingError } {
+    let out: Vec<i64> = []
+    let rows = o.sql("SELECT owner_id AS uid FROM workspaces_workspace WHERE id = ? AND owner_id IS NOT NULL UNION SELECT user_id AS uid FROM workspaces_membership WHERE workspace_id = ? ORDER BY uid", [t00_value(ws), t00_value(ws)])?
+    for r in rows {
+        let uid = r.int("uid")
+        if uid > 0 && !out.contains(uid) { out.push(uid) }
+    }
+    out
+}
+
+/// Records one committed change and wakes the connected user channels for its workspace.
+pub fn t23_live_emit(o: artery.Durable, workspace_id: i64, kind: str, action: str, ref_id: i64, now: str) -> i64 needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    if workspace_id <= 0 { return 0 }
+    let prev_raw = o.get("t23:live:seq")? ?? "0"
+    let prev: i64 = try { std.num.parse_i64(prev_raw)? } catch { _ => 0 }
+    let seq = prev + 1
+    let ev = t00_jobj([
+        ("seq", t00_jnum(seq)), ("workspace_id", t00_jnum(workspace_id)),
+        ("kind", t00_jstr(kind)), ("action", t00_jstr(action)),
+        ("id", t00_jnum(ref_id)), ("at", t00_jstr(now)),
+    ])
+    o.put("t23:live:seq", "${seq}")?
+    o.put(t23_live_event_key(seq), ev.clone())?
+    if seq > 500 {
+        let old = seq - 500
+        let _ = o.delete(t23_live_event_key(old))?
+    }
+    let wire = "${ev}\nid: ${seq}"
+    for uid in t23_live_recipients(o, workspace_id)? {
+        let _ = vsuite.live_publish(o, "user:${uid}", wire.clone())?
+    }
+    seq
+}
+
+/// Records many changes in one pass: recipients and sequence loaded once. The replay
+/// ring keeps the latest 500 events, as single emits do, and live subscribers get those.
+pub fn t23_live_emit_many(o: artery.Durable, workspace_id: i64, kind: str, action: str, ids: Vec<i64>, now: str) -> i64 needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    if workspace_id <= 0 || ids.len() == 0 { return 0 }
+    let prev_raw = o.get("t23:live:seq")? ?? "0"
+    let prev: i64 = try { std.num.parse_i64(prev_raw)? } catch { _ => 0 }
+    let total = ids.len().to_i64()
+    let final_seq = prev + total
+    let first_keep = if final_seq > 500 { final_seq - 499 } else { 1 }
+    let recipients = t23_live_recipients(o, workspace_id)?
+    for idx in 0..ids.len() {
+        let seq = prev + idx.to_i64() + 1
+        if seq < first_keep { continue }
+        let ref_id = ids[idx]
+        let ev = t00_jobj([
+            ("seq", t00_jnum(seq)), ("workspace_id", t00_jnum(workspace_id)),
+            ("kind", t00_jstr(kind.clone())), ("action", t00_jstr(action.clone())),
+            ("id", t00_jnum(ref_id)), ("at", t00_jstr(now.clone())),
+        ])
+        o.put(t23_live_event_key(seq), ev.clone())?
+        let wire = "${ev}\nid: ${seq}"
+        for uid in recipients.clone() {
+            let _ = vsuite.live_publish(o, "user:${uid}", wire.clone())?
+        }
+    }
+    if prev > 0 {
+        let old = prev - 499
+        if old < 1 { old = 1 }
+        while old <= prev && old < first_keep {
+            let _ = o.delete(t23_live_event_key(old))?
+            old += 1
+        }
+    }
+    o.put("t23:live:seq", "${final_seq}")?
+    final_seq
+}
+
+fn t23_live_replay_one(o: artery.Durable, uid: i64, reply_tag: str, ev: str) -> bool needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(v) = t00_parse(ev.clone()) else { return false }
+    let ws = t00_i64_arg(v.clone(), "workspace_id", 0)
+    if !t23_live_access(o, ws, uid)? { return false }
+    let seq = t00_i64_arg(v, "seq", 0)
+    let wire = "${ev}\nid: ${seq}"
+    if reply_tag.len() > 0 {
+        let _ = artery.Sockets.broadcast(o, wire, artery.Broadcast { tag: reply_tag.clone(), except: "" })?
+    } else {
+        let _ = vsuite.live_publish(o, "user:${uid}", wire)?
+    }
+    true
+}
+
+pub fn t23_live_replay(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let uid = t00_i64_arg(args.clone(), "user_id", 0)
+    let cursor = t00_i64_arg(args.clone(), "cursor", 0)
+    let reply_tag = t00_str_arg(args.clone(), "reply_tag", "")
+    let mut_sent: i64 = 0
+    let mut_latest: i64 = 0
+    let list = o.list(artery.StorageList { prefix: "t23:live:event:", start: "", limit: 600 })?
+    for st in list {
+        let .Some(v) = t00_parse(st.value.clone()) else { continue }
+        let seq = t00_i64_arg(v.clone(), "seq", 0)
+        if seq > mut_latest { mut_latest = seq }
+        if seq <= cursor { continue }
+        if t23_live_replay_one(o, uid, reply_tag.clone(), st.value.clone())? { mut_sent += 1 }
+    }
+    t00_ok([("sent", t00_jnum(mut_sent)), ("latest", t00_jnum(mut_latest)), ("cursor", t00_jnum(cursor))])
+}
+
+pub fn t23_live_status(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let _ = args
+    let seq_raw = o.get("t23:live:seq")? ?? "0"
+    let seq: i64 = try { std.num.parse_i64(seq_raw)? } catch { _ => 0 }
+    let list = o.list(artery.StorageList { prefix: "t23:live:event:", start: "", limit: 600 })?
+    let sockets = artery.Sockets.sockets(o)?
+    t00_ok([("seq", t00_jnum(seq)), ("events", t00_jnum(list.len().to_i64())), ("sockets", t00_jnum(sockets.len().to_i64()))])
+}
+
+pub fn t23_live_publish_test(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
+    let ws = t00_i64_arg(args.clone(), "workspace_id", 0)
+    let kind = t00_str_arg(args.clone(), "kind", "task")
+    let action = t00_str_arg(args.clone(), "action", "updated")
+    let id = t00_i64_arg(args.clone(), "id", 0)
+    let now = t00_str_arg(args.clone(), "now", "")
+    let seq = t23_live_emit(o, ws, kind, action, id, now)?
+    t00_ok([("seq", t00_jnum(seq))])
+}

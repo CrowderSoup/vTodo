@@ -1,0 +1,343 @@
+/// T04 routes: API auth, me, agents, sign-out and the installed Android Google endpoint.
+namespace vtodo
+
+pub fn t04_now_i64(req: artery.Request) -> i64 needs { artery.RequestData } {
+    let raw = req.header("x-vtodo-now") ?? ""
+    try { std.num.parse_i64(raw)? } catch { _ => 0 }
+}
+
+pub fn t04_now_iso(req: artery.Request) -> str needs { artery.RequestData } {
+    req.header("x-vtodo-now-iso") ?? "1970-01-01T00:00:00Z"
+}
+
+fn t04_json_resp(status: u16, body: str) -> artery.Response {
+    let r = artery.Response.text(status, body)
+    r.headers.set("content-type", "application/json")
+    r
+}
+
+fn t04_json_error(status: u16, detail: str) -> artery.Response {
+    t04_json_resp(status, t00_jobj([("detail", t00_jstr(detail))]))
+}
+
+pub fn t04_bearer_token(req: artery.Request) -> str needs { artery.RequestData } {
+    let h = req.header("authorization") ?? ""
+    let t = vsuite.trim(h)
+    let low = vsuite.lower(t[0..if t.len() < 7 { t.len() } else { 7 }.clone()])
+    if low.starts_with("token ") { return vsuite.trim(t[6..t.len()].clone()) }
+    if low.starts_with("bearer ") { return vsuite.trim(t[7..t.len()].clone()) }
+    ""
+}
+
+fn t04_csrf_detail(req: artery.Request, origin: str) -> str needs { artery.RequestData } {
+    let from = req.header("origin") ?? ""
+    if from.len() > 0 {
+        if from != origin { return "Origin checking failed - ${from} does not match any trusted origins." }
+    } else if origin.starts_with("https://") {
+        let referer = req.header("referer") ?? ""
+        if referer.len() == 0 { return "Referer checking failed - no Referer." }
+        if !referer.starts_with("${origin}/") { return "Referer checking failed - ${referer} does not match any trusted origins." }
+    }
+    let cookie_token = req.cookie(vsuite.csrf_cookie_name(origin.clone())) ?? ""
+    if cookie_token.len() == 0 { return "CSRF cookie not set." }
+    if cookie_token.len() < 32 || cookie_token.len() > 128 { return "CSRF cookie has incorrect length." }
+    let given: str = if req.header("x-csrftoken") is .Some(v) { v } else {"" }
+    if given.len() == 0 { return "CSRF token missing." }
+    if given.len() < 32 || given.len() > 256 { return "CSRF token from the 'X-Csrftoken' HTTP header has incorrect length." }
+    "CSRF token from the 'X-Csrftoken' HTTP header incorrect."
+}
+
+pub fn t04_auth_call(req: artery.Request, origin: str, path: str, extra: str) -> str needs { Data, artery.Vars, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+    let token = t04_bearer_token(req)
+    let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    if token.len() == 0 && session.len() > 0 {
+        let m = req.method
+        let unsafe = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
+        if unsafe {
+            let (ok_csrf, _, _) = t19_csrf_check(req.clone(), origin.clone())?
+            if !ok_csrf {
+                let detail = t04_csrf_detail(req.clone(), origin.clone())
+                return t00_jobj([("ok", t00_jbool(false)), ("error", t00_jstr("csrf_failed")), ("detail", t00_jstr(detail))])
+            }
+        }
+    }
+    let now = t04_now_iso(req)
+    let extra_part = if extra.len() > 0 { ",$extra" } else { "" }
+    let pub = artery.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let old = artery.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
+    let old_mcp = artery.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
+    let mcp_new = "${pub}/mcp"
+    let mcp_old = "${old_mcp}/mcp"
+    let act_as = req.header("x-vtodo-act-as") ?? ""
+    let ws_hdr = req.header("x-workspace-id") ?? ""
+    let skip_act_as = path == "/api/v1/mcp/whoami/"
+    let args = "{\"token\":${t00_jstr(token)},\"session\":${t00_jstr(session)},\"now\":${t00_jstr(now)},\"path\":${t00_jstr(path)},\"act_as\":${t00_jstr(act_as)},\"workspace_header\":${t00_jstr(ws_hdr)},\"api_old\":${t00_jstr("${old}/api/v1/")},\"api_new\":${t00_jstr("${pub}/api/v1/")},\"mcp_old\":${t00_jstr(mcp_old)},\"mcp_new\":${t00_jstr(mcp_new)},\"skip_act_as\":${t00_jbool(skip_act_as)}$extra_part}"
+    Data.t04_auth_api(Data.named("vTodo"), args)?
+}
+
+fn t04_auth_ok(res_json: str) -> bool {
+    let .Some(v) = t00_parse(res_json) else { return false }
+    t00_value_bool(t00_at(v, "ok")) ?? false
+}
+
+fn t04_auth_error_code(res_json: str) -> str {
+    let .Some(v) = t00_parse(res_json) else { return "invalid_token" }
+    if t00_value_bool(t00_at(v.clone(), "ok")) ?? false { return "" }
+    t00_str_arg(v, "error", "")
+}
+
+fn t04_auth_unauth() -> artery.Response {
+    let r = t04_json_error(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", "Token")
+    r
+}
+
+fn t04_forbidden() -> artery.Response {
+    t04_json_error(403, "You do not have permission to perform this action.")
+}
+
+fn t04_method_not_allowed(method: str) -> artery.Response {
+    t04_json_error(405, "Method \"${method}\" not allowed.")
+}
+
+fn t04_allow_for(path: str) -> str {
+    let (fp, _fmt) = t15_format_path(path.clone())
+    let path = fp
+    if path == "/api/v1/me/" || path == "/api/v1/mcp/whoami/" || path == "/api/v1/agents/" { return "GET, HEAD, OPTIONS".clone() }
+    if path == "/api/v1/auth/sign-out/" { return "POST, OPTIONS".clone() }
+    if path == "/api/v1/auth/google/" { return "GET, POST, HEAD, OPTIONS".clone() }
+    "".clone()
+}
+
+fn t04_auth_fail_default(req: artery.Request, auth_json: str) -> artery.Response needs { artery.RequestData } {
+    let code = t04_auth_error_code(auth_json.clone())
+    if code == "csrf_failed" {
+        let .Some(v) = t00_parse(auth_json) else { return t04_json_error(403, "CSRF Failed: CSRF cookie not set.") }
+        return t04_json_error(403, "CSRF Failed: ${t00_str_arg(v, "detail", "CSRF cookie not set.")}")
+    }
+    if code == "bad_act_as" { return t04_json_error(400, "X-Vtodo-Act-As must be an agent's id.") }
+    if code == "agent_act_as_forbidden" { return t04_json_error(403, "An agent can't act as another agent.") }
+    if code == "device_act_as_forbidden" { return t04_json_error(403, "Device-authorized apps can't act as an agent.") }
+    if code == "no_agent" {
+        let raw = vsuite.trim(req.header("x-vtodo-act-as") ?? "")
+        return t04_json_error(403, "You have no agent with id ${raw}.")
+    }
+    if code == "invalid_token" {
+        let h = vsuite.lower(req.header("authorization") ?? "")
+        if h.starts_with("token ") {
+            let r = t04_json_error(401, "Invalid token.")
+            r.headers.set("www-authenticate", "Token")
+            return r
+        }
+    }
+    t04_auth_unauth()
+}
+
+fn t04_whoami_unauth(req: artery.Request, auth_json: str) -> artery.Response needs { artery.RequestData } {
+    let code = t04_auth_error_code(auth_json.clone())
+    let h = vsuite.lower(req.header("authorization") ?? "")
+    let mut_www = "Bearer realm=\"api\"".clone()
+    if code == "expired_token" {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\"".clone()
+    } else if code == "invalid_resource" {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\"".clone()
+    } else if code == "invalid_token" && h.starts_with("bearer ") {
+        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\"".clone()
+    }
+    let r = t04_json_error(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", mut_www)
+    r
+}
+
+/// Checks a signed RS256 ID token against a JWKS document (Google or Antigen).
+/// Returns the verified payload, or nothing. `nonce` is checked when non-empty.
+pub fn t04_verify_jwt(jwt: str, keys_doc: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> Option<std.json.Value> needs { artery.Crypto } {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || jwt.len() > 40000 { return .None }
+    let .Some(hb) = vsuite.unb64(parts[0].clone()) else { return .None }
+    let .Some(pb) = vsuite.unb64(parts[1].clone()) else { return .None }
+    let .Some(sb) = vsuite.unb64(parts[2].clone()) else { return .None }
+    let .Some(head) = vsuite.parsed(std.text.from_utf8_lossy(hb)) else { return .None }
+    let .Some(payload) = vsuite.parsed(std.text.from_utf8_lossy(pb)) else { return .None }
+    if vsuite.text_at(head.clone(), "alg") != .Some("RS256") { return .None }
+    let kid = vsuite.text_at(head.clone(), "kid") ?? ""
+    let found: Vec<str> = []
+    for k in vsuite.list_at(keys_doc.clone(), "keys") ?? [] {
+        if vsuite.text_at(k.clone(), "kty") != .Some("RSA") || (vsuite.text_at(k.clone(), "use") ?? "sig") != "sig" || (vsuite.text_at(k.clone(), "alg") ?? "RS256") != "RS256" { continue }
+        let kkid = vsuite.text_at(k.clone(), "kid") ?? ""
+        if kid.len() > 0 && kkid != kid { continue }
+        let o = vsuite.Obj.new()
+        o.text("kty", "RSA")
+        o.text("n", vsuite.text_at(k.clone(), "n") ?? "")
+        o.text("e", vsuite.text_at(k.clone(), "e") ?? "")
+        found.push(o.done())
+    }
+    if found.len() != 1 { return .None }
+    let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    let ok = try { artery.verify("RS256", found[0].clone(), sb, signed)? } catch { _ => false }
+    if !ok { return .None }
+    if vsuite.text_at(payload.clone(), "iss") != .Some(issuer.clone()) { return .None }
+    let aud_ok: bool = vsuite.text_at(payload.clone(), "aud") == .Some(client.clone())
+    let mut_aud = aud_ok
+    if vsuite.list_at(payload.clone(), "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { mut_aud = true } } }
+        if list.len() > 1 && vsuite.text_at(payload.clone(), "azp") != .Some(client.clone()) { mut_aud = false }
+    }
+    if !mut_aud || (vsuite.text_at(payload.clone(), "azp") ?? client) != client { return .None }
+    if (vsuite.int_at(payload.clone(), "exp") ?? 0) <= now - 60 { return .None }
+    if (vsuite.int_at(payload.clone(), "iat") ?? 0) > now + 60 { return .None }
+    if nonce.len() > 0 && vsuite.text_at(payload.clone(), "nonce") != .Some(nonce.clone()) { return .None }
+    if (vsuite.text_at(payload.clone(), "sub") ?? "").len() == 0 { return .None }
+    .Some(payload)
+}
+
+fn t04_id_claims_json(issuer: str, sub: str, payload: std.json.Value) -> str {
+    let email = vsuite.text_at(payload.clone(), "email") ?? ""
+    let ready = match vsuite.value_at(payload.clone(), "email_verified") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => vsuite.lower(value.clone()) == "true",
+        _ => false,
+    }
+    let picture = vsuite.text_at(payload.clone(), "picture") ?? ""
+    t00_jobj([
+        ("issuer", t00_jstr(issuer)), ("sub", t00_jstr(sub)),
+        ("email", t00_jstr(email)), ("email_verified", t00_jbool(ready)),
+        ("name", t00_jstr(vsuite.text_at(payload.clone(), "name") ?? "")),
+        ("given_name", t00_jstr(vsuite.text_at(payload.clone(), "given_name") ?? "")),
+        ("family_name", t00_jstr(vsuite.text_at(payload.clone(), "family_name") ?? "")),
+        ("preferred_username", t00_jstr(vsuite.text_at(payload.clone(), "preferred_username") ?? "")),
+        ("picture", t00_jstr(picture)),
+    ])
+}
+
+fn t04_has_tasks_scope(auth_json: str) -> bool {
+    let .Some(v) = t00_parse(auth_json.clone()) else { return false }
+    if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return true }
+    let scope = t00_str_arg(v, "scope", "")
+    for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
+    false
+}
+
+pub fn t04_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+    let (eff_path, eff_fmt) = t15_format_path(path.clone())
+    let path = if eff_fmt.len() > 0 { eff_path } else { path.clone() }
+    if path == "/api/v1/me/" {
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        let r = t04_json_resp(200, t00_jobj([
+            ("id", t00_jnum(t00_i64_arg(v.clone(), "id", 0))),
+            ("username", t00_jstr(t00_str_arg(v.clone(), "username", ""))),
+            ("display_name", t00_jstr(t00_str_arg(v, "display_name", ""))),
+        ]))
+        return .Some(r)
+    }
+    if path == "/api/v1/auth/sign-out/" {
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "POST" { return .Some(t04_method_not_allowed(method.clone())) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        if t00_str_arg(v.clone(), "auth_type", "") == "device" {
+            let did = t00_i64_arg(v, "device_token_id", 0)
+            let args = t00_jobj(t10_with_receipt(req.clone(), [("device_token_id", t00_jnum(did))]))
+            let _ = Data.t04_sign_out(Data.named("vTodo"), args)?
+        }
+        let r = artery.Response { status: 204, headers: artery.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
+        return .Some(r)
+    }
+    if path == "/api/v1/mcp/whoami/" {
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_whoami_unauth(req.clone(), auth)) }
+        let .Some(v) = t00_parse(auth.clone()) else { return .Some(t04_whoami_unauth(req.clone(), auth)) }
+        if t00_str_arg(v.clone(), "auth_type", "") != "oauth" { return .Some(t04_whoami_unauth(req.clone(), auth)) }
+        if t00_str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" {
+            return .Some(t04_forbidden())
+        }
+        let scope = t00_str_arg(v.clone(), "scope", "")
+        let mut_has: bool = false
+        for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { mut_has = true } }
+        if !mut_has { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
+        let r = t04_json_resp(200, t00_jobj([
+            ("user_id", t00_jnum(t00_i64_arg(v.clone(), "user_id", 0))),
+            ("username", t00_jstr(t00_str_arg(v, "username", ""))),
+        ]))
+        return .Some(r)
+    }
+    if path == "/api/v1/agents/" {
+        let auth = t04_auth_call(req.clone(), origin.clone(), path.clone(), "")?
+        if !t04_auth_ok(auth.clone()) { return .Some(t04_auth_fail_default(req.clone(), auth)) }
+        if !t04_has_tasks_scope(auth.clone()) { return .Some(t04_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(t04_method_not_allowed(method.clone())) }
+        let .Some(v) = t00_parse(auth) else { return .Some(t04_auth_unauth()) }
+        let args = t00_jobj([("account_id", t00_jnum(t00_i64_arg(v, "account_id", 0)))])
+        let body = Data.t04_agents(Data.named("vTodo"), args)?
+        return .Some(t04_json_resp(200, body))
+    }
+    if path == "/api/v1/auth/google/" {
+        let client_id = artery.Vars.get("GOOGLE_CLIENT_ID") ?? ""
+        if method == "GET" || method == "HEAD" {
+            if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
+            return .Some(t04_json_resp(200, t00_jobj([("client_id", t00_jstr(client_id))])))
+        }
+        if method != "POST" { return .Some(t04_method_not_allowed(method.clone())) }
+        if client_id.len() == 0 { return .Some(t04_json_error(503, "Google sign-in is not configured on this server.")) }
+        // DRF reads the body first: bad JSON is a 400, no body is simply no token.
+        let text = req.text()
+        let body = match t00_parse(text.clone()) {
+            .Some(v) => v,
+            .None => {
+                if text.len() > 0 { return .Some(t14_parse_json_error(text)) }
+                std.json.Value.Null
+            }
+        }
+        let raw = vsuite.trim(t00_str_arg(body.clone(), "id_token", ""))
+        if raw.len() == 0 { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let now = t04_now_i64(req.clone())
+        let cert_res = try { artery.Fetch.send(artery.Request { url: "https://www.googleapis.com/oauth2/v3/certs" })? } catch { artery.BindingError { .. } => return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        if cert_res.status != 200 { return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        let .Some(keys) = t00_parse(cert_res.text_body()) else { return .Some(t04_json_error(503, "Couldn't reach Google to check that sign-in.")) }
+        // Google's issuer variants and no nonce requirement for Android ID tokens.
+        let raw_parts = raw.clone().split(".")
+        if raw_parts.len() != 3 { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let .Some(part1) = vsuite.unb64(raw_parts[1].clone()) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let .Some(pre) = t00_parse(std.text.from_utf8_lossy(part1)) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let iss = t00_str_arg(pre.clone(), "iss", "")
+        if iss != "accounts.google.com" && iss != "https://accounts.google.com" { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let .Some(payload) = t04_verify_jwt(raw.clone(), keys, iss, client_id, "", now) else { return .Some(t04_json_error(401, "Google didn't accept that sign-in. Try again.")) }
+        let sub = t00_str_arg(payload.clone(), "sub", "")
+        let verified = match vsuite.value_at(payload.clone(), "email_verified") {
+            .Some(.Bool { value }) => value,
+            .Some(.Str { value }) => value == "true",
+            _ => false,
+        }
+        if !verified { return .Some(t04_json_error(403, "Your account's email isn't verified.")) }
+        let email = t00_str_arg(payload.clone(), "email", "")
+        let device_name = t00_str_arg(body, "device_name", "")
+        let args = t00_jobj(t10_with_receipt(req.clone(), [
+            ("email", t00_jstr(email)), ("email_verified", t00_jbool(verified)),
+            ("name", t00_jstr(t00_str_arg(payload.clone(), "name", ""))),
+            ("given_name", t00_jstr(t00_str_arg(payload.clone(), "given_name", ""))),
+            ("family_name", t00_jstr(t00_str_arg(payload.clone(), "family_name", ""))),
+            ("preferred_username", t00_jstr(t00_str_arg(payload.clone(), "preferred_username", ""))),
+            ("picture", t00_jstr(t00_str_arg(payload.clone(), "picture", ""))),
+            ("device_name", t00_jstr(device_name)), ("now", t00_jstr(t04_now_iso(req.clone()))),
+        ]))
+        let out = Data.t04_google_sign_in(Data.named("vTodo"), args)?
+        let .Some(ov) = t00_parse(out.clone()) else { return .Some(t04_json_error(500, "Server error.")) }
+        if !(t00_value_bool(t00_at(ov.clone(), "ok")) ?? false) {
+            let err = t00_str_arg(ov, "error", "")
+            if err == "signup_closed" { return .Some(t04_json_error(403, "vtodo isn't open for signups right now.")) }
+            if err == "email_unverified" { return .Some(t04_json_error(403, "Your account's email isn't verified.")) }
+            if err == "account_disabled" { return .Some(t04_json_error(403, "This account is disabled.")) }
+            return .Some(t04_json_error(400, "Google sign-in failed."))
+        }
+        let token = t00_str_arg(ov.clone(), "token", "")
+        let _ = sub
+        return .Some(t04_json_resp(200, t00_jobj([("token", t00_jstr(token))])))
+    }
+    .None
+}

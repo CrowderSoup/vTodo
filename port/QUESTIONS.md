@@ -1,0 +1,12 @@
+# vTodo questions for Aaron
+
+No open questions remain; all earlier choices are settled by owner decisions and `RULES.md` (see `HARD-PARTS.md`, `DATA.md`, `ADDRESSES.md`, `SLICES.md`, `BUGS.md`).
+
+Resolved:
+- **`due_time`:** local wall time everywhere. Web and Android display the stored time unchanged for every member of a shared workspace regardless of each person's zone (reminders use the phone's own zone); only iCal export/import (`TZID`, caller's account zone) and Google Calendar sync (connection owner's zone + snapshot version so existing non-UTC events update once) interpret it. Applies also to recurrence completion date (BUGS #8 fixed upstream).
+- **vUpload:** shared Worker; its files move with the same keys (`vtodo/<file id>`), same ids/owner ids; limits and type checks exactly as `vHub-blood/port/VUPLOAD.md`; vTodo uses the service binding.
+- **Email:** waitlist and invite emails wait for Resend within the request, with a timeout, so failures behave as today (waitlist HTTP 400; invite error message and SiteInvite deleted). No outbox retry for these synchronous sends.
+- **New Antigen people:** today's sign-up mode and invites still apply; linking a verified-email first sign-in to a known account is never blocked by sign-up mode/invites.
+- **Antigen/sessions/addresses:** website sign-in is Antigen via `vSuite-blood/common`; only old web sign-in with Google/Pocket ID (allauth routes) goes; vTodo's own `/admin-panel/` siteadmin page stays exactly as today; no Django admin site is mounted; signed-in websites sign in once more; hostnames move to `todo.crowder.cloud` with old addresses still answered (pages redirect temporarily, program endpoints answer at both, per-host OAuth metadata/resources, assetlinks both); installed Android Google endpoints stay until an Antigen Android app is out.
+- **Storage:** one SQLite-backed Durable Object holds every vTodo table (45: 43 existing + `auth_account_links` + `request_receipts`), all existing rows survive, no D1/per-workspace objects/triggers; every write request carries a Worker-generated random id and stores `(id, answer)` with its writes, retrying the same id briefly and expiring receipts after a day.
+- **Other:** vHub/vHub REST contract in `CONTRACT.md` §8; all OAuth clients/grants/agent/device tokens/tokens/signed links survive; old sessions need not keep login; documentation and port rules as in the committed plan.

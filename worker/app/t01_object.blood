@@ -1,0 +1,1095 @@
+/// T01: the single SQLite-backed Durable Object for every vTodo table, repeatable loading,
+/// row-by-row verification, request receipts, and id probes.
+namespace vtodo
+
+@derive(std.Json)
+pub struct T01Result {
+    pub ok: bool,
+    pub error: str = "",
+    pub table: str = "",
+    pub cursor: i64 = 0,
+    pub loaded: i64 = 0,
+    pub inserted: i64 = 0,
+    pub replayed: bool = false,
+    pub answer: str = "",
+}
+
+@derive(std.Json)
+pub struct T01Finish {
+    pub ok: bool,
+    pub error: str = "",
+    pub tables: i64 = 0,
+    pub rows: i64 = 0,
+    pub sequences: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct T01VerifyPage {
+    pub ok: bool,
+    pub error: str = "",
+    pub table: str = "",
+    pub after: str = "",
+    pub next_after: str = "",
+    pub done: bool = false,
+    pub pks: Vec<str> = [],
+    pub hashes: Vec<str> = [],
+    pub bytes: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct T01Seq {
+    pub ok: bool,
+    pub error: str = "",
+    pub id: i64 = 0,
+    pub before: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct T01Count {
+    pub ok: bool,
+    pub error: str = "",
+    pub migrations: Vec<str> = [],
+    pub tables: i64 = 0,
+    pub indexed: i64 = 0,
+    pub triggers: i64 = 0,
+    pub integrity: str = "",
+    pub foreign_key_check: i64 = 0,
+    pub receipts: i64 = 0,
+}
+
+fn t(v: str) -> artery.Value { artery.Value.Text { value: v.clone() } }
+fn n(v: i64) -> artery.Value { artery.Value.Int { value: v } }
+
+fn t01_id_value(v: i64) -> artery.Value {
+    let safe: i64 = 9007199254740991
+    if v > safe || v < -safe { artery.Value.Text { value: "$v" } } else { artery.Value.Int { value: v } }
+}
+
+priv fn t01_safe_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn t01_sha256_hex(data: str) -> str {
+    let bytes = std.bytes.of_str(data)
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest)
+}
+
+priv fn t01_parse(s: str) -> Option<std.json.Value> {
+    (try std.json.Value.parse(s)).ok()
+}
+
+priv fn t01_table_exists(o: artery.Durable, table: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [t(table)])?
+    rows.len() > 0
+}
+
+priv fn t01_columns(o: artery.Durable, table: str) -> Vec<str> needs { artery.Storage } fails { artery.BindingError } {
+    let _ = o
+    t01_columns_of(table)
+}
+
+priv fn t01_cell_value(cell: std.json.Value) -> Option<artery.Value> {
+    match cell {
+        std.json.Value.Null => .Some(artery.Value.Null),
+        std.json.Value.Bool { value } => .Some(artery.Value.Int { value: if value { 1 } else { 0 } }),
+        std.json.Value.Number { value } => {
+            let text = value.text.clone()
+            match try { std.num.parse_i64(text.clone())? } catch { _ => {
+                match try { std.num.parse_f64(text.clone())? } catch { _ => return .None } {
+                    r => return .Some(artery.Value.Real { value: r }),
+                }
+            } } {
+                i => {
+                    // Artery 0.3.0's shim crosses SQL numbers as JS numbers, exact only to 2^53.
+                    // Big SQL integers bind as TEXT and SQLite's INTEGER affinity stores them
+                    // exactly; reads go through json_array (a JSON text) instead of JS numbers.
+                    let safe: i64 = 9007199254740991
+                    if i > safe || i < -safe { return .Some(artery.Value.Text { value: text.clone() }) }
+                    .Some(artery.Value.Int { value: i })
+                },
+            }
+        },
+        std.json.Value.Str { value } => .Some(artery.Value.Text { value: value.clone() }),
+        _ => .None,
+    }
+}
+
+/// An id cell as text; empty for NULL and anything that isn't an id.
+priv fn t01_id_text(cell: std.json.Value) -> str {
+    match cell {
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn t01_canonical_cell(out: str, v: artery.Value) -> str {
+    match v {
+        artery.Value.Null => "${out}n;",
+        artery.Value.Int { value } => "${out}i${value};",
+        artery.Value.Real { value } => "${out}r${value};",
+        artery.Value.Text { value } => "${out}s${value.len()}:${value};",
+        artery.Value.Blob { value } => "${out}b${value.len()}:${std.enc.hex_str(value.clone())};",
+    }
+}
+
+priv fn t01_row_hash(cols: Vec<str>, row: artery.Row) -> str {
+    let canon: str = ""
+    for i in 0..cols.len() {
+        let v: artery.Value = if i < row.values.len() { row.values[i].clone() } else { artery.Value.Null }
+        canon = t01_canonical_cell(canon, v)
+    }
+    t01_sha256_hex(canon)
+}
+
+priv fn t01_value_pk(v: artery.Value) -> str {
+    match v {
+        artery.Value.Null => "",
+        artery.Value.Int { value } => "$value",
+        artery.Value.Real { value } => "$value",
+        artery.Value.Text { value } => value.clone(),
+        artery.Value.Blob { value } => std.enc.hex_str(value.clone()),
+    }
+}
+
+priv fn t01_pk_in(cols: Vec<str>, row: artery.Row, pk: str) -> str {
+    for i in 0..cols.len() {
+        if cols[i] == pk && i < row.values.len() { return t01_value_pk(row.values[i]) }
+    }
+    ""
+}
+
+priv fn t01_row_hash_in(cols: Vec<str>, row: artery.Row) -> str {
+    t01_row_hash(cols, row)
+}
+
+priv fn t01_json_cell_canonical(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "n;",
+        std.json.Value.Str { value } => "s${value.len()}:${value};",
+        std.json.Value.Bool { value } => if value { "i1;" } else { "i0;" },
+        std.json.Value.Number { value } => {
+            let t = value.text.clone()
+            let mut_float: bool = false
+            for i in 0..t.len() {
+                let c = t.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { mut_float = true }
+            }
+            if mut_float { "r${t};" } else { "i${t};" }
+        },
+        _ => "x;",
+    }
+}
+
+priv fn t01_json_pk_text(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => "",
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Bool { value } => if value { "1" } else { "0" },
+        _ => "",
+    }
+}
+
+pub fn t01_apply_migrations(o: artery.Durable, migrations: Vec<T01Migration>) -> str needs { artery.Storage } fails { artery.BindingError } {
+    let mut_last: str = ""
+    for m in migrations {
+        let key = "schema:applied:${m.version}"
+        if o.get(key.clone())? is .None {
+            for stmt in m.statements {
+                let _ = o.exec(stmt, [])? // no catch: a failed migration stops init loudly
+            }
+            o.put(key, m.name.clone())?
+            mut_last = "${m.version}:${m.name}"
+        }
+    }
+    mut_last
+}
+
+/// The object schema and operations.
+@derive(artery.DurableObject) @artery.binding("DATA")
+pub service Data {
+    @artery.atomic
+    fn init(o: artery.Durable) fails { artery.BindingError };
+    @artery.atomic
+    fn t01_obj_call(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
+    fn t01_obj_call_wait(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_load_begin(o: artery.Durable, run: str, manifest_hash: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_load_step(o: artery.Durable, run: str, table: str, cursor: i64, rows_json: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_reset_load(o: artery.Durable, run: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str, baseline_json: str, baseline_sha: str) -> T01Finish fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_back_baseline_put(o: artery.Durable, chunks_json: str, slot: str, sha: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t01_back_baseline_part(o: artery.Durable, slot: str, action: str, index: i64, chunk: str, count: i64, sha: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t01_back_baseline_promote(o: artery.Durable) -> str fails { artery.BindingError };
+    fn t01_back_baseline_get(o: artery.Durable) -> str fails { artery.BindingError };
+
+    fn t01_load_status(o: artery.Durable, run: str) -> str fails { artery.BindingError };
+
+    fn t01_load_active(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t01_move_gate(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t01_move_status(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t01_move_open(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t01_move_close(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t01_move_reopen(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    fn t01_verify_table(o: artery.Durable, table: str, pk: str, after: str, max_bytes: i64) -> T01VerifyPage fails { artery.BindingError };
+
+    fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str fails { artery.BindingError };
+    fn t01_dump_sequences(o: artery.Durable) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_jobs_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_clock(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn alarm(o: artery.Durable) fails { artery.BindingError };
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError };
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
+    @artery.atomic
+    fn t23_jobs_plan(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_job_claim(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_job_finish(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_jobs_arm(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_job_purge(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_live_replay(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_live_status(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_live_publish_test(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_set_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_pop_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_session_message(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_page_data(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_connected(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_calendar_created(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_gcal_connection_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_gcal_connections_syncable(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_gcal_sync_snapshot(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_link_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_link_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_link_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_conn_synced(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_conn_failed(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_conn_revoked(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t23_gcal_disconnect_cleanup(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_export_run(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_export_ask(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_export_now_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t23_export_restore(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    fn t01_schema_counts(o: artery.Durable) -> T01Count fails { artery.BindingError };
+    fn t01_test_dump(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_probe_next_waitlist(o: artery.Durable, email: str, joined_at: str, request_id: str) -> T01Seq fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_receipt_write(o: artery.Durable, id: str, email: str, joined_at: str, now_iso: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_receipt_cleanup(o: artery.Durable, cutoff: str) -> T01Seq fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_test_change_email(o: artery.Durable, id: i64, email: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError };
+
+    fn t01_test_fk_off(o: artery.Durable) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_test_delete_waitlist(o: artery.Durable, id: i64) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t01_test_extra_waitlist(o: artery.Durable, email: str, joined_at: str) -> T01Result fails { artery.BindingError };
+
+    @artery.atomic
+    fn t08_create_human(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_create_shared(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_add_member(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_set_role(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_remove_member(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_create_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_update_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_delete_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_delete_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_handoff_user(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_probe_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_probe_attachment(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_probe_saved_filter(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t08_probe_agent(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t08_effective_memberships(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t08_resolve_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t08_snapshot(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t08_snapshot_pending(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t09_create_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t09_update_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t09_move_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t09_delete_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t09_apply_preset(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t09_snapshot_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t04_sign_in_session(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_logout(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t04_session_user(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_apply_mapping(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_google_sign_in(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_antigen_device(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_auth_api(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_sign_out(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t04_agents(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_agent_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_agent_rename(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_agent_reissue(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t04_agent_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    fn t06_authorize_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_create_grant(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_token(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t06_introspect(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_my_tokens(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_dcr_register(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t06_dcr_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t07_device_start(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t07_device_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t07_device_decide(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t12_reorder(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t13_export_data(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t16_comments_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t16_comment_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t16_comment_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t16_comment_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_task_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_attachments_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_attachment_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_finish_precheck(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t14_attachment_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_comment_attachments(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t14_comment_drop_empty(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_pending_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t14_pending_count(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t14_outbox_done(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t14_outbox_fail(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t17_account_tz(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_workspaces(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_assignees(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_projects_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_project_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t15_project_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t15_project_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t15_project_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_statuses_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_status_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t15_status_check_admin(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t15_status_patch(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t13_import(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_task_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_task_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_task_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_task_move(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_task_reschedule(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_claim(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_release(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_claim_next(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t10_task_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t10_tasks_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t10_task_activity(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t10_counts_refresh(o: artery.Durable) -> str fails { artery.BindingError };
+    fn t10_check_write(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t11_add_dependency(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t11_remove_dependency(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t11_move_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t11_move_tasks(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    /// Also keeps the session (messages shown once, workspace, last view).
+    @artery.atomic
+    fn t19_web_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+
+    @artery.atomic
+    fn t22_waitlist_prepare(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_waitlist_confirm(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_signup_mode(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_invite_prepare(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_invite_commit(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_invite_rollback(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_profile_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_api_token_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_api_token_regen(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_device_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_oauth_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_agent_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_agent_rename(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_agent_token(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_agent_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_status_color(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_saved_view_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_field_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_field_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_field_move(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_field_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_field_preset(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_flash(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_import_web(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    fn t21_export_web(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_session_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t22_admin_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_admin_mapping_review(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t21_tags_to_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t19_action(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t20_act(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    /// Also keeps the session (messages shown once, workspace, last view).
+    @artery.atomic
+    fn t20m_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t20m_complete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    /// Also keeps the session (messages shown once, workspace, last view).
+    @artery.atomic
+    fn t20c_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+    @artery.atomic
+    fn t20c_reschedule(o: artery.Durable, args_json: str) -> str fails { artery.BindingError };
+}
+
+pub layer Data.Live: Data needs { artery.Storage, artery.Sockets, artery.Vars, artery.Intl, ExportFiles } {
+    fn init(o: artery.Durable) fails { artery.BindingError } {
+        let _ = o.exec("PRAGMA foreign_keys = ON", [])?
+        let _ = t01_apply_migrations(o, t01_migrations())?
+    }
+
+    fn t01_obj_call(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
+        match t01_obj_gate_reason(o, op.clone())? {
+            .Some(reason) => "__VTODO_CLOSED__:${reason}",
+            .None => t01_obj_receipt_dispatch(o, op, args)?,
+        }
+    }
+    fn t01_obj_call_wait(o: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
+        match t01_obj_gate_reason(o, op.clone())? {
+            .Some(reason) => "__VTODO_CLOSED__:${reason}",
+            .None => t01_obj_receipt_dispatch(o, op, args)?,
+        }
+    }
+
+    fn t01_test_fk_off(o: artery.Durable) -> str fails { artery.BindingError } {
+        t01_impl_test_fk_off(o)?
+    }
+
+    fn t01_test_migration(o: artery.Durable, migrations_json: str) -> str fails { artery.BindingError } {
+        t01_impl_test_migration(o, migrations_json)?
+    }
+
+    fn t01_reset_load(o: artery.Durable, run: str) -> str fails { artery.BindingError } { t01_reset_load(o, run)? }
+    fn t01_back_baseline_put(o: artery.Durable, chunks_json: str, slot: str, sha: str) -> str fails { artery.BindingError } {
+        if t01_backbase_save(o, chunks_json, slot, sha)? { t00_jobj([("ok", "true")]) } else { t00_jobj([("ok", "false"), ("error", t00_jstr("bad baseline chunks"))]) }
+    }
+    fn t01_back_baseline_part(o: artery.Durable, slot: str, action: str, index: i64, chunk: str, count: i64, sha: str) -> str fails { artery.BindingError } {
+        t01_backbase_part(o, slot, action, index, chunk, count, sha)?
+    }
+    fn t01_back_baseline_promote(o: artery.Durable) -> str fails { artery.BindingError } { t01_backbase_promote(o)? }
+    fn t01_back_baseline_get(o: artery.Durable) -> str fails { artery.BindingError } { t01_backbase_get(o)? }
+    fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str fails { artery.BindingError } { t01_dump_table(o, table, after, limit)? }
+    fn t01_dump_sequences(o: artery.Durable) -> str fails { artery.BindingError } { t01_dump_sequences(o)? }
+    fn t23_jobs_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_jobs_state(o, args_json)? }
+    fn t23_clock(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_clock(o, args_json)? }
+    fn alarm(o: artery.Durable) fails { artery.BindingError } {
+        t01_impl_alarm(o)?
+    }
+    fn on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError } { t01_impl_on_connect(o, socket)? }
+    fn on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } { t01_impl_on_message(o, socket, text)? }
+    fn on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } { t01_impl_on_close(o, socket, code, reason)? }
+    fn t23_jobs_plan(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_jobs_plan(o, args_json)? }
+    fn t23_job_claim(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_job_claim(o, args_json)? }
+    fn t23_job_finish(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_job_finish(o, args_json)? }
+    fn t23_jobs_arm(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_jobs_arm(o, args_json)? }
+    fn t23_job_purge(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_job_purge(o, args_json)? }
+    fn t23_live_replay(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_live_replay(o, args_json)? }
+    fn t23_live_status(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_live_status(o, args_json)? }
+    fn t23_live_publish_test(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_live_publish_test(o, args_json)? }
+    fn t23_gcal_set_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_set_state(o, args_json)? }
+    fn t23_gcal_pop_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_pop_state(o, args_json)? }
+    fn t23_gcal_session_message(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_session_message(o, args_json)? }
+    fn t23_gcal_page_data(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_page_data(o, args_json)? }
+    fn t23_gcal_connected(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_connected(o, args_json)? }
+    fn t23_gcal_calendar_created(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_calendar_created(o, args_json)? }
+    fn t23_gcal_connection_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_connection_get(o, args_json)? }
+    fn t23_gcal_connections_syncable(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_connections_syncable(o, args_json)? }
+    fn t23_gcal_sync_snapshot(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_sync_snapshot(o, args_json)? }
+    fn t23_gcal_link_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_link_create(o, args_json)? }
+    fn t23_gcal_link_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_link_update(o, args_json)? }
+    fn t23_gcal_link_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_link_delete(o, args_json)? }
+    fn t23_gcal_conn_synced(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_conn_synced(o, args_json)? }
+    fn t23_gcal_conn_failed(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_conn_failed(o, args_json)? }
+    fn t23_gcal_conn_revoked(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_conn_revoked(o, args_json)? }
+    fn t23_gcal_disconnect_cleanup(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_gcal_disconnect_cleanup(o, args_json)? }
+    fn t23_export_run(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_export_run(o, args_json)? }
+    fn t23_export_ask(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_export_ask(o, args_json)? }
+    fn t23_export_now_state(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_export_now_state(o, args_json)? }
+    fn t23_export_restore(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t23_export_restore(o, args_json)? }
+
+    fn t01_load_active(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_load_active(o, args_json)? }
+    fn t01_move_gate(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_move_gate(o, args_json)? }
+    fn t01_move_status(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_move_status(o, args_json)? }
+    fn t01_move_open(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_move_open(o, args_json)? }
+    fn t01_move_close(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_move_close(o, args_json)? }
+    fn t01_move_reopen(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t01_move_reopen(o, args_json)? }
+
+    fn t01_load_begin(o: artery.Durable, run: str, manifest_hash: str) -> T01Result fails { artery.BindingError } {
+        if (o.get("move:ever_opened")? ?? "") == "1" { return T01Result { ok: false, error: "already open" } }
+        if run.len() == 0 || run.len() > 200 { return T01Result { ok: false, error: "bad run id" } }
+        let existing = o.get("load:run")? ?? ""
+        if existing.len() > 0 {
+            if existing != run { return T01Result { ok: false, error: "another run is active: ${existing}", table: "", cursor: 0, loaded: 0, inserted: 0, replayed: false, answer: "" } }
+            return T01Result { ok: true, replayed: true, answer: (o.get("load:manifest")? ?? "") }
+        }
+        o.put("load:run", run.clone())?
+        o.put("load:manifest", manifest_hash.clone())?
+        o.put("load:finished", "")?
+        T01Result { ok: true, answer: manifest_hash.clone() }
+    }
+
+    fn t01_load_step(o: artery.Durable, run: str, table: str, cursor: i64, rows_json: str) -> T01Result fails { artery.BindingError } {
+        if (o.get("move:ever_opened")? ?? "") == "1" { return T01Result { ok: false, error: "already open" } }
+        let current = o.get("load:run")? ?? ""
+        if current.len() == 0 { return T01Result { ok: false, error: "no load run begun" } }
+        if current != run { return T01Result { ok: false, error: "wrong run" } }
+        if (o.get("load:finished")? ?? "") == "1" { return T01Result { ok: false, error: "load already finished" } }
+        if cursor < 0 { return T01Result { ok: false, error: "negative cursor" } }
+        if !t01_safe_name(table) || !t01_table_exists(o, table)? { return T01Result { ok: false, error: "unknown table", table: table.clone() } }
+        let loaded: i64 = try { std.num.parse_i64(o.get("load:table:${table}:loaded")? ?? "0")? } catch { _ => 0 }
+        let hash = t01_sha256_hex(rows_json)
+        let step_key = "load:step:${run}:${table}:${cursor}"
+        let prior = o.get(step_key)?
+        if prior is .Some(old) {
+            if old != hash { return T01Result { ok: false, error: "same step cursor with different rows", table: table.clone(), cursor: cursor, loaded: loaded } }
+            return T01Result { ok: true, table: table.clone(), cursor: cursor, loaded: loaded, inserted: 0, replayed: true }
+        }
+        if cursor != loaded {
+            return T01Result { ok: false, error: "cursor is not the next loaded row", table: table.clone(), cursor: cursor, loaded: loaded }
+        }
+        if rows_json.len() > 5 * 1024 * 1024 { return T01Result { ok: false, error: "step rows are larger than 5 MB", table: table.clone(), cursor: cursor, loaded: loaded } }
+        let .Some(doc) = t01_parse(rows_json) else { return T01Result { ok: false, error: "rows are not JSON", table: table.clone(), cursor: cursor, loaded: loaded } }
+        let .List { items } = doc else { return T01Result { ok: false, error: "rows must be a list", table: table.clone(), cursor: cursor, loaded: loaded } }
+        if items.len() > 3000 { return T01Result { ok: false, error: "step has more than 3000 rows", table: table.clone(), cursor: cursor, loaded: loaded } }
+        let rows: Vec<std.json.Value> = []
+        for i in 0..items.len() { rows.push(items[i].clone()) }
+        let cols = t01_columns(o, table)?
+        if cols.len() == 0 { return T01Result { ok: false, error: "table has no columns", table: table.clone() } }
+        let col_sql: Vec<str> = []
+        let marks: Vec<str> = []
+        for c in cols { col_sql.push("\"${c}\""); marks.push("?") }
+        let sql = "INSERT INTO \"${table}\" (${std.text.join(col_sql, ", ")}) VALUES (${std.text.join(marks, ", ")})"
+        // Validate every row/cell BEFORE the first write. An atomic operation keeps
+        // whatever it wrote when it answers normally, even with ok:false.
+        let prepared: Vec<Vec<artery.Value>> = []
+        // Two tables name each other: a renewed access token names the refresh token it came from, and that one
+        // names its access token. The first of the two goes in without the name; t01_load_finish fills it in.
+        let later_col: str = if table == "oauth2_provider_accesstoken" { "source_refresh_token_id" } else { "" }
+        let later: Vec<str> = []
+        for rowval in rows {
+            let .List { items: cells } = rowval else { return T01Result { ok: false, error: "row must be a list", table: table.clone(), cursor: cursor, loaded: loaded } }
+            if cells.len() != cols.len() { return T01Result { ok: false, error: "row has ${cells.len()} cells, expected ${cols.len()}", table: table.clone(), cursor: cursor, loaded: loaded } }
+            let vals: Vec<artery.Value> = []
+            for k in 0..cells.len() {
+                if later_col.len() > 0 && cols[k] == later_col {
+                    let named = t01_id_text(cells[k].clone())
+                    if named.len() > 0 {
+                        // Column 0 is the row's own id in every table with an id.
+                        later.push("[${t00_jstr(t01_id_text(cells[0].clone()))},${t00_jstr(named)}]")
+                        vals.push(artery.Value.Null)
+                        continue
+                    }
+                }
+                match t01_cell_value(cells[k].clone()) {
+                    .Some(v) => vals.push(v),
+                    .None => return T01Result { ok: false, error: "unsupported value in row", table: table.clone(), cursor: cursor, loaded: loaded },
+                }
+            }
+            prepared.push(vals)
+        }
+        let _ = o.exec("PRAGMA defer_foreign_keys = ON", [])?
+        let inserted: i64 = 0
+        for vals in prepared {
+            let _ = o.exec(sql.clone(), vals)?
+            inserted += 1
+        }
+        let new_loaded = loaded + inserted
+        if later.len() > 0 { o.put("load:later:${cursor}", t00_jarr(later))? }
+        o.put("load:table:${table}:loaded", "$new_loaded")?
+        o.put(step_key, hash)?
+        T01Result { ok: true, table: table.clone(), cursor: cursor, loaded: new_loaded, inserted: inserted, replayed: false }
+    }
+
+    fn t01_load_finish(o: artery.Durable, run: str, expected_json: str, sequences_json: str, baseline_json: str, baseline_sha: str) -> T01Finish fails { artery.BindingError } {
+        if (o.get("move:ever_opened")? ?? "") == "1" { return T01Finish { ok: false, error: "already open" } }
+        let current = o.get("load:run")? ?? ""
+        if current.len() == 0 || current != run { return T01Finish { ok: false, error: "wrong or missing run" } }
+        let .Some(doc) = t01_parse(expected_json) else { return T01Finish { ok: false, error: "expected counts are not JSON" } }
+        let .Object { keys, values } = doc else { return T01Finish { ok: false, error: "expected counts must be an object" } }
+        let tables: i64 = 0
+        let rows: i64 = 0
+        let problems: str = ""
+        let missing: Vec<str> = []
+        for need in t01_table_names() {
+            let mut_found: bool = false
+            for ki in 0..keys.len() { if keys[ki] == need { mut_found = true } }
+            if !mut_found { missing.push(need.clone()) }
+        }
+        if missing.len() > 0 { return T01Finish { ok: false, error: "missing schema tables: ${std.text.join(missing, ",")}" } }
+        for i in 0..keys.len() {
+            let table = keys[i].clone()
+            let want: i64 = match values[i] {
+                std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => -1 },
+                _ => -1,
+            }
+            let got: i64 = try { std.num.parse_i64(o.get("load:table:${table}:loaded")? ?? "0")? } catch { _ => 0 }
+            if want != got { problems = "${problems} ${table}:${got}/${want}" }
+            tables += 1
+            rows += got
+        }
+        if problems.len() > 0 { return T01Finish { ok: false, error: "row count mismatch:${problems}", tables: tables, rows: rows } }
+        for st in o.list(artery.StorageList { prefix: "load:later:", start: "", limit: 0 })? {
+            let .Some(ldoc) = t02_json_parse(st.value.clone()) else { return T01Finish { ok: false, error: "kept references are not JSON", tables: tables, rows: rows } }
+            let .List { items: pairs } = ldoc else { return T01Finish { ok: false, error: "kept references are not a list", tables: tables, rows: rows } }
+            for pi in 0..pairs.len() {
+                let .List { items: two } = pairs[pi].clone() else { return T01Finish { ok: false, error: "a kept reference is not a pair", tables: tables, rows: rows } }
+                let _ = o.exec("UPDATE oauth2_provider_accesstoken SET source_refresh_token_id = ? WHERE id = ?", [t(t01_id_text(two[1].clone())), t(t01_id_text(two[0].clone()))])?
+            }
+        }
+        let fkrows = o.sql("PRAGMA foreign_key_check", [])?
+        if fkrows.len() > 0 { return T01Finish { ok: false, error: "foreign_key_check returned ${fkrows.len()} violation(s)", tables: tables, rows: rows } }
+        let .Some(seq_doc) = t02_json_parse(sequences_json) else { return T01Finish { ok: false, error: "sequences are not JSON", tables: tables, rows: rows } }
+        let seq_ok_obj = match seq_doc.clone() { std.json.Value.Object { .. } => true, _ => false }
+        if !seq_ok_obj { return T01Finish { ok: false, error: "sequences must be an object", tables: tables, rows: rows } }
+        let seqs: i64 = 0
+        let missing_seq: Vec<str> = []
+        let low_seq: Vec<str> = []
+        for table in t01_id_tables() {
+            let maxrow = o.sql("SELECT CAST(COALESCE(MAX(\"id\"), 0) AS TEXT) AS m FROM \"${table}\"", [])?
+            let max_txt: str = if maxrow.len() > 0 { maxrow[0].text("m") } else { "0" }
+            let max_id: i64 = try { std.num.parse_i64(max_txt.clone())? } catch { _ => 0 }
+            let .Some(sv) = t00_val_at(seq_doc.clone(), table.clone()) else { missing_seq.push(table.clone()); continue }
+            let .Some(lv_val) = t00_val_at(sv.clone(), "last_value") else { return T01Finish { ok: false, error: "sequence ${table} has no last_value", tables: tables, rows: rows } }
+            let lv: i64 = match lv_val {
+                std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => return T01Finish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows } },
+                std.json.Value.Str { value } => try { std.num.parse_i64(value.clone())? } catch { _ => return T01Finish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows } },
+                _ => return T01Finish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows },
+            }
+            let .Some(called_val) = t00_val_at(sv, "is_called") else { return T01Finish { ok: false, error: "sequence ${table} has no is_called", tables: tables, rows: rows } }
+            let .Some(called) = t00_value_bool(called_val) else { return T01Finish { ok: false, error: "sequence ${table} is_called is not a bool", tables: tables, rows: rows } }
+            let seq_next_floor: i64 = if called { lv } else { lv - 1 }
+            if seq_next_floor < max_id { low_seq.push(table.clone()); continue }
+            let _ = o.exec("DELETE FROM sqlite_sequence WHERE name = ?", [t(table.clone())])?
+            if seq_next_floor > 0 {
+                // sqlite_sequence.seq has no INTEGER affinity; embed the exact decimal literal
+                // (bound numbers above 2^53 would pass through JS Number and round).
+                let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES ('${table}', ${seq_next_floor})", [])?
+            }
+            seqs += 1
+        }
+        if missing_seq.len() > 0 { return T01Finish { ok: false, error: "missing sequences: ${std.text.join(missing_seq, ",")}", tables: tables, rows: rows } }
+        if low_seq.len() > 0 { return T01Finish { ok: false, error: "sequence lower than max id: ${std.text.join(low_seq, ",")}", tables: tables, rows: rows } }
+        if baseline_json.len() > 0 {
+            if !t01_backbase_save(o, baseline_json.clone(), "complete".clone(), baseline_sha.clone())? { return T01Finish { ok: false, error: "move snapshot baseline is invalid", tables: tables, rows: rows } }
+        }
+        t10_ws_counts_refresh(o)?
+        o.put("load:finished", "1")?
+        T01Finish { ok: true, tables: tables, rows: rows, sequences: seqs }
+    }
+
+    fn t01_load_status(o: artery.Durable, run: str) -> str fails { artery.BindingError } {
+        let current = o.get("load:run")? ?? ""
+        let finished: str = o.get("load:finished")? ?? ""
+        let out = std.json.object()
+        out.push("run", std.json.Value.Str { value: current.clone() })
+        out.push("finished", std.json.Value.Bool { value: finished == "1" })
+        out.push("matches", std.json.Value.Bool { value: current == run })
+        std.json.encode<std.json.Value>(out.finish())
+    }
+
+    fn t01_verify_table(o: artery.Durable, table: str, pk: str, after: str, max_bytes: i64) -> T01VerifyPage fails { artery.BindingError } {
+        if !t01_safe_name(table) || !t01_table_exists(o, table)? { return T01VerifyPage { ok: false, error: "unknown table", table: table.clone(), after: after.clone() } }
+        if !t01_safe_name(pk) { return T01VerifyPage { ok: false, error: "bad pk", table: table.clone(), after: after.clone() } }
+        let cols = t01_columns(o, table)?
+        let mut_pk_idx: i64 = -1
+        let col_sql: Vec<str> = []
+        for i in 0..cols.len() {
+            col_sql.push("\"${cols[i]}\"")
+            if cols[i] == pk { mut_pk_idx = i.to_i64() }
+        }
+        if mut_pk_idx < 0 { return T01VerifyPage { ok: false, error: "no such pk column", table: table.clone(), after: after.clone() } }
+        let cap: i64 = 5 * 1024 * 1024
+        let limit_bytes: i64 = if max_bytes <= 0 || max_bytes > cap { cap } else { max_bytes }
+        let fetch_limit: i64 = 3000
+        let pk_select = "\"${pk}\""
+        let rows: Vec<artery.Row> = []
+        if after.len() == 0 {
+            rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" ORDER BY ${pk_select} LIMIT ?", [artery.Value.Int { value: fetch_limit }])?
+        } else {
+            rows = o.sql("SELECT CAST(${pk_select} AS TEXT) AS __pk, json_array(${std.text.join(col_sql, ", ")}) AS __j FROM \"${table}\" WHERE ${pk_select} > ? ORDER BY ${pk_select} LIMIT ?", [t(after.clone()), artery.Value.Int { value: fetch_limit }])?
+        }
+        let pks: Vec<str> = []
+        let hashes: Vec<str> = []
+        let mut_bytes: i64 = 0
+        let mut_next: str = after.clone()
+        let mut_done: bool = rows.len().to_i64() < fetch_limit
+        for row in rows {
+            let jtxt = row.text("__j")
+            let pk_txt = row.text("__pk")
+            let est: i64 = jtxt.len().to_i64() + pk_txt.len().to_i64() + 80
+            if pks.len() > 0 && mut_bytes + est > limit_bytes { mut_done = false; break }
+            let .Some(doc) = t01_parse(jtxt.clone()) else { return T01VerifyPage { ok: false, error: "row JSON could not be parsed", table: table.clone(), after: after.clone() } }
+            let .List { items } = doc else { return T01VerifyPage { ok: false, error: "row JSON is not a list", table: table.clone(), after: after.clone() } }
+            let canon: str = ""
+            let mut_row_pk: str = ""
+            for i in 0..items.len() {
+                let cv = items[i].clone()
+                canon = "${canon}${t01_json_cell_canonical(cv.clone())}"
+                if i.to_i64() == mut_pk_idx { mut_row_pk = t01_json_pk_text(cv) }
+            }
+            pks.push(mut_row_pk.clone())
+            hashes.push(t01_sha256_hex(canon))
+            mut_next = mut_row_pk
+            mut_bytes += est
+        }
+        if pks.len().to_i64() < fetch_limit && mut_done { mut_done = true }
+        let next_after = if mut_done { "".clone() } else { mut_next.clone() }
+        T01VerifyPage { ok: true, table: table.clone(), after: after.clone(), next_after: next_after, done: mut_done, pks: pks, hashes: hashes, bytes: mut_bytes }
+    }
+
+    fn t01_schema_counts(o: artery.Durable) -> T01Count fails { artery.BindingError } {
+        let tables = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta'", [])?
+        let indexes = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL", [])?
+        let triggers = o.sql("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'", [])?
+        let receipts = o.sql("SELECT count(*) AS n FROM request_receipts", [])?
+        let migs: Vec<str> = []
+        for st in o.list(artery.StorageList { prefix: "schema:applied:", start: "", limit: 0 })? {
+            migs.push(st.value.clone())
+        }
+        T01Count {
+            ok: true,
+            tables: if tables.len() > 0 { tables[0].int("n") } else { 0 },
+            indexed: if indexes.len() > 0 { indexes[0].int("n") } else { 0 },
+            triggers: if triggers.len() > 0 { triggers[0].int("n") } else { 0 },
+            integrity: "skipped-pragma",
+            foreign_key_check: 0,
+            receipts: if receipts.len() > 0 { receipts[0].int("n") } else { 0 },
+            error: "",
+            migrations: migs,
+        }
+    }
+
+    fn t01_test_dump(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } {
+        let .Some(args) = t02_json_parse(args_json) else { return "[]" }
+        let table = t00_str_arg(args, "table", "")
+        if !t01_safe_name(table) || !t01_table_exists(o, table.clone())? { return "[]" }
+        let cols = t01_columns(o, table.clone())?
+        if cols.len() == 0 || cols.len() > 128 { return "[]" }
+        let pk = t01_pk_of(table.clone())
+        let pairs: Vec<str> = []
+        for c in cols {
+            if !t01_safe_name(c.clone()) { return "[]" }
+            pairs.push("'${c}', \"${c}\"")
+        }
+        let sql = "SELECT COALESCE(json_group_array(json_object(${std.text.join(pairs, ", ")})), '[]') AS j FROM (SELECT * FROM \"${table}\" ORDER BY \"${pk}\")"
+        let rows = o.sql(sql, [])?
+        if rows.len() == 0 { return "[]" }
+        rows[0].text("j")
+    }
+
+    fn t01_probe_next_waitlist(o: artery.Durable, email: str, joined_at: str, request_id: str) -> T01Seq fails { artery.BindingError } {
+        t01_impl_probe_next_waitlist(o, email, joined_at, request_id)?
+    }
+
+    fn t01_receipt_write(o: artery.Durable, id: str, email: str, joined_at: str, now_iso: str) -> T01Result fails { artery.BindingError } {
+        t01_impl_receipt_write(o, id, email, joined_at, now_iso)?
+    }
+
+    fn t01_receipt_cleanup(o: artery.Durable, cutoff: str) -> T01Seq fails { artery.BindingError } {
+        t01_impl_receipt_cleanup(o, cutoff)?
+    }
+
+    fn t01_test_change_email(o: artery.Durable, id: i64, email: str) -> T01Result fails { artery.BindingError } {
+        t01_impl_test_change_email(o, id, email)?
+    }
+
+    fn t01_test_delete_waitlist(o: artery.Durable, id: i64) -> T01Result fails { artery.BindingError } {
+        t01_impl_test_delete_waitlist(o, id)?
+    }
+
+    fn t01_test_extra_waitlist(o: artery.Durable, email: str, joined_at: str) -> T01Result fails { artery.BindingError } {
+        t01_impl_test_extra_waitlist(o, email, joined_at)?
+    }
+    fn t08_create_human(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_create_human(o, args_json)? }
+    fn t08_create_shared(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_create_shared(o, args_json)? }
+    fn t08_add_member(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_add_member(o, args_json)? }
+    fn t08_set_role(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_set_role(o, args_json)? }
+    fn t08_remove_member(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_remove_member(o, args_json)? }
+    fn t08_create_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_create_project(o, args_json)? }
+    fn t08_update_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_update_project(o, args_json)? }
+    fn t08_delete_project(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_delete_project(o, args_json)? }
+    fn t08_delete_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_delete_workspace(o, args_json)? }
+    fn t08_handoff_user(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_handoff_user(o, args_json)? }
+    fn t08_probe_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_probe_task(o, args_json)? }
+    fn t08_probe_attachment(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_probe_attachment(o, args_json)? }
+    fn t08_probe_saved_filter(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_probe_saved_filter(o, args_json)? }
+    fn t08_probe_agent(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_probe_agent(o, args_json)? }
+    fn t08_effective_memberships(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_effective_memberships(o, args_json)? }
+    fn t08_resolve_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_resolve_workspace(o, args_json)? }
+    fn t08_snapshot(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_snapshot(o, args_json)? }
+    fn t08_snapshot_pending(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t08_snapshot_pending(o, args_json)? }
+    fn t09_create_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_create_field(o, args_json)? }
+    fn t09_update_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_update_field(o, args_json)? }
+    fn t09_move_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_move_field(o, args_json)? }
+    fn t09_delete_field(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_delete_field(o, args_json)? }
+    fn t09_apply_preset(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_apply_preset(o, args_json)? }
+    fn t09_set_task_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_set_task_fields(o, args_json)? }
+    fn t09_snapshot_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t09_snapshot_task(o, args_json)? }
+    fn t04_sign_in_session(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_sign_in_session(o, args_json)? }
+    fn t04_logout(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_logout(o, args_json)? }
+    fn t04_session_user(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_session_user(o, args_json)? }
+    fn t04_apply_mapping(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_apply_mapping(o, args_json)? }
+    fn t04_google_sign_in(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_google_sign_in(o, args_json)? }
+    fn t04_antigen_device(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_antigen_device(o, args_json)? }
+    fn t04_auth_api(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_auth_api(o, args_json)? }
+    fn t04_sign_out(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_sign_out(o, args_json)? }
+    fn t04_agents(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_agents(o, args_json)? }
+    fn t04_agent_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_agent_create(o, args_json)? }
+    fn t04_agent_rename(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_agent_rename(o, args_json)? }
+    fn t04_agent_reissue(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_agent_reissue(o, args_json)? }
+    fn t04_agent_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t04_agent_delete(o, args_json)? }
+    fn t06_authorize_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_authorize_check(o, args_json)? }
+    fn t06_create_grant(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_create_grant(o, args_json)? }
+    fn t06_token(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_token(o, args_json)? }
+    fn t06_introspect(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_introspect(o, args_json)? }
+    fn t06_my_tokens(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_my_tokens(o, args_json)? }
+    fn t06_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_revoke(o, args_json)? }
+    fn t06_dcr_register(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_dcr_register(o, args_json)? }
+    fn t06_dcr_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t06_dcr_update(o, args_json)? }
+    fn t07_device_start(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t07_device_start(o, args_json)? }
+    fn t07_device_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t07_device_check(o, args_json)? }
+    fn t07_device_decide(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t07_device_decide(o, args_json)? }
+    fn t10_task_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_create(o, args_json)? }
+    fn t10_task_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_update(o, args_json)? }
+    fn t10_task_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_delete(o, args_json)? }
+    fn t10_task_move(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_move(o, args_json)? }
+    fn t10_task_reschedule(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_reschedule(o, args_json)? }
+    fn t10_claim(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_claim(o, args_json)? }
+    fn t10_release(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_release(o, args_json)? }
+    fn t10_claim_next(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_claim_next(o, args_json)? }
+    fn t10_task_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_get(o, args_json)? }
+    fn t10_tasks_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_tasks_list(o, args_json)? }
+    fn t12_reorder(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t12_reorder(o, args_json)? }
+    fn t13_export_data(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t13_export_data(o, args_json)? }
+    fn t13_import(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t13_import(o, args_json)? }
+    fn t16_comments_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t16_comments_list(o, args_json)? }
+    fn t16_comment_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t16_comment_check(o, args_json)? }
+    fn t16_comment_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t16_comment_create(o, args_json)? }
+    fn t16_comment_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t16_comment_delete(o, args_json)? }
+    fn t14_task_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_task_check(o, args_json)? }
+    fn t14_attachments_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_attachments_list(o, args_json)? }
+    fn t14_attachment_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_attachment_get(o, args_json)? }
+    fn t14_finish_precheck(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_finish_precheck(o, args_json)? }
+    fn t14_attachment_finish(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_attachment_finish(o, args_json)? }
+    fn t14_attachment_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_attachment_delete(o, args_json)? }
+    fn t14_comment_attachments(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_comment_attachments(o, args_json)? }
+    fn t14_comment_drop_empty(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_comment_drop_empty(o, args_json)? }
+    fn t14_pending_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_pending_list(o, args_json)? }
+    fn t14_pending_count(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_pending_count(o, args_json)? }
+    fn t14_outbox_done(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_outbox_done(o, args_json)? }
+    fn t14_outbox_fail(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t14_outbox_fail(o, args_json)? }
+    fn t17_account_tz(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t17_account_tz(o, args_json)? }
+    fn t15_workspaces(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_workspaces(o, args_json)? }
+    fn t15_assignees(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_assignees(o, args_json)? }
+    fn t15_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_fields(o, args_json)? }
+    fn t15_projects_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_projects_list(o, args_json)? }
+    fn t15_project_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_project_get(o, args_json)? }
+    fn t15_project_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_project_create(o, args_json)? }
+    fn t15_project_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_project_update(o, args_json)? }
+    fn t15_project_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_project_delete(o, args_json)? }
+    fn t15_statuses_list(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_statuses_list(o, args_json)? }
+    fn t15_status_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_status_get(o, args_json)? }
+    fn t15_status_check_admin(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_status_check_admin(o, args_json)? }
+    fn t15_status_patch(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t15_status_patch(o, args_json)? }
+    fn t10_task_activity(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_task_activity(o, args_json)? }
+    fn t10_counts_refresh(o: artery.Durable) -> str fails { artery.BindingError } { t10_ws_counts_refresh(o)?; t00_ok([]) }
+    fn t10_check_write(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t10_check_write(o, args_json)? }
+    fn t11_add_dependency(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t11_add_dependency(o, args_json)? }
+    fn t11_remove_dependency(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t11_remove_dependency(o, args_json)? }
+    fn t11_move_task(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t11_move_task(o, args_json)? }
+    fn t11_move_tasks(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t11_move_tasks(o, args_json)? }
+    fn t11_fold_workspace(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t11_fold_workspace(o, args_json)? }
+    fn t19_web_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t19_web_page(o, args_json)? }
+    fn t22_waitlist_prepare(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_waitlist_prepare(o, args_json)? }
+    fn t22_waitlist_confirm(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_waitlist_confirm(o, args_json)? }
+    fn t22_signup_mode(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_signup_mode(o, args_json)? }
+    fn t22_invite_prepare(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_invite_prepare(o, args_json)? }
+    fn t22_invite_commit(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_invite_commit(o, args_json)? }
+    fn t22_invite_rollback(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_invite_rollback(o, args_json)? }
+    fn t22_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_page(o, args_json)? }
+    fn t21_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_page(o, args_json)? }
+    fn t21_profile_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_profile_update(o, args_json)? }
+    fn t21_api_token_get(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_api_token_get(o, args_json)? }
+    fn t21_api_token_regen(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_api_token_regen(o, args_json)? }
+    fn t21_device_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_device_revoke(o, args_json)? }
+    fn t21_oauth_revoke(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_oauth_revoke(o, args_json)? }
+    fn t21_agent_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_agent_create(o, args_json)? }
+    fn t21_agent_rename(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_agent_rename(o, args_json)? }
+    fn t21_agent_token(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_agent_token(o, args_json)? }
+    fn t21_agent_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_agent_delete(o, args_json)? }
+    fn t21_status_color(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_status_color(o, args_json)? }
+    fn t21_saved_view_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_saved_view_delete(o, args_json)? }
+    fn t21_field_create(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_field_create(o, args_json)? }
+    fn t21_field_update(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_field_update(o, args_json)? }
+    fn t21_field_move(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_field_move(o, args_json)? }
+    fn t21_field_delete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_field_delete(o, args_json)? }
+    fn t21_field_preset(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_field_preset(o, args_json)? }
+    fn t21_flash(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_flash(o, args_json)? }
+    fn t21_import_web(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_import_web(o, args_json)? }
+    fn t21_export_web(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_export_web(o, args_json)? }
+    fn t21_session_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_session_check(o, args_json)? }
+    fn t22_admin_check(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t22_admin_check(o, args_json)? }
+    fn t21_admin_mapping_review(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_admin_mapping_review(o, args_json)? }
+    fn t21_tags_to_fields(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t21_tags_to_fields(o, args_json)? }
+
+    fn t19_action(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t19_action(o, args_json)? }
+    fn t20_act(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t20_act(o, args_json)? }
+    fn t20m_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t20m_page(o, args_json)? }
+    fn t20m_complete(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t20m_complete(o, args_json)? }
+    fn t20c_page(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t20c_page(o, args_json)? }
+    fn t20c_reschedule(o: artery.Durable, args_json: str) -> str fails { artery.BindingError } { t20c_reschedule(o, args_json)? }
+}

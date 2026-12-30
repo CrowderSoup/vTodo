@@ -1,0 +1,120 @@
+/// Shared page pieces: scope heading, field chips, task title helpers.
+namespace vtodo
+
+fn t19_plural(n: i64) -> str { if n == 1 { "" } else { "s" } }
+
+pub fn t19_task_title(v: T19View) -> str {
+    let base: str = match v.current_project {
+        .Some(p) => p.name.clone(),
+        .None => if v.project_scope == "inbox" { "Inbox".clone() } else { v.active_workspace_name.clone() },
+    }
+    let suffix = if v.list_view { "List" } else { "Board" }
+    "${base} · ${suffix} — vTodo"
+}
+
+fn t19_has_field_values(task: T19Task) -> bool {
+    let .Some(doc) = t00_parse(task.field_values.clone()) else { return false }
+    match doc {
+        .Object { keys, .. } => keys.len() > 0,
+        _ => false,
+    }
+}
+
+pub fn t19_field_chips_html(task: T19Task, fields: Vec<T19Field>, users: Vec<T19User>) -> str {
+    let parts: Vec<str> = []
+    for f in fields.clone() {
+        let key = "f${f.id}"
+        let raw = match t19_fv_get(task.clone(), key.clone()) {
+            .Some(.Null) | .None => continue,
+            .Some(v) => v,
+        }
+        let label = t19_field_display(f.clone(), raw.clone(), users.clone())
+        if label.len() == 0 { continue }
+        let reason = t19_fr_get(task.clone(), key);
+        if f.kind == "select" {
+            let mut_color = ""
+            match t19_find_option(f.clone(), t19_json_pystr(raw)) {
+                .Some(o) => { mut_color = o.color.clone() },
+                .None => {},
+            }
+            parts.push("<span class=\"field-chip\" title=\"${t19_esc(f.name.clone())}: ${t19_esc(label.clone())}\"><span class=\"project-dot\" data-color=\"${t19_esc(mut_color)}\" aria-hidden=\"true\"></span>${t19_esc(label)}</span>")
+        } else if f.kind == "person" {
+            let cls = if f.ask_reason { "meta-pill meta-pill--warm" } else { "meta-pill" }
+            let title = if reason.len() > 0 { "${f.name} ${label}: ${reason}" } else { "${f.name} ${label}" }
+            parts.push("<span class=\"${cls}\" title=\"${t19_esc(title)}\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-user\"/></svg>${t19_esc(f.name.clone())} ${t19_esc(label)}</span>")
+        } else if f.kind == "checkbox" {
+            parts.push("<span class=\"field-chip\">${t19_esc(f.name)}</span>")
+        } else {
+            parts.push("<span class=\"field-chip\" title=\"${t19_esc(f.name.clone())}\">${t19_esc(f.name)}: ${t19_esc(label)}</span>")
+        }
+    }
+    t00_cat(parts)
+}
+
+fn t19_color_choices() -> Vec<(str, str)> {
+    [
+        ("marigold".clone(), "Marigold".clone()), ("teal".clone(), "Teal".clone()),
+        ("copper".clone(), "Copper".clone()), ("rose".clone(), "Rose".clone()),
+        ("plum".clone(), "Plum".clone()), ("sky".clone(), "Sky".clone()),
+        ("sage".clone(), "Sage".clone()), ("slate".clone(), "Slate".clone()),
+    ]
+}
+
+pub fn t19_scope_heading_html(ctx: T19Ctx, v: T19View) -> str {
+    let s = ""
+    match v.current_project.clone() {
+        .Some(p) => {
+            let archived = if p.is_archived { " · Archived" } else { "" }
+            s.push("<p class=\"page-kicker\">${t19_esc(v.active_workspace_name.clone())}${archived}</p>\n")
+            s.push("<div class=\"page-heading-row\">\n")
+            s.push("  <span class=\"project-dot project-dot--lg\" data-color=\"${t19_esc(p.color.clone())}\" aria-hidden=\"true\"></span>\n")
+            s.push("  <h1 class=\"page-heading\">${t19_esc(p.name.clone())}</h1>\n")
+            if v.can_write {
+                s.push("  <details class=\"project-menu\">\n")
+                s.push("    <summary class=\"icon-btn\" title=\"Project settings\" aria-label=\"Project settings\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-more-h\"/></svg></summary>\n")
+                s.push("    <div class=\"project-menu-card\">\n")
+                s.push("      <form method=\"post\" action=\"/projects/${p.id}/edit/\">\n")
+                s.push("        ${t19_csrf_input(ctx.csrf.clone())}\n")
+                s.push("        <label class=\"field-label\" for=\"project-name\">Name</label>\n")
+                s.push("        <input id=\"project-name\" type=\"text\" name=\"name\" value=\"${t19_esc(p.name.clone())}\" maxlength=\"100\" required>\n")
+                s.push("        <fieldset class=\"swatches\" aria-label=\"Color\">\n")
+                for pair in t19_color_choices() {
+                    let checked = if p.color == pair.0 { " checked" } else { "" }
+                    s.push("          <label title=\"${pair.1}\"><input type=\"radio\" name=\"color\" value=\"${pair.0}\"${checked} aria-label=\"${pair.1}\"><span class=\"project-dot\" data-color=\"${pair.0}\"></span></label>\n")
+                }
+                s.push("        </fieldset>\n")
+                s.push("        <button type=\"submit\" class=\"btn-primary btn-small\">Save</button>\n")
+                s.push("      </form>\n")
+                s.push("      <div class=\"project-menu-actions\">\n")
+                if p.is_archived {
+                    s.push("        <form method=\"post\" action=\"/projects/${p.id}/archive/\">\n")
+                    s.push("          ${t19_csrf_input(ctx.csrf.clone())}<input type=\"hidden\" name=\"archived\" value=\"0\">\n")
+                    s.push("          <button type=\"submit\" class=\"btn-secondary btn-small\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-restore\"/></svg>Restore</button>\n")
+                    s.push("        </form>\n")
+                } else {
+                    s.push("        <form method=\"post\" action=\"/projects/${p.id}/archive/\">\n")
+                    s.push("          ${t19_csrf_input(ctx.csrf.clone())}\n")
+                    s.push("          <button type=\"submit\" class=\"btn-secondary btn-small\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-archive\"/></svg>Archive</button>\n")
+                    s.push("        </form>\n")
+                }
+                s.push("        <form hx-post=\"/projects/${p.id}/delete/\" hx-confirm=\"Delete ${t19_esc(p.name.clone())}? Its tasks move to the Inbox.\">\n")
+                s.push("          ${t19_csrf_input(ctx.csrf.clone())}\n")
+                s.push("          <button type=\"submit\" class=\"btn-ghost btn-small text-danger\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg>Delete</button>\n")
+                s.push("        </form>\n")
+                s.push("      </div>\n")
+                s.push("    </div>\n")
+                s.push("  </details>\n")
+            }
+            s.push("</div>")
+        },
+        .None => {
+            if v.project_scope == "inbox" {
+                s.push("<p class=\"page-kicker\">${t19_esc(v.active_workspace_name.clone())}</p>\n")
+                s.push("<h1 class=\"page-heading\">Inbox</h1>")
+            } else {
+                s.push("<h1 class=\"page-heading\">${t19_esc(v.active_workspace_name.clone())}</h1>")
+            }
+        },
+    }
+    s
+}
