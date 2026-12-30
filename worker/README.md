@@ -52,6 +52,8 @@ and so on. Text is escaped, unless it is given as `.Html`.
 
 The build compiles the templates into the Worker. It stops when one can't be read, or includes or extends one
 that isn't there. A name in a template that the data doesn't have shows nothing, as in Django.
+In tests (`TEST_MODE` is `1`) it is an error with the template and line, where it is shown or looped over.
+Conditions may ask for any name; for a value that can be absent, write `{{ name|default:"" }}`.
 
 ## Operations on the object
 
