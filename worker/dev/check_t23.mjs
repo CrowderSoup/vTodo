@@ -128,11 +128,21 @@ const dump = async (table, after = "") => {
   ok(r.status === 200 && r.json?.ok === true, `dump ${table}`, r.text);
   return r.json.rows;
 };
-const fernet = async (plain) => {
-  const cipher = crypto.randomBytes(16).toString("hex");
-  const r = await ctx.call("POST", "t02/fernet/encrypt", { cases: JSON.stringify([[KEY, NOW, cipher, plain]]) }, { "x-vtodo-now": String(NOW) });
-  ok(r.status === 200 && r.json?.results?.[0] && r.json.results[0] !== "ERR", "fernet encrypt", r.text);
-  return r.json.results[0];
+// Fernet as the app keeps Google's tokens: version, time, IV, AES-128-CBC, then an HMAC over all of it.
+const [signKey, sealKey] = [Buffer.from(KEY, "base64url").subarray(0, 16), Buffer.from(KEY, "base64url").subarray(16)];
+const fernetMac = (body) => crypto.createHmac("sha256", signKey).update(body).digest();
+const fernet = (plain) => {
+  const head = Buffer.alloc(9); head[0] = 0x80; head.writeBigUInt64BE(BigInt(NOW), 1);
+  const iv = crypto.randomBytes(16), c = crypto.createCipheriv("aes-128-cbc", sealKey, iv);
+  const body = Buffer.concat([head, iv, c.update(plain, "utf8"), c.final()]);
+  const token = Buffer.concat([body, fernetMac(body)]).toString("base64url");
+  return token + "=".repeat(-token.length & 3);
+};
+const unfernet = (token) => {
+  const b = Buffer.from(token, "base64url"), body = b.subarray(0, -32);
+  if (b[0] !== 0x80 || !crypto.timingSafeEqual(fernetMac(body), b.subarray(-32))) return null;
+  const d = crypto.createDecipheriv("aes-128-cbc", sealKey, body.subarray(9, 25));
+  return Buffer.concat([d.update(body.subarray(25)), d.final()]).toString("utf8");
 };
 const sessionSeed = (sid, uid) => `INSERT OR REPLACE INTO django_session (session_key,session_data,expire_date) VALUES ('${sha(sid)}','{"user_id":${uid}','2030-01-01T00:00:00Z')`.replace('"user_id":' + uid, `"user_id":${uid}`);
 const sched = async (body, headers = {}) => ctx.call("POST", "api/_test/scheduled", body, { "x-vtodo-now": String(NOW), ...headers });
@@ -215,8 +225,7 @@ try {
   ok(r.status === 302 && r.headers.get("location") === "/settings/calendar/", "successful callback redirects settings");
   conns = await dump("integrations_googlecalendarconnection");
   ok(conns[0][1] === "cal-abc" && conns[0][3] === 1 && conns[0][2] !== "rt-123", "connection stores encrypted refresh token + calendar", conns.slice(0, 2));
-  const decTok = await ctx.call("POST", "t02/fernet/decrypt", { cases: JSON.stringify([[KEY, conns[0][2]]]) }, { "x-vtodo-now": String(NOW) });
-  ok(decTok.json?.results?.[0] === "rt-123", "refresh token decrypts with existing key", decTok.text);
+  ok(unfernet(conns[0][2]) === "rt-123", "refresh token decrypts with existing key", conns[0][2]);
 
   // old host connect keeps old callback and same host callback works
   const oldCookie = { cookie: COOKIE("sess1"), "x-vtodo-now": String(NOW), "x-vtodo-now-iso": "2027-01-15T08:00:00Z" };
@@ -325,8 +334,8 @@ try {
   ok(!links.some((l) => l[6] === 102) && !state.events.has(winterEvt[2]), "event and link removed for archived task");
 
   // ---- per-connection failure isolation: auth revoke, API error, healthy ----
-  const encBad = await fernet("rt-bad");
-  const encApi = await fernet("rt-api");
+  const encBad = fernet("rt-bad");
+  const encApi = fernet("rt-api");
   await sqlStatements([
     "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (4,'!',NULL,0,'carol','Carol','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
     "INSERT OR REPLACE INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (5,'!',NULL,0,'dave','Dave','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
@@ -342,7 +351,7 @@ try {
     "INSERT OR REPLACE INTO tasks_taskstatus (id,name,slug,\"order\",color,is_done,workspace_id,user_id) VALUES (26,'To Do','todo',0,'',0,26,6)",
     `INSERT OR REPLACE INTO integrations_googlecalendarconnection (id,calendar_id,refresh_token_encrypted,is_active,created_at,last_synced_at,last_sync_error,user_id) VALUES (10,'cal-10','${encBad}',1,'2026-01-01T00:00:00Z',NULL,'',4)`,
     `INSERT OR REPLACE INTO integrations_googlecalendarconnection (id,calendar_id,refresh_token_encrypted,is_active,created_at,last_synced_at,last_sync_error,user_id) VALUES (11,'cal-11','${encApi}',1,'2026-01-01T00:00:00Z',NULL,'',5)`,
-    `INSERT OR REPLACE INTO integrations_googlecalendarconnection (id,calendar_id,refresh_token_encrypted,is_active,created_at,last_synced_at,last_sync_error,user_id) VALUES (12,'cal-12','${await fernet("rt-123")}',1,'2026-01-01T00:00:00Z',NULL,'',6)`,
+    `INSERT OR REPLACE INTO integrations_googlecalendarconnection (id,calendar_id,refresh_token_encrypted,is_active,created_at,last_synced_at,last_sync_error,user_id) VALUES (12,'cal-12','${fernet("rt-123")}',1,'2026-01-01T00:00:00Z',NULL,'',6)`,
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (201,'Carol task','','todo',0,'2026-07-10','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,4,0,NULL,'completion','', '09:00:00',30,24,NULL,NULL,NULL,'c1',NULL,'{}','{}')",
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (202,'Dave task','','todo',0,'2026-07-10','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,5,0,NULL,'completion','', '09:00:00',30,25,NULL,NULL,NULL,'d1',NULL,'{}','{}')",
     "INSERT OR REPLACE INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (203,'Erin task','','todo',0,'2026-07-10','[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,6,0,NULL,'completion','', '09:00:00',30,26,NULL,NULL,NULL,'e1',NULL,'{}','{}')",

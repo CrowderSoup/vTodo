@@ -1,34 +1,9 @@
 /// Object-side data builders for the web action responses (panel, My work, Calendar).
-pub struct T19ActRow {
-    pub id: i64 = 0
-    pub title: str = ""
-    pub status: str = ""
-    pub due_date: str = ""
-    pub due_time: str = ""
-    pub tags: str = "[]"
-    pub ws_id: i64 = 0
-    pub ws_name: str = ""
-    pub ws_kind: str = ""
-    pub proj_id: i64 = 0
-    pub proj_name: str = ""
-    pub proj_color: str = ""
-    pub blocker_count: i64 = 0
-    pub can_write: bool = false
-    pub order: i64 = 0
-    pub created_at: str = ""
-}
-
 namespace vtodo
 
 fn t19_obj_user_name2(display: str, username: str) -> str {
     if display.len() > 0 { display.clone() } else { username.clone() }
 }
-
-fn t19_obj_iso_date_from_ts(s: str) -> str {
-    if s.len() >= 10 { s[0..10].clone() } else { s.clone() }
-}
-
-fn t19_obj_bool_i(v: bool) -> i64 { if v { 1 } else { 0 } }
 
 fn t19_obj_task_sql() -> str {
     "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.duration_minutes AS duration_minutes, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.user_id AS user_id, t.is_archived AS is_archived, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.previous_status AS previous_status, t.workspace_id AS workspace_id, t.assignee_id AS assignee_id, t.claim_expires_at AS claim_expires_at, t.claimed_by_id AS claimed_by_id, t.ical_uid AS ical_uid, t.project_id AS project_id, t.field_reasons AS field_reasons, t.field_values AS field_values, p.name AS project_name, p.color AS project_color, p.is_archived AS project_archived, u.display_name AS assignee_display, u.username AS assignee_username, (SELECT COUNT(*) FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE d.blocked_id = t.id AND b.workspace_id = t.workspace_id AND b.is_archived = 0 AND b.completed_at IS NULL) AS blocker_count, (SELECT COUNT(*) FROM attachments_attachment a WHERE a.task_id = t.id) AS attach_count FROM tasks_task t LEFT JOIN tasks_project p ON p.id = t.project_id LEFT JOIN users_user u ON u.id = t.assignee_id"
@@ -127,67 +102,6 @@ pub fn t19_obj_attachments(o: artery.Durable, task_id: i64, comment_id: i64) -> 
     t00_jarr(items)
 }
 
-pub fn t19_obj_comments(o: artery.Durable, task_id: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT c.id AS id, c.body AS body, c.created_at AS created_at, c.author_id AS author_id, u.display_name AS ad, u.username AS au FROM tasks_taskcomment c LEFT JOIN users_user u ON u.id = c.author_id WHERE c.task_id = ? ORDER BY c.created_at, c.id", [t00_value(task_id)])?
-    let items: Vec<str> = []
-    for i in 0..rows.len() {
-        let r = rows[i].clone()
-        let aname = if r.is_null("author_id") { "".clone() } else { t19_obj_user_name2(r.text("ad"), r.text("au")) }
-        items.push(t00_jobj([
-            ("id", t00_jnum(r.int("id"))), ("body", t00_jstr(r.text("body"))),
-            ("created_at", t00_jstr(r.text("created_at"))),
-            ("author_id", if r.is_null("author_id") { "null".clone() } else { t00_jnum(r.int("author_id")) }),
-            ("author_name", if aname.len() > 0 { t00_jstr(aname) } else { "null".clone() }),
-            ("attachments", t19_obj_attachments(o, task_id, r.int("id"))?),
-        ]))
-    }
-    t00_jarr(items)
-}
-
-pub fn t19_obj_activity(o: artery.Durable, task_id: i64, ws: i64, fields_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT a.id AS id, a.actor_id AS actor_id, a.source AS source, a.action AS action, a.field AS field, a.old_value AS old_value, a.new_value AS new_value, a.created_at AS created_at, u.display_name AS ad, u.username AS au FROM tasks_taskactivity a LEFT JOIN users_user u ON u.id = a.actor_id WHERE a.workspace_id = ? AND a.task_pk = ? ORDER BY a.created_at DESC, a.id DESC LIMIT 50", [t00_value(ws), t00_value(task_id)])?
-    let fields = t09_fields_of(o, ws)?
-    let items: Vec<str> = []
-    for i in 0..rows.len() {
-        let r = rows[i].clone()
-        let fld = r.text("field")
-        let mut_label = fld.clone()
-        if fld.starts_with("field:") {
-            let fid_txt = fld[6..fld.len()].clone()
-            mut_label = "a field".clone()
-            let fid: i64 = try { std.num.parse_i64(fid_txt.clone())? } catch { _ => 0 }
-            for f in fields.clone() { if f.id == fid { mut_label = f.name.clone() } }
-        } else {
-            mut_label = fld.clone().replace("_", " ")
-        }
-        let act = r.text("action")
-        let mut_act_label = act.clone()
-        if act == "comment_deleted" { mut_act_label = "comment deleted".clone() }
-        else if act == "attached" { mut_act_label = "attached a file".clone() }
-        else if act == "attachment_deleted" { mut_act_label = "deleted a file".clone() }
-        else if act == "linked" { mut_act_label = "linked a task".clone() }
-        else if act == "unlinked" { mut_act_label = "unlinked a task".clone() }
-        let src = r.text("source")
-        let mut_src_label = "Web".clone()
-        if src == "api" { mut_src_label = "API".clone() }
-        else if src == "mcp" { mut_src_label = "MCP".clone() }
-        else if src == "system" { mut_src_label = "System".clone() }
-        let aname = if r.is_null("actor_id") { "".clone() } else { t19_obj_user_name2(r.text("ad"), r.text("au")) }
-        items.push(t00_jobj([
-            ("id", t00_jnum(r.int("id"))),
-            ("actor_id", if r.is_null("actor_id") { "null".clone() } else { t00_jnum(r.int("actor_id")) }),
-            ("actor_name", if aname.len() > 0 { t00_jstr(aname) } else { "null".clone() }),
-            ("source", t00_jstr(src)), ("source_label", t00_jstr(mut_src_label)),
-            ("action", t00_jstr(act)), ("action_label", t00_jstr(mut_act_label.clone())),
-            ("field", t00_jstr(fld)), ("field_label", t00_jstr(mut_label)),
-            ("old_value", t00_jstr(r.text("old_value"))), ("new_value", t00_jstr(r.text("new_value"))),
-            ("created_at", t00_jstr(r.text("created_at"))),
-        ]))
-    }
-    let _ = fields_json
-    t00_jarr(items)
-}
-
 fn t19_obj_dep_task_json(o: artery.Durable, task_id: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
     let rows = o.sql("SELECT id, title, status, is_archived, completed_at FROM tasks_task WHERE id = ?", [t00_value(task_id)])?
     if rows.len() == 0 { return "null".clone() }
@@ -199,85 +113,6 @@ fn t19_obj_dep_task_json(o: artery.Durable, task_id: i64) -> str needs { artery.
     ])
 }
 
-pub fn t19_obj_dependencies(o: artery.Durable, task_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    // blocked_by: tasks that block us (d.blocked_id = task); order by link created_at, pk
-    let bb = o.sql("SELECT d.blocker_id AS other_id FROM tasks_taskdependency d WHERE d.blocked_id = ? ORDER BY d.created_at, d.id", [t00_value(task_id)])?
-    let bb_items: Vec<str> = []
-    for i in 0..bb.len() { bb_items.push(t19_obj_dep_task_json(o, bb[i].int("other_id"))?) }
-    let bl = o.sql("SELECT d.blocked_id AS other_id FROM tasks_taskdependency d WHERE d.blocker_id = ? ORDER BY d.created_at, d.id", [t00_value(task_id)])?
-    let bl_items: Vec<str> = []
-    for i in 0..bl.len() { bl_items.push(t19_obj_dep_task_json(o, bl[i].int("other_id"))?) }
-    let groups = t00_jarr([
-        t00_jobj([("direction", t00_jstr("blocked_by")), ("label", t00_jstr("Blocked by")), ("tasks", t00_jarr(bb_items))]),
-        t00_jobj([("direction", t00_jstr("blocks")), ("label", t00_jstr("Blocks")), ("tasks", t00_jarr(bl_items))]),
-    ])
-    let cands = o.sql("SELECT t.id AS id, t.title AS title FROM tasks_task t WHERE t.workspace_id = ? AND t.id <> ? AND t.is_archived = 0 AND t.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM tasks_taskstatus s WHERE s.workspace_id = t.workspace_id AND s.slug = t.status AND s.is_done = 1) ORDER BY t.created_at DESC, t.id DESC LIMIT 500", [t00_value(ws), t00_value(task_id)])?
-    let c_items: Vec<str> = []
-    for i in 0..cands.len() {
-        c_items.push(t00_jobj([("id", t00_jnum(cands[i].int("id"))), ("title", t00_jstr(cands[i].text("title")))]))
-    }
-    t00_jobj([("groups", groups), ("candidates", t00_jarr(c_items))])
-}
-
-pub fn t19_obj_assignee_options(o: artery.Durable, viewer_id: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
-    let me_idx: i64 = -1
-    let list: Vec<str> = []
-    for i in 0..rows.len() {
-        let r = rows[i].clone()
-        let id = r.int("id")
-        if id == viewer_id { me_idx = i.to_i64() }
-        let is_agent = r.text("kind") == "agent"
-        let nm = t19_obj_user_name2(r.text("display_name"), r.text("username"))
-        list.push(t00_jobj([
-            ("id", t00_jnum(id)), ("name", t00_jstr(nm)), ("agent", t00_jbool(is_agent)), ("me", t00_jbool(id == viewer_id)),
-        ]))
-    }
-    if me_idx > 0 {
-        let me = list[me_idx.to_u64()].clone()
-        let out: Vec<str> = [me]
-        for i in 0..list.len() {
-            if i.to_i64() != me_idx { out.push(list[i].clone()) }
-        }
-        return t00_jarr(out)
-    }
-    t00_jarr(list)
-}
-
-pub fn t19_obj_known_tags(o: artery.Durable, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = o.sql("SELECT DISTINCT je.value AS tag FROM tasks_task t, json_each(t.tags) je WHERE t.workspace_id = ? ORDER BY tag", [t00_value(ws)])?
-    let out: Vec<str> = []
-    for i in 0..rows.len() { out.push(t00_jstr(rows[i].text("tag"))) }
-    // Python sorted order (UTF-8 byte order == codepoint order)
-    let sorted: Vec<str> = []
-    let raw: Vec<str> = []
-    for i in 0..rows.len() { raw.push(rows[i].text("tag")) }
-    for i in 0..raw.len() {
-        let item = raw[i].clone()
-        let next: Vec<str> = []
-        let inserted = false
-        for j in 0..sorted.len() {
-            if !inserted && t19_cmp_utf8(item.clone(), sorted[j].clone()) < 0 { next.push(item.clone()); inserted = true }
-            next.push(sorted[j].clone())
-        }
-        if !inserted { next.push(item.clone()) }
-        sorted = next
-    }
-    let out2: Vec<str> = []
-    for x in sorted { out2.push(t00_jstr(x)) }
-    let _ = out
-    t00_jarr(out2)
-}
-
-fn t19_obj_project_options(o: artery.Durable, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let rows = t00_sort_rows(o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [t00_value(ws)])?, "name".clone(), true, "".clone(), false)
-    let out: Vec<str> = []
-    for r in rows {
-        out.push(t00_jobj([("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name")))]))
-    }
-    t00_jarr(out)
-}
-
 fn t19_obj_py_str_field(v: std.json.Value) -> str {
     match v {
         .Null => "".clone(),
@@ -287,109 +122,6 @@ fn t19_obj_py_str_field(v: std.json.Value) -> str {
         .List { .. } => "[]".clone(),
         .Object { .. } => "{}".clone(),
     }
-}
-
-pub fn t19_obj_field_inputs(o: artery.Durable, viewer_id: i64, ws: i64, fv_text: str, fr_text: str, posted_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let fields = t09_fields_of(o, ws)?
-    let fv_doc = t00_parse(fv_text.clone()) ?? std.json.Value.Null
-    let fr_doc = t00_parse(fr_text.clone()) ?? std.json.Value.Null
-    let posted_doc = t00_parse(posted_json.clone()) ?? (t00_parse("{}") ?? std.json.Value.Null)
-    let people_rows = t00_sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [t00_value(ws), t00_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
-    let items: Vec<str> = []
-    for fi in 0..fields.len() {
-        let f = fields[fi].clone()
-        let key = "f${f.id}"
-        let mut_current = "".clone()
-        let mut_found_posted = false
-        match t00_val_at(posted_doc.clone(), key.clone()) {
-            .Some(.Str { value }) => { mut_current = value; mut_found_posted = true },
-            .Some(v) => { mut_current = t19_obj_py_str_field(v); mut_found_posted = true },
-            .None => {},
-        }
-        if !mut_found_posted {
-            match t00_val_at(fv_doc.clone(), key.clone()) {
-                .Some(.Null) | .None => {},
-                .Some(v) => {
-                    if f.kind == "checkbox" { mut_current = "yes".clone() }
-                    else { mut_current = t19_obj_py_str_field(v) }
-                },
-            }
-        }
-        let mut_reason = ""
-        match t00_val_at(fr_doc.clone(), key.clone()) { .Some(.Str { value }) => mut_reason = value, .Some(.Number { value }) => mut_reason = value.text, _ => {} }
-        let mut_reason_value = ""
-        match t00_val_at(posted_doc.clone(), "reason_${key}".clone()) { .Some(.Str { value }) => mut_reason_value = value, _ => {} }
-        let choices: Vec<str> = []
-        if f.kind == "select" {
-            for opt in f.options.clone() {
-                choices.push(t00_jarr([t00_jstr(opt.id.clone()), t00_jstr(opt.label.clone())]))
-            }
-        } else if f.kind == "person" {
-            for pi in 0..people_rows.len() {
-                let p = people_rows[pi].clone()
-                let nm = t19_obj_user_name2(p.text("display_name"), p.text("username"))
-                let extra = if p.text("kind") == "agent" { " (agent)" } else { "" }
-                choices.push(t00_jarr([t00_jstr("${p.int("id")}"), t00_jstr("${nm}${extra}")]))
-            }
-        }
-        items.push(t00_jobj([
-            ("id", t00_jnum(f.id)), ("name", t00_jstr(f.name.clone())), ("kind", t00_jstr(f.kind.clone())),
-            ("ask_reason", t00_jbool(f.ask_reason)), ("key", t00_jstr(key.clone())),
-            ("input_name", t00_jstr("field_${key}")), ("reason_name", t00_jstr("field_reason_${key}")),
-            ("current", t00_jstr(mut_current)), ("reason", t00_jstr(mut_reason)), ("reason_value", t00_jstr(mut_reason_value)),
-            ("choices", t00_jarr(choices)),
-        ]))
-    }
-    let _ = viewer_id
-    t00_jarr(items)
-}
-
-pub fn t19_obj_panel(o: artery.Durable, viewer_id: i64, task_id: i64, ws: i64, can_write_ws: bool, can_admin_ws: bool, today: str, now_iso: str, posted_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let task_json = t19_obj_task_json(o, task_id, ws, viewer_id, now_iso.clone())?
-    if task_json == "null" { return "null".clone() }
-    let st_rows = o.sql("SELECT id, name, slug, \"order\" AS ord, color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [t00_value(ws)])?
-    let statuses: Vec<str> = []
-    let mut_done = "done".clone()
-    let mut_active = "todo".clone()
-    let mut_done_set = false
-    let mut_active_set = false
-    for i in 0..st_rows.len() {
-        let r = st_rows[i].clone()
-        statuses.push(t00_jobj([
-            ("id", t00_jnum(r.int("id"))), ("name", t00_jstr(r.text("name"))), ("slug", t00_jstr(r.text("slug"))),
-            ("order", t00_jnum(r.int("ord"))), ("color", t00_jstr(r.text("color"))), ("is_done", t00_jbool(r.int("is_done") != 0)),
-        ]))
-        if r.int("is_done") != 0 && !mut_done_set { mut_done = r.text("slug"); mut_done_set = true }
-        if r.int("is_done") == 0 && !mut_active_set { mut_active = r.text("slug"); mut_active_set = true }
-    }
-    let tdoc = t00_parse(task_json.clone()) ?? std.json.Value.Null
-    let fv = t00_str_arg(tdoc.clone(), "field_values", "{}")
-    let fr = t00_str_arg(tdoc.clone(), "field_reasons", "{}")
-    let comments = t19_obj_comments(o, task_id)?
-    let activity = t19_obj_activity(o, task_id, ws, "null".clone())?
-    let deps = t19_obj_dependencies(o, task_id, ws)?
-    let atts = t19_obj_attachments(o, task_id, 0)?
-    let known = t19_obj_known_tags(o, ws)?
-    let assignees = t19_obj_assignee_options(o, viewer_id, ws)?
-    let field_inputs = t19_obj_field_inputs(o, viewer_id, ws, fv, fr, posted_json)?
-    let projects = t19_obj_project_options(o, ws)?
-    let claim_name = t00_str_arg(tdoc.clone(), "claim_holder_name", "")
-    let claim_json = if claim_name.len() > 0 {
-        t00_jobj([("id", t00_jnum(t00_i64_arg(tdoc.clone(), "claim_holder_id", 0))), ("name", t00_jstr(claim_name))])
-    } else { "null".clone() }
-    let _ = today
-    t00_jobj([
-        ("task", tdoc), ("statuses", t00_jarr(statuses)),
-        ("done_slug", t00_jstr(mut_done)), ("active_slug", t00_jstr(mut_active)),
-        ("comments", comments), ("activity", activity),
-        ("dependency_groups", t00_at(t00_parse(deps.clone()) ?? std.json.Value.Null, "groups")),
-        ("dependency_candidates", t00_at(t00_parse(deps) ?? std.json.Value.Null, "candidates")),
-        ("attachments", atts), ("known_tags", known), ("assignee_options", assignees),
-        ("field_inputs", field_inputs), ("project_options", projects),
-        ("claim_holder", claim_json),
-        ("can_write_workspace", t00_jbool(can_write_ws)), ("can_admin_workspace", t00_jbool(can_admin_ws)),
-        ("viewer_id", t00_jnum(viewer_id)),
-    ])
 }
 
 // ── Action context helpers (task cards, panels, forms) ──────────────────────
@@ -524,12 +256,6 @@ pub fn t19_obj_known_tags_sorted(o: artery.Durable, ws: i64) -> str needs { arte
     let out: Vec<str> = []
     for x in sorted { out.push(t00_jstr(x)) }
     t00_jarr(out)
-}
-
-pub fn t19_obj_bool_attachments() -> bool needs { artery.Vars } {
-    let url = artery.Vars.get("VUPLOAD_URL") ?? ""
-    let key = artery.Vars.get("VUPLOAD_APP_KEY") ?? ""
-    url.len() > 0 && key.len() > 0
 }
 
 fn t19_obj_comments_ctx(o: artery.Durable, task_id: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
@@ -900,119 +626,6 @@ pub fn t19_obj_create_ctx(o: artery.Durable, uid: i64, active_ws: i64, can_write
         ("project_scope", t00_jstr(scope)),
         ("fresh", "true".clone()),
     ])
-}
-
-pub fn t19_obj_myrow_json(r: T19ActRow) -> str {
-    t00_jobj([
-        ("id", t00_jnum(r.id)), ("title", t00_jstr(r.title.clone())), ("status", t00_jstr(r.status.clone())),
-        ("due_date", if r.due_date.len() > 0 { t00_jstr(r.due_date.clone()) } else { "null".clone() }),
-        ("due_time", if r.due_time.len() > 0 { t00_jstr(r.due_time.clone()) } else { "null".clone() }),
-        ("tags", t00_jstr(r.tags.clone())), ("workspace_id", t00_jnum(r.ws_id)),
-        ("workspace_name", t00_jstr(r.ws_name.clone())), ("workspace_kind", t00_jstr(r.ws_kind.clone())),
-        ("project_id", if r.proj_id > 0 { t00_jnum(r.proj_id) } else { "null".clone() }),
-        ("project_name", t00_jstr(r.proj_name.clone())), ("project_color", t00_jstr(r.proj_color.clone())),
-        ("blocker_count", t00_jnum(r.blocker_count)), ("can_write", t00_jbool(r.can_write)),
-    ])
-}
-
-fn t19_row_cmp(a: T19ActRow, b: T19ActRow, group: str, today: str) -> i64 {
-    if group == "overdue" || group == "today" || group == "upcoming" {
-        let c = t19_cmp_utf8(a.due_date.clone(), b.due_date.clone())
-        if c != 0 { return c }
-        let an = a.due_time.len() == 0
-        let bn = b.due_time.len() == 0
-        if an != bn { return if an { 1 } else { -1 } }
-        if !an {
-            let ct = t19_cmp_utf8(a.due_time.clone(), b.due_time.clone())
-            if ct != 0 { return ct }
-        }
-    } else if group == "doing" {
-        let an = a.due_date.len() == 0
-        let bn = b.due_date.len() == 0
-        if an != bn { return if an { 1 } else { -1 } }
-        let ad = if a.due_date.len() > 0 { a.due_date.clone() } else { today.clone() }
-        let bd = if b.due_date.len() > 0 { b.due_date.clone() } else { today.clone() }
-        let c = t19_cmp_utf8(ad, bd)
-        if c != 0 { return c }
-    } else {
-        let an = a.due_date.len() == 0
-        let bn = b.due_date.len() == 0
-        if an != bn { return if an { 1 } else { -1 } }
-        let ad = if a.due_date.len() > 0 { a.due_date.clone() } else { today.clone() }
-        let bd = if b.due_date.len() > 0 { b.due_date.clone() } else { today.clone() }
-        let c = t19_cmp_utf8(ad, bd)
-        if c != 0 { return c }
-        let cw = t19_cmp_utf8(t19_lower(a.ws_name.clone()), t19_lower(b.ws_name.clone()))
-        if cw != 0 { return cw }
-    }
-    if a.order != b.order { return if a.order < b.order { -1 } else { 1 } }
-    let cc = t19_cmp_utf8(a.created_at.clone(), b.created_at.clone())
-    if cc != 0 { return cc }
-    if a.id < b.id { -1 } else if a.id > b.id { 1 } else { 0 }
-}
-
-fn t19_row_sort(tasks_in: Vec<T19ActRow>, group: str, today: str) -> Vec<T19ActRow> {
-    let n = tasks_in.len()
-    if n <= 1 { return tasks_in.clone() }
-    let arr = tasks_in.clone()
-    let width: u64 = 1
-    while width < n {
-        let out: Vec<T19ActRow> = []
-        let i: u64 = 0
-        while i < n {
-            let mid = if i + width < n { i + width } else { n }
-            let end = if i + width * 2 < n { i + width * 2 } else { n }
-            let a: u64 = i
-            let b: u64 = mid
-            while a < mid || b < end {
-                let take_a = if a >= mid { false } else if b >= end { true } else { t19_row_cmp(arr[b].clone(), arr[a].clone(), group.clone(), today.clone()) >= 0 }
-                if take_a { out.push(arr[a].clone()); a += 1 } else { out.push(arr[b].clone()); b += 1 }
-            }
-            i = end
-        }
-        arr = out
-        width = width * 2
-    }
-    arr
-}
-
-pub fn t19_obj_url_query(url: str) -> str {
-    if url.len() == 0 { return "".clone() }
-    let q = url.find("?") ?? url.len()
-    if q >= url.len() { return "".clone() }
-    let rest = url[q + 1..url.len()].clone()
-    let h = rest.find("#") ?? rest.len()
-    rest[0..h].clone()
-}
-
-fn t19_obj_q_get(query: str, key: str) -> (bool, str) {
-    let found = false
-    let val = ""
-    if query.len() == 0 { return (false, "".clone()) }
-    for p in t12_query_pairs(query.clone()) {
-        if p.key == key && !found && p.val.len() > 0 {
-            found = true
-            val = p.val.clone()
-        }
-    }
-    (found, val)
-}
-
-fn t19_obj_scope_ws(scope: str, member_ids: Vec<i64>) -> (i64, str, i64) {
-    // returns (workspace_id, kind "all"/"inbox"/"project", project_id)
-    if scope.len() == 0 { return (0, "all".clone(), 0) }
-    let parts: Vec<str> = []
-    for p in scope.split(":") { parts.push(p.clone()) }
-    if parts.len() < 2 || parts[0] != "ws" || !t19_digits(parts[1].clone()) { return (0, "all".clone(), 0) }
-    let ws: i64 = t19_parse_i(parts[1].clone(), 0)
-    let mut_member = false
-    for id in member_ids.clone() { if id == ws { mut_member = true } }
-    if !mut_member { return (0, "all".clone(), 0) }
-    if parts.len() == 3 && parts[2] == "inbox" { return (ws, "inbox".clone(), 0) }
-    if parts.len() == 4 && parts[2] == "p" && t19_digits(parts[3].clone()) {
-        return (ws, "project".clone(), t19_parse_i(parts[3].clone(), 0))
-    }
-    (ws, "all".clone(), 0)
 }
 
 pub fn t19_obj_posted_fields(o: artery.Durable, ws: i64, p: std.json.Value) -> (str, str, str) needs { artery.Storage } fails { artery.BindingError } {

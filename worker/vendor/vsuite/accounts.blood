@@ -246,37 +246,3 @@ pub struct Signup {
     pub given_name: str = "",
     pub family_name: str = "",
 }
-
-/// What an app's storage adapter provides. `claim` must be one atomic conditional link: true
-/// only when (issuer, sub) and `account` both had no link (D1: single INSERT ... WHERE NOT
-/// EXISTS; object: one @artery.atomic operation). `create` makes a new unlinked account and
-/// links it atomically, returning 0 when the email is already known so the caller re-decides.
-pub service LinkStore {
-    fn facts(issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool) -> LinkFacts fails { artery.BindingError };
-    fn claim(issuer: str, sub: str, account: i64) -> bool fails { artery.BindingError };
-    fn create(issuer: str, sub: str, signup: Signup) -> i64 fails { artery.BindingError };
-}
-
-pub struct SignInResult {
-    pub account: i64 = 0,
-    pub created: bool = false,
-    pub reason: str = "",
-}
-
-/// Resolve one OIDC sign-in. Retries after losing an atomic claim or create, so two
-/// simultaneous first sign-ins both see the winner's link on the next read.
-pub fn resolve_sign_in(issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool, signup: Signup) -> SignInResult needs { LinkStore } fails { artery.BindingError } {
-    for _ in 0..4 {
-        let f = LinkStore.facts(issuer, sub, verified_email, unverified_email, signup_open)?
-        match decide(f) {
-            .Use { account } => return SignInResult { account, created: false, reason: "" },
-            .Link { account } => { if LinkStore.claim(issuer, sub, account)? { return SignInResult { account, created: false, reason: "" } } }
-            .Create => {
-                let id = LinkStore.create(issuer, sub, signup.clone())?
-                if id > 0 { return SignInResult { account: id, created: true, reason: "" } }
-            }
-            .Refuse { kind } => return SignInResult { account: 0, created: false, reason: kind },
-        }
-    }
-    SignInResult { account: 0, created: false, reason: "sign_in_race" }
-}

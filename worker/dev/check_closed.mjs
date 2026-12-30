@@ -14,7 +14,7 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
     const method = m[1].toUpperCase();
     const p = m[2];
     if (p.includes("*")) continue;
-    if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/t02/") || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state") || p.startsWith("/_load/admin/")) {
+    if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state") || p.startsWith("/_load/admin/")) {
       routes.set(p, method);
     }
   }
@@ -27,7 +27,6 @@ const ok = (c, msg) => { checks++; if (!c) { failed++; console.error("FAIL", msg
 const ctx = await start({ autoOpen: false, env: { TEST_MODE: "1", SECRET_KEY: "closed-check-secret-key" } });
 const H = { "x-loader-token": "test-loader-secret" };
 const bodyFor = (p) => {
-  if (p.startsWith("/t02/")) return { cases: "[]" };
   if (p === "/_load/test/migration") return { migrations: "[]" };
   if (p === "/_load/test/change") return { id: "7", email: "x@example.com" };
   if (p === "/_load/test/delete") return { id: "7" };

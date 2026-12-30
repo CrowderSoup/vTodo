@@ -16,7 +16,7 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
     const method = m[1].toUpperCase();
     const p = m[2];
     if (p.includes("*")) continue;
-    if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/t02/")) testRoutes.set(p, method);
+    if (p.startsWith("/_test/") || p.startsWith("/_load/test/")) testRoutes.set(p, method);
     else if (p.startsWith("/_load/")) loaderRoutes.set(p, method);
   }
   // Test routes matched by hand inside a handler.
@@ -27,7 +27,6 @@ for (const p of ["/api/_test/scheduled"]) if (!testRoutes.has(p)) testRoutes.set
 for (const p of ["/api/_test/t23_state/"]) if (!testRoutes.has(p)) testRoutes.set(p, "GET");
 
 const bodyFor = (p) => {
-  if (p.startsWith("/t02/")) return { cases: "[]" };
   if (p === "/_load/test/migration") return { migrations: "[]" };
   if (p === "/_load/test/fk-off") return {};
   if (p === "/_load/test/change") return { id: "7", email: "x@example.com" };
@@ -56,7 +55,7 @@ const req = async (ctx, method, p, token, overrideBody) => {
 };
 
 ok([...testRoutes.keys()].some((p) => p.startsWith("/__test/t19/")), "hand-matched test routes are found");
-ok(testRoutes.size >= 20, `found test/helper routes (${testRoutes.size})`);
+ok(testRoutes.size >= 15, `found test/helper routes (${testRoutes.size})`);
 ok(loaderRoutes.size >= 10, `found loader routes (${loaderRoutes.size})`);
 
 // TEST_MODE off: every test route is 404 (even with the loader token / closed app).

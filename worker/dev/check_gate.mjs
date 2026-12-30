@@ -45,7 +45,6 @@ const allowedExempt = (name) =>
   name === "t23_export_ask" ||
   name === "t23_export_now_state" ||
   name.startsWith("t01_move_") ||
-  name.startsWith("t01_back_baseline_") ||
   ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
 for (const op of serviceOps) {
   const inExempt = GATE_EXEMPT.has(op.name), inInternal = GATE_INTERNAL.has(op.name), inGated = GATE_GATED.has(op.name);
@@ -60,7 +59,7 @@ for (const op of serviceOps) {
 for (const name of GATE_GATED) ok(serviceOps.some((o) => o.name === name), `generated gated op ${name} still exists in service`);
 for (const name of arms) ok(GATE_GATED.has(name), `dispatch arm ${name} is a gated service op`);
 ok(GATE_EXEMPT.size + GATE_INTERNAL.size + GATE_GATED.size === serviceOps.length, "complete operation partition");
-ok(GATE_EXEMPT.size === 25 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
+ok(GATE_EXEMPT.size === 21 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
 // Every operation that writes is atomic and has a receipt, or a written reason why not.
 ok(GATE_WRITERS.size > 110, `operations that write are found in the code (${GATE_WRITERS.size})`);
 for (const name of GATE_WRITERS) {
