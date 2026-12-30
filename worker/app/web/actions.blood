@@ -1241,14 +1241,14 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         let panel_ctx = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
         if !mut_do_link {
             let dep_val = if op == "add" { raw.clone() } else { "".clone() }
-            let opts = json_obj([
-                ("dependency_error", json_str(mut_error.clone())),
-                ("dependency_direction", json_str(direction.clone())),
-                ("dependency_value", json_str(dep_val.clone())),
+            let link = json_obj([
+                ("error", json_str(mut_error.clone())),
+                ("direction", json_str(direction.clone())),
+                ("value", json_str(dep_val.clone())),
             ])
             mut_resp = action_ok(200, json_obj([
                 ("kind", json_str("dependency")), ("mode", json_str("error")), ("task_id", json_num(task_id)),
-                ("context", panel_ctx.clone()), ("opts", opts.clone()), ("view", json_str(view.clone())),
+                ("context", panel_ctx.clone()), ("link", link), ("view", json_str(view.clone())),
                 ("http_status", json_num(200)), ("session_changed", "false"),
             ]), "null".clone());
         } else {
@@ -1742,11 +1742,11 @@ fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Valu
     let mode = str_arg(act, "mode", "")
     if is_filter_action(kind) {
         let v = build_view(ctx, snap, view, ctx.now_ms)?
-        return if view == "list" { list_part(ctx, v, "list/_filter_response.html")? } else { board_part(ctx, v, "board/_filter_response.html")? }
+        return if view == "list" { list_filtered(v) } else { board_filtered(v) }
     }
     match kind {
-        "bulk" | "list_move_workspace" => list_part(ctx, build_view(ctx, snap, "list", ctx.now_ms)?, "list/_filter_response.html")?,
-        "task_create" | "task_update" | "view_detail" => task_card(ctx, doc)?,
+        "bulk" | "list_move_workspace" => list_filtered(build_view(ctx, snap, "list", ctx.now_ms)?),
+        "task_create" | "task_update" | "view_detail" => lone_card(doc),
         "view_edit" => card_form(ctx, doc)?,
         "view_panel" => task_panel(ctx, doc)?,
         "view_panel_edit" => task_form(ctx, doc)?,
@@ -1754,7 +1754,7 @@ fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Valu
         "comment_create" | "comment_delete" => comments_answer(ctx, doc, str_arg(act, "comment_error", ""))?,
         "panel_create" => if mode == "form" { new_task_form(ctx, doc)? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
         "panel_update" => if mode == "edit_error" { task_form(ctx, doc, str_arg(act, "form_error", ""))? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
-        "dependency" => if mode == "error" { task_panel(ctx, doc, shown_pairs(json_at(act, "opts")))? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
+        "dependency" => if mode == "error" { task_panel(ctx, doc, read_as(json_at(act, "link"))?)? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
         "task_move" => if bool_of(act, "panel_target") { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" } else { page_changes(ctx, act, snap, view)? },
         "task_delete" => if view == "calendar" { draw("calendar/deleted.html", [("task_id", .Int(int_of(act, "task_id")))])? } else { page_changes(ctx, act, snap, view)? },
         "task_workspace" => if mode == "moved" { task_moved(act)? } else if mode == "my-work" { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, mode)?}" } else { task_panel(ctx, doc)? },
@@ -1768,8 +1768,8 @@ fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: s
     if view == "my-work" { return draw("my_work/update.html", my_work_data(json_at(act, "mywork")))? }
     if view == "calendar" { return draw("calendar/update.html", calendar_data(json_at(act, "calendar")))? }
     let v = build_view(ctx, snap, if view == "list" { "list" } else { "board" }, ctx.now_ms)?
-    if view == "list" { return list_part(ctx, v, "list/_update.html")? }
-    if str_arg(act, "kind", "") == "panel_create" { return board_part(ctx, v, "board/_all_lanes.html")? }
+    if view == "list" { return list_update(v) }
+    if str_arg(act, "kind", "") == "panel_create" { return board_update(v) }
     let changed: Vec<i64> = [int_of(act, "task_id")]
     for x in list_of(act, "touched_pks") { if x.as_i64() is .Some(id) { changed.push(id) } }
     let lanes = changed_element_ids(v, changed)
@@ -1777,7 +1777,7 @@ fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: s
     if !(before is .Null) {
         for lane in changed_element_ids(build_view(ctx, before, "board", ctx.now_ms)?, changed) { if !lanes.contains(lane) { lanes.push(lane.clone()) } }
     }
-    lane_updates(ctx, v, lanes)?
+    lane_updates(v, lanes)
 }
 
 /// A comment came with files: each is finished at vUpload, and then the object answers with the comments.

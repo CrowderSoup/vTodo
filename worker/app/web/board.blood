@@ -1,76 +1,32 @@
-/// What the Board's templates (templates/board/) show: its lanes, the tasks in them, and the page around those.
+/// The answers with the Board: the whole page, and the parts that an action changes.
 namespace vtodo
 
-/// A task on a card or in a row.
-pub fn shown_task(v: TaskView, task: ViewTask) -> Shown {
-    let project: Shown = .None
-    for p in v.projects { if p.id == task.project_id { project = .Dict([("name", .Text(p.name.clone())), ("color", .Text(p.color.clone()))]) } }
-    let status: Shown = .None
-    for s in v.statuses { if s.slug == task.status { status = .Dict([("name", .Text(s.name.clone())), ("color", .Text(s.color.clone()))]) } }
-    .Dict([
-        ("id", .Int(task.id)), ("title", .Text(task.title.clone())), ("status", .Text(task.status.clone())), ("status_shown", move status),
-        ("completed", .Bool(task.completed)), ("previous_status", .Text(task.previous_status.clone())),
-        ("blocker_count", .Int(task.blocker_count)), ("attach_count", .Int(task.attach_count)), ("recurrence_days", .Int(task.recurrence_days)),
-        ("tags", shown_texts(task.tags)), ("fields", shown_fields(v, task)), ("project", move project),
-        ("due_date", .Date(task.due_date.clone())), ("due_short", .Text(if task.due_date.len() > 0 { short_date(task.due_date, v.today) } else { "" })),
-        ("due_time", .Text(if task.due_time.len() > 0 { time_label(task.due_time) } else { "" })),
-        ("assignee", if task.assignee_id > 0 { .Text(view_user_name(v.users, task.assignee_id)) } else { .None }),
-    ])
+pub fn board_page(ctx: PageCtx, shown: TaskView) -> str needs { cf.Vars } {
+    app_page(ctx, "${shown.place()} · Board — vTodo", shown.shell, shown.person, "page-board") { v => board_view(shown, mut v) }
 }
 
-/// The values that a task has in the workspace's own fields.
-fn shown_fields(v: TaskView, task: ViewTask) -> Shown {
-    if v.fields.len() == 0 || task.field_values == "{}" { return .None }
-    let out: Vec<Shown> = []
-    for f in v.fields {
-        let key = "f${f.id}"
-        let value = field_value_of(task, key) ?? std.json.Value.Null
-        let label = view_field_text(f, value, v.users)
-        if label.len() == 0 { continue }
-        let color = if f.kind == "select" { if view_find_option(f, json_python_text(value)) is .Some(o) { o.color } else { "" } } else { "" }
-        out.push(.Dict([
-            ("name", .Text(f.name.clone())), ("kind", .Text(f.kind.clone())), ("label", .Text(label)), ("color", .Text(color)),
-            ("ask_reason", .Bool(f.ask_reason)), ("reason", .Text(field_reason_of(task, key))),
-        ]))
+/// After a filter or the layout changed: every lane, and the tools.
+pub fn board_filtered(shown: TaskView) -> str {
+    web.render_html { v =>
+        for lane in shown.lanes { board_lane(shown, lane, false, mut v) }
+        tools_update(shown, mut v)
     }
-    .List(move out)
 }
 
-fn shown_lane(v: TaskView, lane: BoardLane) -> Shown {
-    let tasks: Vec<Shown> = Vec.with_capacity(lane.tasks.len())
-    for t in lane.tasks { tasks.push(shown_task(v, t)) }
-    .Dict([
-        ("kind", .Text(lane.kind.clone())), ("id", .Text(lane.pk.clone())), ("dom_id", .Text(lane.dom_id.clone())), ("label", .Text(lane.label.clone())),
-        ("subtitle", .Text(lane.subtitle.clone())), ("color", .Text(lane.color.clone())), ("default_status", .Text(lane.default_status.clone())),
-        ("hide_url", .Text(lane.hide_url.clone())), ("collapsed", .Bool(lane.collapsed)), ("sorted", .Bool(lane.sorted)), ("tasks", .List(move tasks)),
-    ])
-}
-
-fn shown_lanes(v: TaskView) -> Shown {
-    let out: Vec<Shown> = []
-    for lane in v.lanes { out.push(shown_lane(v, lane)) }
-    .List(move out)
-}
-
-/// The whole page.
-pub fn board_page(ctx: PageCtx, v: TaskView) -> str needs { cf.Vars } fails { cf.BindingError } {
-    let data = view_data(ctx, v)
-    data.push(("lanes", shown_lanes(v)))
-    draw_page(ctx, "board/board.html", v.shell, v.user, move data)?
-}
-
-/// `template` with every lane.
-pub fn board_part(ctx: PageCtx, v: TaskView, template: str) -> str needs { cf.Vars } fails { cf.BindingError } {
-    let data = view_data(ctx, v)
-    data.push(("lanes", shown_lanes(v)))
-    draw(template, move data)?
+/// Every lane, beside a panel.
+pub fn board_update(shown: TaskView) -> str {
+    web.render_html { v =>
+        v.div(id: "task-list-content", class: "board-columns") { v =>
+            v.attr("hx-swap-oob", "innerHTML")
+            for lane in shown.lanes { board_lane(shown, lane, false, mut v) }
+        }
+    }
 }
 
 /// The lanes with these ids, to replace the ones on the page.
-pub fn lane_updates(ctx: PageCtx, v: TaskView, ids: Vec<str>) -> str needs { cf.Vars } fails { cf.BindingError } {
-    let lanes: Vec<Shown> = []
-    for lane in v.lanes { if ids.contains(lane.dom_id) { lanes.push(shown_lane(v, lane)) } }
-    let data = view_data(ctx, v)
-    data.push(("affected_lanes", .List(move lanes)))
-    draw("board/_lane_updates.html", move data)?
+pub fn lane_updates(shown: TaskView, ids: Vec<str>) -> str {
+    web.render_html { v =>
+        for lane in shown.lanes { if ids.contains(lane.dom_id) { board_lane(shown, lane, true, mut v) } }
+        counts_update(shown, mut v)
+    }
 }

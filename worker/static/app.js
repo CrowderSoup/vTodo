@@ -209,7 +209,6 @@
       field: container.querySelector("[data-tag-field]"),
       suggestions: container.querySelector("[data-tag-suggestions]"),
       hiddenInput: document.getElementById(container.dataset.fieldId),
-      knownTagsScript: document.getElementById(container.dataset.fieldId + "-known-tags"),
     };
   }
 
@@ -264,14 +263,7 @@
   }
 
   function tagInputKnownTags(els) {
-    if (!els.knownTagsScript) {
-      return [];
-    }
-    try {
-      return JSON.parse(els.knownTagsScript.textContent) || [];
-    } catch (e) {
-      return [];
-    }
+    return JSON.parse(els.container.dataset.knownTags);
   }
 
   function tagInputHideSuggestions(els) {
@@ -388,17 +380,11 @@
     var search = container.querySelector("[data-assignee-search]");
     var chipSlot = container.querySelector("[data-assignee-chip]");
     var list = container.querySelector("[data-assignee-options]");
-    var optionsScript = document.getElementById(fieldId + "-options");
     if (!hidden || !search || !chipSlot || !list) {
       return;
     }
 
-    var options = [];
-    try {
-      options = JSON.parse(optionsScript ? optionsScript.textContent : "[]") || [];
-    } catch (e) {
-      options = [];
-    }
+    var options = JSON.parse(container.dataset.options);
     var matches = [];
     var activeIndex = -1;
 

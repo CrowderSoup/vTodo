@@ -1,9 +1,10 @@
-/// Builds everything the Board and List templates need from the one object response.
+/// Everything that the Board and the List show, from what the object answered with.
 namespace vtodo
 
 pub struct TaskView {
-    pub shell: std.json.Value = std.json.Value.Null
-    pub user: std.json.Value = std.json.Value.Null
+    pub shell: Shell = Shell {}
+    pub person: Person = Person {}
+    pub csrf: str = ""
     pub kind: str = "board"
     pub filter: TaskFilter = TaskFilter {}
     pub fields: Vec<ViewField> = []
@@ -41,6 +42,49 @@ pub struct TaskView {
     pub column_options: Vec<(str, str)> = []
     pub sort_options: Vec<(str, str)> = []
     pub group_options: Vec<(str, str)> = []
+}
+
+/// A task's value in one of the workspace's own fields, as it is shown.
+@derive(std.Json)
+pub struct FieldText {
+    pub name: str = ""
+    pub kind: str = ""
+    pub label: str = ""
+    pub color: str = ""
+    pub ask_reason: bool = false
+    pub reason: str = ""
+}
+
+pub fn TaskView.fields_of(v: TaskView, task: ViewTask) -> Vec<FieldText> {
+    let out: Vec<FieldText> = []
+    if task.field_values == "{}" { return out }
+    for f in v.fields {
+        let key = "f${f.id}"
+        let value = field_value_of(task, key) ?? std.json.Value.Null
+        let label = view_field_text(f, value, v.users)
+        if label.len() == 0 { continue }
+        let color = if f.kind == "select" && view_find_option(f, json_python_text(value)) is .Some(o) { o.color } else { "" }
+        out.push(FieldText { name: f.name.clone(), kind: f.kind.clone(), label, color, ask_reason: f.ask_reason, reason: field_reason_of(task, key) })
+    }
+    out
+}
+
+pub fn TaskView.project_of(v: TaskView, task: ViewTask) -> Option<ViewProject> {
+    for p in v.projects { if p.id == task.project_id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn TaskView.status_of(v: TaskView, task: ViewTask) -> Option<ViewStatus> {
+    for s in v.statuses { if s.slug == task.status { return .Some(s.clone()) } }
+    .None
+}
+
+/// The name of who has the task, or "".
+pub fn TaskView.assignee_of(v: TaskView, task: ViewTask) -> str { if task.assignee_id > 0 { view_user_name(v.users, task.assignee_id) } else { "" } }
+
+/// Where the page is: a project, the Inbox or a whole workspace.
+pub fn TaskView.place(v: TaskView) -> str {
+    if v.current_project is .Some(project) { project.name.clone() } else if v.project_scope == "inbox" { "Inbox" } else { v.active_workspace_name.clone() }
 }
 
 fn board_ignores() -> Vec<str> {
@@ -274,7 +318,7 @@ pub fn build_view(ctx: PageCtx, data: std.json.Value, kind: str, now_ms: i64) ->
     let visible_tasks = mut_tasks.len().to_i64()
     let mut_done_count = mut_done_tasks
     let mut_view = TaskView {
-        shell: shell.clone(), user: user.clone(), kind: kind.clone(),
+        shell: read_as(shell)?, person: read_as(user)?, csrf: ctx.csrf.clone(), kind: kind.clone(),
         filter: filter.clone(), fields: fields.clone(), statuses: statuses.clone(), users: users.clone(),
         projects: projects, tasks: [], today: today.clone(),
         board_id: int_of(page.clone(), "board_id"),
