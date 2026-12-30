@@ -834,14 +834,6 @@
     syncEditorValue(event, commentEditor, "task-comment-editor", "body");
   });
 
-  // Clear filters and saved-view loads change the search; keep the form's copy in step.
-  document.addEventListener("boardSearchSync", function (event) {
-    var input = document.getElementById("board-filter-q");
-    if (input) {
-      input.value = event.detail.q;
-    }
-  });
-
   document.addEventListener("htmx:afterSettle", function (event) {
     if (event.target.id === "task-panel-content") {
       var panel = document.getElementById("task-panel");
@@ -1151,282 +1143,29 @@
     }
   });
 
-  // --- the toolbar: Filter menu, chips and shortcuts (app/views/task_tools.blood) -----
-  // The Filter menu is a box over panes: the root lists fields, and each
-  // field's pane lists checkboxes. Typing in the box shows every field and
-  // value that matches, and offers to search titles for the text.
-  function filterMenu() {
-    return document.querySelector("#board-filter [data-filter-menu]");
-  }
-
-  function filterMenuText(el) {
-    return (el.getAttribute("data-menu-text") || el.textContent || "").toLowerCase();
-  }
-
-  // Show `pane` ("" is the root) narrowed to `query`.
-  function showFilterPane(menu, pane, query) {
-    query = (query || "").trim();
-    var needle = query.toLowerCase();
-    menu.setAttribute("data-pane", pane);
-    var searching = needle !== "";
-    menu.classList.toggle("is-searching", searching);
-    var anyMatch = false;
-    menu.querySelectorAll("[data-menu-pane]").forEach(function (el) {
-      var name = el.getAttribute("data-menu-pane");
-      if (!searching) {
-        el.hidden = name !== pane;
-        el.querySelectorAll("[data-menu-open], [data-menu-option]").forEach(function (item) {
-          item.hidden = false;
-        });
-        return;
-      }
-      var shown = 0;
-      el.querySelectorAll("[data-menu-open], [data-menu-option]").forEach(function (item) {
-        var match = filterMenuText(item).indexOf(needle) !== -1;
-        item.hidden = !match;
-        if (match) {
-          shown += 1;
-        }
-      });
-      // The root always shows, for its "Search titles for …" line.
-      el.hidden = name !== "" && shown === 0;
-      anyMatch = anyMatch || shown > 0;
-    });
-    var hit = menu.querySelector("[data-filter-search]");
-    if (hit) {
-      hit.hidden = !searching;
-      menu.querySelector("[data-filter-search-text]").textContent = query;
-    }
-    menu.querySelectorAll("[data-menu-heading], [data-menu-browse]").forEach(function (el) {
-      el.hidden = searching;
-    });
-    var nothing = menu.querySelector("[data-menu-nothing]");
-    if (nothing) {
-      nothing.hidden = !searching || anyMatch;
-    }
-  }
-
-  function resetFilterMenu(menu, focus, pane) {
-    var box = menu.querySelector("[data-filter-menu-q]");
-    box.value = "";
-    showFilterPane(menu, pane || "", "");
-    if (focus) {
-      var first = pane ? menu.querySelector('[data-menu-pane="' + pane + '"] input, [data-menu-pane="' + pane + '"] [data-menu-option]') : null;
-      (first || box).focus({ preventScroll: true });
-    }
-  }
-
-  // Open the Filter menu, at a field's pane if given ("search" puts the
-  // current search in the box).
-  function openFilterMenu(pane) {
-    var menu = filterMenu();
-    if (!menu) {
-      return;
-    }
-    if (!menu.matches(":popover-open")) {
-      menu.showPopover();
-    }
-    if (pane === "search") {
-      var q = document.getElementById("board-filter-q");
-      resetFilterMenu(menu, true);
-      var box = menu.querySelector("[data-filter-menu-q]");
-      box.value = q ? q.value : "";
-      box.select();
-      showFilterPane(menu, "", box.value);
-      return;
-    }
-    resetFilterMenu(menu, true, pane);
-  }
-
-  document.addEventListener("beforetoggle", function (event) {
-    if (event.target === filterMenu() && event.newState === "open") {
-      resetFilterMenu(event.target, false);
-    }
-  }, true);
-
-  function searchTitles(text) {
-    var form = document.getElementById("board-filter-form");
-    var q = document.getElementById("board-filter-q");
-    if (!form || !q || !window.htmx) {
-      return;
-    }
-    q.value = text.trim();
-    window.htmx.trigger(form, "change");
-  }
-
-  document.addEventListener("input", function (event) {
-    if (event.target.matches && event.target.matches("[data-filter-menu-q]")) {
-      var menu = event.target.closest("[data-filter-menu]");
-      showFilterPane(menu, "", event.target.value);
-    }
-  });
-
+  // A key clicks the button or link that names it in aria-keyshortcuts: F or / opens Filter, V goes from the List to
+  // the Board and back. Not while typing, or while something lies above the page.
   document.addEventListener("keydown", function (event) {
-    var box = event.target.matches && event.target.matches("[data-filter-menu-q]") ? event.target : null;
-    if (box && event.key === "Enter") {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.target.isContentEditable ||
+        event.target.matches("input, textarea, select") || document.body.classList.contains("panel-open") ||
+        document.querySelector("dialog[open], :popover-open")) {
+      return;
+    }
+    var shortcut = document.querySelector('[aria-keyshortcuts~="' + CSS.escape(event.key.toUpperCase()) + '"]');
+    if (shortcut) {
       event.preventDefault();
-      if (box.value.trim()) {
-        searchTitles(box.value);
-        box.value = "";
-      }
-      return;
+      shortcut.click();
     }
-    if (box && event.key === "ArrowDown") {
-      var menu = box.closest("[data-filter-menu]");
-      var next = Array.prototype.find.call(
-        menu.querySelectorAll("[data-menu-open], [data-menu-option], [data-filter-search]"),
-        function (item) { return item.offsetParent !== null; }
-      );
-      if (next) {
-        event.preventDefault();
-        (next.querySelector("input") || next).focus();
-      }
-      return;
-    }
-    // In a field's pane, Escape or Backspace goes back to the fields.
-    var inMenu = event.target.closest && event.target.closest("[data-filter-menu]");
-    if (inMenu && inMenu.getAttribute("data-pane") && !box &&
-        (event.key === "Escape" || event.key === "Backspace")) {
-      event.preventDefault();
-      event.stopPropagation();
-      resetFilterMenu(inMenu, true);
-      return;
-    }
-    // F or / opens Filter, V switches List and Board. Not while typing.
-    if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) {
-      return;
-    }
-    var t = event.target;
-    if (t.isContentEditable || (t.matches && t.matches("input, textarea, select")) ||
-        document.body.classList.contains("panel-open") || document.querySelector("dialog[open]")) {
-      return;
-    }
-    if (!document.getElementById("board-filter")) {
-      return;
-    }
-    if (event.key === "f" || event.key === "F" || event.key === "/") {
-      event.preventDefault();
-      openFilterMenu("");
-    } else if (event.key === "v" || event.key === "V") {
-      var other = document.querySelector("#board-filter .view-tabs a:not(.is-active)");
-      if (other) {
-        event.preventDefault();
-        window.location.href = other.href;
-      }
-    }
-  }, true);
-
-  document.addEventListener("click", function (event) {
-    if (!event.target.closest) {
-      return;
-    }
-    var open = event.target.closest("[data-menu-open]");
-    if (open) {
-      resetFilterMenu(open.closest("[data-filter-menu]"), true, open.getAttribute("data-menu-open"));
-      return;
-    }
-    var back = event.target.closest("[data-menu-back]");
-    if (back) {
-      resetFilterMenu(back.closest("[data-filter-menu]"), true);
-      return;
-    }
-    var hit = event.target.closest("[data-filter-search]");
-    if (hit) {
-      var box = hit.closest("[data-filter-menu]").querySelector("[data-filter-menu-q]");
-      searchTitles(box.value);
-      box.value = "";
-      return;
-    }
-    var chipOpen = event.target.closest("[data-filter-open]");
-    if (chipOpen) {
-      event.preventDefault();
-      event.stopPropagation();
-      openFilterMenu(chipOpen.getAttribute("data-filter-open"));
-    }
-  }, true);
-
-  // × on a chip drops that filter: all of a field's values, or one tag.
-  document.addEventListener("click", function (event) {
-    var chip = event.target.closest && event.target.closest("[data-filter-drop]");
-    if (!chip || !window.htmx) {
-      return;
-    }
-    var field = chip.getAttribute("data-filter-drop");
-    var form = document.getElementById("board-filter-form");
-    if (field === "show_done") {
-      var done = document.querySelector('input[type="checkbox"][name="show_done"]');
-      if (done) {
-        done.checked = true;
-        window.htmx.trigger(done, "change");
-      }
-      return;
-    }
-    if (!form) {
-      return;
-    }
-    if (field === "q") {
-      document.getElementById("board-filter-q").value = "";
-    } else {
-      var value = chip.getAttribute("data-value");
-      form.querySelectorAll('input[name="' + field + '"]').forEach(function (input) {
-        if (value === null || input.value === value) {
-          input.checked = false;
-        }
-      });
-    }
-    window.htmx.trigger(form, "change");
   });
 
-  // The toolbar is redrawn after each change it makes: keep its open menu
-  // open, at the same pane, with the same text and focus.
-  document.addEventListener("htmx:oobBeforeSwap", function (event) {
-    if (event.detail.target.id !== "board-filter") {
-      return;
-    }
-    var open = event.detail.target.querySelector(":popover-open");
-    if (!open) {
-      return;
-    }
-    var keep = { id: open.id };
-    if (open.matches("[data-filter-menu]")) {
-      var box = open.querySelector("[data-filter-menu-q]");
-      keep.pane = open.getAttribute("data-pane") || "";
-      keep.query = box.value;
-      var focused = document.activeElement;
-      if (focused === box) {
-        keep.focus = "box";
-      } else if (focused && open.contains(focused) && focused.name) {
-        keep.focus = { name: focused.name, value: focused.value };
-      }
-    }
-    event.detail.keepPopover = keep;
-  });
-  document.addEventListener("htmx:oobAfterSwap", function (event) {
-    var keep = event.detail.keepPopover;
-    if (!keep) {
-      return;
-    }
-    delete event.detail.keepPopover;
-    var again = document.getElementById(keep.id);
-    if (!again) {
-      return;
-    }
-    again.showPopover();
-    if (keep.pane === undefined) {
-      return;
-    }
-    var box = again.querySelector("[data-filter-menu-q]");
-    box.value = keep.query || "";
-    showFilterPane(again, keep.pane, box.value);
-    if (keep.focus === "box") {
-      box.focus({ preventScroll: true });
-    } else if (keep.focus) {
-      var same = Array.prototype.find.call(
-        again.querySelectorAll('input[name="' + keep.focus.name + '"]'),
-        function (input) { return input.value === keep.focus.value; }
-      );
-      if (same) {
-        same.focus({ preventScroll: true });
+  // A chip opens the Filter menu at its field, by clicking that field in the menu.
+  document.addEventListener("click", function (event) {
+    var chip = event.target.closest("[data-filter-open]");
+    if (chip) {
+      document.getElementById("filter-button").click();
+      var field = document.getElementById(chip.getAttribute("data-filter-open"));
+      if (field) {
+        field.click();
       }
     }
   });

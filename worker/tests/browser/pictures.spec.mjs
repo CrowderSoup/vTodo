@@ -31,7 +31,7 @@ const PICTURES = {
 	"board-new-error": { to: async (p) => { await go(p, "/board/"); await newTask(p); await saveWithoutReason(p); } },
 	"board-edit-error": { to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await saveWithoutReason(p); } },
 	"filter-menu": { dark: true, to: filter },
-	"filter-field": { to: async (p) => { await filter(p); await p.locator("[data-menu-open]").first().click(); } },
+	"filter-field": { to: async (p) => { await filter(p); await p.locator("[id^=filter-by-]").first().click(); } },
 	list: { dark: true, to: (p) => go(p, "/list/") },
 	"display-menu": { to: display },
 	"list-selecting": { to: async (p) => { await display(p); await p.locator("[data-select-start]").click(); await p.locator(".task-row[data-task-id]").first().click({ position: { x: 8, y: 8 } }); await expect(p.locator(".task-row-select:checked")).not.toHaveCount(0); } },

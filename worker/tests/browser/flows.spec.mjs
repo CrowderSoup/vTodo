@@ -117,7 +117,66 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await page.keyboard.press("/");
 	await page.waitForSelector("#filter-menu:popover-open");
 	await page.keyboard.press("ArrowDown");
-	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
+	await expect(page.locator("#filter-menu .menu-item:focus")).toHaveCount(1);
+});
+
+test("the Filter menu stays open while boxes are checked, and the chips change and drop the filters", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	const menu = page.locator("#filter-menu"), count = page.locator("#filter-button .filter-count-badge"), chips = page.locator("#filter-chips .filter-chip");
+	const box = menu.getByRole("textbox"), rows = page.locator(".task-row[data-task-id]");
+	const all = await ids(rows);
+	await page.keyboard.press("f");
+	await expect(box).toBeFocused();
+	await menu.locator("#filter-by-tags").click();
+	const tags = menu.getByRole("group", { name: "Tags" });
+	await expect(tags.getByRole("checkbox").first()).toBeFocused();
+	await tags.getByRole("checkbox").first().check();
+	await settle(page);
+	await expect(menu).toBeVisible();
+	await expect(tags.getByRole("checkbox").first()).toBeFocused();
+	await expect(count).toHaveText("1");
+	await expect(chips).toHaveCount(1);
+	const tagged = await ids(rows);
+	expect(tagged.length).toBeLessThan(all.length);
+	// Escape goes back to the fields first, and then closes the menu.
+	await page.keyboard.press("Escape");
+	await expect(box).toBeFocused();
+	await expect(menu.locator("#filter-by-tags .menu-count")).toHaveText("1");
+	await box.fill("plan");
+	await page.keyboard.press("Enter");
+	await settle(page);
+	await expect(count).toHaveText("2");
+	await expect(chips).toHaveCount(2);
+	await page.keyboard.press("Escape");
+	await expect(menu).toBeHidden();
+	// A chip opens the menu at its filter.
+	await chips.filter({ hasText: "Title" }).getByRole("button", { name: "Title" }).click();
+	await expect(box).toHaveValue("plan");
+	await page.keyboard.press("Escape");
+	await chips.filter({ hasText: "Tags" }).getByRole("button", { name: "Tags", exact: true }).click();
+	await expect(tags.getByRole("checkbox").first()).toBeChecked();
+	await page.mouse.click(900, 700);
+	await page.getByRole("button", { name: /^Clear search/ }).click();
+	await settle(page);
+	expect(await ids(rows)).toEqual(tagged);
+	// The way tasks are shown changes with its menu open too.
+	await page.getByRole("button", { name: "Display" }).click();
+	await page.getByRole("switch", { name: "Show done tasks" }).uncheck();
+	await settle(page);
+	await page.locator("#display-menu .list-sort-dir").click();
+	await settle(page);
+	await expect(page.locator("#display-menu .list-sort-dir")).toHaveText("↓");
+	await page.keyboard.press("Escape");
+	await page.getByRole("button", { name: "Show done tasks" }).click();
+	await settle(page);
+	await page.getByRole("button", { name: "Stop filtering by Tags" }).click();
+	await settle(page);
+	await expect(chips).toHaveCount(0);
+	await expect(count).toHaveCount(0);
+	await page.reload();
+	await settle(page);
+	expect((await ids(rows)).sort()).toEqual(all.sort());
 });
 
 test("tags and who does it are picked by typing, with the keyboard and with the mouse", async ({ as }) => {
