@@ -1,0 +1,216 @@
+/// Every address: those for loading, moving and backing up, and those of the checks, by name; all others in dispatch.
+namespace vtodo
+
+/// What to answer a request with.
+pub fn answer(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } {
+    let method = match req.method {
+        "HEAD" => "GET",
+        // The Worker sends OPTIONS as a POST.
+        "POST" => req.header("x-vtodo-real-method") ?? "POST",
+        "GET" | "PUT" | "PATCH" | "DELETE" => req.method.clone(),
+        _ => {
+            let res = cf.Response.text(405, "Method Not Allowed\n")
+            res.headers.set("allow", "GET, HEAD, POST, PUT, PATCH, DELETE")
+            return res
+        },
+    }
+    try { route(req, method)? } catch { cf.BindingError { binding, reason } => {
+        if reason == BAD_INPUT { return cf.Response.text(400, "Bad Request\n") }
+        let res = cf.Response.text(500, "Internal Server Error\n")
+        res.log = "${method} ${req.path()}: ${binding}: ${reason}"
+        res
+    } }
+}
+
+/// With `load` the loader's token is needed, with `test` also a Worker made for tests.
+priv fn route(req: cf.Request, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    match "${method} ${req.path()}" {
+        "POST /_load/begin" => load(req, "load_begin")?,
+        "POST /_load/step" => load(req, "load_step")?,
+        "POST /_load/finish" => load(req, "load_finish")?,
+        "GET /_load/schema" => load(req, "schema_counts")?,
+        "POST /_load/dump" => load(req, "dump_table")?,
+        "GET /_load/sequences" => load(req, "dump_sequences")?,
+        "POST /_load/restore" => load(req, "export_restore")?,
+        "GET /_load/export_now" | "POST /_load/export_now" => load_export_now(req, method)?,
+        "GET /_load/state" => load(req, "app_state")?,
+        "POST /_load/open" => load_open(req)?,
+        "POST /_load/close" => load_now(req, "close_app")?,
+        "POST /_load/reopen" => load_now(req, "reopen_app")?,
+        "POST /_load/admin/runjobs" => admin_runjobs(req)?,
+        "POST /_load/test/migration" => test_migration(req)?,
+        "POST /_load/test/fk-off" => tested(req, "test_fk_off")?,
+        "POST /_load/test/change" => tested(req, "test_change_email")?,
+        "POST /_load/test/delete" => tested(req, "test_delete_waitlist")?,
+        "POST /_load/test/extra" => tested(req, "test_extra_waitlist")?,
+        "POST /_load/test/next" => tested(req, "test_next_waitlist")?,
+        "POST /_load/test/receipt" => test_receipt(req)?,
+        "POST /_load/test/cleanup" => tested(req, "receipt_cleanup")?,
+        "GET /_load/test/new-id" => test_new_id(req)?,
+        "POST /_test/outbox" => test_outbox(req)?,
+        "POST /_test/domain" => test_domain(req)?,
+        _ => dispatch(req, cf.url_decode(req.path(), false), method)?,
+    }
+}
+
+pub fn closed_gate() -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
+    let out = Data.call("open_state", "{}")?
+    let .Some(v) = parse_json(out) else { return .None }
+    if value_bool(json_at(v.clone(), "open")) ?? false { return .None }
+    let msg = str_arg(v, "error", "loading; try again")
+    let r = cf.Response.text(503, json_obj([("error", json_str(msg))]))
+    r.headers.set("content-type", "application/json")
+    r.headers.set("retry-after", "30")
+    r.headers.set("cache-control", "private, no-store")
+    .Some(r)
+}
+
+fn closed_gate_allowing_load() -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
+    let active_raw = Data.call("load_active", "{}")?
+    let active = if parse_json(active_raw.clone()) is .Some(av) { value_bool(json_at(av, "active")) ?? false } else { false }
+    if active { return .None }
+    closed_gate()?
+}
+
+priv fn json_status(body: str) -> cf.Response {
+    let status: u16 = if parse_json(body.clone()) is .Some(v) {
+        let st = i64_arg(v, "status", 200)
+        if st > 0 && st <= 599 && (value_bool(json_at(parse_json(body.clone()) ?? std.json.Value.Null, "ok")) ?? false) == false { st.to_u16() } else { 200 }
+    } else { 200 }
+    let res = cf.Response.text(status, body)
+    res.headers.set("content-type", "application/json; charset=utf-8")
+    res
+}
+
+priv fn guard(req: cf.Request, testing: bool) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if testing && (cf.Vars.get("TEST_MODE") ?? "") != "1" { return .Some(cf.Response.not_found()) }
+    let want = cf.Vars.get("LOADER_TOKEN") ?? ""
+    if want.len() == 0 { return .Some(cf.Response.not_found()) }
+    let got = req.header("x-loader-token") ?? ""
+    if got.len() == 0 { return .Some(cf.Response.text(403, "forbidden\n")) }
+    // Constant-time token comparison: hash both to 32 bytes (so lengths never differ in the
+    // comparison) and compare with the platform's constant-time equal.
+    let a = cf.sha256_of(std.bytes.of_str(got))?
+    let b = cf.sha256_of(std.bytes.of_str(want))?
+    if !cf.equal(a, b)? { return .Some(cf.Response.text(403, "forbidden\n")) }
+    if testing && (cf.Vars.get("LOADER_TESTING") ?? "") != "1" { return .Some(cf.Response.not_found()) }
+    if testing {
+        if closed_gate_allowing_load()? is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+priv fn json_res(body: str) -> cf.Response {
+    let res = cf.Response.text(200, body)
+    res.headers.set("content-type", "application/json; charset=utf-8")
+    res
+}
+
+/// The request's JSON object; an empty body is an empty one.
+priv fn given_json(req: cf.Request) -> std.json.Value fails { cf.BindingError } {
+    let text = vsuite.trim(req.text())
+    let v = parse_json(if text.len() == 0 { "{}" } else { text }) ?? std.json.Value.Null
+    if !(v is .Object { .. }) { fail cf.BindingError { binding: "DATA", reason: BAD_INPUT } }
+    v
+}
+
+/// The operation `op` with the request's JSON.
+priv fn load(req: cf.Request, op: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, false)? is .Some(res) { return res }
+    let _ = given_json(req)?
+    json_status(Data.call(op, if req.body.len() == 0 { "{}" } else { req.text() })?)
+}
+
+/// `op` with only the time.
+priv fn load_now(req: cf.Request, op: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, false)? is .Some(res) { return res }
+    json_status(Data.call(op, json_obj([("now", json_str(request_time(req)))]))?)
+}
+
+priv fn load_open(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, false)? is .Some(res) { return res }
+    let for_test = value_bool(json_at(given_json(req)?, "test_open")) ?? false
+    json_status(Data.call("open_app", json_obj([("test", json_bool(for_test)), ("now", json_str(request_time(req)))]))?)
+}
+
+priv fn load_export_now(req: cf.Request, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req.clone(), false)? is .Some(res) { return res }
+    if method == "GET" {
+        let res = cf.Response.text(405, "Method Not Allowed\n")
+        res.headers.set("allow", "POST")
+        return res
+    }
+    let body_val = given_json(req)?
+    let action = str_arg(body_val, "action", "")
+    if action == "ask" {
+        let now_ms = now_i64(req.clone()) * 1000
+        let out = Data.call("export_ask", json_obj([("now_ms", json_num(now_ms))]))?
+        let v = parse_json(out.clone()) ?? std.json.Value.Null
+        let ok = value_bool(json_at(v, "ok")) ?? false
+        if !ok { return json_status(out) }
+        let res = cf.Response.text(202, out)
+        res.headers.set("content-type", "application/json; charset=utf-8")
+        res.headers.set("cache-control", "private, no-store")
+        return res
+    }
+    if action == "state" {
+        let now_ms = now_i64(req.clone()) * 1000
+        let out = Data.call("export_now_state", json_obj([("now_ms", json_num(now_ms))]))?
+        let res = cf.Response.text(200, out)
+        res.headers.set("content-type", "application/json; charset=utf-8")
+        res.headers.set("cache-control", "private, no-store")
+        return res
+    }
+    json_res(json_obj([("ok", "false"), ("status", json_num(400)), ("error", json_str("unknown action"))]))
+}
+
+priv fn admin_runjobs(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req.clone(), false)? is .Some(res) { return res }
+    if closed_gate()? is .Some(res) { return res }
+    let body_val = given_json(req)?
+    let mut_now = i64_arg(body_val.clone(), "nowMs", 0)
+    if mut_now <= 0 { mut_now = now_i64(req.clone()) * 1000 }
+    scheduled_response(body_val, mut_now)?
+}
+
+/// The same as `load`, for the checks.
+priv fn tested(req: cf.Request, op: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, true)? is .Some(res) { return res }
+    let _ = given_json(req)?
+    json_res(Data.call(op, if req.body.len() == 0 { "{}" } else { req.text() })?)
+}
+
+priv fn test_migration(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let res = tested(req, "test_apply_migrations")?
+    if res.status == 200 && req.text().contains("tasks_task") { Data.call("counts_refresh", "{}")? }
+    res
+}
+
+/// With `drop` the answer is lost after the object kept it.
+priv fn test_receipt(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let res = tested(req, "test_receipt_write")?
+    if res.status != 200 || !(value_bool(json_at(given_json(req)?, "drop")) ?? false) { return res }
+    cf.Response.text(503, "simulated response lost after commit\n")
+}
+
+priv fn test_new_id(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, true)? is .Some(res) { return res }
+    json_res(std.json.encode<LoadResult>(LoadResult { ok: true, answer: new_request_id()? }))
+}
+
+priv fn test_outbox(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, true)? is .Some(res) { return res }
+    json_res(json_obj([("processed", json_num(process_outbox()?))]))
+}
+
+/// Any operation, by its name.
+priv fn test_domain(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if guard(req, true)? is .Some(res) { return res }
+    let v = given_json(req)?
+    let op = str_arg(v, "op", "")
+    let args = str_arg(v, "args", "{}")
+    try { json_res(Data.call(op, prepare_args(args))?) } catch { cf.BindingError { binding, reason } => {
+        if reason.contains("unknown operation") { return json_res(json_err("unknown_op")) }
+        fail cf.BindingError { binding, reason }
+    } }
+}

@@ -1,5 +1,5 @@
-// static/telemetry.js: the Sentry browser SDK and its settings
-// (telemetry.js), bundled. The site runs without Node, so the result is
+// worker/static/telemetry.js: the Sentry browser SDK and its settings
+// (telemetry.js), bundled. The result is
 // committed. Run from here: npm ci && npm run build
 //
 // The bundle gets a debug ID (sentry-cli sourcemaps inject, derived from the
@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import * as esbuild from "esbuild";
 
 const require = createRequire(import.meta.url);
-const out = "../../static/telemetry.js";
+const out = "../../worker/static/telemetry.js";
 
 await esbuild.build({
   entryPoints: ["telemetry.js"],

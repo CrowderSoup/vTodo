@@ -1,0 +1,737 @@
+/// The data for that HTML, read inside the object: panel, My work and Calendar.
+namespace vtodo
+
+fn obj_user_name2(display: str, username: str) -> str {
+    if display.len() > 0 { display.clone() } else { username.clone() }
+}
+
+fn obj_task_sql() -> str {
+    "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.duration_minutes AS duration_minutes, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.user_id AS user_id, t.is_archived AS is_archived, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.previous_status AS previous_status, t.workspace_id AS workspace_id, t.assignee_id AS assignee_id, t.claim_expires_at AS claim_expires_at, t.claimed_by_id AS claimed_by_id, t.ical_uid AS ical_uid, t.project_id AS project_id, t.field_reasons AS field_reasons, t.field_values AS field_values, p.name AS project_name, p.color AS project_color, p.is_archived AS project_archived, u.display_name AS assignee_display, u.username AS assignee_username, (SELECT COUNT(*) FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE d.blocked_id = t.id AND b.workspace_id = t.workspace_id AND b.is_archived = 0 AND b.completed_at IS NULL) AS blocker_count, (SELECT COUNT(*) FROM attachments_attachment a WHERE a.task_id = t.id) AS attach_count FROM tasks_task t LEFT JOIN tasks_project p ON p.id = t.project_id LEFT JOIN users_user u ON u.id = t.assignee_id"
+}
+
+pub fn obj_task_json(o: cf.Durable, task_id: i64, ws: i64, viewer_id: i64, now_iso: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let sql = "${obj_task_sql()} WHERE t.id = ? AND t.workspace_id = ? LIMIT 1"
+    let rows = o.sql(sql, [int_value(task_id), int_value(ws)])?
+    if rows.len() == 0 { return "null".clone() }
+    let r = rows[0].clone()
+    // claim holder only while live
+    let mut_claim_name = "".clone()
+    if !r.is_null("claimed_by_id") && !r.is_null("claim_expires_at") {
+        let cepoch = epoch_of(o, r.text("claim_expires_at"))?
+        let nepoch = epoch_of(o, now_iso.clone())?
+        if cepoch > nepoch {
+            let cr = o.sql("SELECT display_name, username FROM users_user WHERE id = ?", [int_value(r.int("claimed_by_id"))])?
+            if cr.len() > 0 { mut_claim_name = obj_user_name2(cr[0].text("display_name"), cr[0].text("username")) }
+        }
+    }
+    let claim_id = if mut_claim_name.len() > 0 { json_num(r.int("claimed_by_id")) } else { "null".clone() }
+    let claim_str = if mut_claim_name.len() > 0 { json_str(mut_claim_name.clone()) } else { "null".clone() }
+    let project_obj = if r.is_null("project_id") { "null".clone() } else {
+        json_obj([
+            ("id", json_num(r.int("project_id"))), ("name", json_str(r.text("project_name"))),
+            ("color", json_str(r.text("project_color"))), ("is_archived", json_bool(r.int("project_archived") != 0)),
+        ])
+    }
+    let assignee_name = if r.is_null("assignee_id") { "".clone() } else { obj_user_name2(r.text("assignee_display"), r.text("assignee_username")) }
+    let assignee_obj = if r.is_null("assignee_id") { "null".clone() } else {
+        json_obj([
+            ("id", json_num(r.int("assignee_id"))), ("name", json_str(assignee_name)),
+            ("display_name", json_str(r.text("assignee_display"))), ("username", json_str(r.text("assignee_username"))),
+        ])
+    }
+    let tags = if r.is_null("tags") { "[]".clone() } else { r.text("tags") }
+    let fv = if r.is_null("field_values") { "{}".clone() } else { r.text("field_values") }
+    let fr = if r.is_null("field_reasons") { "{}".clone() } else { r.text("field_reasons") }
+    json_obj([
+        ("id", json_num(r.int("id"))), ("title", json_str(r.text("title"))), ("notes", json_str(r.text("notes"))),
+        ("status", json_str(r.text("status"))), ("order", json_num(r.int("ord"))),
+        ("due_date", if r.is_null("due_date") { "null".clone() } else { json_str(r.text("due_date")) }),
+        ("due_time", if r.is_null("due_time") { "null".clone() } else { json_str(r.text("due_time")) }),
+        ("duration_minutes", if r.is_null("duration_minutes") { "null".clone() } else { json_num(r.int("duration_minutes")) }),
+        ("tags", json_str(tags)), ("created_at", json_str(r.text("created_at"))), ("updated_at", json_str(r.text("updated_at"))),
+        ("completed_at", if r.is_null("completed_at") { "null".clone() } else { json_str(r.text("completed_at")) }),
+        ("previous_status", json_str(r.text("previous_status"))),
+        ("recurrence_days", if r.is_null("recurrence_days") { "null".clone() } else { json_num(r.int("recurrence_days")) }),
+        ("recurrence_from", json_str(r.text("recurrence_from"))),
+        ("project_id", if r.is_null("project_id") { "null".clone() } else { json_num(r.int("project_id")) }),
+        ("project_name", if r.is_null("project_id") { "null".clone() } else { json_str(r.text("project_name")) }),
+        ("project_color", if r.is_null("project_id") { "null".clone() } else { json_str(r.text("project_color")) }),
+        ("project_archived", if r.is_null("project_id") { "false".clone() } else { json_bool(r.int("project_archived") != 0) }),
+        ("project", project_obj),
+        ("assignee_id", if r.is_null("assignee_id") { "null".clone() } else { json_num(r.int("assignee_id")) }),
+        ("assignee_name", if assignee_name.len() > 0 { json_str(assignee_name) } else { "null".clone() }),
+        ("assignee", assignee_obj),
+        ("workspace_id", json_num(r.int("workspace_id"))),
+        ("user_id", if r.is_null("user_id") { "null".clone() } else { json_num(r.int("user_id")) }),
+        ("is_archived", json_bool(r.int("is_archived") != 0)),
+        ("field_values", json_str(fv)), ("field_reasons", json_str(fr)),
+        ("blocker_count", json_num(r.int("blocker_count"))), ("attach_count", json_num(r.int("attach_count"))),
+        ("claim_holder_id", claim_id), ("claim_holder_name", claim_str),
+        ("claim_expires_at", if !r.is_null("claim_expires_at") { json_str(r.text("claim_expires_at")) } else { "null".clone() }),
+        ("ical_uid", json_str(r.text("ical_uid"))),
+    ])
+}
+
+fn obj_attachment_json(o: cf.Durable, r: cf.Row) -> str {
+    let ct = r.text("content_type")
+    let is_img = is_image(ct.clone())
+    let upname = if r.is_null("uploaded_by_id") { "".clone() } else { obj_user_name2(r.text("up_display"), r.text("up_username")) }
+    json_obj([
+        ("id", json_num(r.int("id"))), ("task_id", json_num(r.int("task_id"))),
+        ("comment_id", if r.is_null("comment_id") { "null".clone() } else { json_num(r.int("comment_id")) }),
+        ("original_name", json_str(r.text("original_name"))), ("content_type", json_str(ct)),
+        ("size", json_num(r.int("size"))), ("created_at", json_str(r.text("created_at"))),
+        ("is_image", json_bool(is_img)),
+        ("uploaded_by_id", if r.is_null("uploaded_by_id") { "null".clone() } else { json_num(r.int("uploaded_by_id")) }),
+        ("uploaded_by_name", if upname.len() > 0 { json_str(upname) } else { "null".clone() }),
+    ])
+}
+
+fn obj_attachment_select() -> str {
+    "SELECT a.id AS id, a.task_id AS task_id, a.comment_id AS comment_id, a.original_name AS original_name, a.content_type AS content_type, a.size AS size, a.created_at AS created_at, a.uploaded_by_id AS uploaded_by_id, u.display_name AS up_display, u.username AS up_username FROM attachments_attachment a LEFT JOIN users_user u ON u.id = a.uploaded_by_id"
+}
+
+pub fn obj_attachments(o: cf.Durable, task_id: i64, comment_id: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = if comment_id > 0 {
+        o.sql("${obj_attachment_select()} WHERE a.task_id = ? AND a.comment_id = ? ORDER BY a.created_at, a.id", [int_value(task_id), int_value(comment_id)])?
+    } else {
+        o.sql("${obj_attachment_select()} WHERE a.task_id = ? AND a.comment_id IS NULL ORDER BY a.created_at, a.id", [int_value(task_id)])?
+    }
+    let items: Vec<str> = []
+    for i in 0..rows.len() { items.push(obj_attachment_json(o, rows[i].clone())) }
+    json_list(items)
+}
+
+fn obj_dep_task_json(o: cf.Durable, task_id: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, title, status, is_archived, completed_at FROM tasks_task WHERE id = ?", [int_value(task_id)])?
+    if rows.len() == 0 { return "null".clone() }
+    let r = rows[0].clone()
+    json_obj([
+        ("id", json_num(r.int("id"))), ("title", json_str(r.text("title"))),
+        ("status", json_str(r.text("status"))), ("is_archived", json_bool(r.int("is_archived") != 0)),
+        ("completed_at", if r.is_null("completed_at") { "null".clone() } else { json_str(r.text("completed_at")) }),
+    ])
+}
+
+fn obj_py_str_field(v: std.json.Value) -> str {
+    match v {
+        .Null => "".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { .. } => "[]".clone(),
+        .Object { .. } => "{}".clone(),
+    }
+}
+
+// ── Action context helpers (task cards, panels, forms) ──────────────────────
+
+pub fn obj_fields_array(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(json_obj([
+            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
+            ("kind", json_str(r.text("kind"))), ("options", json_str(r.text("options"))),
+            ("ask_reason", json_bool(r.int("ask_reason") != 0)), ("order", json_num(r.int("order"))),
+        ]))
+    }
+    json_list(out)
+}
+
+pub fn obj_users_array(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, username, display_name, kind FROM users_user ORDER BY id", [])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(json_obj([
+            ("id", json_num(r.int("id"))), ("username", json_str(r.text("username"))),
+            ("display_name", json_str(r.text("display_name"))), ("kind", json_str(r.text("kind"))),
+            ("assignable", "false".clone()),
+        ]))
+    }
+    json_list(out)
+}
+
+pub fn obj_projects_array(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ? ORDER BY id", [int_value(ws)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(json_obj([
+            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
+            ("color", json_str(r.text("color"))), ("is_archived", json_bool(r.int("is_archived") != 0)),
+        ]))
+    }
+    json_list(out)
+}
+
+pub fn obj_statuses_array(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(json_obj([
+            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
+            ("slug", json_str(r.text("slug"))), ("order", json_num(r.int("order"))),
+            ("color", json_str(r.text("color"))), ("is_done", json_bool(r.int("is_done") != 0)),
+        ]))
+    }
+    json_list(out)
+}
+
+pub fn obj_status_pair(o: cf.Durable, ws: i64) -> (str, str) needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT slug, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
+    let done = "done".clone()
+    let active = "todo".clone()
+    let mut_done_set = false
+    let mut_active_set = false
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.int("is_done") != 0 && !mut_done_set { done = r.text("slug"); mut_done_set = true }
+        if r.int("is_done") == 0 && !mut_active_set { active = r.text("slug"); mut_active_set = true }
+    }
+    (done, active)
+}
+
+pub fn obj_active_scope(o: cf.Durable, sess: std.json.Value, active_ws: i64) -> (i64, str) needs { cf.Storage } fails { cf.BindingError } {
+    let brows = o.sql("SELECT id FROM boards_board WHERE workspace_id = ? LIMIT 1", [int_value(active_ws)])?
+    if brows.len() == 0 { return (0, "".clone()) }
+    let bid = brows[0].int("id")
+    let raw = ""
+    match json_find(sess.clone(), "board_filter") {
+        .Some(bf) => match json_find(bf, "${bid}") {
+            .Some(cfg) => { raw = json_encode_value(cfg, false) },
+            .None => {},
+        },
+        .None => {},
+    }
+    let f = filter_from_text(raw)
+    (bid, f.project.clone())
+}
+
+pub fn obj_project_nav(o: cf.Durable, uid: i64, active_ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let spaces = workspaces_of(o, uid)?
+    // Python sorted by (kind != personal, lower(name)): code-point order, keys once.
+    let keys: Vec<Keyed> = []
+    for i in 0..spaces.len() {
+        let first = if spaces[i].kind == "personal" { "0".clone() } else { "1".clone() }
+        keys.push(Keyed { idx: i.to_i64(), k1: first, k2: lower_unicode(spaces[i].name.clone()), id: spaces[i].ws_id })
+    }
+    let out: Vec<str> = []
+    for ki in keyed_order(keys) {
+        let s = spaces[ki.to_u64()].clone()
+        let prows = my_work_projects(o, json_list([json_num(s.ws_id)]))?
+        let pj: Vec<str> = []
+        for j in 0..prows.len() {
+            let r = prows[j].clone()
+            pj.push(json_obj([("id", json_num(r.id)), ("name", json_str(r.name.clone())), ("color", json_str(r.color.clone()))]))
+        }
+        out.push(json_obj([
+            ("workspace", json_obj([("id", json_num(s.ws_id)), ("name", json_str(s.name.clone())), ("kind", json_str(s.kind.clone()))])),
+            ("can_write", json_bool(s.can_write)),
+            ("projects", json_list(pj)),
+        ]))
+    }
+    json_list(out)
+}
+
+pub fn obj_known_tags_sorted(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT DISTINCT je.value AS tag FROM tasks_task t, json_each(t.tags) je WHERE t.workspace_id = ? ORDER BY tag", [int_value(ws)])?
+    let raw: Vec<str> = []
+    for i in 0..rows.len() { raw.push(rows[i].text("tag")) }
+    let sorted: Vec<str> = []
+    for i in 0..raw.len() {
+        let item = raw[i].clone()
+        let next: Vec<str> = []
+        let mut_ins = false
+        for j in 0..sorted.len() {
+            if !mut_ins && cmp_utf8(item.clone(), sorted[j].clone()) < 0 { next.push(item.clone()); mut_ins = true }
+            next.push(sorted[j].clone())
+        }
+        if !mut_ins { next.push(item.clone()) }
+        sorted = next
+    }
+    let out: Vec<str> = []
+    for x in sorted { out.push(json_str(x)) }
+    json_list(out)
+}
+
+fn obj_comments_ctx(o: cf.Durable, task_id: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT c.id AS id, c.body AS body, c.created_at AS created_at, c.author_id AS author_id, u.display_name AS ad, u.username AS au FROM tasks_taskcomment c LEFT JOIN users_user u ON u.id = c.author_id WHERE c.task_id = ? ORDER BY c.created_at, c.id", [int_value(task_id)])?
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let aname = if r.is_null("author_id") { "".clone() } else { obj_user_name2(r.text("ad"), r.text("au")) }
+        items.push(json_obj([
+            ("id", json_num(r.int("id"))), ("body", json_str(r.text("body"))),
+            ("created_at", json_str(r.text("created_at"))),
+            ("author_id", if r.is_null("author_id") { "null".clone() } else { json_num(r.int("author_id")) }),
+            ("author_name", if aname.len() > 0 { json_str(aname) } else { "null".clone() }),
+            ("attachments", obj_attachments(o, task_id, r.int("id"))?),
+        ]))
+    }
+    json_list(items)
+}
+
+fn obj_activity_ctx(o: cf.Durable, task_id: i64, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT a.id AS id, a.actor_id AS actor_id, a.source AS source, a.action AS action, a.field AS field, a.old_value AS old_value, a.new_value AS new_value, a.created_at AS created_at, u.display_name AS ad, u.username AS au FROM tasks_taskactivity a LEFT JOIN users_user u ON u.id = a.actor_id WHERE a.workspace_id = ? AND a.task_pk = ? ORDER BY a.created_at DESC, a.id DESC LIMIT 50", [int_value(ws), int_value(task_id)])?
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let fld = r.text("field")
+        let mut_label = fld.clone().replace("_", " ")
+        if fld.starts_with("field:") {
+            let fid_txt = fld[6..fld.len()].clone()
+            mut_label = "a field".clone()
+            if is_digits(fid_txt.clone()) {
+                let fr = o.sql("SELECT name FROM tasks_taskfield WHERE id = ? LIMIT 1", [text_value(fid_txt.clone())])?
+                if fr.len() > 0 { mut_label = fr[0].text("name") }
+            }
+        }
+        let act = r.text("action")
+        let mut_act_label = act.clone()
+        if act == "created" { mut_act_label = "created".clone() }
+        else if act == "updated" { mut_act_label = "updated".clone() }
+        else if act == "moved" { mut_act_label = "moved".clone() }
+        else if act == "archived" { mut_act_label = "archived".clone() }
+        else if act == "unarchived" { mut_act_label = "unarchived".clone() }
+        else if act == "deleted" { mut_act_label = "deleted".clone() }
+        else if act == "commented" { mut_act_label = "commented".clone() }
+        else if act == "comment_deleted" { mut_act_label = "comment deleted".clone() }
+        else if act == "claimed" { mut_act_label = "claimed".clone() }
+        else if act == "released" { mut_act_label = "released".clone() }
+        else if act == "attached" { mut_act_label = "attached a file".clone() }
+        else if act == "attachment_deleted" { mut_act_label = "deleted a file".clone() }
+        else if act == "linked" { mut_act_label = "linked a task".clone() }
+        else if act == "unlinked" { mut_act_label = "unlinked a task".clone() }
+        let src = r.text("source")
+        let mut_src_label = "Web".clone()
+        if src == "api" { mut_src_label = "API".clone() }
+        else if src == "mcp" { mut_src_label = "MCP".clone() }
+        else if src == "system" { mut_src_label = "System".clone() }
+        let aname = if r.is_null("actor_id") { "".clone() } else { obj_user_name2(r.text("ad"), r.text("au")) }
+        items.push(json_obj([
+            ("id", json_num(r.int("id"))),
+            ("actor_id", if r.is_null("actor_id") { "null".clone() } else { json_num(r.int("actor_id")) }),
+            ("actor_name", if aname.len() > 0 { json_str(aname) } else { "null".clone() }),
+            ("source", json_str(src)), ("source_label", json_str(mut_src_label)),
+            ("action", json_str(act)), ("action_label", json_str(mut_act_label.clone())),
+            ("field", json_str(fld)), ("field_label", json_str(mut_label)),
+            ("old_value", json_str(r.text("old_value"))), ("new_value", json_str(r.text("new_value"))),
+            ("created_at", json_str(r.text("created_at"))),
+        ]))
+    }
+    json_list(items)
+}
+
+fn obj_dependencies_ctx(o: cf.Durable, task_id: i64, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let bb = o.sql("SELECT d.blocker_id AS other_id FROM tasks_taskdependency d WHERE d.blocked_id = ? ORDER BY d.created_at, d.id", [int_value(task_id)])?
+    let bb_items: Vec<str> = []
+    for i in 0..bb.len() { bb_items.push(obj_dep_task_json(o, bb[i].int("other_id"))?) }
+    let bl = o.sql("SELECT d.blocked_id AS other_id FROM tasks_taskdependency d WHERE d.blocker_id = ? ORDER BY d.created_at, d.id", [int_value(task_id)])?
+    let bl_items: Vec<str> = []
+    for i in 0..bl.len() { bl_items.push(obj_dep_task_json(o, bl[i].int("other_id"))?) }
+    let groups = json_list([
+        json_obj([("direction", json_str("blocked_by")), ("label", json_str("Blocked by")), ("tasks", json_list(bb_items))]),
+        json_obj([("direction", json_str("blocks")), ("label", json_str("Blocks")), ("tasks", json_list(bl_items))]),
+    ])
+    let cands = o.sql("SELECT t.id AS id, t.title AS title FROM tasks_task t WHERE t.workspace_id = ? AND t.id <> ? AND t.is_archived = 0 AND t.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM tasks_taskstatus s WHERE s.workspace_id = t.workspace_id AND s.slug = t.status AND s.is_done = 1) ORDER BY t.created_at DESC, t.id DESC LIMIT 500", [int_value(ws), int_value(task_id)])?
+    let c_items: Vec<str> = []
+    for i in 0..cands.len() { c_items.push(json_obj([("id", json_num(cands[i].int("id"))), ("title", json_str(cands[i].text("title")))])) }
+    json_obj([("groups", groups), ("candidates", json_list(c_items))])
+}
+
+fn obj_assignees_ctx(o: cf.Durable, viewer_id: i64, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [int_value(ws), int_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
+    // Django assignable_users ordering? then sorted key u.pk != user.pk (stable) => viewer first, rest in queryset order
+    let items: Vec<str> = []
+    let me_items: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let id = r.int("id")
+        let nm = obj_user_name2(r.text("display_name"), r.text("username"))
+        let obj = json_obj([
+            ("id", json_num(id)), ("name", json_str(nm.clone())), ("agent", json_bool(r.text("kind") == "agent")), ("me", json_bool(id == viewer_id)),
+        ])
+        if id == viewer_id { me_items.push(obj.clone()) } else { items.push(obj.clone()) }
+    }
+    let out: Vec<str> = []
+    for x in me_items { out.push(x.clone()) }
+    for x in items { out.push(x.clone()) }
+    json_list(out)
+}
+
+pub fn obj_task_ctx(o: cf.Durable, uid: i64, task_id: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let task_json = obj_task_json(o, task_id, active_ws, uid, now_iso.clone())?
+    if task_json == "null" { return "null".clone() }
+    let (done_slug, active_slug) = obj_status_pair(o, active_ws)?
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let tdoc = parse_json(task_json.clone()) ?? std.json.Value.Null
+    let fv_raw = str_arg(tdoc.clone(), "field_values", "{}")
+    let fr_raw = str_arg(tdoc.clone(), "field_reasons", "{}")
+    let finput = obj_field_inputs_json(o, active_ws, fv_raw, fr_raw, "{}".clone())?
+    let _ = now_epoch
+    json_obj([("field_inputs", finput.clone()),
+        ("task", task_json.clone()),
+        ("board_id", json_num(board_id)),
+        ("statuses", obj_statuses_array(o, active_ws)?),
+        ("fields", obj_fields_array(o, active_ws)?),
+        ("users", obj_users_array(o)?),
+        ("projects", obj_projects_array(o, active_ws)?),
+        ("known_tags", obj_known_tags_sorted(o, active_ws)?),
+        ("assignee_options", obj_assignees_ctx(o, uid, active_ws)?),
+        ("project_nav", obj_project_nav(o, uid, active_ws)?),
+        ("done_slug", json_str(done_slug)), ("active_slug", json_str(active_slug)),
+        ("today", json_str(today)), ("tz", json_str(tz)),
+        ("project_scope", json_str(scope)),
+        ("can_write_workspace", json_bool(can_write)), ("can_admin_workspace", json_bool(can_admin)),
+        ("viewer_id", json_num(uid)),
+        ("attachments", obj_attachments(o, task_id, 0)?),
+        ("attachments_enabled", json_bool(att_enabled)),
+        ("comments", obj_comments_ctx(o, task_id)?),
+        ("activity", obj_activity_ctx(o, task_id, active_ws)?),
+        ("deps", obj_dependencies_ctx(o, task_id, active_ws)?),
+    ])
+}
+
+pub fn obj_task_card_ctx(o: cf.Durable, uid: i64, task_id: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let task_json = obj_task_json(o, task_id, active_ws, uid, now_iso.clone())?
+    if task_json == "null" { return "null".clone() }
+    let (done_slug, active_slug) = obj_status_pair(o, active_ws)?
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let _ = now_epoch
+    json_obj([
+        ("task", task_json.clone()),
+        ("board_id", json_num(board_id)),
+        ("statuses", obj_statuses_array(o, active_ws)?),
+        ("fields", obj_fields_array(o, active_ws)?),
+        ("users", obj_users_array(o)?),
+        ("projects", obj_projects_array(o, active_ws)?),
+        ("done_slug", json_str(done_slug)), ("active_slug", json_str(active_slug)),
+        ("today", json_str(today)), ("tz", json_str(tz)),
+        ("project_scope", json_str(scope)),
+        ("can_write_workspace", json_bool(can_write)), ("can_admin_workspace", json_bool(can_admin)),
+        ("viewer_id", json_num(uid)),
+    ])
+}
+
+pub fn obj_edit_ctx(o: cf.Durable, uid: i64, task_id: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let task_json = obj_task_json(o, task_id, active_ws, uid, now_iso.clone())?
+    if task_json == "null" { return "null".clone() }
+    let (done_slug, active_slug) = obj_status_pair(o, active_ws)?
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let _ = now_epoch
+    json_obj([
+        ("task", task_json.clone()),
+        ("board_id", json_num(board_id)),
+        ("statuses", obj_statuses_array(o, active_ws)?),
+        ("fields", obj_fields_array(o, active_ws)?),
+        ("users", obj_users_array(o)?),
+        ("projects", obj_projects_array(o, active_ws)?),
+        ("known_tags", obj_known_tags_sorted(o, active_ws)?),
+        ("assignee_options", obj_assignees_ctx(o, uid, active_ws)?),
+        ("done_slug", json_str(done_slug)), ("active_slug", json_str(active_slug)),
+        ("today", json_str(today)), ("tz", json_str(tz)),
+        ("project_scope", json_str(scope)),
+        ("can_write_workspace", json_bool(can_write)), ("can_admin_workspace", json_bool(can_admin)),
+        ("viewer_id", json_num(uid)),
+    ])
+}
+
+pub fn obj_field_inputs_json(o: cf.Durable, ws: i64, fv_text: str, fr_text: str, posted_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
+    let fv_doc = parse_json(fv_text.clone()) ?? std.json.Value.Null
+    let fr_doc = parse_json(fr_text.clone()) ?? std.json.Value.Null
+    let posted_doc = parse_json(posted_json.clone()) ?? std.json.Value.Null
+    let people = sort_rows(o.sql("SELECT u.id AS id, u.display_name AS display_name, u.username AS username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [int_value(ws), int_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let fid = r.int("id")
+        let name = r.text("name")
+        let kind = r.text("kind")
+        let ask = r.int("ask_reason") != 0
+        let key = "f${fid}"
+        let cur = ""
+        match json_find(posted_doc.clone(), key.clone()) {
+            .Some(v) => cur = obj_py_str_field(v),
+            .None => match json_find(fv_doc.clone(), key.clone()) {
+                .Some(.Null) | .None => {},
+                .Some(v) => {
+                    if kind == "checkbox" { cur = "yes".clone() }
+                    else { cur = obj_py_str_field(v) }
+                },
+            },
+        }
+        let reason = ""
+        match json_find(fr_doc.clone(), key.clone()) {
+            .Some(.Str { value }) => reason = value,
+            .Some(.Number { value }) => reason = value.text,
+            _ => {},
+        }
+        let reason_value = ""
+        match json_find(posted_doc.clone(), "reason_${key}".clone()) {
+            .Some(.Str { value }) => reason_value = value,
+            .Some(.Number { value }) => reason_value = value.text,
+            _ => {},
+        }
+        let choices: Vec<str> = []
+        if kind == "select" {
+            let opts = view_options(r.text("options"))
+            for opt in opts.clone() {
+                let pair = json_list([json_str(opt.id.clone()), json_str(opt.label.clone())])
+                choices.push(pair)
+            }
+        } else if kind == "person" {
+            for pi in 0..people.len() {
+                let p = people[pi].clone()
+                let nm = obj_user_name2(p.text("display_name"), p.text("username"))
+                let extra = if p.text("kind") == "agent" { " (agent)" } else { "" }
+                let pair = json_list([json_str("${p.int("id")}"), json_str("${nm}${extra}")])
+                choices.push(pair)
+            }
+        }
+        items.push(json_obj([
+            ("id", json_num(fid)),
+            ("field_name", json_str(name.clone())),
+            ("kind", json_str(kind.clone())),
+            ("ask_reason", json_bool(ask)),
+            ("key", json_str(key.clone())),
+            ("input_name", json_str("field_${key}")),
+            ("reason_name", json_str("field_reason_${key}")),
+            ("current", json_str(cur.clone())),
+            ("reason", json_str(reason.clone())),
+            ("reason_value", json_str(reason_value.clone())),
+            ("choices", json_list(choices)),
+        ]))
+    }
+    json_list(items)
+}
+
+pub fn obj_task_fv_fr(o: cf.Durable, task_id: i64, ws: i64) -> (str, str, str) needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT field_values, field_reasons FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [int_value(task_id), int_value(ws)])?
+    if rows.len() == 0 { return ("{}".clone(), "{}".clone(), "null".clone()) }
+    let t = rows[0].clone()
+    let fv = if t.is_null("field_values") { "{}".clone() } else { t.text("field_values") }
+    let fr = if t.is_null("field_reasons") { "{}".clone() } else { t.text("field_reasons") }
+    let task_json = obj_task_json(o, task_id, ws, 0, "2026-11-01T07:45:00Z")?
+    (fv, fr, task_json)
+}
+
+pub fn obj_active_name(o: cf.Durable, active_ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT name FROM workspaces_workspace WHERE id = ? LIMIT 1", [int_value(active_ws)])?
+    if rows.len() == 0 { return "".clone() }
+    rows[0].text("name")
+}
+
+pub fn obj_create_ctx(o: cf.Durable, uid: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, lane_param: str, form_values_json: str, posted_fields_json: str, form_error: str, on_my_work: bool, on_calendar: bool, today: str, tz: str, now_iso: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let st_rows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(active_ws)])?
+    let (done_slug, active_slug) = obj_status_pair(o, active_ws)?
+    let mut_selected_lane_key = "".clone()
+    let mut_selected_lane_name = "your board".clone()
+    let mut_selected_status = "".clone()
+    let (lkind, lpk, _lv) = parse_lane_key(lane_param.clone())
+    if lkind == "status" {
+        for i in 0..st_rows.len() {
+            let r = st_rows[i].clone()
+            if r.int("id") == lpk {
+                mut_selected_lane_key = "status:${r.int("id")}".clone()
+                mut_selected_lane_name = r.text("name")
+                mut_selected_status = r.text("slug")
+            }
+        }
+    }
+    if mut_selected_status.len() == 0 {
+        let mut_found = false
+        for i in 0..st_rows.len() {
+            let r = st_rows[i].clone()
+            if r.text("slug") == "todo" {
+                mut_selected_lane_key = "status:${r.int("id")}".clone()
+                mut_selected_lane_name = r.text("name")
+                mut_selected_status = r.text("slug")
+                mut_found = true
+                break
+            }
+        }
+        if !mut_found {
+            if st_rows.len() > 0 {
+                let r = st_rows[0].clone()
+                mut_selected_lane_key = "status:${r.int("id")}".clone()
+                mut_selected_lane_name = r.text("name")
+                mut_selected_status = r.text("slug")
+            } else {
+                mut_selected_status = "todo".clone()
+            }
+        }
+    }
+    let mut_selected_status_name = mut_selected_status.clone()
+    for i in 0..st_rows.len() {
+        let r = st_rows[i].clone()
+        if r.text("slug") == mut_selected_status { mut_selected_status_name = r.text("name") }
+    }
+    let fv = parse_json(form_values_json.clone()) ?? std.json.Value.Null
+    let title_value = str_arg(fv.clone(), "title", "")
+    let notes_value = str_arg(fv.clone(), "notes", "")
+    let due_value = str_arg(fv.clone(), "due_date", "")
+    let tags_value = str_arg(fv.clone(), "tags", "")
+    let rec_days_value = str_arg(fv.clone(), "recurrence_days", "")
+    let rec_from_value = { let x = str_arg(fv.clone(), "recurrence_from", ""); if x.len() == 0 { "completion".clone() } else { x } }
+    let assignee_value = { let x = str_arg(fv.clone(), "assignee", ""); x }
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let mut_project_value = { let x = str_arg(fv.clone(), "project", ""); x }
+    if !has_arg(fv.clone(), "project") {
+        let mut_pv = ""
+        if is_digits(scope.clone()) {
+            let pr = o.sql("SELECT id FROM tasks_project WHERE workspace_id = ? AND id = ? AND is_archived = 0 LIMIT 1", [int_value(active_ws), text_value(scope.clone())])?
+            if pr.len() > 0 { mut_pv = scope.clone() }
+        }
+        mut_project_value = mut_pv
+    }
+    let prows = sort_rows(o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [int_value(active_ws)])?, "name".clone(), true, "".clone(), false)
+    let proj_opts: Vec<str> = []
+    for i in 0..prows.len() { proj_opts.push(json_obj([("id", json_num(prows[i].int("id"))), ("name", json_str(prows[i].text("name")))])) }
+    let inputs = obj_field_inputs_json(o, active_ws, "{}".clone(), "{}".clone(), posted_fields_json)?
+    json_obj([
+        ("board_id", json_num(board_id)),
+        ("statuses", obj_statuses_array(o, active_ws)?),
+        ("fields", obj_fields_array(o, active_ws)?),
+        ("users", obj_users_array(o)?),
+        ("done_slug", json_str(done_slug)), ("active_slug", json_str(active_slug)),
+        ("today", json_str(today)), ("tz", json_str(tz)),
+        ("selected_lane_param", json_str(mut_selected_lane_key.clone())),
+        ("selected_lane_name", json_str(mut_selected_lane_name.clone())),
+        ("selected_status", json_str(mut_selected_status.clone())),
+        ("selected_status_name", json_str(mut_selected_status_name.clone())),
+        ("title_value", json_str(title_value.clone())),
+        ("notes_value", json_str(notes_value.clone())),
+        ("due_date_value", json_str(due_value.clone())),
+        ("tags_value", json_str(tags_value.clone())),
+        ("known_tags", obj_known_tags_sorted(o, active_ws)?),
+        ("assignee_options", obj_assignees_ctx(o, uid, active_ws)?),
+        ("assignee_value", json_str(assignee_value.clone())),
+        ("project_options", json_list(proj_opts)),
+        ("project_value", json_str(mut_project_value.clone())),
+        ("recurrence_days_value", json_str(rec_days_value.clone())),
+        ("recurrence_from_value", json_str(rec_from_value.clone())),
+        ("form_error", json_str(form_error.clone())),
+        ("field_inputs", inputs.clone()),
+        ("on_my_work", json_bool(on_my_work)), ("on_calendar", json_bool(on_calendar)),
+        ("active_workspace_name", json_str(obj_active_name(o, active_ws)?)),
+        ("can_write_workspace", json_bool(can_write)), ("can_admin_workspace", json_bool(can_admin)),
+        ("viewer_id", json_num(uid)),
+        ("project_scope", json_str(scope)),
+        ("fresh", "true".clone()),
+    ])
+}
+
+pub fn obj_posted_fields(o: cf.Durable, ws: i64, p: std.json.Value) -> (str, str, str) needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
+    let vparts: Vec<str> = []
+    let rparts: Vec<str> = []
+    let pparts: Vec<str> = []
+    for i in 0..rows.len() {
+        let fid = rows[i].int("id")
+        let key = "f${fid}"
+        let name = "field_${key}"
+        if !param_has(p.clone(), name.clone()) { continue }
+        let raw = vsuite.trim(param_get(p.clone(), name.clone()))
+        let kq = json_quote(key.clone(), false)
+        vparts.push("${kq}:${json_str(raw.clone())}")
+        pparts.push("${kq}:${json_str(raw.clone())}")
+        let rname = "field_reason_${key}"
+        if param_has(p.clone(), rname.clone()) {
+            let reason = vsuite.trim(param_get(p.clone(), rname.clone()))
+            if reason.len() > 0 {
+                rparts.push("${kq}:${json_str(reason.clone())}")
+                let rk = json_quote("reason_${key}".clone(), false)
+                pparts.push("${rk}:${json_str(reason.clone())}")
+            }
+        }
+    }
+    let vj = "{${std.text.join(vparts, ",")}}".clone()
+    let rj = "{${std.text.join(rparts, ",")}}".clone()
+    let pj = "{${std.text.join(pparts, ",")}}".clone()
+    (vj, rj, pj)
+}
+
+pub fn obj_panel_edit_error_ctx(o: cf.Durable, uid: i64, task_id: i64, ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool, patch_json: str, posted_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let base = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, sess, today, tz, now_iso, now_epoch, att_enabled)?
+    let bdoc = parse_json(base.clone()) ?? std.json.Value.Null
+    let mut_task = json_encode_value(json_at(bdoc.clone(), "task"), false)
+    let pdoc = parse_json(patch_json.clone()) ?? std.json.Value.Null
+    match pdoc.clone() {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { mut_task = json_put(mut_task, keys[i].clone(), json_encode_value(values[i].clone(), false)) }
+        },
+        _ => {},
+    }
+    let fv_fr = obj_task_fv_fr(o, task_id, ws)?
+    let finput = obj_field_inputs_json(o, ws, fv_fr.0.clone(), fv_fr.1.clone(), posted_json)?
+    // The form shows what was posted; what it compares with later is what the task has now.
+    let saved = json_obj([("task", json_encode_value(json_at(bdoc, "task"), false)), ("field_inputs", json_encode_value(json_at(bdoc, "field_inputs"), false))])
+    json_put(json_put(json_put(base, "task", mut_task), "field_inputs", finput), "saved", saved)
+}
+
+fn obj_posted_count(obj_json: str) -> i64 {
+    let .Some(v) = parse_json(obj_json.clone()) else { return 0 }
+    match v { .Object { keys, values } => keys.len().to_i64(), _ => 0 }
+}
+
+pub fn obj_tags_equal(a_json: str, b_json: str) -> bool {
+    let .Some(a) = parse_json(a_json.clone()) else { return false }
+    let .Some(b) = parse_json(b_json.clone()) else { return false }
+    let .List { items: ai } = a else { return false }
+    let .List { items: bi } = b else { return false }
+    if ai.len() != bi.len() { return false }
+    for i in 0..ai.len() {
+        let .Str { value: av } = ai[i].clone() else { return false }
+        let .Str { value: bv } = bi[i].clone() else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+pub fn obj_fix_ical_uid(o: cf.Durable, tid: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
+    let urow = o.sql("SELECT ical_uid FROM tasks_task WHERE id = ?", [int_value(tid)])?
+    if urow.len() == 0 { return false }
+    let raw_uid = urow[0].text("ical_uid")
+    if raw_uid.len() != 36 { return false }
+    let fixed = "${raw_uid[0..14]}4${raw_uid[15..19]}8${raw_uid[20..36]}"
+    o.exec("UPDATE tasks_task SET ical_uid = ? WHERE id = ?", [text_value(fixed), int_value(tid)])?
+    true
+}
+
+pub fn obj_task_ctx_any(o: cf.Durable, uid: i64, task_id: i64, task_ws: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let task_json = obj_task_json(o, task_id, task_ws, uid, now_iso.clone())?
+    if task_json == "null" { return "null".clone() }
+    let (done_slug, active_slug) = obj_status_pair(o, active_ws)?
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let tdoc = parse_json(task_json.clone()) ?? std.json.Value.Null
+    let fv_raw = str_arg(tdoc.clone(), "field_values", "{}")
+    let fr_raw = str_arg(tdoc.clone(), "field_reasons", "{}")
+    let finput = obj_field_inputs_json(o, task_ws, fv_raw, fr_raw, "{}".clone())?
+    let _ = now_epoch
+    json_obj([
+        ("task", task_json.clone()), ("field_inputs", finput.clone()),
+        ("board_id", json_num(board_id)),
+        ("statuses", obj_statuses_array(o, active_ws)?),
+        ("fields", obj_fields_array(o, task_ws)?),
+        ("users", obj_users_array(o)?),
+        ("projects", obj_projects_array(o, task_ws)?),
+        ("known_tags", obj_known_tags_sorted(o, task_ws)?),
+        ("assignee_options", obj_assignees_ctx(o, uid, task_ws)?),
+        ("project_nav", obj_project_nav(o, uid, active_ws)?),
+        ("done_slug", json_str(done_slug)), ("active_slug", json_str(active_slug)),
+        ("today", json_str(today)), ("tz", json_str(tz)),
+        ("project_scope", json_str(scope)),
+        ("can_write_workspace", json_bool(can_write)), ("can_admin_workspace", json_bool(can_admin)),
+        ("viewer_id", json_num(uid)),
+        ("attachments", obj_attachments(o, task_id, 0)?),
+        ("attachments_enabled", json_bool(att_enabled)),
+        ("comments", obj_comments_ctx(o, task_id)?),
+        ("activity", obj_activity_ctx(o, task_id, task_ws)?),
+        ("deps", obj_dependencies_ctx(o, task_id, task_ws)?),
+    ])
+}

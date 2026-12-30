@@ -1,0 +1,517 @@
+/// HtmlBlockPreprocessor: a port of Python-Markdown's HTMLExtractor/HTMLParser subset.
+namespace vtodo
+
+pub struct MdHtmlEx {
+    pub inraw: bool,
+    pub intail: bool,
+    pub stack: Vec<str>,
+    pub cache: str,
+    pub cleandoc: str,
+    pub cdata_tag: str,
+}
+
+fn md_blank_line_at(text: str, pos: u64) -> bool {
+    let mut_i = pos
+    let n = text.len()
+    for _ in 0..2 {
+        while mut_i < n && text.byte(mut_i) == 32 { mut_i += 1 }
+        if mut_i >= n || text.byte(mut_i) != 10 { return false }
+        mut_i += 1
+    }
+    true
+}
+
+fn md_at_line_start(text: str, pos: u64) -> bool {
+    let ls = pos
+    while ls > 0 && text.byte(ls - 1) != 10 { ls -= 1 }
+    let offset = pos - ls
+    if offset == 0 { return true }
+    if offset > 3 { return false }
+    md_strip(text[ls..pos].clone()).len() == 0
+}
+
+fn md_handle_data(mut ex: MdHtmlEx, data: str) {
+    if ex.intail && data.contains("\n") { ex.intail = false }
+    if ex.inraw { ex.cache = md_cat(ex.cache.clone(), data.clone()) }
+    else { ex.cleandoc = md_cat(ex.cleandoc, data.clone()) }
+}
+
+fn md_handle_empty_tag(mut doc: MdDoc, mut ex: MdHtmlEx, data_in: str, is_block: bool, token_start: u64, after_pos: u64, text: str) {
+    let data = data_in.clone()
+    if ex.inraw || ex.intail {
+        ex.cache = md_cat(ex.cache.clone(), data.clone())
+        return
+    }
+    if md_at_line_start(text.clone(), token_start) && is_block {
+        if md_blank_line_at(text.clone(), after_pos) { data.push("\n") }
+        else { ex.intail = true }
+        let cd = ex.cleandoc
+        if !cd.ends_with("\n\n") && cd.ends_with("\n") { ex.cleandoc = md_cat(ex.cleandoc, "\n") }
+        let ph = md_html_store(mut doc, data.clone())
+        ex.cleandoc = md_cat(md_cat(ex.cleandoc, ph), "\n\n".clone())
+    } else {
+        ex.cleandoc = md_cat(ex.cleandoc, data.clone())
+    }
+}
+
+fn md_html_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn md_parse_endtag_at(text: str, i: u64) -> Option<(str, u64)> {
+    // returns tag, raw_end_pos (exclusive) if valid end tag (Python html.parser locatetagend)
+    let n = text.len()
+    let j = i + 2
+    if j >= n || !md_is_ascii_alpha_byte(text.byte(j)) { return .None }
+    if (text.find_from(">", j) ?? n) >= n { return .None }
+    let tstart = j
+    while j < n {
+        let b = text.byte(j)
+        if b == 96 || b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tag = md_ascii_lower(text[tstart..j].clone())
+    let k = j
+    while k < n {
+        let b = text.byte(k)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 { k += 1 } else { break }
+    }
+    let done = false
+    while !done && k < n {
+        // attribute name: lookbehind must be quote/ws/slash, first char not backtick/ws/slash/>
+        let prev_ok = k > 0 && {
+            let pv = text.byte(k - 1)
+            pv == 39 || pv == 34 || md_html_ws(pv) || pv == 47
+        }
+        let b0 = text.byte(k)
+        let first_ok = !(b0 == 96 || b0 == 47 || b0 == 62 || md_html_ws(b0))
+        if !prev_ok || !first_ok { done = true; break }
+        k += 1
+        while k < n {
+            let c = text.byte(k)
+            if md_html_ws(c) || c == 47 || c == 61 || c == 62 { break }
+            k += 1
+        }
+        if k < n && text.byte(k) == 61 {
+            k += 1
+            if k < n && (text.byte(k) == 39 || text.byte(k) == 34) {
+                let q = text.byte(k)
+                k += 1
+                while k < n && text.byte(k) != q { k += 1 }
+                if k >= n { return .None }
+                k += 1
+            } else {
+                while k < n && !md_html_ws(text.byte(k)) && text.byte(k) != 62 { k += 1 }
+            }
+        }
+        while k < n {
+            let b = text.byte(k)
+            if md_html_ws(b) || b == 47 { k += 1 } else { break }
+        }
+    }
+    if k < n && text.byte(k) == 62 { return .Some((tag, k + 1)) }
+    .None
+}
+
+struct MdStartTag { pub ok: bool, pub tag: str, pub raw: str, pub end_pos: u64, pub selfclose: bool }
+
+fn md_parse_starttag_at(text: str, i: u64) -> MdStartTag {
+    let bad = MdStartTag { ok: false, tag: "", raw: "", end_pos: i, selfclose: false }
+    let n = text.len()
+    if i + 1 >= n || !md_is_ascii_alpha_byte(text.byte(i + 1)) { return bad }
+    let j = i + 2
+    while j < n {
+        let b = text.byte(j)
+        if b == 96 || b == 9 || b == 10 || b == 13 || b == 12 || b == 32 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tstart = i + 1
+    let tag = md_ascii_lower(text[tstart..j].clone())
+    // tolerant attribute scan until unquoted '>'
+    let ok = false
+    let endpos = n
+    let selfclose = false
+    while j < n {
+        let b = text.byte(j)
+        if b == 62 {
+            // check if selfclosing: look back skipping? locatetagend leaves slash before >
+            let k = j
+            let only = true
+            // simple: if j>0 and previous char '/' immediately before '>' maybe selfclose
+            if j > i && text.byte(j - 1) == 47 { selfclose = true }
+            endpos = j + 1; ok = true; break
+        }
+        if b == 96 { return bad }
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 {
+            j += 1
+            continue
+        }
+        // attribute name (first char may be '=' per HTML5 tokenizer)
+        let astart = j
+        if j < n && text.byte(j) == 61 { j += 1 }
+        while j < n {
+            let c = text.byte(j)
+            if c == 96 || c == 9 || c == 10 || c == 13 || c == 12 || c == 32 || c == 47 || c == 62 || c == 61 { break }
+            j += 1
+        }
+        if j == astart { return bad }
+        // skip whitespace
+        while j < n && (text.byte(j) == 32 || text.byte(j) == 9 || text.byte(j) == 10 || text.byte(j) == 13 || text.byte(j) == 12) { j += 1 }
+        if j < n && text.byte(j) == 61 {
+            j += 1
+            while j < n && (text.byte(j) == 32 || text.byte(j) == 9 || text.byte(j) == 10 || text.byte(j) == 13 || text.byte(j) == 12) { j += 1 }
+            if j >= n { return bad }
+            let q = text.byte(j)
+            if q == 34 || q == 39 {
+                j += 1
+                let found = false
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 96 { return bad }
+                    if c == q { found = true; j += 1; break }
+                    j += 1
+                }
+                if !found { return bad }
+            } else {
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 96 || c == 9 || c == 10 || c == 13 || c == 12 || c == 32 || c == 62 { break }
+                    j += 1
+                }
+            }
+        }
+    }
+    if !ok { return bad }
+    let raw = text[i..endpos].clone()
+    MdStartTag { ok: true, tag, raw, end_pos: endpos, selfclose }
+}
+
+fn md_cdata_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes"
+}
+
+fn md_find_cdata_close(text: str, from: u64, tag: str) -> Option<(u64, u64)> {
+    // find '</tag' case-insensitive followed by whitespace, '/', or '>'
+    let n = text.len()
+    let i = from
+    let tl = tag.len()
+    while i + 2 + tl <= n {
+        if text.byte(i) == 60 && text.byte(i + 1) == 47 {
+            let seg = md_ascii_lower(text[i + 2..i + 2 + tl].clone())
+            if seg == tag {
+                let after = i + 2 + tl
+                if after >= n || text.byte(after) == 62 || text.byte(after) == 32 || text.byte(after) == 9 || text.byte(after) == 10 || text.byte(after) == 13 || text.byte(after) == 47 {
+                    return .Some((i, after))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn md_html_block_preprocess(mut doc: MdDoc, text_in: str) -> str {
+    let text = text_in
+    let ex = MdHtmlEx { inraw: false, intail: false, stack: [], cache: "", cleandoc: "", cdata_tag: "" }
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        if ex.cdata_tag.len() > 0 {
+            let tag = ex.cdata_tag.clone()
+            if md_find_cdata_close(text.clone(), pos, tag.clone()) is .Some(fc) {
+                let before = text[pos..fc.0].clone()
+                md_handle_data(mut ex, before)
+                pos = fc.0
+                // end tag parsed in next loop branch, then cdata cleared
+                // handle end tag directly
+                if md_parse_endtag_at(text.clone(), pos) is .Some(et) {
+                    let raw = text[pos..et.1].clone()
+                    if ex.inraw {
+                        ex.cache = md_cat(ex.cache.clone(), raw.clone())
+                        if tag_in(ex.stack.clone(), et.0.clone()) {
+                            while ex.stack.len() > 0 {
+                                let popped = ex.stack.pop() ?? ""
+                                if popped == et.0 { break }
+                            }
+                        }
+                        if ex.stack.len() == 0 {
+                            if md_blank_line_at(text.clone(), et.1) { ex.cache = md_cat(ex.cache.clone(), "\n") }
+                            else { ex.intail = true }
+                            ex.inraw = false
+                            let stored = ex.cache.clone()
+                            ex.cache = ""
+                            let ph = md_html_store(mut doc, stored)
+                            ex.cleandoc = md_cat(md_cat(ex.cleandoc, ph), "\n\n".clone())
+                        }
+                    } else {
+                        ex.cleandoc = md_cat(ex.cleandoc, raw.clone())
+                    }
+                    pos = et.1
+                }
+                ex.cdata_tag = ""
+                continue
+            } else {
+                let rest = text[pos..n].clone()
+                md_handle_data(mut ex, rest)
+                pos = n
+                break
+            }
+        }
+        let b = text.byte(pos)
+        if b == 60 {
+            // comment
+            if md_match_at(text.clone(), pos, "<!--") {
+                // find first --> or --!>
+                let j = pos + 4
+                let found: i64 = -1
+                while j + 3 <= n {
+                    if text.byte(j) == 45 && text.byte(j + 1) == 45 {
+                        if text.byte(j + 2) == 62 { found = (j + 3).to_i64(); break }
+                        if j + 4 <= n && text.byte(j + 2) == 33 && text.byte(j + 3) == 62 { found = (j + 4).to_i64(); break }
+                    }
+                    j += 1
+                }
+                if found < 0 {
+                    md_handle_data(mut ex, "<")
+                    pos += 1
+                } else {
+                    let fend = found.to_u64()
+                    let content = text[pos + 4..fend - 3].clone()
+                    // handle_comment wraps <!--content-->
+                    let raw = "<!--${content}-->"
+                    md_handle_empty_tag(mut doc, mut ex, raw, true, pos, fend, text.clone())
+                    pos = fend
+                }
+                continue
+            }
+            // PI
+            if md_match_at(text.clone(), pos, "<?") {
+                if md_at_line_start(text.clone(), pos) || ex.intail {
+                    let idx = text.find_from("?>", pos + 2) ?? n
+                    if idx >= n {
+                        // incomplete PI: parser waits; at close handles raw as data
+                        md_handle_data(mut ex, text[pos..n].clone())
+                        pos = n
+                        break
+                    }
+                    let content = text[pos + 2..idx].clone()
+                    let raw = "<?${content}?>"
+                    md_handle_empty_tag(mut doc, mut ex, raw, true, pos, idx + 2, text.clone())
+                    pos = idx + 2
+                } else {
+                    md_handle_data(mut ex, "<?")
+                    pos += 2
+                }
+                continue
+            }
+            // declaration/doctype/bogus
+            if md_match_at(text.clone(), pos, "<!") {
+                if md_at_line_start(text.clone(), pos) || ex.intail {
+                    if md_match_at(text.clone(), pos, "<![CDATA[") {
+                        let idx = text.find_from("]]>", pos + 9) ?? n
+                        if idx < n {
+                            let data = text[pos + 3..idx].clone()
+                            let raw = "<![${data}]]>"
+                            md_handle_empty_tag(mut doc, mut ex, raw, true, pos, idx + 3, text.clone())
+                            pos = idx + 3
+                            continue
+                        }
+                    }
+                    if pos + 9 <= n && md_ascii_lower(text[pos..pos + 9].clone()) == "<!doctype" {
+                        let idx = text.find_from(">", pos + 9) ?? n
+                        if idx < n {
+                            let content = text[pos + 2..idx].clone()
+                            let raw = "<!${content}>"
+                            md_handle_empty_tag(mut doc, mut ex, raw, true, pos, idx + 1, text.clone())
+                            pos = idx + 1
+                            continue
+                        }
+                    }
+                    let idx = text.find_from(">", pos + 2) ?? n
+                    if idx < n {
+                        let raw = text[pos..idx + 1].clone()
+                        md_handle_empty_tag(mut doc, mut ex, raw, false, pos, idx + 1, text.clone())
+                        pos = idx + 1
+                        continue
+                    }
+                    // At EOF a `<!...` declaration without '>' is turned into a bogus
+                    // comment by HTMLParser.close(), which the sanitizer discards.
+                    let rest = text[pos + 2..n].clone()
+                    let raw = "<!--${rest}-->"
+                    md_handle_empty_tag(mut doc, mut ex, raw, true, pos, n, text.clone())
+                    pos = n
+                    break
+                } else {
+                    md_handle_data(mut ex, "<!")
+                    pos += 2
+                }
+                continue
+            }
+            // end tag
+            if md_match_at(text.clone(), pos, "</") {
+                if md_match_at(text.clone(), pos, "</>") {
+                    md_handle_data(mut ex, "</>")
+                    pos += 3
+                    continue
+                }
+                let third_ok = pos + 2 < n && md_is_ascii_alpha_byte(text.byte(pos + 2))
+                if !third_ok {
+                    md_handle_data(mut ex, text[pos..pos + 2].clone())
+                    pos += 2
+                    continue
+                }
+                if md_parse_endtag_at(text.clone(), pos) is .Some(et) {
+                    let tag = et.0.clone()
+                    let raw = text[pos..et.1].clone()
+                    if ex.inraw {
+                        ex.cache = md_cat(ex.cache.clone(), raw.clone())
+                        if tag_in(ex.stack.clone(), tag.clone()) {
+                            while ex.stack.len() > 0 {
+                                let popped = ex.stack.pop() ?? ""
+                                if popped == tag { break }
+                            }
+                        }
+                        if ex.stack.len() == 0 {
+                            if md_blank_line_at(text.clone(), et.1) { ex.cache = md_cat(ex.cache.clone(), "\n") }
+                            else { ex.intail = true }
+                            ex.inraw = false
+                            let stored = ex.cache.clone()
+                            ex.cache = ""
+                            let ph = md_html_store(mut doc, stored)
+                            ex.cleandoc = md_cat(md_cat(ex.cleandoc, ph), "\n\n".clone())
+                        }
+                    } else {
+                        ex.cleandoc = md_cat(ex.cleandoc, raw.clone())
+                    }
+                    ex.cdata_tag = ""
+                    pos = et.1
+                } else {
+                    // incomplete end tag consumes the rest at EOF, as HTMLParser.close does
+                    pos = n
+                }
+                continue
+            }
+            // start tag
+            if pos + 1 < n && md_is_ascii_alpha_byte(text.byte(pos + 1)) {
+                let st = md_parse_starttag_at(text.clone(), pos)
+                if st.ok {
+                    let tag = st.tag.clone()
+                    let raw = st.raw.clone()
+                    if tag == "hr" {
+                        // empty_tags handler handle_startendtag -> handle_empty_tag
+                        md_handle_empty_tag(mut doc, mut ex, raw.clone(), md_is_block_tag(tag.clone()), pos, st.end_pos, text.clone())
+                    } else if st.selfclose {
+                        md_handle_empty_tag(mut doc, mut ex, raw.clone(), md_is_block_tag(tag.clone()), pos, st.end_pos, text.clone())
+                    } else {
+                        if md_is_block_tag(tag.clone()) && (ex.intail || (md_at_line_start(text.clone(), pos) && !ex.inraw)) {
+                            ex.inraw = true
+                            ex.cleandoc = md_cat(ex.cleandoc, "\n")
+                        }
+                        if ex.inraw {
+                            ex.stack.push(tag.clone())
+                            ex.cache = md_cat(ex.cache.clone(), raw.clone())
+                        } else {
+                            ex.cleandoc = md_cat(ex.cleandoc, raw.clone())
+                        }
+                        if md_cdata_tag(tag.clone()) { ex.cdata_tag = tag.clone() }
+                        else if tag == "plaintext" { ex.cdata_tag = tag.clone() }
+                    }
+                    pos = st.end_pos
+                    continue
+                } else {
+                    md_handle_data(mut ex, "<")
+                    pos += 1
+                    continue
+                }
+            }
+            md_handle_data(mut ex, "<")
+            pos += 1
+            continue
+        }
+        if b == 38 { // '&'
+            // Python HTMLParser charref: &#(?:[0-9]+|[xX][0-9a-fA-F]+)[^0-9a-fA-F]
+            if pos + 1 < n && text.byte(pos + 1) == 35 {
+                let j = pos + 2
+                let matched = false
+                let name_end: u64 = j
+                let trail: u64 = j
+                if j < n && (text.byte(j) == 120 || text.byte(j) == 88) {
+                    let h = j + 1
+                    while h < n && md_is_ascii_hex_byte(text.byte(h)) { h += 1 }
+                    if h > j + 1 && h < n && !md_is_ascii_hex_byte(text.byte(h)) {
+                        matched = true
+                        name_end = h
+                        trail = h
+                    }
+                } else {
+                    let d = j
+                    while d < n && md_is_ascii_digit_byte(text.byte(d)) { d += 1 }
+                    if d > j && d < n && !md_is_ascii_hex_byte(text.byte(d)) {
+                        matched = true
+                        name_end = d
+                        trail = d
+                    }
+                }
+                if matched {
+                    let name = text[pos + 2..name_end].clone()
+                    let canonical = "&#${name};"
+                    let mut_end = trail
+                    if text.byte(trail) == 59 {
+                        mut_end = md_next(text.clone(), trail)
+                    }
+                    md_handle_empty_tag(mut doc, mut ex, canonical, false, pos, mut_end, text.clone())
+                    pos = mut_end
+                    continue
+                }
+                // No charref match: if an incomplete prefix is present, Python's feed stops and
+                // close() treats the entire remainder as one charref name.
+                let incomplete = j < n && (md_is_ascii_digit_byte(text.byte(j)) || ((text.byte(j) == 120 || text.byte(j) == 88) && j + 1 < n && md_is_ascii_hex_byte(text.byte(j + 1))))
+                if incomplete {
+                    let rest = text[pos + 2..n].clone()
+                    let canonical = "&#${rest};"
+                    md_handle_empty_tag(mut doc, mut ex, canonical, false, pos, n, text.clone())
+                    pos = n
+                    break
+                }
+                if pos + 3 < n {
+                    md_handle_data(mut ex, "&#")
+                    pos += 2
+                    continue
+                }
+            }
+            // entityref monkeypatched &([a-zA-Z][-.a-zA-Z0-9]*);
+            if pos + 2 < n && md_is_ascii_alpha_byte(text.byte(pos + 1)) {
+                let j = pos + 2
+                while j < n {
+                    let c = text.byte(j)
+                    if md_is_ascii_alnum_byte(c) || c == 45 || c == 46 { j += 1 } else { break }
+                }
+                if j < n && text.byte(j) == 59 {
+                    let raw = text[pos..j + 1].clone()
+                    md_handle_empty_tag(mut doc, mut ex, raw, false, pos, j + 1, text.clone())
+                    pos = j + 1
+                    continue
+                }
+            }
+            md_handle_data(mut ex, "&")
+            pos += 1
+            continue
+        }
+        // data until next '<' or '&'
+        let start = pos
+        while pos < n && text.byte(pos) != 60 && text.byte(pos) != 38 { pos += 1 }
+        md_handle_data(mut ex, text[start..pos].clone())
+    }
+    // close(): remaining rawdata handled? our tokenizer consumed all; any unclosed cache flushed (HTMLParser.close does handle_data(rawdata) and if cache stash)
+    if ex.cache.len() > 0 {
+        let stored = ex.cache.clone()
+        let ph = md_html_store(mut doc, stored)
+        ex.cleandoc = md_cat(ex.cleandoc, ph)
+    }
+    ex.cleandoc
+}
+
+priv fn tag_in(v: Vec<str>, tag: str) -> bool {
+    for x in v { if x == tag { return true } }
+    false
+}

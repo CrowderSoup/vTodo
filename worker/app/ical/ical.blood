@@ -1,0 +1,743 @@
+/// Reading and writing iCalendar files (RFC 5545), with local due times (TZID).
+namespace vtodo
+
+pub const ICAL_PRODID: str = "-//CrowderSoup//vTodo//EN"
+pub const ICAL_CONTENT_TYPE: str = "text/calendar; charset=utf-8"
+pub const ICAL_RECUR_FROM: str = "X-VTODO-RECUR-FROM"
+pub const ICAL_DURATION: str = "X-VTODO-DURATION"
+pub const ICAL_ARCHIVED: str = "X-VTODO-ARCHIVED"
+pub const ICAL_MAX_BYTES: i64 = 2097152
+
+pub struct IcalProp {
+    pub name: str
+    pub params: Vec<(str, str)>
+    pub value: str
+}
+
+pub struct IcalWhen {
+    pub ok: bool
+    pub is_date: bool
+    pub date: str
+    pub time: str
+    pub utc: str
+}
+
+// Blood str has no push_byte for UTF-8 safe; use scalar.
+fn ical_upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 97 && c <= 122 { out.push_scalar(c - 32) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn ical_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65 && c <= 90 { out.push_scalar(c + 32) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn ical_escape(value: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 92 {
+            out.push("\\\\")
+            i += 1
+        } else if c == 59 {
+            out.push("\\;")
+            i += 1
+        } else if c == 44 {
+            out.push("\\,")
+            i += 1
+        } else if c == 13 {
+            if i + 1 < value.len() && value.byte(i + 1) == 10 { i += 1 }
+            out.push("\\n")
+            i += 1
+        } else if c == 10 {
+            out.push("\\n")
+            i += 1
+        } else {
+            // copy one UTF-8 scalar
+            let start = i
+            let b = value.byte(i)
+            let len: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            if i + len > value.len() { return out }
+            while i < start + len { i += 1 }
+            out.push(value[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Fold a content line to at most 75 octets per line, never splitting a UTF-8 character.
+pub fn ical_fold_line(line: str) -> str {
+    let result = ""
+    let cur = ""
+    let sz: u64 = 0
+    let lim: u64 = 75
+    let started = false
+    for c in line.chars() {
+        let one = ""
+        one.push_scalar(c)
+        let width: u64 = std.bytes.of_str(one.clone()).len()
+        if sz + width > lim {
+            if started { result.push("\r\n") }
+            result.push(cur)
+            cur = " "
+            sz = 1
+            lim = 75
+            started = true
+        }
+        cur.push(one)
+        sz += width
+    }
+    if started { result.push("\r\n") }
+    result.push(cur)
+    result
+}
+
+pub fn slugify(raw: str) -> str {
+    // Django slugify: NFKD ASCII, remove non-word/space/hyphen, collapse, lower, strip -_
+    let ascii = ""
+    for c in raw.chars() {
+        if c < 128 { ascii.push_scalar(c) } else { ascii.push(ascii_form(c)) }
+    }
+    let folded = ""
+    for c in ascii.chars() {
+        if c >= 65 && c <= 90 { folded.push_scalar(c + 32) }
+        else if c >= 97 && c <= 122 { folded.push_scalar(c) }
+        else if c >= 48 && c <= 57 { folded.push_scalar(c) }
+        else if c == 95 || c == 45 { folded.push_scalar(c) }
+        else if c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { folded.push(" ") }
+    }
+    let out = ""
+    let pending_dash = false
+    for c in folded.chars() {
+        if c == 32 || c == 45 {
+            if out.len() > 0 { pending_dash = true }
+        } else {
+            if pending_dash {
+                out.push("-")
+                pending_dash = false
+            }
+            out.push_scalar(c)
+        }
+    }
+    // strip leading/trailing underscores and hyphens (Django .strip("-_"))
+    let start: u64 = 0
+    let end: u64 = out.len()
+    while start < end && (out.byte(start) == 95 || out.byte(start) == 45) { start += 1 }
+    while end > start && (out.byte(end - 1) == 95 || out.byte(end - 1) == 45) { end -= 1 }
+    out[start..end].clone()
+}
+
+fn ical_timestamp(s: str) -> str {
+    // YYYY-MM-DDTHH:MM:SS(.fff)?(Z|+..)? -> YYYYMMDDTHHMMSSZ (stored UTC)
+    if s.len() < 19 { return "19700101T000000Z" }
+    let y = s[0..4].clone()
+    let mo = s[5..7].clone()
+    let d = s[8..10].clone()
+    let h = s[11..13].clone()
+    let mi = s[14..16].clone()
+    let se = s[17..19].clone()
+    "${y}${mo}${d}T${h}${mi}${se}Z"
+}
+
+fn ical_date(s: str) -> str {
+    if s.len() < 10 { return "19700101" }
+    "${s[0..4]}${s[5..7]}${s[8..10]}"
+}
+
+fn ical_time(s: str) -> str {
+    if s.len() < 8 { return "000000" }
+    "${s[0..2]}${s[3..5]}${s[6..8]}"
+}
+
+fn ical_due_line(name: str, due_date: str, due_time: str, zone: str) -> str needs { cf.Intl } {
+    if due_date.len() == 0 { return "" }
+    if due_time.len() == 0 {
+        return "${name};VALUE=DATE:${ical_date(due_date)}"
+    }
+    let zone_ok: str = if zone.len() > 0 && zone_valid(zone.clone()) { zone.clone() } else { "UTC".clone() }
+    let local = "${ical_date(due_date)}T${ical_time(due_time)}"
+    if zone_ok == "UTC" { "${name}:${local}Z" } else { "${name};TZID=${zone_ok}:${local}" }
+}
+
+fn ical_duration(minutes: i64) -> str {
+    let hours = minutes / 60
+    let mins = minutes % 60
+    let out = "PT"
+    if hours > 0 { out.push("${hours}H") }
+    if mins > 0 || hours == 0 { out.push("${mins}M") }
+    out
+}
+
+/// Format one workspace's tasks (JSON array from the object) as an .ics document.
+pub fn ical_render(tasks: Vec<std.json.Value>, zone_in: str, today: str) -> str needs { cf.Intl } {
+    let lines: Vec<str> = [
+        "BEGIN:VCALENDAR".clone(), "VERSION:2.0".clone(), "PRODID:${ICAL_PRODID}".clone(), "CALSCALE:GREGORIAN".clone(),
+    ]
+    let zone = if zone_in.len() > 0 && zone_valid(zone_in.clone()) { zone_in } else { "UTC".clone() }
+    let _ = today
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        lines.push("BEGIN:VTODO".clone())
+        lines.push("UID:${ical_escape(str_arg(task.clone(), "ical_uid", ""))}")
+        lines.push("DTSTAMP:${ical_timestamp(str_arg(task.clone(), "updated_at", ""))}")
+        lines.push("CREATED:${ical_timestamp(str_arg(task.clone(), "created_at", ""))}")
+        lines.push("SUMMARY:${ical_escape(str_arg(task.clone(), "title", ""))}")
+        let notes = str_arg(task.clone(), "notes", "")
+        if notes.len() > 0 { lines.push("DESCRIPTION:${ical_escape(notes)}") }
+        let tags_val = json_at(task.clone(), "tags")
+        let tag_parts: Vec<str> = []
+        if tags_val is .List { items } {
+            for k in 0..items.len() {
+                let tv = items[k].clone()
+                let ts = match tv { .Str { value } => value, .Number { value } => value.text, .Bool { value } => if value { "True".clone() } else { "False".clone() }, _ => "".clone() }
+                if ts.len() > 0 { tag_parts.push(ical_escape(ts)) }
+            }
+        }
+        if tag_parts.len() > 0 { lines.push("CATEGORIES:${std.text.join(tag_parts, ",")}") }
+        let due_date = str_arg(task.clone(), "due_date", "")
+        let due_time = str_arg(task.clone(), "due_time", "")
+        let completed = if json_at(task.clone(), "completed_at") is .Null { "".clone() } else { str_arg(task.clone(), "completed_at", "") }
+        let rec_days = i64_arg(task.clone(), "recurrence_days", 0)
+        let rec_from = str_arg(task.clone(), "recurrence_from", "completion")
+        let recurs = rec_days > 0 && completed.len() == 0
+        if recurs {
+            if due_date.len() > 0 {
+                lines.push(ical_due_line("DTSTART".clone(), due_date.clone(), due_time.clone(), zone.clone()))
+            } else {
+                let created = str_arg(task.clone(), "created_at", "")
+                let cdate = if created.len() >= 10 { created[0..10].clone() } else { "1970-01-01".clone() }
+                lines.push("DTSTART;VALUE=DATE:${ical_date(cdate)}")
+            }
+        }
+        if due_date.len() > 0 {
+            lines.push(ical_due_line("DUE".clone(), due_date.clone(), due_time.clone(), zone.clone()))
+        }
+        if recurs {
+            lines.push("RRULE:FREQ=DAILY;INTERVAL=${rec_days}")
+            if rec_from == "completion" { lines.push("${ICAL_RECUR_FROM}:COMPLETION") }
+        }
+        if completed.len() > 0 {
+            lines.push("STATUS:COMPLETED".clone())
+            lines.push("COMPLETED:${ical_timestamp(completed)}")
+        } else {
+            lines.push("STATUS:NEEDS-ACTION".clone())
+        }
+        let dur = i64_arg(task.clone(), "duration_minutes", 0)
+        if dur > 0 { lines.push("${ICAL_DURATION}:${ical_duration(dur)}") }
+        let arch = value_bool(json_at(task.clone(), "is_archived")) ?? false
+        if arch { lines.push("${ICAL_ARCHIVED}:TRUE") }
+        lines.push("END:VTODO".clone())
+    }
+    lines.push("END:VCALENDAR".clone())
+    let out = ""
+    for line in lines {
+        out.push(ical_fold_line(line))
+        out.push("\r\n")
+    }
+    out
+}
+
+// ── Import parsing ───────────────────────────────────────────────────────────
+
+pub fn ical_unfold(text: str) -> Vec<str> {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines: Vec<str> = []
+    for raw in norm.split("\n") {
+        let first: u8 = if raw.len() > 0 { raw.byte(0) } else { 0 }
+        if (first == 32 || first == 9) && lines.len() > 0 {
+            let last_i = lines.len() - 1
+            lines[last_i].push(raw[1..raw.len()])
+        } else if raw.trim().len() > 0 {
+            lines.push(raw.clone())
+        }
+    }
+    lines
+}
+
+fn split_unquoted(text: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let quoted = false
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 34 { quoted = !quoted }
+        if c == sep && !quoted {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    let start: u64 = 0
+    let end: u64 = t.len()
+    while start < end && t.byte(start) == 34 { start += 1 }
+    while end > start && t.byte(end - 1) == 34 { end -= 1 }
+    t[start..end].clone()
+}
+
+pub fn ical_parse_line(line: str) -> Option<IcalProp> {
+    let quoted = false
+    let colon: i64 = -1
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == 34 { quoted = !quoted }
+        else if c == 58 && !quoted { colon = i.to_i64(); break }
+    }
+    if colon < 0 { return .None }
+    let ci = colon.to_u64()
+    let head = line[0..ci].clone()
+    let value = line[ci + 1..line.len()].clone()
+    let parts = split_unquoted(head.clone(), 59)
+    let mut_name = ical_upper(parts[0].trim().clone())
+    let params: Vec<(str, str)> = []
+    for j in 1..parts.len() {
+        let raw = parts[j].clone()
+        let eq: u64 = raw.find("=") ?? raw.len()
+        let key = ical_upper(raw[0..eq].trim().clone())
+        let val = if eq < raw.len() { trim_quotes(raw[eq + 1..raw.len()].clone()) } else { "".clone() }
+        params.push((key, val))
+    }
+    .Some(IcalProp { name: mut_name, params: params, value: value })
+}
+
+fn ical_param(prop: IcalProp, key: str) -> Option<str> {
+    for p in prop.params { if p.0 == key { return .Some(p.1.clone()) } }
+    .None
+}
+
+pub fn ical_todos(text: str) -> Option<Vec<Vec<IcalProp>>> {
+    let todos: Vec<Vec<IcalProp>> = []
+    let stack: Vec<str> = []
+    let mut_current: Vec<IcalProp> = []
+    let has_current = false
+    let seen_calendar = false
+    for line in ical_unfold(text) {
+        let .Some(prop) = ical_parse_line(line) else { continue }
+        if prop.name == "BEGIN" {
+            let comp = ical_upper(prop.value.trim().clone())
+            if comp == "VCALENDAR" { seen_calendar = true }
+            if comp == "VTODO" && stack.len() == 1 && stack[0] == "VCALENDAR" {
+                mut_current = []
+                has_current = true
+            }
+            stack.push(comp)
+        } else if prop.name == "END" {
+            let comp = ical_upper(prop.value.trim().clone())
+            if stack.len() > 0 && stack[stack.len() - 1] == comp {
+                let _popped: str = try { stack.pop()? } catch { _ => "".clone() }
+                if comp == "VTODO" && has_current && stack.len() == 1 && stack[0] == "VCALENDAR" {
+                    todos.push(mut_current.clone())
+                    has_current = false
+                }
+            }
+        } else if has_current && stack.len() > 0 && stack[stack.len() - 1] == "VTODO" {
+            mut_current.push(prop)
+        }
+    }
+    if !seen_calendar { return .None }
+    .Some(todos)
+}
+
+/// Copies what is between backslashes in one piece: a note can be nearly as long as the file.
+pub fn ical_unescape(value: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) != 92 || i + 1 >= value.len() { i += 1; continue }
+        out.push(value[start..i])
+        let n = value.byte(i + 1)
+        if n == 110 || n == 78 {
+            out.push("\n")
+            start = i + 2
+        } else {
+            start = i + 1
+        }
+        i += 2
+    }
+    out.push(value[start..value.len()])
+    out
+}
+
+pub fn ical_split_list(value: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 92 { i += 2; continue }
+        if c == 44 {
+            items.push(ical_unescape(value[start..i].clone()).trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    items.push(ical_unescape(value[start..value.len()].clone()).trim())
+    items
+}
+
+fn ical_zone(tzid: str) -> Option<str> needs { cf.Intl } {
+    if tzid.len() > 0 && zone_valid(tzid.clone()) { return .Some(tzid.clone()) }
+    let t = tzid.trim()
+    // strip leading/trailing /
+    let start: u64 = 0
+    let end: u64 = t.len()
+    while start < end && t.byte(start) == 47 { start += 1 }
+    while end > start && t.byte(end - 1) == 47 { end -= 1 }
+    let trimmed = t[start..end].clone()
+    let parts = trimmed.split("/")
+    let tail: str = if parts.len() >= 2 { "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}" } else { trimmed }
+    if tail.len() > 0 && zone_valid(tail.clone()) { return .Some(tail) }
+    .None
+}
+
+fn valid_digits(s: str, start: u64, len: u64) -> bool {
+    if start + len > s.len() { return false }
+    for i in start..start + len {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+fn build_date(y: str, mo: str, d: str) -> str {
+    "${y}-${mo}-${d}"
+}
+
+fn ical_parse_when(prop: IcalProp, importer_tz: str) -> (IcalWhen, str) needs { cf.Intl } fails { cf.BindingError } {
+    let value = prop.value.trim()
+    let warn = ""
+    // DATE fullmatch 8 digits
+    if value.len() == 8 && valid_digits(value.clone(), 0, 8) {
+        let y = value[0..4].clone()
+        let mo = value[4..6].clone()
+        let d = value[6..8].clone()
+        let ds = build_date(y.clone(), mo.clone(), d.clone())
+        if !is_iso_date(ds.clone()) { return (IcalWhen { ok: false, is_date: true, date: "".clone(), time: "".clone(), utc: "".clone() }, warn) }
+        return (IcalWhen { ok: true, is_date: true, date: ds, time: "".clone(), utc: "${ds}T00:00:00Z".clone() }, warn)
+    }
+    let upper = ical_upper(value.clone())
+    let has_z = upper.len() == 16 && upper.byte(15) == 90
+    if !((value.len() == 15 || value.len() == 16) && upper.len() >= 15 && upper.byte(8) == 84) {
+        return (IcalWhen { ok: false, is_date: false, date: "".clone(), time: "".clone(), utc: "".clone() }, warn)
+    }
+    if value.len() == 16 && !has_z { return (IcalWhen { ok: false, is_date: false, date: "".clone(), time: "".clone(), utc: "".clone() }, warn) }
+    if !valid_digits(upper.clone(), 0, 8) || !valid_digits(upper.clone(), 9, 6) {
+        return (IcalWhen { ok: false, is_date: false, date: "".clone(), time: "".clone(), utc: "".clone() }, warn)
+    }
+    let y = upper[0..4].clone()
+    let mo = upper[4..6].clone()
+    let d = upper[6..8].clone()
+    let h = upper[9..11].clone()
+    let mi = upper[11..13].clone()
+    let se = upper[13..15].clone()
+    let ds = build_date(y.clone(), mo.clone(), d.clone())
+    if !is_iso_date(ds.clone()) { return (IcalWhen { ok: false, is_date: false, date: "".clone(), time: "".clone(), utc: "".clone() }, warn) }
+    let yi: i64 = try { std.num.parse_i64(y)? } catch { _ => 0 }
+    let moi: i64 = try { std.num.parse_i64(mo)? } catch { _ => 0 }
+    let di: i64 = try { std.num.parse_i64(d)? } catch { _ => 0 }
+    let hi: i64 = try { std.num.parse_i64(h)? } catch { _ => 0 }
+    let mii: i64 = try { std.num.parse_i64(mi)? } catch { _ => 0 }
+    let sei: i64 = try { std.num.parse_i64(se)? } catch { _ => 0 }
+    if hi > 23 || mii > 59 || sei > 59 { return (IcalWhen { ok: false, is_date: false, date: "".clone(), time: "".clone(), utc: "".clone() }, warn) }
+    let zone = importer_tz.clone()
+    if zone.len() == 0 { zone = "UTC".clone() }
+    let mut_zone = zone
+    if has_z {
+        mut_zone = "UTC".clone()
+    } else if ical_param(prop.clone(), "TZID") is .Some(tzid) {
+        match ical_zone(tzid.clone()) {
+            .Some(z) => mut_zone = z,
+            .None => {
+                warn = "unknown time zone '${tzid}', read as UTC"
+                mut_zone = "UTC".clone()
+            },
+        }
+    }
+    let epoch = wall_to_epoch(mut_zone.clone(), yi, moi, di, hi, mii, sei)?
+    let local_wall = epoch_to_wall(importer_tz_ok(importer_tz), epoch)?
+    let utc_wall = epoch_to_wall("UTC", epoch)?
+    let ldate = if local_wall.len() >= 10 { local_wall[0..10].clone() } else { ds.clone() }
+    let ltime = if local_wall.len() >= 19 { local_wall[11..19].clone() } else { "00:00:00".clone() }
+    (IcalWhen { ok: true, is_date: false, date: ldate, time: ltime, utc: "${utc_wall}Z".clone() }, warn)
+}
+
+fn importer_tz_ok(tz: str) -> str needs { cf.Intl } {
+    if tz.len() > 0 && zone_valid(tz.clone()) { tz } else { "UTC".clone() }
+}
+
+pub fn ical_parse_duration(raw: str) -> Option<i64> {
+    let s = ical_upper(raw.trim().clone())
+    if s.len() < 2 || s.byte(0) != 80 { return .None }
+    let mut_weeks: i64 = 0
+    let mut_days: i64 = 0
+    let mut_hours: i64 = 0
+    let mut_mins: i64 = 0
+    let mut_secs: i64 = 0
+    let mut_any = false
+    let mut_i: u64 = 1
+    let mut_state: i64 = 0 // 0 date part, 1 after T
+    while mut_i < s.len() {
+        let c = s.byte(mut_i)
+        if c == 84 && mut_state == 0 { mut_state = 1; mut_i += 1; continue }
+        if c < 48 || c > 57 { return .None }
+        let start = mut_i
+        while mut_i < s.len() && s.byte(mut_i) >= 48 && s.byte(mut_i) <= 57 { mut_i += 1 }
+        if mut_i >= s.len() { return .None }
+        let num: i64 = try { std.num.parse_i64(s[start..mut_i].clone())? } catch { _ => 32767 }
+        let u = s.byte(mut_i)
+        mut_i += 1
+        if mut_state == 0 {
+            if u == 87 && mut_weeks == 0 && mut_days == 0 { mut_weeks = num; mut_any = true }
+            else if u == 68 && mut_days == 0 { mut_days = num; mut_any = true }
+            else { return .None }
+        } else {
+            if u == 72 && mut_hours == 0 && mut_mins == 0 && mut_secs == 0 { mut_hours = num; mut_any = true }
+            else if u == 77 && mut_mins == 0 && mut_secs == 0 { mut_mins = num; mut_any = true }
+            else if u == 83 && mut_secs == 0 { mut_secs = num; mut_any = true }
+            else { return .None }
+        }
+    }
+    if !mut_any { return .None }
+    let mut_total: i64 = (((mut_weeks * 7 + mut_days) * 24 + mut_hours) * 60) + mut_mins
+    if mut_secs != 0 { mut_total += 1 }
+    if mut_total <= 0 { return .None }
+    if mut_total > 32767 { mut_total = 32767 }
+    .Some(mut_total)
+}
+
+pub fn ical_parse_rrule(value: str) -> (i64, bool, str) {
+    // returns (days, has_days, problem)
+    let mut_freq = "".clone()
+    let mut_interval = "1".clone()
+    let mut_keys: Vec<str> = []
+    let mut_vals: Vec<(str, str)> = []
+    for part in value.trim().split(";") {
+        let eq: u64 = part.find("=") ?? part.len()
+        let key = part[0..eq].trim().clone()
+        if key.len() == 0 && eq >= part.len() { continue }
+        if key.len() == 0 { continue }
+        let val = if eq < part.len() { part[eq + 1..part.len()].trim().clone() } else { "".clone() }
+        let ku = ical_upper(key)
+        let vu = ical_upper(val)
+        if ku == "FREQ" { mut_freq = vu.clone() }
+        else if ku == "INTERVAL" { mut_interval = vu.clone() }
+        mut_keys.push(ku.clone())
+        mut_vals.push((ku, vu))
+    }
+    let unit: i64 = if mut_freq == "DAILY" { 1 } else if mut_freq == "WEEKLY" { 7 } else { 0 }
+    if unit == 0 {
+        let shown = if mut_freq.len() > 0 { ical_lower(mut_freq.clone()) } else { "on an unknown schedule".clone() }
+        return (0, false, "repeats ${shown}")
+    }
+    let iv: i64 = try { std.num.parse_i64(mut_interval.clone())? } catch { _ => -9223372036854775807 }
+    if iv == -9223372036854775807 { return (0, false, "has an unreadable INTERVAL") }
+    if iv < 1 || iv * unit > 32767 { return (0, false, "has an out-of-range INTERVAL") }
+    let by_keys: Vec<str> = []
+    for k in mut_keys.clone() { if k.starts_with("BY") { by_keys.push(k.clone()) } }
+    // sort
+    let sorted_by: Vec<str> = []
+    let remaining = by_keys.clone()
+    while remaining.len() > sorted_by.len() {
+        let mut_best = ""
+        let mut_best_set = false
+        for k in remaining.clone() {
+            let mut_used = false
+            for s in sorted_by.clone() { if s == k { mut_used = true } }
+            if mut_used { continue }
+            if !mut_best_set || k < mut_best { mut_best = k.clone(); mut_best_set = true }
+        }
+        sorted_by.push(mut_best)
+    }
+    let mut_weekly_one = unit == 7 && sorted_by.len() == 1 && sorted_by[0] == "BYDAY"
+    if mut_weekly_one {
+        let mut_byday = ""
+        for kv in mut_vals.clone() { if kv.0 == "BYDAY" { mut_byday = kv.1.clone() } }
+        if mut_byday.len() != 2 { mut_weekly_one = false }
+        else {
+            for i in 0..2 { let c = mut_byday.byte(i); if c < 65 || c > 90 { mut_weekly_one = false } }
+        }
+    }
+    if sorted_by.len() > 0 && !mut_weekly_one {
+        let parts: Vec<str> = []
+        for k in sorted_by.clone() {
+            let mut_v = ""
+            for kv in mut_vals.clone() { if kv.0 == k { mut_v = kv.1.clone() } }
+            parts.push("${k}=${mut_v}")
+        }
+        return (0, false, "repeats on specific days (${std.text.join(parts, ";")})")
+    }
+    let mut_problem = ""
+    for k in mut_keys.clone() {
+        if k == "COUNT" || k == "UNTIL" { mut_problem = "its end (COUNT/UNTIL) is dropped; it repeats until you stop it".clone() }
+    }
+    (iv * unit, true, mut_problem)
+}
+
+fn ical_first(probs: Vec<IcalProp>, name: str) -> Option<IcalProp> {
+    for p in probs { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+/// Parse one file into incoming items JSON and warnings. Returns JSON:
+/// {"ok":true,"items":[...],"warnings":[...]} or {"ok":false,"error":"not_ical"}.
+pub fn ical_parse(text: str, importer_tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    let zone = importer_tz_ok(importer_tz)
+    let .Some(todos) = ical_todos(text) else {
+        return json_obj([("ok", "false"), ("error", json_str("not_ical"))])
+    }
+    let warnings: Vec<str> = []
+    let items: Vec<str> = []
+    for probs in todos {
+        let first: Vec<(str, IcalProp)> = []
+        let categories: Vec<str> = []
+        for p in probs.clone() {
+            let mut_seen = false
+            for kv in first.clone() { if kv.0 == p.name { mut_seen = true } }
+            if !mut_seen { first.push((p.name.clone(), p.clone())) }
+            if p.name == "CATEGORIES" {
+                for item in ical_split_list(p.value.clone()) { categories.push(item.clone()) }
+            }
+        }
+        let summary_prop = ical_first(probs.clone(), "SUMMARY".clone())
+        let raw_title = match summary_prop {
+            .Some(sp) => ical_unescape(sp.value).trim(),
+            .None => "".clone(),
+        }
+        let label = if raw_title.len() > 0 { raw_title.clone() } else { "(untitled)".clone() }
+        let mut_title = raw_title.clone()
+        if raw_title.len() == 0 {
+            mut_title = "Untitled task".clone()
+            warnings.push("\"${label}\": it has no title, so it's called “Untitled task”.".clone())
+        } else if std.text.char_count(raw_title.clone()) > 500 {
+            mut_title = "${head_chars(raw_title.clone(), 499)}…"
+            warnings.push("\"${label}\": its title is cut to 500 characters.".clone())
+        }
+        let warn_label = label.clone()
+        let uid_prop = ical_first(probs.clone(), "UID".clone())
+        let mut_uid = ""
+        let has_uid = false
+        if uid_prop is .Some(up) {
+            let decoded = ical_unescape(up.value).trim()
+            if decoded.len() > 0 {
+                has_uid = true
+                mut_uid = head_chars(decoded, 255)
+            }
+        }
+        let is_override = ical_first(probs.clone(), "RECURRENCE-ID".clone()) is .Some(_)
+        let mut_notes = ""
+        if ical_first(probs.clone(), "DESCRIPTION".clone()) is .Some(dp) {
+            mut_notes = ical_unescape(dp.value).replace("\r\n", "\n")
+        }
+        // tags unique preserving order, drop empty
+        let tags: Vec<str> = []
+        for c in categories {
+            if c.len() == 0 { continue }
+            let mut_seen = false
+            for t in tags.clone() { if t == c { mut_seen = true } }
+            if !mut_seen { tags.push(c.clone()) }
+        }
+        let mut_due_date: Option<str> = .None
+        let mut_due_time: Option<str> = .None
+        if ical_first(probs.clone(), "DUE".clone()) is .Some(due_prop) {
+            let (when, wmsg) = ical_parse_when(due_prop, zone.clone())?
+            if wmsg.len() > 0 { warnings.push("\"${warn_label}\": ${wmsg}.".clone()) }
+            if !when.ok {
+                warnings.push("\"${warn_label}\": its due date can't be read, so it's left off.".clone())
+            } else if when.is_date {
+                mut_due_date = .Some(when.date)
+            } else {
+                mut_due_date = .Some(when.date)
+                mut_due_time = .Some(when.time)
+            }
+        }
+        let mut_status = ""
+        if ical_first(probs.clone(), "STATUS".clone()) is .Some(stp) {
+            mut_status = ical_upper(stp.value.trim().clone())
+        }
+        let has_completed = ical_first(probs.clone(), "COMPLETED".clone()) is .Some(_)
+        let done = has_completed || mut_status == "COMPLETED" || mut_status == "CANCELLED"
+        let mut_completed: Option<str> = .None
+        if ical_first(probs.clone(), "COMPLETED".clone()) is .Some(cp) {
+            let (when, wmsg) = ical_parse_when(cp, zone.clone())?
+            if wmsg.len() > 0 { warnings.push("\"${warn_label}\": ${wmsg}.".clone()) }
+            if when.ok { mut_completed = .Some(when.utc) }
+        }
+        let mut_created: Option<str> = .None
+        if ical_first(probs.clone(), "CREATED".clone()) is .Some(crp) {
+            let (when, wmsg) = ical_parse_when(crp, zone.clone())?
+            if wmsg.len() > 0 { warnings.push("\"${warn_label}\": ${wmsg}.".clone()) }
+            if when.ok && !when.is_date { mut_created = .Some(when.utc) }
+        }
+        let mut_rec_days: Option<i64> = .None
+        let mut_rec_from: Option<str> = .None
+        let mut_rec_known = true
+        if ical_first(probs.clone(), "RRULE".clone()) is .Some(rp) {
+            let (days, has, problem) = ical_parse_rrule(rp.value)
+            if !has {
+                warnings.push("\"${warn_label}\": it ${problem}, which vTodo can't repeat, so it comes in as a one-off task.".clone())
+                mut_rec_known = false
+            } else {
+                if problem.len() > 0 { warnings.push("\"${warn_label}\": ${problem}.".clone()) }
+                mut_rec_days = .Some(days)
+                let mut_rf = "due_date".clone()
+                if ical_first(probs.clone(), ICAL_RECUR_FROM.clone()) is .Some(rfp) {
+                    if ical_upper(rfp.value.trim().clone()) == "COMPLETION" { mut_rf = "completion".clone() }
+                }
+                mut_rec_from = .Some(mut_rf)
+            }
+        } else if done {
+            mut_rec_known = false
+        }
+        let mut_duration: Option<i64> = .None
+        if ical_first(probs.clone(), ICAL_DURATION.clone()) is .Some(durp) {
+            mut_duration = ical_parse_duration(durp.value)
+        }
+        let mut_arch = false
+        if ical_first(probs.clone(), ICAL_ARCHIVED.clone()) is .Some(ap) {
+            mut_arch = ical_upper(ap.value.trim().clone()) == "TRUE"
+        }
+        let uid_json = if has_uid { json_str(mut_uid.clone()) } else { "null".clone() }
+        let rec_days_json = match mut_rec_days { .Some(d) => json_num(d), .None => "null".clone() }
+        let rec_from_json = match mut_rec_from { .Some(r) => json_str(r), .None => "null".clone() }
+        let dur_json = match mut_duration { .Some(d) => json_num(d), .None => "null".clone() }
+        let completed_json = match mut_completed { .Some(c) => json_str(c), .None => "null".clone() }
+        let created_json = match mut_created { .Some(c) => json_str(c), .None => "null".clone() }
+        let tag_parts: Vec<str> = []
+        for t in tags { tag_parts.push(json_str(t)) }
+        items.push(json_obj([
+            ("uid", uid_json), ("title", json_str(mut_title)), ("notes", json_str(mut_notes)),
+            ("tags", json_list(tag_parts)),
+            ("due_date", match mut_due_date { .Some(d) => json_str(d), .None => "null".clone() }),
+            ("due_time", match mut_due_time { .Some(d) => json_str(d), .None => "null".clone() }),
+            ("duration_minutes", dur_json), ("recurrence_days", rec_days_json),
+            ("recurrence_from", rec_from_json), ("recurrence_known", json_bool(mut_rec_known)),
+            ("done", json_bool(done)), ("completed_at", completed_json),
+            ("is_archived", json_bool(mut_arch)), ("created_at", created_json),
+            ("is_override", json_bool(is_override)),
+        ]))
+    }
+    let wparts: Vec<str> = []
+    for w in warnings { wparts.push(json_str(w)) }
+    json_obj([("ok", "true"), ("items", json_list(items)), ("warnings", json_list(wparts))])
+}
+
+test "calendar texts: escapes, lists and quotes, next to letters of more than one byte" {
+    assert ical_unescape("é\\, b\\;\\é\\\\n\\nend\\N日\\") == "é, b;é\\n\nend\n日\\"
+    assert ical_unescape("") == ""
+    assert ical_split_list("a\\,é, b ,,日\\") == ["a,é", "b", "", "日\\"]
+    assert split_unquoted("DTSTART;X=\"a;é\";Y=日", 59) == ["DTSTART", "X=\"a;é\"", "Y=日"]
+    assert ical_unfold("a:1\r\n 2\r\n\t日\r\n\r\nb:3") == ["a:12日", "b:3"]
+}

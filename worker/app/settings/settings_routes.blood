@@ -1,0 +1,367 @@
+/// The addresses of Settings.
+namespace vtodo
+
+fn settings_login_redirect(req: cf.Request, origin: str, path: str) -> cf.Response needs { cf.Vars } {
+    let qs = cf.Request.query_string(req.clone())
+    let full = if qs.len() > 0 { "${path}?${qs}" } else { path.clone() }
+    page_redirect("/login/?next=${urlencode(full)}", origin)
+}
+
+fn has_method(allow: str, method: str) -> bool {
+    for p in allow.split(",") { if p.trim() == method { return true } }
+    false
+}
+
+/// CSRF, login and method guard for a Settings page. Returns an early answer, or the session's token.
+fn settings_guard(req: cf.Request, origin: str, path: str, method: str, allow_header: str, check_methods: str) -> (Option<cf.Response>, str) needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    let m = std.text.ascii_upper_str(method.clone())
+    let unsafe_m = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
+    if unsafe_m {
+        let (ok, nc, nr) = csrf_check(req.clone(), origin.clone())?
+        if !ok { return (.Some(csrf_forbidden(origin.clone(), nc, nr)?), "") }
+    }
+    let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    if token.len() == 0 {
+        return (.Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())), "")
+    }
+    if m == "OPTIONS" {
+        let r = html_page(200, "".clone(), origin.clone(), true)
+        r.headers.set("allow", allow_header.clone())
+        return (.Some(r), token.clone())
+    }
+    let method_ok = if m == "HEAD" { has_method(check_methods.clone(), "GET".clone()) } else { has_method(check_methods.clone(), m.clone()) }
+    if !method_ok {
+        let r = html_page(405, "".clone(), origin.clone(), true)
+        r.headers.set("allow", allow_header)
+        return (.Some(r), token)
+    }
+    (.None, token)
+}
+
+fn today_from_ms(tz: str, now_ms: i64) -> str needs { cf.Intl } fails { cf.BindingError } {
+    let mut_tz = tz.clone()
+    if mut_tz.len() == 0 { mut_tz = "UTC".clone() }
+    try { today_in(mut_tz, now_ms)? } catch { _ => "1970-01-01".clone() }
+}
+
+fn settings_page_args(token: str, page: str, now_iso: str, workspace_header: str, admin_emails: str) -> str {
+    json_obj([
+        ("token", json_str(token)), ("page", json_str(page)), ("now_iso", json_str(now_iso)),
+        ("workspace_header", json_str(workspace_header)), ("admin_emails", json_str(admin_emails)),
+        ("query", json_str("")),
+    ])
+}
+
+/// A page of Settings in the frame. `tab` is the section that is open.
+fn settings_html(ctx: PageCtx, template: str, tab: str, shell: std.json.Value, user: std.json.Value, answer: std.json.Value, now_iso: str, move more: Vec<(str, Shown)>) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    let tz = str_of(user, "timezone")
+    let data = settings_data(answer, ctx.csrf, SettingsMoment { now_iso: now_iso.clone(), today: today_from_ms(tz, ctx.now_ms)?, tz: tz })
+    data.push(("active_tab", .Text(tab.clone())))
+    data.push(("can_admin", .Bool(bool_of(shell, "can_admin_workspace"))))
+    data.push(("timezones", shown_texts(timezone_choices())))
+    for x in move more { data.push(move x) }
+    draw_page(ctx, template, shell, user, move data)?
+}
+
+fn serve_settings_page(ctx: PageCtx, now_iso: str, page: str, template: str, tab: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
+    let args = settings_page_args(ctx.session_token, page, now_iso, ctx.workspace_header, admin_emails)
+    let out = Data.call("settings_page", args)?
+    let .Some(v) = parse_json(out.clone()) else { return html_page(500, error_page(), ctx.origin, false) }
+    if !(value_bool(json_at(v.clone(), "auth")) ?? false) {
+        return settings_login_redirect(ctx.req, ctx.origin, ctx.path)
+    }
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        let status = i64_arg(v.clone(), "status", 500)
+        if status == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
+        return html_page(500, error_page(), ctx.origin, false)
+    }
+    let shell = json_at(v.clone(), "shell")
+    let user = json_at(v.clone(), "user")
+    let settings = json_at(v, "settings")
+    let data = json_at(settings.clone(), "data")
+    let html = settings_html(ctx, template, tab, shell, user, data, now_iso, [])?
+    let res = html_page(200, html, ctx.origin, true)
+    attach_csrf(mut res, ctx.origin, ctx.csrf, ctx.now_ms)
+    if value_bool(json_at(parse_json(out.clone()) ?? std.json.Value.Null, "session_changed")) ?? false {
+        res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
+    }
+    res
+}
+
+fn id_between(path: str, prefix: str, suffix: str) -> Option<i64> {
+    if !path.starts_with(prefix.clone()) || !path.ends_with(suffix.clone()) { return .None }
+    if path.len() <= prefix.len() + suffix.len() { return .None }
+    let mid = path[prefix.len()..path.len() - suffix.len()].clone()
+    if mid.len() == 0 || mid.len() > 18 { return .None }
+    for i in 0..mid.len() {
+        let c = mid.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let n: i64 = try { std.num.parse_i64(mid)? } catch { _ => return .None }
+    .Some(n)
+}
+
+fn is_signed_in(v: std.json.Value) -> bool { value_bool(json_at(v, "auth")) ?? false }
+fn is_ok_answer(v: std.json.Value) -> bool { value_bool(json_at(v, "ok")) ?? false }
+
+pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, now_iso: str, now_epoch: i64, now_ms: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let method = std.text.ascii_upper_str(method_in.clone())
+
+    // ---- pages -----------------------------------------------------------------------------
+    if path == "/settings/" || path == "/settings/board/" || path == "/settings/api/" || path == "/settings/calendar/" {
+        let (early, token) = settings_guard(req.clone(), origin.clone(), path.clone(), method.clone(), "GET, POST, HEAD, OPTIONS".clone(), if path == "/settings/" { "GET,POST".clone() } else { "GET".clone() })?;
+        if early is .Some(er) { return .Some(er) }
+        if path == "/settings/" && method == "POST" {
+            let body = form_text(req.clone())
+            let display = cf.form_param(body.clone(), "display_name") ?? ""
+            let tzname = cf.form_param(body, "timezone") ?? ""
+            let args = json_obj([
+                ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+                ("display_name", json_str(display)), ("timezone", json_str(tzname)),
+            ])
+            let out = Data.call("profile_update", args)?
+            let .Some(v) = parse_json(out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+            if !is_signed_in(v.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+            let res = page_redirect("/settings/".clone(), origin.clone())
+            res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
+            return .Some(res)
+        }
+        let (page, template, tab) = match path {
+            "/settings/board/" => ("settings_board", "settings/board.html", "board"),
+            "/settings/api/" => ("settings_api", "settings/api.html", "api"),
+            "/settings/calendar/" => ("settings_calendar", "settings/calendar.html", "calendar"),
+            _ => ("settings_general", "settings/general.html", "general"),
+        }
+        return .Some(serve_settings_page(page_ctx(req, origin, path, method)?, now_iso, page, template, tab)?)
+    }
+
+    if path == "/settings/import/" {
+        let (early, token) = settings_guard(req.clone(), origin.clone(), path.clone(), method.clone(), "GET, POST, HEAD, OPTIONS".clone(), "GET,POST".clone())?;
+        if early is .Some(er) { return .Some(er) }
+        if method == "GET" || method == "HEAD" {
+            return .Some(page_redirect("/settings/board/".clone(), origin.clone()))
+        }
+        // Ensure write access first, like the Django view (viewer gets 403 before parsing).
+        let chk_args = json_obj([("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone()))])
+        let chk_out = Data.call("settings_session_check", chk_args)?
+        let .Some(ck) = parse_json(chk_out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        if !is_signed_in(ck.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+        if value_bool(json_at(ck.clone(), "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin.clone(), true)) }
+        let tz = str_arg(ck, "tz", "UTC")
+        let ct_raw = req.header("content-type") ?? ""
+        let ct = std.text.ascii_lower_str(ct_raw.clone())
+        let body = req.text()
+        let confirm = (cf.form_param(body.clone(), "confirm") ?? "") == "1"
+        let mut_text = ""
+        let mut_filename = ""
+        let mut_err = ""
+        if confirm {
+            mut_text = cf.form_param(body.clone(), "ics") ?? ""
+            mut_filename = cf.form_param(body, "filename") ?? ""
+        } else {
+            let boundary = content_type_param(ct_raw.clone(), "boundary".clone())
+            let mut_utf8_ok = true
+            try { let _ = std.text.from_utf8(req.body.clone())? } catch { _ => mut_utf8_ok = false }
+            if !mut_utf8_ok {
+                mut_err = "That file isn't UTF-8 text, so it can't be an .ics file.".clone()
+            } else if boundary.len() == 0 {
+                mut_err = "Choose an .ics file to import.".clone()
+            } else {
+                let parts = text_form_parts(body.clone(), boundary)
+                let fopt = form_file(parts, "file".clone())
+                if fopt is .Some(fp) {
+                    let fsize = std.bytes.of_str(fp.text.clone()).len().to_i64()
+                    mut_filename = fp.filename.clone()
+                    if fsize > 2097152 {
+                        mut_err = "That file is too big. The limit is 2 MB.".clone()
+                    } else {
+                        let ft = if fp.text.starts_with("\u{feff}") { fp.text[3..fp.text.len()].clone() } else { fp.text.clone() }
+                        mut_text = ft
+                    }
+                } else {
+                    mut_err = "Choose an .ics file to import.".clone()
+                }
+            }
+        }
+        let mut_fail = mut_err.len() > 0
+        if !mut_fail {
+            let parsed = try { ical_parse(mut_text.clone(), tz.clone())? } catch { _ => "{\"ok\":false}".clone() }
+            let pv = parse_json(parsed.clone()) ?? std.json.Value.Null
+            if pv is .Null { mut_fail = true; mut_err = "That isn't an iCalendar (.ics) file.".clone() }
+            if !mut_fail {
+                let pok = value_bool(json_at(pv.clone(), "ok")) ?? false
+                if !pok {
+                    mut_fail = true
+                    mut_err = "That isn't an iCalendar (.ics) file.".clone()
+                } else if !confirm {
+                    let items_json = json_encode_value(json_at(pv.clone(), "items"), false)
+                    let warnings_json = json_encode_value(json_at(pv.clone(), "warnings"), false)
+                    let iargs = json_obj([
+                        ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+                        ("dry_run", json_bool(true)), ("items_json", json_str(items_json)),
+                        ("warnings_json", json_str(warnings_json)), ("filename", json_str(mut_filename.clone())),
+                    ])
+                    let iout = Data.call("web_import", iargs)?
+                    let .Some(iv) = parse_json(iout.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+                    if !is_signed_in(iv.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+                    if value_bool(json_at(iv.clone(), "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin.clone(), true)) }
+                    if !(is_ok_answer(iv.clone())) {
+                        mut_fail = true
+                        mut_err = "That isn't an iCalendar (.ics) file.".clone()
+                    } else {
+                        let result_raw = str_arg(iv, "result", "{}")
+                        let rv = parse_json(result_raw.clone()) ?? std.json.Value.Null
+                        let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
+                        let page_args = settings_page_args(token.clone(), "settings_import".clone(), now_iso.clone(), req.header("x-workspace-id") ?? "", admin_emails)
+                        let page_out = Data.call("settings_page", page_args)?
+                        let .Some(pv2) = parse_json(page_out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+                        if !is_signed_in(pv2.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+                        let shell = json_at(pv2.clone(), "shell")
+                        let user = json_at(pv2.clone(), "user")
+                        let ctx = page_ctx(req, origin, path, method)?
+                        let html = settings_html(ctx, "settings/import_preview.html", "board", shell, user, .Null, now_iso, [("preview", shown_import(rv, mut_filename, mut_text))])?
+                        let res = html_page(200, html, origin.clone(), true)
+                        attach_csrf(mut res, origin, ctx.csrf, now_ms)
+                        if value_bool(json_at(pv2.clone(), "session_changed")) ?? false {
+                            res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
+                        }
+                        return .Some(res)
+                    }
+                } else {
+                    // confirm: apply the import
+                    let items_json = json_encode_value(json_at(pv.clone(), "items"), false)
+                    let warnings_json = json_encode_value(json_at(pv.clone(), "warnings"), false)
+                    let iargs = json_obj([
+                        ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+                        ("dry_run", json_bool(false)), ("items_json", json_str(items_json)),
+                        ("warnings_json", json_str(warnings_json)), ("filename", json_str(mut_filename.clone())),
+                    ])
+                    let iout = Data.call("web_import", iargs)?
+                    let .Some(iv) = parse_json(iout.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+                    if !is_signed_in(iv.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+                    if value_bool(json_at(iv.clone(), "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin.clone(), true)) }
+                    if !(is_ok_answer(iv.clone())) {
+                        mut_fail = true
+                        mut_err = "That isn't an iCalendar (.ics) file.".clone()
+                    } else {
+                        let res = page_redirect("/settings/board/".clone(), origin.clone())
+                        if value_bool(json_at(iv, "session_changed")) ?? false {
+                            res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
+                        }
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+        if mut_fail {
+            let msgs = json_obj([("message", json_str(mut_err.clone())), ("level", json_num(40)), ("tags", json_str("error"))])
+            let fargs = json_obj([
+                ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+                ("messages_json", json_str(json_list([msgs]))),
+            ])
+            let fout = Data.call("flash_message", fargs)?
+            let .Some(fv) = parse_json(fout.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+            if !is_signed_in(fv) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+            let res = page_redirect("/settings/board/".clone(), origin.clone())
+            res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
+            return .Some(res)
+        }
+        return .Some(page_redirect("/settings/board/".clone(), origin.clone()))
+    }
+
+    if path == "/settings/export.ics" {
+        let (early, token) = settings_guard(req.clone(), origin.clone(), path.clone(), method.clone(), "GET, HEAD, OPTIONS".clone(), "GET".clone())?;
+        if early is .Some(er) { return .Some(er) }
+        let args = json_obj([("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone()))])
+        let out = Data.call("web_export", args)?
+        let .Some(v) = parse_json(out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        if !is_signed_in(v.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
+        if !(is_ok_answer(v.clone())) { return .Some(html_page(404, not_found_page(), origin.clone(), true)) }
+        let rv = json_at(v.clone(), "result")
+        let ws_name = str_of(rv.clone(), "workspace_name")
+        let zone = str_arg(v, "timezone", "UTC")
+        let mut_tz = zone.clone()
+        if mut_tz.len() == 0 { mut_tz = "UTC".clone() }
+        let today = today_from_ms(mut_tz.clone(), now_ms)?
+        let mut_tasks: Vec<std.json.Value> = []
+        let tv = json_at(rv, "tasks")
+        if tv is .List { items: xs } { for i in 0..xs.len() { mut_tasks.push(xs[i].clone()) } }
+        let body = ical_render(mut_tasks, mut_tz, today.clone())
+        let mut_slug = slugify(ws_name)
+        if mut_slug.len() == 0 { mut_slug = "tasks".clone() }
+        let res = text_page(200, body, "text/calendar; charset=utf-8", origin.clone(), true, true, "")
+        res.headers.set("content-disposition", "attachment; filename=\"vtodo-${mut_slug}-${today}.ics\"")
+        return .Some(res)
+    }
+
+    let .Some(change) = settings_change(path) else { return .None }
+    let (allow, wanted) = if change.reads { ("GET, HEAD, OPTIONS", "GET") } else { ("POST, OPTIONS", "POST") }
+    let (early, token) = settings_guard(req, origin, path, method, allow, wanted)?
+    if early is .Some(answer) { return .Some(answer) }
+    let (csrf, _) = csrf_state(req, origin)?
+    let form = if change.reads { "" } else { form_text(req) }
+    let args: Vec<(str, str)> = [("token", json_str(token)), ("now_iso", json_str(now_iso)), ("pk", json_num(change.id))]
+    for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form, name) ?? ""))) }
+    if change.template == "settings/_field_list.html" {
+        args.push(("ask_reason", json_bool((cf.form_param(form, "ask_reason") ?? "") == "1")))
+        for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form, name)))) }
+    }
+    let .Some(v) = parse_json(Data.call(change.operation, json_obj(args))?) else { return .Some(html_page(500, error_page(), origin, false)) }
+    if !is_signed_in(v) { return .Some(settings_login_redirect(req, origin, path)) }
+    if value_bool(json_at(v, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
+    if value_bool(json_at(v, "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin, true)) }
+    if value_bool(json_at(v, "invalid")) ?? false { return .Some(html_page(422, "", origin, true)) }
+    let tz = str_arg(v, "tz", "UTC")
+    let data = settings_data(v, csrf, SettingsMoment { now_iso: now_iso.clone(), today: today_from_ms(tz, now_ms)?, tz: tz })
+    // Only someone who may change them gets here.
+    data.push(("can_admin", .Bool(true)))
+    let html = draw(change.template, move data)?
+    let res = html_page(200, html, origin, true)
+    if html.contains("csrfmiddlewaretoken") { attach_csrf(mut res, origin, csrf, now_ms) }
+    .Some(res)
+}
+
+/// A button or form in Settings: what it calls in the object, and the list it draws again.
+struct SettingsChange {
+    pub operation: str = ""
+    pub template: str = ""
+    pub id: i64 = 0
+    /// The inputs of its form that go along.
+    pub inputs: Vec<str> = []
+    pub reads: bool = false
+}
+
+fn settings_change(path: str) -> Option<SettingsChange> {
+    let token = "settings/_api_token.html"
+    let fields = "settings/_field_list.html"
+    let agents = "settings/_agents.html"
+    match path {
+        "/settings/api-token/" => return .Some(SettingsChange { operation: "api_token_get", template: token, reads: true }),
+        "/settings/api-token/regenerate/" => return .Some(SettingsChange { operation: "api_token_regen", template: token }),
+        "/settings/fields/" => return .Some(SettingsChange { operation: "settings_field_create", template: fields, inputs: ["name", "kind", "options"] }),
+        "/settings/fields/preset/" => return .Some(SettingsChange { operation: "settings_field_preset", template: fields, inputs: ["preset"] }),
+        "/settings/agents/create/" => return .Some(SettingsChange { operation: "settings_agent_create", template: agents, inputs: ["name"] }),
+        _ => {},
+    }
+    if id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsChange { operation: "settings_status_color", template: "settings/_status_list.html", id: id, inputs: ["color"] }) }
+    if id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "saved_view_delete", template: "settings/_saved_views_list.html", id: id }) }
+    if id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_move", template: fields, id: id, inputs: ["direction"] }) }
+    if id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_delete", template: fields, id: id }) }
+    if id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_update", template: fields, id: id, inputs: ["name", "options"] }) }
+    if id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_device_revoke", template: "settings/_device_tokens.html", id: id }) }
+    if id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_oauth_revoke", template: "settings/_oauth_apps.html", id: id }) }
+    if id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_rename", template: agents, id: id, inputs: ["name"] }) }
+    if id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_token", template: agents, id: id }) }
+    if id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_delete", template: agents, id: id }) }
+    .None
+}
+
+fn has_form_field(body: str, key: str) -> bool {
+    for pair in body.split("&") {
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k = cf.url_decode(pair[0..eq].clone(), true)
+        if k == key { return true }
+    }
+    false
+}

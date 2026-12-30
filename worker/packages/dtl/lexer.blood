@@ -1,0 +1,124 @@
+/// Splits a template into text, `{{ }}` and `{% %}`, the way Django's lexer does: a tag has to
+/// open and close on one line, and `{# #}` comments disappear.
+namespace dtl
+
+/// Why a template can't be compiled or rendered, and where.
+pub struct Error {
+    kind: ErrorKind
+    message: str
+    template: str = ""
+    line: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Syntax
+    /// A template that isn't loaded. `message` is its name.
+    MissingTemplate
+    Render
+}
+
+pub fn syntax(message: str, line: u64) -> Error {
+    Error { kind: .Syntax, message: message.clone(), line }
+}
+
+pub fn Error.show(e: Error) -> str {
+    let what: str = if e.kind == ErrorKind.MissingTemplate { "template ${e.message} doesn't exist" } else { e.message.clone() }
+    if e.line == 0 { return "${e.template}: $what" }
+    "${e.template} line ${e.line}: $what"
+}
+
+@derive(Copy, Eq)
+pub enum TokenKind { Text, Var, Block }
+
+pub struct Token {
+    kind: TokenKind
+    text: str
+    line: u64
+}
+
+/// The end of a `{x ... x}` tag that opens at `at`, or none when it isn't closed on its line.
+priv fn tag_end(s: str, at: u64, close: u8) -> Option<u64> {
+    let i = at + 2
+    while i + 1 < s.len() {
+        let c = s.byte(i)
+        if c == '\n' { return .None }
+        if c == close && s.byte(i + 1) == '}' { return .Some(i + 2) }
+        i += 1
+    }
+    .None
+}
+
+pub fn lex(s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let line: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    let verbatim: str = ""
+    while i < s.len() {
+        let c = s.byte(i)
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let close: u8 = if next == '{' { '}' } else { next }
+        let end: Option<u64> = if c == '{' && (next == '{' || next == '%' || next == '#') { tag_end(s, i, close) } else { .None }
+        let .Some(stop) = end else {
+            i += 1
+            continue
+        }
+        let inner: str = sub(s, i + 2, stop - 2).trim()
+        if verbatim.len() > 0 {
+            if next == '%' && inner == verbatim { verbatim = "" } else {
+                i = stop
+                continue
+            }
+        } else {
+            if next == '%' && (inner == "verbatim" || inner.starts_with("verbatim ")) { verbatim = "end$inner" }
+        }
+        if i > start {
+            let text: str = sub(s, start, i)
+            let lines = text.count("\n")
+            out.push(Token { kind: .Text, text, line })
+            line += lines
+        }
+        if next == '{' { out.push(Token { kind: .Var, text: inner, line }) }
+        else if next == '%' { out.push(Token { kind: .Block, text: inner, line }) }
+        i = stop
+        start = stop
+    }
+    if s.len() > start { out.push(Token { kind: .Text, text: sub(s, start, s.len()), line }) }
+    out
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+
+/// The end of a quoted string that opens at `at`, or none when it never closes.
+pub fn quote_end(s: str, at: u64) -> Option<u64> {
+    let quote = s.byte(at)
+    let i = at + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2 } else {
+            if c == quote { return .Some(i + 1) }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Splits a tag's text at spaces that aren't inside quotes.
+pub fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if is_space(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < s.len() && !is_space(s.byte(i)) {
+            let c = s.byte(i)
+            i = if c == '"' || c == '\'' { quote_end(s, i) ?? i + 1 } else { i + 1 }
+        }
+        out.push(sub(s, start, i))
+    }
+    out
+}

@@ -9,7 +9,7 @@ import java.io.File
 class BrandTest {
     @Test
     fun colorsMatchTheWebsiteCss() {
-        val css = repoFile("static/vendor/vsuite-theme/tokens.css").readText()
+        val css = repoFile("worker/static/vendor/vsuite-theme/tokens.css").readText()
         val light = colors(css, ":root")
         val dark = colors(css, ":root[data-theme=\"dark\"]")
         assertEquals(light.getValue("--paper"), Brand.BG)
@@ -32,7 +32,7 @@ class BrandTest {
 
     @Test
     fun launcherIconIsTheWebsiteLogo() {
-        val logo = repoFile("static/logo.png").readBytes()
+        val logo = repoFile("worker/static/logo.png").readBytes()
         val generated = moduleFile("build/generated/brand/res/drawable-nodpi/ic_brand_logo.png").readBytes()
         assertArrayEquals(logo, generated)
     }

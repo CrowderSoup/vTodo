@@ -1,0 +1,142 @@
+/// What a task's templates (templates/task/) show: its panel, the forms, and its comments, files and history.
+/// `doc` is what the object answered with (task_data.blood).
+namespace vtodo
+
+/// A task that is shown on its own, with the workspace it is in.
+fn task_view(doc: std.json.Value) -> TaskView {
+    let tasks: Vec<ViewTask> = [view_task(json_at(doc, "task"))]
+    TaskView {
+        fields: view_fields(doc), statuses: view_statuses(doc), users: view_users(doc), projects: view_projects(doc), tasks: tasks,
+        today: str_of(doc, "today"), done_slug: str_of(doc, "done_slug"), active_slug: str_of(doc, "active_slug"),
+        can_write: bool_of(doc, "can_write_workspace"), project_scope: str_of(doc, "project_scope"),
+        board_id: int_of(doc, "board_id"),
+    }
+}
+
+/// One card, outside a lane.
+pub fn task_card(ctx: PageCtx, doc: std.json.Value) -> str needs { cf.Vars } fails { cf.BindingError } {
+    let v = task_view(doc)
+    if v.tasks.len() == 0 { return "" }
+    let data = view_data(ctx, v)
+    data.push(("task", shown_task(v, v.tasks[0])))
+    draw("board/_card.html", move data)?
+}
+
+fn shown_comments(doc: std.json.Value) -> Shown needs { cf.Intl } {
+    let tz = str_of(doc, "tz")
+    let today = str_of(doc, "today")
+    let out: Vec<Shown> = []
+    for c in list_of(doc, "comments") {
+        out.push(shown_with(c, [("body_html", .Html(md_render(str_of(c, "body")))), ("when", .Text(moment_text(str_of(c, "created_at"), tz, today)))]))
+    }
+    .List(move out)
+}
+
+fn shown_activity(doc: std.json.Value) -> Shown needs { cf.Intl } {
+    let tz = str_of(doc, "tz")
+    let today = str_of(doc, "today")
+    let out: Vec<Shown> = []
+    for entry in list_of(doc, "activity") { out.push(shown_with(entry, [("when", .Text(moment_text(str_of(entry, "created_at"), tz, today)))])) }
+    .List(move out)
+}
+
+/// The task with its dates in words.
+fn shown_panel_task(doc: std.json.Value) -> Shown needs { cf.Intl } {
+    let task = json_at(doc, "task")
+    let tz = str_of(doc, "tz")
+    let v = task_view(doc)
+    let one = v.tasks[0]
+    let due = one.due_date
+    shown_with(task, [
+        ("completed", .Bool(str_of(task, "completed_at").len() > 0)), ("tags", shown_texts(one.tags)), ("fields", shown_fields(v, one)),
+        ("due_date", .Date(if due.len() >= 10 { due[0..10].clone() } else { "" })), ("due_short", .Text(if due.len() > 0 { short_date(due, v.today) } else { "" })),
+        ("due_time", .Text(if one.due_time.len() > 0 { time_label(one.due_time) } else { "" })),
+        ("claimed_until", .Text(moment_text(str_of(task, "claim_expires_at"), tz, v.today))),
+        ("completed_on", .Text(recent_day_text(str_of(task, "completed_at"), tz, v.today))), ("updated_on", .Text(recent_day_text(str_of(task, "updated_at"), tz, v.today))),
+    ])
+}
+
+/// `template` (one of templates/task/) for an existing task. `more` has what only this answer shows, such as an error.
+fn draw_task(ctx: PageCtx, template: str, doc: std.json.Value, move more: Vec<(str, Shown)> = []) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    let data: Vec<(str, Shown)> = [
+        ("csrf_token", .Text(ctx.csrf.clone())), ("task", shown_panel_task(doc)), ("today", .Date(str_of(doc, "today"))),
+        ("can_write", .Bool(bool_of(doc, "can_write_workspace"))), ("can_admin", .Bool(bool_of(doc, "can_admin_workspace"))), ("viewer_id", .Int(int_of(doc, "viewer_id"))),
+        ("notes_html", .Html(md_render(str_of(json_at(doc, "task"), "notes")))), ("attachment_accept", .Text(attachment_accept())),
+        ("comments", shown_comments(doc)), ("activity", shown_activity(doc)), ("was", .Text(opened_with(doc))),
+    ]
+    for key in ["statuses", "done_slug", "active_slug", "project_nav", "deps", "attachments", "attachments_enabled", "known_tags", "assignee_options", "field_inputs"] {
+        data.push((key.clone(), shown_json(json_at(doc, key))))
+    }
+    for x in move more { data.push(move x) }
+    draw(template, move data)?
+}
+
+/// The values a task's form is opened with, for only_changed (action_params.blood): the same texts as its inputs have.
+/// `doc` has the task, and the fields' inputs when the form shows them. After an error, `saved` has what is stored.
+fn opened_with(doc: std.json.Value) -> str {
+    let saved = json_at(doc, "saved")
+    let from = if saved is .Null { doc } else { saved }
+    let task = json_at(from, "task")
+    let one = task_view(from).tasks[0]
+    let days = int_of(task, "recurrence_days")
+    let assignee = int_of(task, "assignee_id")
+    let repeat = str_of(task, "recurrence_from")
+    let was: Vec<(str, str)> = [
+        ("title", json_str(str_of(task, "title"))), ("notes", json_str(str_of(task, "notes"))), ("tags", json_str(std.text.join(one.tags, ", "))),
+        ("due_date", json_str(if one.due_date.len() >= 10 { one.due_date[0..10].clone() } else { "" })),
+        ("recurrence_days", json_str(if days > 0 { "$days" } else { "" })), ("recurrence_from", json_str(if repeat.len() == 0 { "completion" } else { repeat })),
+        ("assignee", json_str(if assignee > 0 { "$assignee" } else { "" })),
+    ]
+    for input in list_of(from, "field_inputs") {
+        let kind = str_of(input, "kind")
+        let current = str_of(input, "current")
+        // Someone who left, or an option that is gone, isn't in the list, so the browser shows the empty choice.
+        let listed = kind != "select" && kind != "person"
+        for choice in list_of(input, "choices") {
+            if choice is .List { items } && items.len() > 0 && (value_str(items[0]) ?? "") == current { listed = true }
+        }
+        was.push((str_of(input, "input_name"), json_str(if listed { current } else { "" })))
+    }
+    json_obj(was)
+}
+
+pub fn task_panel(ctx: PageCtx, doc: std.json.Value, move more: Vec<(str, Shown)> = []) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    draw_task(ctx, "task/panel.html", doc, move more)?
+}
+
+/// The form in the panel.
+pub fn task_form(ctx: PageCtx, doc: std.json.Value, form_error: str = "") -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    draw_task(ctx, "task/panel_edit.html", doc, [("form_error", .Text(form_error.clone()))])?
+}
+
+/// The form in the place of a card.
+pub fn card_form(ctx: PageCtx, doc: std.json.Value) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    draw_task(ctx, "task/card_edit.html", doc, [("tags_field_id", .Text("task-tags-${int_of(json_at(doc, "task"), "id")}"))])?
+}
+
+/// The comments after one was added or deleted, or a file of one was deleted.
+pub fn comments_answer(ctx: PageCtx, doc: std.json.Value, comment_error: str = "") -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    draw_task(ctx, "task/comments_response.html", doc, [("comment_error", .Text(comment_error.clone()))])?
+}
+
+/// The task's own files after one was added or deleted.
+pub fn files_answer(ctx: PageCtx, doc: std.json.Value, attachment_error: str) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    draw_task(ctx, "task/attachments_response.html", doc, [("attachment_error", .Text(attachment_error.clone()))])?
+}
+
+/// The form for a new task. `doc` is obj_create_ctx.
+pub fn new_task_form(ctx: PageCtx, doc: std.json.Value) -> str needs { cf.Vars } fails { cf.BindingError } {
+    let data = shown_pairs(doc)
+    data.push(("csrf_token", .Text(ctx.csrf.clone())))
+    draw("task/panel_create.html", move data)?
+}
+
+/// What stands in the panel after the task moved to a workspace that isn't the one on the page. `act` is the answer.
+pub fn task_moved(act: std.json.Value) -> str needs { cf.Vars } fails { cf.BindingError } {
+    let project = int_of(act, "project_id")
+    draw("task/panel_moved.html", [
+        ("task", shown_json(json_at(act, "task"))),
+        ("target", .Dict([("id", .Int(int_of(act, "target_id"))), ("name", .Text(str_of(act, "target_name")))])),
+        ("project", if project > 0 { .Dict([("id", .Int(project)), ("name", .Text(str_of(act, "project_name")))]) } else { .None }),
+    ])?
+}

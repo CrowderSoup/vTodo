@@ -1,0 +1,733 @@
+/// Text helpers behind the filters. Python counts characters, so these do too.
+namespace dtl
+
+/// A character's number, without the type that says it is a valid one.
+pub fn code(c: std.text.Char) -> u32 { c }
+
+pub fn chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() { out.push(code(c)) }
+    out
+}
+
+/// How many characters a text has.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    // Every byte but those that continue a character.
+    let bytes: [u8] = s
+    for b in bytes { if b < 128 || b >= 192 { n += 1 } }
+    n
+}
+
+pub fn from_chars(c: Vec<u32>, from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to { out.push_scalar(c[i]) }
+    out
+}
+
+pub fn escape(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 16)
+    push_escaped(mut out, s)
+    out
+}
+
+/// Adds text to a page, escaped.
+pub fn push_escaped(mut out: str, s: str) {
+    let b: [u8] = s
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        // All five are below this, and most of what is written isn't.
+        if c > '>' || (c != '&' && c != '<' && c != '>' && c != '"' && c != '\'') { continue }
+        out.push(s[start..i])
+        out.push(match c { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", _ => "&#x27;" })
+        start = i + 1
+    }
+    out.push(s[start..s.len()])
+}
+
+pub fn unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+priv fn hex(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+/// Python's `urllib.parse.quote`: percent-encodes all but letters, digits, `_.-~` and `keep`.
+pub fn quote(s: str, keep: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == '~'
+        if plain || (c < 128 && has_byte(keep, c)) { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(hex(c >> 4))
+            out.push_byte(hex(c & 15))
+        }
+    }
+    out
+}
+
+priv fn has_byte(s: str, b: u8) -> bool {
+    for i in 0..s.len() { if s.byte(i) == b { return true } }
+    false
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+pub fn unquote_url(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && hex_value(s.byte(i + 1)) < 16 && hex_value(s.byte(i + 2)) < 16 {
+            out.push(hex_value(s.byte(i + 1)) * 16 + hex_value(s.byte(i + 2)))
+            i += 3
+        } else {
+            out.push(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn normalize_newlines(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+pub fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while next_word(s, at) is .Some(w) {
+        out.push(sub(s, w.0, w.1))
+        at = w.1
+    }
+    out
+}
+
+/// How many words a text has.
+pub fn word_count(s: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let size: u64 = if b > 32 && b < 128 { 0 } else { space_at(s, i) }
+        if size > 0 {
+            inside = false
+            i += size
+            continue
+        }
+        if !inside { n += 1 }
+        inside = true
+        i += if b < 128 { 1 } else { std.text.scalar_len(b) }
+    }
+    n
+}
+
+/// Where the first word at or after `from` starts and ends.
+priv fn next_word(s: str, from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < s.len() {
+        let size = space_at(s, i)
+        if size == 0 { break }
+        i += size
+    }
+    if i >= s.len() { return .None }
+    let start = i
+    while i < s.len() && space_at(s, i) == 0 { i += if s.byte(i) < 128 { 1 } else { std.text.scalar_len(s.byte(i)) } }
+    .Some((start, i))
+}
+
+/// How many bytes the whitespace character at `i` has, or 0 when it isn't one.
+@inline priv fn space_at(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if b > 32 && b < 128 { return 0 }
+    if b < 128 { return if std.text.is_whitespace(std.text.Char(b.to_u32())) { 1 } else { 0 } }
+    if std.text.is_whitespace(std.text.Char(std.text.scalar_at(s, i))) { std.text.scalar_len(b) } else { 0 }
+}
+
+priv fn combining(c: u32) -> bool { (c >= 0x300 && c <= 0x36f) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x20d0 && c <= 0x20ff) || c == 0xfe20 }
+
+pub fn truncate_chars(s: str, limit: i64) -> str { truncate_with(s, limit, "…") }
+
+/// At most `limit` characters, the last of which are `mark` when some were cut.
+pub fn truncate_with(s: str, limit: i64, mark: str) -> str {
+    if limit <= 0 { return "" }
+    let most = limit.to_u64()
+    // A character has at least one byte.
+    if s.len() <= most { return s.clone() }
+    let mark_len = char_count(mark)
+    let seen: u64 = 0
+    let end: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let size: u64 = 1
+        if s.byte(i) >= 128 {
+            size = std.text.scalar_len(s.byte(i))
+            if combining(std.text.scalar_at(s, i)) {
+                i += size
+                continue
+            }
+        }
+        seen += 1
+        if end.is_none() && seen + mark_len > most { end = .Some(i) }
+        if seen > most {
+            let short = sub(s, 0, end ?? 0)
+            if !short.ends_with(mark) { short.push(mark) }
+            return short
+        }
+        i += size
+    }
+    s.clone()
+}
+
+pub fn truncate_words(s: str, limit: i64) -> str {
+    if limit <= 0 { return "" }
+    let words = words_of(s)
+    if words.len() <= limit.to_u64() { return std.text.join(words, " ") }
+    words.truncate(limit.to_u64())
+    let short = std.text.join(words, " ")
+    if !short.ends_with(" …") { short.push(" …") }
+    short
+}
+
+/// Python's `str.title()`, then Django's repairs: "Aaron'S" and "2Nd" are lower case after all.
+pub fn title(s: str) -> str {
+    let out = chars(python_title(s))
+    for i in 1..std.num.max(out.len(), 1) {
+        let upper = out[i] >= 'A' && out[i] <= 'Z'
+        let digit = out[i - 1] >= '0' && out[i - 1] <= '9'
+        let quoted = i >= 2 && out[i - 1] == '\'' && out[i - 2] >= 'a' && out[i - 2] <= 'z'
+        if upper && (digit || quoted) { out[i] = out[i] + 32 }
+    }
+    from_chars(out, 0, out.len())
+}
+
+pub fn slugify(s: str) -> str {
+    let out: str = ""
+    for c in s.lower().chars() {
+        let word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if word { out.push_scalar(c) } else if c == '-' || (c < 128 && std.text.is_whitespace(c)) {
+            if !out.ends_with("-") { out.push("-") }
+        } else if c >= 0xc0 && c <= 0x17f { out.push(unaccent(c)) }
+    }
+    out.trim_bytes({ b => b == '-' || b == '_' })
+}
+
+/// The letter under an accent, for the Latin letters that decompose into one.
+priv fn unaccent(c: u32) -> str {
+    let groups: [(str, str); 21] = [
+        ("àáâãäåāăą", "a"), ("çćĉċč", "c"), ("ď", "d"), ("èéêëēĕėęě", "e"), ("ĝğġģ", "g"), ("ĥ", "h"), ("ìíîïĩīĭį", "i"),
+        ("ĵ", "j"), ("ķ", "k"), ("ĺļľ", "l"), ("ñńņň", "n"), ("òóôõöōŏő", "o"), ("ŕŗř", "r"), ("śŝşš", "s"), ("ţť", "t"),
+        ("ùúûüũūŭůűų", "u"), ("ŵ", "w"), ("ýÿŷ", "y"), ("źżž", "z"), ("ĳ", "ij"), ("ŉ", "n"),
+    ]
+    for g in groups {
+        for x in g.0.chars() { if x == c { return g.1.clone() } }
+    }
+    ""
+}
+
+/// Removes tags, as `striptags` and the feed do. It isn't a sanitizer.
+pub fn strip_tags(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let ends = true
+    let tries: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            let opens = (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || n == '/' || n == '!' || n == '?'
+            if opens {
+                // Without a > in the rest, no tag there ends. Looking again for each would take forever.
+                if !ends { out.push(s[i..s.len()]); return out }
+                let comment = i + 4 <= s.len() && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-'
+                let found = if comment { (try s.find_from("-->", i + 4)).ok() } else { html_tag_end(s, i) }
+                if found is .Some(end) {
+                    i = end + (if comment { 3 } else { 0 })
+                    continue
+                }
+                // An open quote or comment can hide the > for this one alone.
+                tries += 1
+                if tries > 200 { ends = false }
+            }
+        }
+        let next = i + 1
+        while next < s.len() && s.byte(next) != '<' { next += 1 }
+        out.push(s[i..next])
+        i = next
+    }
+    out
+}
+
+// --- Numbers ------------------------------------------------------------------------------
+
+/// `floatformat`: decimal places, rounded half up from the number's text, as Django does with
+/// Decimal. None when `s` isn't a plain number.
+pub fn float_format(s: str, places: i64, group: bool) -> Option<str> {
+    let negative = s.starts_with("-")
+    let digits: str = if negative || s.starts_with("+") { sub(s, 1, s.len()) } else { s.clone() }
+    let exponent: i64 = 0
+    if (try digits.find("e")).ok() is .Some(e) {
+        exponent = std.num.parse_i64(sub(digits, e + 1, digits.len()).replace("+", "")) ?? 0
+        digits = sub(digits, 0, e)
+    }
+    if exponent > 200 || exponent < -200 || digits.len() > 200 { return .Some(s.clone()) }
+    let whole: str = digits.clone()
+    let part: str = ""
+    if (try digits.find(".")).ok() is .Some(p) {
+        whole = sub(digits, 0, p)
+        part = sub(digits, p + 1, digits.len())
+    }
+    if whole.len() + part.len() == 0 { return .None }
+    for t in [whole.clone(), part.clone()] {
+        for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return .None } }
+    }
+    while exponent > 0 {
+        whole.push(if part.len() > 0 { sub(part, 0, 1) } else { "0" })
+        part = if part.len() > 0 { sub(part, 1, part.len()) } else { "" }
+        exponent -= 1
+    }
+    while exponent < 0 {
+        part = "${if whole.len() > 0 { sub(whole, whole.len() - 1, whole.len()) } else { "0" }}$part"
+        whole = if whole.len() > 0 { sub(whole, 0, whole.len() - 1) } else { "" }
+        exponent += 1
+    }
+    let has_fraction = false
+    for i in 0..part.len() { if part.byte(i) != '0' { has_fraction = true } }
+    let count: u64 = (if places < 0 { 0 - places } else { places }).to_u64()
+    if count > 200 { return .Some(s.clone()) }
+    if !has_fraction && places <= 0 { count = 0 }
+    // One run of digits, rounded at `count` places after the point.
+    let all: Vec<u8> = [0]
+    for i in 0..whole.len() { all.push(whole.byte(i) - '0') }
+    for i in 0..count { all.push(if i < part.len() { part.byte(i) - '0' } else { 0 }) }
+    if count < part.len() && part.byte(count) >= '5' {
+        let i = all.len() - 1
+        while all[i] == 9 {
+            all[i] = 0
+            i -= 1
+        }
+        all[i] = all[i] + 1
+    }
+    let point = all.len() - count
+    let first: u64 = 0
+    while first + 1 < point && all[first] == 0 { first += 1 }
+    let out: str = ""
+    let zero = true
+    for d in all { if d != 0 { zero = false } }
+    if negative && !zero { out.push("-") }
+    for i in first..point {
+        out.push_byte('0' + all[i])
+        if group && i + 1 < point && (point - i - 1) % 3 == 0 { out.push(",") }
+    }
+    if count > 0 { out.push(".") }
+    for i in point..all.len() { out.push_byte('0' + all[i]) }
+    .Some(out)
+}
+
+// --- Links --------------------------------------------------------------------------------
+
+priv fn smart_quote(s: str) -> str { quote(unquote_url(s), "!$$&'()*+,;=:/?#[]@~") }
+
+priv fn plus_quote(s: str) -> str { quote(s, " ").replace(" ", "+") }
+
+/// Percent-encodes what needs it in a URL, and leaves what is encoded already.
+priv fn quote_url(url: str) -> str {
+    let hash = (try url.find("#")).ok() ?? url.len()
+    let mark = (try url.find("?")).ok() ?? url.len()
+    let end = std.num.min(mark, hash)
+    let out = smart_quote(sub(url, 0, end))
+    if mark < hash {
+        let query: str = ""
+        for pair in sub(url, mark + 1, hash).split("&") {
+            if pair.len() == 0 { continue }
+            let eq = (try pair.find("=")).ok() ?? pair.len()
+            if query.len() > 0 { query.push("&") }
+            query.push(plus_quote(unquote_url(sub(pair, 0, eq).replace("+", " "))))
+            query.push("=")
+            if eq < pair.len() { query.push(plus_quote(unquote_url(sub(pair, eq + 1, pair.len()).replace("+", " ")))) }
+        }
+        if query.len() > 0 { out.push("?$query") }
+    }
+    if hash + 1 < url.len() { out.push("#${smart_quote(sub(url, hash + 1, url.len()))}") }
+    out
+}
+
+priv fn host_like(s: str) -> bool {
+    if s.starts_with("www.") { return true }
+    if s.starts_with("http") || s.contains("@") || s.len() < 5 { return false }
+    if !word_byte(s.byte(0)) { return false }
+    let slash = (try s.find("/")).ok() ?? s.len()
+    let host = sub(s, 0, slash)
+    for end in [".com", ".edu", ".gov", ".int", ".mil", ".net", ".org"] {
+        if host.ends_with(end) && host.len() > end.len() + 1 { return true }
+    }
+    false
+}
+
+priv fn email_like(s: str) -> bool {
+    let .Some(at) = (try s.rfind("@")).ok() else { return false }
+    if at == 0 { return false }
+    for i in 0..at {
+        let c = s.byte(i)
+        if !(c < 128 && word_byte(c)) && !has_byte("!#$$%&'*+/=?^`{}|~.-", c) { return false }
+    }
+    let labels = sub(s, at + 1, s.len()).split(".")
+    if labels.len() < 2 { return false }
+    for l in labels {
+        if l.len() == 0 || l.starts_with("-") || l.ends_with("-") { return false }
+        for i in 0..l.len() { if !word_byte(l.byte(i)) && l.byte(i) != '-' { return false } }
+    }
+    let last = labels[labels.len() - 1].clone()
+    last.len() >= 2 && (last.byte(0) < '0' || last.byte(0) > '9')
+}
+
+priv fn count_byte(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == b { n += 1 } }
+    n
+}
+
+/// One word of `urlize`: a link when it looks like a URL or an email address.
+priv fn link_word(word: str, limit: Option<u64>, safe: bool, autoescape: bool) -> str {
+    let quiet = !safe && autoescape
+    let plain: str = if quiet { escape(word) } else { word.clone() }
+    if !word.contains(".") && !word.contains("@") && !word.contains(":") { return plain }
+    let from: u64 = 0
+    while from < word.len() && (word.byte(from) == '(' || word.byte(from) == '[') { from += 1 }
+    let to = word.len()
+    let middle = sub(word, from, to)
+    let more = true
+    while more && to > from {
+        more = false
+        for i in 0..2u64 {
+            let opening: u8 = if i == 0 { '(' } else { '[' }
+            let closing: u8 = if i == 0 { ')' } else { ']' }
+            let opened = count_byte(middle, opening)
+            let closed = count_byte(sub(word, from, to), closing)
+            let extra: u64 = if closed > opened { closed - opened } else { 0 }
+            while extra > 0 && to > from && word.byte(to - 1) == closing {
+                to -= 1
+                extra -= 1
+                more = true
+            }
+        }
+        while to > from && has_byte(".,:!", word.byte(to - 1)) {
+            to -= 1
+            more = true
+        }
+        while to > from && word.byte(to - 1) == ';' && !ends_with_entity(sub(word, from, to)) {
+            to -= 1
+            more = true
+        }
+    }
+    middle = sub(word, from, to)
+    let small = middle.lower()
+    let href: str = ""
+    let rel: str = " rel=\"nofollow\""
+    if (small.starts_with("http://") && small.len() > 7) || (small.starts_with("https://") && small.len() > 8) {
+        href = quote_url(unescape(middle))
+    } else if host_like(small) {
+        href = quote_url("http://${unescape(middle)}")
+    } else if !middle.contains(":") && email_like(middle) {
+        let at = (try middle.rfind("@")).ok() ?? 0
+        href = "mailto:${quote(sub(middle, 0, at), "")}@${quote(sub(middle, at + 1, middle.len()), "")}"
+        rel = ""
+    }
+    if href.len() == 0 { return plain }
+    let label = middle.clone()
+    if limit is .Some(most) {
+        let c = chars(middle)
+        if c.len() > most { label = "${from_chars(c, 0, if most > 0 { most - 1 } else { 0 })}…" }
+    }
+    let lead = sub(word, 0, from)
+    let trail = sub(word, to, word.len())
+    if quiet {
+        lead = escape(lead)
+        trail = escape(trail)
+        label = escape(label)
+    }
+    "$lead<a href=\"${escape(href)}\"$rel>$label</a>$trail"
+}
+
+priv fn ends_with_entity(s: str) -> bool {
+    let .Some(amp) = (try s.rfind("&")).ok() else { return false }
+    let entity = sub(s, amp, s.len())
+    unescape(entity) != entity && !unescape(entity).ends_with(";")
+}
+
+pub fn urlize(s: str, limit: Option<u64>, safe: bool, autoescape: bool) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        let breaks = i == s.len() || is_space(s.byte(i)) || has_byte("<>\"'", s.byte(i))
+        if breaks {
+            if i > start { out.push(link_word(sub(s, start, i), limit, safe, autoescape)) }
+            if i < s.len() {
+                let between = sub(s, i, i + 1)
+                out.push(if !safe && autoescape { escape(between) } else { between })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Removes the space between a `>` and the next `<`.
+pub fn join_tags(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '>' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < s.len() && is_space(s.byte(end)) { end += 1 }
+        if end < s.len() && s.byte(end) == '<' {
+            out.push(s[start..i + 1])
+            start = end
+        }
+        i = end
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+/// Python's `str.title()`, which capitalises after every character that isn't a letter.
+pub fn python_title(s: str) -> str {
+    let out: Vec<u32> = []
+    let in_word = false
+    for c in s.chars() {
+        let letter = std.text.is_alphabetic(c)
+        out.push(if !letter { code(c) } else if in_word { code(std.text.lower_char(c)) } else { code(std.text.upper_char(c)) })
+        in_word = letter
+    }
+    from_chars(out, 0, out.len())
+}
+
+pub fn phone_digits(s: str) -> str {
+    let keys: str = "22233344455566677778889999"
+    let out: str = ""
+    for c in s.lower().chars() {
+        if c >= 'a' && c <= 'z' { out.push_byte(keys.byte((code(c) - 'a').to_u64())) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn void_tag(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Where the tag that starts at `i` ends, past quoted attributes.
+priv fn html_tag_end(s: str, i: u64) -> Option<u64> {
+    let quote_mark: u8 = 0
+    for k in i..s.len() {
+        let c = s.byte(k)
+        if quote_mark != 0 { if c == quote_mark { quote_mark = 0 } }
+        else if c == '"' || c == '\'' { quote_mark = c }
+        else if c == '>' { return .Some(k + 1) }
+    }
+    .None
+}
+
+/// `truncatechars_html` and `truncatewords_html`: counts only the text, and closes open tags.
+pub fn truncate_html(s: str, limit: i64, by_words: bool) -> str {
+    if limit <= 0 { return "" }
+    let most = limit.to_u64()
+    let left: u64 = if by_words { most } else { most - 1 }
+    let total = char_count(s)
+    let seen: u64 = 0
+    let open: Vec<str> = []
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let next: u8 = if s.byte(i) == '<' && i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        let letter = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')
+        if letter || next == '/' || next == '!' || next == '?' {
+            let end: Option<u64> = if s[i..s.len()].starts_with("<!--") {
+                if (try s.find_from("-->", i + 4)).ok() is .Some(e) { .Some(e + 3) } else { .None }
+            } else { html_tag_end(s, i) }
+            let .Some(stop) = end else { return out }
+            if letter || next == '/' {
+                let from = if letter { i + 1 } else { i + 2 }
+                let to = from
+                while to < stop && !is_space(s.byte(to)) && s.byte(to) != '>' && s.byte(to) != '/' { to += 1 }
+                let name: str = sub(s, from, to).lower()
+                let closed = !letter || s.byte(stop - 2) == '/'
+                if letter { out.push(s[i..stop]) }
+                if !void_tag(name) {
+                    if letter { open.push(name.clone()) }
+                    if closed {
+                        out.push("</$name>")
+                        if open.len() > 0 && open[open.len() - 1] == name { open.truncate(open.len() - 1) }
+                    }
+                }
+            }
+            i = stop
+            if i >= s.len() { return out }
+            continue
+        }
+        let end = i + 1
+        if s.byte(i) != '<' { while end < s.len() && s.byte(end) != '<' { end += 1 } }
+        let text: str = unescape(sub(s, i, end))
+        i = end
+        let kept: str = ""
+        let size: u64 = 0
+        if by_words {
+            let pieces = pieces_of(text)
+            size = pieces.len()
+            pieces.truncate(left)
+            kept = escape(std.text.join(pieces, " "))
+        } else {
+            let c = chars(text)
+            size = c.len()
+            seen += size
+            if seen == most && char_count(out) + size == total {
+                out.push(text)
+                break
+            }
+            kept = escape(from_chars(c, 0, std.num.min(left, size)))
+        }
+        out.push(kept)
+        if left < size {
+            let mark: str = if by_words { " …" } else { "…" }
+            if !out.ends_with(mark) || !kept.ends_with(mark) { out.push(mark) }
+            break
+        }
+        left -= size
+        if i >= s.len() { return out }
+    }
+    open.reverse()
+    for name in open { out.push("</$name>") }
+    out
+}
+
+/// Text split at the space between words. Space at either end stays on its word.
+priv fn pieces_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_space(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < s.len() && is_space(s.byte(end)) { end += 1 }
+        if i > 0 && end < s.len() {
+            out.push(sub(s, start, i))
+            start = end
+        }
+        i = end
+    }
+    out.push(sub(s, start, s.len()))
+    out
+}
+
+priv fn in_base(n: u64, base: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = n
+    while left > 0 || digits.len() == 0 {
+        digits.push(hex((left % base).to_u8()))
+        left = left / base
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits).lower()
+}
+
+/// Python's `"%05.2f" % value` for one value. None when Python would refuse, and for the `e` and
+/// `g` conversions, which aren't here.
+pub fn printf(spec: str, text: str, repr: str, whole: Option<i64>, decimal: Option<str>) -> Option<str> {
+    let i: u64 = 0
+    let left = false
+    let zero = false
+    let plus = false
+    let space = false
+    while i < spec.len() && has_byte("-0+ #", spec.byte(i)) {
+        match spec.byte(i) {
+            '-' => left = true,
+            '0' => zero = true,
+            '+' => plus = true,
+            ' ' => space = true,
+            _ => {}
+        }
+        i += 1
+    }
+    let width: u64 = 0
+    while i < spec.len() && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+        width = std.num.min(width * 10 + (spec.byte(i) - '0').to_u64(), 100000)
+        i += 1
+    }
+    let places: Option<u64> = .None
+    if i < spec.len() && spec.byte(i) == '.' {
+        i += 1
+        let n: u64 = 0
+        while i < spec.len() && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+            n = std.num.min(n * 10 + (spec.byte(i) - '0').to_u64(), 200)
+            i += 1
+        }
+        places = .Some(n)
+    }
+    if i >= spec.len() { return .None }
+    let kind = spec.byte(i)
+    let rest = sub(spec, i + 1, spec.len())
+    if rest.contains("%") { return .None }
+    let body: str = ""
+    let negative = false
+    let numeric = true
+    match kind {
+        's' | 'r' | 'a' => {
+            numeric = false
+            body = if kind == 's' { text.clone() } else { repr.clone() }
+            if places is .Some(n) {
+                let c = chars(body)
+                body = from_chars(c, 0, std.num.min(n, c.len()))
+            }
+        }
+        'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+            let .Some(n) = whole else { return .None }
+            negative = n < 0
+            let size: u64 = (if negative { 0 - n } else { n }).to_u64()
+            body = if kind == 'x' || kind == 'X' { in_base(size, 16) } else if kind == 'o' { in_base(size, 8) } else { "$size" }
+            if kind == 'X' { body = body.upper() }
+            if places is .Some(n) { while body.len() < n { body = "0$body" } }
+        }
+        'f' | 'F' => {
+            let .Some(s) = decimal else { return .None }
+            negative = s.starts_with("-")
+            let size: str = if negative { sub(s, 1, s.len()) } else { s.clone() }
+            let .Some(shown) = float_format(size, (places ?? 6).to_i64(), false) else { return .None }
+            body = shown
+        }
+        _ => return .None,
+    }
+    let sign: str = if negative { "-" } else if !numeric { "" } else if plus { "+" } else if space { " " } else { "" }
+    let used = char_count(body) + sign.len()
+    let gap: u64 = if width > used { width - used } else { 0 }
+    let shown: str = if left { "$sign$body${" ".repeat(gap)}" }
+        else if zero && numeric { "$sign${"0".repeat(gap)}$body" }
+        else { "${" ".repeat(gap)}$sign$body" }
+    .Some("$shown$rest")
+}
+
+/// Escapes text for XML, leaving quotes.
+pub fn escape_xml(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 16)
+    for c in s.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        // XML has no way to write other control characters.
+        else if c >= 32 || c == '\n' || c == '\t' || c == '\r' { out.push_scalar(c) }
+    }
+    out
+}

@@ -1,0 +1,64 @@
+/// What the Calendar's templates (templates/calendar/) show.
+namespace vtodo
+
+/// A day in the grid shows this many tasks; the rest are behind "+2 more".
+const DAY_TASKS: u64 = 3
+
+/// The filters as a query, for the links on the page.
+pub fn calendar_filters(scope: str, everyone: bool) -> str {
+    let parts: Vec<str> = []
+    if scope.len() > 0 { parts.push("scope=${query_encode(scope)}") }
+    if everyone { parts.push("everyone=1") }
+    std.text.join(parts, "&")
+}
+
+/// The address of another month, with the same filters.
+fn month_link(year: i64, month: i64, filters: str) -> str {
+    let parts: Vec<str> = ["year=$year", "month=$month"]
+    if filters.len() > 0 { parts.push(filters.clone()) }
+    "?${std.text.join(parts, "&")}"
+}
+
+/// `cal` is calendar_context.
+pub fn calendar_data(cal: std.json.Value) -> Vec<(str, Shown)> {
+    let year = int_of(cal, "year")
+    let month = int_of(cal, "month")
+    let today = str_of(cal, "today")
+    let scope = str_of(cal, "scope")
+    let everyone = bool_of(cal, "everyone")
+    let filters = calendar_filters(scope, everyone)
+    let tasks = list_of(cal, "tasks")
+    let (day, end) = calendar_grid(year, month)
+    let weeks: Vec<Shown> = []
+    let agenda: Vec<Shown> = []
+    let next: u64 = 0
+    while day <= end {
+        let week: Vec<Shown> = []
+        for _ in 0..7 {
+            let date = calendar_date_text(day)
+            // The tasks come sorted by day, so each day is the next run of them.
+            let of_day: Vec<std.json.Value> = []
+            while next < tasks.len() && str_of(tasks[next], "due_date") == date { of_day.push(tasks[next].clone()); next += 1 }
+            let split = if of_day.len() > DAY_TASKS { DAY_TASKS } else { of_day.len() }
+            let in_month = date_from_days(day).1 == month
+            week.push(.Dict([
+                ("date", .Date(date.clone())), ("in_month", .Bool(in_month)), ("is_today", .Bool(date == today)),
+                ("tasks", shown_rows(of_day[0..split].to_vec(), today)), ("overflow_tasks", shown_rows(of_day[split..of_day.len()].to_vec(), today)),
+            ]))
+            if in_month && of_day.len() > 0 { agenda.push(.Dict([("date", .Date(date.clone())), ("is_today", .Bool(date == today)), ("tasks", shown_rows(of_day, today))])) }
+            day += 1
+        }
+        weeks.push(.List(move week))
+    }
+    let (_, this_year, this_month, _) = parse_date(today)
+    [
+        ("year", .Int(year)), ("month", .Int(month)), ("month_start", .Date(calendar_date_text(days_from_date(year, month, 1)))), ("today", .Date(today)),
+        ("scope", .Text(scope)), ("everyone", .Bool(everyone)), ("scope_groups", shown_json(json_at(cal, "scope_groups"))), ("statuses", shown_json(json_at(cal, "statuses"))),
+        ("can_write", .Bool(bool_of(cal, "can_write_workspace"))), ("can_drop", .Bool(bool_of(cal, "can_drop"))),
+        ("weeks", .List(move weeks)), ("agenda", .List(move agenda)),
+        ("undated_count", .Int(int_of(cal, "undated_count"))), ("undated_url", .Text(if filters.len() > 0 { "/calendar/undated/?$filters" } else { "/calendar/undated/" })),
+        ("prev_link", .Text(if month == 1 { month_link(year - 1, 12, filters) } else { month_link(year, month - 1, filters) })),
+        ("next_link", .Text(if month == 12 { month_link(year + 1, 1, filters) } else { month_link(year, month + 1, filters) })),
+        ("today_link", .Text(month_link(this_year, this_month, filters))),
+    ]
+}

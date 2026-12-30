@@ -1,0 +1,506 @@
+/// Turns the templates of a page into one program: a list of numbers and one text. Names are numbers in it, and
+/// what a tag includes is known, so that rendering looks up, copies and compares as little as possible.
+///
+/// A program is only its bytes. The site keeps those between requests, and no template is read twice.
+///
+/// Everything refers to a place in `code`. A run of nodes is a stretch of it. Each node has its kind, its size and
+/// its line, and then what it needs, except that text is only its kind and where it is.
+namespace dtl
+
+pub struct Program {
+    code: Vec<u32>
+    text: str
+}
+
+// Where the program says what is where.
+priv const NAMES: u64 = 0
+priv const NAME_COUNT: u64 = 1
+priv const SORTED: u64 = 2
+priv const TEMPLATES: u64 = 3
+priv const TEMPLATE_COUNT: u64 = 4
+priv const LOOP_PARTS: u64 = 5
+priv const CONSTANTS: u64 = 6
+priv const SLOTS: u64 = 7
+/// 1 when what a page shows can't all be told from its templates.
+priv const OPEN: u64 = 8
+priv const HEADER: u64 = 9
+
+/// Of a name: where it is in the text, its length, and the number that it is, or NOT_ONE.
+priv const NAME_SIZE: u64 = 3
+priv const NOT_ONE: u64 = 0xFFFFFFFF
+/// Of a template: its name (2), its layer, its parent, what comes before that (2), its nodes (2) and its blocks (2).
+priv const TEMPLATE_SIZE: u64 = 10
+priv const BLOCK_SIZE: u64 = 3
+
+// Kinds of nodes.
+priv const TEXT: u64 = 0
+priv const VAR: u64 = 1
+priv const IF: u64 = 2
+priv const FOR: u64 = 3
+priv const WITH: u64 = 4
+priv const INCLUDE: u64 = 5
+priv const BLOCK: u64 = 6
+priv const FIRST_OF: u64 = 7
+priv const REGROUP: u64 = 8
+priv const CYCLE: u64 = 9
+priv const RESET_CYCLE: u64 = 10
+priv const IF_CHANGED: u64 = 11
+priv const WIDTH_RATIO: u64 = 12
+priv const NOW: u64 = 13
+priv const URL: u64 = 14
+priv const CALL: u64 = 15
+priv const AUTOESCAPE: u64 = 16
+priv const FILTERED: u64 = 17
+priv const SPACELESS: u64 = 18
+
+// Kinds of atoms.
+priv const A_TEXT: u64 = 0
+priv const A_INT: u64 = 1
+priv const A_FLOAT: u64 = 2
+priv const A_PATH: u64 = 3
+priv const A_SUPER: u64 = 4
+
+// Kinds of conditions.
+priv const C_VALUE: u64 = 0
+priv const C_NOT: u64 = 1
+priv const C_AND: u64 = 2
+priv const C_OR: u64 = 3
+priv const C_COMPARE: u64 = 4
+
+/// Names that rendering itself asks for. They come first, in this order.
+priv const OWN_NAMES: [str; 7] = ["forloop", "csrf_token", "active_theme", "site_author_hcard", "True", "False", "None"]
+priv const N_FORLOOP: u64 = 0
+priv const N_CSRF: u64 = 1
+priv const N_THEME: u64 = 2
+priv const N_AUTHOR: u64 = 3
+priv const N_TRUE: u64 = 4
+priv const N_FALSE: u64 = 5
+priv const N_NONE: u64 = 6
+
+/// What any template asks of a loop. What none does isn't worked out for each turn.
+priv const LOOP_KEYS: [str; 7] = ["parentloop", "counter0", "counter", "revcounter", "revcounter0", "first", "last"]
+priv const WHOLE_LOOP: u64 = 255
+priv const HAS_LOOP: u64 = 128
+
+@inline fn Program.at(p: Program, i: u64) -> u64 { p.code[i].to_u64() }
+
+/// The text that the two numbers at `i` say.
+@inline fn Program.str_at(p: Program, i: u64) -> view str {
+    let from = p.code[i].to_u64()
+    p.text[from..from + p.code[i + 1].to_u64()]
+}
+
+fn Program.name(p: Program, id: u64) -> view str { p.str_at(p.at(NAMES) + id * NAME_SIZE) }
+
+/// The number of a name, or none when no template mentions it.
+fn Program.name_id(p: Program, name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = p.at(NAME_COUNT)
+    let sorted = p.at(SORTED)
+    while low < high {
+        let middle = (low + high) / 2
+        let id = p.at(sorted + middle)
+        match std.text.cmp(p.name(id), name) {
+            .Equal => return .Some(id),
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    .None
+}
+
+/// Whether any template mentions a name with this in it. What none mentions doesn't have to be looked up.
+/// Where a page's data names a template, or a template goes through whatever something has, anything can be used.
+pub fn Program.uses(p: Program, part: str) -> bool { p.at(OPEN) == 1 || p.mentions(part) }
+
+pub fn Program.mentions(p: Program, part: str) -> bool {
+    for id in OWN_NAMES.len()..p.at(NAME_COUNT) { if p.name(id).contains(part) { return true } }
+    false
+}
+
+/// The template to use for a name. `skip` lists the ones already in an `{% extends %}` chain, so that a theme's
+/// base.html can extend the built-in base.html. Among several, the lowest layer wins.
+fn Program.find(p: Program, name: str, skip: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let layer: u64 = 0
+    for i in 0..p.at(TEMPLATE_COUNT) {
+        let t = p.at(TEMPLATES) + i * TEMPLATE_SIZE
+        if p.at(t + 1) != name.len() || skip.contains(i) || p.str_at(t) != name { continue }
+        if best.is_some() && layer <= p.at(t + 2) { continue }
+        best = .Some(i)
+        layer = p.at(t + 2)
+    }
+    best
+}
+
+pub fn Program.has(p: Program, name: str) -> bool { p.find(name, []).is_some() }
+
+/// The names of its templates, each once.
+pub fn Program.templates(p: Program) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.at(TEMPLATE_COUNT) {
+        let name = p.str_at(p.at(TEMPLATES) + i * TEMPLATE_SIZE)
+        if !out.contains(name) { out.push(name.to_owned()) }
+    }
+    out
+}
+
+pub fn Program.to_bytes(p: Program) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4 + p.code.len() * 4 + p.text.len())
+    b.push_u32_le(p.code.len().to_u32())
+    for x in p.code { b.push_u32_le(x) }
+    b.push_str(p.text)
+    b.into_vec()
+}
+
+/// None for bytes that aren't a whole program. They have to be from `to_bytes` of this same version.
+pub fn Program.from_bytes(b: [u8]) -> Option<Program> {
+    if b.len() < 4 { return .None }
+    let count = word(b, 0).to_u64()
+    if count < HEADER || b.len() < 4 + count * 4 { return .None }
+    let code: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { code.push(word(b, 4 + i * 4)) }
+    let text = std.text.from_utf8_slice(b[4 + count * 4..b.len()]) catch { _ => return .None }
+    .Some(Program { code, text })
+}
+
+@inline priv fn word(b: [u8], i: u64) -> u32 { b[i].to_u32() | b[i + 1].to_u32() << 8 | b[i + 2].to_u32() << 16 | b[i + 3].to_u32() << 24 }
+
+// --- Making one -----------------------------------------------------------------------------
+
+/// Parsed templates. Several can share a name, one per layer; the lowest layer wins.
+pub struct Library {
+    templates: Vec<Template>
+}
+
+pub fn Library.new() -> Library { Library { templates: [] } }
+
+pub fn Library.add(mut l: Library, move t: Template) { l.templates.push(move t) }
+
+priv struct Maker {
+    code: Vec<u32>
+    text: str = ""
+    names: Map<str, u64>
+    /// Where each text is, so that the same one is there once.
+    texts: Map<str, u64>
+    constants: u64 = 0
+    /// Cycles and changes are counted through all templates.
+    slots: u64 = 0
+    loop_parts: u64 = 0
+    open: bool = false
+    /// The names of the templates and their layers, to know what an include means.
+    known: Vec<(str, u64)>
+}
+
+priv struct Stretch { from: u64, to: u64 }
+
+pub fn Library.compile(l: Library) -> Program {
+    let m = Maker { code: [], names: Map.new(), texts: Map.new(), known: [] }
+    for _ in 0..HEADER { m.code.push(0) }
+    for n in OWN_NAMES { let _ = m.name(n) }
+    for t in l.templates { m.known.push((t.name.clone(), t.layer)) }
+    let table: Vec<u64> = []
+    for t in l.templates {
+        let base = m.slots
+        let ids: u64 = 0
+        let blocks: Vec<u64> = []
+        for b in t.blocks {
+            let s = m.body(b.body, t, base, mut ids)
+            blocks.push(m.name(b.name))
+            blocks.push(s.from)
+            blocks.push(s.to)
+        }
+        let lead = m.body(t.nodes[0..t.lead].to_vec(), t, base, mut ids)
+        let all = m.body(t.nodes, t, base, mut ids)
+        m.slots = base + ids + 1
+        let parent: u64 = 0
+        if t.parent is .Some(e) {
+            parent = m.expr(e)
+            if constant(e).is_none() { m.open = true }
+        }
+        let blocks_at = m.code.len()
+        m.add(blocks)
+        table.push(m.string(t.name))
+        for x in [t.name.len(), t.layer, parent, lead.from, lead.to, all.from, all.to, blocks_at, t.blocks.len()] { table.push(x) }
+    }
+    m.code[TEMPLATES] = m.code.len().to_u32()
+    m.code[TEMPLATE_COUNT] = l.templates.len().to_u32()
+    m.add(table)
+
+    let names: Vec<str> = m.names.keys()
+    let list: Vec<u64> = []
+    for n in names {
+        list.push(m.string(n))
+        list.push(n.len())
+        let i = (try std.num.parse_u64(n)).ok() ?? NOT_ONE
+        list.push(std.num.min(i, NOT_ONE))
+    }
+    m.code[NAMES] = m.code.len().to_u32()
+    m.code[NAME_COUNT] = names.len().to_u32()
+    m.add(list)
+    names.sort()
+    let sorted: Vec<u64> = []
+    for n in names { sorted.push(m.name(n)) }
+    m.code[SORTED] = m.code.len().to_u32()
+    m.add(sorted)
+    m.code[LOOP_PARTS] = m.loop_parts.to_u32()
+    m.code[CONSTANTS] = m.constants.to_u32()
+    m.code[SLOTS] = m.slots.to_u32()
+    m.code[OPEN] = if m.open { 1 } else { 0 }
+    Program { code: std.mem.take(mut m.code), text: std.mem.take(mut m.text) }
+}
+
+priv fn Maker.add(mut m: Maker, words: Vec<u64>) { for w in words { m.code.push(w.to_u32()) } }
+
+priv fn Maker.name(mut m: Maker, name: str) -> u64 {
+    if m.names.lookup(name) is .Some(id) { return id }
+    let id = m.names.len()
+    m.names.insert(name.clone(), id)
+    id
+}
+
+/// Where a tag saves its answer: 0 for nowhere, or one more than the name's number.
+priv fn Maker.save(mut m: Maker, name: str) -> u64 { if name.len() == 0 { 0 } else { m.name(name) + 1 } }
+
+/// Where a text is.
+priv fn Maker.string(mut m: Maker, s: str) -> u64 {
+    if m.texts.lookup(s) is .Some(at) { return at }
+    let at = m.text.len()
+    m.text.push(s)
+    m.texts.insert(s.clone(), at)
+    at
+}
+
+/// Puts a node among the others of its run.
+priv fn put(mut run: Vec<u64>, kind: u64, line: u64, needs_: Vec<u64>) {
+    run.push(kind)
+    run.push(needs_.len() + 3)
+    run.push(line)
+    for x in needs_ { run.push(x) }
+}
+
+/// Writes a run of nodes. What is inside them is written before it.
+priv fn Maker.body(mut m: Maker, list: Vec<Node>, t: Template, base: u64, mut ids: u64) -> Stretch {
+    let run: Vec<u64> = []
+    let text: str = ""
+    for n in list {
+        if n is .Text(s) {
+            text.push(s)
+            continue
+        }
+        m.flush(mut run, mut text)
+        m.node(n, t, base, mut ids, mut run)
+    }
+    m.flush(mut run, mut text)
+    let from = m.code.len()
+    m.add(run)
+    Stretch { from, to: m.code.len() }
+}
+
+priv fn Maker.flush(mut m: Maker, mut run: Vec<u64>, mut text: str) {
+    if text.len() == 0 { return }
+    run.push(TEXT)
+    run.push(m.string(text))
+    run.push(text.len())
+    text = ""
+}
+
+priv fn Maker.exprs(mut m: Maker, list: Vec<Expr>, mut into: Vec<u64>) {
+    into.push(list.len())
+    for e in list { into.push(m.expr(e)) }
+}
+
+priv fn Maker.binds(mut m: Maker, list: Vec<Bind>, mut into: Vec<u64>) {
+    into.push(list.len())
+    for b in list {
+        into.push(m.name(b.name))
+        into.push(m.expr(b.value))
+    }
+}
+
+/// Counts are per template, which a cycle can name again.
+priv fn slot(base: u64, id: u64, mut ids: u64) -> u64 {
+    ids = std.num.max(ids, id)
+    base + id
+}
+
+priv fn Maker.node(mut m: Maker, n: Node, t: Template, base: u64, mut ids: u64, mut run: Vec<u64>) {
+    let w: Vec<u64> = []
+    match n {
+        .Text(_) => {}
+        .Var(e) => put(mut run, VAR, e.line, [m.expr(e)]),
+        .If(branches) => {
+            w.push(branches.len())
+            for b in branches {
+                w.push(if b.cond is .Some(c) { m.cond(c) } else { 0 })
+                let s = m.body(b.body, t, base, mut ids)
+                w.push(s.from)
+                w.push(s.to)
+            }
+            put(mut run, IF, 0, w)
+        }
+        .For { vars, seq, reversed, body, empty, line } => {
+            let e = m.expr(seq)
+            if vars.len() > 1 { if seq.atom is .Path(parts) { if parts[parts.len() - 1] == "items" { m.open = true } } }
+            let a = m.body(body, t, base, mut ids)
+            let b = m.body(empty, t, base, mut ids)
+            w = [e, if reversed { 1 } else { 0 }, a.from, a.to, b.from, b.to, vars.len()]
+            for v in vars { w.push(m.name(v)) }
+            put(mut run, FOR, line, w)
+        }
+        .With { binds, body } => {
+            let a = m.body(body, t, base, mut ids)
+            w = [a.from, a.to]
+            m.binds(binds, mut w)
+            put(mut run, WITH, 0, w)
+        }
+        .Include { name, binds, only, line } => {
+            // One more than the template's number, when its name is plain and it is here.
+            let target: u64 = 0
+            if constant(name) is .Some(wanted) { target = m.target(wanted) } else { m.open = true }
+            w = [m.expr(name), target, if only { 1 } else { 0 }]
+            m.binds(binds, mut w)
+            put(mut run, INCLUDE, line, w)
+        }
+        .Block(id) => put(mut run, BLOCK, 0, [m.name(t.blocks[id].name)]),
+        .FirstOf { values, save } => {
+            w = [m.save(save)]
+            m.exprs(values, mut w)
+            put(mut run, FIRST_OF, 0, w)
+        }
+        .Regroup { seq, by, save } => put(mut run, REGROUP, seq.line, [m.expr(seq), m.expr(by[0]), m.name(save)]),
+        .Cycle { id, values, save, silent } => {
+            w = [slot(base, id, mut ids), m.save(save), if silent { 1 } else { 0 }]
+            m.exprs(values, mut w)
+            put(mut run, CYCLE, 0, w)
+        }
+        .ResetCycle(id) => put(mut run, RESET_CYCLE, 0, [slot(base, id, mut ids)]),
+        .IfChanged { id, watch, body, other } => {
+            m.loop_parts = m.loop_parts | HAS_LOOP
+            let a = m.body(body, t, base, mut ids)
+            let b = m.body(other, t, base, mut ids)
+            w = [slot(base, id, mut ids), a.from, a.to, b.from, b.to]
+            m.exprs(watch, mut w)
+            put(mut run, IF_CHANGED, 0, w)
+        }
+        .WidthRatio { value, max, width, save } => put(mut run, WIDTH_RATIO, value.line, [m.expr(value), m.expr(max), m.expr(width), m.save(save)]),
+        .Now { format, save } => put(mut run, NOW, 0, [m.string(format), format.len(), m.save(save)]),
+        .Url { name, args, kwargs, save, line } => {
+            w = [m.expr(name), m.save(save)]
+            m.exprs(args, mut w)
+            m.binds(kwargs, mut w)
+            put(mut run, URL, line, w)
+        }
+        .Call { tag, args, save, line } => {
+            w = [m.string(tag), tag.len(), m.save(save)]
+            m.exprs(args, mut w)
+            put(mut run, CALL, line, w)
+        }
+        .Autoescape { on, body } => {
+            let a = m.body(body, t, base, mut ids)
+            put(mut run, AUTOESCAPE, 0, [if on { 1 } else { 0 }, a.from, a.to])
+        }
+        .Filtered { by, body } => {
+            let a = m.body(body, t, base, mut ids)
+            put(mut run, FILTERED, by.line, [m.expr(by), m.name("var"), a.from, a.to])
+        }
+        .Spaceless(body) => {
+            let a = m.body(body, t, base, mut ids)
+            put(mut run, SPACELESS, 0, [a.from, a.to])
+        }
+    }
+}
+
+priv fn Maker.target(m: Maker, name: str) -> u64 {
+    let best: u64 = 0
+    for i in 0..m.known.len() {
+        if m.known[i].0 == name && (best == 0 || m.known[i].1 < m.known[best - 1].1) { best = i + 1 }
+    }
+    best
+}
+
+/// Writes an expression: its line, its atom, how many filters, and for each its name (2) and its argument's atom.
+priv fn Maker.expr(mut m: Maker, e: Expr) -> u64 {
+    let atom = m.atom(e.atom)
+    let w: Vec<u64> = [e.line, atom, e.filters.len()]
+    for f in e.filters {
+        if f.name == "json_script" || f.name == "pprint" { m.open = true }
+        // As in {{ posts|dictsort:"title" }}.
+        if f.arg is .Some(.Text(s)) { let _ = m.name(s) }
+        w.push(m.string(f.name))
+        w.push(f.name.len())
+        w.push(if f.arg is .Some(a) { m.atom(a) } else { 0 })
+    }
+    let at = m.code.len()
+    m.add(w)
+    at
+}
+
+priv fn Maker.atom(mut m: Maker, a: Atom) -> u64 {
+    let w: Vec<u64> = match a {
+        .Text(s) => {
+            m.constants += 1
+            [A_TEXT, m.string(s), s.len(), m.constants - 1]
+        }
+        // As text, since a number here has 32 bits.
+        .Int(n) => {
+            let s: str = "$n"
+            [A_INT, m.string(s), s.len()]
+        }
+        .Float(x) => {
+            let s: str = std.json.encode(x)
+            [A_FLOAT, m.string(s), s.len()]
+        }
+        .Path(parts) => {
+            if parts[0] == "forloop" { m.loop_parts = m.loop_parts | loop_parts_of(parts) }
+            let is_super = parts.len() == 2 && parts[0] == "block" && parts[1] == "super"
+            if parts.len() > 1 && parts[parts.len() - 1] == "values" { m.open = true }
+            let list: Vec<u64> = [if is_super { A_SUPER } else { A_PATH }, parts.len()]
+            for x in parts { list.push(m.name(x)) }
+            list
+        }
+    }
+    let at = m.code.len()
+    m.add(w)
+    at
+}
+
+/// Which parts of a loop `forloop.parentloop.first` and such need.
+priv fn loop_parts_of(parts: Vec<str>) -> u64 {
+    let found = HAS_LOOP
+    for i in 1..parts.len() {
+        let bit: u64 = 1
+        let known = false
+        for k in LOOP_KEYS {
+            if k == parts[i] {
+                found = found | bit
+                known = true
+            }
+            bit = bit * 2
+        }
+        if !known { return WHOLE_LOOP }
+        if parts[i] != "parentloop" { return found }
+    }
+    // The loop itself, for which anything can happen.
+    WHOLE_LOOP
+}
+
+priv fn Maker.cond(mut m: Maker, c: Cond) -> u64 {
+    let w: Vec<u64> = match c {
+        .Value(e) => [C_VALUE, m.expr(e)],
+        .Not(x) => [C_NOT, m.cond(x.view())],
+        .And { a, b } => [C_AND, m.cond(a.view()), m.cond(b.view())],
+        .Or { a, b } => [C_OR, m.cond(a.view()), m.cond(b.view())],
+        .Compare { op, a, b } => [C_COMPARE, m.cond(a.view()), m.cond(b.view()), op_number(op)],
+    }
+    let at = m.code.len()
+    m.add(w)
+    at
+}
+
+priv const OPS: [CompareOp; 10] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .NotIn, .Is, .IsNot]
+
+priv fn op_number(op: CompareOp) -> u64 {
+    for i in 0..OPS.len() { if OPS[i] == op { return i } }
+    0
+}

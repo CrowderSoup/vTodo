@@ -1,0 +1,810 @@
+/// REST API: workspaces, projects, statuses, fields and assignees.
+namespace vtodo
+
+fn display_name_of(row: cf.Row) -> str {
+    let d = row.text("display_name")
+    if d.len() > 0 { d } else { row.text("username") }
+}
+
+fn readable_role(role: str) -> bool { role_can_read(role) }
+
+fn assignable_rows(o: cf.Durable, ws: i64) -> Vec<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, u.parent_id AS parent_id FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))))", [int_value(ws), int_value(ws)])?
+    sort_rows(rows, "kind".clone(), false, "display_name".clone(), false)
+}
+
+fn assignee_json(r: cf.Row) -> str {
+    json_obj([
+        ("id", json_num(r.int("id"))), ("name", json_str(display_name_of(r.clone()))),
+        ("kind", json_str(r.text("kind"))),
+        ("parent", if r.is_null("parent_id") { "null".clone() } else { json_num(r.int("parent_id")) }),
+    ])
+}
+
+pub fn api_workspaces(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args, "user_id", 0)
+    let urows = o.sql("SELECT id FROM users_user WHERE id = ?", [int_value(user)])?
+    if urows.len() == 0 { return json_err("no_user") }
+    let rows = workspaces_of(o, user)?
+    let order: Vec<u64> = []
+    for i in 0..rows.len() { order.push(i) }
+    let sorted: Vec<u64> = []
+    while sorted.len() < order.len() {
+        let mut_best: u64 = 0
+        let mut_found = false
+        for idx in order.clone() {
+            let mut_used = false
+            for s in sorted.clone() { if s == idx { mut_used = true } }
+            if mut_used { continue }
+            if !mut_found { mut_best = idx; mut_found = true }
+            else {
+                let a = rows[idx].clone(); let b = rows[mut_best].clone()
+                let less = if a.kind != b.kind { a.kind < b.kind } else if a.name != b.name { a.name < b.name } else { a.ws_id < b.ws_id }
+                if less { mut_best = idx }
+            }
+        }
+        sorted.push(mut_best)
+    }
+    let items: Vec<str> = []
+    for idx in sorted {
+        let r = rows[idx].clone()
+        items.push(json_obj([
+            ("id", json_num(r.ws_id)), ("name", json_str(r.name.clone())),
+            ("kind", json_str(r.kind.clone())), ("role", json_str(r.role.clone())),
+            ("can_write", json_bool(r.can_write)), ("can_admin", json_bool(r.can_admin)),
+        ]))
+    }
+    json_list(items)
+}
+
+pub fn api_assignees(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let rows = assignable_rows(o, active)?
+    let items: Vec<str> = []
+    for r in rows { items.push(assignee_json(r)) }
+    json_list(items)
+}
+
+pub fn api_fields(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let fields = fields_of(o, active)?
+    let people = assignable_rows(o, active)?
+    let items: Vec<str> = []
+    for f in fields {
+        let opt_parts: Vec<str> = []
+        if f.kind == "person" {
+            for p in people.clone() {
+                opt_parts.push(json_obj([("label", json_str(display_name_of(p))), ("color", json_str(""))]))
+            }
+        } else if f.kind == "select" {
+            for o_opt in f.options.clone() {
+                opt_parts.push(json_obj([("label", json_str(o_opt.label)), ("color", json_str(o_opt.color))]))
+            }
+        }
+        items.push(json_obj([
+            ("id", json_num(f.id)), ("name", json_str(f.name)), ("kind", json_str(f.kind)),
+            ("options", json_list(opt_parts)), ("ask_reason", json_bool(f.ask_reason)), ("order", json_num(f.order)),
+        ]))
+    }
+    json_list(items)
+}
+
+fn project_open_counts(o: cf.Durable, ws: i64) -> Vec<(i64, i64)> needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT t.project_id AS pid, count(*) AS n FROM tasks_task t LEFT JOIN tasks_taskstatus s ON s.workspace_id = t.workspace_id AND s.slug = t.status WHERE t.workspace_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(s.is_done, 0) = 0 AND t.project_id IS NOT NULL GROUP BY t.project_id", [int_value(ws)])?
+    let out: Vec<(i64, i64)> = []
+    for r in rows { out.push((r.int("pid"), r.int("n"))) }
+    out
+}
+
+fn open_count_of(counts: Vec<(i64, i64)>, pid: i64) -> i64 {
+    for c in counts { if c.0 == pid { return c.1 } }
+    0
+}
+
+fn project_json_exact(o: cf.Durable, r: cf.Row) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let pid = r.int("id")
+    let cnt = o.sql("SELECT count(*) AS n FROM tasks_task t LEFT JOIN tasks_taskstatus s ON s.workspace_id = t.workspace_id AND s.slug = t.status WHERE t.workspace_id = ? AND t.project_id = ? AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(s.is_done,0) = 0", [int_value(r.int("workspace_id")), int_value(pid)])?
+    let n: i64 = if cnt.len() > 0 { cnt[0].int("n") } else { 0 }
+    json_obj([
+        ("id", json_num(pid)), ("name", json_str(r.text("name"))), ("color", json_str(r.text("color"))),
+        ("is_archived", json_bool(r.int("is_archived") != 0)), ("open_tasks", json_num(n)),
+        ("created_at", json_str(utc_text(r.text("created_at")))),
+    ])
+}
+
+pub fn projects_list(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let archived = value_bool(json_at(args, "archived")) ?? false
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let rows = if archived {
+        o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE workspace_id = ?", [int_value(active)])?
+    } else {
+        o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE workspace_id = ? AND is_archived = 0", [int_value(active)])?
+    }
+    let counts = project_open_counts(o, active)?
+    let sorted_rows = sort_rows(rows, "name".clone(), true, "".clone(), false)
+    let items: Vec<str> = []
+    for r in sorted_rows {
+        let pid = r.int("id")
+        let n = open_count_of(counts.clone(), pid)
+        items.push(json_obj([
+            ("id", json_num(pid)), ("name", json_str(r.text("name"))), ("color", json_str(r.text("color"))),
+            ("is_archived", json_bool(r.int("is_archived") != 0)), ("open_tasks", json_num(n)),
+            ("created_at", json_str(utc_text(r.text("created_at")))),
+        ]))
+    }
+    json_list(items)
+}
+
+pub fn project_get(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let pid = i64_arg(args.clone(), "project_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let rows = o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE id = ? AND workspace_id = ?", [int_value(pid), int_value(active)])?
+    if rows.len() == 0 { return json_err("project_not_found") }
+    json_ok([("project", project_json_exact(o, rows[0].clone())?)])
+}
+
+pub fn project_create(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let name = str_arg(args.clone(), "name", "")
+    let color = str_arg(args.clone(), "color", "")
+    let now = str_arg(args.clone(), "now", "")
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if role.len() == 0 { return json_err("workspace_not_found") }
+    if !role_can_write(role) { return json_err("forbidden") }
+    let cargs = json_obj([
+        ("workspace_id", json_num(active)), ("name", json_str(name)),
+        ("color", json_str(color)), ("created_by_id", json_num(user)), ("now", json_str(now)),
+    ])
+    let out = create_project(o, cargs)?
+    let .Some(v) = parse_json(out.clone()) else { return out.clone() }
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return out.clone() }
+    let pid = i64_arg(v, "project_id", 0)
+    let rows = o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE id = ?", [int_value(pid)])?
+    if rows.len() == 0 { return json_err("project_not_found") }
+    json_ok([("project", project_json_exact(o, rows[0].clone())?)])
+}
+
+pub fn project_update(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let pid = i64_arg(args.clone(), "project_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if role.len() == 0 { return json_err("workspace_not_found") }
+    if !role_can_write(role) { return json_err("forbidden") }
+    let pr = o.sql("SELECT id FROM tasks_project WHERE id = ? AND workspace_id = ?", [int_value(pid), int_value(active)])?
+    if pr.len() == 0 { return json_err("project_not_found") }
+    let uargs_pairs: Vec<(str, str)> = [("project_id", json_num(pid))]
+    if has_arg(args.clone(), "name") { uargs_pairs.push(("name", json_str(str_arg(args.clone(), "name", "")))) }
+    if has_arg(args.clone(), "color") { uargs_pairs.push(("color", json_str(str_arg(args.clone(), "color", "")))) }
+    if has_arg(args.clone(), "is_archived") { uargs_pairs.push(("is_archived", json_encode_value(json_at(args.clone(), "is_archived"), false))) }
+    let out = update_project(o, json_obj(uargs_pairs))?
+    let .Some(v) = parse_json(out.clone()) else { return out.clone() }
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return out.clone() }
+    let rows = o.sql("SELECT id, workspace_id, name, color, is_archived, created_at FROM tasks_project WHERE id = ?", [int_value(pid)])?
+    if rows.len() == 0 { return json_err("project_not_found") }
+    json_ok([("project", project_json_exact(o, rows[0].clone())?)])
+}
+
+pub fn project_delete(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let pid = i64_arg(args.clone(), "project_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if role.len() == 0 { return json_err("workspace_not_found") }
+    if !role_can_write(role) { return json_err("forbidden") }
+    let pr = o.sql("SELECT id FROM tasks_project WHERE id = ? AND workspace_id = ?", [int_value(pid), int_value(active)])?
+    if pr.len() == 0 { return json_err("project_not_found") }
+    delete_project(o, json_obj([("project_id", json_num(pid))]))?
+}
+
+fn status_json(r: cf.Row) -> str {
+    json_obj([
+        ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
+        ("slug", json_str(r.text("slug"))), ("order", json_num(r.int("order"))),
+        ("color", json_str(r.text("color"))), ("is_done", json_bool(r.int("is_done") != 0)),
+    ])
+}
+
+pub fn statuses_list(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let rows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(active)])?
+    let items: Vec<str> = []
+    for r in rows { items.push(status_json(r)) }
+    json_list(items)
+}
+
+pub fn status_read(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let slug = str_arg(args.clone(), "slug", "")
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if !readable_role(role) { return json_err("workspace_not_found") }
+    let rows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? AND slug = ?", [int_value(active), text_value(slug)])?
+    if rows.len() == 0 { return json_err("status_not_found") }
+    json_ok([("status", status_json(rows[0].clone()))])
+}
+
+pub fn status_check_admin(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if role.len() == 0 { return json_err("workspace_not_found") }
+    if !role_can_admin(role) { return json_err("forbidden") }
+    json_ok([("workspace_id", json_num(active))])
+}
+
+pub fn status_patch(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user = i64_arg(args.clone(), "user_id", 0)
+    let ws = i64_arg(args.clone(), "workspace_id", 0)
+    let slug = str_arg(args.clone(), "slug", "")
+    let color = str_arg(args.clone(), "color", "")
+    let has_color = value_bool(json_at(args.clone(), "has_color")) ?? true
+    let role = membership_role(o, user, ws)?
+    if role.len() == 0 { return json_err("workspace_not_found") }
+    if !role_can_admin(role) { return json_err("forbidden") }
+    let rows = o.sql("SELECT id FROM tasks_taskstatus WHERE workspace_id = ? AND slug = ?", [int_value(ws), text_value(slug)])?
+    if rows.len() == 0 { return json_err("status_not_found") }
+    if has_color {
+        o.exec("UPDATE tasks_taskstatus SET color = ? WHERE id = ?", [text_value(color), int_value(rows[0].int("id"))])?
+    }
+    let after = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE id = ?", [int_value(rows[0].int("id"))])?
+    json_ok([("status", status_json(after[0].clone()))])
+}
+
+// ── Body parsing and serializer-equivalent validation ───────────────────────
+
+pub fn api_body(req: cf.Request) -> Option<std.json.Value> {
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = vsuite.lower(ct_raw.clone())
+    if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
+        let parts = if ct.starts_with("multipart/form-data") {
+            let boundary = content_type_param(ct_raw.clone(), "boundary".clone())
+            text_form_parts(req.text(), boundary)
+        } else {
+            urlencoded_parts(req.text())
+        }
+        let pairs: Vec<(str, str)> = []
+        for p in parts {
+            if p.is_file { continue }
+            let mut_replaced = false
+            for k in 0..pairs.len() {
+                if pairs[k].0 == p.name { pairs[k] = (p.name.clone(), p.text.clone()); mut_replaced = true }
+            }
+            if !mut_replaced { pairs.push((p.name.clone(), p.text.clone())) }
+        }
+        let json_parts: Vec<(str, str)> = []
+        for kv in pairs { json_parts.push((kv.0.clone(), json_str(kv.1))) }
+        return .Some(parse_json(json_obj(json_parts)) ?? std.json.Value.Null)
+    }
+    parse_json(req.text())
+}
+
+fn valid_color(color: str) -> bool {
+    if color.len() == 0 { return true }
+    if color.len() != 7 || color.byte(0) != 35 { return false }
+    for i in 1..7 {
+        let c = color.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if !ok { return false }
+    }
+    true
+}
+
+struct ProjectInput {
+    pub has_name: bool
+    pub name: str
+    pub has_color: bool
+    pub color: str
+    pub has_arch: bool
+    pub arch: bool
+    pub err_json: str
+}
+
+fn validate_project(input: std.json.Value, partial: bool) -> ProjectInput {
+    let mut_has_name = false
+    let mut_name = ""
+    let mut_has_color = false
+    let mut_color = ""
+    let mut_has_arch = false
+    let mut_arch = false
+    let errs: Vec<(str, str)> = []
+    let doc = input
+    let .Object { keys, values } = doc else {
+        return ProjectInput { has_name: false, name: "", has_color: false, color: "", has_arch: false, arch: false, err_json: json_obj([("non_field_errors", json_list([json_str("Invalid data. Expected a dictionary, but got ${python_text(input)}.")]))]) }
+    }
+    let mut_has_key_name = false
+    let mut_has_key_color = false
+    let mut_has_key_arch = false
+    let name_v = std.json.Value.Null
+    let color_v = std.json.Value.Null
+    let arch_v = std.json.Value.Null
+    let mut_nv = std.json.Value.Null
+    let mut_cv = std.json.Value.Null
+    let mut_av = std.json.Value.Null
+    for i in 0..keys.len() {
+        if keys[i] == "name" { mut_has_key_name = true; mut_nv = values[i].clone() }
+        else if keys[i] == "color" { mut_has_key_color = true; mut_cv = values[i].clone() }
+        else if keys[i] == "is_archived" { mut_has_key_arch = true; mut_av = values[i].clone() }
+    }
+    // name
+    let mut_name_err = ""
+    if !mut_has_key_name {
+        if !partial { mut_name_err = "This field is required.".clone() }
+    } else {
+        match mut_nv.clone() {
+            .Null => mut_name_err = "This field may not be null.".clone(),
+            .Bool { .. } | .List { .. } | .Object { .. } => mut_name_err = "Not a valid string.".clone(),
+            .Number { value } => {
+                let s = value.text.clone();
+                let t = vsuite.trim(s)
+                if t.len() == 0 { mut_name_err = "This field may not be blank.".clone() }
+                else if std.text.char_count(t.clone()) > 100 { mut_name_err = "Ensure this field has no more than 100 characters.".clone() }
+                else { mut_has_name = true; mut_name = t }
+            },
+            .Str { value } => {
+                let t = vsuite.trim(value)
+                if t.len() == 0 { mut_name_err = "This field may not be blank.".clone() }
+                else if std.text.char_count(t.clone()) > 100 { mut_name_err = "Ensure this field has no more than 100 characters.".clone() }
+                else { mut_has_name = true; mut_name = t }
+            },
+        }
+    }
+    if mut_name_err.len() > 0 { errs.push(("name".clone(), mut_name_err)) }
+    // color
+    let mut_color_err = ""
+    if mut_has_key_color {
+        match mut_cv.clone() {
+            .Null => mut_color_err = "This field may not be null.".clone(),
+            other => {
+                let s = python_text(other.clone())
+                let valid = s == "marigold" || s == "teal" || s == "copper" || s == "rose" || s == "plum" || s == "sky" || s == "sage" || s == "slate"
+                if valid { mut_has_color = true; mut_color = s }
+                else { mut_color_err = "\"${s}\" is not a valid choice.".clone() }
+            },
+        }
+    }
+    if mut_color_err.len() > 0 { errs.push(("color".clone(), mut_color_err)) }
+    // is_archived
+    let mut_arch_err = ""
+    if mut_has_key_arch {
+        match mut_av.clone() {
+            .Null => mut_arch_err = "This field may not be null.".clone(),
+            .Bool { value } => { mut_has_arch = true; mut_arch = value },
+            .Number { value } => {
+                if value.text == "1" || value.text == "1.0" { mut_has_arch = true; mut_arch = true }
+                else if value.text == "0" || value.text == "0.0" { mut_has_arch = true; mut_arch = false }
+                else { mut_arch_err = "Must be a valid boolean.".clone() }
+            },
+            .Str { value } => {
+                let l = vsuite.lower(value.clone().trim())
+                if l == "true" || l == "1" || l == "yes" || l == "y" || l == "t" || l == "on" { mut_has_arch = true; mut_arch = true }
+                else if l == "false" || l == "0" || l == "no" || l == "n" || l == "f" || l == "off" || l.len() == 0 { mut_has_arch = true; mut_arch = false }
+                else { mut_arch_err = "Must be a valid boolean.".clone() }
+            },
+            _ => mut_arch_err = "Must be a valid boolean.".clone(),
+        }
+    }
+    if mut_arch_err.len() > 0 { errs.push(("is_archived".clone(), mut_arch_err)) }
+    let err_json: str = if errs.len() == 0 { "".clone() } else {
+        let parts: Vec<(str, str)> = []
+        for ei in 0..errs.len() { let e = errs[ei].clone(); parts.push((e.0, json_list([json_str(e.1)]))) }
+        json_obj(parts)
+    }
+    ProjectInput { has_name: mut_has_name, name: mut_name, has_color: mut_has_color, color: mut_color, has_arch: mut_has_arch, arch: mut_arch, err_json: err_json }
+}
+
+pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, norm: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
+    let user_id = i64_arg(auth.clone(), "id", 0)
+    // Workspaces
+    if norm == "/api/v1/workspaces" {
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+        let out = Data.call("api_workspaces", json_obj([("user_id", json_num(user_id))]))?
+        return .Some(api_json(200, out))
+    }
+    if norm.starts_with("/api/v1/workspaces/") { return .None }
+    // Assignees / Fields
+    if norm == "/api/v1/assignees" || norm == "/api/v1/fields" {
+        if method == "GET" || method == "HEAD" {
+            let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))])
+            let out = if norm == "/api/v1/assignees" { Data.call("api_assignees", args)? } else { Data.call("api_fields", args)? }
+            if out.starts_with("[") { return .Some(api_json(200, out)) }
+            let (_, v) = is_ok_result(out)
+            return .Some(map_domain_error(v, "catalog"))
+        }
+        // write permission checked before 405 (WorkspaceRolePermission)
+        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+        let (wok, wv) = is_ok_result(wr)
+        if !wok { return .Some(map_domain_error(wv, "catalog")) }
+        return .Some(method_not_allowed(method.clone()))
+    }
+    if norm.starts_with("/api/v1/assignees/") || norm.starts_with("/api/v1/fields/") { return .None }
+    // Projects
+    if norm == "/api/v1/projects" {
+        if method == "GET" || method == "HEAD" {
+            let pairs = query_pairs(req.query_string())
+            let archived = match query_get(pairs, "archived".clone()) { .Some(v) => v == "1" || v == "true", .None => false }
+            let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("archived", json_bool(archived))])
+            let out = Data.call("projects_list", args)?
+            if out.starts_with("[") { return .Some(api_json(200, out)) }
+            let (_, v) = is_ok_result(out)
+            return .Some(map_domain_error(v, "catalog"))
+        }
+        // unsafe requires write role before anything else
+        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+        let (wok, wv) = is_ok_result(wr)
+        if !wok { return .Some(map_domain_error(wv, "catalog")) }
+        let active_ws = i64_arg(wv, "workspace_id", 0)
+        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+        let .Some(body) = api_body(req.clone()) else { return .Some(api_detail(400, "JSON parse error.")) }
+        let val = validate_project(body, false)
+        if val.err_json.len() > 0 { return .Some(api_json(400, val.err_json)) }
+        let mut_pairs: Vec<(str, str)> = [
+            ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)),
+            ("name", json_str(val.name.clone())), ("now", json_str(request_time(req.clone()))),
+        ]
+        if val.has_color { mut_pairs.push(("color", json_str(val.color.clone()))) }
+        let out = Data.call("project_create", json_obj(with_receipt(req.clone(), mut_pairs)))?
+        let .Some(v) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let err = str_arg(v.clone(), "error", "")
+            if err == "project_exists" {
+                let msg = str_arg(v, "message", "There's already a project called ${val.name}.")
+                return .Some(api_json(400, json_obj([("name", json_list([json_str(msg)]))])))
+            }
+            return .Some(map_domain_error(v, "catalog"))
+        }
+        let p = json_at(v, "project")
+        return .Some(api_json(201, json_encode_value(p, false)))
+    }
+    if norm.starts_with("/api/v1/projects/") {
+        let rest = norm["/api/v1/projects/".len()..norm.len()].clone()
+        if rest.contains("/") || rest.len() == 0 { return .None }
+        let pid = parse_int_seg(rest.clone())
+        if pid <= 0 && rest != "0" { return .Some(api_detail(404, "Not found.")) }
+        // permission: GET safe any member; unsafe write
+        if method == "GET" || method == "HEAD" {
+            let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("project_id", json_num(pid))])
+            let out = Data.call("project_get", args)?
+            let (ok, v) = is_ok_result(out)
+            if !ok { return .Some(map_domain_error(v, "catalog")) }
+            return .Some(api_json(200, json_encode_value(json_at(v, "project"), false)))
+        }
+        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+        let (wok, wv) = is_ok_result(wr)
+        if !wok { return .Some(map_domain_error(wv, "catalog")) }
+        let active_ws = i64_arg(wv, "workspace_id", 0)
+        if method != "PATCH" && method != "DELETE" { return .Some(method_not_allowed(method.clone())) }
+        // view get_object before serializer validation
+        let gargs = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])
+        let gout = Data.call("project_get", gargs)?
+        let (gok, gv) = is_ok_result(gout)
+        if !gok { return .Some(map_domain_error(gv, "catalog")) }
+        if method == "DELETE" {
+            let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])
+            let out = Data.call("project_delete", json_obj(with_receipt(req.clone(), [("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])))?
+            let (ok, v) = is_ok_result(out)
+            if !ok { return .Some(map_domain_error(v, "catalog")) }
+            return .Some(api_no_content())
+        }
+        let .Some(body) = api_body(req.clone()) else { return .Some(api_detail(400, "JSON parse error.")) }
+        let val = validate_project(body, true)
+        if val.err_json.len() > 0 { return .Some(api_json(400, val.err_json)) }
+        let mut_pairs: Vec<(str, str)> = [
+            ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid)),
+        ]
+        if val.has_name { mut_pairs.push(("name", json_str(val.name.clone()))) }
+        if val.has_color { mut_pairs.push(("color", json_str(val.color.clone()))) }
+        if val.has_arch { mut_pairs.push(("is_archived", json_bool(val.arch))) }
+        let out = Data.call("project_update", json_obj(with_receipt(req.clone(), mut_pairs)))?
+        let .Some(v) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let err = str_arg(v.clone(), "error", "")
+            if err == "project_exists" || err == "restore_conflict" || err == "name_required" || err == "name_too_long" {
+                let msg = str_arg(v, "message", "There's already a project called ${val.name}.")
+                return .Some(api_json(400, json_obj([("detail", json_list([json_str(msg)]))])))
+            }
+            return .Some(map_domain_error(v, "catalog"))
+        }
+        let p = json_at(v, "project")
+        return .Some(api_json(200, json_encode_value(p, false)))
+    }
+    // Statuses
+    if norm == "/api/v1/statuses" {
+        if method != "GET" && method != "HEAD" {
+            let chk = Data.call("status_check_admin", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+            let (cok, cv) = is_ok_result(chk)
+            if !cok { return .Some(map_domain_error(cv, "catalog")) }
+            return .Some(method_not_allowed(method.clone()))
+        }
+        let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))])
+        let out = Data.call("statuses_list", args)?
+        if out.starts_with("[") { return .Some(api_json(200, out)) }
+        let (_, v) = is_ok_result(out)
+        return .Some(map_domain_error(v, "catalog"))
+    }
+    if norm.starts_with("/api/v1/statuses/") {
+        let slug = norm["/api/v1/statuses/".len()..norm.len()].clone()
+        if slug.contains("/") || slug.len() == 0 { return .None }
+        if method == "GET" || method == "HEAD" {
+            let out = Data.call("status_read", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("slug", json_str(slug))]))?
+            let (ok, v) = is_ok_result(out)
+            if !ok { return .Some(map_domain_error(v, "catalog")) }
+            return .Some(api_json(200, json_encode_value(json_at(v, "status"), false)))
+        }
+        let chk = Data.call("status_check_admin", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+        let (cok, cv) = is_ok_result(chk)
+        if !cok { return .Some(map_domain_error(cv, "catalog")) }
+        let active_ws = i64_arg(cv, "workspace_id", 0)
+        if method != "PATCH" { return .Some(method_not_allowed(method.clone())) }
+        // get_object before serializer validation
+        let gout = Data.call("status_read", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("slug", json_str(slug.clone()))]))?
+        let (gok, gv) = is_ok_result(gout)
+        if !gok { return .Some(map_domain_error(gv, "catalog")) }
+        let .Some(body) = api_body(req.clone()) else { return .Some(api_detail(400, "JSON parse error.")) }
+        let .Object { keys, values } = body else { return .Some(api_detail(400, "Invalid data.")) }
+        let has_color = false
+        let color_v = std.json.Value.Null
+        for i in 0..keys.len() { if keys[i] == "color" { has_color = true; color_v = values[i].clone() } }
+        let color_s = ""
+        if has_color {
+            match color_v.clone() {
+                .Null => {
+                    // ModelSerializer CharField allow_null false
+                    return .Some(api_json(400, json_obj([("color", json_list([json_str("This field may not be null.")]))])))
+                },
+                .Str { value } => color_s = value,
+                .Number { value } => color_s = value.text,
+                .Bool { value } => color_s = if value { "True".clone() } else { "False".clone() },
+                _ => return .Some(api_json(400, json_obj([("color", json_list([json_str("Not a valid string.")]))])))
+            }
+        }
+        // DRF CharField max_length=7 error before our colour rule; port rule also rejects >7 as colour error.
+        if has_color {
+            if std.text.char_count(color_s.clone()) > 7 {
+                // BUGS #3: validate as colour, 400 (Django stores/500s)
+            }
+            if !valid_color(color_s.clone()) {
+                return .Some(api_json(400, json_obj([("color", json_list([json_str("Enter a valid color: empty or #RRGGBB.")]))])))
+            }
+        }
+        let out = Data.call("status_patch", json_obj(with_receipt(req.clone(), [
+            ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)),
+            ("slug", json_str(slug)), ("color", json_str(color_s)), ("has_color", json_bool(has_color)),
+        ])))?
+        let (ok, v) = is_ok_result(out)
+        if !ok { return .Some(map_domain_error(v, "catalog")) }
+        return .Some(api_json(200, json_encode_value(json_at(v, "status"), false)))
+    }
+    .None
+}
+
+// ── Router format suffixes, root, schema/docs ───────────────────────────────
+
+fn api_format_allowed(base: str) -> bool {
+    if base == "/api/v1/" { return true }
+    if base == "/api/v1/workspaces/" || base == "/api/v1/agents/" || base == "/api/v1/fields/" || base == "/api/v1/assignees/" { return true }
+    if base == "/api/v1/statuses/" { return true }
+    if base == "/api/v1/statuses/" || base.starts_with("/api/v1/statuses/") {
+        let rest = base["/api/v1/statuses/".len()..base.len()].clone()
+        if rest.len() > 1 && rest.ends_with("/") {
+            let mid = rest[0..rest.len() - 1].clone()
+            return !mid.contains("/")
+        }
+    }
+    if base.starts_with("/api/v1/tasks/") { return true }
+    if base == "/api/v1/projects/" { return true }
+    if base.starts_with("/api/v1/projects/") {
+        let rest = base["/api/v1/projects/".len()..base.len()].clone()
+        if rest.len() > 1 && rest.ends_with("/") {
+            let mid = rest[0..rest.len() - 1].clone()
+            return !mid.contains("/")
+        }
+    }
+    if base.starts_with("/api/v1/comments/") {
+        let rest = base["/api/v1/comments/".len()..base.len()].clone()
+        if rest.len() > 1 && rest.ends_with("/") {
+            let mid = rest[0..rest.len() - 1].clone()
+            return !mid.contains("/")
+        }
+    }
+    if base.starts_with("/api/v1/attachments/") { return true }
+    false
+}
+
+/// Splits a DRF router format suffix from a path. Returns (effective path with trailing slash, format).
+pub fn api_format_path(path: str) -> (str, str) {
+    if !path.starts_with("/api/v1/") { return (path.clone(), "".clone()) }
+    let trimmed = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    let slash: u64 = trimmed.find_from("/", 8) ?? 0
+    // find last slash
+    let mut_last: u64 = 0
+    for i in 0..trimmed.len() { if trimmed.byte(i) == 47 { mut_last = i } }
+    let segment = trimmed[mut_last + 1..trimmed.len()].clone()
+    if segment.contains("/") { return (path.clone(), "".clone()) }
+    let dot: u64 = segment.find(".") ?? segment.len()
+    if dot >= segment.len() { return (path.clone(), "".clone()) }
+    if dot == 0 && mut_last != 7 { return (path.clone(), "".clone()) }
+    // exactly one dot
+    let prefix = segment[0..dot].clone()
+    let suffix = segment[dot + 1..segment.len()].clone()
+    if prefix.contains(".") || suffix.len() == 0 { return (path.clone(), "".clone()) }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { return (path.clone(), "".clone()) }
+    }
+    let dir = trimmed[0..mut_last + 1].clone()
+    // root: /api/v1/.json has segment .json and dir /api/v1/
+    if mut_last == 7 && prefix.len() == 0 {
+        let base = dir.clone()
+        if api_format_allowed(base.clone()) { return (base, suffix) }
+        return (path.clone(), "".clone())
+    }
+    if prefix.len() == 0 { return (path.clone(), "".clone()) }
+    let base = "${dir}${prefix}/"
+    if api_format_allowed(base.clone()) { return (base, suffix) }
+    (path.clone(), "".clone())
+}
+
+pub fn api_query_format(qs: str) -> str {
+    let pairs = query_pairs(qs)
+    let mut_found = ""
+    for p in pairs { if p.key == "format" { mut_found = p.val.clone() } }
+    mut_found
+}
+
+/// The answer as a page, for ?format=api.
+pub fn browsable_response(req: cf.Request, move res: cf.Response) -> cf.Response needs { cf.Vars } fails { cf.BindingError } {
+    if req.method == "HEAD" { return res }
+    if res.status == 204 || res.status == 304 { return res }
+    let ct = res.headers.get("content-type") ?? ""
+    if !ct.starts_with("application/json") { return res }
+    let body = std.text.from_utf8_lossy(res.body.view_of())
+    let html = draw("api/answer.html", [("answer", .Text(body))])?
+    let out = cf.Response { status: res.status, headers: res.headers.clone(), body: std.bytes.Bytes.new(), log: "" }
+    out.headers.set("content-type", "text/html; charset=utf-8")
+    out.body.push_str(html)
+    out
+}
+
+pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Response> needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    let norm = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    if norm != "/api/schema" && norm != "/api/docs" && norm != "/api/redoc" { return .None }
+    let allow = "GET, HEAD, OPTIONS".clone()
+    if norm == "/api/schema" {
+        if method == "OPTIONS" {
+            let r = cf.Response.text(200, schema_options())
+            r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        if method != "GET" && method != "HEAD" {
+            let body = "detail:\n  string: Method \"${method}\" not allowed.\n  code: method_not_allowed\n"
+            let r = cf.Response.text(405, body)
+            r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        let accept = vsuite.lower(req.header("accept") ?? "")
+        let mut_want_json = false
+        let fmtq_raw = api_query_format(cf.Request.query_string(req.clone()))
+        let fmtq = fmtq_raw.clone()
+        let mut_json_ct = "application/vnd.oai.openapi+json".clone()
+        if fmtq.len() > 0 {
+            if fmtq == "json" { mut_want_json = true }
+            else if fmtq == "yaml" { mut_want_json = false }
+            else {
+                let r = cf.Response.text(404, "detail:\n  string: Not found.\n  code: not_found\n")
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+                r.headers.set("allow", allow)
+                return .Some(r)
+            }
+        } else {
+            if accept.contains("text/html") {
+                let r = cf.Response.text(406, "detail:\n  string: Could not satisfy the request Accept header.\n  code: not_acceptable\n")
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+                r.headers.set("allow", allow)
+                return .Some(r)
+            }
+            if accept.contains("application/json") { mut_want_json = true; mut_json_ct = "application/json".clone() }
+            else if accept.contains("+json") { mut_want_json = true; mut_json_ct = "application/vnd.oai.openapi+json".clone() }
+        }
+        let body = if mut_want_json { schema_json() } else { schema_yaml() }
+        let r = cf.Response.text(200, body)
+        if mut_want_json {
+            r.headers.set("content-type", mut_json_ct)
+            r.headers.set("content-disposition", "inline; filename=\"vtodo API.json\"")
+        } else {
+            if accept.contains("application/yaml") && fmtq.len() == 0 {
+                r.headers.set("content-type", "application/yaml; charset=utf-8")
+            } else {
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            }
+            r.headers.set("content-disposition", "inline; filename=\"vtodo API.yaml\"")
+        }
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    if norm == "/api/docs" {
+        if method == "GET" || method == "HEAD" {
+            let token = vsuite.new_csrf_token()?
+            let body = draw("api/docs.html", [("csrf_token", .Text(token))])?
+            let r = cf.Response.html(200, body)
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        if method == "OPTIONS" {
+            let r = cf.Response.html(500, error_page())
+            return .Some(r)
+        }
+        let r = cf.Response.text(405, "405 Method Not Allowed")
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    // redoc
+    if method == "GET" || method == "HEAD" {
+        let r = cf.Response.html(200, draw("api/redoc.html", [
+            ("title", .Text("vtodo API")), ("schema_url", .Text("/api/schema/")),
+            ("script_url", .Text("https://cdn.jsdelivr.net/npm/redoc@latest/bundles/redoc.standalone.js")),
+        ])?)
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    if method == "OPTIONS" {
+        let r = cf.Response.html(200, draw("api/redoc.html", [("title", .Text("Redoc"))])?)
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    let r = cf.Response.text(405, "405 Method Not Allowed")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r.headers.set("allow", allow)
+    .Some(r)
+}

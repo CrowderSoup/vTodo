@@ -1,0 +1,130 @@
+/// A task's files on the web. The browser sends the bytes to the bucket itself; here a
+/// signed address is asked for, an upload finished, a link handed out or a file deleted.
+namespace vtodo
+
+/// int(size) of a JSON value: None where Python raises.
+fn json_length(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        .Str { value } => python_int(value.clone()),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !t.contains(".") && !t.contains("e") && !t.contains("E") { return python_int(t) }
+            let f = try { std.num.parse_f64(t)? } catch { _ => return .None }
+            if f != f { return .None }
+            if f > 4.0e18 { return .Some(PYTHON_BIG_INT) }
+            if f < -4.0e18 { return .Some(-PYTHON_BIG_INT) }
+            .Some(f.trunc().to_i64())
+        },
+        _ => .None,
+    }
+}
+
+/// A key written twice counts as its last value, as in Python.
+fn last_item(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let out: Option<std.json.Value> = .None
+    for i in 0..keys.len() { if keys[i] == key { out = .Some(values[i].clone()) } }
+    out
+}
+
+fn answer_kind(v: std.json.Value) -> str { if answer_is_ok(v.clone()) { str_arg(json_at(v, "answer"), "kind", "") } else { "" } }
+
+/// apps.attachments.views.AttachmentStartView after the rights check.
+fn attachment_start(ctx: PageCtx, ws: i64) -> cf.Response needs { cf.Vars, cf.Fetch } {
+    let raw: str = try { std.text.from_utf8(ctx.req.body.clone())? } catch { _ => "" }
+    if raw.starts_with("\u{feff}") { raw = raw[3..raw.len()].clone() }
+    let doc: std.json.Value = .Null
+    if raw.len() > 0 { doc = parse_json(raw) ?? std.json.Value.Null }
+    let .Some(size) = json_length((last_item(doc.clone(), "size") ?? std.json.Value.Null)) else { return page_json_error(ctx, 400, "Send filename, content_type and size.") }
+    let filename = if last_item(doc.clone(), "filename") is .Some(x) { python_str(x) } else { "" }
+    let declared = if last_item(doc, "content_type") is .Some(x) { python_str(x) } else { "" }
+    let ctype = guess_type(filename.clone(), declared)
+    let (wrong, code) = check_declared_file(python_strip(filename.clone()), ctype.clone(), size)
+    if wrong.len() > 0 { return page_json_error(ctx, code, wrong) }
+    if !uploads_enabled() { return page_json_error(ctx, 503, "Attachments aren't available right now.") }
+    match vupload_call("POST", "/v1/uploads", .Some(upload_create_json(attachment_owner(ws), filename, ctype, size))) {
+        .Err(e) => {
+            let (message, status) = vupload_error_detail(e)
+            page_json_error(ctx, status, message)
+        },
+        .Ok(got) => {
+            let v = parse_json(got.body.clone()) ?? std.json.Value.Null
+            let id = str_arg(json_at(v.clone(), "file"), "id", "")
+            if id.len() == 0 { return page_json_error(ctx, 503, "Attachments aren't available right now. Try again in a moment.") }
+            json_page(ctx, 201, parse_json(json_obj([
+                ("file_id", json_str(id)), ("upload_url", json_str(str_arg(v.clone(), "upload_url", ""))), ("upload_method", json_str(str_arg(v.clone(), "upload_method", ""))),
+                ("upload_headers", json_encode_value(json_at(v.clone(), "upload_headers"), false)), ("expires_at", json_str(str_arg(v, "expires_at", ""))),
+            ])) ?? std.json.Value.Null)
+        },
+    }
+}
+
+/// What vUpload says about a finished upload: (its description, "") or (null, the sentence to show).
+fn attachment_complete(file_id: str, ws: i64) -> (str, str) needs { cf.Vars, cf.Fetch } {
+    if !uploads_enabled() { return ("null", "Attachments aren't available right now.") }
+    let found = match vupload_call("GET", "/v1/files/${file_id}", .None) { .Ok(r) => r, .Err(e) => return ("null", vupload_error_detail(e).0) }
+    if str_arg(parse_json(found.body.clone()) ?? std.json.Value.Null, "owner", "") != attachment_owner(ws) { return ("null", "That upload wasn't found.") }
+    match vupload_call("POST", "/v1/files/${file_id}/complete", .None) {
+        .Ok(r) => (r.body.clone(), ""),
+        .Err(e) => ("null", vupload_error_detail(e).0),
+    }
+}
+
+fn attachment_answer(ctx: PageCtx, route: ProjectRoute, params: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+    let act = route.action.clone()
+    let extra = "{}"
+    let file_id = ""
+    if act == "att_finish" {
+        let given = python_uuid(param_get(parse_json(params.clone()) ?? std.json.Value.Null, "file_id"))
+        if given is .Some(id) { file_id = id }
+        extra = json_obj([("file_id", json_str(file_id.clone())), ("error", json_str(if file_id.len() == 0 { "That upload wasn't found." } else { "" }))])
+    }
+    let .Some(v) = page_action_call(ctx.clone(), route.clone(), act.clone(), params.clone(), extra)? else { return busy_page(ctx) }
+    let kind = answer_kind(v.clone())
+    let a = json_at(v.clone(), "answer")
+    if kind == "start" {
+        let res = attachment_start(ctx.clone(), i64_arg(a, "workspace_id", 0))
+        if res.status < 500 && (value_bool(json_at(v, "session_changed")) ?? false) {
+            let .Some(saved) = page_action_call(ctx.clone(), route, act, "{}", "{\"save\":true}")? else { return busy_page(ctx) }
+            answer_cookies(ctx, saved, mut res)
+        }
+        return res
+    }
+    if kind == "ask" {
+        let (info, error) = attachment_complete(file_id.clone(), i64_arg(a, "workspace_id", 0))
+        let known = json_obj([("file_id", json_str(file_id)), ("error", json_str(error)), ("info", if parse_json(info.clone()) is .Some(_) { info } else { "null" })])
+        let .Some(done) = page_action_call(ctx.clone(), route.clone(), act, params, known)? else { return busy_page(ctx) }
+        return page_action_answer(ctx, route, done)?
+    }
+    if kind == "file" {
+        let q = query_pairs(ctx.query.clone())
+        let inline = (query_get(q, "inline") ?? "") == "1" && (value_bool(json_at(a.clone(), "is_image")) ?? false)
+        let message = "Attachments aren't available right now."
+        let status: i64 = 503
+        if uploads_enabled() {
+            match download_url(str_arg(a, "file_id", ""), inline) {
+                .Ok(url) => {
+                    let res = page_redirect(iri_to_uri(url), ctx.origin.clone())
+                    res.headers.set("cache-control", "private, no-store")
+                    res.headers.set("referrer-policy", "no-referrer")
+                    return res
+                },
+                .Err(e) => { let (m, s) = vupload_error_detail(e); message = m; status = s },
+            }
+        }
+        let .Some(page) = page_action_call(ctx.clone(), route.clone(), "att_unavailable", "{}", json_obj([("status", json_num(status))]))? else { return busy_page(ctx) }
+        if answer_kind(page.clone()) != "page" { return page_action_answer(ctx, route, page)? }
+        let pa = json_at(page.clone(), "answer")
+        let html = draw_page(ctx, "task/attachment_unavailable.html", json_at(pa, "shell"), json_at(pa, "user"), [("message", .Text(message))])?
+        let res = html_page(status.to_u16(), html, ctx.origin.clone(), true)
+        attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms)
+        answer_cookies(ctx, page, mut res)
+        return res
+    }
+    if act == "att_delete" && (kind == "files" || kind == "comments") {
+        // Saved already; if vUpload can't be reached the delete stays queued for the timer.
+        let _ = try { process_outbox()? } catch { _ => 0 }
+    }
+    page_action_answer(ctx, route, v)?
+}

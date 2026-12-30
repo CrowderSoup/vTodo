@@ -1,0 +1,52 @@
+/// What blood-web's Worker calls: `start` with a request, `resume` for its answer, `flush` when the answer
+/// didn't fit, `close`. A call to the object or to another site waits inside
+/// `resume`, so there is only ever one. What the Durable Object calls: `cf_object_atomic` and `cf_object_waiting`.
+namespace vtodo.worker
+
+/// `raw` is the request, and then the answer.
+priv struct Conn { raw: Vec<u8> }
+
+@export("bw_http_start")
+pub fn bw_http_start(raw: [u8]) -> u64 { std.hot.box_new(Conn { raw: raw.to_vec() }) }
+
+@export("bw_http_resume")
+pub fn bw_http_resume(handle: u64, req_id: u32, status: u32, body: [u8], mut out: [u8]) -> u32 {
+    let _ = (req_id, status, body.len())
+    let .Some(conn) = std.hot.try_box_take<Conn>(handle) else { return 0 }
+    let answer: str = provide { cf.host.Worker, vtodo.Data.Live } { cf.host.answer(vtodo.answer(cf.Request.read(conn.raw))) }
+    let n = put(answer, mut out)
+    conn.raw = if n.to_u64() > out.len() { std.slice.to_vec(answer) } else { [] }
+    let _ = std.hot.try_box_put<Conn>(handle, move conn)
+    n
+}
+
+@export("bw_http_flush")
+pub fn bw_http_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(conn) = std.hot.try_box_take<Conn>(handle) else { return 0 }
+    let n = put(conn.raw, mut out)
+    let _ = std.hot.try_box_put<Conn>(handle, move conn)
+    n
+}
+
+@export("bw_http_close")
+pub fn bw_http_close(handle: u64) -> u32 { if std.hot.try_box_drop<Conn>(handle) { 1 } else { 0 } }
+
+/// Copies `s` if it fits, and says how long it is.
+priv fn put(s: [u8], mut out: [u8]) -> u32 {
+    if s.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, s) }
+    s.len().to_u32()
+}
+
+/// Runs an operation of the object in one transaction (cloudflare.js opens it).
+@export("cf_object_atomic")
+pub fn cf_object_atomic(op: [u8], args: [u8]) { provide { cf.host.Object } { run(op, args, true) } }
+
+/// Runs one that may wait.
+@export("cf_object_waiting")
+pub fn cf_object_waiting(op: [u8], args: [u8]) { provide { cf.host.Object } { run(op, args, false) } }
+
+priv fn run(op: [u8], args: [u8], atomic: bool) needs { cf.host.Sys, cf.Storage, cf.Sockets, cf.Vars, cf.Intl, cf.R2 } {
+    try {
+        cf.host.Sys.reply(1, vtodo.run_operation(cf.Durable {}, std.text.from_utf8_lossy(op), std.text.from_utf8_lossy(args), atomic)?)
+    } catch { cf.BindingError { reason, .. } => cf.host.Sys.reply(0, reason) }
+}

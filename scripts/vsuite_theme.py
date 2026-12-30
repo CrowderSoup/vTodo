@@ -3,15 +3,15 @@
 vTodo and vJournal share their colours, type, frame and Markdown editor.
 They live in the vJournal repository: packages/theme, and the editor built
 from packages/editor (server/static/web/vsuite-editor.js). vTodo keeps a
-copy of the files it uses in static/vendor/vsuite-theme/, with SOURCE.json
+copy of the files it uses in worker/static/vendor/vsuite-theme/, with SOURCE.json
 saying which vJournal commit they came from and each file's sha256.
 
-    uv run python scripts/vsuite_theme.py ../vJournal   # update from a checkout
-    uv run python scripts/vsuite_theme.py --check       # the copy is untouched
+    python3 scripts/vsuite_theme.py ../vJournal   # update from a checkout
+    python3 scripts/vsuite_theme.py --check       # the copy is untouched
 
 Never edit the copies: change them in vJournal (and rebuild its web
 assets, for the editor), then update.
-tests/test_vsuite_theme.py runs the check in CI.
+worker/ci/test.sh runs the check in CI.
 """
 
 import argparse
@@ -30,7 +30,7 @@ SOURCES = {
     "vsuite-editor.js": "server/static/web/vsuite-editor.js",
 }
 FILES = list(SOURCES)
-VENDOR = Path(__file__).resolve().parent.parent / "static" / "vendor" / "vsuite-theme"
+VENDOR = Path(__file__).resolve().parent.parent / "worker" / "static" / "vendor" / "vsuite-theme"
 SOURCE = VENDOR / "SOURCE.json"
 
 
@@ -75,7 +75,7 @@ def update(checkout):
 def problems():
     """What's wrong with the copy, or [] when it's as SOURCE.json says."""
     if not SOURCE.exists():
-        return ["static/vendor/vsuite-theme/SOURCE.json is missing"]
+        return ["worker/static/vendor/vsuite-theme/SOURCE.json is missing"]
     source = json.loads(SOURCE.read_text())
     found = []
     if sorted(source.get("files", {})) != sorted(FILES):

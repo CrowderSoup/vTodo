@@ -10,9 +10,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.dirname(HERE)
@@ -21,7 +23,96 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(ROOT), "vSuite-blood", "common", "backup"))
 import restore
 import backup as common_backup
-import export as move_export
+
+
+def pk_text(v):
+    if v is None:
+        return ""
+    return str(v)
+
+
+def target_schema():
+    """Read table columns, primary keys and FK edges from the reviewed schema SQL."""
+    sql = (Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql").read_text()
+    tables = {}
+    edges = {}
+    for stmt in sql.split(";"):
+        s = stmt.strip()
+        m = re.match(r'CREATE TABLE "([^"]+)" \((.*)\)$', s, re.S)
+        if not m:
+            continue
+        name = m.group(1)
+        body = m.group(2)
+        parts = []
+        depth = 0
+        start = 0
+        quote = False
+        for i, c in enumerate(body):
+            if c == '"':
+                quote = not quote
+            if quote:
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            elif c == "," and depth == 0:
+                parts.append(body[start:i].strip())
+                start = i + 1
+        parts.append(body[start:].strip())
+        cols = []
+        pk = None
+        auto = False
+        refs = []
+        self_refs = {}
+        for part in parts:
+            cm = re.match(r'"([^"]+)"', part)
+            if not cm:
+                continue
+            col = cm.group(1)
+            cols.append(col)
+            if re.search(r"PRIMARY KEY", part, re.I):
+                pk = col
+                if re.search(r"AUTOINCREMENT", part, re.I):
+                    auto = True
+            rm = re.search(r'REFERENCES "([^"]+)"', part)
+            if rm:
+                if rm.group(1) == name:
+                    self_refs[col] = rm.group(1)
+                else:
+                    refs.append(rm.group(1))
+        tables[name] = {"columns": cols, "pk": pk, "auto": auto, "self_refs": self_refs}
+        edges[name] = sorted(set(refs))
+    # Include tables with no outgoing edges (isolated) for loading.
+    order = topo_groups(tables.keys(), edges)
+    return tables, order
+
+
+def topo_groups(names, edges):
+    """Kahn topological order, returning singleton groups (SQLite FK cycles are kept in sorted order
+    and loaded by the loader's transaction; the reviewed dump has none in the fixture)."""
+    names = sorted(names)
+    indeg = {n: 0 for n in names}
+    dependents = {n: [] for n in names}
+    for n in names:
+        for p in edges.get(n, []):
+            if p in indeg:
+                dependents[p].append(n)
+                indeg[n] += 1
+    ready = sorted([n for n in names if indeg[n] == 0])
+    out = []
+    while ready:
+        n = ready.pop(0)
+        out.append([n])
+        for d in sorted(dependents[n]):
+            indeg[d] -= 1
+            if indeg[d] == 0:
+                ready.append(d)
+                ready.sort()
+    if len(out) != len(names):
+        remaining = [n for n in names if not any(n in g for g in out)]
+        out.append(remaining)  # cycle: load together in one unit
+    return out
 
 
 class Object:
@@ -95,14 +186,14 @@ class Object:
             if dict_rows and refs:
                 pk = info["pk"]
                 ref_col = next(iter(refs))
-                by_pk = {move_export.pk_text(r.get(pk)): r for r in dict_rows}
+                by_pk = {pk_text(r.get(pk)): r for r in dict_rows}
                 emitted, ordered, remaining = set(), [], list(dict_rows)
                 while remaining:
                     progressed, rest = False, []
                     for r in remaining:
                         par = r.get(ref_col)
-                        if par is None or move_export.pk_text(par) in emitted or move_export.pk_text(par) not in by_pk:
-                            ordered.append(r); emitted.add(move_export.pk_text(r.get(pk))); progressed = True
+                        if par is None or pk_text(par) in emitted or pk_text(par) not in by_pk:
+                            ordered.append(r); emitted.add(pk_text(r.get(pk))); progressed = True
                         else:
                             rest.append(r)
                     remaining = rest
@@ -231,7 +322,7 @@ class VTodo(restore.App):
         self.backup_run = run
         self.manifest_sha = str(meta.get("sha256", ""))
         manifest_tables = {t.get("table") for t in manifest.get("tables", []) if isinstance(t, dict) and t.get("table")}
-        schema, groups = move_export.target_schema()
+        schema, groups = target_schema()
         order = [t for group in groups for t in group]
         if set(order) != manifest_tables:
             raise restore.RestoreError(f"the export has other tables than this app: {sorted(manifest_tables ^ set(order))}")

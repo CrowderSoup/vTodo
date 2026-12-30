@@ -1,0 +1,273 @@
+/// REST API: exporting and importing iCalendar files, as JSON or multipart.
+namespace vtodo
+
+struct FormPart {
+    pub name: str
+    pub filename: str
+    pub is_file: bool
+    pub text: str
+}
+
+fn lower_text(s: str) -> str { vsuite.lower(s.clone()) }
+
+fn content_type_param(ct: str, key: str) -> str {
+    for part in ct.split(";") {
+        let p = part.trim()
+        let eq: u64 = p.find("=") ?? p.len()
+        if eq >= p.len() { continue }
+        let k = lower_text(p[0..eq].trim().clone())
+        if k == key {
+            let v = p[eq + 1..p.len()].trim()
+            let start: u64 = if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 { 1 } else { 0 }
+            let end: u64 = if start == 1 { v.len() - 1 } else { v.len() }
+            return v[start..end].clone()
+        }
+    }
+    ""
+}
+
+fn header_param_all(line: str) -> Vec<(str, str)> {
+    // line is full header value, e.g. form-data; name="file"; filename="a.ics"
+    let parts = split_unquoted(line.clone(), 59)
+    let out: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let raw = parts[i].clone()
+        let eq: u64 = raw.find("=") ?? raw.len()
+        if eq >= raw.len() { continue }
+        let k = lower_text(raw[0..eq].trim().clone())
+        let val = raw[eq + 1..raw.len()].trim()
+        let start: u64 = if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 { 1 } else { 0 }
+        let end: u64 = if start == 1 { val.len() - 1 } else { val.len() }
+        out.push((k, val[start..end].clone()))
+    }
+    out
+}
+
+fn text_form_parts(body: str, boundary: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    let delim = "--${boundary}"
+    let mut_at: u64 = try { body.find(delim.clone())? } catch { _ => return out }
+    loop {
+        mut_at += delim.len()
+        let a_u = mut_at
+        if a_u >= body.len() || body[a_u..body.len()].starts_with("--") { break }
+        let head_start: u64 = body.find_from("\r\n", a_u) ?? body.len()
+        if head_start >= body.len() { break }
+        let head_end: u64 = body.find_from("\r\n\r\n", head_start) ?? body.len()
+        if head_end >= body.len() { break }
+        let next: u64 = body.find_from("\r\n${delim}", head_end + 4) ?? body.len()
+        if next >= body.len() { break }
+        let head = body[head_start + 2..head_end].clone()
+        let text = body[head_end + 4..next].clone()
+        let mut_name = ""
+        let mut_filename = ""
+        let mut_has_filename = false
+        for line in head.split("\r\n") {
+            let colon: u64 = line.find(":") ?? line.len()
+            if colon >= line.len() { continue }
+            let k = lower_text(line[0..colon].trim().clone())
+            if k == "content-disposition" {
+                let params = header_param_all(line[colon + 1..line.len()].clone())
+                for kv in params {
+                    if kv.0 == "name" { mut_name = kv.1.clone() }
+                    else if kv.0 == "filename" { mut_filename = kv.1.clone(); mut_has_filename = true }
+                }
+            }
+        }
+        if mut_name.len() > 0 {
+            out.push(FormPart { name: mut_name, filename: mut_filename, is_file: mut_has_filename, text: text })
+        }
+        mut_at = next + 2
+        if mut_at >= body.len() { break }
+    }
+    out
+}
+
+fn urlencoded_parts(body: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    if body.len() == 0 { return out }
+    for pair in body.split("&") {
+        if pair.len() == 0 { continue }
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k = cf.url_decode(pair[0..eq].clone(), true)
+        let v = if eq < pair.len() { cf.url_decode(pair[eq + 1..pair.len()].clone(), true) } else { "" }
+        out.push(FormPart { name: k, filename: "".clone(), is_file: false, text: v })
+    }
+    out
+}
+
+fn form_last_field(parts: Vec<FormPart>, name: str) -> Option<str> {
+    let mut_found: Option<str> = .None
+    for p in parts { if !p.is_file && p.name == name { mut_found = .Some(p.text.clone()) } }
+    mut_found
+}
+
+fn form_file(parts: Vec<FormPart>, name: str) -> Option<FormPart> {
+    let mut_found: Option<FormPart> = .None
+    for p in parts { if p.is_file && p.name == name { mut_found = .Some(p.clone()) } }
+    mut_found
+}
+
+fn bad_field(field: str, msg: str) -> cf.Response {
+    api_json(400, json_obj([(field.clone(), json_list([json_str(msg.clone())]))]))
+}
+
+fn bad_detail_arr(msg: str) -> cf.Response {
+    api_json(400, json_obj([("detail", json_str(msg))]))
+}
+
+fn dry_run_value(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => value.text == "1",
+        .Str { value } => { let l = lower_text(value.clone()); l == "1" || l == "true" },
+        _ => false,
+    }
+}
+
+fn dry_run_str(s: str) -> bool {
+    let l = lower_text(s.trim().clone())
+    l == "1" || l == "true"
+}
+
+pub fn handle_export(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Option<cf.Response> needs { Data, cf.Intl } fails { cf.BindingError } {
+    let _ = req
+    let args = json_obj([
+        ("viewer_id", json_num(i64_arg(auth.clone(), "id", 0))),
+        ("workspace_id", json_num(ws_hdr)),
+    ])
+    let out = Data.call("export_calendar_data", args)?
+    let (ok, v) = is_ok_result(out.clone())
+    if !ok { return .Some(map_domain_error(v, "export")) }
+    let ws_name = str_arg(v.clone(), "workspace_name", "")
+    let tasks_val = json_at(v, "tasks")
+    let tasks: Vec<std.json.Value> = []
+    if tasks_val is .List { items } {
+        for i in 0..items.len() { tasks.push(items[i].clone()) }
+    }
+    let raw_tz = str_arg(auth.clone(), "timezone", "")
+    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz.clone()) { raw_tz } else { "UTC".clone() }
+    let now_epoch = now_i64(req)
+    let today = if now_epoch > 0 {
+        let wall = try { epoch_to_wall(zone.clone(), now_epoch)? } catch { _ => return .Some(api_detail(500, "Server error.")) }
+        if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01".clone() }
+    } else { "1970-01-01".clone() }
+    let body = ical_render(tasks, zone, today.clone())
+    let mut_slug = slugify(ws_name)
+    if mut_slug.len() == 0 { mut_slug = "tasks".clone() }
+    let r = cf.Response.text(200, body)
+    r.headers.set("content-type", ICAL_CONTENT_TYPE)
+    r.headers.set("content-disposition", "attachment; filename=\"vtodo-${mut_slug}-${today}.ics\"")
+    .Some(r)
+}
+
+pub fn handle_import(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Option<cf.Response> needs { Data, cf.Intl } fails { cf.BindingError } {
+    let user_id = i64_arg(auth.clone(), "id", 0)
+    let wr_args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))])
+    let wr_out = Data.call("check_can_write", wr_args)?
+    let (wok, wv) = is_ok_result(wr_out)
+    if !wok { return .Some(map_domain_error(wv, "import")) }
+    let active_ws = i64_arg(wv, "workspace_id", 0)
+    let raw_tz = str_arg(auth.clone(), "timezone", "")
+    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz.clone()) { raw_tz } else { "UTC".clone() }
+
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = lower_text(ct_raw.clone())
+    let mut_text: str = ""
+    let mut_dry = false
+    let mut_have_text = false
+    if ct.starts_with("multipart/form-data") {
+        let boundary = content_type_param(ct_raw.clone(), "boundary".clone())
+        if boundary.len() == 0 { return .Some(bad_field("file", "That file isn't UTF-8 text.")) }
+        // A multipart file's bytes must be valid UTF-8; check the whole body first.
+        let valid_utf8 = try { let _ = std.text.from_utf8(req.body.clone())?; true } catch { _ => false }
+        if !valid_utf8 { return .Some(bad_field("file", "The file isn't UTF-8 text.")) }
+        let body = req.text()
+        let parts = text_form_parts(body, boundary)
+        let file_opt = form_file(parts.clone(), "file".clone())
+        match file_opt {
+            .Some(fpart) => {
+                let fsize: i64 = std.bytes.of_str(fpart.text.clone()).len().to_i64()
+                if fsize > ICAL_MAX_BYTES { return .Some(bad_field("file", "That file is too big.")) }
+                let mut_ft = fpart.text.clone()
+                if mut_ft.starts_with("\u{feff}") { mut_ft = mut_ft[3..mut_ft.len()].clone() }
+                mut_text = mut_ft
+                mut_have_text = true
+            },
+            .None => {
+                match form_last_field(parts.clone(), "ics".clone()) {
+                    .Some(s) => {
+                        if s.trim().len() > 0 { mut_text = s; mut_have_text = true }
+                    },
+                    .None => {},
+                }
+                if !mut_have_text { return .Some(bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+            },
+        }
+        mut_dry = match form_last_field(parts, "dry_run".clone()) { .Some(s) => dry_run_str(s), .None => false }
+    } else if ct.starts_with("application/json") {
+        let body = req.text()
+        let .Some(doc) = parse_json(body.clone()) else {
+            let msg = if body.trim() == "{" { "JSON parse error - Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".clone() }
+                else if body.trim().len() == 0 { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
+                else { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
+            return .Some(api_json(400, json_obj([("detail", json_str(msg))])))
+        }
+        if doc is .Object { .. } {
+            let ics_v = json_at(doc.clone(), "ics")
+            match ics_v {
+                .Str { value } => {
+                    if value.trim().len() > 0 { mut_text = value; mut_have_text = true }
+                },
+                _ => {},
+            }
+            mut_dry = dry_run_value(json_at(doc, "dry_run"))
+        } else {
+            return .Some(api_json(400, json_obj([("detail", json_str("JSON parse error - Expecting a JSON object."))])))
+        }
+        if !mut_have_text { return .Some(bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+    } else if ct.starts_with("application/x-www-form-urlencoded") {
+        let parts = urlencoded_parts(req.text())
+        match form_last_field(parts.clone(), "ics".clone()) {
+            .Some(s) => { if s.trim().len() > 0 { mut_text = s; mut_have_text = true } },
+            .None => {},
+        }
+        if !mut_have_text { return .Some(bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+        mut_dry = match form_last_field(parts, "dry_run".clone()) { .Some(s) => dry_run_str(s), .None => false }
+    } else if ct.len() == 0 {
+        // No content type: treat like form (DRF accepts form data)
+        let parts = urlencoded_parts(req.text())
+        match form_last_field(parts.clone(), "ics".clone()) {
+            .Some(s) => { if s.trim().len() > 0 { mut_text = s; mut_have_text = true } },
+            .None => {},
+        }
+        if !mut_have_text { return .Some(bad_field("ics", "Send the .ics text as `ics`, or upload it as `file`.")) }
+        mut_dry = match form_last_field(parts, "dry_run".clone()) { .Some(s) => dry_run_str(s), .None => false }
+    } else {
+        let mt = ct.split(";")[0].trim().clone()
+        return .Some(api_json(415, json_obj([("detail", json_str("Unsupported media type \"${mt}\" in request."))])))
+    }
+
+    if std.bytes.of_str(mut_text.clone()).len().to_i64() > ICAL_MAX_BYTES {
+        return .Some(bad_detail_arr("That file is too big. The limit is 2 MB."))
+    }
+    let parsed = try { ical_parse(mut_text.clone(), zone)? } catch { _ => return .Some(api_detail(500, "Server error.")) }
+    let .Some(pv) = parse_json(parsed) else { return .Some(api_detail(500, "Server error.")) }
+    if !(value_bool(json_at(pv.clone(), "ok")) ?? false) {
+        return .Some(bad_detail_arr("That isn't an iCalendar (.ics) file."))
+    }
+    let items_json = json_encode_value(json_at(pv.clone(), "items"), false)
+    let warnings_json = json_encode_value(json_at(pv, "warnings"), false)
+    let source = source_of(req.clone(), auth)
+    let args = json_obj(with_receipt(req.clone(), [
+        ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)),
+        ("now", json_str(request_time(req))), ("source", json_str(source)),
+        ("dry_run", json_bool(mut_dry)), ("items_json", json_str(items_json)),
+        ("warnings_json", json_str(warnings_json)),
+    ]))
+    let out = Data.call("import_calendar", args)?
+    let .Some(ov) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
+    let err = str_arg(ov.clone(), "error", "")
+    if err.len() > 0 { return .Some(map_domain_error(ov, "import")) }
+    .Some(api_json(200, out))
+}

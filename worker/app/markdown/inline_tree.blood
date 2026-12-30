@@ -1,0 +1,219 @@
+/// Inline tree processor matching Python-Markdown 3.10.2's treeprocessor.
+namespace vtodo
+
+pub struct MdApplyRes {
+    pub data: str,
+    pub matched: bool,
+    pub start_index: u64,
+}
+
+fn md_apply_pattern(mut doc: MdDoc, mut inl: MdInline, pat: i64, data_in: str, start_in: u64) -> MdApplyRes {
+    let search_from = start_in
+    let data = data_in.clone()
+    let mut_matched = false
+    while search_from <= data.len() {
+        let step = md_inline_step(mut doc, inl, pat, data.clone(), search_from)
+        if !step.found { return MdApplyRes { data: data.clone(), matched: false, start_index: 0 } }
+        if step.kind == -1 {
+            let next_from = if step.consumed > search_from { step.consumed } else { search_from + 1 }
+            search_from = next_from
+            continue
+        }
+        if step.kind == 0 {
+            return MdApplyRes { data: data.clone(), matched: true, start_index: step.end }
+        }
+        if step.kind == 2 {
+            let node = step.node
+            if !doc.nodes[node].text_atomic {
+                // snapshot [node] + list(node)
+                let snapshot: Vec<u64> = [node]
+                let ch = doc.nodes[node].children.clone()
+                for c in ch { snapshot.push(c) }
+                for c in snapshot {
+                    if doc.nodes[c].text.len() > 0 {
+                        let t = doc.nodes[c].text.clone()
+                        let processed = md_handle_inline(mut doc, mut inl, t, pat + 1)
+                        doc.nodes[c].text = processed
+                    }
+                    if doc.nodes[c].tail.len() > 0 {
+                        let t = doc.nodes[c].tail.clone()
+                        let processed = md_handle_inline(mut doc, mut inl, t, pat)
+                        doc.nodes[c].tail = processed
+                    }
+                }
+            }
+        }
+        let ph = if step.kind == 1 {
+            md_stash_str(mut inl, step.text.clone())
+        } else {
+            md_stash_node(mut inl, step.node)
+        }
+        let new_data = md_cat(md_cat(data[0..step.start].clone(), ph.clone()), data[step.end..data.len()].clone())
+        return MdApplyRes { data: new_data, matched: true, start_index: 0 }
+    }
+    MdApplyRes { data: data.clone(), matched: false, start_index: 0 }
+}
+
+pub fn md_handle_inline(mut doc: MdDoc, mut inl: MdInline, data_in: str, pattern_index: i64) -> str {
+    let data = data_in.clone()
+    let mut_any = false
+    for i in 0..data.len() {
+        let b = data.byte(i)
+        if b == 96 || b == 92 || b == 91 || b == 60 || b == 38 || b == 42 || b == 95 || b == 10 {
+            mut_any = true
+            break
+        }
+    }
+    if !mut_any { return data.clone() }
+    let pat = pattern_index
+    let start_idx: u64 = 0
+    while pat < 16 {
+        let res = md_apply_pattern(mut doc, mut inl, pat, data.clone(), start_idx)
+        data = res.data
+        if res.matched { start_idx = res.start_index }
+        else { pat += 1; start_idx = 0 }
+    }
+    data.clone()
+}
+
+fn md_link_text(mut doc: MdDoc, mut result: Vec<u64>, parent: u64, is_text: bool, text: str) {
+    if text.len() == 0 { return }
+    if result.len() > 0 {
+        let last = result[result.len() - 1]
+        if doc.nodes[last].tail.len() > 0 { doc.nodes[last].tail = md_cat(doc.nodes[last].tail.clone(), text.clone()) }
+        else { doc.nodes[last].tail = text.clone() }
+    } else if !is_text {
+        if doc.nodes[parent].tail.len() > 0 { doc.nodes[parent].tail = md_cat(doc.nodes[parent].tail.clone(), text.clone()) }
+        else { doc.nodes[parent].tail = text.clone() }
+    } else {
+        if doc.nodes[parent].text.len() > 0 { doc.nodes[parent].text = md_cat(doc.nodes[parent].text.clone(), text.clone()) }
+        else { doc.nodes[parent].text = text.clone() }
+    }
+}
+
+fn md_process_element_text(mut doc: MdDoc, mut inl: MdInline, outer: u64, subnode: u64, is_text: bool) {
+    let text = if is_text { doc.nodes[subnode].text.clone() } else { doc.nodes[subnode].tail.clone() }
+    if is_text { doc.nodes[subnode].text = "" } else { doc.nodes[subnode].tail = "" }
+    let child_res = md_process_placeholders(mut doc, mut inl, text, subnode, is_text)
+    let pos: u64 = if !is_text && outer != subnode {
+        let ch = doc.nodes[outer].children.clone()
+        let idx: u64 = 0
+        while idx < ch.len() {
+            if ch[idx] == subnode {
+                idx += 1
+                break
+            }
+            idx += 1
+        }
+        idx
+    } else { 0 }
+    let mut_i = child_res.len()
+    while mut_i > 0 {
+        mut_i -= 1
+        md_insert_child(mut doc, outer, pos, child_res[mut_i])
+    }
+}
+
+fn md_process_placeholders(mut doc: MdDoc, mut inl: MdInline, data: str, parent: u64, is_text: bool) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let start_idx: u64 = 0
+    let prefix_len: u64 = 9
+    while start_idx < data.len() {
+        let found = md_find_ph_full(data.clone(), start_idx)
+        if found is .Some(ph) {
+            let idv = ph.0
+            let index = ph.1
+            let ph_end = ph.2
+            if index > 0 {
+                let text = data[start_idx..index].clone()
+                md_link_text(mut doc, mut result, parent, is_text, text)
+            }
+            if idv < inl.stash.len() {
+                let st = inl.stash[idv]
+                if st.is_node {
+                    let node = st.node
+                    if md_strip(doc.nodes[node].tail.clone()).len() > 0 {
+                        md_process_element_text(mut doc, mut inl, node, node, false)
+                    }
+                    if md_strip(doc.nodes[node].text.clone()).len() > 0 {
+                        md_process_element_text(mut doc, mut inl, node, node, true)
+                    }
+                    let ch = doc.nodes[node].children.clone()
+                    for c in ch {
+                        if md_strip(doc.nodes[c].tail.clone()).len() > 0 {
+                            md_process_element_text(mut doc, mut inl, node, c, false)
+                        }
+                        if md_strip(doc.nodes[c].text.clone()).len() > 0 {
+                            md_process_element_text(mut doc, mut inl, c, c, true)
+                        }
+                    }
+                    result.push(node)
+                    start_idx = ph_end
+                    continue
+                } else {
+                    md_link_text(mut doc, mut result, parent, is_text, st.text.clone())
+                    start_idx = ph_end
+                    continue
+                }
+            } else {
+                let endw = index + prefix_len
+                md_link_text(mut doc, mut result, parent, is_text, data[start_idx..endw].clone())
+                start_idx = endw
+                continue
+            }
+        } else {
+            let text = data[start_idx..data.len()].clone()
+            md_link_text(mut doc, mut result, parent, is_text, text)
+            start_idx = data.len()
+        }
+    }
+    result
+}
+
+pub fn md_inline_run(mut doc: MdDoc, root: u64) {
+    let mut_inl = MdInline { stash: [] }
+    let queue: Vec<u64> = [root]
+    let qidx: u64 = 0
+    while qidx < queue.len() {
+        let curr = queue[qidx]
+        qidx += 1
+        let insert_queue: Vec<(u64, Vec<u64>)> = []
+        let ci: u64 = 0
+        while ci < doc.nodes[curr].children.len() {
+            let child = doc.nodes[curr].children[ci]
+            if doc.nodes[child].text.len() > 0 && !doc.nodes[child].text_atomic {
+                let text = doc.nodes[child].text.clone()
+                doc.nodes[child].text = ""
+                let handled = md_handle_inline(mut doc, mut mut_inl, text, 0)
+                let lst = md_process_placeholders(mut doc, mut mut_inl, handled, child, true)
+                for n in lst.clone() { queue.push(n) }
+                insert_queue.push((child, lst))
+            }
+            if doc.nodes[child].tail.len() > 0 {
+                let tail = doc.nodes[child].tail.clone()
+                let dummy = md_node_new(mut doc, "d")
+                doc.nodes[child].tail = ""
+                let handled = md_handle_inline(mut doc, mut mut_inl, tail, 0)
+                let tail_res = md_process_placeholders(mut doc, mut mut_inl, handled, dummy, false)
+                if doc.nodes[dummy].tail.len() > 0 { doc.nodes[child].tail = doc.nodes[dummy].tail.clone() }
+                let pos = ci + 1
+                let k = tail_res.len()
+                while k > 0 {
+                    k -= 1
+                    md_insert_child(mut doc, curr, pos, tail_res[k])
+                }
+            }
+            if doc.nodes[child].children.len() > 0 {
+                queue.push(child)
+            }
+            ci += 1
+        }
+        for iq in insert_queue {
+            let element = iq.0
+            let lst = iq.1
+            for i in 0..lst.len() {
+                md_insert_child(mut doc, element, i, lst[i])
+            }
+        }
+    }
+}

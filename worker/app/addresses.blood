@@ -1,0 +1,538 @@
+/// What every request goes through: which host and address leads where, security headers, metadata and assetlinks.
+namespace vtodo
+
+pub fn app_addresses() -> vsuite.AppAddresses needs { cf.Vars } {
+    let main = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let old = cf.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
+    let old_mcp = cf.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
+    vsuite.AppAddresses { app: "vtodo", main: main.clone(), old: [old, old_mcp] }
+}
+
+pub fn new_main() -> str needs { cf.Vars } { cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud" }
+pub fn old_main() -> str needs { cf.Vars } { cf.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com" }
+pub fn old_mcp() -> str needs { cf.Vars } { cf.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com" }
+
+pub fn address_policy() -> vsuite.AddressPolicy needs { cf.Vars } {
+    let apps: Vec<vsuite.AppAddresses> = []
+    apps.push(app_addresses())
+    let keep: Vec<vsuite.PathRule> = [
+        vsuite.PathRule { path: "/api/" },
+        vsuite.PathRule { path: "/.well-known/" },
+        vsuite.PathRule { path: "/o/" },
+        vsuite.PathRule { path: "/up", exact: true },
+        vsuite.PathRule { path: "/up/", exact: true },
+        vsuite.PathRule { path: "/static/" },
+        vsuite.PathRule { path: "/_test/" },
+        vsuite.PathRule { path: "/mcp", exact: true },
+        vsuite.PathRule { path: "/login/logout/", exact: true },
+        vsuite.PathRule { path: "/settings/export.ics", exact: true },
+        vsuite.PathRule { path: "/tasks/" },
+        vsuite.PathRule { path: "/board/filter/", exact: true },
+        vsuite.PathRule { path: "/board/tasks/" },
+        vsuite.PathRule { path: "/board/filters/" },
+        vsuite.PathRule { path: "/board/lanes/" },
+        vsuite.PathRule { path: "/board/archive-done/", exact: true },
+        vsuite.PathRule { path: "/list/layout/", exact: true },
+        vsuite.PathRule { path: "/list/groups/" },
+        vsuite.PathRule { path: "/list/bulk/", exact: true },
+        vsuite.PathRule { path: "/list/move-workspace/", exact: true },
+        vsuite.PathRule { path: "/projects/new/", exact: true },
+        vsuite.PathRule { path: "/my-work/later/", exact: true },
+        vsuite.PathRule { path: "/my-work/tasks/" },
+        vsuite.PathRule { path: "/calendar/undated/", exact: true },
+        vsuite.PathRule { path: "/calendar/tasks/" },
+        vsuite.PathRule { path: "/integrations/google-calendar/" },
+        vsuite.PathRule { path: "/settings/statuses/" },
+        vsuite.PathRule { path: "/settings/fields/" },
+        vsuite.PathRule { path: "/settings/saved-views/" },
+        vsuite.PathRule { path: "/settings/api-token/" },
+        vsuite.PathRule { path: "/settings/devices/" },
+        vsuite.PathRule { path: "/settings/apps/" },
+        vsuite.PathRule { path: "/settings/agents/" },
+        vsuite.PathRule { path: "/workspaces/switch/", exact: true },
+        vsuite.PathRule { path: "/workspaces/fold/", exact: true },
+        vsuite.PathRule { path: "/workspaces/members/" },
+    ]
+    vsuite.AddressPolicy { app: app_addresses(), known: apps, keep_old: keep, permanent: false }
+}
+
+fn request_host(url: str) -> str {
+    let from: u64 = url.find("://") ?? 0
+    let end: u64 = url.find_from("/", from + 3) ?? url.len()
+    let h: str = if from > 0 && from + 3 < end { url[from + 3..end].clone() } else { "" }
+    let lower_h = std.text.ascii_lower_str(h)
+    let colon = lower_h.len()
+    for i in 0..lower_h.len() { if lower_h.byte(i) == 58 { colon = i } }
+    if colon > 0 && colon < lower_h.len() {
+        let mut_digits: bool = true
+        for i in colon + 1..lower_h.len() {
+            let c = lower_h.byte(i)
+            if c < 48 || c > 57 { mut_digits = false }
+        }
+        if mut_digits { return lower_h[0..colon].clone() }
+    }
+    lower_h
+}
+
+pub fn upper_ascii(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for c in src {
+        let u: u8 = if c >= 97 && c <= 122 { c - 32 } else { c }
+        out.push_byte(u)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn secure_headers(mut res: cf.Response, url: str) needs { cf.Vars } {
+    let origin = if url.starts_with("https://") { "https://" } else { "" }
+    security_headers(mut res, origin, true)
+}
+
+fn mcp_cors(res: cf.Response) -> cf.Response {
+    let out = res.clone()
+    out.headers.set("access-control-allow-origin", "*")
+    out.headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+    out.headers.set("access-control-allow-headers", "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+    out.headers.set("access-control-expose-headers", "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version")
+    out
+}
+
+fn mcp_preflight() -> cf.Response {
+    let h = cf.Headers.new()
+    h.set("content-length", "0")
+    let res = cf.Response { status: 200, headers: h, body: std.bytes.Bytes.new() }
+    mcp_cors(res)
+}
+
+fn is_mcp_path(path: str) -> bool {
+    path == "/mcp" || path == "/mcp/" || path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn is_mcp_meta(path: str) -> bool {
+    path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn meta_json(body: str) -> cf.Response {
+    let res = cf.Response.text(200, body)
+    res.headers.set("content-type", "application/json")
+    res
+}
+
+fn plain_text(status: u16, body: str) -> cf.Response {
+    let res = cf.Response.text(status, body)
+    res.headers.set("content-type", "text/plain; charset=utf-8")
+    res
+}
+
+fn html_not_found(origin: str) -> cf.Response needs { cf.Vars } {
+    html_page(404, not_found_page(), origin, true)
+}
+
+fn trusted_apps() -> Vec<vsuite.AppAddresses> needs { cf.Vars } {
+    [app_addresses(), vsuite.AppAddresses { app: "vjournal", main: "https://journal.crowder.cloud", old: ["https://vjournal.crowdersoup.com"] }]
+}
+
+fn meta_auth(origin: str) -> str {
+    let issuer = "${origin}/o"
+    let auth_methods = json_list([json_str("client_secret_post"), json_str("client_secret_basic")])
+    json_obj([
+        ("issuer", json_str(issuer)),
+        ("response_types_supported", json_list([json_str("code")])),
+        ("grant_types_supported", json_list([json_str("authorization_code"), json_str("client_credentials"), json_str("refresh_token"), json_str("urn:ietf:params:oauth:grant-type:device_code")])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("client_id_metadata_document_supported", "false"),
+        ("authorization_response_iss_parameter_supported", "true"),
+        ("authorization_endpoint", json_str("${origin}/o/authorize/")),
+        ("token_endpoint", json_str("${origin}/o/token/")),
+        ("revocation_endpoint", json_str("${origin}/o/revoke_token/")),
+        ("introspection_endpoint", json_str("${origin}/o/introspect/")),
+        ("registration_endpoint", json_str("${origin}/o/register/")),
+        ("code_challenge_methods_supported", json_list([json_str("S256")])),
+        ("token_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("revocation_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("introspection_endpoint_auth_methods_supported", auth_methods),
+    ])
+}
+
+fn meta_resource(path: str, origin: str, host: str) -> str needs { cf.Vars } {
+    let prefix_o = "/o/.well-known/oauth-protected-resource"
+    let mut_o: bool = path == prefix_o || path.starts_with("${prefix_o}/")
+    let resource: str = if mut_o {
+        let suffix = path[prefix_o.len()..path.len()].clone()
+        "${origin}/o${suffix}"
+    } else {
+        let old_mcp_host = request_host(old_mcp())
+        let old_res = "${old_mcp()}/mcp"
+        if host == old_mcp_host || origin == old_main() { old_res }
+        else { "${origin}/mcp" }
+    }
+    let issuer = "${origin}/o"
+    json_obj([
+        ("resource", json_str(resource)),
+        ("authorization_servers", json_list([json_str(issuer)])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("bearer_methods_supported", json_list([json_str("header")])),
+    ])
+}
+
+fn assetlinks_json() -> str needs { cf.Vars } {
+    let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+    let fps: Vec<str> = []
+    for p in raw.split(",") {
+        let t = upper_ascii(p.trim())
+        if t.len() > 0 { fps.push(json_str(t)) }
+    }
+    json_list([json_obj([
+        ("relation", json_list([json_str("delegate_permission/common.handle_all_urls")])),
+        ("target", json_obj([
+            ("namespace", json_str("android_app")),
+            ("package_name", json_str("com.crowdersoup.vtodo")),
+            ("sha256_cert_fingerprints", json_list(fps)),
+        ])),
+    ])])
+}
+
+fn up_response(path: str, origin: str) -> cf.Response needs { cf.Vars } {
+    if path == "/up/" {
+        let res = text_page(200, "OK".clone(), "text/html; charset=utf-8", origin.clone(), true, false, "")
+        res
+    } else {
+        let res = cf.Response.text(200, "OK")
+        res.headers.set("content-type", "text/plain; charset=utf-8")
+        res.headers.set("content-length", "2")
+        set_vary(mut res, true, false, false)
+        security_headers(mut res, origin, true)
+        res
+    }
+}
+
+pub fn handle_request(req: cf.Request, unused_path: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let _ = unused_path
+    let url = req.url.clone()
+    let path = cf.Request.path(cf.Request { url: url.clone() })
+    let host = request_host(url)
+    let dev_host = host == "localhost" || host == "127.0.0.1"
+    let origin = if dev_host { new_main() } else { vsuite.origin_for(url, trusted_apps()) }
+    let old_main_host = request_host(old_main())
+    let old_mcp_host = request_host(old_mcp())
+
+    // Dev health on the local Miniflare host.
+    if dev_host && (path == "/up" || path == "/up/") {
+        return up_response(path.clone(), origin.clone())
+    }
+
+    // Unknown hosts get 404, never a trusted origin.
+    if !dev_host && vsuite.address_of(url, [app_addresses()]) is .None {
+        let origin_h = if url.starts_with("https://") { "https://" } else { "" }
+        return html_page(404, not_found_page(), origin_h, true)
+    }
+
+    // Closed until opened, and closed again for rollback: only health stays 200.
+    // The object wrapper also checks inside each write call itself, so a request held
+    // between this check and its write still gets 503 once the service closes.
+    if path != "/up" && path != "/up/" {
+        if closed_gate()? is .Some(g0) {
+            let g = g0
+            secure_headers(mut g, url)
+            return g
+        }
+    }
+    if path == "/__vtodo_gate" {
+        let h = cf.Headers.new()
+        h.set("content-length", "0")
+        return cf.Response { status: 204, headers: h, body: std.bytes.Bytes.new() }
+    }
+    // The old MCP hostname only serves a small program surface; all else is a plain 404.
+    if host == old_mcp_host {
+        if method == "OPTIONS" && is_mcp_path(path.clone()) {
+            let mut_r = mcp_preflight()
+            secure_headers(mut mut_r, url)
+            return mut_r
+        }
+        if path == "/up" || path == "/up/" {
+            let r = plain_text(200, "OK")
+            secure_headers(mut r, url)
+            return r
+        }
+        if path == "/mcp" || path == "/mcp/" {
+            let ep = mcp_endpoint(req.clone(), method.clone(), old_mcp(), path.clone())?; let mut_r = mcp_cors(ep)
+            secure_headers(mut mut_r, url)
+            return mut_r
+        }
+        if is_mcp_meta(path.clone()) {
+            if method == "GET" || method == "HEAD" {
+                let body = if method == "HEAD" { "".clone() } else { meta_resource(path.clone(), old_main(), host.clone()) }
+                let r = meta_json(body)
+                r.headers.set("cache-control", "public, max-age=3600")
+                let mut_r = mcp_cors(r)
+                secure_headers(mut mut_r, url)
+                return mut_r
+            }
+            let r = cf.Response.text(405, "Method Not Allowed")
+            r.headers.set("content-type", "text/plain; charset=utf-8")
+            r.headers.set("allow", "HEAD, OPTIONS, GET")
+            let mut_r = mcp_cors(r)
+            secure_headers(mut mut_r, url)
+            return mut_r
+        }
+        let r = plain_text(404, "Not Found\n")
+        secure_headers(mut r, url)
+        return r
+    }
+
+    // MCP path on the new main host (and local dev host).
+    if host != old_main_host && (path == "/mcp" || path == "/mcp/") {
+        if method == "OPTIONS" {
+            let mut_r = mcp_preflight()
+            secure_headers(mut mut_r, url)
+            return mut_r
+        }
+        let mcp_origin = if dev_host { new_main() } else { origin.clone() }
+        let ep = mcp_endpoint(req.clone(), method.clone(), mcp_origin, path.clone())?; let mut_r = mcp_cors(ep)
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+
+    // Removed allauth/web sign-in and Django admin routes are 404 at both addresses.
+    if path.starts_with("/accounts/") || path == "/accounts" || path == "/admin" || path.starts_with("/admin/") {
+        let r = html_page(404, not_found_page(), origin.clone(), true)
+        return r
+    }
+
+    // Old main host: browser pages temporarily redirect to the new main host; programs stay.
+    if host == old_main_host {
+        // Old main host /mcp was not an MCP host and stays 404.
+        if path == "/mcp" || path.starts_with("/mcp/") {
+            let r = plain_text(404, "Not Found\n")
+            secure_headers(mut r, url)
+            return r
+        }
+        let stay = req.header("hx-request") is .Some(_)
+        if vsuite.choice_for_request(url, method.clone(), address_policy(), stay) == "send_on" {
+            let red = vsuite.redirect_response(new_main(), url.clone(), false)
+            secure_headers(mut red, url)
+            return red
+        }
+    }
+
+    // Django APPEND_SLASH: GET/HEAD under /api/ without a trailing slash redirects.
+    let mut_last_slash: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { mut_last_slash = i } }
+    let last_seg = if mut_last_slash + 1 <= path.len() { path[mut_last_slash + 1..path.len()].clone() } else { "".clone() }
+    if (method == "GET" || method == "HEAD") && path.starts_with("/api/") && !path.ends_with("/") && !last_seg.contains(".") {
+        let qs = cf.Request.query_string(req.clone())
+        let loc: str = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
+        let r = cf.Response.text(301, "")
+        r.headers.set("location", loc)
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        secure_headers(mut r, url)
+        return r
+    }
+
+    if site_route(req.clone(), origin.clone(), path.clone(), method.clone(), request_time(req.clone()), now_i64(req.clone()), now_i64(req.clone()) * 1000)? is .Some(res) {
+        let mut_r = res
+        let skip_frame = mut_r.headers.get("x-vtodo-skip-frame") is .Some(_)
+        secure_headers(mut mut_r, url)
+        if skip_frame {
+            let nh = cf.Headers.new()
+            for i in 0..mut_r.headers.len() {
+                let (k, val) = mut_r.headers.at(i)
+                let kl = std.text.ascii_lower_str(k)
+                if kl != "x-vtodo-skip-frame" && kl != "x-frame-options" { nh.add(k, val) }
+            }
+            let nr = cf.Response { status: mut_r.status, headers: nh, body: mut_r.body }
+            return nr
+        }
+        return mut_r
+    }
+    if settings_route(req.clone(), origin.clone(), path.clone(), method.clone(), request_time(req.clone()), now_i64(req.clone()), now_i64(req.clone()) * 1000)? is .Some(res) {
+        let mut_r = res
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+    if path == "/api/_test/jobs_state" || path == "/api/_test/jobs_state/" {
+        if (cf.Vars.get("TEST_MODE") ?? "") != "1" { return cf.Response.not_found() }
+        let jraw = Data.call("jobs_state", json_obj([("now_ms", json_num(now_i64(req.clone()) * 1000))]))?
+        let lraw = Data.call("live_status", "{}")?
+        let oraw = Data.call("pending_deletion_count", "{}")?
+        let jv = parse_json(jraw) ?? std.json.Value.Null
+        let lv = parse_json(lraw) ?? std.json.Value.Null
+        let ov = parse_json(oraw) ?? std.json.Value.Null
+        let body = json_obj([
+            ("jobs", json_encode_value(json_at(jv, "jobs"), false)),
+            ("seq", json_num(i64_arg(lv.clone(), "seq", 0))),
+            ("events", json_num(i64_arg(lv.clone(), "events", 0))),
+            ("sockets", json_num(i64_arg(lv, "sockets", 0))),
+            ("outbox_remaining", json_num(i64_arg(ov, "remaining", 0))),
+        ])
+        let r = cf.Response.text(200, body)
+        r.headers.set("content-type", "application/json; charset=utf-8")
+        r.headers.set("cache-control", "private, no-store")
+        return r
+    }
+    if scheduled_route(req.clone(), path.clone(), method.clone())? is .Some(res) {
+        let mut_r = res
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+    if path == "/integrations/google-calendar/connect/" {
+        let mut_r = gcal_connect(req.clone(), origin.clone(), method.clone(), request_time(req.clone()))?
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+    if path == "/integrations/google-calendar/callback/" {
+        let mut_r = gcal_callback(req.clone(), origin.clone(), method.clone(), request_time(req.clone()), now_i64(req.clone()))?
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+    if path == "/integrations/google-calendar/disconnect/" {
+        let mut_r = gcal_disconnect(req.clone(), origin.clone(), method.clone(), request_time(req.clone()))?
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+    if live_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let mut_r = res
+        secure_headers(mut mut_r, url)
+        return mut_r
+    }
+
+    // Program endpoints and shell answers at both addresses (and new host).
+    if path == "/up" || path == "/up/" {
+        return up_response(path.clone(), origin.clone())
+    }
+    if path == "/.well-known/assetlinks.json" {
+        if method != "GET" {
+            let r = plain_text(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            secure_headers(mut r, url)
+            return r
+        }
+        let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+        if raw.trim().len() == 0 {
+            let r = plain_text(404, "App Links aren't set up on this server.")
+            secure_headers(mut r, url)
+            return r
+        }
+        let r = meta_json(assetlinks_json())
+        r.headers.set("cache-control", "public, max-age=3600")
+        secure_headers(mut r, url)
+        return r
+    }
+    let auth_meta_paths = path == "/.well-known/oauth-authorization-server" || path == "/o/.well-known/oauth-authorization-server" || path.starts_with("/.well-known/oauth-authorization-server/") || path.starts_with("/o/.well-known/oauth-authorization-server/")
+    if auth_meta_paths {
+        if method != "GET" {
+            let r = plain_text(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            secure_headers(mut r, url)
+            return r
+        }
+        let r = meta_json(meta_auth(origin.clone()))
+        r.headers.set("access-control-allow-origin", "*")
+        secure_headers(mut r, url)
+        return r
+    }
+    let pr_paths = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") || path == "/o/.well-known/oauth-protected-resource" || path.starts_with("/o/.well-known/oauth-protected-resource/")
+    if pr_paths {
+        if method == "OPTIONS" && is_mcp_meta(path.clone()) {
+            let mut_r = mcp_preflight()
+            secure_headers(mut mut_r, url)
+            return mut_r
+        }
+        if method != "GET" {
+            let r = cf.Response.text(405, "Method Not Allowed")
+            r.headers.set("content-type", "text/plain; charset=utf-8")
+            r.headers.set("allow", if is_mcp_meta(path.clone()) { "HEAD, OPTIONS, GET".clone() } else { "OPTIONS, GET, HEAD" })
+            if is_mcp_meta(path.clone()) { let mut_r = mcp_cors(r); secure_headers(mut mut_r, url); return mut_r }
+            secure_headers(mut r, url)
+            return r
+        }
+        let r = meta_json(meta_resource(path.clone(), origin.clone(), host.clone()))
+        r.headers.set("access-control-allow-origin", "*")
+        if is_mcp_meta(path.clone()) { r.headers.set("cache-control", "public, max-age=3600"); let mut_r = mcp_cors(r); secure_headers(mut mut_r, url); return mut_r }
+        secure_headers(mut r, url)
+        return r
+    }
+    if path == "/_test/csrf" {
+        if (cf.Vars.get("TEST_MODE") ?? "") != "1" { return cf.Response.not_found() }
+        let ok = vsuite.csrf_ok(req.clone(), origin.clone())
+        let r = plain_text(if ok { 200 } else { 403 }, if ok { "ok" } else { "forbidden" })
+        secure_headers(mut r, url)
+        return r
+    }
+    if projects_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) { return res }
+    if board_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let r = res
+        secure_headers(mut r, url)
+        return r
+    }
+    if handle_schema(req.clone(), path.clone(), method.clone())? is .Some(res) {
+        let r = res
+        secure_headers(mut r, url)
+        return r
+    }
+    if task_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let fmt1 = api_format_path(path.clone()).1
+        let fmt2 = api_query_format(cf.Request.query_string(req.clone()))
+        let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+        let loc_res = localize_response(req.clone(), origin.clone(), path.clone(), move res)?
+        let r = if want_api { browsable_response(req.clone(), move loc_res)? } else { loc_res }
+        let allow = task_allowed_methods(path.clone())
+        if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
+        if r.status == 401 { r.headers.set("www-authenticate", "Token") }
+        secure_headers(mut r, url)
+        return r
+    }
+    if oauth_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let r = res
+        secure_headers(mut r, url)
+        return r
+    }
+    if sign_in_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let r = res
+        secure_headers(mut r, url)
+        return r
+    }
+    if auth_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) {
+        let fmt1 = api_format_path(path.clone()).1
+        let fmt2 = api_query_format(cf.Request.query_string(req.clone()))
+        let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+        let r = if want_api { browsable_response(req.clone(), res)? } else { res }
+        let allow = auth_allowed_methods(path.clone())
+        if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
+        secure_headers(mut r, url)
+        return r
+    }
+    let r = html_not_found(origin.clone())
+    secure_headers(mut r, url)
+    r
+}
+
+/// Calls the HTTP handler and turns the object guard's closed refusal into the
+/// same 503 JSON + Retry-After response as before, for both JSON and HTML routes.
+pub fn dispatch(req: cf.Request, path: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let out: Option<cf.Response> = .None
+    try {
+        out = .Some(handle_request(req.clone(), path.clone(), method.clone())?)
+    } catch { cf.BindingError { binding, reason } => {
+        if reason.contains("vtodo-closed") {
+            let mut_msg = "closed".clone()
+            let marker = "vtodo-closed:"
+            let pos = reason.find(marker) ?? 0
+            if reason.contains(marker) && pos + marker.len() < reason.len() {
+                mut_msg = reason[pos + marker.len()..reason.len()].clone()
+            }
+            let r = cf.Response.text(503, json_obj([("error", json_str(mut_msg))]))
+            r.headers.set("content-type", "application/json")
+            r.headers.set("retry-after", "30")
+            r.headers.set("cache-control", "private, no-store")
+            secure_headers(mut r, req.url.clone())
+            return r
+        }
+        fail cf.BindingError { binding: binding, reason: reason }
+    }}
+    match out {
+        .Some(r) => r,
+        .None => html_page(500, error_page(), new_main(), false),
+    }
+}

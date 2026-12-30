@@ -1,0 +1,188 @@
+/// What the web actions share: reading their parameters, JSON as Python writes it, and paths.
+namespace vtodo
+
+/// Python json.dumps(value) with default separators (", ", ": ") and ensure_ascii=True.
+pub fn python_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => json_quote(value, true),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(python_json(items[i].clone())) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                parts.push("${json_quote(keys[i].clone(), true)}: ${python_json(values[i].clone())}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+pub fn action_json_header(pairs: Vec<(str, str)>) -> str {
+    // values are already JSON-encoded strings; keys escaped with Python formatting
+    let parts: Vec<str> = []
+    for p in pairs {
+        parts.push("${json_quote(p.0.clone(), true)}: ${p.1.clone()}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+/// Extract the path component of an HX-Current-URL (or absolute URL).
+pub fn path_of_url(url: str) -> str {
+    if url.len() == 0 { return "".clone() }
+    let s = url.clone()
+    let scheme = s.find("://") ?? s.len()
+    let from: u64 = if scheme < s.len() { scheme + 3 } else { 0 }
+    let slash_at: u64 = s.find_from("/", from) ?? s.len()
+    if slash_at >= s.len() { return "/".clone() }
+    let rest = s[slash_at..s.len()].clone()
+    let q: u64 = rest.find("?") ?? rest.len()
+    let h: u64 = rest.find("#") ?? rest.len()
+    let end: u64 = if q < h { q } else { h }
+    rest[0..end].clone()
+}
+
+/// Merge form params (each key -> array) with address params (each key -> scalar/array).
+/// Address values win; form keys not in address are kept (as arrays, so get = last and
+/// getlist = all values works for both when looked up through param_get / param_list).
+pub fn merge_params(form_json: str, addr_json: str) -> str {
+    let .Some(addr_doc) = parse_json(addr_json.clone()) else { return form_json.clone() }
+    let .Some(form_doc) = parse_json(form_json.clone()) else { return addr_json.clone() }
+    let out: Vec<(str, str)> = []
+    match form_doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let mut_replaced = false
+                let mut_aval = ""
+                match addr_doc.clone() {
+                    .Object { keys: ak, values: av } => {
+                        for j in 0..ak.len() {
+                            if ak[j] == k { mut_replaced = true; mut_aval = json_encode_value(av[j].clone(), false) }
+                        }
+                    },
+                    _ => {},
+                }
+                if mut_replaced { out.push((k.clone(), mut_aval)) }
+                else { out.push((k.clone(), json_encode_value(values[i].clone(), false))) }
+            }
+        },
+        _ => {},
+    }
+    match addr_doc {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let mut_present = false
+                for p in out.clone() { if p.0 == k { mut_present = true } }
+                if !mut_present { out.push((k.clone(), json_encode_value(values[i].clone(), false))) }
+            }
+        },
+        _ => {},
+    }
+    let parts: Vec<str> = []
+    for p in out { parts.push("${json_quote(p.0.clone(), false)}:${p.1.clone()}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Django's parse_lane_key: returns (kind, pk, value); kind "" when invalid.
+pub fn parse_lane_key(key: str) -> (str, i64, str) {
+    let colon: u64 = key.find(":") ?? key.len()
+    if colon >= key.len() { return ("".clone(), 0, "".clone()) }
+    let kind = key[0..colon].clone()
+    let rest = key[colon + 1..key.len()].clone()
+    if kind == "status" {
+        if rest.len() > 0 {
+            let mut_ok = true
+            for i in 0..rest.len() { let c = rest.byte(i); if c < 48 || c > 57 { mut_ok = false } }
+            if mut_ok { return ("status".clone(), parse_int(rest, 0), "".clone()) }
+        }
+        return ("".clone(), 0, "".clone())
+    }
+    if kind == "field" {
+        let c2: u64 = rest.find(":") ?? rest.len()
+        if c2 >= rest.len() { return ("".clone(), 0, "".clone()) }
+        let pk_txt = rest[0..c2].clone()
+        let val = rest[c2 + 1..rest.len()].clone()
+        if pk_txt.len() == 0 || val.len() > 64 { return ("".clone(), 0, "".clone()) }
+        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return ("".clone(), 0, "".clone()) } }
+        for i in 0..val.len() {
+            let c = val.byte(i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+            if !ok { return ("".clone(), 0, "".clone()) }
+        }
+        return ("field".clone(), parse_int(pk_txt, 0), val)
+    }
+    ("".clone(), 0, "".clone())
+}
+
+pub fn raw_member(o: cf.Durable, user_id: i64, ws: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
+    // Django's user_can_access_board / lane membership check uses Membership.objects.filter(user=user):
+    // an agent has no Membership rows of its own, so those actions answer 404 for agents.
+    let rows = o.sql("SELECT 1 AS y FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [int_value(ws), int_value(user_id)])?
+    rows.len() > 0
+}
+
+/// The posted value of a form's input: the last one, as a checkbox comes after its hidden "no".
+fn posted_text(v: std.json.Value) -> str {
+    match v {
+        .List { items } => if items.len() > 0 { value_str(items[items.len() - 1]) ?? "" } else { "" },
+        _ => value_str(v) ?? "",
+    }
+}
+
+/// Whether an input still has the value its form was opened with. The browser may write line ends and
+/// the commas between tags another way.
+fn same_input(name: str, was: str, posted: str) -> bool {
+    if name == "tags" {
+        let a: Vec<str> = []
+        let b: Vec<str> = []
+        for x in was.split(",") { let t = x.trim(); if t.len() > 0 { a.push(t) } }
+        for x in posted.split(",") { let t = x.trim(); if t.len() > 0 { b.push(t) } }
+        return std.text.join(a, ",") == std.text.join(b, ",")
+    }
+    // A textarea drops the first line end it is given.
+    let a = was.replace("\r\n", "\n")
+    let b = posted.replace("\r\n", "\n")
+    a == b || a == "\n${b}"
+}
+
+/// What a person changed in a task's form: `was` has the values it was opened with, and an input that still has its
+/// value is left out. So saving doesn't undo what someone else changed in the meantime. A field goes together with
+/// the reason written for it. Without `was` everything posted counts.
+pub fn only_changed(params: std.json.Value) -> std.json.Value {
+    let .Some(was_v) = json_find(params, "was") else { return params.clone() }
+    let .Some(was) = parse_json(posted_text(was_v)) else { return params.clone() }
+    let .Object { keys, values } = params else { return params.clone() }
+    let left: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if json_find(was, key) is .Some(old) {
+            let reason = if key.starts_with("field_f") { posted_text(json_at(params, "field_reason_${key[6..key.len()]}")).trim() } else { "" }
+            if reason.len() == 0 && same_input(key, posted_text(old), posted_text(values[i])) { continue }
+        }
+        left.push((key.clone(), json_encode_value(values[i], false)))
+    }
+    parse_json(json_obj(left)) ?? params.clone()
+}
+
+test "a form's save keeps only what was changed" {
+    let was = json_str(json_obj([("title", json_str("Old")), ("notes", json_str("a\nb")), ("tags", json_str("x, y")), ("field_f3", json_str("7"))]))
+    let left: fn(str) -> str = |posted: str| json_encode_value(only_changed(json_parse_text(posted) ?? std.json.Value.Null), false)
+    // Nothing changed: another line end, other spaces between tags and a ticked checkbox are the same.
+    let same = json_obj([("title", "[\"Old\"]"), ("notes", json_list([json_str("a\r\nb")])), ("tags", "[\"x,y\"]"), ("field_f3", "[\"\",\"7\"]"), ("was", "[$was]")])
+    assert left(same.clone()) == json_obj([("was", "[$was]")])
+    // A new title, and no tags any more.
+    let changed = json_obj([("title", "[\"New\"]"), ("tags", "[\"\"]"), ("was", "[$was]")])
+    assert left(changed.clone()) == changed
+    // A field goes with the reason written for it.
+    let reason = json_obj([("field_f3", "[\"7\"]"), ("field_reason_f3", "[\"why\"]"), ("was", "[$was]")])
+    assert left(reason.clone()) == reason
+    // A form from before this, which doesn't say what it was opened with.
+    assert left("{\"title\":[\"Old\"]}") == "{\"title\":[\"Old\"]}"
+}

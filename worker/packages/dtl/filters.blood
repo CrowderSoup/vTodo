@@ -1,0 +1,486 @@
+/// Django's built-in filters.
+namespace dtl
+
+/// Filters whose result stays safe when their input was: they never add anything to escape.
+priv fn keeps_safe(name: str) -> bool {
+    match name {
+        "addslashes" | "capfirst" | "iriencode" | "lower" | "slugify" | "title" | "truncatechars" | "truncatewords"
+        | "wordwrap" | "ljust" | "rjust" | "center" | "striptags" | "last" | "slice"
+        | "phone2numeric" | "pprint" | "stringformat" | "truncatechars_html" | "truncatewords_html" => true,
+        _ => false,
+    }
+}
+
+priv fn int_of(h: Heap, v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1 } else { 0 }),
+        .Float(x) => if std.f64.is_finite(x) { .Some(x.to_i64()) } else { .None },
+        .Str(_) | .Safe(_) => {
+            let s: str = h.str_of(v).trim()
+            (try std.num.parse_i64(if s.starts_with("+") { sub(s, 1, s.len()) } else { s })).ok()
+        }
+        _ => .None,
+    }
+}
+
+priv fn length_of(h: Heap, v: Value) -> Option<u64> {
+    match v {
+        .List(id) => .Some(h.lists[id].len()),
+        .Dict(id) => .Some(if h.dicts[id].lookup("__iter__") is .Some(own) { h.list_len(own) } else { h.dicts[id].len() }),
+        .Str(_) | .Safe(_) => .Some(char_count(h.str_of(v))),
+        _ => .None,
+    }
+}
+
+/// Text that is escaped now, unless it is safe already.
+priv fn escaped(h: Heap, v: Value) -> str {
+    let s = h.show(v)
+    if v is .Safe(_) { s } else { escape(s) }
+}
+
+/// `1234567.5` as `1,234,567.5`: a comma after every third digit before the point.
+priv fn with_commas(s: str) -> str {
+    let from: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let end = from
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    let out: str = sub(s, 0, from)
+    for i in from..end {
+        if i > from && (end - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out.push(s[end..s.len()])
+    out
+}
+
+pub fn apply(mut r: Render, name: str, v: Value, arg: Option<Value>) -> Value fails { Error } {
+    let given: Value = arg ?? Value.None
+    let safe = v is .Safe(_)
+    match name {
+        "default" => return if r.heap.truthy(v) { v } else { given },
+        "default_if_none" => return if v is .None { given } else { v },
+        "length" => return Value.Int((length_of(r.heap, v) ?? 0).to_i64()),
+        "safe" => return r.heap.safe(r.heap.show(v)),
+        "escape" | "force_escape" => return r.heap.safe(if name == "escape" { escaped(r.heap, v) } else { escape(r.heap.show(v)) }),
+        "date" | "time" => return date_filter(mut r, name, v, arg)?,
+        "timesince" | "timeuntil" => {
+            let .Date(d) = v else { return r.heap.text("") }
+            let other: DateTime = if given is .Date(g) { g } else { r.now }
+            return r.heap.text(if name == "timesince" { since(d, other) } else { since(other, d) })
+        }
+        "add" => return add(mut r, v, given),
+        "first" | "last" => return edge(mut r, v, name == "last")?,
+        "slice" => return slice(mut r, v, given),
+        "join" => return join(mut r, v, given),
+        "dictsort" | "dictsortreversed" => return sort_by_path(mut r, v, r.heap.show(given), name == "dictsortreversed"),
+        "intcomma" => return r.heap.text(with_commas(r.heap.show(v))),
+        "ordinal" | "apnumber" => {
+            let .Some(n) = int_of(r.heap, v) else { return v }
+            if n < 0 && name == "ordinal" { return r.heap.text("$n") }
+            if name == "apnumber" {
+                let words: [str; 10] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+                return if n >= 0 && n < 10 { r.heap.text(words[n.to_u64()].clone()) } else { r.heap.text("$n") }
+            }
+            let end: str = if n % 100 >= 11 && n % 100 <= 13 { "th" } else if n % 10 == 1 { "st" } else if n % 10 == 2 { "nd" } else if n % 10 == 3 { "rd" } else { "th" }
+            return r.heap.safe("$n$end")
+        }
+        "pluralize" => return pluralize(mut r, v, arg),
+        "yesno" => return yesno(mut r, v, arg),
+        "divisibleby" => {
+            let .Some(a) = int_of(r.heap, v) else { fail failure("divisibleby needs a number") }
+            let .Some(b) = int_of(r.heap, given) else { fail failure("divisibleby needs a number") }
+            if b == 0 { fail failure("divisibleby can't divide by zero") }
+            return Value.Bool(a % b == 0)
+        }
+        "get_digit" => {
+            let .Some(a) = int_of(r.heap, v) else { return v }
+            let .Some(b) = int_of(r.heap, given) else { return v }
+            if b < 1 { return Value.Int(a) }
+            let s: str = "$a"
+            let at = b.to_u64()
+            if at > s.len() { return Value.Int(0) }
+            if s.byte(s.len() - at) == '-' { fail failure("get_digit can't read a sign") }
+            return Value.Int((s.byte(s.len() - at) - '0').to_i64())
+        }
+        "floatformat" => return floatformat(mut r, v, arg),
+        "filesizeformat" => return r.heap.text(file_size(int_of(r.heap, v))),
+        "json_script" => {
+            let json: str = json_text(r.heap, v).replace(">", "\\u003E").replace("<", "\\u003C").replace("&", "\\u0026")
+            let id: str = if r.heap.truthy(given) { " id=\"${escaped(r.heap, given)}\"" } else { "" }
+            return r.heap.safe("<script$id type=\"application/json\">$json</script>")
+        }
+        "safeseq" | "escapeseq" => {
+            let out: Vec<Value> = []
+            for x in iterate(mut r, v)? {
+                let s = if name == "safeseq" { r.heap.show(x) } else { escaped(r.heap, x) }
+                out.push(r.heap.safe(move s))
+            }
+            return r.heap.list(move out)
+        }
+        "make_list" => {
+            let text = r.heap.text(r.heap.show(v))
+            let out = iterate(mut r, text)?
+            return r.heap.list(move out)
+        }
+        "random" => {
+            let items = iterate(mut r, v)?
+            if items.len() == 0 { return r.heap.text("") }
+            r.seed = r.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            return items[(r.seed >> 33) % items.len()]
+        }
+        "unordered_list" => return r.heap.safe(unordered(mut r, v, 1)?),
+        "wordcount" => return Value.Int(word_count(r.heap.show(v)).to_i64()),
+        _ => {}
+    }
+
+    // The rest work on text.
+    let s = r.heap.show(v)
+    let raw = safe || !r.autoescape
+    match name {
+        "linebreaksbr" => {
+            let t = normalize_newlines(s)
+            return r.heap.safe((if raw { t } else { escape(t) }).replace("\n", "<br>"))
+        }
+        "linebreaks" => {
+            let out: Vec<str> = []
+            let t = normalize_newlines(s)
+            while t.contains("\n\n\n") { t = t.replace("\n\n\n", "\n\n") }
+            for p in t.split("\n\n") { out.push("<p>${(if raw { p.clone() } else { escape(p) }).replace("\n", "<br>")}</p>") }
+            return r.heap.safe(std.text.join(out, "\n\n"))
+        }
+        "linenumbers" => {
+            let lines = s.split("\n")
+            let width: str = "${lines.len()}"
+            let out: Vec<str> = []
+            for i in 0..lines.len() {
+                out.push("${pad(i.to_i64() + 1, width.len())}. ${if raw { lines[i].clone() } else { escape(lines[i]) }}")
+            }
+            return r.heap.safe(std.text.join(out, "\n"))
+        }
+        "urlize" => return r.heap.safe(urlize(s, .None, safe, r.autoescape)),
+        "urlizetrunc" => {
+            let .Some(most) = int_of(r.heap, given) else { fail failure("urlizetrunc needs a number") }
+            return r.heap.safe(urlize(s, .Some(std.num.max(most, 0).to_u64()), safe, r.autoescape))
+        }
+        "escapejs" => return r.heap.safe(escape_js(s)),
+        "cut" => {
+            let gone = r.heap.show(given)
+            let left: str = if gone.len() == 0 { s } else { s.replace(gone, "") }
+            return if safe && gone != ";" { r.heap.safe(move left) } else { r.heap.text(move left) }
+        }
+        _ => {}
+    }
+    let number_arg = int_of(r.heap, given)
+    let out: str = match name {
+        "lower" => s.lower(),
+        "upper" => s.upper(),
+        "title" => title(s),
+        "capfirst" => {
+            let c = chars(s)
+            if c.len() == 0 { "" } else { "${from_chars(c, 0, 1).upper()}${from_chars(c, 1, c.len())}" }
+        }
+        "addslashes" => s.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'"),
+        "slugify" => slugify(s),
+        "phone2numeric" => phone_digits(s),
+        "pprint" => r.heap.repr(v),
+        "truncatechars_html" => if number_arg is .Some(n) { truncate_html(s, n, false) } else { s },
+        "truncatewords_html" => if number_arg is .Some(n) { truncate_html(s, n, true) } else { s },
+        "stringformat" => {
+            let whole: Option<i64> = if v.is_text() { .None } else { int_of(r.heap, v) }
+            let decimal: Option<str> = if plain_number(v) is .Some(x) { .Some(plain_float(x)) } else { .None }
+            let spec = r.heap.show(given)
+            if v is .Float(_) && (spec.ends_with("x") || spec.ends_with("X") || spec.ends_with("o")) { return r.heap.text("") }
+            printf(spec, s, r.heap.repr(v), whole, decimal) ?? ""
+        }
+        "striptags" => strip_tags(s),
+        "iriencode" => quote(s, "/#%[]=:;$$&()+,!?*@'~"),
+        "urlencode" => quote(s, if arg.is_some() { r.heap.show(given) } else { "/" }),
+        "truncatechars" => if number_arg is .Some(n) { truncate_chars(s, n) } else { s },
+        "truncatewords" => if number_arg is .Some(n) { truncate_words(s, n) } else { s },
+        "ljust" | "rjust" | "center" | "wordwrap" => {
+            let .Some(width) = number_arg else { fail failure("$name needs a number") }
+            if width > 100000 { fail failure("$name can't make text that wide") }
+            if name == "wordwrap" { word_wrap(s, width) } else { justify(s, name, width) }
+        }
+        _ => fail failure("The filter $name isn't available."),
+    }
+    if safe && keeps_safe(name) { r.heap.safe(move out) } else { r.heap.text(move out) }
+}
+
+priv fn date_filter(mut r: Render, name: str, v: Value, arg: Option<Value>) -> Value fails { Error } {
+    // Django answers "" for text and numbers. They aren't dates.
+    let .Date(d) = v else { return r.heap.text("") }
+    if name == "time" && !d.has_time { return r.heap.text("") }
+    let format: str = if name == "time" { "TIME_FORMAT" } else { "DATE_FORMAT" }
+    if arg is .Some(a) { if !(a is .None) { format = r.heap.show(a) } }
+    let s = format_date(d, format)?
+    r.heap.text(move s)
+}
+
+priv fn add(mut r: Render, a: Value, b: Value) -> Value {
+    if int_of(r.heap, a) is .Some(x) {
+        if int_of(r.heap, b) is .Some(y) { return Value.Int(x + y) }
+    }
+    if a.is_text() && b.is_text() {
+        let s: str = "${r.heap.str_of(a)}${r.heap.str_of(b)}"
+        return if a is .Safe(_) && b is .Safe(_) { r.heap.safe(move s) } else { r.heap.text(move s) }
+    }
+    if a is .List(i) && b is .List(j) {
+        let all: Vec<Value> = r.heap.lists[i].clone()
+        for x in r.heap.lists[j].clone() { all.push(x) }
+        return r.heap.list(move all)
+    }
+    r.heap.text("")
+}
+
+priv fn edge(mut r: Render, v: Value, last: bool) -> Value fails { Error } {
+    if !(v is .List(_)) && !v.is_text() { fail failure("'${r.heap.show(v)}' has no first or last item.") }
+    let items = iterate(mut r, v)?
+    if items.len() == 0 { return r.heap.text("") }
+    let found = items[if last { items.len() - 1 } else { 0 }]
+    if last && v is .Safe(_) { r.heap.safe(r.heap.str_of(found)) } else { found }
+}
+
+/// Python's `value[a:b:c]`. Anything it can't do leaves the value as it was.
+priv fn slice(mut r: Render, v: Value, arg: Value) -> Value {
+    let .Some(n) = length_of(r.heap, v) else { return v }
+    if v is .Dict(_) { return v }
+    let bits: Vec<Option<i64>> = []
+    for x in r.heap.show(arg).split(":") {
+        if x.len() == 0 { bits.push(.None) } else {
+            let .Some(k) = (try std.num.parse_i64(x.trim())).ok() else { return v }
+            bits.push(.Some(k))
+        }
+    }
+    if bits.len() > 3 { return v }
+    if bits.len() == 1 { bits = [.None, bits[0].clone()] }
+    let step: i64 = if bits.len() == 3 { bits[2].clone() ?? 1 } else { 1 }
+    if step == 0 { return v }
+    let size = n.to_i64()
+    let low: i64 = if step > 0 { 0 } else { -1 }
+    let high: i64 = if step > 0 { size } else { size - 1 }
+    let from: i64 = if step > 0 { low } else { high }
+    let to: i64 = if step > 0 { high } else { low }
+    if bits[0].clone() is .Some(k) { from = std.num.clamp(if k < 0 { k + size } else { k }, low, high) }
+    if bits[1].clone() is .Some(k) { to = std.num.clamp(if k < 0 { k + size } else { k }, low, high) }
+    let picks: Vec<u64> = []
+    while (step > 0 && from < to) || (step < 0 && from > to) {
+        picks.push(from.to_u64())
+        from += step
+    }
+    if v is .List(id) {
+        let out: Vec<Value> = []
+        for i in picks { out.push(r.heap.lists[id][i]) }
+        return r.heap.list(move out)
+    }
+    let c = chars(r.heap.str_of(v))
+    let s: str = ""
+    for i in picks { s.push_scalar(c[i]) }
+    if v is .Safe(_) { r.heap.safe(move s) } else { r.heap.text(move s) }
+}
+
+priv fn join(mut r: Render, v: Value, arg: Value) -> Value {
+    let items = iterate(mut r, v) catch { Error { .. } => return v }
+    let out: Vec<str> = []
+    for x in items {
+        if !r.autoescape && !x.is_text() { return v }
+        out.push(if r.autoescape { escaped(r.heap, x) } else { r.heap.show(x) })
+    }
+    let between = if r.autoescape { escaped(r.heap, arg) } else { r.heap.show(arg) }
+    r.heap.safe(std.text.join(out, between))
+}
+
+priv struct Keyed {
+    key: Value
+    item: Value
+}
+
+/// Sorts a list by `a.b` of each item. Items that can't be compared give "", as in Django.
+priv fn sort_by_path(mut r: Render, v: Value, path: str, reversed: bool) -> Value {
+    let items = iterate(mut r, v) catch { Error { .. } => return r.heap.text("") }
+    let parts = path.split(".")
+    let rows: Vec<Keyed> = []
+    for item in items {
+        let key = item
+        for p in parts {
+            let .Some(next) = member(mut r, key, p) else { return r.heap.text("") }
+            key = next
+        }
+        rows.push(Keyed { key, item })
+    }
+    for i in 1..rows.len() {
+        if order(r.heap, rows[i - 1].key, rows[i].key).is_none() { return r.heap.text("") }
+    }
+    // Insertion into place keeps equal items in order, also when reversed. Lists here are short.
+    let sorted: Vec<Keyed> = []
+    for row in rows {
+        let at = sorted.len()
+        while at > 0 {
+            let o = order(r.heap, sorted[at - 1].key, row.key) ?? Ordering.Equal
+            if o == Ordering.Equal || (o == Ordering.Less) != reversed { break }
+            at -= 1
+        }
+        sorted.insert(at, Keyed { key: row.key, item: row.item }) ?? ()
+    }
+    let out: Vec<Value> = []
+    for row in sorted { out.push(row.item) }
+    r.heap.list(move out)
+}
+
+priv fn pluralize(mut r: Render, v: Value, arg: Option<Value>) -> Value {
+    let given: str = if arg is .Some(a) { r.heap.show(a) } else { "s" }
+    let bits = (if given.contains(",") { given } else { ",$given" }).split(",")
+    if bits.len() > 2 { return r.heap.text("") }
+    let one: bool = false
+    if number(r.heap, v) is .Some(x) { one = x == 1.0 } else {
+        if v.is_text() { return r.heap.text("") }
+        let .Some(n) = length_of(r.heap, v) else { return r.heap.text("") }
+        one = n == 1
+    }
+    let pick: u64 = if one { 0 } else { 1 }
+    r.heap.text(bits[pick].clone())
+}
+
+priv fn yesno(mut r: Render, v: Value, arg: Option<Value>) -> Value {
+    let given: str = if arg is .Some(a) { r.heap.show(a) } else { "yes,no,maybe" }
+    let bits = given.split(",")
+    if bits.len() < 2 { return v }
+    let pick: u64 = if v is .None { if bits.len() == 3 { 2 } else { 1 } } else if r.heap.truthy(v) { 0 } else { 1 }
+    r.heap.text(bits[pick].clone())
+}
+
+priv fn floatformat(mut r: Render, v: Value, arg: Option<Value>) -> Value {
+    let spec: str = if arg is .Some(a) { r.heap.show(a) } else { "-1" }
+    let group = false
+    while spec.ends_with("g") || spec.ends_with("u") {
+        if spec.ends_with("g") { group = true }
+        spec = sub(spec, 0, spec.len() - 1)
+    }
+    if spec.len() == 0 { spec = "-1" }
+    let s = r.heap.show(v)
+    if v is .Bool(b) { s = if b { "1.0" } else { "0.0" } }
+    let .Some(places) = (try std.num.parse_i64(spec)).ok() else { return r.heap.text(move s) }
+    if float_format(s.trim(), places, group) is .Some(out) { r.heap.safe(out) } else { r.heap.text("") }
+}
+
+priv fn file_size(size: Option<i64>) -> str {
+    let n = size ?? 0
+    let less = n < 0
+    if less { n = 0 - n }
+    let sign: str = if less { "-" } else { "" }
+    if n < 1024 { return "$sign$n\u{a0}byte${if n == 1 { "" } else { "s" }}" }
+    let x = n.to_f64()
+    let name: str = "KB"
+    for next in ["KB", "MB", "GB", "TB", "PB"] {
+        name = next.clone()
+        x = x / 1024.0
+        if x < 1024.0 { break }
+    }
+    let tenths = round_even(x * 10.0)
+    "$sign${tenths / 10}.${tenths % 10}\u{a0}$name"
+}
+
+priv fn escape_js(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let special = c < 32 || c == '\\' || c == '\'' || c == '"' || c == '>' || c == '<' || c == '&' || c == '=' || c == '-'
+            || c == ';' || c == '`' || c == 0x2028 || c == 0x2029
+        if special { out.push("\\u${std.text.fmt_hex_u64_upper(c.to_u64(), 4)}") } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// JSON as Python writes it, with a space after each comma and colon.
+pub fn json_text(h: Heap, v: Value) -> str {
+    match v {
+        .None => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(_) | .Float(_) => h.show(v),
+        .Str(_) | .Safe(_) => json_string(h.str_of(v)),
+        .Date(d) => json_string(json_date(d)),
+        .List(id) => {
+            let out: Vec<str> = []
+            for x in h.lists[id] { out.push(json_text(h, x)) }
+            "[${std.text.join(out, ", ")}]"
+        }
+        .Dict(id) => {
+            let out: Vec<str> = []
+            for k in h.dicts[id].keys() { out.push("${json_string(k)}: ${json_text(h, h.dicts[id].lookup(k) ?? Value.None)}") }
+            "{${std.text.join(out, ", ")}}"
+        }
+    }
+}
+
+/// JavaScript's precision: milliseconds, and Z for UTC.
+priv fn json_date(d: DateTime) -> str {
+    let s = iso(DateTime { micro: 0, ..d }, "T")
+    if d.micro > 0 {
+        let end = (try s.find("T")).ok() ?? 0
+        s = "${sub(s, 0, end + 9)}.${pad(d.micro.to_i64() / 1000, 3)}${sub(s, end + 9, s.len())}"
+    }
+    if s.ends_with("+00:00") { "${sub(s, 0, s.len() - 6)}Z" } else { s }
+}
+
+pub fn json_string(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c >= 32 && c < 127 { out.push_scalar(c) }
+        else if c < 0x10000 { out.push("\\u${std.text.fmt_hex_u64_upper(c.to_u64(), 4).lower()}") }
+        else {
+            let x = c.to_u64() - 0x10000
+            out.push("\\u${std.text.fmt_hex_u64_upper(0xd800 + (x >> 10), 4).lower()}")
+            out.push("\\u${std.text.fmt_hex_u64_upper(0xdc00 + (x & 1023), 4).lower()}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn justify(s: str, how: str, width: i64) -> str {
+    let n = char_count(s)
+    if width <= n.to_i64() { return s.clone() }
+    let gap = width.to_u64() - n
+    // Python's str.center puts the odd space on the left only when the width is odd.
+    let left: u64 = if how == "ljust" { 0 } else if how == "rjust" { gap } else { gap / 2 + (gap & width.to_u64() & 1) }
+    "${" ".repeat(left)}$s${" ".repeat(gap - left)}"
+}
+
+priv fn word_wrap(s: str, width: i64) -> str {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        let row: str = ""
+        for w in line.split(" ") {
+            if row.len() > 0 && (char_count(row) + 1 + char_count(w)).to_i64() > width {
+                out.push(row)
+                row = w.clone()
+            } else { row = if row.len() > 0 { "$row $w" } else { w.clone() } }
+        }
+        out.push(row)
+    }
+    std.text.join(out, "\n")
+}
+
+/// `unordered_list`: nested lists as nested `<ul>`s, without the outermost one.
+priv fn unordered(mut r: Render, v: Value, depth: u64) -> str fails { Error } {
+    if depth > 50 { fail failure("unordered_list is nested too deep") }
+    let items = iterate(mut r, v)?
+    let indent = "\t".repeat(depth)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let below: str = ""
+        let shown = if r.autoescape { escaped(r.heap, items[i]) } else { r.heap.show(items[i]) }
+        if i + 1 < items.len() && items[i + 1] is .List(_) {
+            if r.heap.truthy(items[i + 1]) { below = "\n$indent<ul>\n${unordered(mut r, items[i + 1], depth + 1)?}\n$indent</ul>\n$indent" }
+            i += 1
+        }
+        out.push("$indent<li>$shown$below</li>")
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
