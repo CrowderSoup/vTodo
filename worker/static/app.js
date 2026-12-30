@@ -941,9 +941,7 @@
 
   // The sidebar and the phone's bar are hx-boost: a click fetches the next
   // page and swaps its body in, so the stylesheets, scripts and fonts stay
-  // loaded. htmx keeps <body>'s own attributes, so carry the page's class
-  // (page-board, page-list...) over, and drop what the last page left open.
-  var boostedBodyClass = null;
+  // loaded.
 
   // Snapshot the stylesheets, scripts and lazy editor URL this tab loaded.
   // If a deploy ships new hashed assets while the tab is open, an hx-boost
@@ -1007,18 +1005,16 @@
       }
       return;
     }
-    var match = /<body[^>]*\sclass="([^"]*)"/i.exec(response);
-    boostedBodyClass = match ? match[1] : "";
     // The panel and its editors are about to go with the old body.
     destroyEditors();
   });
 
   document.addEventListener("htmx:afterSwap", function (event) {
-    if (!isBoostedPage(event) || boostedBodyClass === null) {
+    if (!isBoostedPage(event)) {
       return;
     }
-    document.body.className = boostedBodyClass;
-    boostedBodyClass = null;
+    // htmx keeps <body>'s own classes, such as the open panel's.
+    document.body.className = "";
     setSidebarOpen(false);
   });
 

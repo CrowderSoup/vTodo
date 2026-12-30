@@ -136,8 +136,7 @@ pub fn renew_session_cookie(ctx: PageCtx, v: std.json.Value, mut res: cf.Respons
 }
 
 /// A whole page: the frame holds the CSRF token, so Django renews its cookie with every one.
-pub fn my_work_full_page(ctx: PageCtx, template: str, move data: Vec<(str, Shown)>, frame: std.json.Value, v: std.json.Value) -> cf.Response needs { cf.Vars } fails { cf.BindingError } {
-    let html = draw_page(ctx, template, json_at(frame, "shell"), json_at(frame, "user"), move data)?
+pub fn my_work_full_page(ctx: PageCtx, html: str, v: std.json.Value) -> cf.Response needs { cf.Vars } {
     let res = html_page(200, html, ctx.origin.clone(), true)
     attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms)
     renew_session_cookie(ctx, v, mut res)
@@ -179,7 +178,7 @@ pub fn my_work_route(req: cf.Request, origin: str, path: str, method: str) -> Op
         let v = out ?? std.json.Value.Null
         if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
         let data = json_at(v.clone(), "data")
-        let res = html_page(200, draw("my_work/update.html", my_work_data(json_at(data, "mywork")))?, origin, true)
+        let res = html_page(200, my_work_update(read_as(json_at(data, "mywork"))?), origin, true)
         let title = "Done: ${str_arg(data, "title", "")}"
         res.headers.set("hx-trigger", "{\"vtodoToast\": ${json_quote(title, true)}}")
         renew_session_cookie(ctx, v, mut res)
@@ -193,11 +192,13 @@ pub fn my_work_route(req: cf.Request, origin: str, path: str, method: str) -> Op
     if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
     let data = json_at(v.clone(), "data")
     if later {
-        let html = lazy_rows(data, "/my-work/later/?page=${number + 1}", false)?
+        let html = lazy_rows(read_as(data)?, "/my-work/later/?page=${number + 1}", false)
         let res = html_page(200, html, origin, true)
         renew_session_cookie(ctx, v, mut res)
         return .Some(res)
     }
-    let frame = json_at(data.clone(), "frame")
-    .Some(my_work_full_page(ctx, "my_work/my_work.html", my_work_data(json_at(data, "mywork")), frame, v)?)
+    let work: MyWork = read_as(json_at(data, "mywork"))?
+    let shell: Shell = read_as(json_at(json_at(data, "frame"), "shell"))?
+    let html = app_page(ctx, "My work — vTodo", shell, read_as(json_at(json_at(data, "frame"), "user"))?, "page-my-work") { v => my_work_view(work, shell.can_write_workspace, mut v) }
+    .Some(my_work_full_page(ctx, html, v))
 }
