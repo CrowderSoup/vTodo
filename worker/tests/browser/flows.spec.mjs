@@ -1,5 +1,5 @@
 // What people do in the app, in a real browser. Every change is looked at again after the page is loaded anew.
-import { CORNER, PANEL, confirm, editTask, expect, go, newTask, openTask, save, settle, task, test, write } from "./app.mjs";
+import { CORNER, PANEL, confirm, editTask, expect, go, newTask, openTask, save, saveWithoutReason, settle, task, test, write } from "./app.mjs";
 
 const lane = (page, n) => page.locator(".task-list").nth(n);
 const laneOf = (page, id) => task(page, id).evaluate((card) => card.closest(".task-list").id);
@@ -120,7 +120,7 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
 });
 
-test("two people save the same task: the form that is saved last counts", async ({ as }) => {
+test("two people save the same task: each save changes only what that person changed", async ({ as }) => {
 	const one = await as("owner"), two = await as("member");
 	for (const page of [one, two]) await go(page, "/board/");
 	await editTask(one, 111);
@@ -130,9 +130,45 @@ test("two people save the same task: the form that is saved last counts", async 
 	await save(one);
 	await save(two);
 	await go(one, "/board/");
-	await expect(task(one, 111)).toContainText("Search plan target");
+	await expect(task(one, 111)).toContainText("The owner saved first");
 	await openTask(one, 111);
 	await expect(one.locator(PANEL)).toContainText("Notes by the member");
+});
+
+test("two people save the same task: every kind of input, and a save that was refused first", async ({ as }) => {
+	const one = await as("owner"), two = await as("member");
+	const form = (page) => page.locator(PANEL).locator("#task-panel-form").evaluate((f) => Object.fromEntries([...new FormData(f)].filter(([name]) => !["csrfmiddlewaretoken", "was"].includes(name))));
+	for (const page of [one, two]) { await go(page, "/board/"); await editTask(page, 111); }
+	// The member's first try is refused: a person without a reason.
+	await saveWithoutReason(two);
+	await two.locator(`${PANEL} [name="title"]`).fill("Title by the member");
+	// Meanwhile the owner changes everything else.
+	await one.locator(`${PANEL} [name="due_date"]`).fill("2026-12-24");
+	await one.locator(`${PANEL} [name="recurrence_days"]`).fill("9");
+	await one.locator(`${PANEL} [name="recurrence_from"]`).selectOption("due_date");
+	await one.locator(`${PANEL} [data-tag-field]`).first().fill("fromowner");
+	await one.locator(`${PANEL} [name="field_f11"]`).selectOption("opt-l");
+	await one.locator(`${PANEL} [name="field_f13"]`).fill("42");
+	await one.locator(`${PANEL} [name="field_f14"][type="checkbox"]`).click();
+	await one.locator(`${PANEL} [name="field_f15"]`).fill("2026-12-25");
+	await one.locator(`${PANEL} [name="field_f16"]`).fill("Text by the owner");
+	await write(one, '[name="notes"]', "Notes by the owner");
+	const owners = await form(one);
+	await save(one);
+	await two.locator(`${PANEL} [name="field_reason_f12"]`).fill("Please look");
+	await save(two);
+	await expect(two.locator(PANEL)).toContainText("Title by the member");
+	await go(one, "/board/");
+	await editTask(one, 111);
+	const now = await form(one);
+	expect(now.title).toBe("Title by the member");
+	expect(now.field_f12).not.toBe("");
+	expect(now.tags).toContain("fromowner");
+	for (const name of ["notes", "due_date", "recurrence_days", "recurrence_from", "assignee", "field_f11", "field_f13", "field_f14", "field_f15", "field_f16"]) expect(now[name], name).toBe(owners[name]);
+	// Saving without a change isn't one.
+	await save(one);
+	await editTask(one, 111);
+	expect(await form(one)).toEqual(now);
 });
 
 test("My work: done, more, a new date and a new task", async ({ as }) => {
