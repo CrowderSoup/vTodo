@@ -54,7 +54,7 @@ export function manifest() {
 		mainModule: "local_entry.js",
 		modules: {
 			"local_entry.js": { type: "esm", contents: localEntry },
-			"build/do_limits.js": { type: "esm", contents: fs.readFileSync(path.join(root, "../../vSuite-blood/common/dev/d1_limits.mjs"), "utf8") },
+			"build/do_limits.js": { type: "esm", contents: fs.readFileSync(path.join(root, "dev/d1_limits.mjs"), "utf8") },
 			"worker.js": { type: "esm", contents: read("worker.js") },
 			"gate_exempt.mjs": { type: "esm", contents: read("gate_exempt.mjs") },
 			"build/worker.js": { type: "esm", contents: read("build/worker.js") },
