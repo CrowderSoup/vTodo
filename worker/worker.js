@@ -448,12 +448,7 @@ export default {
 		if (idem) headers.set("x-vtodo-client-key", idem);
 		headers.set("x-vtodo-now", String(nowSec));
 		headers.set("x-vtodo-now-iso", new Date(nowSec * 1000).toISOString().replace(".000Z", "Z"));
-		let appMethod = request.method;
-		if (request.method === "OPTIONS") {
-			appMethod = "POST";
-			headers.set("x-vtodo-real-method", "OPTIONS");
-		}
-		const internal = new Request(request.url, { method: appMethod, headers, body: ["GET", "HEAD"].includes(appMethod) ? undefined : request.body, redirect: "manual" });
+		const internal = new Request(request.url, { method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body, redirect: "manual" });
 		const isLive = /^\/api\/v1\/events\/?$/.test(url.pathname) || /^\/events\/?$/.test(url.pathname);
 		if (isLive) {
 			const lr = await appFetch(internal, env, ctx);
