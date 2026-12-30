@@ -204,16 +204,18 @@ fn oauth_result(out: str, no_store: bool) -> cf.Response {
 }
 
 /// A page with a form, and the cookie its token goes with.
-fn form_page(req: cf.Request, origin: str, status: u16, template: str, title: str, person: std.json.Value, answer: std.json.Value) -> cf.Response needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
+fn form_page(req: cf.Request, origin: str, status: u16, view: str -> str) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
     let known = req.cookie(vsuite.csrf_cookie_name(origin)) ?? ""
     let csrf = if known.len() >= 32 { known } else { vsuite.new_csrf_token()? }
-    let data = shown_pairs(answer)
-    data.push(("title", .Text(title.clone())))
-    data.push(("user", shown_json(person)))
-    data.push(("csrf_token", .Text(csrf.clone())))
-    let res = cf.Response.html(status, draw(template, move data)?)
+    let res = cf.Response.html(status, view(csrf))
     if known.len() < 32 { res.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf)) }
     res
+}
+
+/// What to call someone: the name they chose, or else their username.
+fn shown_name(person: std.json.Value) -> str {
+    let chosen = str_of(person, "display_name")
+    if chosen.len() > 0 { chosen } else { str_of(person, "username") }
 }
 
 fn oauth_405(allow: str) -> cf.Response {
@@ -400,7 +402,10 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
                 return .Some(auth_success_response(red, code, st, "${origin}/o"))
             }
         }
-        return .Some(form_page(req, origin, 200, "oauth/authorize.html", "Authorize", person, v)?)
+        let asked: Vec<(str, str)> = [("response_type", "code")]
+        for name in ["client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method", "nonce", "resource"] { asked.push((name.clone(), str_of(v, name))) }
+        let app = str_of(v, "app_name")
+        return .Some(form_page(req, origin, 200) { csrf => authorize_view(if app.len() > 0 { app } else { str_of(v, "client_id") }, shown_name(person), csrf, asked) }?)
     }
     if method == "POST" {
         if uid <= 0 { return .Some(oauth_login_redirect(req)) }
@@ -469,6 +474,11 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
     .Some(oauth_result_error(405, "invalid_request", "Method not allowed.", false))
 }
 
+fn device_answer(req: cf.Request, origin: str, status: u16, person: std.json.Value, out: str) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
+    let at: DeviceStep = answer_as(out)?
+    form_page(req, origin, status) { csrf => device_view(at, shown_name(person), csrf) }?
+}
+
 fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
     let person = oauth_session_person(req, origin)?
@@ -483,7 +493,7 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
         ])
         let out = Data.call("device_check", args)?
         let v = json_or_null(out.clone())
-        return form_page(req, origin, 200, "oauth/device.html", "Connect an app", person, v)?
+        return device_answer(req, origin, 200, person, out)?
     }
     if method == "POST" {
         if !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
@@ -514,7 +524,7 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
             return r
         }
         let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
-        return form_page(req, origin, st, "oauth/device.html", "Connect an app", person, v)?
+        return device_answer(req, origin, st, person, out)?
     }
     message_page(405, "Method not allowed", "Method not allowed")?
 }
