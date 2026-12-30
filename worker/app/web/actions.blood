@@ -1607,14 +1607,13 @@ fn action_sync_header(q: str) -> str {
     "{\"boardSearchSync\": {\"q\": ${json_quote(q, true)}}}"
 }
 
-fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, data: std.json.Value, act: std.json.Value, html: str, token: str) {
+fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, html: str, token: str) {
     if value_bool(json_at(act.clone(), "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
     }
     if html.contains("name=\"csrfmiddlewaretoken\"") {
         res.headers.add("set-cookie", csrf_cookie_header(ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms))
     }
-    let _ = data
 }
 
 fn changed_element_ids(v: TaskView, pks: Vec<i64>) -> Vec<str> {
@@ -1695,7 +1694,6 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
     let status = i64_arg(data.clone(), "status", 200)
     let act = json_at(data.clone(), "action")
     let kind = str_arg(act.clone(), "kind", action.clone())
-    let snap = json_at(data.clone(), "snapshot")
     if kind == "__options" || kind == "__not_allowed" {
         let st: u16 = if kind == "__options" { 200 } else { 405 }
         let res = html_page(st, "".clone(), origin.clone(), true)
@@ -1707,474 +1705,172 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
         res.headers.set("content-type", "text/html; charset=utf-8")
         return .Some(res)
     }
-    let sview = str_arg(act.clone(), "view", view.clone())
-    if kind == "panel_create" {
-        let mode = str_arg(act.clone(), "mode", "form")
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        if mode == "form" {
-            let html = tpl_panel_create(ctx.clone(), cjson)
-            let http_i = i64_arg(act.clone(), "http_status", 200)
-            let http_st: u16 = if http_i <= 0 { 200 } else { http_i.to_u16() }
-            let res = html_page(http_st, html.clone(), origin.clone(), true)
-            action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-            return .Some(res)
-        }
-        let view_k = str_arg(act.clone(), "view", sview.clone())
-        let panel_html = tpl_panel_content(ctx.clone(), cjson, "{}".clone())?
-        let html = ""
-        if view_k == "my-work" {
-            let mw = json_at(act.clone(), "mywork")
-            let mw_html = my_work_update_html(mw)
-            html = "${panel_html}\n${mw_html}"
-        } else if view_k == "calendar" {
-            let cal = json_at(act.clone(), "calendar")
-            let cal_html = calendar_move_response(cal.clone(), bool_of(cal, "can_write_workspace"))
-            html = "${panel_html}\n${cal_html}"
-        } else if view_k == "list" {
-            let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-            let lu = list_part(ctx, v, "list/_update.html")?
-            html = "${panel_html}\n${lu}"
-        } else {
-            let v = build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
-            html = "${panel_html}\n${board_part(ctx, v, "board/_all_lanes.html")?}"
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "panel_update" {
-        let mode = str_arg(act.clone(), "mode", "success")
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        if mode == "edit_error" {
-            let doc = parse_json(cjson.clone()) ?? std.json.Value.Null
-            let known_json = json_encode_value(json_at(doc.clone(), "known_tags"), false)
-            let assignee_json = json_encode_value(json_at(doc.clone(), "assignee_options"), false)
-            let inputs_json = json_encode_value(json_at(doc.clone(), "field_inputs"), false)
-            let opts = json_obj([("form_error", json_str(str_arg(act.clone(), "form_error", "")))])
-            let html = tpl_panel_edit(ctx.clone(), cjson, inputs_json, known_json, assignee_json, opts)
-            let res = html_page(200, html.clone(), origin.clone(), true)
-            action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-            return .Some(res)
-        }
-        let view_k = str_arg(act.clone(), "view", sview.clone())
-        let panel_html = tpl_panel_content(ctx.clone(), cjson, "{}".clone())?
-        let html = ""
-        if view_k == "my-work" {
-            let mw = json_at(act.clone(), "mywork")
-            let mw_html = my_work_update_html(mw)
-            html = "${panel_html}\n${mw_html}"
-        } else if view_k == "calendar" {
-            let cal = json_at(act.clone(), "calendar")
-            let cal_html = calendar_move_response(cal.clone(), bool_of(cal, "can_write_workspace"))
-            html = "${panel_html}\n${cal_html}"
-        } else if view_k == "list" {
-            let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-            let lu = list_part(ctx, v, "list/_update.html")?
-            html = "${panel_html}\n${lu}"
-        } else {
-            let v = build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
-            let before = json_at(act.clone(), "before_snapshot")
-            let touch_vals = json_at(act.clone(), "touched_pks")
-            let mut_pks2: Vec<i64> = []
-            match touch_vals {
-                .List { items } => { for i in 0..items.len() { match items[i].clone() { .Number { value } => mut_pks2.push(try { std.num.parse_i64(value.text)? } catch { _ => 0 }), _ => {} } } },
-                _ => {},
-            }
-            let touched = mut_pks2
-            let mut_dom: Vec<str> = changed_element_ids(v.clone(), touched.clone())
-            if !(before is .Null) {
-                let vb = build_view(ctx.clone(), before, "board".clone(), ctx.now_ms)?
-                for d in changed_element_ids(vb, touched) {
-                    let mut_seen = false
-                    for x in mut_dom.clone() { if x == d { mut_seen = true } }
-                    if !mut_seen { mut_dom.push(d.clone()) }
-                }
-            }
-            let lanes = lane_updates(ctx, v, mut_dom)?
-            html = "${panel_html}\n${lanes}"
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "bulk" || kind == "list_move_workspace" {
-        let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-        let html = list_part(ctx, v, "list/_filter_response.html")?
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        let trig = str_arg(act.clone(), "trigger", "")
-        if trig.len() > 0 { hx_trigger(mut res, trig) }
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "__empty_with_trigger" {
-        let html = ""
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        let trig = str_arg(act.clone(), "trigger", "")
-        if trig.len() > 0 { hx_trigger(mut res, trig) }
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "task_move" {
-        let view_k = str_arg(act.clone(), "view", sview.clone())
-        let panel_target = bool_of(act.clone(), "panel_target")
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        let has_panel = !(json_at(act.clone(), "context") is .Null)
-        let panel_html = if has_panel { tpl_panel_content(ctx.clone(), cjson, "{}".clone())? } else { "".clone() }
-        let html = ""
-        if view_k == "my-work" {
-            let mw = json_at(act.clone(), "mywork")
-            let mw_html = my_work_update_html(mw)
-            if panel_target { html = "${panel_html}\n${mw_html}" } else { html = mw_html }
-        } else if view_k == "calendar" {
-            let cal = json_at(act.clone(), "calendar")
-            let cal_html = calendar_move_response(cal.clone(), bool_of(cal, "can_write_workspace"))
-            if panel_target { html = "${panel_html}\n${cal_html}" } else { html = cal_html }
-        } else if view_k == "list" {
-            let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-            let lu = list_part(ctx, v, "list/_update.html")?
-            if panel_target { html = "${panel_html}\n${lu}" } else { html = lu }
-        } else {
-            let v = build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
-            let before = json_at(act.clone(), "before_snapshot")
-            let touch_vals = json_at(act.clone(), "touched_pks")
-            let pks: Vec<i64> = []
-            match touch_vals {
-                .List { items } => { for i in 0..items.len() { match items[i].clone() { .Number { value } => pks.push(try { std.num.parse_i64(value.text)? } catch { _ => 0 }), _ => {} } } },
-                _ => {},
-            }
-            let mut_dom: Vec<str> = changed_element_ids(v.clone(), pks.clone())
-            if !(before is .Null) {
-                let vb = build_view(ctx.clone(), before, "board".clone(), ctx.now_ms)?
-                for d in changed_element_ids(vb, pks.clone()) {
-                    let mut_seen = false
-                    for x in mut_dom.clone() { if x == d { mut_seen = true } }
-                    if !mut_seen { mut_dom.push(d.clone()) }
-                }
-            }
-            let lanes = lane_updates(ctx, v, mut_dom)?
-            if panel_target { html = "${panel_html}\n${lanes}" } else { html = lanes }
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "task_delete" {
-        let view_k = str_arg(act.clone(), "view", sview.clone())
-        let tid = int_of(act.clone(), "task_id")
-        let html = ""
-        if view_k == "my-work" {
-            let mw = json_at(act.clone(), "mywork")
-            html = my_work_update_html(mw)
-        } else if view_k == "list" {
-            let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-            html = list_part(ctx, v, "list/_update.html")?
-        } else if view_k == "calendar" {
-            let cal = json_at(act.clone(), "calendar")
-            html = calendar_delete_response(tid, cal.clone(), bool_of(cal, "can_write_workspace"), ctx.csrf.clone())
-        } else {
-            let v = build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
-            let before = json_at(act.clone(), "before_snapshot")
-            let mut_dom: Vec<str> = []
-            if !(before is .Null) {
-                let vb = build_view(ctx.clone(), before, "board".clone(), ctx.now_ms)?
-                mut_dom = changed_element_ids(vb, [tid])
-            }
-            html = lane_updates(ctx, v, mut_dom)?
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "__plain_error" {
-        let body = str_arg(act.clone(), "body", "")
-        let st_i = i64_arg(act.clone(), "http_status", 400)
-        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
-        let res = html_page(st, body.clone(), origin.clone(), true)
-        return .Some(res)
-    }
-    if kind == "task_workspace" {
-        let mode = str_arg(act.clone(), "mode", "panel")
-        let html = ""
-        if mode == "moved" {
-            let task_v = json_at(act.clone(), "task")
-            html = tpl_panel_moved(ctx.clone(), task_v, str_arg(act.clone(), "target_name", ""), i64_arg(act.clone(), "target_id", 0), i64_arg(act.clone(), "project_id", 0), str_arg(act.clone(), "project_name", ""), str_arg(act.clone(), "next_path", "/"))
-        } else {
-            let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-            let panel_html = tpl_panel_content(ctx.clone(), cjson, "{}".clone())?
-            if mode == "my-work" {
-                let mw = json_at(act.clone(), "mywork")
-                let mw_html = my_work_update_html(mw)
-                html = "${panel_html}\n${mw_html}"
-            } else { html = panel_html }
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        let trig = str_arg(act.clone(), "trigger", "")
-        if trig.len() > 0 { hx_trigger(mut res, trig) }
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "dependency" {
-        let mode = str_arg(act.clone(), "mode", "success")
-        let view_k = str_arg(act.clone(), "view", sview.clone())
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        let opts_json = if mode == "error" { json_encode_value(json_at(act.clone(), "opts"), false) } else { "{}".clone() }
-        let panel_html = tpl_panel_content(ctx.clone(), cjson, opts_json)?
-        let html = ""
-        if mode == "error" {
-            html = panel_html
-        } else if view_k == "my-work" {
-            let mw = json_at(act.clone(), "mywork")
-            let mw_html = my_work_update_html(mw)
-            html = "${panel_html}\n${mw_html}"
-        } else if view_k == "calendar" {
-            let cal = json_at(act.clone(), "calendar")
-            let cal_html = calendar_move_response(cal.clone(), bool_of(cal, "can_write_workspace"))
-            html = "${panel_html}\n${cal_html}"
-        } else if view_k == "list" {
-            let v = build_view(ctx.clone(), snap, "list".clone(), ctx.now_ms)?
-            let lu = list_part(ctx, v, "list/_update.html")?
-            html = "${panel_html}\n${lu}"
-        } else {
-            let v = build_view(ctx.clone(), snap, "board".clone(), ctx.now_ms)?
-            let touch_vals = json_at(act.clone(), "touched_pks")
-            let pks: Vec<i64> = []
-            match touch_vals {
-                .List { items } => { for i in 0..items.len() { match items[i].clone() { .Number { value } => pks.push(try { std.num.parse_i64(value.text)? } catch { _ => 0 }), _ => {} } } },
-                _ => {},
-            }
-            let dom_ids = changed_element_ids(v.clone(), pks)
-            let lanes = lane_updates(ctx, v, dom_ids)?
-            html = "${panel_html}\n${lanes}"
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
+    let html = ""
     if kind == "comment_files_pending" {
-        let task_id = i64_arg(act.clone(), "task_id", 0)
-        let comment_id = i64_arg(act.clone(), "comment_id", 0)
-        let uid = i64_arg(act.clone(), "user_id", 0)
-        let ws = i64_arg(act.clone(), "workspace_id", 0)
-        let body_raw = str_arg(act.clone(), "body", "")
-        let fids = list_items(json_at(act.clone(), "file_ids"))
-        let mut_errors: Vec<str> = []
-        for pe in list_items(json_at(act.clone(), "pre_errors")) {
-            match pe { .Str { value } => mut_errors.push(value.clone()), _ => {} }
-        }
-        let auth_raw = json_obj([("id", json_num(uid)), ("auth_type", json_str("session"))])
-        let auth_val = parse_json(auth_raw.clone()) ?? std.json.Value.Null
-        for fi in 0..fids.len() {
-            let fid = match fids[fi].clone() { .Str { value } => value, _ => "".clone() }
-            let mut_uuid_ok = fid.len() == 36
-            if mut_uuid_ok {
-                if fid.byte(8) != 45 || fid.byte(13) != 45 || fid.byte(18) != 45 || fid.byte(23) != 45 { mut_uuid_ok = false }
-                for ci in 0..fid.len() {
-                    let c = fid.byte(ci)
-                    let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
-                    if !hex { mut_uuid_ok = false }
-                }
-            }
-            let mut_msg = ""
-            if !mut_uuid_ok {
-                mut_msg = "That upload wasn't found.".clone()
-            } else {
-                let fh = cf.Headers.new()
-                fh.set("content-type", "application/json")
-                let nowh = req.header("x-vtodo-now") ?? ""
-                if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
-                let nowih = req.header("x-vtodo-now-iso") ?? ""
-                if nowih.len() > 0 { fh.set("x-vtodo-now-iso", nowih) }
-                // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
-                fh.set("x-vtodo-request-id", new_request_id()?)
-                let fbody = json_obj([("file_id", json_str(fid.clone())), ("comment", json_num(comment_id))])
-                let fq = cf.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
-                let mut_fres = try { handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { cf.BindingError { .. } => .Some(api_detail(503, "Attachments aren't available right now.".clone())) }
-                let fres = mut_fres ?? api_detail(503, "Attachments aren't available right now.".clone())
-                if fres.status != 201 {
-                    let ftxt = std.text.from_utf8_lossy(fres.body.view_of())
-                    let fdoc = parse_json(ftxt.clone()) ?? std.json.Value.Null
-                    let detail = str_arg(fdoc.clone(), "detail", "")
-                    if detail == "Attachments aren't available on this server." { mut_msg = "Attachments aren't available right now.".clone() }
-                    else if detail.len() > 0 { mut_msg = detail.clone() }
-                    else if ftxt.contains("Must be a valid UUID") { mut_msg = "That upload wasn't found.".clone() }
-                    else if ftxt.contains("comment") { mut_msg = "That comment isn't on this task.".clone() }
-                    else if ftxt.contains("not found") { mut_msg = "That upload wasn't found.".clone() }
-                    else { mut_msg = "Attachments aren't available right now.".clone() }
-                }
-            }
-            if mut_msg.len() > 0 {
-                let mut_seen = false
-                for e in mut_errors.clone() { if e == mut_msg { mut_seen = true } }
-                if !mut_seen { mut_errors.push(mut_msg.clone()) }
-            }
-        }
-        let mut_err = ""
-        let mut_sep = ""
-        for e in mut_errors.clone() { mut_err = "${mut_err}${mut_sep}${e}"; mut_sep = " " }
-        let token_s = ctx.session_token.clone()
-        let now_sec2 = now_i64(req.clone())
-        let now_iso2 = request_time(req.clone())
-        let next_args = json_obj([
-            ("token", json_str(token_s.clone())), ("action", json_str("comment_after_files")),
-            ("method", json_str("POST")), ("allowed", json_str("POST, OPTIONS")),
-            // It can delete the comment, so a repeat has to give the first answer.
-            ("request_id", json_str(new_request_id()?)),
-            ("task_id", json_num(task_id)), ("comment_id", json_num(comment_id)),
-            ("body", json_str(body_raw.clone())), ("comment_error", json_str(mut_err.clone())),
-            ("now_iso", json_str(now_iso2.clone())), ("now", json_str(now_iso2.clone())),
-            ("now_epoch", json_num(now_sec2)), ("local_date", json_str(now_iso2.clone())), ("today", json_str(now_iso2.clone())),
-            ("workspace_header", json_str(req.header("x-workspace-id") ?? "")),
-            ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-            ("hx_current_url", json_str(req.header("hx-current-url") ?? "")),
-            ("hx_target", json_str(req.header("hx-target") ?? "")),
-            ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
-        ])
-        let mut_out2 = ""
-        for attempt in 0..3 {
-            let got = try { Data.call("web_action", next_args.clone())? } catch { cf.BindingError { binding, reason } => {
-                if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
-                "".clone()
-            } }
-            if got.len() > 0 { mut_out2 = got; break }
-        }
-        if mut_out2.len() == 0 {
-            let res = cf.Response.text(503, "Service temporarily unavailable\n")
-            res.headers.set("content-type", "text/plain; charset=utf-8")
-            res.headers.set("retry-after", "30")
-            res.headers.set("cache-control", "no-store")
-            res.headers.set("content-length", "30")
-            security_headers(mut res, origin.clone(), true)
-            return .Some(res)
-        }
-        let data2 = json_error_answer(mut_out2.clone())
-        let act2 = json_at(data2, "action")
-        let cjson2 = json_encode_value(json_at(act2.clone(), "context"), false)
-        let doc2 = parse_json(cjson2.clone()) ?? std.json.Value.Null
-        let err2 = str_arg(act2.clone(), "comment_error", "")
-        let comments_html = tpl_comments_body(doc2.clone(), err2)?
-        let activity_html = tpl_activity_oob(cjson2)?
-        let html = "${comments_html}${activity_html}"
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act2.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "comment_create" || kind == "comment_delete" {
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        let doc = parse_json(cjson.clone()) ?? std.json.Value.Null
-        let err = str_arg(act.clone(), "comment_error", "")
-        let comments_html = tpl_comments_body(doc.clone(), err)?
-        let activity_html = tpl_activity_oob(cjson)?
-        let html = "${comments_html}${activity_html}"
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "task_create" || kind == "task_update" {
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        let html = tpl_task_card(ctx, cjson)?
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "view_detail" || kind == "view_edit" || kind == "view_panel" || kind == "view_panel_edit" || kind == "view_panel_create" {
-        let cjson = json_encode_value(json_at(act.clone(), "context"), false)
-        let html = ""
-        if kind == "view_detail" {
-            html = tpl_task_card(ctx, cjson)?
-        } else if kind == "view_edit" {
-            let doc = parse_json(cjson.clone()) ?? std.json.Value.Null
-            let known_json = json_encode_value(json_at(doc.clone(), "known_tags"), false)
-            html = tpl_task_edit(ctx.clone(), cjson, known_json, "[]".clone())
-        } else if kind == "view_panel" {
-            html = tpl_panel_content(ctx.clone(), cjson, "{}".clone())?
-        } else if kind == "view_panel_edit" {
-            let doc = parse_json(cjson.clone()) ?? std.json.Value.Null
-            let known_json = json_encode_value(json_at(doc.clone(), "known_tags"), false)
-            let assignee_json = json_encode_value(json_at(doc.clone(), "assignee_options"), false)
-            let inputs_json = json_encode_value(json_at(doc.clone(), "field_inputs"), false)
-            html = tpl_panel_edit(ctx.clone(), cjson, inputs_json, known_json, assignee_json, "{}".clone())
-        } else {
-            html = tpl_panel_create(ctx.clone(), cjson)
-        }
-        let res = html_page(200, html.clone(), origin.clone(), true)
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    if kind == "filter_sync" || kind == "filter_plain" || kind == "filter_add_tag" || kind == "filter_exclude_tag" || kind == "layout" || kind == "group_toggle" || kind == "lane_hide" || kind == "archive_done" || kind == "saved_filter_save" || kind == "saved_filter_load" || kind == "saved_filter_delete" {
-        let snap_doc = snap;
-        let v = build_view(ctx.clone(), snap_doc, sview.clone(), ctx.now_ms)?
-        let html = if sview == "list" { list_part(ctx, v, "list/_filter_response.html")? } else { board_part(ctx, v, "board/_filter_response.html")? }
-        let res = partial_response(ctx.clone(), 200, html.clone(), true)
-        if kind == "filter_sync" || kind == "saved_filter_load" {
-            hx_trigger_after_swap(mut res, action_sync_header(str_arg(act.clone(), "sync_q", "")))
-        }
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    // Other actions still use the shell fragment renderer for now.
-    if kind == "task_create" || kind == "task_update" || kind == "view_detail" || kind == "view_edit" || kind == "view_panel" || kind == "view_panel_edit" || kind == "view_panel_create" || kind == "panel_create" || kind == "panel_update" || kind == "task_move" || kind == "task_delete" || kind == "task_workspace" || kind == "dependency" || kind == "comment_create" || kind == "comment_delete" || kind == "reorder" || kind == "bulk" || kind == "list_move_workspace" {
-        let task = json_at(act.clone(), "task")
-        let html = render_action_fragment(ctx.clone(), kind.clone(), act.clone(), task, params_json.clone(), 0)
-        let res = partial_response(ctx.clone(), if str_arg(act.clone(), "form_error", "").len() > 0 { 422 } else { 200 }, html.clone(), true)
-        let err = str_arg(act.clone(), "error", "")
-        if err.len() > 0 { hx_trigger(mut res, action_json_header([("vtodoToast", json_quote(err.clone(), true))])) }
-        action_finish_cookies(ctx.clone(), mut res, data.clone(), act.clone(), html.clone(), token.clone())
-        return .Some(res)
-    }
-    .None
+        let .Some(done) = finish_comment_files(ctx, req, origin, act)? else { return .Some(busy_page(ctx)) }
+        data = done
+        act = json_at(data, "action")
+        html = comments_answer(ctx, json_at(act, "context"), str_arg(act, "comment_error", ""))?
+    } else if kind == "__plain_error" { return .Some(html_page(i64_arg(act, "http_status", 400).to_u16(), str_arg(act, "body", ""), origin, true)) }
+    else { html = action_html(ctx, kind, act, json_at(data, "snapshot"), str_arg(act, "view", view))? }
+    let form_status = if kind == "panel_create" { i64_arg(act, "http_status", 200).to_u16() } else { 200 }
+    let res = html_page(form_status, html, origin, true)
+    if is_filter_action(kind) && ctx.csrf_new { attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms) }
+    // The search box on the page shows what is searched for now.
+    if kind == "filter_sync" || kind == "saved_filter_load" { hx_trigger_after_swap(mut res, action_sync_header(str_arg(act, "sync_q", ""))) }
+    let trigger = str_arg(act, "trigger", "")
+    if trigger.len() > 0 { hx_trigger(mut res, trigger) }
+    action_finish_cookies(ctx, mut res, act, html, token)
+    .Some(res)
 }
 
-fn render_action_fragment(ctx: PageCtx, kind: str, act: std.json.Value, task: std.json.Value, params_json: str, task_id_get: i64) -> str {
-    let task_id = if task_id_get > 0 { task_id_get } else { int_of(act.clone(), "task_id") }
-    if kind == "view_detail" {
-        let title = str_of(task.clone(), "title")
-        return "<article class=\"task-card\" id=\"task-${task_id}\" data-task-id=\"${task_id}\" data-status=\"${html_esc(str_of(task.clone(), "status"))}\"><div class=\"task-card-top\"><span class=\"task-card-id\">#${task_id}</span></div><button class=\"task-title-btn\" type=\"button\" hx-get=\"/board/tasks/${task_id}/panel/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\" data-opens-panel>${html_esc(title)}</button></article>"
+/// What changes which tasks are shown, or how. The Board or the List is drawn again.
+const FILTER_ACTIONS: [str; 11] = [
+    "filter_sync", "filter_plain", "filter_add_tag", "filter_exclude_tag", "layout", "group_toggle", "lane_hide", "archive_done",
+    "saved_filter_save", "saved_filter_load", "saved_filter_delete",
+]
+
+fn is_filter_action(kind: str) -> bool {
+    for x in FILTER_ACTIONS { if x == kind { return true } }
+    false
+}
+
+/// The HTML for an action that worked. `act` is the object's answer, `snap` the Board or the List after it, and
+/// `view` the page the person is on.
+fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value, view: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    let doc = json_at(act, "context")
+    let mode = str_arg(act, "mode", "")
+    if is_filter_action(kind) {
+        let v = build_view(ctx, snap, view, ctx.now_ms)?
+        return if view == "list" { list_part(ctx, v, "list/_filter_response.html")? } else { board_part(ctx, v, "board/_filter_response.html")? }
     }
-    if kind == "task_create" || kind == "task_update" {
-        let title = str_of(task.clone(), "title")
-        let status = str_of(task.clone(), "status")
-        return "<article class=\"task-card\" id=\"task-${task_id}\" data-task-id=\"${task_id}\" data-status=\"${html_esc(status)}\"><div class=\"task-card-top\"><span class=\"task-card-id\">#${task_id}</span></div><button class=\"task-title-btn\" type=\"button\" hx-get=\"/board/tasks/${task_id}/panel/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\" data-opens-panel>${html_esc(title)}</button></article>"
+    match kind {
+        "bulk" | "list_move_workspace" => list_part(ctx, build_view(ctx, snap, "list", ctx.now_ms)?, "list/_filter_response.html")?,
+        "task_create" | "task_update" | "view_detail" => task_card(ctx, doc)?,
+        "view_edit" => card_form(ctx, doc)?,
+        "view_panel" => task_panel(ctx, doc)?,
+        "view_panel_edit" => task_form(ctx, doc)?,
+        "view_panel_create" => new_task_form(ctx, doc)?,
+        "comment_create" | "comment_delete" => comments_answer(ctx, doc, str_arg(act, "comment_error", ""))?,
+        "panel_create" => if mode == "form" { new_task_form(ctx, doc)? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
+        "panel_update" => if mode == "edit_error" { task_form(ctx, doc, str_arg(act, "form_error", ""))? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
+        "dependency" => if mode == "error" { task_panel(ctx, doc, shown_pairs(json_at(act, "opts")))? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
+        "task_move" => if bool_of(act, "panel_target") { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" } else { page_changes(ctx, act, snap, view)? },
+        "task_delete" => if view == "calendar" { draw("calendar/deleted.html", [("task_id", .Int(int_of(act, "task_id")))])? } else { page_changes(ctx, act, snap, view)? },
+        "task_workspace" => if mode == "moved" { task_moved(act)? } else if mode == "my-work" { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, mode)?}" } else { task_panel(ctx, doc)? },
+        _ => "",
     }
-    if kind == "task_workspace" {
-        let moved = str_arg(act.clone(), "moved_away", "0")
-        if moved == "1" {
-            return "<div class=\"task-panel-moved\"><p>This task moved.</p></div>"
+}
+
+/// What a changed task changes on the page beside its panel: My work, the Calendar, the List, or the Board's lanes
+/// that have the task or had it.
+fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    if view == "my-work" { return draw("my_work/update.html", my_work_data(json_at(act, "mywork")))? }
+    if view == "calendar" { return draw("calendar/update.html", calendar_data(json_at(act, "calendar")))? }
+    let v = build_view(ctx, snap, if view == "list" { "list" } else { "board" }, ctx.now_ms)?
+    if view == "list" { return list_part(ctx, v, "list/_update.html")? }
+    if str_arg(act, "kind", "") == "panel_create" { return board_part(ctx, v, "board/_all_lanes.html")? }
+    let changed: Vec<i64> = [int_of(act, "task_id")]
+    for x in list_of(act, "touched_pks") { if x.as_i64() is .Some(id) { changed.push(id) } }
+    let lanes = changed_element_ids(v, changed)
+    let before = json_at(act, "before_snapshot")
+    if !(before is .Null) {
+        for lane in changed_element_ids(build_view(ctx, before, "board", ctx.now_ms)?, changed) { if !lanes.contains(lane) { lanes.push(lane.clone()) } }
+    }
+    lane_updates(ctx, v, lanes)?
+}
+
+/// A comment came with files: each is finished at vUpload, and then the object answers with the comments.
+/// .None when the object can't be reached.
+fn finish_comment_files(ctx: PageCtx, req: cf.Request, origin: str, act: std.json.Value) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+    let task_id = i64_arg(act.clone(), "task_id", 0)
+    let comment_id = i64_arg(act.clone(), "comment_id", 0)
+    let uid = i64_arg(act.clone(), "user_id", 0)
+    let ws = i64_arg(act.clone(), "workspace_id", 0)
+    let body_raw = str_arg(act.clone(), "body", "")
+    let fids = list_items(json_at(act.clone(), "file_ids"))
+    let mut_errors: Vec<str> = []
+    for pe in list_items(json_at(act.clone(), "pre_errors")) {
+        match pe { .Str { value } => mut_errors.push(value.clone()), _ => {} }
+    }
+    let auth_raw = json_obj([("id", json_num(uid)), ("auth_type", json_str("session"))])
+    let auth_val = parse_json(auth_raw.clone()) ?? std.json.Value.Null
+    for fi in 0..fids.len() {
+        let fid = match fids[fi].clone() { .Str { value } => value, _ => "".clone() }
+        let mut_uuid_ok = fid.len() == 36
+        if mut_uuid_ok {
+            if fid.byte(8) != 45 || fid.byte(13) != 45 || fid.byte(18) != 45 || fid.byte(23) != 45 { mut_uuid_ok = false }
+            for ci in 0..fid.len() {
+                let c = fid.byte(ci)
+                let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
+                if !hex { mut_uuid_ok = false }
+            }
+        }
+        let mut_msg = ""
+        if !mut_uuid_ok {
+            mut_msg = "That upload wasn't found.".clone()
+        } else {
+            let fh = cf.Headers.new()
+            fh.set("content-type", "application/json")
+            let nowh = req.header("x-vtodo-now") ?? ""
+            if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
+            let nowih = req.header("x-vtodo-now-iso") ?? ""
+            if nowih.len() > 0 { fh.set("x-vtodo-now-iso", nowih) }
+            // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
+            fh.set("x-vtodo-request-id", new_request_id()?)
+            let fbody = json_obj([("file_id", json_str(fid.clone())), ("comment", json_num(comment_id))])
+            let fq = cf.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
+            let mut_fres = try { handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { cf.BindingError { .. } => .Some(api_detail(503, "Attachments aren't available right now.".clone())) }
+            let fres = mut_fres ?? api_detail(503, "Attachments aren't available right now.".clone())
+            if fres.status != 201 {
+                let ftxt = std.text.from_utf8_lossy(fres.body.view_of())
+                let fdoc = parse_json(ftxt.clone()) ?? std.json.Value.Null
+                let detail = str_arg(fdoc.clone(), "detail", "")
+                if detail == "Attachments aren't available on this server." { mut_msg = "Attachments aren't available right now.".clone() }
+                else if detail.len() > 0 { mut_msg = detail.clone() }
+                else if ftxt.contains("Must be a valid UUID") { mut_msg = "That upload wasn't found.".clone() }
+                else if ftxt.contains("comment") { mut_msg = "That comment isn't on this task.".clone() }
+                else if ftxt.contains("not found") { mut_msg = "That upload wasn't found.".clone() }
+                else { mut_msg = "Attachments aren't available right now.".clone() }
+            }
+        }
+        if mut_msg.len() > 0 {
+            let mut_seen = false
+            for e in mut_errors.clone() { if e == mut_msg { mut_seen = true } }
+            if !mut_seen { mut_errors.push(mut_msg.clone()) }
         }
     }
-    // panel / forms: render a real-enough panel with title, status controls, edit/delete and comments/dependencies
-    let title = str_of(task.clone(), "title")
-    let notes = str_of(task.clone(), "notes")
-    let status = str_of(task.clone(), "status")
-    let tags_raw = str_of(task.clone(), "tags")
-    let due = str_of(task.clone(), "due_date")
-    let rec_i = if task.clone() is .Null { 0 } else { int_of(task.clone(), "recurrence_days") }
-    let rec = if rec_i > 0 { "${rec_i}" } else { "".clone() }
-    let csrf = csrf_input(ctx.csrf.clone())
-    let form_err = str_arg(act.clone(), "error", "")
-    if kind == "view_panel_edit" || kind == "view_edit" || kind == "view_panel_create" || kind == "panel_create" && title.len() == 0 {
-        let action_url = if kind == "view_panel_edit" { "/board/tasks/${task_id}/panel/update/" } else { "/board/tasks/${task_id}/update/" }
-        let is_panel = kind == "view_panel_edit" || kind == "view_panel_create"
-        if kind == "view_panel_create" {
-            let lane = param_get(parse_json(params_json.clone()) ?? std.json.Value.Null, "lane")
-            return "<div class=\"task-panel-header\"><span class=\"task-panel-id\">New task</span><span class=\"task-panel-spacer\"></span><button class=\"icon-btn task-panel-close\" type=\"button\" data-close-panel title=\"Close\" aria-label=\"Close\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-close\"/></svg></button></div><h2 class=\"task-panel-title\">Add to your board</h2><div class=\"task-panel-body\"><form id=\"task-panel-create-form\" class=\"panel-form\" hx-post=\"/board/tasks/panel/create/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">${csrf}<input type=\"hidden\" name=\"lane\" value=\"${html_esc(lane.clone())}\"><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-create-title\">Title</label><input id=\"task-panel-create-title\" type=\"text\" name=\"title\" value=\"\" required autofocus></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-notes-editor\">Notes</label><textarea id=\"task-notes-editor\" name=\"notes\"></textarea></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-create-due\">Due date</label><input id=\"task-panel-create-due\" type=\"date\" name=\"due_date\" value=\"\"></div><input type=\"hidden\" name=\"tags\" value=\"\"></form></div><div class=\"task-panel-footer\"><div class=\"panel-footer-actions\"><button type=\"button\" class=\"btn-ghost\" data-close-panel>Cancel</button></div><div class=\"panel-footer-secondary\"><button type=\"submit\" class=\"btn-primary\" form=\"task-panel-create-form\">Create task</button></div></div>"
-        }
-        let err_html = if form_err.len() > 0 { "<p class=\"field-help field-help--danger\" role=\"alert\">${html_esc(form_err)}</p>".replace("${html_esc(form_err)}", html_esc(form_err.clone())) } else { "".clone() }
-        if is_panel {
-            return "<div class=\"task-panel-header\"><span class=\"task-panel-id\">Editing #${task_id}</span><span class=\"task-panel-spacer\"></span><button class=\"icon-btn task-panel-close\" type=\"button\" data-close-panel title=\"Close\" aria-label=\"Close\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-close\"/></svg></button></div><h2 class=\"task-panel-title\">${html_esc(title)}</h2><div class=\"task-panel-body\"><form id=\"task-panel-form\" class=\"panel-form\" hx-post=\"/board/tasks/${task_id}/panel/update/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">${csrf}${err_html}<div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-title-input\">Title</label><input id=\"task-panel-title-input\" type=\"text\" name=\"title\" value=\"${html_esc(title)}\" required autofocus></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-notes-editor\">Notes</label><textarea id=\"task-notes-editor\" name=\"notes\">${html_esc(notes)}</textarea></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-tags\">Tags</label><input id=\"task-panel-tags\" type=\"text\" name=\"tags\" value=\"${html_esc(tags_raw)}\"></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-due\">Due date</label><input id=\"task-panel-due\" type=\"date\" name=\"due_date\" value=\"${html_esc(due)}\"></div><div class=\"form-grid form-grid--two\"><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-recurrence-days\">Repeat every</label><input id=\"task-panel-recurrence-days\" type=\"number\" name=\"recurrence_days\" value=\"${rec}\" min=\"1\"></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-recurrence-from\">Repeat from</label><select id=\"task-panel-recurrence-from\" name=\"recurrence_from\"><option value=\"completion\" selected>Completion date</option><option value=\"due_date\">Due date</option></select></div></div></form></div><div class=\"task-panel-footer\"><div class=\"panel-footer-actions\"><button type=\"button\" class=\"btn-ghost\" hx-get=\"/board/tasks/${task_id}/panel/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">Cancel</button></div><div class=\"panel-footer-secondary\"><button type=\"submit\" class=\"btn-primary\" form=\"task-panel-form\">Save changes</button></div></div>"
-        }
-        return "<article class=\"task-card task-card--editing\" id=\"task-${task_id}\"><form class=\"stack-form\" hx-post=\"/board/tasks/${task_id}/update/\" hx-target=\"#task-${task_id}\" hx-swap=\"outerHTML\">${csrf}<div class=\"form-field\"><label class=\"field-label\" for=\"task-title-${task_id}\">Title</label><input id=\"task-title-${task_id}\" type=\"text\" name=\"title\" value=\"${html_esc(title)}\" required autofocus></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-notes-${task_id}\">Notes</label><textarea id=\"task-notes-${task_id}\" name=\"notes\" rows=\"4\">${html_esc(notes)}</textarea></div><div class=\"form-field\"><label class=\"field-label\" for=\"task-due-${task_id}\">Due date</label><input id=\"task-due-${task_id}\" type=\"date\" name=\"due_date\" value=\"${html_esc(due)}\"></div><div class=\"form-actions\"><button type=\"button\" class=\"btn-ghost\" hx-get=\"/board/tasks/${task_id}/\" hx-target=\"#task-${task_id}\" hx-swap=\"outerHTML\">Cancel</button><button type=\"submit\" class=\"btn-primary\">Save changes</button></div></form></article>"
+    let mut_err = ""
+    let mut_sep = ""
+    for e in mut_errors.clone() { mut_err = "${mut_err}${mut_sep}${e}"; mut_sep = " " }
+    let token_s = ctx.session_token.clone()
+    let now_sec2 = now_i64(req.clone())
+    let now_iso2 = request_time(req.clone())
+    let next_args = json_obj([
+        ("token", json_str(token_s.clone())), ("action", json_str("comment_after_files")),
+        ("method", json_str("POST")), ("allowed", json_str("POST, OPTIONS")),
+        // It can delete the comment, so a repeat has to give the first answer.
+        ("request_id", json_str(new_request_id()?)),
+        ("task_id", json_num(task_id)), ("comment_id", json_num(comment_id)),
+        ("body", json_str(body_raw.clone())), ("comment_error", json_str(mut_err.clone())),
+        ("now_iso", json_str(now_iso2.clone())), ("now", json_str(now_iso2.clone())),
+        ("now_epoch", json_num(now_sec2)), ("local_date", json_str(now_iso2.clone())), ("today", json_str(now_iso2.clone())),
+        ("workspace_header", json_str(req.header("x-workspace-id") ?? "")),
+        ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
+        ("hx_current_url", json_str(req.header("hx-current-url") ?? "")),
+        ("hx_target", json_str(req.header("hx-target") ?? "")),
+        ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
+    ])
+    let mut_out2 = ""
+    for attempt in 0..3 {
+        let got = try { Data.call("web_action", next_args.clone())? } catch { cf.BindingError { binding, reason } => {
+            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
+            "".clone()
+        } }
+        if got.len() > 0 { mut_out2 = got; break }
     }
-    // panel content or create form with error
-    if kind == "panel_create" && title.len() == 0 {
-        return "<div class=\"task-panel-header\"><span class=\"task-panel-id\">New task</span><span class=\"task-panel-spacer\"></span><button class=\"icon-btn task-panel-close\" type=\"button\" data-close-panel title=\"Close\" aria-label=\"Close\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-close\"/></svg></button></div><h2 class=\"task-panel-title\">Add to your board</h2><div class=\"task-panel-body\"><p class=\"field-help field-help--danger\">${html_esc(form_err)}</p><form id=\"task-panel-create-form\" class=\"panel-form\" hx-post=\"/board/tasks/panel/create/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">${csrf}<div class=\"form-field\"><label class=\"field-label\" for=\"task-panel-create-title\">Title</label><input id=\"task-panel-create-title\" type=\"text\" name=\"title\" value=\"\" required autofocus></div></form></div>"
-    }
-    let status_opts = ""
-    for s in [("backlog", "Backlog"), ("todo", "To Do"), ("in_progress", "In Progress"), ("done", "Done")] {
-        let sel = if status == s.0 { " selected" } else { "" }
-        status_opts.push("<option value=\"${s.0}\"${sel}>${s.1}</option>")
-    }
-    let note_html = if notes.len() > 0 { "<div class=\"task-panel-notes\">${html_esc(notes)}</div>" } else { "<p class=\"task-panel-empty\">No notes yet.</p>" }
-    "<div class=\"task-panel-header\"><span class=\"task-panel-id\">#${task_id}</span><select id=\"task-panel-status-${task_id}\" class=\"task-panel-status-select\" name=\"new_status\" aria-label=\"Task status\" hx-post=\"/board/tasks/${task_id}/move/\" hx-trigger=\"change\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">${status_opts}</select><span class=\"task-panel-spacer\"></span><button class=\"btn-secondary btn-small\" type=\"button\" hx-post=\"/board/tasks/${task_id}/move/\" hx-vals='{\"new_status\": \"done\"}' hx-swap=\"none\" data-closes-panel><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-check\"/></svg>Mark complete</button><button class=\"icon-btn\" type=\"button\" title=\"Edit task\" aria-label=\"Edit task\" hx-get=\"/board/tasks/${task_id}/panel/edit/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-edit\"/></svg></button><button class=\"icon-btn icon-btn--danger\" type=\"button\" title=\"Delete task\" aria-label=\"Delete task\" hx-post=\"/board/tasks/${task_id}/delete/\" hx-swap=\"none\" data-closes-panel><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg></button><button class=\"icon-btn task-panel-close\" type=\"button\" data-close-panel title=\"Close\" aria-label=\"Close\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-close\"/></svg></button></div><h2 class=\"task-panel-title\">${html_esc(title)}</h2><div class=\"task-panel-body\"><dl class=\"task-props\"><dt>Status</dt><dd>${html_esc(status)}</dd><dt>Due</dt><dd>${if due.len() > 0 { html_esc(due) } else { "<span class=\"muted\">No date</span>".clone() }}</dd></dl><section class=\"task-panel-section\"><span class=\"section-title\">Notes</span>${note_html}</section><section class=\"task-panel-section\"><span class=\"section-title\">Comments</span><div id=\"task-comments\"><p class=\"task-panel-empty\">No comments yet.</p></div><form id=\"task-comment-form\" class=\"panel-form comment-form\" hx-post=\"/board/tasks/${task_id}/comments/\" hx-target=\"#task-comments\" hx-swap=\"innerHTML\">${csrf}<textarea id=\"task-comment-editor\" name=\"body\" rows=\"3\" placeholder=\"Add a comment\" aria-label=\"Comment\"></textarea><div class=\"comment-form-actions\"><button type=\"submit\" class=\"btn-primary btn-small\">Add comment</button></div></form></section><section class=\"task-panel-section\" id=\"task-activity-section\" hidden><span class=\"section-title\">Activity</span></section></div>"
+    if mut_out2.len() == 0 { return .None }
+    .Some(json_error_answer(mut_out2))
 }
 
 pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
