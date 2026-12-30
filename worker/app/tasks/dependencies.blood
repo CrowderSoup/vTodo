@@ -14,7 +14,7 @@ fn cut_activity_value(s: str) -> str {
     out
 }
 
-fn add_move_activity(o: cf.Durable, task_id: i64, owner: i64, ws: i64, actor: i64, source: str, action: str, field: str, old: str, new: str, now: str) needs { cf.Storage } fails { cf.BindingError } {
+fn add_move_activity(o: cf.Durable, task_id: i64, owner: i64, ws: i64, actor: i64, source: str, action: str, field: str, old: str, new: str, now: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [
         int_value(task_id), text_value(vsuite.lower(source.clone())), text_value(action), text_value(field),
         text_value(cut_activity_value(old)), text_value(cut_activity_value(new)), text_value(now),
@@ -23,17 +23,17 @@ fn add_move_activity(o: cf.Durable, task_id: i64, owner: i64, ws: i64, actor: i6
     ])?
 }
 
-fn task_info(o: cf.Durable, id: i64) -> Option<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
+fn task_info(o: cf.Durable, id: i64) -> Option<cf.Row> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT id, user_id, workspace_id, project_id, title, tags, assignee_id, claimed_by_id, claim_expires_at FROM tasks_task WHERE id = ? LIMIT 1", [int_value(id)])?
     if rows.len() == 0 { return .None }
     .Some(rows[0].clone())
 }
 
-fn workspace_role(o: cf.Durable, user_id: i64, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+fn workspace_role(o: cf.Durable, user_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     membership_role(o, user_id, ws)?
 }
 
-fn field_info(o: cf.Durable, ws: i64) -> Vec<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
+fn field_info(o: cf.Durable, ws: i64) -> Vec<cf.Row> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     o.sql("SELECT id, name, kind, options FROM tasks_taskfield WHERE workspace_id = ?", [int_value(ws)])?
 }
 
@@ -58,7 +58,7 @@ fn find_option_id(options_json: str, label: str) -> str {
     ""
 }
 
-fn carry_fields(o: cf.Durable, old_ws: i64, new_ws: i64, fv_text: str, fr_text: str) -> (str, str) needs { cf.Storage } fails { cf.BindingError } {
+fn carry_fields(o: cf.Durable, old_ws: i64, new_ws: i64, fv_text: str, fr_text: str) -> (str, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let old_fields = field_info(o, old_ws)?
     let new_fields = field_info(o, new_ws)?
     let .Some(fv_doc) = parse_json(fv_text.clone()) else { return ("{}".clone(), "{}".clone()) }
@@ -105,7 +105,7 @@ fn carry_fields(o: cf.Durable, old_ws: i64, new_ws: i64, fv_text: str, fr_text: 
     (json_obj(vparts), json_obj(rparts))
 }
 
-fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) -> (bool, str) needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) -> (bool, str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(t) = task_info(o, task_id)? else { return (false, "task_not_found") }
     let old_ws = t.int("workspace_id")
     let old_role = workspace_role(o, actor_id, old_ws)?
@@ -176,7 +176,7 @@ fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_
     (true, "")
 }
 
-fn drop_cross_dependencies(o: cf.Durable, pks: Vec<i64>, actor_id: i64, source: str, now: str) needs { cf.Storage } fails { cf.BindingError } {
+fn drop_cross_dependencies(o: cf.Durable, pks: Vec<i64>, actor_id: i64, source: str, now: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     if pks.len() == 0 { return }
     let deps = o.sql("SELECT d.id AS id, d.blocker_id AS b, d.blocked_id AS d, tb.workspace_id AS bw, td.workspace_id AS dw, tb.title AS bt, td.title AS dt, tb.user_id AS bu, td.user_id AS du FROM tasks_taskdependency d JOIN tasks_task tb ON tb.id = d.blocker_id JOIN tasks_task td ON td.id = d.blocked_id ORDER BY d.created_at, d.id", [])?
     for dep in deps {
@@ -194,7 +194,7 @@ fn drop_cross_dependencies(o: cf.Durable, pks: Vec<i64>, actor_id: i64, source: 
     }
 }
 
-pub fn move_tasks(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+pub fn move_tasks(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let actor_id = i64_arg(args.clone(), "actor_id", 0)
     let mut_target = i64_arg(args.clone(), "target_workspace_id", 0)
@@ -426,7 +426,7 @@ pub fn move_tasks(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.S
     drop_cross_dependencies(o, mut_moved_ids, actor_id, source, now)?
     json_ok([("moved", json_list(mut_moved)), ("workspace_id", json_num(mut_target)), ("project_id", json_num(if mut_project > 0 { mut_project } else { 0 }))])
 }
-pub fn fold_workspace(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+pub fn fold_workspace(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let actor_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
     let source_ws = i64_arg(args.clone(), "source_workspace_id", 0)

@@ -70,7 +70,7 @@ fn export_run_safe(run: str) -> bool {
     true
 }
 
-fn export_queue_cleanup(o: cf.Durable, run: str) needs { cf.Storage } fails { cf.BindingError } {
+fn export_queue_cleanup(o: cf.Durable, run: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     if !export_run_safe(run.clone()) { return }
     let cur = o.get(export_cleanup_key())? ?? ""
     for p in cur.split(",") { if vsuite.trim(p.clone()) == run { return } }
@@ -78,7 +78,7 @@ fn export_queue_cleanup(o: cf.Durable, run: str) needs { cf.Storage } fails { cf
     o.put(export_cleanup_key(), next)?
 }
 
-fn export_new_run(o: cf.Durable, now_ms: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+fn export_new_run(o: cf.Durable, now_ms: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let iso = iso_from_ms(o, now_ms)?
     let stamp = ""
     if iso.len() >= 19 {
@@ -103,13 +103,13 @@ fn export_waiting_text(state: str, c: ExportClaim) -> str {
     "the export to be asked for"
 }
 
-pub fn iso_from_ms(o: cf.Durable, ms: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn iso_from_ms(o: cf.Durable, ms: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ? / 1000.0, 'unixepoch') AS t", [int_value(ms)])?
     if rows.len() == 0 { return "1970-01-01T00:00:00.000Z" }
     rows[0].text("t")
 }
 
-pub fn database_now_ms(o: cf.Durable) -> i64 needs { cf.Storage } fails { cf.BindingError } {
+pub fn database_now_ms(o: cf.Durable) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) AS ms", [])?
     if rows.len() > 0 { return rows[0].int("ms") }
     0
@@ -126,7 +126,7 @@ fn backoff_ms(failures: i64) -> i64 {
     if d > 3600000 { 3600000 } else { d }
 }
 
-fn job_put(o: cf.Durable, job: str, interval: i64, next_run_ms: i64, last_attempt: str, last_success: str, last_failure: str, last_status: i64, last_error: str, failures: i64, last_result: str) needs { cf.Storage } fails { cf.BindingError } {
+fn job_put(o: cf.Durable, job: str, interval: i64, next_run_ms: i64, last_attempt: str, last_success: str, last_failure: str, last_status: i64, last_error: str, failures: i64, last_result: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let val = json_obj([
         ("job", json_str(job)), ("interval_ms", json_num(interval)),
         ("next_run_ms", json_num(next_run_ms)),
@@ -139,7 +139,7 @@ fn job_put(o: cf.Durable, job: str, interval: i64, next_run_ms: i64, last_attemp
     o.put(job_key(job), val)?
 }
 
-pub fn jobs_ensure(o: cf.Durable, now_ms: i64) needs { cf.Storage } fails { cf.BindingError } {
+pub fn jobs_ensure(o: cf.Durable, now_ms: i64) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     for job in job_names() {
         if o.get(job_key(job.clone()))? is .None {
             let interval = job_interval(job.clone())
@@ -149,13 +149,13 @@ pub fn jobs_ensure(o: cf.Durable, now_ms: i64) needs { cf.Storage } fails { cf.B
     }
 }
 
-fn job_state_json(o: cf.Durable, job: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+fn job_state_json(o: cf.Durable, job: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let raw = o.get(job_key(job.clone()))? ?? ""
     if raw.len() == 0 { return "null".clone() }
     raw
 }
 
-pub fn clock_now(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn clock_now(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_ms = i64_arg(args, "now_ms", 0)
     if mut_ms <= 0 { mut_ms = database_now_ms(o)? }
@@ -163,7 +163,7 @@ pub fn clock_now(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fail
     json_ok([("now_ms", json_num(mut_ms)), ("iso", json_str(iso))])
 }
 
-pub fn jobs_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn jobs_state(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_now = i64_arg(args, "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -175,7 +175,7 @@ pub fn jobs_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fai
     json_ok([("jobs", json_list(items))])
 }
 
-pub fn jobs_plan(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn jobs_plan(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_now = i64_arg(args.clone(), "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -217,7 +217,7 @@ pub fn jobs_plan(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fail
     json_ok([("now_ms", json_num(mut_now)), ("jobs", json_list(selected)), ("states", json_list(states))])
 }
 
-fn job_set_next(o: cf.Durable, job: str, next_ms: i64) needs { cf.Storage } fails { cf.BindingError } {
+fn job_set_next(o: cf.Durable, job: str, next_ms: i64) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let raw = job_state_json(o, job.clone())?
     let .Some(prev) = parse_json(raw) else { return }
     let interval = i64_arg(prev.clone(), "interval_ms", job_interval(job.clone()))
@@ -231,7 +231,7 @@ fn job_set_next(o: cf.Durable, job: str, next_ms: i64) needs { cf.Storage } fail
     job_put(o, job, interval, next_ms, la, ls, lf, status, err, fails, result)?
 }
 
-pub fn job_claim(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn job_claim(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let job = str_arg(args.clone(), "job", "")
     let mut_now = i64_arg(args.clone(), "now_ms", 0)
@@ -274,7 +274,7 @@ pub fn job_claim(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fail
     json_ok([("job", json_str(job)), ("claimed", "true"), ("busy", "false"), ("claim_until_ms", json_num(mut_lease_until)), ("state", job_state_json(o, job)?)])
 }
 
-pub fn job_finish(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn job_finish(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let job = str_arg(args.clone(), "job", "")
     let ok = value_bool(json_at(args.clone(), "ok")) ?? false
@@ -320,7 +320,7 @@ pub fn job_finish(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fai
     json_ok([("job", json_str(job)), ("next_run_ms", json_num(mut_next)), ("state", state)])
 }
 
-pub fn jobs_arm(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn jobs_arm(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_now = i64_arg(args.clone(), "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -345,7 +345,7 @@ pub fn jobs_arm(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails
 
 /// Runs the SQL-only device grant purge inside the object. External jobs (Google
 /// sync and vUpload outbox) run in the Worker, never inside an object atomic op.
-pub fn job_purge(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn job_purge(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_now = i64_arg(args.clone(), "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -359,7 +359,7 @@ pub fn job_purge(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fail
 /// The operator asks for the nightly export now. It only marks it asked and makes its job due;
 /// the minute timer (Cron/alarm) runs it through the same plan/claim/finish path and the same
 /// claim lock as every night. The answer never contains export data.
-pub fn export_ask(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn export_ask(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_obj([("ok", "false"), ("status", json_num(400)), ("error", json_str("bad JSON"))]) }
     let mut_now = i64_arg(args, "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -378,7 +378,7 @@ pub fn export_ask(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fai
     json_obj([("ok", "true"), ("state", json_str("asked")), ("error", json_str(""))])
 }
 
-pub fn export_now_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn export_now_state(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let mut_now = if parse_json(args_json.clone()) is .Some(v) { i64_arg(v, "now_ms", 0) } else { 0 }
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
     let mut_state = o.get(EXPORT_STATE_KEY)? ?? "none"

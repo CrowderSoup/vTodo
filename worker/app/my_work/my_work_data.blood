@@ -22,7 +22,7 @@ pub struct MyWorkVisitor {
 /// Session, account, time zone and active workspace, as Django's middlewares leave them.
 /// status 401: not signed in. status 404: an X-Workspace-Id that isn't one of theirs.
 /// Writes nothing: keep_session does, after the caller's own checks.
-pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor needs { cf.Storage, cf.Intl } fails { cf.BindingError } {
+pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor needs { sql.Db, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
     let token = str_arg(args.clone(), "token", "")
     if token.len() == 0 { return MyWorkVisitor {} }
     let now_iso = str_arg(args.clone(), "now_iso", "")
@@ -57,7 +57,7 @@ pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor nee
     }
 }
 
-pub fn keep_session(o: cf.Durable, who: MyWorkVisitor) needs { cf.Storage } fails { cf.BindingError } {
+pub fn keep_session(o: cf.Durable, who: MyWorkVisitor) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     if who.sess_changed {
         o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [text_value(who.sess.clone()), text_value(who.key.clone())])?
     }
@@ -102,7 +102,7 @@ pub struct MyWorkScope {
 }
 
 /// The workspaces they are in, which they can write, and which have only one member (mine_q).
-pub fn my_work_scope(o: cf.Durable, uid: i64) -> MyWorkScope needs { cf.Storage } fails { cf.BindingError } {
+pub fn my_work_scope(o: cf.Durable, uid: i64) -> MyWorkScope needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let spaces = workspaces_of(o, uid)?
     let ids: Vec<str> = []
     let writable: Vec<i64> = []
@@ -153,7 +153,7 @@ pub fn my_work_row(r: cf.Row, writable: Vec<i64>) -> str {
 }
 
 /// my_work_context: what is due within a week or in progress, and Later only counted.
-pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let mine = my_work_scope(o, uid)?
     let soon = date_add_days(today.clone(), 7)
     let base = "t.workspace_id IN (SELECT value FROM json_each(?)) AND t.is_archived = 0 AND t.completed_at IS NULL AND ${my_work_sql()}"
@@ -197,7 +197,7 @@ pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { cf.Sto
 }
 
 /// later_page: one page of Later, dated first, soonest first, then by workspace.
-pub fn my_work_later(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<str>, bool) needs { cf.Storage } fails { cf.BindingError } {
+pub fn my_work_later(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<str>, bool) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let mine = my_work_scope(o, uid)?
     let soon = date_add_days(today, 7)
     let params = my_work_params(uid, mine.clone())
@@ -213,7 +213,7 @@ pub fn my_work_later(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<str
 /// What the frame (app/views/frame.blood) shows on a page that is no workspace's own: the person, every
 /// workspace with its Inbox and projects, the active workspace's rights and the messages,
 /// which drawing the page uses up.
-pub fn my_work_frame(o: cf.Durable, mut who: MyWorkVisitor, admin_emails: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn my_work_frame(o: cf.Durable, mut who: MyWorkVisitor, admin_emails: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let urows = o.sql("SELECT username, display_name, avatar_url FROM users_user WHERE id = ?", [int_value(who.uid)])?
     let u = urows[0].clone()
     let spaces: Vec<ViewWorkspace> = []
@@ -289,7 +289,7 @@ pub struct MyWorkProject {
 }
 
 /// Projects that aren't archived in these workspaces, by name (Project.Meta: Lower("name")).
-pub fn my_work_projects(o: cf.Durable, ids: str) -> Vec<MyWorkProject> needs { cf.Storage } fails { cf.BindingError } {
+pub fn my_work_projects(o: cf.Durable, ids: str) -> Vec<MyWorkProject> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT id, workspace_id, name, color FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (SELECT value FROM json_each(?)) ORDER BY id", [text_value(ids)])?
     let out: Vec<MyWorkProject> = []
     for r in rows { out.push(MyWorkProject { id: r.int("id"), ws_id: r.int("workspace_id"), name: r.text("name"), color: r.text("color"), key: collate_key(r.text("name")) }) }
@@ -304,7 +304,7 @@ fn my_work_answer(who: MyWorkVisitor, data: str) -> str {
 fn my_work_refusal(status: i64) -> str { json_obj([("ok", "false"), ("status", json_num(status))]) }
 
 /// My work and a page of Later.
-pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Intl } fails { cf.BindingError } {
+pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
     let args = parse_json(args_json) ?? std.json.Value.Null
     let who = my_work_visitor(o, args.clone())?
     if !who.ok { return my_work_refusal(who.status) }
@@ -327,7 +327,7 @@ pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf
 
 /// MyWorkCompleteView: tick a task off, whichever workspace it is in. Everything is checked
 /// before the first write. Runs as one atomic operation.
-pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.Storage, cf.Intl } fails { cf.BindingError } {
+pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
     let args = parse_json(args_json) ?? std.json.Value.Null
     let who = my_work_visitor(o, args.clone())?
     if !who.ok && who.status == 401 { return my_work_refusal(401) }
@@ -374,13 +374,13 @@ pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { cf.Sockets
     answer
 }
 
-pub fn highest_id(o: cf.Durable, table: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
+pub fn highest_id(o: cf.Durable, table: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM ${table}", [])?
     rows[0].int("m")
 }
 
 /// The signed-in account even when the workspace header was refused.
-pub fn session_user_id(o: cf.Durable, args: std.json.Value) -> i64 needs { cf.Storage } fails { cf.BindingError } {
+pub fn session_user_id(o: cf.Durable, args: std.json.Value) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let token = str_arg(args, "token", "")
     let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
     let rows = o.sql("SELECT session_data FROM django_session WHERE session_key = ?", [text_value(key)])?

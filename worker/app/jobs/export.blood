@@ -27,7 +27,7 @@ fn export_files_delete_run(run: str) needs { cf.R2 } fails { cf.BindingError } {
     }
 }
 
-fn export_beat(o: cf.Durable, run: str, started_ms: i64, beat_base_ms: i64, real_start_ms: i64, phase: str) needs { cf.Storage } fails { cf.BindingError } {
+fn export_beat(o: cf.Durable, run: str, started_ms: i64, beat_base_ms: i64, real_start_ms: i64, phase: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let now_real = database_now_ms(o)?
     let mut_elapsed = now_real - real_start_ms
     if mut_elapsed < 0 { mut_elapsed = 0 }
@@ -47,7 +47,7 @@ fn export_latest_run(o: cf.Durable) -> str needs { cf.R2, cf.Vars } fails { cf.B
     }
 }
 
-fn export_delete_prefix(o: cf.Durable, run: str) needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+fn export_delete_prefix(o: cf.Durable, run: str) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     if run.len() == 0 || run.len() > 120 { return }
     for i in 0..run.len() {
         let c = run.byte(i)
@@ -57,7 +57,7 @@ fn export_delete_prefix(o: cf.Durable, run: str) needs { cf.Storage, cf.Vars, cf
     try { export_files_delete_run(run)? } catch { cf.BindingError { .. } => {} }
 }
 
-fn export_cleanup_stale(o: cf.Durable) needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+fn export_cleanup_stale(o: cf.Durable) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let raw = o.get(EXPORT_CLEANUP_KEY)? ?? ""
     if raw.len() == 0 { return }
     for part in raw.split(",") {
@@ -73,7 +73,7 @@ pub fn export_next_night(now_ms: i64) -> i64 {
     if dst <= now_ms { dst + 86400000 } else { dst }
 }
 
-fn export_iso(o: cf.Durable, now_ms: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
+fn export_iso(o: cf.Durable, now_ms: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let iso = iso_from_ms(o, now_ms)?
     "${iso[0..19]}Z"
 }
@@ -87,7 +87,7 @@ fn export_join(items: Vec<str>, sep: str) -> str {
     out
 }
 
-fn export_tables(o: cf.Durable) -> Vec<str> needs { cf.Storage } fails { cf.BindingError } {
+fn export_tables(o: cf.Durable) -> Vec<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let out: Vec<str> = []
     let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta' AND name NOT LIKE 'export_snap_%' ORDER BY name", [])?
     for r in rows { out.push(r.text("name")) }
@@ -132,7 +132,7 @@ fn export_digest_step(prev: Vec<u8>, line: str) -> Vec<u8> {
 
 fn export_sha_hex(bytes: [u8]) -> str { std.enc.hex_str(export_sha_vec(bytes)) }
 
-fn export_sequences_json(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
+fn export_sequences_json(o: cf.Durable) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence", [])?
     let parts: Vec<str> = []
     for table in schema_id_tables() {
@@ -147,12 +147,12 @@ fn export_sequences_json(o: cf.Durable) -> str needs { cf.Storage } fails { cf.B
     "[${std.text.join(parts, ",")}]"
 }
 
-fn export_drop_snaps(o: cf.Durable) needs { cf.Storage } fails { cf.BindingError } {
+fn export_drop_snaps(o: cf.Durable) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap_%'", [])?
     for r in rows { o.exec("DROP TABLE IF EXISTS \"${r.text("name")}\"", [])? }
 }
 
-fn export_put_piece(o: cf.Durable, key: str, content: str, rows: i64) -> str needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+fn export_put_piece(o: cf.Durable, key: str, content: str, rows: i64) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let bytes = std.bytes.of_str(content.clone())
     let size = bytes.len().to_i64()
     let sha = export_sha_hex(bytes.clone())
@@ -170,7 +170,7 @@ fn export_put_piece(o: cf.Durable, key: str, content: str, rows: i64) -> str nee
     ])
 }
 
-fn export_cleanup_run(o: cf.Durable, run: str, old_latest: Option<Vec<u8>>) needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+fn export_cleanup_run(o: cf.Durable, run: str, old_latest: Option<Vec<u8>>) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let _ = export_drop_snaps(o)?
     export_files_delete_run(run)?
     match old_latest {
@@ -179,7 +179,7 @@ fn export_cleanup_run(o: cf.Durable, run: str, old_latest: Option<Vec<u8>>) need
     }
 }
 
-fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms: i64, beat_base_ms: i64, real_start_ms: i64) -> str needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms: i64, beat_base_ms: i64, real_start_ms: i64) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let prefix = "${EXPORT_PREFIX}${run}/"
     let manifest_parts: Vec<str> = []
     let total_rows: i64 = 0
@@ -271,7 +271,7 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
     ])
 }
 
-pub fn export_run(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+pub fn export_run(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let mut_now = i64_arg(args.clone(), "now_ms", 0)
     if mut_now <= 0 { mut_now = database_now_ms(o)? }
@@ -311,7 +311,10 @@ pub fn export_run(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.V
             export_beat(o, run.clone(), mut_started, mut_now, real_start, "snapshot ${table}".clone())?
         }
         return export_do(o, run.clone(), created.clone(), tables.clone(), mut_started, mut_now, real_start)?
-    } catch { cf.BindingError { reason } => { err_reason = reason } }
+    } catch {
+        cf.BindingError { reason, .. } => { err_reason = reason },
+        _ => { err_reason = "the database refused" },
+    }
     let _ = export_cleanup_run(o, run.clone(), old_latest)?
     json_obj([("ok", "false"), ("error", json_str("export failed: ${err_reason}")), ("status", json_num(503))])
 }
@@ -343,7 +346,7 @@ fn export_json_param(v: std.json.Value) -> cf.Value {
     }
 }
 
-fn export_safe_table(o: cf.Durable, table: str) -> bool needs { cf.Storage } fails { cf.BindingError } {
+fn export_safe_table(o: cf.Durable, table: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     if table.len() == 0 || table.len() > 128 { return false }
     for i in 0..table.len() {
         let c = table.byte(i)
@@ -353,7 +356,7 @@ fn export_safe_table(o: cf.Durable, table: str) -> bool needs { cf.Storage } fai
     rows.len() > 0
 }
 
-pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
+pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     if was_ever_opened(o)? {
         return json_obj([("ok", "false"), ("error", json_str("the new app has been opened; restore is refused")), ("status", json_num(409))])
     }
