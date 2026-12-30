@@ -23,36 +23,10 @@ pub fn authorized_tokens(o: cf.Durable, args_json: str) -> str needs { cf.Storag
     json_ok([])
 }
 
-fn authorized_apps_page(content: str) -> str {
-    "<!DOCTYPE html>
-<html lang=\"en\">
-<head>
-    <meta charset=\"utf-8\">
-    <title></title>
-    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">
-    <meta name=\"description\" content=\"\">
-    <meta name=\"author\" content=\"\">
-
-    
-        <link href=\"${static_url("oauth2_provider/css/oauth2_provider.css")}\" rel=\"stylesheet\">
-    
-</head>
-
-<body>
-
-<div class=\"container\">
-    ${content}
-</div>
-
-</body>
-</html>
-"
-}
-
 pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         let (csrf_ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !csrf_ok { return csrf_forbidden(origin, no_cookie, no_referer) }
+        if !csrf_ok { return csrf_forbidden(origin, no_cookie, no_referer)? }
     }
     let uid = oauth_session_user(req.clone(), origin.clone())?
     if uid <= 0 { return oauth_login_redirect(req) }
@@ -65,17 +39,11 @@ pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: st
     }
     if rest.len() == 0 {
         let v = json_or_null(Data.call("authorized_tokens", json_obj([("user_id", json_num(uid)), ("action", json_str("list"))]))?)
-        let items = ""
+        let tokens: Vec<Shown> = []
         for t in list_items(json_at(v, "tokens")) {
-            // The names a token has, with what settings.py says about them.
-            let scopes = ""
-            if (" ${str_arg(t.clone(), "scope", "")} ").contains(" tasks ") {
-                scopes = "\n                <li>tasks: Read and change your tasks, projects, and workspaces</li>\n            "
-            }
-            items.push("\n            <li>\n                ${vsuite.html_escape(str_arg(t.clone(), "app", ""))}\n                (<a href=\"/o/authorized_tokens/${i64_arg(t, "id", 0)}/delete/\">revoke</a>)\n            </li>\n            <ul>\n            ${scopes}\n            </ul>\n        ")
+            tokens.push(shown_with(t, [("for_tasks", .Bool(" ${str_arg(t, "scope", "")} ".contains(" tasks ")))]))
         }
-        if items.len() == 0 { items = "\n            <li>There are no authorized tokens yet.</li>\n        " }
-        return html_page(200, authorized_apps_page("\n    <div class=\"block-center\">\n    <h1>Tokens</h1>\n        <ul>\n        ${items}\n        </ul>\n    </div>\n"), origin, false)
+        return html_page(200, draw("oauth/authorized_tokens.html", [("tokens", .List(move tokens))])?, origin, false)
     }
     let id = if rest.ends_with("/delete/") { parse_int(rest[0..rest.len() - 8].clone(), 0) } else { 0 }
     let revoke = method == "POST" || method == "PUT"
@@ -84,7 +52,7 @@ pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: st
     if !(value_bool(json_at(v, "ok")) ?? false) { return html_page(404, not_found_page(), origin, false) }
     if revoke { return page_redirect("/o/authorized_tokens/", origin) }
     let (csrf, _) = csrf_state(req.clone(), origin.clone())?
-    let res = html_page(200, authorized_apps_page("\n    <form action=\"\" method=\"post\">${csrf_input(csrf.clone())}\n        <p>Are you sure you want to delete this token?</p>\n        <input type=\"submit\" value=\"Delete\" />\n    </form>\n"), origin.clone(), false)
+    let res = html_page(200, draw("oauth/authorized_token_delete.html", [("csrf_token", .Text(csrf.clone()))])?, origin.clone(), false)
     attach_csrf(mut res, origin, csrf, now_iso_ms(req))
     res
 }

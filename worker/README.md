@@ -17,13 +17,15 @@ reached through a service binding.
     `site/` (landing page, waitlist, site admin) the other pages; `markdown/` how notes are drawn
   - `jobs/` scheduled jobs, live updates and the nightly export; `google_calendar/` the sync
 
-  In most folders `*_routes` or `*_api` answers requests in the Worker, `*_html` draws, and `*_data` or
-  `*_actions` runs inside the object
+  In most folders `*_routes` or `*_api` answers requests in the Worker, `*_view` prepares what a page
+  shows, and `*_data` or `*_actions` runs inside the object
+- `templates/` — all the HTML, in Django's template language, one folder per area. See below
 - `packages/cf/` — what the app knows of Cloudflare: requests and answers, the object's storage,
   fetch, crypto. Built on blood-web
 - `packages/cf_host/` — the JavaScript side of that: `cloudflare.js`, and blood-web's
   `blood-worker.js` with host functions added
 - `packages/worker/` — what the module exports: requests, object operations
+- `packages/dtl/` — draws the templates. Copied from ichor
 - `packages/vsuite/` — sign-in, sessions, addresses, mail and sorting
 - `worker.js` — the entry point around the Blood module: gzip, headers, live updates, the object's class
 - `migrations/` — the database, as numbered SQL files. Each runs once, when the object starts
@@ -35,11 +37,21 @@ reached through a service binding.
 - `tests/local.mjs` — starts the Worker on this machine for both, with Cloudflare's limits (`limits.mjs`)
 
 `app/**/*_gen.blood` and `gate_exempt.mjs` are generated: commit them, but
-don't edit them.
+don't edit them. `app/web/templates_gen.blood` is the exception: every build makes it, and it isn't committed.
 
 Some names and formats come from the Django app this replaced and have to stay, because existing
 data uses them: tables such as `django_session`, password hashes, signed links and slugs. The same
 goes for the keys in `app/core/stored_keys.blood`.
+
+## Pages
+
+A route asks the object for data, and `draw_page(ctx, "calendar/calendar.html", …)` fills in a template that
+extends `base.html`. `draw("calendar/_day_cell.html", data)` does it for a part of a page; the names of parts
+start with `_`. What a template can show is a `Shown` (`app/web/templates.blood`): text, numbers, dates, lists
+and so on. Text is escaped, unless it is given as `.Html`.
+
+The build compiles the templates into the Worker. It stops when one can't be read, or includes or extends one
+that isn't there. A name in a template that the data doesn't have shows nothing, as in Django.
 
 ## Operations on the object
 

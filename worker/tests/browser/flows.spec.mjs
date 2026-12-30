@@ -289,3 +289,14 @@ test("nobody sees what isn't theirs", async ({ as }) => {
 	}
 	expect(Object.fromEntries(Object.entries(seen).map(([word, who]) => [word, [...who].sort()]))).toEqual(Object.fromEntries(Object.entries(secrets).map(([word, who]) => [word, [...who].sort()])));
 });
+
+test("on a first visit, the forms of every page have the token that is in the cookie", async ({ as }) => {
+	const paths = ["/board/", "/list/", "/my-work/", "/calendar/", "/settings/", "/settings/board/", "/settings/api/", "/settings/calendar/", "/workspaces/new/", "/admin-panel/", "/o/device/"];
+	for (const [who, path] of [...paths.map((p) => ["owner", p]), ["", "/"]]) {
+		const page = await as(who);
+		await go(page, path);
+		const cookie = (await page.context().cookies()).find((c) => c.name === "csrftoken")?.value;
+		const tokens = new Set((await page.content()).match(/(?<=name="csrfmiddlewaretoken" value=")[^"]*/g));
+		expect([...tokens], path).toEqual([cookie]);
+	}
+});

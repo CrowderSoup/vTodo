@@ -38,47 +38,21 @@ pub fn board_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
         res.headers.set("allow", "GET, HEAD")
         return .Some(res)
     }
-    let query = cf.Request.query_string(req.clone())
-    let full_path = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
-    let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
-    if token.len() == 0 {
-        let ctx = PageCtx { req: req.clone(), path: path.clone(), query: query.clone(), full_path: full_path.clone(), method: actual_method.clone(), origin: origin.clone() }
-        return .Some(page_login_redirect(ctx))
-    }
-    let now_sec = now_i64(req.clone())
-    let now_iso = request_time(req.clone())
-    let now_ms = now_sec * 1000
-    let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-    let main_origin = new_main()
-    let old_origin = old_main()
-    let ctx = PageCtx {
-        req: req.clone(), path: path.clone(), query: query.clone(), full_path: full_path.clone(),
-        method: actual_method.clone(), origin: origin.clone(), main_origin: main_origin,
-        old_origin: old_origin, at_old: origin != new_main(), secure: origin.starts_with("https://"),
-        csrf: csrf.clone(), csrf_new: csrf_new, now_ms: now_ms,
-        tz: cf.Vars.get("TIME_ZONE") ?? "UTC",
-        vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
-        referer: req.header("referer") ?? "", session_token: token.clone(),
-        hx_request: req.header("hx-request") is .Some(_),
-        hx_current_url: req.header("hx-current-url") ?? "",
-        hx_target: req.header("hx-target") ?? "",
-        workspace_header: req.header("x-workspace-id") ?? "",
-    }
+    let ctx = page_ctx(req, origin, path, actual_method)?
+    if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
+    let now_ms = ctx.now_ms
     let args = json_obj([
-        ("token", json_str(token)),
+        ("token", json_str(ctx.session_token)),
         ("page", json_str(mut_page.clone())),
-        ("query", json_str(query)),
-        ("now_iso", json_str(now_iso)),
+        ("query", json_str(ctx.query)),
+        ("now_iso", json_str(request_time(req))),
         ("workspace_header", json_str(ctx.workspace_header.clone())),
         ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
     ])
     let today = today_in(ctx.tz.clone(), now_ms)?
     let args2 = json_put(args.clone(), "today", json_str(today.clone()))
     let out = Data.call("web_page", args2)?
-    let stage = req.header("x-bench-stage") ?? ""
-    if stage == "out" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
     let .Some(data) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
-    if stage == "parse" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
     if !(value_bool(json_at(data.clone(), "ok")) ?? false) {
         if value_bool(json_at(data.clone(), "auth")) ?? false {
             let status = i64_arg(data, "status", 500)
@@ -87,23 +61,13 @@ pub fn board_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
         }
         return .Some(page_login_redirect(ctx))
     }
-    let bench_want = req.header("x-bench") is .Some(_)
-    let bench_page = json_at(data.clone(), "page")
-    let bench = json_at(bench_page, "bench")
     let view = build_view(ctx.clone(), data, mut_page.clone(), now_ms)?
-    if stage == "build" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
     let html = if mut_page == "list" { list_page(ctx, view)? } else { board_page(ctx, view)? }
     let res = html_page(200, html, origin.clone(), true)
     // Django 6's get_token() marks the CSRF cookie for renewal on every page with a form.
-    if csrf_new || html.contains("name=\"csrfmiddlewaretoken\"") { attach_csrf(mut res, origin.clone(), csrf.clone(), now_ms) }
+    if ctx.csrf_new || html.contains("name=\"csrfmiddlewaretoken\"") { attach_csrf(mut res, origin.clone(), ctx.csrf, now_ms) }
     if value_bool(json_at(data.clone(), "session_changed")) ?? false {
-        res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
-    }
-    if bench_want {
-        res.headers.set("x-bench-object-ms", "${int_of(bench.clone(), "object_ms")}")
-        res.headers.set("x-bench-rows", "${int_of(bench.clone(), "rows_read")}")
-        res.headers.set("x-bench-tasks", "${int_of(bench.clone(), "tasks_returned")}")
-        res.headers.set("x-bench-task-json-bytes", "${int_of(bench.clone(), "task_json_bytes")}")
+        res.headers.add("set-cookie", session_cookie_header(origin.clone(), ctx.session_token, now_ms))
     }
     .Some(res)
 }

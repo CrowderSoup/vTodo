@@ -81,6 +81,11 @@ try {
 	eq(r.status, 404, "list nonexistent workspace 404");
 	r = await req(mf, `${base}/api/v1/tasks/`, { headers: { ...H(1), "x-workspace-id": "garbage", ...frozen } });
 	eq(r.status, 404, "garbage workspace header 404");
+	// ?format=api answers with a page: what people wrote is text in it, not HTML.
+	const odd = await create(1, ws, { title: "<script>alert(1)</script>" });
+	r = await req(mf, `${base}/api/v1/tasks/${odd.id}/?format=api`, { headers: { ...H(1, ws), ...frozen } });
+	ok(r.headers.get("content-type").startsWith("text/html") && r.text.includes("&lt;script&gt;alert(1)") && !r.text.includes("<script>"), "a title is escaped in the page of ?format=api");
+	await req(mf, `${base}/api/v1/tasks/${odd.id}/`, { method: "DELETE", headers: { ...H(1, ws), ...frozen } });
 
 	// outsider gets 404 for existing and missing ids across endpoints.
 	for (const [m, suffix, body] of [["PATCH", "", { title: "Hack" }], ["DELETE", "", undefined], ["POST", "/move/", { new_status: "done" }], ["POST", "/claim/", {}], ["POST", "/release/", {}], ["POST", "/blocked-by/", { task: 999999 }]]) {

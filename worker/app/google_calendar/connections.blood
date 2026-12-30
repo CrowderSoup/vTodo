@@ -106,54 +106,6 @@ pub fn gcal_session_message(o: cf.Durable, args_json: str) -> str needs { cf.Sto
     json_ok([("auth", "true"), ("uid", json_num(mut_uid))])
 }
 
-fn connection_state(is_active: i64, calendar_id: str, last_error: str) -> str {
-    if is_active == 0 { return "revoked".clone() }
-    if calendar_id.len() == 0 { return "connecting".clone() }
-    if last_error.len() > 0 { return "failing".clone() }
-    "healthy".clone()
-}
-
-pub fn gcal_page_data(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now = str_arg(args.clone(), "now", "")
-    let mut_uid = active_user_id(o, token.clone(), now.clone())?
-    if mut_uid <= 0 { return json_ok([("auth", "false")]) }
-    let rows = o.sql("SELECT id, calendar_id, is_active, created_at, last_synced_at, last_sync_error FROM integrations_googlecalendarconnection WHERE user_id = ? LIMIT 1", [int_value(mut_uid)])?
-    let mut_conn = "null".clone()
-    if rows.len() > 0 {
-        let r = rows[0].clone()
-        let tz_rows = o.sql("SELECT timezone FROM users_user WHERE id = ? LIMIT 1", [int_value(mut_uid)])?
-        let mut_state = connection_state(r.int("is_active"), r.text("calendar_id"), r.text("last_sync_error"))
-        let _ = mut_state
-        let _ = tz_rows
-        mut_conn = json_obj([
-            ("id", json_num(r.int("id"))),
-            ("calendar_id", json_str(r.text("calendar_id"))),
-            ("is_active", json_bool(r.int("is_active") != 0)),
-            ("created_at", json_str(r.text("created_at"))),
-            ("last_synced_at", if r.is_null("last_synced_at") { json_null() } else { json_str(r.text("last_synced_at")) }),
-            ("last_sync_error", json_str(r.text("last_sync_error"))),
-            ("state", json_str(mut_state)),
-        ])
-    }
-    let mut_msgs: Vec<str> = []
-    let .Some(row) = session_row(o, token.clone(), now)? else { return json_ok([("auth", "false")]) }
-    let raw = row.text("session_data")
-    let .Some(sess) = parse_json(raw.clone()) else { return json_ok([("auth", "false")]) }
-    match json_find(sess, "_messages") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() { mut_msgs.push(json_str(str_arg(items[i].clone(), "message", ""))) }
-        },
-        _ => {},
-    }
-    if mut_msgs.len() > 0 {
-        let next = json_put(raw, "_messages", "[]".clone())
-        session_update(o, token, next)?
-    }
-    json_ok([("auth", "true"), ("uid", json_num(mut_uid)), ("connection", mut_conn), ("messages", json_list(mut_msgs))])
-}
-
 pub fn gcal_connected(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let user_id = i64_arg(args.clone(), "user_id", 0)

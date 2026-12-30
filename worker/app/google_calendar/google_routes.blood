@@ -159,48 +159,6 @@ fn gcal_redirect_settings(origin: str) -> cf.Response needs { cf.Vars } {
     page_redirect("/settings/calendar/", origin)
 }
 
-fn gcal_page_html(origin: str, csrf: str, conn_json: str, messages: Vec<str>) -> str {
-    let s = ""
-    s.push("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Integrations — vTodo</title>\n<link rel=\"stylesheet\" href=\"/static/app.css\">\n</head>\n<body>\n<div class=\"app-shell\"><main>\n")
-    if messages.len() > 0 {
-        s.push("<div class=\"flash-stack\">\n")
-        for m in messages { s.push("<div class=\"flash-message\" role=\"alert\">${html_esc(m.clone())}</div>\n") }
-        s.push("</div>\n")
-    }
-    s.push("<section class=\"frame-settings-section\">\n<div class=\"frame-settings-section-head\"><h2>Google Calendar</h2>\n")
-    s.push("<p>vTodo creates its own \"vTodo\" calendar in your Google account and keeps it in sync with every task that has a due date. It's one-way: editing an event in Google doesn't change the task.</p></div>\n")
-    s.push("<div class=\"frame-settings-card\"><div class=\"frame-settings-row\"><div class=\"frame-settings-row-copy\">\n")
-    s.push("<div class=\"frame-settings-row-label\"><span>vTodo calendar</span>")
-    let mut_has_conn = false
-    if parse_json(conn_json.clone()) is .Some(.Object { .. }) { mut_has_conn = true }
-    if !mut_has_conn {
-        s.push("</div>\n<p class=\"frame-settings-row-desc\">Not connected.</p></div>\n")
-        s.push("<div class=\"frame-settings-row-control\"><a class=\"button-link btn-primary\" href=\"/integrations/google-calendar/connect/\">Connect Google Calendar</a></div>\n")
-        s.push("</div></div></section>\n</main></div>\n</body>\n</html>\n")
-        return s
-    }
-    let c = parse_json(conn_json.clone()) ?? std.json.Value.Null
-    let state = str_arg(c.clone(), "state", "")
-    let last_synced = match json_find(c.clone(), "last_synced_at") { .Some(.Str { value }) => value, _ => "" }
-    let last_error = str_arg(c, "last_sync_error", "")
-    if state == "revoked" { s.push("<span class=\"frame-settings-pill frame-settings-pill-danger\">Disconnected by Google</span>") }
-    else if state == "connecting" { s.push("<span class=\"frame-settings-pill frame-settings-pill-danger\">Setup incomplete</span>") }
-    else if state == "failing" { s.push("<span class=\"frame-settings-pill frame-settings-pill-danger\">Sync failing</span>") }
-    else if last_synced.len() > 0 { s.push("<span class=\"frame-settings-pill frame-settings-pill-success\">Connected</span>") }
-    else { s.push("<span class=\"frame-settings-pill frame-settings-pill-teal\">Sync pending</span>") }
-    s.push("</div>\n<p class=\"frame-settings-row-desc\">")
-    if state == "revoked" { s.push("Disconnected by Google — disconnect and reconnect below.") }
-    else if state == "connecting" { s.push("Couldn't create the vTodo calendar — disconnect and connect again.") }
-    else if state == "failing" { s.push("Last sync failed: ${html_esc(cut_text(last_error.clone(), 80))}") }
-    else if last_synced.len() > 0 { s.push("Last synced recently.") }
-    else { s.push("Connected — first sync pending.") }
-    s.push("</p></div>\n<div class=\"frame-settings-row-control\">\n")
-    s.push("<form method=\"post\" action=\"/integrations/google-calendar/disconnect/\">\n${csrf_input(csrf)}\n")
-    s.push("<button type=\"submit\" class=\"btn-danger\" data-confirm=\"Disconnect Google Calendar? Your vTodo calendar and its events will be deleted from Google.\">Disconnect</button>\n</form>\n")
-    s.push("</div>\n</div></div>\n</section>\n</main></div>\n</body>\n</html>\n")
-    s
-}
-
 pub fn gcal_connect(req: cf.Request, origin: str, method: str, now_iso: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" {
         let res = html_page(405, "".clone(), origin.clone(), false)
@@ -302,7 +260,7 @@ pub fn gcal_disconnect(req: cf.Request, origin: str, method: str, now_iso: str) 
     // Django's order: the form token, who it is, and only then the method.
     if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         let (csrf_ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !csrf_ok { return csrf_forbidden(origin, no_cookie, no_referer) }
+        if !csrf_ok { return csrf_forbidden(origin, no_cookie, no_referer)? }
     }
     let token = session_cookie_token(req.clone(), origin.clone())
     if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/".clone()) }
@@ -335,39 +293,6 @@ pub fn gcal_disconnect(req: cf.Request, origin: str, method: str, now_iso: str) 
     let _ = Data.call("gcal_disconnect_cleanup", cl_args)?
     if had_connection { gcal_msg(token, now_iso, "Disconnected Google Calendar.".clone(), "success".clone())? }
     gcal_redirect_settings(origin)
-}
-
-pub fn gcal_settings_page(req: cf.Request, origin: str, method: str, now_iso: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    if method != "GET" && method != "HEAD" {
-        let res = html_page(405, "".clone(), origin.clone(), false)
-        res.headers.set("allow", "GET, HEAD")
-        return res
-    }
-    let token = session_cookie_token(req.clone(), origin.clone())
-    if token.len() == 0 { return gcal_login_redirect(origin, "/settings/calendar/".clone()) }
-    let args = json_obj([("token", json_str(token.clone())), ("now", json_str(now_iso))])
-    let out = Data.call("gcal_page_data", args)?
-    let .Some(pv) = parse_json(out) else { return gcal_login_redirect(origin, "/settings/calendar/".clone()) }
-    if !(value_bool(json_at(pv.clone(), "auth")) ?? false) { return gcal_login_redirect(origin, "/settings/calendar/".clone()) }
-    let conn = json_at(pv.clone(), "connection")
-    let conn_json = json_encode_value(conn, false)
-    let msgs: Vec<str> = []
-    let .Some(.List { items }) = json_find(pv, "messages") else {
-        // No messages key: render anyway.
-        let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-        let html = gcal_page_html(origin.clone(), csrf.clone(), conn_json.clone(), msgs)
-        let res = html_page(200, html, origin.clone(), true)
-        if csrf_new { attach_csrf(mut res, origin.clone(), csrf.clone(), now_iso_ms(req.clone())) }
-        return res
-    }
-    for i in 0..items.len() {
-        match items[i].clone() { .Str { value } => msgs.push(value), _ => {} }
-    }
-    let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-    let html = gcal_page_html(origin.clone(), csrf.clone(), conn_json.clone(), msgs)
-    let res = html_page(200, html, origin.clone(), true)
-    if csrf_new { attach_csrf(mut res, origin.clone(), csrf.clone(), now_iso_ms(req.clone())) }
-    res
 }
 
 fn now_iso_ms(req: cf.Request) -> i64 {
