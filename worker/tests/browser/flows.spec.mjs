@@ -412,8 +412,17 @@ test("the Calendar: change, add and delete a task, and look at another month", a
 	await expect(page.locator('.calendar-grid-wrap [data-task-id="106"]')).toHaveCount(0);
 	await page.locator('a[aria-label="Next month"]').click();
 	await page.waitForURL(/month=12/);
+	const month = page.locator(".calendar-month-label");
+	await expect(month).toHaveText("December 2026");
 	await page.locator("#calendar-scope").selectOption("ws:10");
 	await page.waitForURL(/scope=ws(%3A|:)10/);
+	await expect(page.locator("#calendar-scope")).toHaveValue("ws:10");
+	await page.getByLabel("Everyone's").check();
+	await page.waitForURL(/everyone=1/);
+	await expect(page.locator(".page-kicker")).toContainText("Everyone's");
+	await expect(month).toHaveText("December 2026");
+	await page.getByRole("link", { name: "Today", exact: true }).click();
+	await expect(month).toHaveText("November 2026");
 });
 
 test("a calendar file is looked at first and then imported", async ({ as }) => {
