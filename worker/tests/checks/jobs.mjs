@@ -597,6 +597,16 @@ try {
   live = await waitEvents(s2Live, before, (e) => e.kind === "task" && e.action === "unlinked" && e.workspace_id === 15, 2);
   ok(live.length === 2 && live.map((e) => e.id).sort((a, b) => a - b).join(",") === "103,105", "dependency remove emits unlinked events for both tasks", live);
 
+  // The second task's history line fails, after the link and the first line were written: none of it is kept.
+  const linksKept = async () => (await dump("tasks_taskdependency")).length;
+  const linesKept = async () => (await dump("tasks_taskactivity")).length;
+  const kept = [await linksKept(), await linesKept()];
+  await sqlStatements(["CREATE TRIGGER half_a_link BEFORE INSERT ON tasks_taskactivity WHEN NEW.field = 'blocks' BEGIN SELECT RAISE(ABORT, 'half a link'); END"]);
+  r = await ctx.call("POST", "api/v1/tasks/103/blocked-by/", { task: 105 }, auth15);
+  ok(r.status === 500, "a link that fails halfway is an error", r.text);
+  ok(JSON.stringify([await linksKept(), await linesKept()]) === JSON.stringify(kept), "nothing is kept of a link that failed halfway");
+  await sqlStatements(["DROP TRIGGER half_a_link"]);
+
   before = await liveSeq();
   r = await ctx.call("POST", "api/v1/tasks/103/claim/", { lease_seconds: 600 }, auth15);
   ok(r.status === 200 && r.json?.claimed_by === 1, "claim for live event", r.text);

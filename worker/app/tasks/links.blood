@@ -1,0 +1,129 @@
+/// "Blocked by" and "Blocks": who may link two tasks, and what a link may not do.
+namespace vtodo
+
+/// Which tasks to link or unlink, and who asks. `workspace_id` is the one they say it is in, 0 when they don't.
+@derive(std.Json)
+pub struct LinkIn {
+    pub blocker_id: i64 = 0
+    pub blocked_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+}
+
+/// Why two tasks can't be linked or unlinked.
+@derive(Copy, Eq, Show)
+pub enum NoLink {
+    TaskNotFound
+    Forbidden
+    Itself
+    OtherWorkspace
+    Already { blocker: i64, blocked: i64 }
+    Loop { blocker: i64, blocked: i64 }
+    NotLinked { blocker: i64, blocked: i64 }
+}
+
+/// Its name in the API.
+pub fn NoLink.code(e: NoLink) -> str {
+    match e {
+        .TaskNotFound => "task_not_found",
+        .Forbidden => "forbidden",
+        .Itself => "self_dependency",
+        .OtherWorkspace => "different_workspace",
+        .Already { .. } => "already_linked",
+        .Loop { .. } => "would_cycle",
+        .NotLinked { .. } => "not_linked",
+    }
+}
+
+pub fn NoLink.in_words(e: NoLink) -> str {
+    match e {
+        .TaskNotFound => "Pick a task in this workspace, by its # or title.",
+        .Forbidden => "You can't change this workspace.",
+        .Itself => "A task can't block itself.",
+        .OtherWorkspace => "Both tasks have to be in the same workspace.",
+        .Already { blocker, blocked } => "#$blocker already blocks #$blocked.",
+        .Loop { blocker, blocked } => "#$blocked already blocks #$blocker, directly or through other tasks, so this would make a loop.",
+        .NotLinked { blocker, blocked } => "#$blocker doesn't block #$blocked.",
+    }
+}
+
+/// Nothing was changed, and why.
+@derive(Copy)
+pub struct LinkRefused { pub why: NoLink }
+
+/// Makes `blocked_id` wait for `blocker_id`, and gives the link's id.
+pub fn link_tasks(o: cf.Durable, ask: LinkIn) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { LinkRefused, sql.Error, cf.BindingError } {
+    let LinkIn { blocker_id: blocker, blocked_id: blocked, .. } = ask
+    if blocker == blocked { fail LinkRefused { why: .Itself } }
+    let (first, second) = tasks_to_link(o, ask)?
+    if first.workspace_id != second.workspace_id { fail LinkRefused { why: .OtherWorkspace } }
+    if find_link(blocker, blocked)? is .Some(_) { fail LinkRefused { why: .Already { blocker, blocked } } }
+    if waits_for(blocker, blocked)? { fail LinkRefused { why: .Loop { blocker, blocked } } }
+    let id = insert_link(blocker, blocked, ask.actor_id, ask.now)?
+    record_link(o, ask, "linked", second, "blocked_by", "", link_label(first))?
+    record_link(o, ask, "linked", first, "blocks", "", link_label(second))?
+    id
+}
+
+pub fn unlink_tasks(o: cf.Durable, ask: LinkIn) needs { sql.Db, cf.Storage, cf.Sockets } fails { LinkRefused, sql.Error, cf.BindingError } {
+    let LinkIn { blocker_id: blocker, blocked_id: blocked, .. } = ask
+    let (first, second) = tasks_to_link(o, ask)?
+    let .Some(link) = find_link(blocker, blocked)? else { fail LinkRefused { why: .NotLinked { blocker, blocked } } }
+    let _ = TaskLink.delete(link.id)?
+    record_link(o, ask, "unlinked", second, "blocked_by", link_label(first), "")?
+    record_link(o, ask, "unlinked", first, "blocks", link_label(second), "")?
+}
+
+/// The blocker and the blocked, if whoever asks may change them.
+fn tasks_to_link(o: cf.Durable, ask: LinkIn) -> (LinkEnd, LinkEnd) needs { sql.Db, cf.Storage } fails { LinkRefused, sql.Error, cf.BindingError } {
+    let .Some(first) = LinkEnd.find(ask.blocker_id)? else { fail LinkRefused { why: .TaskNotFound } }
+    let .Some(second) = LinkEnd.find(ask.blocked_id)? else { fail LinkRefused { why: .TaskNotFound } }
+    if ask.workspace_id > 0 && ask.workspace_id != first.workspace_id { fail LinkRefused { why: .TaskNotFound } }
+    match membership_role(o, ask.actor_id, first.workspace_id)? {
+        "owner" | "member" => (first, second),
+        "" => fail LinkRefused { why: .TaskNotFound },
+        _ => fail LinkRefused { why: .Forbidden },
+    }
+}
+
+/// Whether `task` has to wait for `other`, directly or through the tasks between them.
+fn waits_for(task: i64, other: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let later: Vec<i64> = [other]
+    let at: u64 = 0
+    while at < later.len() {
+        if later[at] == task { return true }
+        for id in blocked_by(later[at])? { if !later.contains(id) { later.push(id) } }
+        at += 1
+    }
+    false
+}
+
+fn link_label(t: LinkEnd) -> str { "#${t.id} ${t.title}" }
+
+/// Writes one side of a change into its task's history, and tells the open pages.
+fn record_link(o: cf.Durable, ask: LinkIn, action: str, task: LinkEnd, field: str, old: str, new: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    insert_activity(TaskActivity {
+        id: 0, task_pk: task.id, task_id: .Some(task.id), workspace_id: task.workspace_id, user_id: task.user_id,
+        actor_id: .Some(ask.actor_id), source: vsuite.lower(ask.source), created_at: ask.now.clone(),
+        action: action.clone(), field: field.clone(), old_value: cut_activity_value(old), new_value: cut_activity_value(new),
+    })?
+    let _ = live_emit(o, task.workspace_id, "task", action, task.id, ask.now)?
+}
+
+/// The operation `add_dependency`.
+pub fn add_dependency(o: cf.Durable, args: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let ask = args_as<LinkIn>(args)?
+    let id = try { link_tasks(o, ask)? } catch { LinkRefused { why } => return link_refused(why), _ => ? }
+    json_ok([("dependency_id", json_num(id))])
+}
+
+/// The operation `remove_dependency`.
+pub fn remove_dependency(o: cf.Durable, args: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let ask = args_as<LinkIn>(args)?
+    try { unlink_tasks(o, ask)? } catch { LinkRefused { why } => return link_refused(why), _ => ? }
+    json_ok([("removed", "true")])
+}
+
+fn link_refused(why: NoLink) -> str { json_obj([("ok", "false"), ("error", json_str(why.code())), ("detail", json_str(why.in_words()))]) }

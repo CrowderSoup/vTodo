@@ -1,0 +1,70 @@
+/// Blood's `sql` on the SQLite inside a Durable Object, which answers at once.
+namespace cf.host
+
+/// An operation of the object is one transaction already (cloudflare.js opens it) and Cloudflare allows none inside it,
+/// so `sql.tx` is refused here.
+pub layer Db: sql.Db needs { Sys } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let values: Vec<cf.Value> = []
+        for i in 0..params.len() { values.push(given(params[i])?) }
+        let rows = rows_of(s, values)?
+        if kind is .Exec { return .Exec { changes: rows_of("SELECT changes() AS n", [])?[0].int("n") } }
+        let columns: Vec<str> = if rows.len() > 0 { rows[0].columns.clone() } else { [] }
+        let items: Vec<sql.Record> = []
+        for r in rows {
+            let vals: Vec<sql.Val> = []
+            for v in r.values { vals.push(found(v)) }
+            items.push(sql.Record { vals })
+        }
+        .Rows { rows: sql.Rows { columns, items } }
+    }
+    fn exec_script(s: str) fails { sql.Error } { let _ = rows_of(s, [])? }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+priv fn rows_of(s: str, values: Vec<cf.Value>) -> Vec<cf.Row> needs { Sys } fails { sql.Error } {
+    let n: i32 = Sys.sql(s, cf.encode_values(values).view_of())
+    if n < 0 {
+        let why = failed("storage").reason
+        Sys.log("$why: $s")
+        fail refusal(why)
+    }
+    try { cf.decode_rows(taken(n))? } catch { std.Malformed { .. } => fail sql.Error.Internal }
+}
+
+/// Which error it is, by SQLite's own words.
+pub fn refusal(why: str) -> sql.Error {
+    if why.contains("UNIQUE constraint") { .UniqueViolation }
+    else if why.contains("FOREIGN KEY constraint") { .ForeignKeyViolation }
+    else if why.contains("constraint") { .Constraint }
+    else if why.contains("syntax error") { .Syntax { at: 0 } }
+    else { .Internal }
+}
+
+/// JavaScript's numbers are exact up to 2^53. Beyond that SQLite gets the digits, and makes a number of them again.
+priv const EXACT: i64 = 9007199254740991
+
+priv fn given(v: sql.Val) -> cf.Value fails { sql.Error } {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Int { value: if b { 1 } else { 0 } },
+        .Int(n) => if n > EXACT || n < -EXACT { .Text { value: "$n" } } else { .Int { value: n } },
+        .Real(x) => .Real { value: x },
+        .Text(s) => .Text { value: s.clone() },
+        .Bytes(b) => .Blob { value: b.clone() },
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn found(v: cf.Value) -> sql.Val {
+    match v {
+        .Null => .Null,
+        .Int { value } => .Int(value),
+        .Real { value } => .Real(value),
+        .Text { value } => .Text(value.clone()),
+        .Blob { value } => .Bytes(value.clone()),
+    }
+}
