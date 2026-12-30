@@ -12,6 +12,9 @@ export default defineConfig({
 		entrypoint: "./worker.js",
 		workersDev: false,
 		previewUrls: false,
+		// Every error the Worker or the object logs or throws, grouped under Issues in Cloudflare's dashboard.
+		// Without query strings: sign-in codes and signed links are in them.
+		observability: { logs: { enabled: true }, issues: { enabled: true }, redactQueryString: true },
 		exports: {
 			Data: exports.durableObject({ storage: "sqlite" }),
 		},
