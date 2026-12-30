@@ -25,6 +25,8 @@ const PICTURES = {
 	board: { dark: true, to: (p) => go(p, "/board/") },
 	"board-task": { dark: true, to: async (p) => { await go(p, "/board/"); await openTask(p, 111); } },
 	"board-task-edit": { to: async (p) => { await go(p, "/board/"); await editTask(p, 111); } },
+	"tag-suggestions": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-tags-field").click(); } },
+	"assignee-list": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-assignee-field").click(); } },
 	"board-new": { to: async (p) => { await go(p, "/board/"); await newTask(p); } },
 	"board-new-error": { to: async (p) => { await go(p, "/board/"); await newTask(p); await saveWithoutReason(p); } },
 	"board-edit-error": { to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await saveWithoutReason(p); } },
@@ -57,7 +59,7 @@ const PICTURES = {
 	"not-found": { to: (p) => go(p, "/nothing-here/") },
 };
 
-for (const [name, { who = "owner", dark, to }] of Object.entries(PICTURES)) for (const size of Object.keys(SIZES)) for (const theme of dark ? ["light", "dark"] : ["light"]) {
+for (const [name, { who = "owner", dark, focused, to }] of Object.entries(PICTURES)) for (const size of Object.keys(SIZES)) for (const theme of dark ? ["light", "dark"] : ["light"]) {
 	const full = [name, size, ...(theme === "dark" ? ["dark"] : [])].join("-");
 	test(full, async ({ as }) => {
 		if (/error/.test(name)) as.expectProblem(/422/);
@@ -65,7 +67,7 @@ for (const [name, { who = "owner", dark, to }] of Object.entries(PICTURES)) for 
 		if (name === "not-found") as.expectProblem(/404/);
 		const page = await as(who, { size, theme });
 		await to(page);
-		await page.evaluate(() => document.activeElement?.blur());
+		if (!focused) await page.evaluate(() => document.activeElement?.blur());
 		await page.mouse.move(0, 0);
 		await expect(page).toHaveScreenshot(`${full}.png`, { mask: name === "device-confirm" ? [page.locator(".auth-code")] : [] });
 	});

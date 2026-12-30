@@ -1,0 +1,259 @@
+/// Who a task is assigned to: one person or agent, found by typing. A hidden input carries the choice to the server.
+namespace islands.assignee
+
+/// Someone who can be assigned.
+@derive(Eq, Show, Default, web.Wire, std.Json)
+pub struct Person {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub agent: bool = false
+    /// The person who is looking.
+    pub me: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    /// The hidden input's id. The text field's is this with "-field" after it.
+    pub id: str = ""
+    /// The id of who is assigned, or 0.
+    pub chosen: i64 = 0
+    pub people: Vec<Person> = []
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct State {
+    pub id: str
+    pub chosen: i64
+    pub people: Vec<Person>
+    pub typed: str = ""
+    /// Whether the text field has the focus, and so Enter and the arrows are for it.
+    pub focused: bool = false
+    pub open: bool = false
+    /// The one in the list that Enter takes.
+    pub active: Option<u64> = .None
+    /// Someone was clicked, and the focus is on its way back to the text field.
+    pub picked: bool = false
+}
+
+pub enum Msg {
+    Focus
+    Leave
+    Type(str)
+    Enter
+    Down
+    Up
+    /// 0 is nobody.
+    Pick(i64)
+    Key(str)
+}
+
+/// People in the list at a time.
+const SHOWN: u64 = 8
+
+pub fn app() -> web.App<State, Msg, Props> { web.App.from("assignee", init, draw, on).listen(listen) }
+
+fn init(move p: Props) -> State { State { id: p.id.clone(), chosen: p.chosen, people: p.people.clone() } }
+
+/// Who the list offers, without the one who is assigned.
+pub fn State.matches(s: State) -> Vec<Person> {
+    let typed = std.text.lower(s.typed.trim())
+    let found: Vec<Person> = []
+    for person in s.people {
+        if person.id != s.chosen && std.text.lower(person.name).contains(typed) { found.push(person.clone()) }
+    }
+    found
+}
+
+fn State.choose(mut s: State, id: i64) {
+    s.chosen = id
+    s.typed = ""
+    s.close()
+}
+
+fn State.close(mut s: State) {
+    s.open = false
+    s.active = .None
+}
+
+/// Goes one down or up the list, and round at its end.
+fn State.step(mut s: State, down: bool) {
+    s.open = true
+    let count = s.matches().len()
+    if count == 0 { return }
+    s.active = .Some(match s.active {
+        .None => if down { 0 } else { count - 1 },
+        .Some(at) => if down { (at + 1) % count } else { (at + count - 1) % count },
+    })
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Focus => { s.focused = true; s.open = !s.picked; s.picked = false },
+        .Leave => { s.focused = false; s.active = .None },
+        .Type(text) => {
+            s.focused = true
+            s.open = true
+            s.typed = text
+            s.active = if s.typed.trim().len() > 0 && s.matches().len() > 0 { .Some(0) } else { .None }
+        },
+        .Enter => if s.focused {
+            let found = s.matches()
+            if s.active is .Some(at) { if at < found.len() { s.choose(found[at].id) } }
+        },
+        .Down => { s.step(true) },
+        .Up => { s.step(false) },
+        .Pick(id) => {
+            s.choose(id)
+            s.picked = true
+            cmds.focus(web.Id.root().child("field"))
+        },
+        .Key(key) => {
+            if key == "Escape" { s.close() }
+            if key == "Backspace" && s.typed.len() == 0 && s.chosen != 0 { s.choose(0); s.open = true }
+        },
+    }
+}
+
+/// Enter would send the form, and the arrows would move the text cursor. Why Enter is always declared: see tags.blood.
+fn listen(s: State, mut subs: web.Subs<Msg>) {
+    subs.shortcut("Enter", .Enter, ignore_inputs: !s.focused, prevent: s.focused)
+    if s.focused {
+        subs.shortcut("ArrowDown", .Down, ignore_inputs: false, repeat: true)
+        subs.shortcut("ArrowUp", .Up, ignore_inputs: false, repeat: true)
+    }
+}
+
+fn draw(s: State, mut v: web.View<Msg>) {
+    let list = "${s.id}-listbox"
+    v.div(class: "tag-input assignee-picker") { v =>
+        v.div(class: "tag-input-chips") { v => chosen(s, mut v) }
+        v.el("input", key: "field", class: "tag-input-field", role: "combobox") { v =>
+            v.attr("id", "${s.id}-field")
+            v.attr("type", "text")
+            v.attr("aria-autocomplete", "list")
+            v.attr("aria-expanded", if s.open { "true" } else { "false" })
+            v.attr("aria-controls", list)
+            if s.active is .Some(at) { v.attr("aria-activedescendant", "$list-$at") }
+            v.attr("placeholder", if s.chosen != 0 { "Change…" } else { "Search people and agents…" })
+            v.attr("autocomplete", "off")
+            v.value(s.typed)
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Type(e.value.clone())) } }
+            v.on(web.KEY_DOWN) { e => if e.composing { .None } else { .Some(.Key(e.key.clone())) } }
+            v.on(web.FOCUS_IN) { _ => .Some(.Focus) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Leave) }
+        }
+        v.ul(class: "tag-input-suggestions", role: "listbox", label: "People and agents") { v =>
+            v.attr("id", list)
+            if !s.open { v.attr("hidden", "") } else { options(s, list, mut v) }
+        }
+    }
+    v.el("input") { v =>
+        v.attr("id", s.id)
+        v.attr("type", "hidden")
+        v.attr("name", "assignee")
+        v.attr("value", if s.chosen != 0 { "${s.chosen}" } else { "" })
+    }
+}
+
+fn chosen(s: State, mut v: web.View<Msg>) {
+    if s.chosen == 0 { return }
+    for person in s.people {
+        if person.id == s.chosen {
+            let unassign = "Unassign ${person.name}"
+            v.span(key: "chosen", class: "tag-chip") { v =>
+                v.span(class: "tag-chip-label") { v => v.text(person.label()) }
+                if person.agent { agent_badge(mut v) }
+                v.button("remove", "×", .Pick(0), class: "tag-chip-remove", label: unassign)
+            }
+            return
+        }
+    }
+    // They stay assigned until someone else is picked.
+    v.span(key: "gone", class: "field-help") { v => v.text("Someone who has left this workspace") }
+}
+
+/// The part of the list around the one that Enter takes.
+fn options(s: State, list: str, mut v: web.View<Msg>) {
+    let found = s.matches()
+    let from = if s.active is .Some(at) { if at >= SHOWN { at + 1 - SHOWN } else { 0 } } else { 0 }
+    for i in from..found.len() {
+        if i < from + SHOWN {
+            let person = found[i]
+            let key = "${person.id}"
+            v.li(key: key, class: "tag-input-suggestion assignee-picker-option", role: "option") { v =>
+                if s.active == .Some(i) { v.class("is-active") }
+                v.attr("id", "$list-$i")
+                v.attr("aria-selected", if s.active == .Some(i) { "true" } else { "false" })
+                // So that a click puts the focus here: the list shows while the focus is in the field or in the list.
+                v.attr("tabindex", "-1")
+                v.on_click(.Pick(person.id))
+                v.span { v => v.text(person.label()) }
+                if person.agent { agent_badge(mut v) }
+            }
+        }
+    }
+    let note = if found.len() > from + SHOWN {
+        "${found.len() - from - SHOWN} more. Type to find someone."
+    } else if found.len() > 0 {
+        ""
+    } else if s.typed.trim().len() > 0 {
+        "No one matches “${s.typed.trim()}”"
+    } else {
+        "No one else can be assigned here"
+    }
+    if note.len() > 0 { v.li(key: "note", class: "tag-input-suggestion assignee-picker-empty") { v => v.text(note) } }
+}
+
+fn Person.label(p: Person) -> str { if p.me { "${p.name} (you)" } else { p.name.clone() } }
+
+fn agent_badge(mut v: web.View<Msg>) { v.span(class: "assignee-agent-badge") { v => v.text("agent") } }
+
+fn some_people() -> Vec<Person> {
+    [Person { id: 1, name: "Ann", me: true }, Person { id: 2, name: "Bo" }, Person { id: 3, name: "Annex", agent: true }]
+}
+
+test "typing finds people, and Enter takes the one that is marked" {
+    let t = web.TestApp.new(app(), Props { id: "x", chosen: 2, people: some_people() })?
+    t.send(.Focus)
+    assert t.state().matches().len() == 2
+    t.shortcut("Enter", ignore_inputs: false)
+    assert t.state().chosen == 2
+    t.send(.Type("ANN"))
+    assert t.state().active == .Some(0)
+    t.shortcut("ArrowDown", ignore_inputs: false, repeat: true)
+    t.shortcut("Enter", ignore_inputs: false)
+    assert t.state().chosen == 3 && t.state().typed == "" && !t.state().open
+    assert t.render_html().contains("value=\"3\"")
+}
+
+test "the arrows go round, and open a list that Escape closed" {
+    let t = web.TestApp.new(app(), Props { id: "x", people: some_people() })?
+    t.send(.Focus)
+    t.send(.Key("Escape"))
+    assert !t.state().open
+    t.shortcut("ArrowUp", ignore_inputs: false, repeat: true)
+    assert t.state().open && t.state().active == .Some(2)
+    t.shortcut("ArrowDown", ignore_inputs: false, repeat: true)
+    assert t.state().active == .Some(0)
+}
+
+test "a long list shows the part around the marked one" {
+    let people: Vec<Person> = []
+    for i in 1..21 { people.push(Person { id: i.to_i64(), name: "P$i." }) }
+    let t = web.TestApp.new(app(), Props { id: "x", people })?
+    t.send(.Focus)
+    assert t.render_html().contains("P8.") && !t.render_html().contains("P9.") && t.render_html().contains("12 more")
+    t.shortcut("ArrowUp", ignore_inputs: false, repeat: true)
+    assert t.render_html().contains("P20.") && !t.render_html().contains("P12.") && !t.render_html().contains("more. Type")
+}
+
+test "Backspace in an empty field and × unassign, and someone who left stays until then" {
+    let t = web.TestApp.new(app(), Props { id: "x", chosen: 9, people: some_people() })?
+    assert t.render_html().contains("has left this workspace") && t.render_html().contains("value=\"9\"")
+    t.send(.Key("Backspace"))
+    assert t.state().chosen == 0 && t.state().open
+    t.send(.Pick(1))
+    assert t.render_html().contains("Ann (you)")
+    t.send(.Pick(0))
+    assert t.state().chosen == 0
+}

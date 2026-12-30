@@ -86,10 +86,10 @@ export const test = base.extend({
 	},
 });
 
-/** Waits until nothing is being asked and htmx has put the answers in the page. */
+/** Waits until nothing is being asked, htmx has put the answers in the page, and its islands have started. */
 export async function settle(page) {
 	await page.waitForLoadState("networkidle");
-	await page.waitForFunction(() => !document.querySelector(".htmx-request, .htmx-swapping, .htmx-settling"));
+	await page.waitForFunction(() => !document.querySelector(".htmx-request, .htmx-swapping, .htmx-settling, [data-bw-island]:not([data-bw-hydrated])"));
 	await page.waitForTimeout(100);
 }
 export async function go(page, path) {

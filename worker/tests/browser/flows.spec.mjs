@@ -120,6 +120,63 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
 });
 
+test("tags and who does it are picked by typing, with the keyboard and with the mouse", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/board/");
+	await editTask(page, 111);
+	const form = page.locator(`${PANEL} #task-panel-form`);
+	const tags = form.locator("#task-panel-tags"), tag = form.locator("#task-panel-tags-field");
+	const chips = form.locator(".tag-input:not(.assignee-picker) .tag-chip-label");
+	const list = form.locator(".tag-input:not(.assignee-picker) .tag-input-suggestions");
+	const before = await chips.allTextContents();
+	await tag.pressSequentially("one,");
+	await tag.pressSequentially("ONE");
+	await page.keyboard.press("Enter");
+	await expect(chips).toHaveText([...before, "one"]);
+	await tag.press("Backspace");
+	await expect(chips).toHaveText(before);
+	await tag.press("a");
+	await tag.press("Backspace");
+	const suggested = list.locator("button").first(), name = await suggested.textContent();
+	await suggested.click();
+	await expect(chips).toHaveText([...before, name]);
+	await expect(tag).toBeFocused();
+	await expect(list).toBeHidden();
+	// The first Escape closes the list, and the form stays.
+	await tag.press("a");
+	await tag.press("Backspace");
+	await expect(list).toBeVisible();
+	await tag.press("Escape");
+	await expect(list).toBeHidden();
+	await expect(form).toBeVisible();
+	await tag.pressSequentially("still typed");
+	await expect(tags).toHaveValue([...before, name, "still typed"].join(", "));
+
+	const picker = form.locator(".assignee-picker"), who = form.locator("#task-panel-assignee-field"), assignee = form.locator("#task-panel-assignee");
+	await who.click();
+	const second = await picker.getByRole("option").nth(1).locator("span").first().textContent();
+	await page.keyboard.press("ArrowDown");
+	await page.keyboard.press("ArrowDown");
+	await expect(picker.getByRole("option", { selected: true })).toContainText(second);
+	await page.keyboard.press("Enter");
+	await expect(picker.locator(".tag-chip-label")).toHaveText(second);
+	await expect(picker.getByRole("option")).toHaveCount(0);
+	await who.fill("nobody has this name");
+	await expect(picker.locator(".assignee-picker-empty")).toHaveText("No one matches “nobody has this name”");
+	await who.fill("");
+	await picker.getByRole("option").first().click();
+	const chosen = await assignee.inputValue();
+	expect(chosen).not.toBe("");
+	await save(page);
+	await go(page, "/board/");
+	await editTask(page, 111);
+	expect((await chips.allTextContents()).sort()).toEqual([...before, name, "still typed"].sort());
+	await expect(assignee).toHaveValue(chosen);
+	await picker.getByRole("button", { name: /^Unassign/ }).click();
+	await expect(assignee).toHaveValue("");
+	await expect(who).toBeFocused();
+});
+
 test("two people save the same task: each save changes only what that person changed", async ({ as }) => {
 	const one = await as("owner"), two = await as("member");
 	for (const page of [one, two]) await go(page, "/board/");
@@ -146,7 +203,7 @@ test("two people save the same task: every kind of input, and a save that was re
 	await one.locator(`${PANEL} [name="due_date"]`).fill("2026-12-24");
 	await one.locator(`${PANEL} [name="recurrence_days"]`).fill("9");
 	await one.locator(`${PANEL} [name="recurrence_from"]`).selectOption("due_date");
-	await one.locator(`${PANEL} [data-tag-field]`).first().fill("fromowner");
+	await one.locator(`${PANEL} .tag-input-field`).first().fill("fromowner");
 	await one.locator(`${PANEL} [name="field_f11"]`).selectOption("opt-l");
 	await one.locator(`${PANEL} [name="field_f13"]`).fill("42");
 	await one.locator(`${PANEL} [name="field_f14"][type="checkbox"]`).click();

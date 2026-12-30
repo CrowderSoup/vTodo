@@ -17,7 +17,7 @@ const OLD = "https://vtodo.crowdersoup.com";
 const MCP = "https://mcp.vtodo.crowdersoup.com";
 const FP = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
 const FP_UP = FP.toUpperCase();
-const CSP_EXPECT = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https://crowdersoup-vupload.sfo3.digitaloceanspaces.com; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const CSP_EXPECT = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https://crowdersoup-vupload.sfo3.digitaloceanspaces.com; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 async function request(mf, url, opts = {}) {
 	const res = await mf.dispatchFetch(url, { redirect: "manual", ...opts });

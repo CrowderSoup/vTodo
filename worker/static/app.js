@@ -196,394 +196,6 @@
     });
   }
 
-  function getTagInputElements(container) {
-    return {
-      container: container,
-      chips: container.querySelector("[data-tag-chips]"),
-      field: container.querySelector("[data-tag-field]"),
-      suggestions: container.querySelector("[data-tag-suggestions]"),
-      hiddenInput: document.getElementById(container.dataset.fieldId),
-    };
-  }
-
-  function tagInputCurrentTags(els) {
-    return Array.from(els.chips.querySelectorAll("[data-tag]")).map(function (chip) {
-      return chip.dataset.tag;
-    });
-  }
-
-  function tagInputSyncHidden(els) {
-    els.hiddenInput.value = tagInputCurrentTags(els).join(", ");
-  }
-
-  function tagInputAddChip(els, rawValue) {
-    var value = rawValue.trim();
-    if (!value) {
-      return;
-    }
-    var existing = tagInputCurrentTags(els).map(function (t) { return t.toLowerCase(); });
-    if (existing.indexOf(value.toLowerCase()) !== -1) {
-      return;
-    }
-
-    var chip = document.createElement("span");
-    chip.className = "tag-chip";
-    chip.dataset.tag = value;
-
-    var label = document.createElement("span");
-    label.className = "tag-chip-label";
-    label.textContent = value;
-
-    var remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "tag-chip-remove";
-    remove.setAttribute("data-tag-remove", "");
-    remove.setAttribute("aria-label", "Remove tag " + value);
-    remove.textContent = "×";
-
-    chip.appendChild(label);
-    chip.appendChild(remove);
-    els.chips.appendChild(chip);
-    tagInputSyncHidden(els);
-  }
-
-  function tagInputRemoveLastChip(els) {
-    var chips = els.chips.querySelectorAll("[data-tag]");
-    if (!chips.length) {
-      return;
-    }
-    chips[chips.length - 1].remove();
-    tagInputSyncHidden(els);
-  }
-
-  function tagInputKnownTags(els) {
-    return JSON.parse(els.container.dataset.knownTags);
-  }
-
-  function tagInputHideSuggestions(els) {
-    els.suggestions.hidden = true;
-    els.suggestions.innerHTML = "";
-  }
-
-  function tagInputShowSuggestions(els) {
-    var query = els.field.value.trim().toLowerCase();
-    var current = tagInputCurrentTags(els).map(function (t) { return t.toLowerCase(); });
-    var matches = tagInputKnownTags(els).filter(function (tag) {
-      var lower = tag.toLowerCase();
-      return current.indexOf(lower) === -1 && (!query || lower.indexOf(query) !== -1);
-    }).slice(0, 8);
-
-    if (!matches.length) {
-      tagInputHideSuggestions(els);
-      return;
-    }
-
-    els.suggestions.innerHTML = "";
-    matches.forEach(function (tag) {
-      var item = document.createElement("li");
-      var button = document.createElement("button");
-      button.type = "button";
-      button.className = "tag-input-suggestion";
-      button.textContent = tag;
-      // mousedown (not click) so preventDefault stops the field from
-      // blurring first -- otherwise the suggestion list would already be
-      // hidden by the blur handler before the click fires.
-      button.addEventListener("mousedown", function (event) {
-        event.preventDefault();
-        tagInputAddChip(els, tag);
-        els.field.value = "";
-        tagInputHideSuggestions(els);
-        els.field.focus();
-      });
-      item.appendChild(button);
-      els.suggestions.appendChild(item);
-    });
-    els.suggestions.hidden = false;
-  }
-
-  function initTagInput(container) {
-    if (container.dataset.tagInputInitialized) {
-      return;
-    }
-    container.dataset.tagInputInitialized = "true";
-
-    var els = getTagInputElements(container);
-    if (!els.hiddenInput || !els.field || !els.chips) {
-      return;
-    }
-
-    els.hiddenInput.value.split(",").map(function (t) { return t.trim(); }).filter(Boolean).forEach(function (tag) {
-      tagInputAddChip(els, tag);
-    });
-
-    els.field.addEventListener("input", function () {
-      tagInputShowSuggestions(els);
-    });
-
-    els.field.addEventListener("focus", function () {
-      tagInputShowSuggestions(els);
-    });
-
-    els.field.addEventListener("blur", function () {
-      tagInputHideSuggestions(els);
-    });
-
-    els.field.addEventListener("keydown", function (event) {
-      if (event.key === "Enter" || event.key === ",") {
-        event.preventDefault();
-        tagInputAddChip(els, els.field.value);
-        els.field.value = "";
-        tagInputHideSuggestions(els);
-        return;
-      }
-      if (event.key === "Backspace" && !els.field.value) {
-        tagInputRemoveLastChip(els);
-        return;
-      }
-      if (event.key === "Escape") {
-        tagInputHideSuggestions(els);
-      }
-    });
-
-    els.chips.addEventListener("click", function (event) {
-      var removeButton = event.target.closest("[data-tag-remove]");
-      if (!removeButton) {
-        return;
-      }
-      removeButton.closest("[data-tag]").remove();
-      tagInputSyncHidden(els);
-    });
-  }
-
-  function initTagInputs(root) {
-    (root || document).querySelectorAll("[data-tag-input]").forEach(function (container) {
-      initTagInput(container);
-    });
-  }
-
-  // Assignee picker: a single-select combobox over the people and agents who
-  // can be assigned in the workspace (rendered as JSON next to the field).
-  function initAssigneePicker(container) {
-    if (container.dataset.assigneePickerInitialized) {
-      return;
-    }
-    container.dataset.assigneePickerInitialized = "true";
-
-    var fieldId = container.dataset.fieldId;
-    var hidden = document.getElementById(fieldId);
-    var search = container.querySelector("[data-assignee-search]");
-    var chipSlot = container.querySelector("[data-assignee-chip]");
-    var list = container.querySelector("[data-assignee-options]");
-    if (!hidden || !search || !chipSlot || !list) {
-      return;
-    }
-
-    var options = JSON.parse(container.dataset.options);
-    var matches = [];
-    var activeIndex = -1;
-
-    function label(option) {
-      return option.name + (option.me ? " (you)" : "");
-    }
-
-    function selected() {
-      var id = parseInt(hidden.value, 10);
-      return options.find(function (option) { return option.id === id; }) || null;
-    }
-
-    function renderChip() {
-      chipSlot.innerHTML = "";
-      var option = selected();
-      if (!option) {
-        if (hidden.value) {
-          // Someone who can no longer be assigned here. Keep the value until
-          // it is changed, but say so rather than showing nothing.
-          var stale = document.createElement("span");
-          stale.className = "field-help";
-          stale.textContent = "Someone who has left this workspace";
-          chipSlot.appendChild(stale);
-        }
-        search.placeholder = "Search people and agents…";
-        return;
-      }
-      var chip = document.createElement("span");
-      chip.className = "tag-chip";
-
-      var text = document.createElement("span");
-      text.className = "tag-chip-label";
-      text.textContent = label(option);
-      chip.appendChild(text);
-
-      if (option.agent) {
-        var badge = document.createElement("span");
-        badge.className = "assignee-agent-badge";
-        badge.textContent = "agent";
-        chip.appendChild(badge);
-      }
-
-      var remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "tag-chip-remove";
-      remove.setAttribute("aria-label", "Unassign " + option.name);
-      remove.textContent = "×";
-      remove.addEventListener("click", function () {
-        choose(null);
-        search.focus();
-      });
-      chip.appendChild(remove);
-      chipSlot.appendChild(chip);
-      search.placeholder = "Change…";
-    }
-
-    function close() {
-      list.hidden = true;
-      list.innerHTML = "";
-      search.setAttribute("aria-expanded", "false");
-      search.removeAttribute("aria-activedescendant");
-      activeIndex = -1;
-    }
-
-    function choose(option) {
-      hidden.value = option ? String(option.id) : "";
-      search.value = "";
-      close();
-      renderChip();
-    }
-
-    function highlight(index) {
-      var items = list.querySelectorAll("[role=option]");
-      if (!items.length) {
-        return;
-      }
-      activeIndex = (index + items.length) % items.length;
-      items.forEach(function (item, i) {
-        var on = i === activeIndex;
-        item.classList.toggle("is-active", on);
-        item.setAttribute("aria-selected", on ? "true" : "false");
-        if (on) {
-          search.setAttribute("aria-activedescendant", item.id);
-          item.scrollIntoView({ block: "nearest" });
-        }
-      });
-    }
-
-    function open() {
-      var query = search.value.trim().toLowerCase();
-      var current = selected();
-      matches = options.filter(function (option) {
-        if (current && option.id === current.id) {
-          return false;
-        }
-        return !query || option.name.toLowerCase().indexOf(query) !== -1;
-      });
-
-      list.innerHTML = "";
-      activeIndex = -1;
-      if (!matches.length) {
-        var empty = document.createElement("li");
-        empty.className = "tag-input-suggestion assignee-picker-empty";
-        empty.textContent = query ? "No one matches “" + search.value.trim() + "”" : "No one else can be assigned here";
-        list.appendChild(empty);
-      }
-      matches.forEach(function (option, i) {
-        var item = document.createElement("li");
-        item.id = fieldId + "-option-" + option.id;
-        item.className = "tag-input-suggestion assignee-picker-option";
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", "false");
-
-        var name = document.createElement("span");
-        name.textContent = label(option);
-        item.appendChild(name);
-        if (option.agent) {
-          var badge = document.createElement("span");
-          badge.className = "assignee-agent-badge";
-          badge.textContent = "agent";
-          item.appendChild(badge);
-        }
-
-        // mousedown so the field doesn't blur (and close the list) first.
-        item.addEventListener("mousedown", function (event) {
-          event.preventDefault();
-          choose(option);
-        });
-        item.addEventListener("mousemove", function () {
-          if (activeIndex !== i) {
-            highlight(i);
-          }
-        });
-        list.appendChild(item);
-      });
-      list.hidden = false;
-      search.setAttribute("aria-expanded", "true");
-      if (query && matches.length) {
-        highlight(0);
-      }
-    }
-
-    search.addEventListener("focus", open);
-    search.addEventListener("input", open);
-    search.addEventListener("blur", close);
-    search.addEventListener("keydown", function (event) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        if (list.hidden) {
-          open();
-        }
-        highlight(activeIndex + (event.key === "ArrowDown" ? 1 : -1));
-        return;
-      }
-      if (event.key === "Enter") {
-        // Never submit the form from the search box.
-        event.preventDefault();
-        if (activeIndex >= 0 && matches[activeIndex]) {
-          choose(matches[activeIndex]);
-        }
-        return;
-      }
-      if (event.key === "Escape" && !list.hidden) {
-        event.stopPropagation();
-        close();
-        return;
-      }
-      if (event.key === "Backspace" && !search.value && hidden.value) {
-        choose(null);
-        open();
-      }
-    });
-
-    renderChip();
-  }
-
-  function initAssigneePickers(root) {
-    (root || document).querySelectorAll("[data-assignee-picker]").forEach(initAssigneePicker);
-  }
-
-  function flushTagInputFields(event) {
-    document.querySelectorAll("[data-tag-input]").forEach(function (container) {
-      var els = getTagInputElements(container);
-      if (!els.hiddenInput || !els.field) {
-        return;
-      }
-      // Whatever's still typed but not yet committed to a chip counts too --
-      // the old plain comma-separated input never lost a trailing, un-punctuated
-      // tag either, so Enter/comma shouldn't be required just to not lose it.
-      if (els.field.value.trim()) {
-        tagInputAddChip(els, els.field.value);
-        els.field.value = "";
-      }
-
-      var requestElement = event && (event.detail.elt || event.target);
-      if (!requestElement || !requestElement.closest) {
-        return;
-      }
-      var form = requestElement.matches("form") ? requestElement : requestElement.closest("form");
-      if (form && form.contains(els.hiddenInput)) {
-        event.detail.parameters[els.hiddenInput.name] = els.hiddenInput.value;
-      }
-    });
-  }
-
   function syncEditorValue(event, editor, textareaId, fieldName) {
     if (!editor) {
       return;
@@ -850,7 +462,6 @@
   function initPage() {
     openTaskFromUrl();
     initProjectGroups();
-    initAssigneePickers(document);
 
     var confirmElements = getConfirmModalElements();
     if (confirmElements.cancelButton) {
@@ -1031,8 +642,24 @@
       if (isConfirmModalOpen()) {
         return;
       }
-      closeTaskPanel();
+      // The first one closes only the list of suggestions, which its island does.
+      if (!document.querySelector(".tag-input-field:focus ~ .tag-input-suggestions:not([hidden])")) {
+        closeTaskPanel();
+      }
       setSidebarOpen(false);
+    }
+  }, true);
+
+  // blood-web starts the islands that a page comes with. These start the ones that htmx brings, and stop the ones it took away.
+  document.addEventListener("htmx:load", function (event) {
+    window.__bwIslands = (window.__bwIslands || []).filter(function (island) {
+      if (!island.root.isConnected) {
+        island.unmount();
+      }
+      return island.root.isConnected;
+    });
+    if (window.__bwBoot) {
+      event.detail.elt.querySelectorAll("[data-bw-island]").forEach(function (root) { window.__bwBoot(root); });
     }
   });
 
@@ -1205,7 +832,6 @@
 
     syncEditorValue(event, notesEditor, "task-notes-editor", "notes");
     syncEditorValue(event, commentEditor, "task-comment-editor", "body");
-    flushTagInputFields(event);
   });
 
   // Clear filters and saved-view loads change the search; keep the form's copy in step.
@@ -1217,25 +843,12 @@
   });
 
   document.addEventListener("htmx:afterSettle", function (event) {
-    initTagInputs(event.target);
-    initAssigneePickers(event.target);
-
     if (event.target.id === "task-panel-content") {
       var panel = document.getElementById("task-panel");
       if (panel && panel.classList.contains("open")) {
         initTaskEditors();
       }
     }
-  });
-
-  document.addEventListener("click", function (event) {
-    if (event.target.closest(".tag-input")) {
-      return;
-    }
-    document.querySelectorAll(".tag-input-suggestions:not([hidden])").forEach(function (list) {
-      list.hidden = true;
-      list.innerHTML = "";
-    });
   });
 
   document.addEventListener("htmx:afterRequest", function (event) {

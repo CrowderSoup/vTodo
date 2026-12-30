@@ -1,0 +1,197 @@
+/// The tags of a task, as chips. Enter or a comma makes a chip of what is typed, and the tags that the workspace already
+/// has are suggested. A hidden input carries them all to the server.
+namespace islands.tags
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    /// The hidden input's id. The text field's is this with "-field" after it.
+    pub id: str = ""
+    pub tags: Vec<str> = []
+    /// The workspace's tags.
+    pub known: Vec<str> = []
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct State {
+    pub id: str
+    pub tags: Vec<str>
+    pub known: Vec<str>
+    pub typed: str = ""
+    /// Whether the text field has the focus, and so Enter is for it.
+    pub focused: bool = false
+    pub suggesting: bool = false
+    /// A suggestion was clicked, and the focus is on its way back to the text field.
+    pub picked: bool = false
+}
+
+pub enum Msg {
+    Focus
+    Leave
+    Type(str)
+    Enter
+    Pick(str)
+    Remove(str)
+    Key(str)
+}
+
+/// Suggestions at a time.
+const SHOWN: u64 = 8
+
+pub fn app() -> web.App<State, Msg, Props> { web.App.from("tags", init, draw, on).listen(listen) }
+
+fn init(move p: Props) -> State {
+    let s = State { id: p.id.clone(), tags: [], known: p.known.clone() }
+    for tag in p.tags { s.add(tag) }
+    s
+}
+
+fn State.add(mut s: State, text: str) {
+    let tag = text.trim()
+    if tag.len() > 0 && !has(s.tags, tag) { s.tags.push(tag.clone()) }
+}
+
+/// What the form sends: the chips, and what is typed but isn't one yet.
+pub fn State.value(s: State) -> str {
+    let all = s.clone()
+    all.add(s.typed)
+    std.text.join(all.tags, ", ")
+}
+
+pub fn State.suggestions(s: State) -> Vec<str> {
+    let found: Vec<str> = []
+    if !s.suggesting { return found }
+    let typed = std.text.lower(s.typed.trim())
+    for tag in s.known {
+        if found.len() < SHOWN && !has(s.tags, tag) && std.text.lower(tag).contains(typed) { found.push(tag.clone()) }
+    }
+    found
+}
+
+fn has(tags: Vec<str>, tag: str) -> bool {
+    for one in tags { if std.text.lower(one) == std.text.lower(tag) { return true } }
+    false
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Focus => { s.focused = true; s.suggesting = !s.picked; s.picked = false },
+        .Leave => { s.focused = false },
+        .Type(text) => {
+            s.focused = true
+            s.suggesting = true
+            // What comes before a comma is done. It is looked for here since a phone's keyboard doesn't tell which key it was.
+            let parts = text.split(",")
+            s.typed = parts.pop() ?? ""
+            if parts.len() > 0 {
+                for part in parts { s.add(part) }
+                s.typed = s.typed.trim_start().clone()
+            }
+        },
+        .Enter => if s.focused {
+            let typed = std.mem.replace(mut s.typed, "")
+            s.add(typed)
+            s.suggesting = false
+        },
+        .Pick(tag) => {
+            s.add(tag)
+            s.typed = ""
+            s.suggesting = false
+            s.picked = true
+            cmds.focus(web.Id.root().child("field"))
+        },
+        .Remove(tag) => { s.tags.retain({ one => one != tag }) },
+        .Key(key) => {
+            if key == "Escape" { s.suggesting = false }
+            if key == "Backspace" && s.typed.len() == 0 { let _ = s.tags.pop() ?? "" }
+        },
+    }
+}
+
+/// Enter would send the form. This is declared without the focus too, when it does nothing: blood-web loads what shortcuts
+/// need before the island starts only if there is one from the beginning. Otherwise a quick Enter would come too early.
+fn listen(s: State, mut subs: web.Subs<Msg>) { subs.shortcut("Enter", .Enter, ignore_inputs: !s.focused, prevent: s.focused) }
+
+fn draw(s: State, mut v: web.View<Msg>) {
+    v.div(class: "tag-input") { v =>
+        v.div(class: "tag-input-chips") { v =>
+            for tag in s.tags {
+                let remove = "Remove tag $tag"
+                v.span(key: tag, class: "tag-chip") { v =>
+                    v.span(class: "tag-chip-label") { v => v.text(tag) }
+                    v.button("remove", "×", .Remove(tag.clone()), class: "tag-chip-remove", label: remove)
+                }
+            }
+        }
+        v.el("input", key: "field", class: "tag-input-field") { v =>
+            v.attr("id", "${s.id}-field")
+            v.attr("type", "text")
+            v.attr("placeholder", "Add a tag…")
+            v.attr("autocomplete", "off")
+            v.value(s.typed)
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Type(e.value.clone())) } }
+            v.on(web.KEY_DOWN) { e => if e.composing { .None } else { .Some(.Key(e.key.clone())) } }
+            v.on(web.FOCUS_IN) { _ => .Some(.Focus) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Leave) }
+        }
+        let found = s.suggestions()
+        v.ul(class: "tag-input-suggestions") { v =>
+            if found.len() == 0 { v.attr("hidden", "") }
+            for tag in found {
+                v.li(key: tag) { v =>
+                    v.el("button", key: "pick", class: "tag-input-suggestion") { v =>
+                        v.attr("type", "button")
+                        // Not a stop for the Tab key, but still where a click puts the focus, also in Safari: the list
+                        // shows while the focus is anywhere in the field (static/app.css).
+                        v.attr("tabindex", "-1")
+                        v.on_click(.Pick(tag.clone()))
+                        v.text(tag)
+                    }
+                }
+            }
+        }
+    }
+    v.el("input") { v => v.attr("id", s.id); v.attr("type", "hidden"); v.attr("name", "tags"); v.attr("value", s.value()) }
+}
+
+test "Enter and commas make chips, and what is typed counts too" {
+    let t = web.TestApp.new(app(), Props { id: "x", tags: ["home"], known: ["Work", "Garden", "home"] })?
+    assert t.state().value() == "home"
+    t.shortcut("Enter", ignore_inputs: false)
+    t.send(.Focus)
+    t.send(.Type("err"))
+    assert t.state().value() == "home, err"
+    t.shortcut("Enter", ignore_inputs: false)
+    assert t.state().tags == ["home", "err"] && t.state().typed == ""
+    t.send(.Type("a, HOME,,b, c"))
+    assert t.state().tags == ["home", "err", "a", "b"] && t.state().typed == "c"
+    assert t.state().value() == "home, err, a, b, c"
+    assert t.render_html().contains("value=\"home, err, a, b, c\"")
+}
+
+test "it suggests the workspace's tags that aren't chosen yet" {
+    let t = web.TestApp.new(app(), Props { id: "x", tags: ["home"], known: ["Work", "Garden", "home", "Éclair"] })?
+    assert t.state().suggestions().len() == 0
+    t.send(.Focus)
+    assert t.state().suggestions() == ["Work", "Garden", "Éclair"]
+    t.send(.Type(" é"))
+    assert t.state().suggestions() == ["Éclair"]
+    t.send(.Pick("Éclair"))
+    assert t.state().tags == ["home", "Éclair"] && t.state().typed == ""
+    t.send(.Focus)
+    assert t.state().suggestions().len() == 0
+    t.send(.Type(""))
+    assert t.state().suggestions() == ["Work", "Garden"]
+    t.send(.Key("Escape"))
+    assert t.state().suggestions().len() == 0
+}
+
+test "Backspace in an empty field and × take a tag away" {
+    let t = web.TestApp.new(app(), Props { id: "x", tags: ["a", "b", "c"], known: [] })?
+    t.send(.Type("d"))
+    t.send(.Key("Backspace"))
+    assert t.state().tags.len() == 3
+    t.send(.Type(""))
+    t.send(.Key("Backspace"))
+    t.send(.Remove("a"))
+    assert t.state().value() == "b"
+}
