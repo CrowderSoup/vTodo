@@ -10,7 +10,7 @@ import { Miniflare } from "miniflare";
 import { manifest } from "./local.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const py = fs.existsSync(path.resolve(root, "..", ".venv", "bin", "python")) ? path.resolve(root, "..", ".venv", "bin", "python") : "python3";
+const py = "python3";
 let checks = 0;
 const ok = (cond, msg, more = "") => {
   checks++;

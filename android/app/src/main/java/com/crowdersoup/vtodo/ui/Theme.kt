@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.sp
 import com.crowdersoup.vtodo.R
 import com.crowdersoup.vtodo.brand.Brand
 
-// The website's palette and type (static/app.css, which takes them from
+// The website's palette and type (worker/static/app.css, which takes them from
 // vJournal): paper, slate and teal, with marigold as vTodo's own note.
 
 /** The colours Material's scheme has no slot for. */

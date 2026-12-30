@@ -4,4 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p /tmp/opencode
 npm test
-node dev/check_t23.mjs
+python3 ../scripts/vsuite_theme.py --check
+for check in domain t03 t23 gate closed routes fixes attach_race bulk_done dump limits outbox_down; do
+  echo "== $check"; node "dev/check_$check.mjs"
+done

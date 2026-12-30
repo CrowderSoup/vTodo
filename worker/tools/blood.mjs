@@ -1,4 +1,4 @@
-// Runs the pinned Blood 0.0.19 toolchain (same version as vSuite-blood/common) for native tests.
+// Runs the pinned Blood 0.0.19 toolchain for native tests.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import os from "node:os";

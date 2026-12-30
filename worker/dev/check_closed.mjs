@@ -1,44 +1,12 @@
-// Closed-until-open state over every route from port/PAGES.md and every test/helper
-// route registered in app/*.blood. A new route must be added to the route table or
-// the source annotations and is then exercised here automatically.
+// Closed-until-open state over every address in dev/routes.txt and every test/helper route
+// registered in app/*.blood. Add a new address to routes.txt.
 import fs from "node:fs";
 import path from "node:path";
 import { start } from "./local.mjs";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const pagesMd = fs.readFileSync(path.resolve(root, "..", "port", "PAGES.md"), "utf8");
-
-function concrete(pattern) {
-  let p = pattern.replace(/`/g, "").trim();
-  p = p.replace(/<int:[^>]+>/g, "1");
-  p = p.replace(/<str:[^>]+>/g, "x");
-  p = p.replace(/<slug:[^>]+>/g, "x");
-  p = p.replace(/<path(?::[^>]+)?>/g, "x");
-  p = p.replace(/<path>/g, "x");
-  p = p.replace(/\/accounts\/\^confirm-email\/\(\?P<key>\[-:\\w\]\+\)\/\$\//, "/accounts/confirm-email/abc/");
-  p = p.replace(/\/accounts\/\^password\/reset\/key\/\(\?P<uidb36>\[0-9A-Za-z\]\+\)-\(\?P<key>\.\+\)\/\$\//, "/accounts/password/reset/key/a-b/");
-  p = p.replace(/\/o\/\^\\\.well-known\/openid-configuration\/\?\$\//, "/o/.well-known/openid-configuration/");
-  p = p.replace(/\(\?P<other_pk>\\d\+\)/g, "1");
-  p = p.replace(/\(\?P<[^>]+>\[\^\/\.\]\+\)/g, "x");
-  p = p.replace(/\(\?P<[^>]+>\[\^\/\]\+\)/g, "x");
-  p = p.replace(/\(\\d\+\)/g, "1");
-  return p;
-}
-
 const routes = new Map();
-for (const line of pagesMd.split("\n")) {
-  if (!line.startsWith("|")) continue;
-  for (const part of line.split("|")) {
-    const cell = part.trim();
-    if (!cell.startsWith("`/") || !cell.endsWith("`")) continue;
-    for (const raw of cell.split("`, `")) {
-      const pat = raw.replace(/^`|`$/g, "").replace(/^\//, "");
-      if (!pat || pat.startsWith("static/")) continue;
-      const p = "/" + concrete(pat);
-      routes.set(p, "GET");
-    }
-  }
-}
+for (const p of fs.readFileSync(path.join(root, "dev", "routes.txt"), "utf8").split("\n").filter(Boolean)) routes.set(p, "GET");
 // Test/helper routes from route annotations (probe routes and catch-alls are omitted).
 for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");

@@ -44,7 +44,7 @@ import com.crowdersoup.vtodo.today.WorkspaceRecord
 import com.crowdersoup.vtodo.today.isIn
 import com.crowdersoup.vtodo.today.projectById
 
-// The website's project palette (static/app.css, --proj-*), light then dark.
+// The website's project palette (worker/static/app.css, --proj-*), light then dark.
 private val ProjectColors = mapOf(
     "marigold" to (0xFFD69E2E to 0xFFF2B544),
     "teal" to (0xFF0F766E to 0xFF38B2AC),

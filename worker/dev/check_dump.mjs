@@ -117,7 +117,7 @@ try {
   const ses = r.json.rows.find((row) => row[0] === "extreme-text");
   ok(Array.isArray(ses) && ses[1] === weird && ses[2] === "2030-01-01T00:00:00Z", "dump preserves extreme TEXT exactly");
 
-  // Verify hashes use the same canonical bytes as export.py for these extremes.
+  // Verify hashes use the documented canonical bytes for these extremes.
   r = await ctx.call("POST", "_load/verify", { table: "waitlist_waitlistentry", pk: "id", after: "", max_bytes: 4 * 1024 * 1024 }, LOADER);
   ok(r.status === 200 && r.json?.ok === true, "verify extreme table ok", r.text.slice(0, 200));
   const hashes = new Map(r.json.pks.map((pk, i) => [String(pk), String(r.json.hashes[i])]));

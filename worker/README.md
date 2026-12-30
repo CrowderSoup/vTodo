@@ -1,33 +1,44 @@
-# vTodo on Blood (worker)
+# The vTodo Worker
 
-T00, T01 and T02 are built here (plus the T08/T09 domain core), with the toolchain pinned by
-`vSuite-blood/common`: artery-workers **0.3.0**, Blood **0.0.19**, cf `^1.3.0`, Miniflare
-`5.20261217.1`, wrangler `4.177.0`.
+Website, REST API (`/api/v1/`), OAuth (`/o/`) and MCP server (`/mcp`), written in Blood with
+artery-workers. One SQLite Durable Object (`Data`) holds every table. Attachments are in vUpload,
+reached through a service binding.
 
-```bash
-npm ci                # applies patches/artery-crypto.patch and patches/artery-intl.patch
-npm run prove         # the proof: builds, T01 load/verify, T02 Python comparison, T08/T09 domain
-npm test              # 6 native Blood unit tests (primitives and vectors)
-npm run build         # regenerate schema Blood file and build worker
-```
+## Layout
 
-Latest result: `npm run prove` => **445 structural checks, 15,909 Python-generated T02 cases
-compared, 0 differences**; `npm test` => **6 passed**. Proof starts at most one Miniflare at a
-time and disposes it in `finally`.
+- `app/` — the app. The number in a file name is its area: `t01` the object, its gate and the
+  loader routes, `t02` time zones, signing and JSON, `t03` routing and static files, `t04`/`t05`
+  accounts and sign-in, `t06`/`t07` OAuth and device sign-in, `t08`-`t13` workspaces, fields, tasks,
+  dependencies and iCalendar, `t14`-`t16` attachments, REST API and comments, `t17` MCP,
+  `t19`-`t22` web pages, `t23` scheduled jobs, Google Calendar and the nightly export
+- `worker.js` — the entry point around the Blood module: gzip, headers, the object's class
+- `migrations/` — the database, as numbered SQL files. Each runs once, when the object starts
+- `static/` — images, scripts and styles, served under hashed names
+- `vendor/vsuite/` — Blood shared by the vSuite apps. Don't edit the copy
+- `tools/` — generators the build runs, plus `gen_slug.py` and `gen_zones.py`, run by hand
+- `patches/` — changes to artery-workers, applied by `npm ci`
+- `move/` — restoring from a backup, see [move/README.md](move/README.md)
+- `dev/` — the checks
 
-- `app/t01_*` — the one SQLite Durable Object (`vtodo.Data`), 45-table schema, 84 explicit
-  indexes, no triggers/D1; protected repeatable load/verify, receipts (expire after 10 minutes), big-ID-safe SQL path.
-- `app/t02_*` — Worker-Intl time zones, pure-Blood AES-128-CBC/Fernet, PBKDF2/Django hashes,
-  Django TimestampSigner/JSONSerializer, strict JSON. `move/README.md` states the Intl-vs-table
-  decision and differences found.
-- `app/t08_domain.blood`, `app/t09_fields.blood` — domain core: personal/shared workspaces,
-  memberships/last-owner guards, projects/statuses/boards, workspace/user handoff, vUpload
-  pending-deletion outbox, custom field CRUD/options-preserving merges/presets, typed field values,
-  ask-reason comments/history, clearing on delete/option removal. Test hooks live under
-  `/_test/domain` (loader token + `LOADER_TESTING=1` only).
-- `move/` — Django export (`export.py`), laptop load/verify CLI (`load.py`), synthetic fixture,
-  Python T02 reference generator.
-- `dev/prove.mjs` — proof implementation; `dev/local.mjs` — Miniflare harness.
+`app/*_gen.blood`, `app/t03_web_assets.blood` and `gate_exempt.mjs` are generated: commit them, but
+don't edit them.
 
-Not done yet: T03–T07 (HTTP shell/host routing/CSP, accounts/Antigen, OAuth), T10 onward (tasks
-core/API/MCP/web), full T08/T09 leftovers (fold/carry edge cases, task movement, UI/API hooks).
+Some names and formats come from the Django app this replaced and have to stay, because existing
+data uses them: tables such as `django_session`, password hashes, signed links and slugs.
+
+## Checks
+
+`npm run check` runs what CI runs: the unit tests, then the checks in `ci/test.sh` against the built
+Worker in Miniflare. Build first. Not in CI:
+
+- `dev/check_export.mjs`, `dev/check_export_now.mjs`, `dev/check_restore.py` — the nightly export and
+  restoring it. They need `vSuite-blood` next to this repository
+- `dev/check_perf.mjs`, `dev/check_t5.mjs`, `dev/check_t5_web.mjs` — timings with 20,000 tasks
+
+## Settings and deploys
+
+`ci/deploy.sh` runs on every merge to `main` that touches `worker/`. Settings that aren't secret are in
+`production.json`; the Forgejo secret `PRODUCTION_EXTRA` adds the private ones (`ADMIN_EMAILS`,
+`HEARTBEAT_URL`). The app's own secrets are kept on Cloudflare: `SECRET_KEY`, `ANTIGEN_CLIENT_SECRET`,
+`GOOGLE_CLIENT_SECRET`, `INTEGRATIONS_ENCRYPTION_KEY`, `VUPLOAD_APP_KEY`, `RESEND_KEY`, `CRON_KEY` and
+`LOADER_TOKEN`. `cloudflare.config.ts` lists them all.

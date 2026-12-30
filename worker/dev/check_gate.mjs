@@ -45,6 +45,7 @@ const allowedExempt = (name) =>
   name === "t23_export_ask" ||
   name === "t23_export_now_state" ||
   name.startsWith("t01_move_") ||
+  name.startsWith("t01_back_baseline_") ||
   ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
 for (const op of serviceOps) {
   const inExempt = GATE_EXEMPT.has(op.name), inInternal = GATE_INTERNAL.has(op.name), inGated = GATE_GATED.has(op.name);

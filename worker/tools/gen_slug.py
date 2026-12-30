@@ -1,9 +1,16 @@
 """Writes app/t13_slug_gen.blood: the ASCII each character turns into in Django's slugify
-(NFKD, then everything that isn't ASCII dropped), and tests whose answers come from Django
-itself. Run from worker/ with ../.venv/bin/python tools/gen_slug.py."""
+(NFKD, then everything that isn't ASCII dropped), and tests of the whole slug. Run from
+worker/ with python3 tools/gen_slug.py."""
+import re
 import unicodedata
 
-from django.utils.text import slugify
+
+def slugify(text):
+    """The rules of Django's slugify, which made the slugs that exist already."""
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    text = re.sub(r"[^\w\s-]", "", text.lower())
+    return re.sub(r"[-\s]+", "-", text).strip("-_")
+
 
 # Latin-1, Latin Extended A/B and Additional (Vietnamese), general punctuation and spaces,
 # ligatures and full-width forms. Other scripts have no ASCII form and are dropped.

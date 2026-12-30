@@ -1,6 +1,6 @@
-// Copies the Django static assets (worker/static is the exact mirror of static/) into
-// build/static.mjs with Django ManifestStaticFilesStorage hashed names and rewritten CSS,
-// and writes app/t03_web_assets.blood so pages use the same /static/<hashed> URLs as Django.
+// Packs static/ into build/static.mjs under hashed names, with the url()s in CSS rewritten to
+// them, and writes app/t03_web_assets.blood so pages use those /static/<hashed> addresses. The
+// names are made as Django's ManifestStaticFilesStorage makes them.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
