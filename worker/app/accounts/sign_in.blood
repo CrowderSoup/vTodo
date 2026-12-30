@@ -35,24 +35,29 @@ fn fetch_json(url: str) -> Option<std.json.Value> needs { cf.Fetch } {
     parse_json(res.text_body())
 }
 
+/// The page with the button to Antigen, at `url`, or with the problem that keeps it from working.
+fn sign_in_page(status: u16, url: str, problem: str = "") -> cf.Response fails { cf.BindingError } {
+    cf.Response.html(status, draw("auth/sign_in.html", [("title", .Text("Sign in")), ("url", .Text(url.clone())), ("problem", .Text(problem.clone()))])?)
+}
+
 fn start_sign_in(req: cf.Request, origin: str, next_raw: str, redirect_only: bool) -> cf.Response needs { cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
     let issuer = antigen_issuer()
     let client = sign_in_setting("ANTIGEN_CLIENT_ID", "")
-    if !secret_configured() { return plain_page(503, "Sign in", "Sign in with Antigen", "Sign-in is not configured on this server.")? }
+    if !secret_configured() { return sign_in_page(503, "", "Sign-in is not configured on this server.")? }
     if issuer.len() == 0 || client.len() == 0 {
-        if redirect_only { return plain_page(503, "Sign in", "Sign in", "Antigen sign-in is not configured on this server.")? }
-        return plain_page(200, "Sign in", "Sign in with Antigen", "Antigen sign-in is not configured on this server.")?
+        if redirect_only { return sign_in_page(503, "", "Antigen sign-in is not configured on this server.")? }
+        return sign_in_page(200, "", "Antigen sign-in is not configured on this server.")?
     }
     let now = now_i64(req.clone())
     let server = try { vsuite.discover(issuer.clone())? } catch {
-        vsuite.Refused { .. } => return plain_page(503, "Sign in", "Sign in with Antigen", "The sign-in server could not be reached. Try again.")?,
-        cf.BindingError { .. } => return plain_page(503, "Sign in", "Sign in with Antigen", "The sign-in server could not be reached. Try again.")?,
+        vsuite.Refused { .. } => return sign_in_page(503, "", "The sign-in server could not be reached. Try again.")?,
+        cf.BindingError { .. } => return sign_in_page(503, "", "The sign-in server could not be reached. Try again.")?,
     }
     let back = vsuite.safe_next(next_raw.clone(), "/home/")
     let trip = vsuite.new_trip(back.clone(), now)?
     let redirect_uri = "${origin}/login/callback"
     let url = vsuite.authorize_url(server, client.clone(), redirect_uri, trip.clone())?
-    let .Some(key) = sign_in_key() else { return plain_page(503, "Sign in", "Sign in with Antigen", "Sign-in is not configured on this server.")? }
+    let .Some(key) = sign_in_key() else { return sign_in_page(503, "", "Sign-in is not configured on this server.")? }
     let sealed = vsuite.seal_trip(key, "vtodo-login", trip)?
     let trip_cookie = vsuite.cookie(trip_cookie_name(origin.clone()), sealed, "/", 600, vsuite.is_secure(origin.clone()))
     let csrf = vsuite.new_csrf_token()?
@@ -63,7 +68,7 @@ fn start_sign_in(req: cf.Request, origin: str, next_raw: str, redirect_only: boo
         res.headers.add("set-cookie", csrf_cookie)
         return res
     }
-    let res = cf.Response.html(200, draw("accounts/sign_in.html", [("title", .Text("Sign in")), ("url", .Text(url))])?)
+    let res = sign_in_page(200, url)?
     res.headers.add("set-cookie", trip_cookie)
     res.headers.add("set-cookie", csrf_cookie)
     res
@@ -79,7 +84,7 @@ fn sign_in_refusal(reason: str) -> str {
 }
 
 fn sign_in_failed(status: u16, why: str) -> cf.Response fails { cf.BindingError } {
-    plain_page(status, "Sign in failed", "Sign in failed", why)?
+    message_page(status, "Sign in", "Sign-in failed", why, "/login/", "Back to sign in")?
 }
 
 fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
@@ -87,7 +92,7 @@ fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, c
     let client = sign_in_setting("ANTIGEN_CLIENT_ID", "")
     let secret = sign_in_setting("ANTIGEN_CLIENT_SECRET", "")
     if !secret_configured() { return sign_in_failed(503, "Sign-in is not configured on this server.")? }
-    if issuer.len() == 0 || client.len() == 0 { return plain_page(503, "Sign in", "Sign in failed", "Antigen sign-in is not configured on this server.")? }
+    if issuer.len() == 0 || client.len() == 0 { return sign_in_failed(503, "Antigen sign-in is not configured on this server.")? }
     let err = req.query("error") ?? ""
     if err.len() > 0 {
         let res = vsuite.go("/login/?error=cancelled")
@@ -219,7 +224,7 @@ fn android_sign_in(req: cf.Request, origin: str, method: str) -> cf.Response nee
 pub fn sign_in_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     if path == "/login/" || path == "/login/start/" {
         if method != "GET" && method != "HEAD" {
-            let r = plain_page(405, "Method not allowed", "Method not allowed")?
+            let r = message_page(405, "Method not allowed", "Method not allowed")?
             r.headers.set("allow", "GET")
             return .Some(r)
         }
@@ -238,7 +243,7 @@ pub fn sign_in_route(req: cf.Request, origin: str, path: str, method: str) -> Op
     }
     if path == "/login/callback" || path == "/login/callback/" {
         if method != "GET" && method != "HEAD" {
-            let r = plain_page(405, "Method not allowed", "Method not allowed")?
+            let r = message_page(405, "Method not allowed", "Method not allowed")?
             r.headers.set("allow", "GET")
             return .Some(r)
         }
@@ -246,7 +251,7 @@ pub fn sign_in_route(req: cf.Request, origin: str, path: str, method: str) -> Op
     }
     if path == "/login/logout/" {
         if method != "POST" {
-            let r = plain_page(405, "Method not allowed", "Method not allowed")?
+            let r = message_page(405, "Method not allowed", "Method not allowed")?
             r.headers.set("allow", "POST")
             return .Some(r)
         }

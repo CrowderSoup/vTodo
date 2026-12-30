@@ -17,15 +17,15 @@ fn query_field(req: cf.Request, name: str) -> str { req.query(name) ?? "" }
 
 fn json_or_null(v: str) -> std.json.Value { parse_json(v) ?? std.json.Value.Null }
 
-fn oauth_session_user(req: cf.Request, origin: str) -> i64 needs { Data } fails { cf.BindingError } {
-    let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
-    if session.len() == 0 { return 0 }
-    let args = json_obj([("token", json_str(session)), ("now", json_str(request_time(req.clone())))])
-    let who = Data.call("session_user", args)?
-    let v = json_or_null(who)
-    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return 0 }
-    i64_arg(v, "id", 0)
+/// Who is signed in, or null.
+fn oauth_session_person(req: cf.Request, origin: str) -> std.json.Value needs { Data } fails { cf.BindingError } {
+    let session = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
+    if session.len() == 0 { return .Null }
+    let person = json_or_null(Data.call("session_user", json_obj([("token", json_str(session)), ("now", json_str(request_time(req)))]))?)
+    if value_bool(json_at(person, "ok")) ?? false { person } else { .Null }
 }
+
+fn oauth_session_user(req: cf.Request, origin: str) -> i64 needs { Data } fails { cf.BindingError } { i64_arg(oauth_session_person(req, origin)?, "id", 0) }
 
 fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response {
     let q = match q_override {
@@ -264,10 +264,12 @@ fn oauth_result(out: str, no_store: bool) -> cf.Response {
 }
 
 /// A page with a form, and the cookie its token goes with.
-fn form_page(req: cf.Request, origin: str, status: u16, template: str, title: str, move data: Vec<(str, Shown)>) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
+fn form_page(req: cf.Request, origin: str, status: u16, template: str, title: str, person: std.json.Value, answer: std.json.Value) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
     let known = req.cookie(vsuite.csrf_cookie_name(origin)) ?? ""
     let csrf = if known.len() >= 32 { known } else { vsuite.new_csrf_token()? }
+    let data = shown_pairs(answer)
     data.push(("title", .Text(title.clone())))
+    data.push(("user", shown_json(person)))
     data.push(("csrf_token", .Text(csrf.clone())))
     let res = cf.Response.html(status, draw(template, move data)?)
     if known.len() < 32 { res.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf)) }
@@ -396,7 +398,8 @@ fn query_auth_args(req: cf.Request, uid: i64, auto_approve: bool) -> str {
 
 fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Response> needs { Data, cf.Crypto } fails { cf.BindingError } {
     if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
-    let uid = oauth_session_user(req.clone(), origin.clone())?
+    let person = oauth_session_person(req, origin)?
+    let uid = i64_arg(person, "id", 0)
     if method == "GET" || method == "HEAD" {
         let prompt_create = prompt_has(req.clone(), "create")
         let auto_approve = (req.query("approval_prompt") ?? "") == "auto"
@@ -421,7 +424,7 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
                     let st = str_arg(v, "state", "")
                     return .Some(auth_error_response(red, err, desc, st, ""))
                 }
-                return .Some(plain_page(400, "Authorize", desc)?)
+                return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
             }
             if prompt_has(req.clone(), "login") {
                 let qs = cf.Request.query_string(req.clone())
@@ -441,7 +444,7 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
                 let st = str_arg(v, "state", "")
                 return .Some(auth_error_response(red, err, desc, st, ""))
             }
-            return .Some(plain_page(400, "Authorize", desc)?)
+            return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
         }
         if prompt_create {
             return .Some(oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false))
@@ -457,7 +460,7 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
                 return .Some(auth_success_response(red, code, st, "${origin}/o"))
             }
         }
-        return .Some(form_page(req, origin, 200, "oauth/authorize.html", "Authorize", shown_pairs(v))?)
+        return .Some(form_page(req, origin, 200, "oauth/authorize.html", "Authorize", person, v)?)
     }
     if method == "POST" {
         if uid <= 0 { return .Some(oauth_login_redirect(req)) }
@@ -467,7 +470,7 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
         let frt = form_trim(form_raw.clone(), "response_type")
         let fs = form_trim(form_raw.clone(), "scope")
         if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 {
-            return .Some(form_page(req, origin, 200, "plain.html", "Authorize", [])?)
+            return .Some(message_page(200, "Authorize", "Authorization error", "That request isn't complete. Start again from the app.")?)
         }
         let allow_present = form_present(form_raw.clone(), "allow")
         let allow_val = match param_last(form_raw.clone(), "allow") { .Some(v) => v, .None => "".clone() }
@@ -508,14 +511,14 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
             let fatal = value_bool(json_at(v.clone(), "fatal")) ?? false
             let desc = str_arg(v.clone(), "error_description", "")
             if fatal {
-                return .Some(plain_page(400, "Authorize", desc)?)
+                return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
             }
             let err = str_arg(v.clone(), "error", "invalid_request")
             let st = str_arg(v.clone(), "state", "")
             let red = str_arg(v.clone(), "redirect_uri", "")
             let stage = str_arg(v.clone(), "stage", "validate")
             let iss = if stage == "validate" { "${origin}/o".clone() } else { "".clone() }
-            if red.len() == 0 { return .Some(plain_page(400, "Authorize", desc)?) }
+            if red.len() == 0 { return .Some(message_page(400, "Authorize", "Authorization error", desc)?) }
             return .Some(auth_error_response(red, err, desc, st, iss))
         }
         let code = str_arg(v.clone(), "code", "")
@@ -528,7 +531,8 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
 
 fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
-    let uid = oauth_session_user(req.clone(), origin.clone())?
+    let person = oauth_session_person(req, origin)?
+    let uid = i64_arg(person, "id", 0)
     if uid <= 0 { return oauth_login_redirect(req.clone()) }
     let allowed = { let a = cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"; a }
     if method == "GET" || method == "HEAD" {
@@ -539,7 +543,7 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
         ])
         let out = Data.call("device_check", args)?
         let v = json_or_null(out.clone())
-        return form_page(req, origin, 200, "oauth/device.html", "Connect an app", shown_pairs(v))?
+        return form_page(req, origin, 200, "oauth/device.html", "Connect an app", person, v)?
     }
     if method == "POST" {
         if !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
@@ -564,21 +568,15 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
             let loc = str_arg(v, "redirect", "/o/device/")
             return vsuite.go(loc)
         }
-        if step == "done" {
-            let approved = value_bool(json_at(v.clone(), "approved")) ?? false
-            let app_name = str_arg(v.clone(), "app_name", "")
-            let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
-            return plain_page(st, "Connect an app", if approved { "$app_name is connected." } else { "$app_name was not connected." })?
-        }
         if status_i == 400 {
             let r = cf.Response.text(400, "Invalid action.")
             r.headers.set("content-type", "text/html; charset=utf-8")
             return r
         }
         let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
-        return form_page(req, origin, st, "oauth/device.html", "Connect an app", shown_pairs(v))?
+        return form_page(req, origin, st, "oauth/device.html", "Connect an app", person, v)?
     }
-    plain_page(405, "Method not allowed", "Method not allowed")?
+    message_page(405, "Method not allowed", "Method not allowed")?
 }
 
 pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {

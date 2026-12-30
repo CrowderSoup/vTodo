@@ -12,8 +12,8 @@ export const NOW = 1793519100;
 export const SIZES = { phone: { width: 390, height: 844 }, laptop: { width: 1366, height: 768 } };
 export const PANEL = "#task-panel-content";
 
-/** A stand-in for vUpload: takes a file and says that it has it. */
-async function files() {
+/** A stand-in for vUpload, which takes a file and says that it has it, and for where the sign-in server's addresses are. */
+async function others() {
 	const known = new Map();
 	const server = http.createServer(async (req, res) => {
 		const chunks = [];
@@ -22,6 +22,7 @@ async function files() {
 		const [, , , id, action] = req.url.split("/");
 		if (req.method === "OPTIONS") return say(204);
 		if (req.url.startsWith("/bucket/") && req.method === "PUT") return say(200);
+		if (req.url === "/.well-known/openid-configuration") return say(200, { issuer: url, ...Object.fromEntries([["authorization_endpoint", "authorize"], ["token_endpoint", "token"], ["userinfo_endpoint", "userinfo"], ["jwks_uri", "jwks"]].map(([name, at]) => [name, `${url}/${at}`])), code_challenge_methods_supported: ["S256"] });
 		if (req.url === "/v1/uploads") {
 			const { owner, filename, content_type, size } = JSON.parse(Buffer.concat(chunks));
 			const file = { id: crypto.randomUUID(), owner, filename, content_type, size, status: "pending" };
@@ -41,14 +42,14 @@ async function files() {
 
 export const test = base.extend({
 	server: [async ({}, use, info) => {
-		const upload = await files(), port = 8930 + info.parallelIndex, url = `http://127.0.0.1:${port}`;
+		const other = await others(), port = 8930 + info.parallelIndex, url = `http://127.0.0.1:${port}`;
 		const { mf, call } = await start({
 			port,
 			env: {
 				TEST_TIMER_OFF: "1", SECRET_KEY: "browser-tests-only", VTODO_PUBLIC_URL: url, VTODO_MCP_PUBLIC_URL: `${url}/mcp`,
 				VTODO_OLD_ORIGIN: "http://old.localhost", VTODO_OLD_MCP_ORIGIN: "http://mcp.old.localhost", VJOURNAL_URL: "https://journal.crowder.cloud/", TIME_ZONE: "UTC", ADMIN_EMAILS: "owner@example.test",
-				ANTIGEN_ISSUER: "https://id.example.test", ANTIGEN_CLIENT_ID: "browser", ANTIGEN_CLIENT_SECRET: "browser",
-				VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "browser", VUPLOAD_FAKE_URL: upload.url, VUPLOAD_UPLOAD_ORIGIN: upload.url,
+				ANTIGEN_ISSUER: other.url, ANTIGEN_CLIENT_ID: "browser", ANTIGEN_CLIENT_SECRET: "browser",
+				VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "browser", VUPLOAD_FAKE_URL: other.url, VUPLOAD_UPLOAD_ORIGIN: other.url,
 			},
 		});
 		const must = async (path, body) => { const r = await call("POST", path, body); if (r.status !== 200) throw new Error(`${path}: ${r.status} ${r.text.slice(0, 300)}`); };
@@ -57,7 +58,7 @@ export const test = base.extend({
 		await must("__test/web/snapshot", {});
 		await use({ url, reset: () => must("__test/web/restore", {}) });
 		await mf.dispose();
-		await upload.stop();
+		await other.stop();
 	}, { scope: "worker", timeout: 90_000 }],
 
 	/** Opens the app as one of the people in the fixture; "" is someone who isn't signed in. */

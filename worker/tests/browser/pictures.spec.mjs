@@ -12,6 +12,13 @@ const lazy = async (page, group) => {
 const filter = async (page) => { await go(page, "/board/"); await page.locator("[data-filter-trigger]").click(); await page.waitForSelector("[data-filter-menu].open"); };
 const display = async (page) => { await go(page, "/list/"); await page.locator('button[aria-label="Display"]').click(); await page.waitForSelector(".display-popover.open"); };
 
+const AUTHORIZE = `/o/authorize/?${new URLSearchParams({ response_type: "code", client_id: "member-app-client", redirect_uri: "https://member.example.test/cb", code_challenge: "a".repeat(43), code_challenge_method: "S256", scope: "tasks", state: "x" })}`;
+/** The page a phone sends someone to, with the code it was given. */
+const deviceCode = async (page) => {
+	const phone = await page.request.post("/o/device-authorization/", { form: { client_id: "vchat", scope: "tasks" } });
+	await go(page, `/o/device/?user_code=${(await phone.json()).user_code}`);
+};
+
 /** By name: what to do to get there. In dark, too, where it says so. */
 const PICTURES = {
 	landing: { who: "", dark: true, to: (p) => go(p, "/") },
@@ -39,6 +46,13 @@ const PICTURES = {
 	"settings-api": { to: (p) => go(p, "/settings/api/") },
 	"settings-calendar": { to: (p) => go(p, "/settings/calendar/") },
 	admin: { to: (p) => go(p, "/admin-panel/") },
+	"sign-in": { who: "", dark: true, to: (p) => go(p, "/login/") },
+	"sign-in-failed": { who: "", to: (p) => go(p, "/login/callback?code=x&state=x") },
+	authorize: { dark: true, to: (p) => go(p, AUTHORIZE) },
+	"authorize-error": { to: (p) => go(p, "/o/authorize/?response_type=code&client_id=nope") },
+	device: { to: (p) => go(p, "/o/device/?user_code=ABCD-EFGH") },
+	"device-confirm": { to: deviceCode },
+	"device-done": { to: async (p) => { await deviceCode(p); await p.getByRole("button", { name: "Approve" }).click(); await settle(p); } },
 	"not-found": { to: (p) => go(p, "/nothing-here/") },
 };
 
@@ -46,11 +60,12 @@ for (const [name, { who = "owner", dark, to }] of Object.entries(PICTURES)) for 
 	const full = [name, size, ...(theme === "dark" ? ["dark"] : [])].join("-");
 	test(full, async ({ as }) => {
 		if (/error/.test(name)) as.expectProblem(/422/);
+		if (name === "sign-in-failed" || name === "authorize-error") as.expectProblem(/400/);
 		if (name === "not-found") as.expectProblem(/404/);
 		const page = await as(who, { size, theme });
 		await to(page);
 		await page.evaluate(() => document.activeElement?.blur());
 		await page.mouse.move(0, 0);
-		await expect(page).toHaveScreenshot(`${full}.png`);
+		await expect(page).toHaveScreenshot(`${full}.png`, { mask: name === "device-confirm" ? [page.locator(".auth-code")] : [] });
 	});
 }
