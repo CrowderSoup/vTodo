@@ -23,7 +23,7 @@ fn devices_json(o: cf.Durable, uid: i64) -> str needs { cf.Storage } fails { cf.
         let lu: str = if r.is_null("last_used_at") { "null".clone() } else { json_str(r.text("last_used_at")) }
         items.push(json_obj([
             ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("created_at", json_str(r.text("created_at"))), ("last_used_at", lu),
+            ("since", json_str(r.text("created_at"))), ("last_used_at", lu),
         ]))
     }
     json_list(items)
@@ -39,7 +39,7 @@ fn oauth_apps_json(o: cf.Durable, uid: i64, now_iso: str) -> str needs { cf.Stor
         if mut_display.len() == 0 { mut_display = cid }
         items.push(json_obj([
             ("id", json_num(r.int("id"))), ("name", json_str(mut_display)),
-            ("created", json_str(r.text("created"))), ("updated", json_str(r.text("updated"))),
+            ("since", json_str(r.text("created"))), ("last_used_at", json_str(if r.text("updated") == r.text("created") { "" } else { r.text("updated") })),
         ]))
     }
     json_list(items)
@@ -82,8 +82,6 @@ fn social_label(provider: str) -> str {
 }
 
 fn social_item(provider: str) -> str {
-    // provider stored roughly, label like Django provider_label
-    // (Google, or SSO when configured OIDC default)
     json_obj([("provider", json_str(provider.clone())), ("label", json_str(social_label(provider)))])
 }
 
@@ -94,9 +92,8 @@ fn settings_agents_json(o: cf.Durable, uid: i64) -> str needs { cf.Storage } fai
     for r in rows {
         let lu: str = if r.is_null("last_used_at") { "null".clone() } else { json_str(r.text("last_used_at")) }
         items.push(json_obj([
-            ("id", json_num(r.int("id"))), ("username", json_str(r.text("username"))),
-            ("display_name", json_str(r.text("display_name"))), ("date_joined", json_str(r.text("date_joined"))),
-            ("last_used_at", lu),
+            ("id", json_num(r.int("id"))), ("name", json_str(or_else(r.text("display_name"), r.text("username")))),
+            ("since", json_str(r.text("date_joined"))), ("last_used_at", lu),
         ]))
     }
     json_list(items)
@@ -121,7 +118,7 @@ fn settings_fields_json(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fail
     for r in rows {
         items.push(json_obj([
             ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("kind", json_str(r.text("kind"))), ("options", json_str(r.text("options"))),
+            ("kind", json_str(r.text("kind"))), ("options", json_encode_value(parsed_or_null(r.text("options")), false)),
             ("ask_reason", json_bool(r.int("ask_reason") != 0)), ("order", json_num(r.int("order"))),
         ]))
     }
@@ -148,18 +145,27 @@ fn hidden_labels(config_json: str, statuses: std.json.Value) -> Vec<str> {
     out
 }
 
+/// The tags and due dates that a saved view filters by.
+fn filter_words(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in list_of(config, "tags") { out.push("Tags: ${value_str(tag) ?? ""}") }
+    for tag in list_of(config, "exclude_tags") { out.push("Not: ${value_str(tag) ?? ""}") }
+    for due in clean_due(json_at(config, "due")) { out.push("Due: ${due.replace("_", " ")}") }
+    out
+}
+
 fn saved_filters_json(o: cf.Durable, board_id: i64, statuses: std.json.Value) -> str needs { cf.Storage } fails { cf.BindingError } {
     let raw_rows = o.sql("SELECT id, name, filter_config FROM boards_savedfilter WHERE board_id = ?", [int_value(board_id)])?
     let rows = sort_rows(raw_rows, "name".clone(), false, "".clone(), false)
     let items: Vec<str> = []
     for r in rows {
         let cfg = r.text("filter_config")
-        let labels = hidden_labels(cfg.clone(), statuses.clone())
-        let lab_json: Vec<str> = []
-        for l in labels { lab_json.push(json_str(l)) }
+        let filters: Vec<str> = []
+        for x in filter_words(parsed_or_null(cfg)) { filters.push(json_str(x)) }
+        for label in hidden_labels(cfg, statuses) { filters.push(json_str("Hidden: $label")) }
         items.push(json_obj([
             ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("filter_config", json_str(cfg)), ("hidden_column_labels", json_list(lab_json)),
+            ("filters", json_list(filters)),
         ]))
     }
     json_list(items)
@@ -271,7 +277,7 @@ fn settings_payload(o: cf.Durable, w: SettingsWorkspace, page: str, now_iso: str
             ("signed_in_email", json_str(primary)), ("signed_in_provider", json_str(mut_provider)),
         ])
     } else if page == "settings_api" {
-        mut_d = json_obj([("devices", devices_json(o, w.uid)?), ("agents", settings_agents_json(o, w.uid)?)])
+        mut_d = json_obj([("agents", settings_agents_json(o, w.uid)?)])
     } else if page == "settings_board" {
         let statuses = settings_statuses_json(o, w.ws)?
         let fields = settings_fields_json(o, w.ws)?
@@ -314,7 +320,7 @@ fn settings_payload(o: cf.Durable, w: SettingsWorkspace, page: str, now_iso: str
             ("members", members), ("archived_projects", archived), ("workspaces", workspaces),
             ("fold_show", json_bool(fold_show)), ("fold_targets", json_list(fold_targets)), ("fold_reason", json_str(mut_reason)),
         ])
-    } else if page == "settings_calendar" || page == "settings_calendar_fragment" {
+    } else if page == "settings_calendar" {
         let rows = o.sql("SELECT id, calendar_id, refresh_token_encrypted, is_active, created_at, last_synced_at, last_sync_error FROM integrations_googlecalendarconnection WHERE user_id = ? LIMIT 1", [int_value(w.uid)])?
         if rows.len() == 0 { mut_d = json_obj([("connection", "null")]) } else {
             let r = rows[0].clone()
@@ -330,17 +336,11 @@ fn settings_payload(o: cf.Durable, w: SettingsWorkspace, page: str, now_iso: str
                 ("created_at", json_str(r.text("created_at"))),
             ]))])
         }
-    } else if page == "settings_import" {
-        mut_d = json_obj([])
     } else {
         mut_d = json_obj([])
     }
-    json_obj([
-        ("role", json_str(w.role.clone())), ("can_admin", json_bool(w.can_admin)),
-        ("can_write", json_bool(w.can_write)), ("logged", json_bool(w.logged)),
-        ("active_kind", json_str(w.ws_kind.clone())), ("active_name", json_str(w.ws_name.clone())),
-        ("data", mut_d),
-    ])
+    let out = json_put(json_put(json_put(mut_d, "role", json_str(w.role)), "can_admin", json_bool(w.can_admin)), "can_write", json_bool(w.can_write))
+    json_put(out, "workspace", json_obj([("id", json_num(w.ws)), ("name", json_str(w.ws_name)), ("kind", json_str(w.ws_kind))]))
 }
 
 pub fn settings_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
@@ -367,7 +367,6 @@ pub fn settings_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage } 
     if page != "settings_board" {
         mut_shell = json_put(mut_shell, "saved_filters", "[]".clone())
     }
-    mut_shell = json_put(mut_shell, "role", json_str(w.role.clone()))
     json_obj([
         ("ok", "true"), ("auth", "true"),
         ("session_changed", json_bool(value_bool(json_at(base.clone(), "session_changed")) ?? false)),

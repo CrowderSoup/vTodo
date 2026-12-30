@@ -1,15 +1,6 @@
 /// /admin-panel: the dashboard and what it can change.
 namespace vtodo
 
-/// What templates/site/admin.html shows.
-fn site_admin_data(admin: std.json.Value, tz: str, today: str) -> Vec<(str, Shown)> needs { cf.Intl } {
-    let invites: Vec<Shown> = []
-    for x in list_of(admin, "pending_invites") { invites.push(shown_with(x, [("expires", .Text(day_text(str_of(x, "expires_at"), tz, today)))])) }
-    let waiting: Vec<Shown> = []
-    for x in list_of(admin, "waitlist") { waiting.push(shown_with(x, [("joined", .Text(day_text(str_of(x, "joined_at"), tz, today)))])) }
-    [("active_tab", .Text("admin")), ("signup_mode", .Text(str_of(admin, "signup_mode"))), ("pending_invites", .List(move invites)), ("waitlist", .List(move waiting))]
-}
-
 fn session_token_of(req: cf.Request, origin: str) -> str {
     req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
 }
@@ -62,13 +53,16 @@ pub fn site_admin_route(req: cf.Request, origin: str, path: str, method: str, no
         let .Some(v) = parse_json(out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
         if !(value_bool(json_at(v.clone(), "auth")) ?? false) { return .Some(site_login_redirect(origin.clone(), full.clone())) }
         if value_bool(json_at(v.clone(), "forbidden")) ?? false { return .Some(site_forbidden(origin.clone())) }
-        let shell = json_at(v.clone(), "shell")
-        let user = json_at(v.clone(), "user")
-        let admin = json_at(v, "admin")
-        let tz = str_of(user.clone(), "timezone")
-        let today = today_in(if tz.len() > 0 { tz.clone() } else { "UTC".clone() }, now_ms)?
+        let shell: Shell = read_as(json_at(v, "shell"))?
+        let person: Person = read_as(json_at(v, "user"))?
+        let admin: SiteAdmin = read_as(json_at(v, "admin"))?
+        let today = today_from_ms(person.timezone, now_ms)?
+        for i in 0..admin.pending_invites.len() { admin.pending_invites[i].expires_at = day_text(admin.pending_invites[i].expires_at, person.timezone, today) }
+        for i in 0..admin.waitlist.len() { admin.waitlist[i].joined_at = day_text(admin.waitlist[i].joined_at, person.timezone, today) }
         let ctx = page_ctx(req, origin, "/admin-panel/", m)?
-        let html = draw_page(ctx, "site/admin.html", shell, user, site_admin_data(admin, tz, today))?
+        let html = app_page(ctx, "Admin — vTodo", shell, person, "page-settings") { v =>
+            settings_view("admin", true, mut v, "Admin", "Manage site-wide access and invitations for vTodo.") { v => site_admin_view(admin, ctx.csrf, mut v) }
+        }
         let res = html_page(200, html, origin.clone(), true)
         attach_csrf(mut res, origin.clone(), ctx.csrf, now_ms)
         if value_bool(json_at(parse_json(out.clone()) ?? std.json.Value.Null, "session_changed")) ?? false { res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms)) }

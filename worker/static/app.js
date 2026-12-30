@@ -762,8 +762,8 @@
     openTaskInPanel(link.getAttribute("data-panel-task"), link.getAttribute("data-panel-workspace"));
   });
 
-  // A group that's only counted until it's opened (partials/_lazy_group.html:
-  // My work's Later, the calendar's No due date). Opening it fetches the
+  // A group that's only counted until it's opened (lazy_group in
+  // app/views/my_work.blood: My work's Later, the calendar's No due date). Opening it fetches the
   // first page; its Show more row fetches the next.
   function loadLazyGroup(group) {
     if (!group.open || group.dataset.lazyLoaded || !window.htmx) {
@@ -1250,7 +1250,7 @@
   });
 
   // What used to be inline handlers (onclick=, hx-on::), which the Content
-  // Security Policy no longer runs. Templates mark elements with data-*
+  // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
   document.addEventListener("click", function (event) {
     var target = event.target.closest("[data-close-panel], [data-new-task], [data-theme-choice], [data-confirm]");
@@ -1641,7 +1641,7 @@
     }
   });
 
-  // --- the toolbar: Filter menu, chips and shortcuts (_filter_bar.html) -----
+  // --- the toolbar: Filter menu, chips and shortcuts (app/views/task_tools.blood) -----
   // The Filter menu is a box over panes: the root lists fields, and each
   // field's pane lists checkboxes. Typing in the box shows every field and
   // value that matches, and offers to search titles for the text.

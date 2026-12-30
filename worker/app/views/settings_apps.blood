@@ -1,0 +1,158 @@
+/// Settings: the token of the API, and what can use the account: agents, phones and apps.
+namespace vtodo
+
+pub fn api_view(of: Settings, mut v: web.View<()>) {
+    v.section(class: "frame-settings-section") { v =>
+        settings_heading("REST API token", mut v) { v =>
+            v.text("Use this token to authenticate scripts and tools with the ")
+            v.link("/api/docs/", class: "auth-link") { v => v.text("REST API") }
+            v.text(".")
+        }
+        v.div(class: "frame-settings-card") { v =>
+            v.div(id: "api-token-section") { v => v.attr("hx-get", "/settings/api-token/"); v.attr("hx-trigger", "load") }
+        }
+    }
+    let about = "An agent is a sub-account that works for you through the API with task leases and member-level access. Through your vTodo MCP connector, tell each Claude session which agent it is (“You are Spotter”) so its changes and claims show under that agent's name."
+    settings_group("Agents", about, mut v) { v =>
+        settings_list("agent-list", mut v) { v => agent_rows(of, mut v) }
+        v.div(class: "frame-settings-card-foot") { v =>
+            v.el("form", class: "settings-inline-add") { v =>
+                hx_post("/settings/agents/create/", "#agent-list", "innerHTML", mut v)
+                v.attr("data-reset-after", "")
+                csrf_input(of.csrf, mut v)
+                v.el("input", id: "agent-name", label: "Agent name") { v =>
+                    v.attr("type", "text")
+                    v.attr("name", "name")
+                    v.attr("maxlength", "255")
+                    v.attr("placeholder", "New agent name (e.g. Coder)")
+                    v.attr("required", "")
+                }
+                v.submit("Add agent", class: "btn-primary")
+            }
+        }
+    }
+}
+
+pub fn token_row(token: str, mut v: web.View<()>) {
+    v.div(class: "frame-settings-row") { v =>
+        v.div(class: "frame-settings-row-copy") { v =>
+            v.div(class: "frame-settings-row-label") { v => token_code(token, mut v) }
+            v.p(class: "frame-settings-row-desc") { v => how_to_send(token, mut v) }
+        }
+        v.div(class: "frame-settings-row-control") { v =>
+            copy_button(token, "btn-secondary", mut v)
+            v.el("button", class: "btn-danger") { v =>
+                v.attr("type", "button")
+                hx_post("/settings/api-token/regenerate/", "#api-token-section", "innerHTML", mut v)
+                v.attr("hx-confirm", "Regenerate your API token? Anything using the current token will stop working.")
+                v.text("Regenerate")
+            }
+        }
+    }
+}
+
+fn token_code(token: str, mut v: web.View<()>) { v.code(class: "frame-settings-code token-value") { v => v.text(token) } }
+
+fn how_to_send(token: str, mut v: web.View<()>) {
+    v.text("Send it as ")
+    v.code { v => v.text("Authorization: Token $token") }
+}
+
+fn copy_button(text: str, class: str, mut v: web.View<()>) {
+    v.el("button", class: class) { v =>
+        v.attr("type", "button")
+        v.attr("data-copy", text)
+        icon("copy", "i sm", mut v)
+        v.span { v => v.attr("data-copy-label", ""); v.text("Copy") }
+    }
+}
+
+pub fn agent_rows(of: Settings, mut v: web.View<()>) {
+    if of.new_token.len() > 0 {
+        v.div(class: "settings-empty-state") { v =>
+            v.p(class: "field-help") { v =>
+                v.text("Token for ")
+                v.el("strong") { v => v.text(of.new_token_agent) }
+                v.text(". Copy it now: it won't be shown again.")
+            }
+            v.div(class: "token-shell") { v =>
+                token_code(of.new_token, mut v)
+                copy_button(of.new_token, "btn-secondary btn-small", mut v)
+            }
+            v.p(class: "token-hint") { v => how_to_send(of.new_token, mut v) }
+        }
+    }
+    if of.agent_error.len() > 0 { v.p(class: "field-help field-help--danger settings-list-error", role: "alert") { v => v.text(of.agent_error) } }
+    for agent in of.agents { agent_row(agent, of.csrf, mut v) }
+    if of.agents.len() == 0 { empty_list("No agents yet.", mut v) }
+}
+
+fn agent_row(agent: Connected, csrf: str, mut v: web.View<()>) {
+    v.div(class: "config-row") { v =>
+        v.div(class: "config-main") { v =>
+            v.div(class: "config-title") { v => v.span { v => v.text(agent.name) } }
+            v.p(class: "field-help") { v => v.text("Added ${agent.since_day} · ${agent.use()} · user id ${agent.id}") }
+            v.el("details", class: "field-def-edit") { v =>
+                v.el("summary", class: "btn-ghost btn-small") { v => v.text("Rename") }
+                v.el("form", class: "panel-form") { v =>
+                    hx_post("/settings/agents/${agent.id}/rename/", "#agent-list", "innerHTML", mut v)
+                    csrf_input(csrf, mut v)
+                    labelled("Name", "agent-name-${agent.id}", mut v) { v =>
+                        v.el("input") { v =>
+                            v.attr("id", "agent-name-${agent.id}")
+                            v.attr("type", "text")
+                            v.attr("name", "name")
+                            v.attr("value", agent.name)
+                            v.attr("maxlength", "255")
+                            v.attr("required", "")
+                        }
+                        v.p(class: "field-help") { v => v.text("Its token, tasks and history stay the same.") }
+                    }
+                    v.div(class: "form-actions") { v => v.submit("Save", class: "btn-primary btn-small") }
+                }
+            }
+        }
+        v.el("button", class: "btn-secondary btn-small", title: "Replace this agent's token") { v =>
+            v.attr("type", "button")
+            hx_post("/settings/agents/${agent.id}/token/", "#agent-list", "innerHTML", mut v)
+            v.attr("hx-confirm", "Replace the token for “${agent.name}”? The old one stops working.")
+            v.text("New token")
+        }
+        row_removal("trash", "/settings/agents/${agent.id}/delete/", "#agent-list", "Delete this agent", "Delete ${agent.name}",
+            "Delete “${agent.name}”? Its token stops working and its tasks are unassigned.", mut v)
+    }
+}
+
+fn Connected.use(one: Connected) -> str { if one.last_used.len() > 0 { "last used ${one.last_used}" } else { "not used yet" } }
+
+pub fn device_rows(devices: Vec<Connected>, mut v: web.View<()>) {
+    for device in devices {
+        let name = or_else(device.name, "Unnamed device")
+        connected_row(name, "Signed in ${device.since_day} · ${device.use()}", mut v) { v =>
+            row_removal("logout", "/settings/devices/${device.id}/revoke/", "#device-list", "Sign out this device", "Sign out $name",
+                "Sign out “$name”? It will need to sign in again.", mut v)
+        }
+    }
+    if devices.len() == 0 { empty_list("No devices are signed in with Google.", mut v) }
+}
+
+pub fn app_rows(apps: Vec<Connected>, mut v: web.View<()>) {
+    for app in apps {
+        // Its last use is when its token was renewed, so an app that only just connected has none.
+        connected_row(app.name, "Connected ${app.since_day}${if app.last_used.len() > 0 { " · last active ${app.last_used}" } else { "" }}", mut v) { v =>
+            row_removal("logout", "/settings/apps/${app.id}/revoke/", "#oauth-app-list", "Disconnect ${app.name}", "Disconnect ${app.name}",
+                "Disconnect “${app.name}”? It will need to sign in again.", mut v)
+        }
+    }
+    if apps.len() == 0 { empty_list("No apps are connected.", mut v) }
+}
+
+fn connected_row(name: str, about: str, mut v: web.View<()>, button: (mut web.View<()>) -> ()) {
+    v.div(class: "config-row") { v =>
+        v.div(class: "config-main") { v =>
+            v.div(class: "config-title") { v => v.span { v => v.text(name) } }
+            v.p(class: "field-help") { v => v.text(about) }
+        }
+        button(mut v)
+    }
+}
