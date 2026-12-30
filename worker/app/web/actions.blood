@@ -227,8 +227,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
     let query = str_arg(args.clone(), "query", "")
     let admin = str_arg(args.clone(), "admin_emails", "")
     let raw_body_arg = str_arg(args.clone(), "raw_body", "")
-    let hx_current_url_arg = str_arg(args.clone(), "hx_current_url", "")
-    let hx_target_arg = str_arg(args.clone(), "hx_target", "")
+    let page_url_arg = str_arg(args.clone(), "page_url", "")
     let params = json_at(args.clone(), "params")
     let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token.clone())))
     let srows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ?", [text_value(key.clone())])?
@@ -284,6 +283,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
     let mut_error = "".clone()
     let mut_action_extra: Vec<(str, str)> = []
     let att_enabled = value_bool(json_at(args.clone(), "attachments_enabled")) ?? false
+    let beside = PageBeside { view: view.clone(), uid, ws, can_write, token: token.clone(), query: query.clone(), now_iso: now_iso.clone(), ws_header: ws_header.clone(), today: today.clone(), admin: admin.clone(), url: page_url_arg.clone() }
 
     // ── comment files finished in Worker ────────────────────────────────────
     if action == "comment_after_files" {
@@ -651,115 +651,10 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
                     ("include_panel", "true".clone()), ("session_changed", "false".clone()),
                 ]
                 let mut_snapshot = "null".clone()
-                if view == "my-work" {
-                    let mw = my_work_groups(o, uid, today.clone())?
-                    mut_pairs2.push(("mywork", mw.clone()))
-                } else if view == "calendar" {
-                    let cal = calendar_context(o, uid, ws, can_write, today.clone(), calendar_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
-                    mut_pairs2.push(("calendar", cal.clone()))
-                } else if view == "list" {
-                    let sn = page_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                    mut_snapshot = sn
-                } else {
-                    let sn = page_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                    mut_snapshot = sn
-                }
+                mut_snapshot = add_page(o, beside, mut mut_pairs2)?
                 mut_resp = action_ok(200, json_obj(mut_pairs2), mut_snapshot);
             }
         }
-    } else if action == "task_create" {
-        if !can_write { return action_error(403, "You can't change this workspace.") }
-        let title = vsuite.trim(param_get(params.clone(), "title"))
-        if title.len() == 0 { return action_error(422, "") }
-        let posted_status = vsuite.trim(param_get(params.clone(), "status"))
-        let strows = o.sql("SELECT slug FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
-        let mut_status_slug = ""
-        for i in 0..strows.len() { if strows[i].text("slug") == posted_status { mut_status_slug = posted_status.clone() } }
-        if mut_status_slug.len() == 0 {
-            if strows.len() > 0 { mut_status_slug = strows[0].text("slug") } else { mut_status_slug = "todo".clone() }
-        }
-        let (bid, scope) = obj_active_scope(o, mut_sess_doc.clone(), ws)?
-        let mut_proj: i64 = 0
-        if is_digits(scope.clone()) {
-            let pr = o.sql("SELECT id FROM tasks_project WHERE workspace_id = ? AND id = ? AND is_archived = 0 LIMIT 1", [int_value(ws), text_value(scope.clone())])?
-            if pr.len() > 0 { mut_proj = pr[0].int("id") }
-        }
-        let _ = bid
-        let cargs = json_obj([
-            ("user_id", json_num(uid)), ("actor_id", json_num(uid)), ("source", json_str("web")), ("now", json_str(now.clone())),
-            ("now_epoch", json_num(now_epoch)), ("local_date", json_str(local_date.clone())), ("workspace_id", json_num(ws)),
-            ("title", json_str(title.clone())), ("status", json_str(mut_status_slug.clone())),
-            ("project_id", if mut_proj > 0 { json_num(mut_proj) } else { "null".clone() }),
-        ])
-        let out = task_create(o, cargs)?
-        let v = parse_json(out.clone()) ?? std.json.Value.Null
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-            let err = str_arg(v, "error", "")
-            if err == "forbidden" { return action_error(403, "You can't change this workspace.") }
-            return action_error(422, "")
-        }
-        let tid = int_of(json_at(v, "task"), "id")
-        o.exec("UPDATE tasks_task SET \"order\" = 0 WHERE id = ?", [int_value(tid)])?
-        let _ = obj_fix_ical_uid(o, tid)?
-        let ctx = obj_task_card_ctx(o, uid, tid, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
-        mut_resp = action_ok(200, json_obj([("kind", json_str("task_create")), ("task_id", json_num(tid)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
-    } else if action == "task_update" {
-        if !can_write { return action_error(403, "You can't change this workspace.") }
-        let edits = only_changed(params.clone())
-        let task_id = parse_int(param_get(edits.clone(), "task_id"), 0)
-        let .Some(t) = task_in_active(o, task_id, ws)? else { return action_error(404, "No Task matches the given query.") }
-        let due_raw = param_get(edits.clone(), "due_date")
-        if due_raw.len() > 0 && !is_iso_date(due_raw.clone()) { return action_error(422, "") }
-        let title = vsuite.trim(param_get(edits.clone(), "title"))
-        let old_notes = t.text("notes")
-        let notes_raw = if param_has(edits.clone(), "notes") { param_get(edits.clone(), "notes") } else { old_notes.clone() }
-        let tags_arr: Vec<str> = []
-        let tags_raw = param_get(edits.clone(), "tags")
-        for part in tags_raw.split(",") {
-            let x = vsuite.trim(part.clone())
-            if x.len() > 0 { tags_arr.push(json_str(x.clone())) }
-        }
-        let tags_json = json_list(tags_arr)
-        let rec_raw = vsuite.trim(param_get(edits.clone(), "recurrence_days"))
-        let mut_rec_val = "null".clone()
-        if rec_raw.len() > 0 && is_digits(rec_raw.clone()) {
-            let rnum = parse_int(rec_raw.clone(), 0)
-            if rnum > 32767 { return action_error(422, "") }
-            mut_rec_val = "${rnum}".clone()
-        }
-        let mut_recfrom = param_get(edits.clone(), "recurrence_from")
-        if mut_recfrom != "due_date" { mut_recfrom = "completion".clone() }
-        let mut_pairs: Vec<(str, str)> = [
-            ("user_id", json_num(uid)), ("actor_id", json_num(uid)), ("workspace_id", json_num(ws)), ("task_id", json_num(task_id)),
-            ("source", json_str("web")), ("now", json_str(now.clone())), ("now_epoch", json_num(now_epoch)), ("local_date", json_str(local_date.clone())),
-        ]
-        if param_has(edits.clone(), "due_date") { mut_pairs.push(("due_date", if due_raw.len() > 0 { json_str(due_raw.clone()) } else { "null".clone() })) }
-        if param_has(edits.clone(), "recurrence_days") { mut_pairs.push(("recurrence_days", mut_rec_val.clone())) }
-        if param_has(edits.clone(), "recurrence_from") { mut_pairs.push(("recurrence_from", json_str(mut_recfrom.clone()))) }
-        let old_tags_raw = if t.is_null("tags") { "[]".clone() } else { t.text("tags") }
-        if param_has(edits.clone(), "tags") && !obj_tags_equal(old_tags_raw, tags_json.clone()) { mut_pairs.push(("tags", tags_json.clone())) }
-        if title.len() > 0 { mut_pairs.push(("title", json_str(title.clone()))) }
-        // Keep raw notes (Django does not strip), while still getting the activity diff right.
-        if notes_raw != old_notes {
-            if vsuite.trim(notes_raw.clone()) == old_notes {
-                mut_pairs.push(("notes", json_str("${notes_raw}x".clone())))
-            } else {
-                mut_pairs.push(("notes", json_str(notes_raw.clone())))
-            }
-        }
-        let out = task_update(o, json_obj(mut_pairs))?
-        let v = parse_json(out.clone()) ?? std.json.Value.Null
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-            let err = str_arg(v.clone(), "error", "")
-            if err == "forbidden" { return action_error(403, "You can't change this workspace.") }
-            if err == "task_not_found" { return action_error(404, "No Task matches the given query.") }
-            return action_error(422, "")
-        }
-        if notes_raw != old_notes {
-            o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [text_value(notes_raw.clone()), int_value(task_id)])?
-        }
-        let ctx = obj_task_card_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
-        mut_resp = action_ok(200, json_obj([("kind", json_str("task_update")), ("task_id", json_num(task_id)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
     } else if action == "panel_update" {
         if !can_write { return action_error(403, "You can't change this workspace.") }
         let edits = only_changed(params.clone())
@@ -881,18 +776,8 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
                 ("include_panel", "true".clone()), ("session_changed", "false".clone()),
             ]
             let mut_snapshot = "null".clone()
-            if view == "my-work" {
-                let mw = my_work_groups(o, uid, today.clone())?
-                mut_pairs2.push(("mywork", mw.clone()))
-            } else if view == "calendar" {
-                let cal = calendar_context(o, uid, ws, can_write, today.clone(), calendar_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
-                mut_pairs2.push(("calendar", cal.clone()))
-            } else if view == "list" {
-                let sn = page_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
-            } else {
-                let sn = page_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
+            mut_snapshot = add_page(o, beside, mut mut_pairs2)?
+            if view == "board" {
                 mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
                 mut_pairs2.push(("touched_pks", json_list([json_num(task_id)])))
             }
@@ -903,7 +788,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         let task_id = parse_int(param_get(params.clone(), "task_id"), 0)
         let .Some(t) = task_in_active(o, task_id, ws)? else { return action_error(404, "No Task matches the given query.") }
         let old_owner: i64 = if t.is_null("user_id") { 0 } else { t.int("user_id") }
-        let panel_target = hx_target_arg == "task-panel-content"
+        let stays_in_panel = param_get(params.clone(), "panel") == "show"
         let new_status = param_get(params.clone(), "new_status")
         let mut_before_snap = "null".clone()
         if view == "board" {
@@ -963,32 +848,20 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         } else {
             let mut_pairs2: Vec<(str, str)> = [
                 ("kind", json_str("task_move")), ("task_id", json_num(task_id)), ("view", json_str(view.clone())),
-                ("panel_target", json_bool(panel_target)), ("http_status", json_num(200)), ("session_changed", "false".clone()),
+                ("http_status", json_num(200)), ("session_changed", "false".clone()),
             ]
-            let mut_include_panel = panel_target
             let mut_snapshot = "null".clone()
-            if panel_target || view == "calendar" {
+            if stays_in_panel {
                 let panel_ctx = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
                 mut_pairs2.push(("context", panel_ctx.clone()))
             }
-            if view == "my-work" {
-                let mw = my_work_groups(o, uid, today.clone())?
-                mut_pairs2.push(("mywork", mw.clone()))
-            } else if view == "calendar" {
-                let cal = calendar_context(o, uid, ws, can_write, today.clone(), calendar_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
-                mut_pairs2.push(("calendar", cal.clone()))
-            } else if view == "list" {
-                let sn = page_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
-            } else {
-                let sn = page_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
+            mut_snapshot = add_page(o, beside, mut mut_pairs2)?
+            if view == "board" {
                 mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
                 let mut_pks: Vec<str> = [json_num(task_id)]
                 if mut_spawned > 0 { mut_pks.push(json_num(mut_spawned)) }
                 mut_pairs2.push(("touched_pks", json_list(mut_pks)))
             }
-            let _ = mut_include_panel
             mut_resp = action_ok(200, json_obj(mut_pairs2), mut_snapshot);
         }
     } else if action == "task_delete" {
@@ -1024,17 +897,8 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             ("http_status", json_num(200)), ("session_changed", "false".clone()),
         ]
         let mut_snapshot = "null".clone()
-        if view == "my-work" {
-            let mw = my_work_groups(o, uid, today.clone())?
-            mut_pairs2.push(("mywork", mw.clone()))
-        } else if view == "calendar" {
-            mut_pairs2.push(("calendar", calendar_context(o, uid, ws, can_write, today.clone(), calendar_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?))
-        } else if view == "list" {
-            let sn = page_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_snapshot = sn
-        } else if view == "board" {
-            let sn = page_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-            mut_snapshot = sn
+        mut_snapshot = add_page(o, beside, mut mut_pairs2)?
+        if view == "board" {
             mut_pairs2.push(("before_snapshot", mut_before_snap.clone()))
         }
         mut_resp = action_ok(200, json_obj(mut_pairs2), mut_snapshot);
@@ -1126,39 +990,28 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
                 let place = if mut_project > 0 { mut_project_name.clone() } else { "Inbox".clone() }
                 let dest_name = if mut_target == here { place.clone() } else { "${target_name} · ${place}" }
                 let msg = "Moved 1 task to ${dest_name}."
-                let trig = action_json_header([("vtodoToast", json_quote(msg.clone(), true)), ("vtodoTaskMoved", "true".clone())])
                 let mut_pairs2: Vec<(str, str)> = [
-                    ("kind", json_str("task_workspace")), ("task_id", json_num(task_id)),
-                    ("trigger", json_str(trig.clone())), ("http_status", json_num(200)), ("session_changed", "false".clone()),
+                    ("kind", json_str("task_workspace")), ("task_id", json_num(task_id)), ("toast", json_str(msg)),
+                    ("http_status", json_num(200)), ("session_changed", "false".clone()),
                 ]
-                let on_my_work = view == "my-work"
-                if on_my_work {
-                    mut_pairs2.push(("mode", json_str(if mut_target == here { "my-work" } else { "my-work" })))
+                // My work lists every workspace, so there the task stays in the panel.
+                if view == "my-work" || mut_target == here {
                     let ctx = if mut_target == here {
                         obj_task_ctx(o, uid, task_id, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
                     } else {
                         obj_task_ctx_any(o, uid, task_id, mut_target, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
                     }
-                    mut_pairs2.push(("context", ctx.clone()))
-                    let mw = my_work_groups(o, uid, today.clone())?
-                    mut_pairs2.push(("mywork", mw.clone()))
-                } else if mut_target == here {
-                    mut_pairs2.push(("mode", json_str("panel")))
-                    let ctx = obj_task_ctx(o, uid, task_id, here, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
-                    mut_pairs2.push(("context", ctx.clone()))
+                    mut_pairs2.push(("context", ctx))
                 } else {
                     mut_pairs2.push(("mode", json_str("moved")))
-                    let tjson = obj_task_json(o, task_id, mut_target, uid, now_iso.clone())?
-                    mut_pairs2.push(("task", tjson.clone()))
+                    mut_pairs2.push(("task", obj_task_json(o, task_id, mut_target, uid, now_iso.clone())?))
                     mut_pairs2.push(("target_name", json_str(target_name.clone())))
                     mut_pairs2.push(("target_id", json_num(mut_target)))
                     mut_pairs2.push(("project_id", json_num(mut_project)))
                     mut_pairs2.push(("project_name", json_str(mut_project_name.clone())))
-                    let mut_np = path_of_url(hx_current_url_arg.clone())
-                    if mut_np.len() == 0 { mut_np = "/".clone() }
-                    mut_pairs2.push(("next_path", json_str(mut_np.clone())))
                 }
-                mut_resp = action_ok(200, json_obj(mut_pairs2), "null".clone());
+                let snapshot = add_page(o, beside, mut mut_pairs2)?
+                mut_resp = action_ok(200, json_obj(mut_pairs2), snapshot);
             }
         }
     } else if action == "dependency" {
@@ -1236,15 +1089,9 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         }
         let panel_ctx = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
         if !mut_do_link {
-            let dep_val = if op == "add" { raw.clone() } else { "".clone() }
-            let link = json_obj([
-                ("error", json_str(mut_error.clone())),
-                ("direction", json_str(direction.clone())),
-                ("value", json_str(dep_val.clone())),
-            ])
             mut_resp = action_ok(200, json_obj([
                 ("kind", json_str("dependency")), ("mode", json_str("error")), ("task_id", json_num(task_id)),
-                ("context", panel_ctx.clone()), ("link", link), ("view", json_str(view.clone())),
+                ("context", panel_ctx.clone()), ("link_error", json_str(mut_error)), ("view", json_str(view.clone())),
                 ("http_status", json_num(200)), ("session_changed", "false"),
             ]), "null".clone());
         } else {
@@ -1255,19 +1102,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
                 ("touched_pks", json_list([json_num(task_id), json_num(mut_other)])),
             ]
             let mut_snapshot = "null".clone()
-            if view == "my-work" {
-                let mw = my_work_groups(o, uid, today.clone())?
-                mut_pairs2.push(("mywork", mw.clone()))
-            } else if view == "calendar" {
-                let cal = calendar_context(o, uid, ws, can_write, today.clone(), calendar_state(hx_current_url_arg.clone(), query.clone(), today.clone()))?
-                mut_pairs2.push(("calendar", cal.clone()))
-            } else if view == "list" {
-                let sn = page_snapshot(o, token.clone(), "list".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
-            } else {
-                let sn = page_snapshot(o, token.clone(), "board".clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), ws)?;
-                mut_snapshot = sn
-            }
+            mut_snapshot = add_page(o, beside, mut mut_pairs2)?
             mut_resp = action_ok(200, json_obj(mut_pairs2), mut_snapshot);
         }
     } else if action == "comment_create" || action == "comment_delete" {
@@ -1510,7 +1345,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             return action_error(400, "")
         }
         mut_resp = action_ok(204, json_obj([("kind", json_str("reorder"))]), "null".clone());
-    } else if action == "view_panel" || action == "view_edit" || action == "view_detail" || action == "view_panel_edit" || action == "view_panel_create" || (action == "panel_create" && (method == "GET" || method == "HEAD")) {
+    } else if action == "view_panel" || action == "view_panel_edit" || action == "view_panel_create" || (action == "panel_create" && (method == "GET" || method == "HEAD")) {
         let task_id = parse_int(param_get(params.clone(), "task_id"), 0)
         let on_my_work = view == "my-work"
         let on_calendar = view == "calendar"
@@ -1522,13 +1357,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             mut_resp = action_ok(200, json_obj([("kind", json_str("view_panel_create")), ("task_id", "0".clone()), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
         } else {
             let .Some(_t) = task_in_active(o, task_id, ws)? else { return action_error(404, "No Task matches the given query.") }
-            if action == "view_detail" {
-                let ctx = obj_task_card_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
-                mut_resp = action_ok(200, json_obj([("kind", json_str("view_detail")), ("task_id", json_num(task_id)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
-            } else if action == "view_edit" {
-                let ctx = obj_edit_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
-                mut_resp = action_ok(200, json_obj([("kind", json_str("view_edit")), ("task_id", json_num(task_id)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
-            } else if action == "view_panel" || action == "view_panel_edit" {
+            if action == "view_panel" || action == "view_panel_edit" {
                 let ctx = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
                 let k = if action == "view_panel_edit" { "view_panel_edit" } else { "view_panel" }
                 mut_resp = action_ok(200, json_obj([("kind", json_str(k)), ("task_id", json_num(task_id)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
@@ -1544,10 +1373,39 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
     mut_resp
 }
 
+/// Who asks, and which page the changed task is on.
+struct PageBeside {
+    view: str
+    uid: i64
+    ws: i64
+    can_write: bool
+    token: str
+    query: str
+    now_iso: str
+    ws_header: str
+    today: str
+    admin: str
+    url: str
+}
+
+/// Adds what page_changes needs to draw the page beside a changed task again. The answer is the snapshot of the List or the
+/// Board, or null.
+fn add_page(o: cf.Durable, p: PageBeside, mut pairs: Vec<(str, str)>) -> str needs { cf.Storage } fails { cf.BindingError } {
+    if p.view == "my-work" {
+        pairs.push(("mywork", my_work_groups(o, p.uid, p.today)?))
+        return "null"
+    }
+    if p.view == "calendar" {
+        pairs.push(("calendar", calendar_context(o, p.uid, p.ws, p.can_write, p.today, calendar_state(p.url, p.query, p.today))?))
+        return "null"
+    }
+    page_snapshot(o, p.token, if p.view == "list" { "list" } else { "board" }, p.query, p.now_iso, p.ws_header, p.today, p.admin, p.ws)?
+}
+
 // ── Worker side: form parsing, route matching, partial/full HTML answers ─────
 
 /// The form as url-encoded text, whichever way it was sent: a script's FormData comes as
-/// multipart (attachments.js finishes a file that way). Files in it are left out, as in request.POST.
+/// multipart. Files in it are left out, as in request.POST.
 pub fn form_text(req: cf.Request) -> str {
     let ct = req.header("content-type") ?? ""
     if !std.text.ascii_lower_str(ct.clone()).starts_with("multipart/form-data") { return req.text() }
@@ -1598,7 +1456,7 @@ fn path_segs(path: str) -> Vec<str> {
 
 fn json_error_answer(out: str) -> std.json.Value { parse_json(out.clone()) ?? std.json.Value.Null }
 
-fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, html: str, token: str) {
+fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, token: str) {
     if value_bool(json_at(act.clone(), "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
     }
@@ -1644,8 +1502,7 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
         ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
         ("request_id", json_str(request_id.clone())),
         ("raw_body", json_str(raw_body.clone())),
-        ("hx_current_url", json_str(req.header("hx-current-url") ?? "")),
-        ("hx_target", json_str(req.header("hx-target") ?? "")),
+        ("page_url", json_str(page_url(req))),
         ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
     ]
     let args = json_obj(pairs)
@@ -1693,19 +1550,20 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
         res.headers.set("content-type", "text/html; charset=utf-8")
         return .Some(res)
     }
-    let html = ""
+    if kind == "__plain_error" { return .Some(html_page(i64_arg(act, "http_status", 400).to_u16(), str_arg(act, "body", ""), origin, true)) }
     if kind == "comment_files_pending" {
         let .Some(done) = finish_comment_files(ctx, req, origin, act)? else { return .Some(busy_page(ctx)) }
         data = done
         act = json_at(data, "action")
-        html = comments_answer(ctx, json_at(act, "context"), str_arg(act, "comment_error", ""))?
-    } else if kind == "__plain_error" { return .Some(html_page(i64_arg(act, "http_status", 400).to_u16(), str_arg(act, "body", ""), origin, true)) }
-    else { html = action_html(ctx, kind, act, json_at(data, "snapshot"), str_arg(act, "view", view))? }
-    let form_status = if kind == "panel_create" { i64_arg(act, "http_status", 200).to_u16() } else { 200 }
-    let res = html_page(form_status, html, origin, true)
+        kind = "comment_create"
+    }
+    let snap = json_at(data, "snapshot")
+    let shown_view = str_arg(act, "view", view)
+    let asked_by_panel = param_get(parse_json(params_json) ?? std.json.Value.Null, "panel").len() > 0
+    let res = if for_panel(ctx, kind, act, snap, shown_view, asked_by_panel)? is .Some(answer) { panel_answer(answer, origin) } else { html_page(200, action_html(ctx, kind, act, snap, shown_view)?, origin, true) }
     let trigger = str_arg(act, "trigger", "")
     if trigger.len() > 0 { hx_trigger(mut res, trigger) }
-    action_finish_cookies(ctx, mut res, act, html, token)
+    action_finish_cookies(ctx, mut res, act, token)
     .Some(res)
 }
 
@@ -1723,8 +1581,6 @@ fn is_filter_action(kind: str) -> bool {
 /// The HTML for an action that worked. `act` is the object's answer, `snap` the Board or the List after it, and
 /// `view` the page the person is on.
 fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value, view: str) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
-    let doc = json_at(act, "context")
-    let mode = str_arg(act, "mode", "")
     if is_filter_action(kind) {
         let v = build_view(ctx, snap, view, ctx.now_ms)?
         let in_menu = bool_of(act, "in_menu")
@@ -1732,20 +1588,42 @@ fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Valu
     }
     match kind {
         "bulk" | "list_move_workspace" => list_filtered(build_view(ctx, snap, "list", ctx.now_ms)?, false),
-        "task_create" | "task_update" | "view_detail" => lone_card(doc),
-        "view_edit" => card_form(ctx, doc)?,
-        "view_panel" => task_panel(ctx, doc)?,
-        "view_panel_edit" => task_form(ctx, doc)?,
-        "view_panel_create" => new_task_form(ctx, doc)?,
-        "comment_create" | "comment_delete" => comments_answer(ctx, doc, str_arg(act, "comment_error", ""))?,
-        "panel_create" => if mode == "form" { new_task_form(ctx, doc)? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
-        "panel_update" => if mode == "edit_error" { task_form(ctx, doc, str_arg(act, "form_error", ""))? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
-        "dependency" => if mode == "error" { task_panel(ctx, doc, read_as(json_at(act, "link"))?)? } else { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" },
-        "task_move" => if bool_of(act, "panel_target") { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, view)?}" } else { page_changes(ctx, act, snap, view)? },
+        "task_move" => page_changes(ctx, act, snap, view)?,
         "task_delete" => if view == "calendar" { card_removal(int_of(act, "task_id")) } else { page_changes(ctx, act, snap, view)? },
-        "task_workspace" => if mode == "moved" { task_moved(act)? } else if mode == "my-work" { "${task_panel(ctx, doc)?}\n${page_changes(ctx, act, snap, mode)?}" } else { task_panel(ctx, doc)? },
         _ => "",
     }
+}
+
+/// The answer for the task panel, or .None for an action that isn't the panel's. A card on the page moves and deletes a
+/// task too, so for those `asked_by_panel` says who asks.
+fn for_panel(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value, view: str, asked_by_panel: bool) -> Option<islands.panel.Answer> needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
+    let doc = json_at(act, "context")
+    let mode = str_arg(act, "mode", "")
+    let out = islands.panel.Answer { toast: str_of(act, "toast") }
+    match kind {
+        "view_panel" => { out.content = .Task(panel_task(doc)?) },
+        "view_panel_edit" => { out.content = .Form(panel_form(doc)?) },
+        "view_panel_create" => { out.content = .Form(panel_new_form(doc)?) },
+        "comment_create" | "comment_delete" => {
+            let task = panel_task(doc)?
+            task.comment_problem = str_of(act, "comment_error")
+            out.content = .Task(task)
+        },
+        "panel_create" if mode == "form" => { out.content = .Form(panel_new_form(doc)?) },
+        "panel_update" if mode == "edit_error" => { out.content = .Form(panel_form(doc, str_of(act, "form_error"))?) },
+        "dependency" if mode == "error" => {
+            let task = panel_task(doc)?
+            task.link_problem = str_of(act, "link_error")
+            out.content = .Task(task)
+        },
+        "panel_create" | "panel_update" | "dependency" | "task_workspace" | "task_move" | "task_delete" => {
+            if (kind == "task_move" || kind == "task_delete") && !asked_by_panel { return .None }
+            if mode == "moved" { out.content = .Moved(panel_moved(act)) } else if !(doc is .Null) { out.content = .Task(panel_task(doc)?) }
+            out.page = page_changes(ctx, act, snap, view)?
+        },
+        _ => { return .None },
+    }
+    .Some(out)
 }
 
 /// What a changed task changes on the page beside its panel: My work, the Calendar, the List, or the Board's lanes
@@ -1755,7 +1633,8 @@ fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: s
     if view == "calendar" { return calendar_update(read_as(json_at(act, "calendar"))?) }
     let v = build_view(ctx, snap, if view == "list" { "list" } else { "board" }, ctx.now_ms)?
     if view == "list" { return list_update(v) }
-    if str_arg(act, "kind", "") == "panel_create" { return board_update(v) }
+    let kind = str_of(act, "kind")
+    if kind == "panel_create" || kind == "task_workspace" { return board_update(v) }
     let changed: Vec<i64> = [int_of(act, "task_id")]
     for x in list_of(act, "touched_pks") { if x.as_i64() is .Some(id) { changed.push(id) } }
     let lanes = changed_element_ids(v, changed)
@@ -1843,8 +1722,7 @@ fn finish_comment_files(ctx: PageCtx, req: cf.Request, origin: str, act: std.jso
         ("now_epoch", json_num(now_sec2)), ("local_date", json_str(now_iso2.clone())), ("today", json_str(now_iso2.clone())),
         ("workspace_header", json_str(req.header("x-workspace-id") ?? "")),
         ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-        ("hx_current_url", json_str(req.header("hx-current-url") ?? "")),
-        ("hx_target", json_str(req.header("hx-target") ?? "")),
+        ("page_url", json_str(page_url(req))),
         ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
     ])
     let mut_out2 = ""
@@ -1905,20 +1783,16 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
         else if segs.len() == 4 && segs[1] == "lanes" && segs[3] == "hide" && segs[2].len() > 0 { action = "lane_hide".clone(); addr = json_obj([("lane_key", json_str(web.percent_decode(segs[2].clone(), true)))]) }
         else if segs.len() == 2 && segs[1] == "archive-done" { action = "archive_done".clone() }
         else if segs.len() == 3 && segs[1] == "tasks" && segs[2] == "reorder" { action = "reorder".clone(); view = "board".clone() }
-        else if segs.len() == 3 && segs[1] == "tasks" && segs[2] == "create" { action = "task_create".clone() }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "update" && seg_int(segs[2].clone()) >= 0 { action = "task_update".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "move" && seg_int(segs[2].clone()) >= 0 { action = "task_move".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "delete" && seg_int(segs[2].clone()) >= 0 { action = "task_delete".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "workspace" && seg_int(segs[2].clone()) >= 0 { action = "task_workspace".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "dependencies" && seg_int(segs[2].clone()) >= 0 { action = "dependency".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "comments" && seg_int(segs[2].clone()) >= 0 { action = "comment_create".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 6 && segs[1] == "tasks" && segs[3] == "comments" && segs[5] == "delete" && seg_int(segs[2].clone()) >= 0 && seg_int(segs[4].clone()) >= 0 { action = "comment_delete".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone()))), ("comment_id", json_num(seg_int(segs[4].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "edit" && seg_int(segs[2].clone()) >= 0 { action = "view_edit".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "panel" && seg_int(segs[2].clone()) >= 0 { action = "view_panel".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "tasks" && segs[2] == "panel" && segs[3] == "create" { action = "panel_create".clone(); allowed = "GET, POST, HEAD, OPTIONS".clone(); addr = json_obj([]) }
         else if segs.len() == 5 && segs[1] == "tasks" && segs[3] == "panel" && segs[4] == "edit" && seg_int(segs[2].clone()) >= 0 { action = "view_panel_edit".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
         else if segs.len() == 5 && segs[1] == "tasks" && segs[3] == "panel" && segs[4] == "update" && seg_int(segs[2].clone()) >= 0 { action = "panel_update".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 3 && segs[1] == "tasks" && seg_int(segs[2].clone()) >= 0 { action = "view_detail".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
     } else if segs.len() >= 2 && segs[0] == "list" {
         if segs.len() == 2 && segs[1] == "layout" { action = "layout".clone() }
         else if segs.len() == 3 && segs[1] == "groups" && segs[2] == "toggle" { action = "group_toggle".clone() }
@@ -1931,15 +1805,15 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
         if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
     }
     // View selection for shared board/list/task actions.
-    let hx_path = path_of_url(req.header("hx-current-url") ?? "")
+    let page_path = path_of_url(page_url(req))
     if action == "filter" || action == "filter_add_tag" || action == "filter_exclude_tag" || action == "layout" || action == "archive_done" || action == "saved_filter_save" || action == "saved_filter_load" || action == "saved_filter_delete" {
-        view = if hx_path == "/list/" { "list".clone() } else { "board".clone() }
+        view = if page_path == "/list/" { "list".clone() } else { "board".clone() }
     } else if action == "group_toggle" || action == "bulk" || action == "list_move_workspace" {
         view = "list".clone()
-    } else if action == "task_create" || action == "task_update" || action == "task_move" || action == "task_delete" || action == "task_workspace" || action == "dependency" || action == "comment_create" || action == "comment_delete" || action == "panel_create" || action == "panel_update" {
-        if hx_path == "/list/" { view = "list".clone() }
-        else if hx_path == "/my-work/" { view = "my-work".clone() }
-        else if hx_path == "/calendar/" { view = "calendar".clone() }
+    } else if action == "task_move" || action == "task_delete" || action == "task_workspace" || action == "dependency" || action == "comment_create" || action == "comment_delete" || action == "panel_create" || action == "panel_update" {
+        if page_path == "/list/" { view = "list".clone() }
+        else if page_path == "/my-work/" { view = "my-work".clone() }
+        else if page_path == "/calendar/" { view = "calendar".clone() }
         else { view = "board".clone() }
     }
     let q = cf.Request.query_string(req.clone())

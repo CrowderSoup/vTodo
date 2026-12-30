@@ -1,21 +1,15 @@
 /// The tags of a task, as chips. Enter or a comma makes a chip of what is typed, and the tags that the workspace already
 /// has are suggested. A hidden input carries them all to the server.
+///
+/// This is a part of an island: the island keeps its `State`, passes its messages on, and gives Enter to it while it is
+/// `focused` (panel/panel.blood).
 namespace islands.tags
 
 @derive(Eq, Show, Default, web.Wire)
-pub struct Props {
-    /// The hidden input's id. The text field's is this with "-field" after it.
-    pub id: str = ""
+pub struct State {
     pub tags: Vec<str> = []
     /// The workspace's tags.
     pub known: Vec<str> = []
-}
-
-@derive(Eq, Show, web.Wire)
-pub struct State {
-    pub id: str
-    pub tags: Vec<str>
-    pub known: Vec<str>
     pub typed: str = ""
     /// Whether the text field has the focus, and so Enter is for it.
     pub focused: bool = false
@@ -31,17 +25,18 @@ pub enum Msg {
     Enter
     Pick(str)
     Remove(str)
-    Key(str)
+    Backspace
 }
 
 /// Suggestions at a time.
 const SHOWN: u64 = 8
 
-pub fn app() -> web.App<State, Msg, Props> { web.App.from("tags", init, draw, on).listen(listen) }
+/// The key of the text field.
+pub const FIELD: str = "tags-field"
 
-fn init(move p: Props) -> State {
-    let s = State { id: p.id.clone(), tags: [], known: p.known.clone() }
-    for tag in p.tags { s.add(tag) }
+pub fn State.new(tags: Vec<str>, known: Vec<str>) -> State {
+    let s = State { known: known.clone() }
+    for tag in tags { s.add(tag) }
     s
 }
 
@@ -72,7 +67,8 @@ fn has(tags: Vec<str>, tag: str) -> bool {
     false
 }
 
-fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+/// Whether the text field should get the focus back.
+pub fn on(mut s: State, move msg: Msg) -> bool {
     match move msg {
         .Focus => { s.focused = true; s.suggesting = !s.picked; s.picked = false },
         .Leave => { s.focused = false },
@@ -97,41 +93,34 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
             s.typed = ""
             s.suggesting = false
             s.picked = true
-            cmds.focus(web.Id.root().child("field"))
         },
         .Remove(tag) => { s.tags.retain({ one => one != tag }) },
-        .Key(key) => {
-            if key == "Escape" { s.suggesting = false }
-            if key == "Backspace" && s.typed.len() == 0 { let _ = s.tags.pop() ?? "" }
-        },
+        .Backspace => { if s.typed.len() == 0 { let _ = s.tags.pop() ?? "" } },
     }
+    s.picked
 }
 
-/// Enter would send the form. This is declared without the focus too, when it does nothing: blood-web loads what shortcuts
-/// need before the island starts only if there is one from the beginning. Otherwise a quick Enter would come too early.
-fn listen(s: State, mut subs: web.Subs<Msg>) { subs.shortcut("Enter", .Enter, ignore_inputs: !s.focused, prevent: s.focused) }
-
-fn draw(s: State, mut v: web.View<Msg>) {
+/// `id` is the text field's.
+pub fn draw(s: State, id: str, mut v: web.View<islands.panel.Msg>) {
     v.div(class: "tag-input") { v =>
         v.div(class: "tag-input-chips") { v =>
             for tag in s.tags {
                 let remove = "Remove tag $tag"
                 v.span(key: tag, class: "tag-chip") { v =>
                     v.span(class: "tag-chip-label") { v => v.text(tag) }
-                    v.button("remove", "×", .Remove(tag.clone()), class: "tag-chip-remove", label: remove)
+                    v.button("remove", "×", .Tags(.Remove(tag.clone())), class: "tag-chip-remove", label: remove)
                 }
             }
         }
-        v.el("input", key: "field", class: "tag-input-field") { v =>
-            v.attr("id", "${s.id}-field")
+        v.el("input", key: FIELD, id: id, class: "tag-input-field") { v =>
             v.attr("type", "text")
             v.attr("placeholder", "Add a tag…")
             v.attr("autocomplete", "off")
             v.value(s.typed)
-            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Type(e.value.clone())) } }
-            v.on(web.KEY_DOWN) { e => if e.composing { .None } else { .Some(.Key(e.key.clone())) } }
-            v.on(web.FOCUS_IN) { _ => .Some(.Focus) }
-            v.on(web.FOCUS_OUT) { _ => .Some(.Leave) }
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Tags(.Type(e.value.clone()))) } }
+            v.on(web.KEY_DOWN) { e => if e.key == "Backspace" && !e.composing { .Some(.Tags(.Backspace)) } else { .None } }
+            v.on(web.FOCUS_IN) { _ => .Some(.Tags(.Focus)) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Tags(.Leave)) }
         }
         let found = s.suggestions()
         v.ul(class: "tag-input-suggestions") { v =>
@@ -143,55 +132,50 @@ fn draw(s: State, mut v: web.View<Msg>) {
                         // Not a stop for the Tab key, but still where a click puts the focus, also in Safari: the list
                         // shows while the focus is anywhere in the field (static/app.css).
                         v.attr("tabindex", "-1")
-                        v.on_click(.Pick(tag.clone()))
+                        v.on_click(.Tags(.Pick(tag.clone())))
                         v.text(tag)
                     }
                 }
             }
         }
     }
-    v.el("input") { v => v.attr("id", s.id); v.attr("type", "hidden"); v.attr("name", "tags"); v.attr("value", s.value()) }
+    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "tags"); v.attr("value", s.value()) }
 }
 
 test "Enter and commas make chips, and what is typed counts too" {
-    let t = web.TestApp.new(app(), Props { id: "x", tags: ["home"], known: ["Work", "Garden", "home"] })?
-    assert t.state().value() == "home"
-    t.shortcut("Enter", ignore_inputs: false)
-    t.send(.Focus)
-    t.send(.Type("err"))
-    assert t.state().value() == "home, err"
-    t.shortcut("Enter", ignore_inputs: false)
-    assert t.state().tags == ["home", "err"] && t.state().typed == ""
-    t.send(.Type("a, HOME,,b, c"))
-    assert t.state().tags == ["home", "err", "a", "b"] && t.state().typed == "c"
-    assert t.state().value() == "home, err, a, b, c"
-    assert t.render_html().contains("value=\"home, err, a, b, c\"")
+    let s = State.new(["home"], [])
+    on(mut s, .Enter)
+    on(mut s, .Focus)
+    on(mut s, .Type("err"))
+    assert s.value() == "home, err"
+    on(mut s, .Enter)
+    assert s.tags == ["home", "err"] && s.typed == ""
+    on(mut s, .Type("a, HOME,,b, c"))
+    assert s.tags == ["home", "err", "a", "b"] && s.typed == "c" && s.value() == "home, err, a, b, c"
 }
 
 test "it suggests the workspace's tags that aren't chosen yet" {
-    let t = web.TestApp.new(app(), Props { id: "x", tags: ["home"], known: ["Work", "Garden", "home", "Éclair"] })?
-    assert t.state().suggestions().len() == 0
-    t.send(.Focus)
-    assert t.state().suggestions() == ["Work", "Garden", "Éclair"]
-    t.send(.Type(" é"))
-    assert t.state().suggestions() == ["Éclair"]
-    t.send(.Pick("Éclair"))
-    assert t.state().tags == ["home", "Éclair"] && t.state().typed == ""
-    t.send(.Focus)
-    assert t.state().suggestions().len() == 0
-    t.send(.Type(""))
-    assert t.state().suggestions() == ["Work", "Garden"]
-    t.send(.Key("Escape"))
-    assert t.state().suggestions().len() == 0
+    let s = State.new(["home"], ["Work", "Garden", "home", "Éclair"])
+    assert s.suggestions().len() == 0
+    on(mut s, .Focus)
+    assert s.suggestions() == ["Work", "Garden", "Éclair"]
+    on(mut s, .Type(" é"))
+    assert s.suggestions() == ["Éclair"]
+    assert on(mut s, .Pick("Éclair"))
+    assert s.tags == ["home", "Éclair"] && s.typed == ""
+    on(mut s, .Focus)
+    assert s.suggestions().len() == 0
+    on(mut s, .Type(""))
+    assert s.suggestions() == ["Work", "Garden"]
 }
 
 test "Backspace in an empty field and × take a tag away" {
-    let t = web.TestApp.new(app(), Props { id: "x", tags: ["a", "b", "c"], known: [] })?
-    t.send(.Type("d"))
-    t.send(.Key("Backspace"))
-    assert t.state().tags.len() == 3
-    t.send(.Type(""))
-    t.send(.Key("Backspace"))
-    t.send(.Remove("a"))
-    assert t.state().value() == "b"
+    let s = State.new(["a", "b", "c"], [])
+    on(mut s, .Type("d"))
+    on(mut s, .Backspace)
+    assert s.tags.len() == 3
+    on(mut s, .Type(""))
+    on(mut s, .Backspace)
+    on(mut s, .Remove("a"))
+    assert s.value() == "b"
 }

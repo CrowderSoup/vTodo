@@ -64,7 +64,8 @@ test("a comment is written, with a file, and taken away again", async ({ as }) =
 	await openTask(page, 111);
 	const file = (name) => ({ name, mimeType: "text/plain", buffer: Buffer.from("hello\n") });
 	const comments = page.locator("#task-comments");
-	await page.locator(`${PANEL} input[data-comment-file-input]`).setInputFiles(file("note.txt"));
+	await page.locator(`${PANEL} .comment-files input[type="file"]`).setInputFiles(file("note.txt"));
+	await expect(page.locator(`${PANEL} .comment-files .tag-chip-label`)).toHaveText("note.txt");
 	await write(page, 'textarea[name="body"]', "From the browser <b onclick=\"alert(1)\">bold</b> <script>alert(1)</script>\n\n- [ ] a box");
 	await page.locator(`${PANEL} #task-comment-form [type="submit"]`).click();
 	await expect(comments).toContainText("From the browser bold");
@@ -72,16 +73,71 @@ test("a comment is written, with a file, and taken away again", async ({ as }) =
 	await expect(comments).toContainText("note.txt");
 	await settle(page);
 	expect(asked).toEqual(expect.arrayContaining(["POST /tasks/111/attachments/start/ 201", "PUT /bucket/<id> 200", "POST /board/tasks/111/comments/ 200"]));
-	await page.locator(`${PANEL} [hx-post*="/comments/"][hx-post$="/delete/"]`).last().click({ force: true });
+	await page.locator(`${PANEL} button[title="Delete comment"]`).last().click({ force: true });
 	await confirm(page);
 	await expect(comments).not.toContainText("From the browser");
-	await page.locator(`${PANEL} input[data-attachment-input]`).setInputFiles(file("on-the-task.txt"));
+	await page.locator(`${PANEL} #task-attachments input[type="file"]`).setInputFiles(file("on-the-task.txt"));
 	await expect(page.locator(PANEL)).toContainText("on-the-task.txt");
 	await expect.poll(() => asked).toContain("POST /tasks/111/attachments/finish/ 200");
 });
 
+test("the task panel: a save that fails is said, a link opens it, and Escape closes the question first", async ({ as }) => {
+	as.expectProblem(/ERR_|500/);
+	const page = await as("owner");
+	await go(page, "/board/?task=111");
+	const panel = page.locator(".task-panel"), title = page.locator(`${PANEL} .task-panel-title`);
+	await expect(title).toBeVisible();
+	expect(new URL(page.url()).search).toBe("");
+	const status = page.locator("#task-panel-status"), before = await status.inputValue();
+	const move = "**/board/tasks/111/move/";
+	await page.route(move, (route) => route.abort("connectionreset"));
+	await status.selectOption({ index: before === "done" ? 0 : 3 });
+	await expect(page.locator(`${PANEL} [role="alert"]`)).toContainText("can't be reached");
+	// What is shown is what is saved.
+	await expect(status).toHaveValue(before);
+	await page.unroute(move);
+	const lane = await task(page, 111).evaluate((card) => card.closest(".task-list").id);
+	await status.selectOption({ label: "Done" });
+	await expect(page.locator(`${PANEL} [role="alert"]`)).toHaveCount(0);
+	await expect(page.locator(`[id="${lane}"] [data-task-id="111"]`)).toHaveCount(0);
+	// The same change once more reaches the page again.
+	await status.selectOption(before);
+	await expect(page.locator(`[id="${lane}"] [data-task-id="111"]`)).toHaveCount(1);
+	await page.locator(`${PANEL} button[title="Delete task"]`).click();
+	const question = page.locator(".task-panel-question");
+	await expect(question.getByRole("button", { name: "Delete" })).toBeFocused();
+	await page.keyboard.press("Escape");
+	await expect(question).toHaveCount(0);
+	await expect(panel).toHaveClass(/open/);
+	await page.keyboard.press("Escape");
+	await expect(panel).not.toHaveClass(/open/);
+});
+
+test("a file that is dropped or pasted, and one that is too big", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/my-work/");
+	await openTask(page, 400);
+	const files = page.locator("#task-attachments");
+	const give = (type, on, name, size) => page.locator(on).evaluate((at, [type, name, size]) => {
+		const data = new DataTransfer();
+		data.items.add(new File([new Uint8Array(size)], name, { type: "text/plain" }));
+		const event = type === "drop" ? new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true })
+			: new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true });
+		at.dispatchEvent(event);
+	}, [type, name, size]);
+	await give("drop", "#task-attachments .attachment-drop", "dropped.txt", 5);
+	await expect(files.locator(".attachment-name")).toContainText(["dropped.txt"]);
+	await give("paste", "#task-panel .task-panel-title", "pasted.txt", 5);
+	await expect(files.locator(".attachment-name").filter({ hasText: "pasted.txt" })).toHaveCount(1);
+	await give("drop", "#task-attachments .attachment-drop", "big.txt", 25 * 1024 * 1024 + 1);
+	await expect(files.getByRole("alert")).toContainText("big.txt is over 25 MB");
+	await files.getByRole("button", { name: "Delete dropped.txt" }).click();
+	await confirm(page);
+	await expect(files).not.toContainText("dropped.txt");
+	await expect(files).toContainText("pasted.txt");
+});
+
 test("one task waits for another, until it doesn't", async ({ as }) => {
-	as.expectProblem(/422/);
 	const page = await as("owner");
 	await go(page, "/board/");
 	await openTask(page, 111);
@@ -91,7 +147,7 @@ test("one task waits for another, until it doesn't", async ({ as }) => {
 		await settle(page);
 	};
 	await add("nothing like this");
-	await expect(page.locator(`${PANEL} .field-help--danger`).first()).toBeVisible();
+	await expect(page.locator(`${PANEL} [role="alert"]`)).toBeVisible();
 	await add("#104");
 	const remove = page.locator(`${PANEL} button[title="Remove link to #104"]`);
 	await expect(remove).toHaveCount(1);
@@ -184,7 +240,7 @@ test("tags and who does it are picked by typing, with the keyboard and with the 
 	await go(page, "/board/");
 	await editTask(page, 111);
 	const form = page.locator(`${PANEL} #task-panel-form`);
-	const tags = form.locator("#task-panel-tags"), tag = form.locator("#task-panel-tags-field");
+	const tags = form.locator('[name="tags"]'), tag = form.locator("#task-panel-tags");
 	const chips = form.locator(".tag-input:not(.assignee-picker) .tag-chip-label");
 	const list = form.locator(".tag-input:not(.assignee-picker) .tag-input-suggestions");
 	const before = await chips.allTextContents();
@@ -211,7 +267,7 @@ test("tags and who does it are picked by typing, with the keyboard and with the 
 	await tag.pressSequentially("still typed");
 	await expect(tags).toHaveValue([...before, name, "still typed"].join(", "));
 
-	const picker = form.locator(".assignee-picker"), who = form.locator("#task-panel-assignee-field"), assignee = form.locator("#task-panel-assignee");
+	const picker = form.locator(".assignee-picker"), who = form.locator("#task-panel-assignee"), assignee = form.locator('[name="assignee"]');
 	await who.click();
 	const second = await picker.getByRole("option").nth(1).locator("span").first().textContent();
 	await page.keyboard.press("ArrowDown");
@@ -343,15 +399,15 @@ test("the Calendar: change, add and delete a task, and look at another month", a
 	await expect(day(page, "2026-11-19").locator('[data-task-id="106"]')).toHaveCount(1);
 	await page.keyboard.press("Escape");
 	await page.waitForTimeout(200);
-	await page.locator('.calendar-day-add[data-due-date="2026-11-20"]').click({ force: true });
-	await page.waitForSelector(`${PANEL} #task-panel-create-form`);
+	await page.locator('.calendar-day-add[data-panel$="due_date=2026-11-20"]').click({ force: true });
+	await page.waitForSelector(`${PANEL} #task-panel-form`);
 	await page.locator(`${PANEL} [name="title"]`).fill("Made on the Calendar");
 	await save(page);
 	await expect(day(page, "2026-11-20")).toContainText("Made on the Calendar");
 	await page.keyboard.press("Escape");
 	await page.waitForTimeout(200);
 	await openTask(page, 106);
-	await page.locator(`${PANEL} [hx-post$="/delete/"]`).first().click({ force: true });
+	await page.locator(`${PANEL} button[title="Delete task"]`).click({ force: true });
 	await confirm(page);
 	await expect(page.locator('.calendar-grid-wrap [data-task-id="106"]')).toHaveCount(0);
 	await page.locator('a[aria-label="Next month"]').click();

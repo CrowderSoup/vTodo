@@ -25,8 +25,8 @@ const PICTURES = {
 	board: { dark: true, to: (p) => go(p, "/board/") },
 	"board-task": { dark: true, to: async (p) => { await go(p, "/board/"); await openTask(p, 111); } },
 	"board-task-edit": { to: async (p) => { await go(p, "/board/"); await editTask(p, 111); } },
-	"tag-suggestions": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-tags-field").click(); } },
-	"assignee-list": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-assignee-field").click(); } },
+	"tag-suggestions": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-tags").click(); } },
+	"assignee-list": { focused: true, to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await p.locator("#task-panel-assignee").click(); } },
 	"board-new": { to: async (p) => { await go(p, "/board/"); await newTask(p); } },
 	"board-new-error": { to: async (p) => { await go(p, "/board/"); await newTask(p); await saveWithoutReason(p); } },
 	"board-edit-error": { to: async (p) => { await go(p, "/board/"); await editTask(p, 111); await saveWithoutReason(p); } },
@@ -62,7 +62,6 @@ const PICTURES = {
 for (const [name, { who = "owner", dark, focused, to }] of Object.entries(PICTURES)) for (const size of Object.keys(SIZES)) for (const theme of dark ? ["light", "dark"] : ["light"]) {
 	const full = [name, size, ...(theme === "dark" ? ["dark"] : [])].join("-");
 	test(full, async ({ as }) => {
-		if (/error/.test(name)) as.expectProblem(/422/);
 		if (name === "sign-in-failed" || name === "authorize-error") as.expectProblem(/400/);
 		if (name === "not-found") as.expectProblem(/404/);
 		const page = await as(who, { size, theme });

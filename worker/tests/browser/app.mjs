@@ -100,7 +100,7 @@ export async function go(page, path) {
 /** A task on the page: a card on the Board and the Calendar, a row in lists. */
 export const task = (page, id) => page.locator(`.task-card[data-task-id="${id}"]:visible, .task-row[data-task-id="${id}"]:visible`).first();
 export async function openTask(page, id) {
-	await page.locator(`[data-task-id="${id}"] [data-opens-panel].task-title-btn:visible, [data-task-id="${id}"] [data-panel-task]:visible`).first().click();
+	await page.locator(`[data-task-id="${id}"] [data-panel$="/${id}/panel/"]:visible`).first().click();
 	await panelOpen(page);
 }
 export async function panelOpen(page) {
@@ -109,17 +109,17 @@ export async function panelOpen(page) {
 }
 export async function editTask(page, id) {
 	await openTask(page, id);
-	await page.locator(`${PANEL} [hx-get$="/panel/edit/"]`).first().click();
+	await page.locator(`${PANEL} button[title="Edit task"]`).click();
 	await page.waitForSelector(`${PANEL} #task-panel-form`);
 	await settle(page);
 }
 export async function newTask(page) {
-	await page.locator(".page-head .new-task-btn:visible, [data-new-task]:visible").first().click();
-	await page.waitForSelector(`${PANEL} #task-panel-create-form`);
+	await page.locator(".page-head .new-task-btn:visible, .bottombar-new:visible").first().click();
+	await page.waitForSelector(`${PANEL} #task-panel-form`);
 	await settle(page);
 }
 export async function save(page) {
-	await page.locator(`${PANEL} button[type="submit"]:is([form="task-panel-create-form"], [form="task-panel-form"])`).first().click();
+	await page.locator(`${PANEL} button[form="task-panel-form"]`).click();
 	await settle(page);
 }
 /** Types in one of the Markdown editors, which stand in for a text box. */
@@ -133,14 +133,14 @@ export async function write(page, box, text) {
 	await page.keyboard.insertText(text);
 }
 export async function confirm(page) {
-	await page.locator("#confirm-modal-confirm").click();
+	await page.locator("#confirm-modal-confirm:visible, .task-panel-question .btn-danger").click();
 	await settle(page);
 }
 /** Saves the open form with a person picked and no reason given, which the server refuses. */
 export async function saveWithoutReason(page) {
 	await page.locator(`${PANEL} [name="title"]`).fill("Needs a reason");
 	await page.locator(`${PANEL} select[name="field_f12"]`).selectOption({ index: 1 });
-	await page.evaluate(() => { document.querySelector("#task-panel-create-form, #task-panel-form").noValidate = true; });
+	await page.evaluate(() => { document.querySelector("#task-panel-form").noValidate = true; });
 	await save(page);
 	await page.waitForSelector(`${PANEL} .field-help--danger`);
 }

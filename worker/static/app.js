@@ -3,8 +3,6 @@
   var draggingCard = null;
   var dropTargetCard = null;
   var dropPosition = null;
-  var notesEditor = null;
-  var commentEditor = null;
   var pendingConfirmAction = null;
 
   function getConfirmModalElements() {
@@ -128,201 +126,25 @@
     });
   }
 
-  function destroyEditors() {
-    if (notesEditor) {
-      notesEditor.destroy();
-      notesEditor = null;
-    }
-    if (commentEditor) {
-      commentEditor.destroy();
-      commentEditor = null;
-    }
-  }
-
-  // The Markdown editor for task notes and comments: vJournal's, the same in
-  // both apps (static/vendor/vsuite-theme/vsuite-editor.js, copied from
-  // vJournal by scripts/vsuite_theme.py). It's big, so it loads the first
-  // time a panel needs it, from <meta name="vsuite-editor">.
-  var editorScript = null;
-  function loadEditor() {
-    if (window.vsuiteEditor) {
-      return Promise.resolve(window.vsuiteEditor);
-    }
-    if (!editorScript) {
-      var meta = document.querySelector('meta[name="vsuite-editor"]');
-      editorScript = new Promise(function (resolve, reject) {
-        if (!meta) {
-          reject(new Error("No editor on this page."));
-          return;
-        }
-        var script = document.createElement("script");
-        script.src = meta.content;
-        script.onload = function () {
-          resolve(window.vsuiteEditor);
-        };
-        script.onerror = function () {
-          editorScript = null;
-          reject(new Error("The editor didn't load."));
-        };
-        document.head.appendChild(script);
-      });
-    }
-    return editorScript;
-  }
-
-  // The textarea stays what the form posts: the editor writes every change
-  // back to it. Until the editor loads, or if it can't, the textarea works.
-  function initTaskEditors() {
-    if (!document.getElementById("task-notes-editor") && !document.getElementById("task-comment-editor")) {
-      return;
-    }
-    loadEditor().then(function () {
-      var notesTextarea = document.getElementById("task-notes-editor");
-      if (notesTextarea && !notesTextarea.hidden) {
-        if (notesEditor) {
-          notesEditor.destroy();
-        }
-        notesEditor = window.vsuiteEditor.mount(notesTextarea, { minHeight: "180px" });
-      }
-      var commentTextarea = document.getElementById("task-comment-editor");
-      if (commentTextarea && !commentTextarea.hidden) {
-        if (commentEditor) {
-          commentEditor.destroy();
-        }
-        commentEditor = window.vsuiteEditor.mount(commentTextarea, { minHeight: "90px" });
-      }
-    }, function () {
-      /* The plain textareas still work. */
-    });
-  }
-
-  function syncEditorValue(event, editor, textareaId, fieldName) {
-    if (!editor) {
-      return;
-    }
-
-    var textarea = document.getElementById(textareaId);
-    if (!textarea) {
-      return;
-    }
-
-    var value = editor.value();
-    textarea.value = value;
-
-    var requestElement = event.detail.elt || event.target;
-    if (!requestElement || !requestElement.closest) {
-      return;
-    }
-
-    var form = requestElement.matches("form") ? requestElement : requestElement.closest("form");
-    if (form && form.contains(textarea)) {
-      // HTMX has already collected form values at configRequest time,
-      // so update the request payload directly as well as the hidden textarea.
-      event.detail.parameters[fieldName] = value;
-    }
-  }
-
-  function openTaskPanel() {
-    var panel = document.getElementById("task-panel");
-    var overlay = document.getElementById("task-panel-overlay");
-    if (!panel || !overlay) {
-      return;
-    }
-    // A task opened from the calendar's "+2 more": that list lies above the panel.
-    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
-    panel.classList.add("open");
-    overlay.classList.add("open");
-    document.body.classList.add("panel-open");
-  }
-
-  function closeTaskPanel() {
-    var panel = document.getElementById("task-panel");
-    var overlay = document.getElementById("task-panel-overlay");
-    if (!panel || !overlay) {
-      return;
-    }
-    panel.classList.remove("open");
-    overlay.classList.remove("open");
-    document.body.classList.remove("panel-open");
-    destroyEditors();
-  }
-
-  // ?task=12 opens that task's panel: how a link from another page (a task
-  // moved to another workspace, say) opens it in its project. The parameter
-  // is dropped so a reload doesn't reopen it.
-  function openTaskFromUrl() {
-    var params = new URLSearchParams(window.location.search);
-    var taskId = params.get("task");
-    if (!taskId || !/^\d+$/.test(taskId) || !window.htmx || !document.getElementById("task-panel-content")) {
-      return;
-    }
-    params.delete("task");
-    var rest = params.toString();
-    window.history.replaceState(null, "", window.location.pathname + (rest ? "?" + rest : ""));
-    openTaskInPanel(taskId, null);
-  }
-
-  // Open a task in the panel. `workspaceId` is for a task outside the active
-  // workspace (My work lists every one): the panel's requests then name that
-  // workspace in X-Workspace-Id, and the active workspace stays as it is.
-  function openTaskInPanel(taskId, workspaceId) {
-    var content = document.getElementById("task-panel-content");
-    if (workspaceId) {
-      content.dataset.workspaceId = workspaceId;
-    } else {
-      delete content.dataset.workspaceId;
-    }
-    window.htmx.ajax("GET", "/board/tasks/" + taskId + "/panel/", {
-      target: "#task-panel-content",
-      swap: "innerHTML",
-      headers: panelWorkspaceHeaders(),
-    }).then(function () {
-      openTaskPanel();
-    });
-  }
-
-  // The create form in the panel, for the active workspace. My work leaves
-  // the panel naming whichever workspace its last task was in, so clear that
-  // first or the new task would land there.
-  function openNewTaskPanel(dueDate) {
-    var content = document.getElementById("task-panel-content");
-    if (!content || !window.htmx) {
-      return;
-    }
-    delete content.dataset.workspaceId;
-    var url = "/board/tasks/panel/create/";
-    if (dueDate && /^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
-      url += "?due_date=" + dueDate;
-    }
-    window.htmx.ajax("GET", url, {
-      target: "#task-panel-content",
-      swap: "innerHTML",
-    }).then(function () {
-      openTaskPanel();
-    });
-  }
-
-  // The X-Workspace-Id header for requests made from the task panel, or none.
-  function panelWorkspaceHeaders() {
-    var content = document.getElementById("task-panel-content");
-    var id = content && content.dataset.workspaceId;
-    return id ? { "X-Workspace-Id": id } : {};
-  }
-
-  // A link marked data-panel-task opens that task in the panel, right here
-  // (data-panel-workspace names its workspace). It stays a real link, so a
+  // An element with data-panel opens that address in the task panel (packages/islands/panel). data-panel-workspace names
+  // the workspace of a task that isn't in the one on the page: My work has them all. A link stays a real link, so a
   // ctrl/cmd/middle click still opens the task's project in a new tab.
   document.addEventListener("click", function (event) {
-    var link = event.target.closest("a[data-panel-task]");
-    if (!link || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
-      return;
-    }
-    if (!window.htmx || !document.getElementById("task-panel-content")) {
+    var opener = event.target.closest("[data-panel]");
+    if (!opener || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
       return;
     }
     event.preventDefault();
-    openTaskInPanel(link.getAttribute("data-panel-task"), link.getAttribute("data-panel-workspace"));
+    // A task from the calendar's "+2 more": that list lies above the panel.
+    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
+    var panel = document.getElementById("open-panel");
+    panel.value = JSON.stringify({ url: opener.dataset.panel, workspace: opener.dataset.panelWorkspace || "" });
+    panel.dispatchEvent(new Event("change", { bubbles: true }));
   });
+
+  function isPanelOpen() {
+    return !!document.querySelector(".task-panel.open");
+  }
 
   // A group that's only counted until it's opened (lazy_group in
   // app/views/my_work.blood: My work's Later, the calendar's No due date). Opening it fetches the
@@ -460,7 +282,6 @@
   // after each sidebar click (hx-boost swaps the whole body, so anything
   // bound to an element inside it is bound again).
   function initPage() {
-    openTaskFromUrl();
     initProjectGroups();
 
     var confirmElements = getConfirmModalElements();
@@ -563,18 +384,13 @@
       } else {
         window.location.assign(nextUrl);
       }
-      return;
     }
-    // The panel and its editors are about to go with the old body.
-    destroyEditors();
   });
 
   document.addEventListener("htmx:afterSwap", function (event) {
     if (!isBoostedPage(event)) {
       return;
     }
-    // htmx keeps <body>'s own classes, such as the open panel's.
-    document.body.className = "";
     setSidebarOpen(false);
   });
 
@@ -642,10 +458,6 @@
       if (isConfirmModalOpen()) {
         return;
       }
-      // The first one closes only the list of suggestions, which its island does.
-      if (!document.querySelector(".tag-input-field:focus ~ .tag-input-suggestions:not([hidden])")) {
-        closeTaskPanel();
-      }
       setSidebarOpen(false);
     }
   }, true);
@@ -659,7 +471,10 @@
       return island.root.isConnected;
     });
     if (window.__bwBoot) {
-      event.detail.elt.querySelectorAll("[data-bw-island]").forEach(function (root) { window.__bwBoot(root); });
+      var brought = event.detail.elt;
+      (brought.matches("[data-bw-island]") ? [brought] : brought.querySelectorAll("[data-bw-island]")).forEach(function (root) {
+        window.__bwBoot(root);
+      });
     }
   });
 
@@ -785,19 +600,10 @@
   // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
   document.addEventListener("click", function (event) {
-    var target = event.target.closest("[data-close-panel], [data-new-task], [data-confirm]");
-    if (!target) {
-      return;
-    }
-    if (target.hasAttribute("data-confirm")) {
-      if (!window.confirm(target.getAttribute("data-confirm"))) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    } else if (target.hasAttribute("data-close-panel")) {
-      closeTaskPanel();
-    } else if (target.hasAttribute("data-new-task")) {
-      openNewTaskPanel(target.getAttribute("data-due-date"));
+    var target = event.target.closest("[data-confirm]");
+    if (target && !window.confirm(target.getAttribute("data-confirm"))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
     }
   }, true);
 
@@ -811,41 +617,8 @@
   });
 
   document.addEventListener("htmx:afterRequest", function (event) {
-    var elt = event.detail && event.detail.elt;
-    if (!elt || !elt.closest) {
-      return;
-    }
-    if (elt.closest("[data-opens-panel]")) {
-      openTaskPanel();
-    } else if (elt.closest("[data-closes-panel]")) {
-      closeTaskPanel();
-    } else if (elt.matches("form[data-reset-after]")) {
-      elt.reset();
-    }
-  });
-
-  document.addEventListener("htmx:configRequest", function (event) {
-    var panel = document.getElementById("task-panel-content");
-    if (panel && event.detail.elt && panel.contains(event.detail.elt)) {
-      Object.assign(event.detail.headers, panelWorkspaceHeaders());
-    }
-
-    syncEditorValue(event, notesEditor, "task-notes-editor", "notes");
-    syncEditorValue(event, commentEditor, "task-comment-editor", "body");
-  });
-
-  document.addEventListener("htmx:afterSettle", function (event) {
-    if (event.target.id === "task-panel-content") {
-      var panel = document.getElementById("task-panel");
-      if (panel && panel.classList.contains("open")) {
-        initTaskEditors();
-      }
-    }
-  });
-
-  document.addEventListener("htmx:afterRequest", function (event) {
-    if (event.target.id === "task-comment-form" && event.detail.successful && commentEditor) {
-      commentEditor.setValue("");
+    if (event.detail.elt.matches("form[data-reset-after]")) {
+      event.detail.elt.reset();
     }
   });
 
@@ -935,19 +708,6 @@
 
   document.body.addEventListener("vtodoToast", function (event) {
     showToast(event.detail && event.detail.value);
-  });
-
-  // A task moved to another workspace from its panel: redraw the page's
-  // tasks through the filter bar, the way a filter change does.
-  document.body.addEventListener("vtodoTaskMoved", function () {
-    var form = document.getElementById("board-filter-form");
-    if (form && document.getElementById("task-list-content") && window.htmx) {
-      window.htmx.ajax("POST", form.getAttribute("hx-post"), {
-        source: form,
-        target: "#task-list-content",
-        swap: "innerHTML",
-      });
-    }
   });
 
   // --- select mode: the list ------------------------------------------------
@@ -1130,7 +890,7 @@
   });
 
   document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && selecting() && !document.body.classList.contains("panel-open")) {
+    if (event.key === "Escape" && selecting() && !isPanelOpen()) {
       endSelecting();
     }
   });
@@ -1147,7 +907,7 @@
   // the Board and back. Not while typing, or while something lies above the page.
   document.addEventListener("keydown", function (event) {
     if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.target.isContentEditable ||
-        event.target.matches("input, textarea, select") || document.body.classList.contains("panel-open") ||
+        event.target.matches("input, textarea, select") || isPanelOpen() ||
         document.querySelector("dialog[open], :popover-open")) {
       return;
     }
@@ -1169,28 +929,4 @@
       }
     }
   });
-
-  window.openTaskPanel = openTaskPanel;
-  // A custom field that asks for a reason (Waiting on): picking someone new
-  // makes the reason box required, so the browser asks before the server
-  // has to (apps/tasks/fields.py checks again).
-  document.addEventListener("change", function (event) {
-    var select = event.target;
-    if (!select.matches || !select.matches("select[data-asks-reason]")) {
-      return;
-    }
-    var reason = document.getElementById(select.getAttribute("data-asks-reason"));
-    if (!reason) {
-      return;
-    }
-    var changed = select.value !== "" && select.value !== select.getAttribute("data-initial");
-    reason.required = changed;
-    if (changed) {
-      reason.focus();
-    }
-  });
-
-  window.openNewTaskPanel = openNewTaskPanel;
-  window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
-  window.closeTaskPanel = closeTaskPanel;
 })();
