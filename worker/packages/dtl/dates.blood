@@ -1,0 +1,195 @@
+/// PHP-style date formats, as the `date` filter and `{% now %}` take them.
+namespace dtl
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTHS_AP: [str; 12] = ["Jan.", "Feb.", "March", "April", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
+priv const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+priv fn civil(d: DateTime) -> std.time.Date {
+    std.time.Date { year: d.year, month: std.time.Month(d.month), day: std.time.Day(d.day) }
+}
+
+/// 0 is Monday.
+priv fn weekday(d: DateTime) -> u64 {
+    let days = std.time.days_from_civil(civil(d)) + 3
+    (days - std.i64.div_floor(days, 7) * 7).to_u64()
+}
+
+priv fn day_of_year(d: DateTime) -> i64 {
+    let first = DateTime { year: d.year, month: 1, day: 1 }
+    std.time.days_from_civil(civil(d)) - std.time.days_from_civil(civil(first)) + 1
+}
+
+priv fn weeks_in(year: i32) -> i64 {
+    let first = weekday(DateTime { year, month: 1, day: 1 })
+    if first == 3 || (first == 2 && std.time.is_leap(year)) { 53 } else { 52 }
+}
+
+/// The ISO year and week.
+priv fn iso_week(d: DateTime) -> (i32, i64) {
+    let week = (day_of_year(d) - weekday(d).to_i64() + 9) / 7
+    if week < 1 { return (d.year - 1, weeks_in(d.year - 1)) }
+    if week > weeks_in(d.year) { return (d.year + 1, 1) }
+    (d.year, week)
+}
+
+/// The names Django's settings give to formats.
+priv fn named(format: str) -> str {
+    match format {
+        "DATE_FORMAT" => "N j, Y",
+        "DATETIME_FORMAT" => "N j, Y, P",
+        "TIME_FORMAT" => "P",
+        "YEAR_MONTH_FORMAT" => "F Y",
+        "MONTH_DAY_FORMAT" => "F j",
+        "SHORT_DATE_FORMAT" => "m/d/Y",
+        "SHORT_DATETIME_FORMAT" => "m/d/Y P",
+        _ => format.clone(),
+    }
+}
+
+/// Formats a date. Fails when a date without a time is asked for its time, as Django does.
+pub fn format_date(d: DateTime, given: str) -> str fails { Error } {
+    let format = named(given)
+    let out: str = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let c = format.byte(i)
+        if c == '\\' && i + 1 < format.len() {
+            i += 1
+            let end = i + 1
+            while end < format.len() && !format.is_char_boundary(end) { end += 1 }
+            out.push(format[i..end])
+            i = end
+            continue
+        }
+        if !d.has_time && has_byte("aAefgGhHiOPsTuZ", c) {
+            let letter = sub(format, i, i + 1)
+            fail Error {
+                kind: .Render
+                message: "The format for date objects may not contain time-related format specifiers (found '$letter')."
+            }
+        }
+        let end = i + 1
+        while end < format.len() && !format.is_char_boundary(end) { end += 1 }
+        let raw = sub(format, i, end)
+        out.push(piece(d, c, raw))
+        i = end
+    }
+    out
+}
+
+priv fn twelve(d: DateTime) -> i64 { if d.hour % 12 == 0 { 12 } else { (d.hour % 12).to_i64() } }
+
+priv fn short_time(d: DateTime) -> str {
+    if d.minute == 0 { "${twelve(d)}" } else { "${twelve(d)}:${pad(d.minute.to_i64(), 2)}" }
+}
+
+priv fn zone(d: DateTime) -> str {
+    if !d.aware || d.offset == 0 { return "UTC" }
+    "UTC${offset_text(d.offset, ":")}"
+}
+
+priv fn piece(d: DateTime, c: u8, raw: str) -> str {
+    let month: str = MONTHS[d.month.to_u64() - 1].clone()
+    let day: i64 = d.day.to_i64()
+    match c {
+        'a' => if d.hour > 11 { "p.m." } else { "a.m." },
+        'A' => if d.hour > 11 { "PM" } else { "AM" },
+        'b' => sub(month, 0, 3).lower(),
+        'c' => iso(d, "T"),
+        'd' => pad(day, 2),
+        'D' => sub(DAYS[weekday(d)], 0, 3),
+        'e' => if d.aware { zone(d) } else { "" },
+        'E' | 'F' => month,
+        'f' => short_time(d),
+        'g' => "${twelve(d)}",
+        'G' => "${d.hour}",
+        'h' => pad(twelve(d), 2),
+        'H' => pad(d.hour.to_i64(), 2),
+        'i' => pad(d.minute.to_i64(), 2),
+        'I' => if d.has_time { "0" } else { "" },
+        'j' => "$day",
+        'l' => DAYS[weekday(d)].clone(),
+        'L' => if std.time.is_leap(d.year) { "True" } else { "False" },
+        'm' => pad(d.month.to_i64(), 2),
+        'M' => sub(month, 0, 3),
+        'n' => "${d.month}",
+        'N' => MONTHS_AP[d.month.to_u64() - 1].clone(),
+        'o' => "${iso_week(d).0}",
+        'O' => offset_text(d.offset, ""),
+        'P' => {
+            if d.minute == 0 && d.hour == 0 { "midnight" }
+            else if d.minute == 0 && d.hour == 12 { "noon" }
+            else { "${short_time(d)} ${if d.hour > 11 { "p.m." } else { "a.m." }}" }
+        }
+        'r' => "${sub(DAYS[weekday(d)], 0, 3)}, ${pad(day, 2)} ${sub(month, 0, 3)} ${pad(d.year.to_i64(), 4)} ${pad(d.hour.to_i64(), 2)}:${pad(d.minute.to_i64(), 2)}:${pad(d.second.to_i64(), 2)} ${offset_text(d.offset, "")}",
+        's' => pad(d.second.to_i64(), 2),
+        'S' => {
+            if day >= 11 && day <= 13 { "th" }
+            else if day % 10 == 1 { "st" }
+            else if day % 10 == 2 { "nd" }
+            else if day % 10 == 3 { "rd" }
+            else { "th" }
+        }
+        't' => "${std.time.days_in_month(d.year, std.time.Month(d.month))}",
+        'T' => zone(d),
+        'u' => pad(d.micro.to_i64(), 6),
+        'U' => "${d.seconds()}",
+        'w' => "${(weekday(d) + 1) % 7}",
+        'W' => "${iso_week(d).1}",
+        'y' => pad(d.year.to_i64() % 100, 2),
+        'Y' => pad(d.year.to_i64(), 4),
+        'z' => "${day_of_year(d)}",
+        'Z' => "${d.offset.to_i64() * 60}",
+        _ => raw.clone(),
+    }
+}
+
+/// How a date looks in `{{ }}` without a filter.
+pub fn default_date(d: DateTime) -> str {
+    format_date(d, if d.has_time { "DATETIME_FORMAT" } else { "DATE_FORMAT" }) ?? ""
+}
+
+priv fn unit(n: i64, name: str) -> str { "$n\u{a0}$name${if n == 1 { "" } else { "s" }}" }
+
+/// `timesince`: up to two units that are next to each other, such as "1 week, 3 days".
+pub fn since(from: DateTime, to: DateTime) -> str {
+    // Months are counted in the first date's time zone.
+    let now = shift(to, from.offset)
+    let total = now.seconds() - from.seconds()
+    if total <= 0 { return unit(0, "minute") }
+    let months = (now.year.to_i64() - from.year.to_i64()) * 12 + now.month.to_i64() - from.month.to_i64()
+    let later = from.day > now.day || (from.day == now.day && clock(from) > clock(now))
+    if later { months -= 1 }
+    let left = total
+    if months > 0 {
+        let at = from.year.to_i64() * 12 + from.month.to_i64() - 1 + months
+        let month = (at % 12 + 1).to_u8()
+        let most: u8 = if month == 2 { 28 } else { std.time.days_in_month(2001, std.time.Month(month)) }
+        let pivot = DateTime { year: (at / 12).to_i32(), month, day: std.num.min(from.day, most), ..from }
+        left = now.seconds() - pivot.seconds()
+    }
+    let counts: [i64; 6] = [months / 12, months % 12, left / 604800, left % 604800 / 86400, left % 86400 / 3600, left % 3600 / 60]
+    let names: [str; 6] = ["year", "month", "week", "day", "hour", "minute"]
+    let i: u64 = 0
+    while i < 6 && counts[i] == 0 { i += 1 }
+    if i == 6 { return unit(0, "minute") }
+    let out = unit(counts[i], names[i])
+    if i < 5 && counts[i + 1] != 0 { out.push(", ${unit(counts[i + 1], names[i + 1])}") }
+    out
+}
+
+priv fn clock(d: DateTime) -> i64 { d.hour.to_i64() * 3600 + d.minute.to_i64() * 60 + d.second.to_i64() }
+
+/// The same moment, `offset` minutes east of UTC.
+pub fn shift(d: DateTime, offset: i32) -> DateTime {
+    let local = d.seconds() + offset.to_i64() * 60
+    let days = std.i64.div_floor(local, 86400)
+    let rest = local - days * 86400
+    let date = std.time.civil_from_days(days)
+    DateTime {
+        year: date.year, month: date.month, day: date.day
+        hour: (rest / 3600).to_u8(), minute: (rest % 3600 / 60).to_u8(), second: (rest % 60).to_u8()
+        micro: d.micro, offset, aware: d.aware, has_time: true
+    }
+}

@@ -1,350 +1,58 @@
-/// The List and Board toolbar, filter menu, chips and Display popover.
+/// What the Board and the List both show: where you are (templates/board/_scope_heading.html), and the bar with the
+/// filters and how the tasks are laid out (_filter_bar.html).
 namespace vtodo
 
-pub fn archive_done_html(v: TaskView) -> str {
-    if v.done_tasks <= 0 || !v.can_write { return "".clone() }
-    let s = ""
-    s.push("<form hx-post=\"/board/archive-done/\"\n")
-    s.push("      hx-target=\"#task-list-content\"\n")
-    s.push("      hx-swap=\"innerHTML\"\n")
-    s.push("      hx-confirm=\"Archive ${v.done_tasks} done task${plural_s(v.done_tasks)}?\">\n")
-    s.push("  <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    s.push("  <button type=\"submit\" class=\"menu-item\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-archive\"/></svg>Archive done tasks<span class=\"menu-hint\">${v.done_tasks}</span></button>\n")
-    s.push("</form>")
-    s
+/// Pairs of a value and its label, for the choices of a form.
+pub fn shown_choices(pairs: Vec<(str, str)>) -> Shown {
+    let out: Vec<Shown> = []
+    for p in pairs { out.push(.List([.Text(p.0.clone()), .Text(p.1.clone())])) }
+    .List(move out)
 }
 
-pub fn hidden_hint_html(v: TaskView) -> str {
-    if v.active_count > 0 && v.hidden_tasks > 0 {
-        return "<span class=\"filter-hidden-hint\">${v.hidden_tasks} of ${v.total_tasks} hidden</span>".clone()
+const PROJECT_COLORS: [(str, str); 8] = [
+    ("marigold", "Marigold"), ("teal", "Teal"), ("copper", "Copper"), ("rose", "Rose"), ("plum", "Plum"), ("sky", "Sky"), ("sage", "Sage"), ("slate", "Slate"),
+]
+
+/// What a card can show, and whether it does.
+const CARD_PROPS: [(str, str); 6] = [("id", "ID"), ("tags", "Tags"), ("fields", "Fields"), ("due", "Due date"), ("assignee", "Assignee"), ("files", "Files")]
+
+fn shown_menu(menu: Vec<MenuEntry>) -> Shown {
+    let out: Vec<Shown> = []
+    for entry in menu {
+        let options: Vec<Shown> = []
+        for o in entry.options { options.push(.Dict([("value", .Text(o.value.clone())), ("label", .Text(o.label.clone())), ("color", .Text(o.color.clone())), ("checked", .Bool(o.checked))])) }
+        let picked: Vec<Shown> = []
+        for x in entry.picked { picked.push(.Dict([("label", .Text(x.label.clone())), ("color", .Text(x.color.clone()))])) }
+        out.push(.Dict([
+            ("key", .Text(entry.key.clone())), ("name", .Text(entry.name.clone())), ("label", .Text(entry.label.clone())), ("icon", .Text(entry.icon.clone())),
+            ("options", .List(move options)), ("picked", .List(move picked)),
+        ]))
     }
-    "".clone()
+    .List(move out)
 }
 
-fn layout_form_board(v: TaskView) -> str {
-    let s = ""
-    s.push("      <form class=\"list-layout-form\"\n")
-    s.push("            hx-post=\"/list/layout/\"\n")
-    s.push("            hx-target=\"#task-list-content\"\n")
-    s.push("            hx-swap=\"innerHTML\"\n")
-    s.push("            hx-trigger=\"change, submit\">\n")
-    s.push("        <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    s.push("        <label class=\"list-control\">\n")
-    s.push("          <span class=\"list-control-label\">Columns</span>\n")
-    s.push("          <select name=\"columns\" aria-label=\"Columns\">\n")
-    for opt in v.column_options.clone() {
-        let sel = if v.layout_columns == opt.0 { "selected" } else { "" }
-        s.push("            <option value=\"${html_esc(opt.0)}\" ${sel}>${html_esc(opt.1)}</option>\n")
+/// Everything but the tasks.
+pub fn view_data(ctx: PageCtx, v: TaskView) -> Vec<(str, Shown)> {
+    let saved: Vec<Shown> = []
+    for x in v.saved { saved.push(.Dict([("id", .Int(x.0)), ("name", .Text(x.1.clone()))])) }
+    let props: Vec<Shown> = []
+    for x in CARD_PROPS { props.push(.Dict([("key", .Text(x.0.clone())), ("label", .Text(x.1.clone())), ("shown", .Bool(!v.filter.hidden_props.contains(x.0)))])) }
+    let project: Shown = .None
+    if v.current_project is .Some(p) {
+        project = .Dict([("id", .Int(p.id)), ("name", .Text(p.name.clone())), ("color", .Text(p.color.clone())), ("is_archived", .Bool(p.is_archived))])
     }
-    s.push("          </select>\n")
-    s.push("        </label>\n")
-    s.push("        <div class=\"list-control\">\n")
-    s.push("          <span class=\"list-control-label\">Ordering</span>\n")
-    s.push("          <span class=\"list-control-pair\">\n")
-    s.push("            <select name=\"sort\" aria-label=\"Ordering\">\n")
-    for opt in v.sort_options.clone() {
-        let sel = if v.layout_sort == opt.0 { "selected" } else { "" }
-        s.push("              <option value=\"${html_esc(opt.0)}\" ${sel}>${html_esc(opt.1)}</option>\n")
-    }
-    s.push("            </select>\n")
-    s.push("            <button type=\"submit\"\n")
-    s.push("                    class=\"btn-ghost btn-small list-sort-dir\"\n")
-    s.push("                    name=\"sort_dir\"\n")
-    let dir_value = if v.layout_sort_desc { "asc" } else { "desc" }
-    s.push("                    value=\"${dir_value}\"\n")
-    let dir_title = if v.layout_sort_desc { "Descending: click for ascending" } else { "Ascending: click for descending" }
-    s.push("                    title=\"${dir_title}\"\n")
-    let dir_aria = if v.layout_sort_desc { "Sorted descending" } else { "Sorted ascending" }
-    s.push("                    aria-label=\"${dir_aria}\">\n")
-    let arrow = if v.layout_sort_desc { "↓" } else { "↑" }
-    s.push("              ${arrow}\n")
-    s.push("            </button>\n")
-    s.push("          </span>\n")
-    s.push("        </div>\n")
-    s.push("      </form>\n")
-    s
-}
-
-fn layout_form_list(v: TaskView) -> str {
-    let s = ""
-    s.push("      <form class=\"list-layout-form\"\n")
-    s.push("            hx-post=\"/list/layout/\"\n")
-    s.push("            hx-target=\"#task-list-content\"\n")
-    s.push("            hx-swap=\"innerHTML\"\n")
-    s.push("            hx-trigger=\"change, submit\">\n")
-    s.push("        <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    s.push("        <label class=\"list-control\">\n")
-    s.push("          <span class=\"list-control-label\">Group by</span>\n")
-    s.push("          <select name=\"group\" aria-label=\"Group by\">\n")
-    for opt in v.group_options.clone() {
-        let sel = if v.layout_group == opt.0 { "selected" } else { "" }
-        s.push("            <option value=\"${html_esc(opt.0)}\" ${sel}>${html_esc(opt.1)}</option>\n")
-    }
-    s.push("          </select>\n")
-    s.push("        </label>\n")
-    s.push("        <div class=\"list-control\">\n")
-    s.push("          <span class=\"list-control-label\">Sort by</span>\n")
-    s.push("          <span class=\"list-control-pair\">\n")
-    s.push("            <select name=\"sort\" aria-label=\"Sort by\">\n")
-    for opt in v.sort_options.clone() {
-        let sel = if v.layout_sort == opt.0 { "selected" } else { "" }
-        s.push("              <option value=\"${html_esc(opt.0)}\" ${sel}>${html_esc(opt.1)}</option>\n")
-    }
-    s.push("            </select>\n")
-    s.push("            <button type=\"submit\"\n")
-    s.push("                    class=\"btn-ghost btn-small list-sort-dir\"\n")
-    s.push("                    name=\"sort_dir\"\n")
-    let dir_value = if v.layout_sort_desc { "asc" } else { "desc" }
-    s.push("                    value=\"${dir_value}\"\n")
-    let dir_title = if v.layout_sort_desc { "Descending: click for ascending" } else { "Ascending: click for descending" }
-    s.push("                    title=\"${dir_title}\"\n")
-    let dir_aria = if v.layout_sort_desc { "Sorted descending" } else { "Sorted ascending" }
-    s.push("                    aria-label=\"${dir_aria}\">\n")
-    let arrow = if v.layout_sort_desc { "↓" } else { "↑" }
-    s.push("              ${arrow}\n")
-    s.push("            </button>\n")
-    s.push("          </span>\n")
-    s.push("        </div>\n")
-    s.push("      </form>\n")
-    s.push("      <label class=\"display-switch\">\n")
-    s.push("        <span>Show done tasks</span>\n")
-    s.push("        <input type=\"checkbox\"\n")
-    s.push("               role=\"switch\"\n")
-    s.push("               name=\"show_done\"\n")
-    s.push("               value=\"1\"\n")
-    s.push("               form=\"board-filter-form\"\n")
-    let checked = if v.layout_show_done { "checked" } else { "" }
-    s.push("               ${checked}\n")
-    s.push("               hx-post=\"/board/filter/\"\n")
-    s.push("               hx-include=\"#board-filter-form\"\n")
-    s.push("               hx-target=\"#task-list-content\"\n")
-    s.push("               hx-swap=\"innerHTML\">\n")
-    s.push("      </label>\n")
-    s
-}
-
-pub fn filter_bar_html(ctx: PageCtx, v: TaskView) -> str {
-    let s = ""
-    let label_tools = if v.list_view { "List" } else { "Board" }
-    let mut_hidden_props = ""
-    for i in 0..v.filter.hidden_props.len() {
-        if i > 0 { mut_hidden_props.push(" ") }
-        mut_hidden_props.push(v.filter.hidden_props[i].clone())
-    }
-    s.push("<div class=\"view-bar\" role=\"toolbar\" aria-label=\"${label_tools} tools\" data-hide-props=\"${html_esc(mut_hidden_props)}\">\n")
-    s.push("  <div class=\"filter-bar-trigger-container\">\n")
-    let trig_cls = if v.active_count > 0 { "btn-ghost btn-small icon-only filter-bar-trigger is-on" } else { "btn-ghost btn-small icon-only filter-bar-trigger" }
-    let filter_label = if v.active_count > 0 { "Filter (${v.active_count} on)" } else { "Filter" }
-    s.push("    <button class=\"${trig_cls}\"\n")
-    s.push("            type=\"button\" data-disclosure-toggle data-filter-trigger aria-haspopup=\"true\"\n")
-    s.push("            aria-label=\"${filter_label}\" title=\"Filter (F)\">\n")
-    s.push("      <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-filter\"/></svg>")
-    if v.active_count > 0 { s.push("<span class=\"filter-count-badge\">${v.active_count}</span>") }
-    s.push("\n    </button>\n\n")
-    s.push("    <div class=\"filter-bar-popover filter-menu\" data-popover=\"filter\" data-filter-menu>\n")
-    s.push("      <div class=\"filter-menu-search\">\n")
-    s.push("        <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-search\"/></svg>\n")
-    s.push("        <input type=\"text\" data-filter-menu-q placeholder=\"Search or filter…\" aria-label=\"Search tasks, or find a filter\" autocomplete=\"off\" spellcheck=\"false\">\n")
-    s.push("      </div>\n\n")
-    s.push("      <form id=\"board-filter-form\"\n")
-    s.push("            class=\"filter-menu-form\"\n")
-    s.push("            hx-post=\"/board/filter/\"\n")
-    s.push("            hx-target=\"#task-list-content\"\n")
-    s.push("            hx-swap=\"innerHTML\"\n")
-    s.push("            hx-trigger=\"change\">\n")
-    s.push("        <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    s.push("        <input type=\"hidden\" id=\"board-filter-q\" name=\"q\" value=\"${html_esc(v.filter.q.clone())}\">\n")
-    let show_done_val = if v.list_view || !v.filter.show_done { "0" } else { "1" }
-    s.push("        <input type=\"hidden\" name=\"show_done\" value=\"${show_done_val}\">\n")
-    for tag in v.filter.exclude_tags.clone() {
-        s.push("<input type=\"checkbox\" name=\"exclude_tags\" value=\"${html_esc(tag)}\" checked hidden>")
-    }
-    s.push("\n\n")
-    s.push("        <div class=\"filter-menu-pane\" data-menu-pane=\"\">\n")
-    s.push("          <button type=\"button\" class=\"menu-item filter-menu-search-hit\" data-filter-search hidden>\n")
-    s.push("            <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-search\"/></svg><span>Search titles for “<span data-filter-search-text></span>”</span><span class=\"menu-hint\">Enter</span>\n")
-    s.push("          </button>\n")
-    s.push("          <p class=\"menu-label\" data-menu-heading>Filter by</p>\n")
-    for entry in v.menu.clone() {
-        s.push("          <button type=\"button\" class=\"menu-item\" data-menu-open=\"${html_esc(entry.key.clone())}\" data-menu-text=\"${html_esc(entry.label.clone())}\">\n")
-        s.push("            <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#${html_esc(entry.icon.clone())}\"/></svg><span>${html_esc(entry.label.clone())}</span>\n")
-        if entry.picked.len() > 0 { s.push("            <span class=\"menu-count\">${entry.picked.len()}</span>\n") }
-        s.push("            <span class=\"menu-chev\" aria-hidden=\"true\">›</span>\n")
-        s.push("          </button>\n")
-    }
-    if v.saved.len() > 0 {
-        s.push("          <div class=\"menu-sep\" data-menu-browse></div>\n")
-        s.push("          <button type=\"button\" class=\"menu-item\" data-menu-open=\"saved\" data-menu-text=\"Saved views\">\n")
-        s.push("            <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><span>Saved views</span>\n")
-        s.push("            <span class=\"menu-chev\" aria-hidden=\"true\">›</span>\n")
-        s.push("          </button>\n")
-    }
-    s.push("        </div>\n\n")
-    for entry in v.menu.clone() {
-        s.push("        <div class=\"filter-menu-pane\" data-menu-pane=\"${html_esc(entry.key.clone())}\" role=\"group\" aria-label=\"${html_esc(entry.label.clone())}\" hidden>\n")
-        s.push("          <button type=\"button\" class=\"menu-item menu-back\" data-menu-back>‹ ${html_esc(entry.label.clone())}</button>\n")
-        if entry.options.len() == 0 {
-            let empty: str = if entry.key == "tags" { "No tags on these tasks yet." } else { "Nothing to choose." }
-            s.push("          <p class=\"menu-empty\">${empty}</p>\n")
-        } else {
-            for option in entry.options.clone() {
-                s.push("          <label class=\"menu-item menu-check\" data-menu-option data-menu-text=\"${html_esc(option.label.clone())} ${html_esc(entry.label.clone())}\">\n")
-                let checked = if option.checked { " checked" } else { "" }
-                s.push("            <input type=\"checkbox\" name=\"${html_esc(entry.name.clone())}\" value=\"${html_esc(option.value.clone())}\"${checked}>\n")
-                if option.color.len() > 0 { s.push("            <span class=\"project-dot\" data-color=\"${html_esc(option.color.clone())}\" aria-hidden=\"true\"></span>\n") }
-                s.push("            <span class=\"menu-option-label\">${html_esc(option.label.clone())}</span>\n")
-                s.push("            <span class=\"menu-option-field\">${html_esc(entry.label.clone())}</span>\n")
-                s.push("          </label>\n")
-            }
-        }
-        s.push("        </div>\n")
-    }
-    s.push("      </form>\n\n")
-    if v.saved.len() > 0 {
-        s.push("      <div class=\"filter-menu-pane\" data-menu-pane=\"saved\" hidden>\n")
-        s.push("        <button type=\"button\" class=\"menu-item menu-back\" data-menu-back>‹ Saved views</button>\n")
-        for sf in v.saved.clone() {
-            let current = sf.1 == v.active_saved_name
-            let cls = if current { "menu-item is-current" } else { "menu-item" }
-            s.push("        <button type=\"button\" class=\"${cls}\"\n")
-            s.push("                data-menu-option data-menu-text=\"${html_esc(sf.1.clone())} Saved view\"\n")
-            s.push("                hx-post=\"/board/filters/${sf.0}/load/\"\n")
-            s.push("                hx-target=\"#task-list-content\"\n")
-            s.push("                hx-swap=\"innerHTML\">\n")
-            s.push("          <span class=\"menu-option-label\">${html_esc(sf.1.clone())}</span>\n")
-            s.push("          <span class=\"menu-option-field\">Saved view</span>\n")
-            if current { s.push("          <svg class=\"i sm menu-current\" aria-label=\"Showing now\"><use href=\"#i-check\"/></svg>\n") }
-            s.push("        </button>\n")
-        }
-        s.push("      </div>\n")
-    }
-    s.push("      <p class=\"menu-empty\" data-menu-nothing hidden>No filters match. Press Enter to search titles.</p>\n")
-    s.push("    </div>\n")
-    s.push("  </div>\n\n")
-    s.push("  <div class=\"filter-bar-trigger-container\">\n")
-    s.push("    <button class=\"btn-ghost btn-small icon-only filter-bar-trigger\" type=\"button\" data-disclosure-toggle aria-haspopup=\"true\" aria-label=\"Display\" title=\"Display\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-sliders\"/></svg></button>\n")
-    s.push("    <div class=\"filter-bar-popover display-popover\" data-popover=\"display\">\n")
-    s.push("      <nav class=\"view-tabs view-tabs--full\" aria-label=\"View\">\n")
-    if v.list_view {
-        s.push("        <a class=\"is-active\" aria-current=\"page\" href=\"/list/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-list\"/></svg>List</a>\n")
-        s.push("        <a href=\"/board/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-board\"/></svg>Board</a>\n")
-    } else {
-        s.push("        <a href=\"/list/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-list\"/></svg>List</a>\n")
-        s.push("        <a class=\"is-active\" aria-current=\"page\" href=\"/board/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-board\"/></svg>Board</a>\n")
-    }
-    s.push("      </nav>\n\n")
-    if v.list_view { s.push(layout_form_list(v.clone())) } else { s.push(layout_form_board(v.clone())) }
-    s.push("\n")
-    s.push("      <form class=\"display-props\"\n")
-    s.push("            hx-post=\"/list/layout/\"\n")
-    s.push("            hx-target=\"#task-list-content\"\n")
-    s.push("            hx-swap=\"innerHTML\"\n")
-    s.push("            hx-trigger=\"change\">\n")
-    s.push("        <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    s.push("        <input type=\"hidden\" name=\"props_form\" value=\"1\">\n")
-    let each = if v.list_view { "row" } else { "card" }
-    s.push("        <span class=\"list-control-label\">On each ${each}</span>\n")
-    s.push("        <span class=\"display-props-list\">\n")
-    let prop_keys: Vec<str> = ["id".clone(), "tags".clone(), "fields".clone(), "due".clone(), "assignee".clone(), "files".clone()]
-    let prop_labels: Vec<str> = ["ID".clone(), "Tags".clone(), "Fields".clone(), "Due date".clone(), "Assignee".clone(), "Files".clone()]
-    for i in 0..prop_keys.len() {
-        let mut_hidden = false
-        for hp in v.filter.hidden_props.clone() { if hp == prop_keys[i] { mut_hidden = true } }
-        let checked = if mut_hidden { "" } else { " checked" }
-        s.push("          <label class=\"display-prop\"><input type=\"checkbox\" name=\"shown_props\" value=\"${prop_keys[i]}\"${checked}><span>${prop_labels[i]}</span></label>\n")
-    }
-    s.push("        </span>\n")
-    s.push("      </form>\n\n")
-    if v.can_write {
-        s.push("      <div class=\"display-actions\">\n")
-        if v.list_view { s.push("        <button type=\"button\" class=\"menu-item\" data-select-start><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-checkbox\"/></svg>Select tasks<span class=\"menu-hint\">Shift-click</span></button>\n") }
-        s.push("        <div id=\"archive-done-slot\">${archive_done_html(v.clone())}</div>\n")
-        s.push("      </div>\n")
-    }
-    s.push("    </div>\n")
-    s.push("  </div>\n")
-    s.push("</div>\n\n")
-    s.push("<div class=\"filter-chips\">\n")
-    if v.filter.q.len() > 0 {
-        s.push("  <span class=\"filter-chip\">\n")
-        s.push("    <button type=\"button\" class=\"filter-chip-part filter-chip-field\" data-filter-open=\"search\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-search\"/></svg>Title</button>\n")
-        s.push("    <span class=\"filter-chip-op\">contains</span>\n")
-        s.push("    <button type=\"button\" class=\"filter-chip-part\" data-filter-open=\"search\">“${html_esc(v.filter.q.clone())}”</button>\n")
-        s.push("    <button type=\"button\" class=\"filter-chip-x\" data-filter-drop=\"q\" aria-label=\"Clear search “${html_esc(v.filter.q.clone())}”\">×</button>\n")
-        s.push("  </span>\n")
-    }
-    for entry in v.menu.clone() {
-        if entry.picked.len() > 0 {
-            s.push("  <span class=\"filter-chip\">\n")
-            s.push("    <button type=\"button\" class=\"filter-chip-part filter-chip-field\" data-filter-open=\"${html_esc(entry.key.clone())}\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#${html_esc(entry.icon.clone())}\"/></svg>${html_esc(entry.label.clone())}</button>\n")
-            let op_label: str = if entry.key == "tags" {
-                if entry.picked.len() > 1 { "has all of" } else { "has" }
-            } else {
-                if entry.picked.len() > 1 { "is any of" } else { "is" }
-            }
-            s.push("    <span class=\"filter-chip-op\">${op_label}</span>\n")
-            s.push("    <button type=\"button\" class=\"filter-chip-part\" data-filter-open=\"${html_esc(entry.key.clone())}\">")
-            for i in 0..entry.picked.len() {
-                if i > 0 { s.push(", ") }
-                if entry.picked[i].color.len() > 0 { s.push("<span class=\"project-dot\" data-color=\"${html_esc(entry.picked[i].color.clone())}\" aria-hidden=\"true\"></span>") }
-                s.push("${html_esc(entry.picked[i].label.clone())}")
-            }
-            s.push("</button>\n")
-            s.push("    <button type=\"button\" class=\"filter-chip-x\" data-filter-drop=\"${html_esc(entry.name.clone())}\" aria-label=\"Stop filtering by ${html_esc(entry.label.clone())}\">×</button>\n")
-            s.push("  </span>\n")
-        }
-    }
-    for tag in v.filter.exclude_tags.clone() {
-        s.push("  <span class=\"filter-chip filter-chip--danger\">\n")
-        s.push("    <span class=\"filter-chip-part filter-chip-field\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-tag\"/></svg>Tags</span>\n")
-        s.push("    <span class=\"filter-chip-op\">hide</span>\n")
-        s.push("    <span class=\"filter-chip-part\">#${html_esc(tag.clone())}</span>\n")
-        s.push("    <button type=\"button\" class=\"filter-chip-x\" data-filter-drop=\"exclude_tags\" data-value=\"${html_esc(tag.clone())}\" aria-label=\"Stop hiding ${html_esc(tag)}\">×</button>\n")
-        s.push("  </span>\n")
-    }
-    if v.list_view && !v.layout_show_done {
-        s.push("  <span class=\"filter-chip\">\n")
-        s.push("    <span class=\"filter-chip-part filter-chip-field\">Done tasks</span>\n")
-        s.push("    <span class=\"filter-chip-op\">hidden</span>\n")
-        s.push("    <button type=\"button\" class=\"filter-chip-x\" data-filter-drop=\"show_done\" aria-label=\"Show done tasks\">×</button>\n")
-        s.push("  </span>\n")
-    }
-    if v.active_count > 0 {
-        s.push("  <button type=\"button\" class=\"btn-ghost btn-small icon-only filter-chip-add\" data-filter-open=\"\" aria-label=\"Add a filter\" title=\"Add a filter\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-plus\"/></svg></button>\n")
-    }
-    s.push("  <span id=\"hidden-count-slot\">${hidden_hint_html(v.clone())}</span>\n")
-    if v.active_count > 0 {
-        s.push("  <span class=\"filter-chips-end\">\n")
-        if v.can_admin {
-            s.push("    <button class=\"btn-link\" type=\"button\" data-open-modal=\"save-filter-modal\">Save view</button>\n")
-        }
-        s.push("    <form hx-post=\"/board/filter/\"\n")
-        s.push("          hx-target=\"#task-list-content\"\n")
-        s.push("          hx-swap=\"innerHTML\">\n")
-        s.push("      <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-        s.push("      <button type=\"submit\" class=\"btn-link btn-link--quiet\">Clear filters</button>\n")
-        s.push("    </form>\n")
-        s.push("  </span>\n")
-    }
-    s.push("</div>\n\n")
-    s.push("<dialog id=\"save-filter-modal\" class=\"save-filter-modal\" aria-labelledby=\"save-filter-modal-title\" data-close-on-backdrop>\n")
-    s.push("  <form hx-post=\"/board/filters/save/\"\n")
-    s.push("        hx-target=\"#task-list-content\"\n")
-    s.push("        hx-swap=\"innerHTML\"\n")
-    s.push("        hx-include=\"#board-filter-form\"\n")
-    s.push("        class=\"save-filter-modal-card\">\n")
-    s.push("    ${csrf_input(ctx.csrf.clone())}\n")
-    s.push("    <div class=\"save-filter-modal-copy\">\n")
-    s.push("      <span class=\"eyebrow\">Save filters</span>\n")
-    s.push("      <h2 id=\"save-filter-modal-title\" class=\"save-filter-modal-title\">Save this view</h2>\n")
-    s.push("    </div>\n")
-    s.push("    <label class=\"field-label\" for=\"save-filter-name\">View name</label>\n")
-    s.push("    <input type=\"text\" id=\"save-filter-name\" name=\"name\" placeholder=\"e.g. My tasks this week\">\n")
-    s.push("    <div class=\"save-filter-modal-actions\">\n")
-    s.push("      <button type=\"button\" class=\"btn-ghost\" data-close-modal>Cancel</button>\n")
-    s.push("      <button type=\"submit\" class=\"btn-primary\">Save</button>\n")
-    s.push("    </div>\n")
-    s.push("  </form>\n")
-    s.push("</dialog>")
-    s
+    let statuses: Vec<Shown> = []
+    for s in v.statuses { statuses.push(.Dict([("slug", .Text(s.slug.clone())), ("name", .Text(s.name.clone()))])) }
+    [
+        ("csrf_token", .Text(ctx.csrf.clone())), ("board_id", .Int(v.board_id)), ("today", .Date(v.today.clone())),
+        ("can_write", .Bool(v.can_write)), ("can_admin", .Bool(v.can_admin)), ("list_view", .Bool(v.list_view)),
+        ("active_workspace", .Dict([("name", .Text(v.active_workspace_name.clone()))])), ("current_project", move project), ("project_scope", .Text(v.project_scope.clone())),
+        ("color_choices", shown_choices(PROJECT_COLORS.to_vec())), ("statuses", .List(move statuses)), ("done_slug", .Text(v.done_slug.clone())), ("active_slug", .Text(v.active_slug.clone())),
+        ("active_filter", .Dict([("q", .Text(v.filter.q.clone())), ("exclude_tags", shown_texts(v.filter.exclude_tags)), ("show_done", .Bool(v.filter.show_done))])),
+        ("active_filter_count", .Int(v.active_count)), ("active_saved_filter_name", .Text(v.active_saved_name.clone())),
+        ("filter_menu", shown_menu(v.menu)), ("saved_filters", .List(move saved)), ("hidden_props", .Text(std.text.join(v.filter.hidden_props, " "))), ("card_props", .List(move props)),
+        ("layout", .Dict([("columns", .Text(v.layout_columns.clone())), ("group", .Text(v.layout_group.clone())), ("sort", .Text(v.layout_sort.clone())), ("sort_desc", .Bool(v.layout_sort_desc)), ("show_done", .Bool(v.layout_show_done))])),
+        ("column_options", shown_choices(v.column_options)), ("sort_options", shown_choices(v.sort_options)), ("group_options", shown_choices(v.group_options)), ("grouped", .Bool(v.grouped)),
+        ("total_tasks", .Int(v.total_tasks)), ("visible_tasks", .Int(v.visible_tasks)), ("hidden_tasks", .Int(v.hidden_tasks)), ("done_tasks", .Int(v.done_tasks)),
+    ]
 }

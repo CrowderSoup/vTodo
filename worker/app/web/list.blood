@@ -1,260 +1,29 @@
-/// The List page: rows, sorted/grouped/collapsible groups and the bulk action form.
+/// What the List's templates (templates/list/) show: its groups and the tasks in them.
 namespace vtodo
 
-fn task_row_html(v: TaskView, task: ViewTask) -> str {
-    let parts: Vec<str> = []
-    let mut_cls = "task-row"
-    if task.completed { mut_cls = "${mut_cls} task-row--done" }
-    else if task.due_date.len() > 0 && cmp_utf8(task.due_date.clone(), v.today.clone()) < 0 { mut_cls = "${mut_cls} task-row--overdue" }
-    parts.push("<li class=\"${mut_cls}\"\n")
-    parts.push("    data-task-id=\"${task.id}\">\n")
-    if v.can_write {
-        parts.push("  <input type=\"checkbox\" class=\"task-row-select\" name=\"task_ids\" value=\"${task.id}\" form=\"bulk-form\"\n")
-        parts.push("         aria-label=\"Select “${html_esc(task.title.clone())}”\">\n")
+fn shown_groups(v: TaskView) -> Shown {
+    let out: Vec<Shown> = []
+    for g in v.groups {
+        let tasks: Vec<Shown> = Vec.with_capacity(g.tasks.len())
+        for t in g.tasks { tasks.push(shown_task(v, t)) }
+        out.push(.Dict([
+            ("key", .Text(g.key.clone())), ("dom_id", .Text(g.dom_id.clone())), ("label", .Text(g.label.clone())), ("color", .Text(g.color.clone())),
+            ("collapsed", .Bool(g.collapsed)), ("tasks", .List(move tasks)),
+        ]))
     }
-    if v.can_write {
-        if task.completed {
-            let prev = if task.previous_status.len() > 0 { task.previous_status.clone() } else { v.active_slug.clone() }
-            parts.push("  <button class=\"task-row-check is-checked\"\n")
-            parts.push("          type=\"button\"\n")
-            parts.push("          title=\"Move back to active\"\n")
-            parts.push("          aria-label=\"“${html_esc(task.title.clone())}” is done. Move back to active\"\n")
-            parts.push("          hx-post=\"/board/tasks/${task.id}/move/\"\n")
-            parts.push("          hx-vals='{\"new_status\": \"${escapejs(prev)}\"}'\n")
-            parts.push("          hx-swap=\"none\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-check\"/></svg></button>\n")
-        } else {
-            parts.push("  <button class=\"task-row-check\"\n")
-            parts.push("          type=\"button\"\n")
-            parts.push("          title=\"Mark complete\"\n")
-            parts.push("          aria-label=\"Mark “${html_esc(task.title.clone())}” complete\"\n")
-            parts.push("          hx-post=\"/board/tasks/${task.id}/move/\"\n")
-            parts.push("          hx-vals='{\"new_status\": \"${escapejs(v.done_slug.clone())}\"}'\n")
-            parts.push("          hx-swap=\"none\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-check\"/></svg></button>\n")
-        }
-    } else {
-        let cls = if task.completed { "task-row-check is-checked" } else { "task-row-check" }
-        parts.push("  <span class=\"${cls}\" aria-hidden=\"true\">")
-        if task.completed { parts.push("<svg class=\"i\"><use href=\"#i-check\"/></svg>") }
-        parts.push("</span>\n")
-    }
-    parts.push("\n  <div class=\"task-row-main\">\n")
-    parts.push("    <button class=\"task-row-title\"\n")
-    parts.push("            type=\"button\"\n")
-    parts.push("            hx-get=\"/board/tasks/${task.id}/panel/\"\n")
-    parts.push("            hx-target=\"#task-panel-content\"\n")
-    parts.push("            hx-swap=\"innerHTML\"\n")
-    parts.push("            data-opens-panel>${html_esc(task.title.clone())}</button>\n\n")
-    parts.push("    <div class=\"task-row-meta\">\n")
-    parts.push("      <span class=\"task-card-id\">#${task.id}</span>\n")
-    if task.blocker_count > 0 {
-        parts.push("      <span class=\"blocked-chip\" title=\"Blocked by ${task.blocker_count} open task${plural_s(task.blocker_count)}\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-blocked\"/></svg>Blocked</span>\n")
-    }
-    if task.project_id > 0 && v.project_scope.len() == 0 {
-        match project_of(v.projects.clone(), task.project_id) {
-            .Some(p) => {
-                parts.push("      <span class=\"project-chip\"><span class=\"project-dot\" data-color=\"${html_esc(p.color.clone())}\" aria-hidden=\"true\"></span>${html_esc(p.name.clone())}</span>\n")
-            },
-            .None => {},
-        }
-    }
-    if v.layout_group != "status" {
-        match status_by_slug(v.statuses.clone(), task.status.clone()) {
-            .Some(st) => {
-                if st.color.len() > 0 {
-                    parts.push("      <span class=\"task-row-status\" style=\"--status-color: ${html_esc(st.color.clone())};\">${html_esc(st.name.clone())}</span>\n")
-                } else {
-                    parts.push("      <span class=\"task-row-status\">${html_esc(st.name.clone())}</span>\n")
-                }
-            },
-            .None => {},
-        }
-    }
-    if has_field_values(task.clone()) {
-        parts.push("      ${field_chips_html(task.clone(), v.fields.clone(), v.users.clone())}\n")
-    }
-    if task.recurrence_days > 0 {
-        parts.push("      <span class=\"meta-item\" title=\"Repeats every ${task.recurrence_days} day${plural_s(task.recurrence_days)}\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-repeat\"/></svg>${task.recurrence_days}d</span>\n")
-    }
-    for tag in task.tags.clone() {
-        let ej = escapejs(tag.clone())
-        parts.push("      <button class=\"tag-pill\"\n")
-        parts.push("              type=\"button\"\n")
-        parts.push("              title=\"Filter to tasks tagged “${html_esc(tag.clone())}”\"\n")
-        parts.push("              hx-post=\"/board/filter/add-tag/\"\n")
-        parts.push("              hx-target=\"#task-list-content\"\n")
-        parts.push("              hx-swap=\"innerHTML\"\n")
-        parts.push("              hx-vals='{\"tag\": \"${ej}\", \"board_id\": \"${v.board_id}\"}'>${html_esc(tag.clone())}</button>\n")
-    }
-    parts.push("    </div>\n")
-    parts.push("  </div>\n\n")
-    let show_end = task.attach_count > 0 || task.due_date.len() > 0 || (task.assignee_id > 0 && v.layout_group != "assignee")
-    if show_end {
-        parts.push("  <div class=\"task-row-end\">\n")
-        if task.attach_count > 0 {
-            parts.push("    <span class=\"meta-item\" title=\"${task.attach_count} file${plural_s(task.attach_count)}\"><svg class=\"i xs\" aria-hidden=\"true\"><use href=\"#i-attach\"/></svg>${task.attach_count}</span>\n")
-        }
-        if task.due_date.len() > 0 {
-            let mut_cls2 = "task-row-due meta-pill"
-            if !task.completed {
-                if cmp_utf8(task.due_date.clone(), v.today.clone()) < 0 { mut_cls2 = "${mut_cls2} meta-pill--danger" }
-                else if task.due_date == v.today { mut_cls2 = "${mut_cls2} meta-pill--warm" }
-            } else { mut_cls2 = "${mut_cls2} meta-pill--success" }
-            let due_time_html = if task.due_time.len() > 0 { " at ${time_label(task.due_time.clone())}" } else { "" }
-            let due_text = if task.due_date == v.today { "Today".clone() } else { short_date(task.due_date.clone(), v.today.clone()) }
-            let time_text = if task.due_time.len() > 0 { " · ${time_label(task.due_time.clone())}" } else { "" }
-            parts.push("    <span class=\"${mut_cls2}\"\n")
-            parts.push("          title=\"Due ${html_esc(long_date(task.due_date.clone()))}${due_time_html}\">\n")
-            parts.push("      ${html_esc(due_text)}${time_text}\n")
-            parts.push("    </span>\n")
-        }
-        if task.assignee_id > 0 && v.layout_group != "assignee" {
-            match user_name_opt(v.users.clone(), task.assignee_id) {
-                .Some(nm) => {
-                    parts.push("    <span class=\"avatar-mini\" title=\"Assigned to ${html_esc(nm.clone())}\">${html_esc(upper_first(nm))}</span>\n")
-                },
-                .None => {},
-            }
-        }
-        parts.push("  </div>\n")
-    }
-    parts.push("</li>")
-    join_all(parts)
+    .List(move out)
 }
 
-pub fn list_body_html(ctx: PageCtx, v: TaskView) -> str {
-    let _ = ctx
-    let v_light = view_light(v.clone())
-    let parts: Vec<str> = []
-    if v.visible_tasks > 0 {
-        for group in v.groups.clone() {
-            let gcls = if group.collapsed { "list-group is-collapsed" } else { "list-group" }
-            parts.push("\n<section class=\"${gcls}\"\n")
-            parts.push("         id=\"${html_esc(group.dom_id.clone())}\"\n")
-            if group.color.len() > 0 {
-                parts.push("         style=\"--group-accent: ${html_esc(group.color.clone())};\"")
-            }
-            parts.push(">\n")
-            if v.grouped {
-                let exp = if group.collapsed { "false" } else { "true" }
-                parts.push("  <h2 class=\"list-group-heading\">\n")
-                parts.push("    <button class=\"list-group-toggle\"\n")
-                parts.push("            type=\"button\"\n")
-                parts.push("            aria-expanded=\"${exp}\"\n")
-                parts.push("            hx-post=\"/list/groups/toggle/\"\n")
-                parts.push("            hx-vals='{\"key\": \"${escapejs(group.key.clone())}\", \"board_id\": \"${v.board_id}\"}'\n")
-                parts.push("            hx-target=\"#task-list-content\"\n")
-                parts.push("            hx-swap=\"innerHTML\">\n")
-                parts.push("      <span class=\"list-group-caret\" aria-hidden=\"true\"><svg class=\"i xs\"><use href=\"#i-chevron-down\"/></svg></span>\n")
-                parts.push("      <span class=\"list-group-label\">${html_esc(group.label.clone())}</span>\n")
-                parts.push("      <span class=\"column-badge\">${group.tasks.len()}</span>\n")
-                parts.push("    </button>\n")
-                parts.push("  </h2>\n")
-            }
-            if !group.collapsed {
-                parts.push("  <ul class=\"list-rows\">\n")
-                for task in group.tasks.clone() {
-                    parts.push("    ${task_row_html(v_light.clone(), task)}\n")
-                }
-                parts.push("  </ul>\n")
-            }
-            parts.push("</section>\n")
-        }
-    } else if v.total_tasks > 0 {
-        parts.push("<div class=\"task-empty list-empty\">No tasks match your filters.</div>")
-    } else {
-        parts.push("<div class=\"task-empty list-empty\">No tasks yet.")
-        if v.can_write { parts.push(" Add one with “New task”.") }
-        parts.push("</div>")
-    }
-    join_all(parts)
+/// The whole page.
+pub fn list_page(ctx: PageCtx, v: TaskView) -> str needs { cf.Vars } fails { cf.BindingError } {
+    let data = view_data(ctx, v)
+    data.push(("groups", shown_groups(v)))
+    draw_page(ctx, "list/list.html", v.shell, v.user, move data)?
 }
 
-fn bulk_form_html(ctx: PageCtx, v: TaskView) -> str {
-    let parts: Vec<str> = []
-    parts.push("  <form id=\"bulk-form\" class=\"bulk-bar\" hidden\n")
-    parts.push("        aria-label=\"Do with the selected tasks\"\n")
-    parts.push("        hx-post=\"/list/bulk/\"\n")
-    parts.push("        hx-target=\"#task-list-content\"\n")
-    parts.push("        hx-swap=\"innerHTML\">\n")
-    parts.push("    ${csrf_input(ctx.csrf.clone())}\n")
-    parts.push("    <input type=\"hidden\" name=\"board_id\" value=\"${v.board_id}\">\n")
-    parts.push("    <input type=\"hidden\" name=\"action\" value=\"\" data-bulk-action-field>\n")
-    parts.push("    <fieldset class=\"bulk-actions\" data-bulk-actions disabled>\n")
-    parts.push("      <select name=\"destination\" data-bulk-action=\"move\" aria-label=\"Move the selected tasks to\">\n")
-    parts.push("        <option value=\"\">Move</option>\n")
-    for space in list_of(v.shell.clone(), "project_nav") {
-        if bool_of(space.clone(), "can_write") {
-            let ws_id = int_of(space.clone(), "ws_id")
-            let ws_name = str_of(space.clone(), "name")
-            parts.push("        <optgroup label=\"${html_esc(ws_name)}\">\n")
-            parts.push("          <option value=\"inbox:${ws_id}\">Inbox</option>\n")
-            for p in list_of(space.clone(), "projects") {
-                parts.push("          <option value=\"project:${int_of(p.clone(), "id")}\">${html_esc(str_of(p, "name"))}</option>\n")
-            }
-            parts.push("        </optgroup>\n")
-        }
-    }
-    parts.push("      </select>\n")
-    parts.push("      <select name=\"due\" data-bulk-action=\"due\" aria-label=\"Due date for the selected tasks\">\n")
-    parts.push("        <option value=\"\">Due</option>\n")
-    parts.push("        <option value=\"today\">Today</option>\n")
-    parts.push("        <option value=\"tomorrow\">Tomorrow</option>\n")
-    parts.push("        <option value=\"next_week\">In a week</option>\n")
-    parts.push("        <option value=\"pick\">Pick a date…</option>\n")
-    parts.push("        <option value=\"none\">No due date</option>\n")
-    parts.push("      </select>\n")
-    parts.push("      <input type=\"date\" name=\"due_date\" class=\"bulk-date\" data-bulk-date aria-label=\"Pick a due date\" tabindex=\"-1\">\n")
-    parts.push("      <select name=\"status\" data-bulk-action=\"status\" aria-label=\"Status for the selected tasks\">\n")
-    parts.push("        <option value=\"\">Status</option>\n")
-    for st in v.statuses.clone() {
-        parts.push("        <option value=\"${html_esc(st.slug.clone())}\">${html_esc(st.name.clone())}</option>\n")
-    }
-    parts.push("      </select>\n")
-    parts.push("      <button type=\"button\" class=\"btn-primary bulk-complete\" data-bulk-run=\"complete\">Complete</button>\n")
-    parts.push("    </fieldset>\n")
-    parts.push("  </form>\n")
-    join_all(parts)
-}
-
-pub fn list_content_html(ctx: PageCtx, v: TaskView) -> str needs { cf.Vars } {
-    let v_light = view_light(v.clone())
-    let parts: Vec<str> = []
-    parts.push("<section class=\"page-shell page-shell--narrow\">\n")
-    parts.push("  <header class=\"page-head\">\n")
-    parts.push("    <div class=\"page-head-copy\">\n")
-    parts.push("      ${scope_heading_html(ctx.clone(), v_light.clone())}\n")
-    parts.push("    </div>\n")
-    parts.push("    <div id=\"board-filter\" class=\"page-tools\">${filter_bar_html(ctx.clone(), v_light.clone())}</div>\n")
-    if v_light.can_write {
-        parts.push("    <button class=\"btn-primary new-task-btn\"\n")
-        parts.push("            type=\"button\"\n")
-        parts.push("            title=\"Add task\"\n")
-        parts.push("            hx-get=\"/board/tasks/panel/create/\"\n")
-        parts.push("            hx-target=\"#task-panel-content\"\n")
-        parts.push("            hx-swap=\"innerHTML\"\n")
-        parts.push("            data-opens-panel>\n")
-        parts.push("      <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-plus\"/></svg>New task\n")
-        parts.push("    </button>\n")
-    }
-    parts.push("  </header>\n")
-    if v_light.can_write {
-        parts.push("  <div class=\"select-bar\" role=\"toolbar\" aria-label=\"Selection\" data-select-bar hidden>\n")
-        parts.push("    <span class=\"select-count\" data-bulk-count aria-live=\"polite\">0 selected</span>\n")
-        parts.push("    <button type=\"button\" class=\"btn-link\" data-select-all>Select all</button>\n")
-        parts.push("    <span class=\"select-bar-gap\"></span>\n")
-        parts.push("    <button type=\"button\" class=\"btn-secondary btn-small\" data-select-end>Done</button>\n")
-        parts.push("  </div>\n")
-    }
-    parts.push("  <div id=\"task-list-content\" class=\"task-list-view\">\n")
-    parts.push("    ${list_body_html(ctx.clone(), v.clone())}\n")
-    parts.push("  </div>\n\n")
-    if v_light.can_write { parts.push(bulk_form_html(ctx.clone(), v_light.clone())) }
-    parts.push("\n</section>")
-    join_all(parts)
-}
-
-pub fn render_list(ctx: PageCtx, v: TaskView) -> str needs { cf.Vars } {
-    let title = task_title(v.clone())
-    let content = list_content_html(ctx.clone(), v.clone())
-    frame_page(ctx, title, "page-list".clone(), content, v.shell.clone(), v.user.clone())
+/// `template` with every group.
+pub fn list_part(ctx: PageCtx, v: TaskView, template: str) -> str fails { cf.BindingError } {
+    let data = view_data(ctx, v)
+    data.push(("groups", shown_groups(v)))
+    draw(template, move data)?
 }
