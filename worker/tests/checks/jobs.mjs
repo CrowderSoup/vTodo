@@ -217,7 +217,7 @@ try {
   let conns = await dump("integrations_googlecalendarconnection");
   ok(conns.length === 1 && conns[0][1] === "" && conns[0][3] === 1, "create calendar failure leaves CONNECTING active row", conns);
   r = await ctx.call("GET", "settings/calendar/", undefined, cookie1);
-  ok(r.text.includes("Setup incomplete") && r.text.includes("Couldn't create the vTodo calendar"), "connecting state on settings page");
+  ok(r.text.includes("Setup incomplete") && r.text.replaceAll("&#39;", "'").includes("Couldn't create the vTodo calendar"), "connecting state on settings page");
   state.createCalendarFails = false;
   const st4 = new URL((await ctx.call("GET", "integrations/google-calendar/connect/", undefined, cookie1)).headers.get("location")).searchParams.get("state");
   r = await ctx.call("GET", `integrations/google-calendar/callback/?code=x&state=${st4}`, undefined, cookie1);

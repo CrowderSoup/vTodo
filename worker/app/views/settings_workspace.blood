@@ -1,0 +1,386 @@
+/// Settings: a workspace's statuses, fields, saved views, projects and people, and moving its tasks in and out.
+namespace vtodo
+
+/// Every workspace has the same four. Only their colors change.
+@derive(std.Json)
+pub struct StatusColor {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub color: str = ""
+    pub is_done: bool = false
+}
+
+@derive(std.Json)
+pub struct SavedFilter {
+    pub id: i64 = 0
+    pub name: str = ""
+    /// What it filters by, in words.
+    pub filters: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Member {
+    pub membership_id: i64 = 0
+    pub name: str = ""
+    pub email: str = ""
+    pub role: str = ""
+}
+
+/// What a field can hold.
+const FIELD_KINDS: [(str, str); 6] = [("select", "Choice"), ("person", "Person"), ("number", "Number"), ("text", "Text"), ("date", "Date"), ("checkbox", "Yes/no")]
+
+const FIELD_PRESETS: [(str, str, str); 3] = [
+    ("planning", "Planning", "Priority, Size, Waiting on, Type and Firm deadline, for projects with a backlog."),
+    ("household", "Household", "Where it happens, and who it's waiting on."),
+    ("reading", "Reading list", "Author, Format and Rating, for a list of books."),
+]
+
+const ROLES: [(str, str); 3] = [("owner", "Owner"), ("member", "Member"), ("viewer", "Viewer")]
+
+pub fn workspace_view(of: Settings, mut v: web.View<()>) {
+    let name = of.workspace.name
+    v.div(class: "frame-settings-card settings-workspace-bar") { v =>
+        post_form("/workspaces/switch/", of.csrf, mut v, "settings-workspace-picker") { v =>
+            hidden_input("next", "/settings/board/", mut v)
+            v.label { v => v.attr("for", "settings-workspace-select"); v.text("Workspace") }
+            v.el("select", id: "settings-workspace-select") { v =>
+                v.attr("name", "workspace")
+                v.attr("data-submit-on-change", "")
+                v.value("${of.workspace.id}")
+                for one in of.workspaces { choice("${one.id}", "${one.name} (${capitalized(one.kind)})", mut v) }
+            }
+        }
+        v.link("/workspaces/new/", class: "button-link btn-secondary btn-small") { v => v.text("+ New shared workspace") }
+    }
+    settings_group("Statuses", "Every workspace has the same four statuses. Pick colors for $name.", mut v) { v =>
+        settings_list("status-list", mut v) { v => status_rows(of, mut v) }
+    }
+    settings_group("Fields", "What every task in $name can have, besides its tags. Owners change them.", mut v) { v =>
+        settings_list("field-list", mut v) { v => field_rows(of, mut v) }
+    }
+    settings_group("Saved views", "Filter combinations you've saved from the board. Create new ones using \"Save view\" on the board's filter bar.", mut v) { v =>
+        settings_list("saved-views-list", mut v) { v => saved_view_rows(of, mut v) }
+    }
+    if of.archived_projects.len() > 0 {
+        settings_group("Archived projects", "Out of the sidebar. Their tasks still have them.", mut v) { v =>
+            for project in of.archived_projects { archived_project(project, of, mut v) }
+        }
+    }
+    settings_group("People", "You are ${of.role} of $name.", mut v) { v => people(of, mut v) }
+    settings_group("Import & export", "Workspace-scoped iCalendar (.ics) backup and import for $name.", mut v) { v => import_export(of, mut v) }
+    if of.fold_show { danger_zone(of, mut v) }
+}
+
+pub fn status_rows(of: Settings, mut v: web.View<()>) {
+    for status in of.statuses {
+        let url = "/settings/statuses/${status.id}/color/"
+        v.div(class: "config-row status-row") { v =>
+            v.attr("data-status-id", "${status.id}")
+            if of.can_admin {
+                v.el("input", class: "status-color-input") { v =>
+                    v.attr("title", "Color for ${status.name}")
+                    v.attr("aria-label", "Color for ${status.name}")
+                    v.attr("type", "color")
+                    v.attr("name", "color")
+                    v.attr("value", or_else(status.color, "#94a3b8"))
+                    hx_post(url, "#status-list", "innerHTML", mut v)
+                    v.attr("hx-trigger", "change")
+                }
+            }
+            v.div(class: "config-main") { v =>
+                v.div(class: "config-title") { v =>
+                    v.span { v => v.text(status.name) }
+                    if status.is_done { v.span(class: "badge badge--done") { v => v.text("done") } }
+                }
+            }
+            if of.can_admin && status.color.len() > 0 {
+                row_button("restore", url, "#status-list", "Reset to the default color", "Reset ${status.name} to the default color", json_obj([("color", json_str(""))]), mut v)
+            }
+        }
+    }
+}
+
+pub fn field_rows(of: Settings, mut v: web.View<()>) {
+    if of.error.len() > 0 { v.p(class: "field-help field-help--danger", role: "alert") { v => v.text(of.error) } }
+    for i in 0..of.fields.len() { field_row(of, i, mut v) }
+    if of.fields.len() == 0 { v.p(class: "field-help") { v => v.text("No fields yet.") } }
+    if of.can_admin {
+        new_field_form(of.csrf, mut v)
+        field_preset_form(of.csrf, mut v)
+    }
+}
+
+fn field_row(of: Settings, i: u64, mut v: web.View<()>) {
+    let field = of.fields[i]
+    let url = "/settings/fields/${field.id}/"
+    v.div(class: "config-row field-def-row") { v =>
+        v.attr("data-field-id", "${field.id}")
+        v.div(class: "config-main") { v =>
+            v.div(class: "config-title") { v =>
+                v.span { v => v.text(field.name) }
+                for kind in FIELD_KINDS { if kind.0 == field.kind { v.span(class: "badge") { v => v.text(kind.1) } } }
+                if field.ask_reason { v.span(class: "badge badge--attention") { v => v.text("asks why") } }
+            }
+            if field.kind == "select" {
+                v.div(class: "config-meta field-option-dots") { v =>
+                    for option in field.options {
+                        v.span(class: "field-chip") { v =>
+                            v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", option.color) }
+                            v.text(option.label)
+                        }
+                    }
+                }
+            }
+            if of.can_admin { field_form(field, url, of.csrf, mut v) }
+        }
+        if of.can_admin {
+            v.div(class: "config-actions") { v =>
+                if i > 0 {
+                    row_button("up", "${url}move/", "#field-list", "Move up", "Move ${field.name} up", json_obj([("direction", json_str("up"))]), mut v)
+                }
+                if i + 1 < of.fields.len() {
+                    row_button("down", "${url}move/", "#field-list", "Move down", "Move ${field.name} down", json_obj([("direction", json_str("down"))]), mut v)
+                }
+                row_removal("trash", "${url}delete/", "#field-list", "Delete field", "Delete ${field.name}",
+                    "Delete the ${field.name} field? Its values come off every task.", mut v)
+            }
+        }
+    }
+}
+
+fn field_form(field: ViewField, url: str, csrf: str, mut v: web.View<()>) {
+    v.el("details", class: "field-def-edit") { v =>
+        v.el("summary", class: "btn-ghost btn-small") { v => v.text("Edit") }
+        v.el("form", class: "panel-form") { v =>
+            hx_post(url, "#field-list", "innerHTML", mut v)
+            csrf_input(csrf, mut v)
+            labelled("Name", "field-name-${field.id}", mut v) { v =>
+                v.el("input") { v =>
+                    v.attr("id", "field-name-${field.id}")
+                    v.attr("type", "text")
+                    v.attr("name", "name")
+                    v.attr("value", field.name)
+                    v.attr("maxlength", "60")
+                    v.attr("required", "")
+                }
+            }
+            if field.kind == "select" {
+                let labels: Vec<str> = []
+                for option in field.options { labels.push(option.label.clone()) }
+                labelled("Options", "field-options-${field.id}", mut v) { v =>
+                    v.el("input") { v =>
+                        v.attr("id", "field-options-${field.id}")
+                        v.attr("type", "text")
+                        v.attr("name", "options")
+                        v.attr("value", std.text.join(labels, ", "))
+                        v.attr("required", "")
+                    }
+                    v.p(class: "field-help") { v => v.text("Separate them with commas. Renaming one in place keeps it on its tasks. Removing one clears it from them.") }
+                }
+            }
+            ask_why("Ask why when it's set (saved as a comment)", field.ask_reason, mut v)
+            v.div(class: "form-actions") { v => v.submit("Save", class: "btn-primary btn-small") }
+        }
+    }
+}
+
+fn ask_why(label: str, is_on: bool, mut v: web.View<()>) {
+    v.label(class: "checkbox-row") { v =>
+        v.el("input") { v =>
+            v.attr("type", "checkbox")
+            v.attr("name", "ask_reason")
+            v.attr("value", "1")
+            if is_on { v.attr("checked", "") }
+        }
+        v.text(" $label")
+    }
+}
+
+fn new_field_form(csrf: str, mut v: web.View<()>) {
+    v.el("form", class: "panel-form field-add-form") { v =>
+        hx_post("/settings/fields/", "#field-list", "innerHTML", mut v)
+        csrf_input(csrf, mut v)
+        v.div(class: "form-grid form-grid--two") { v =>
+            labelled("New field", "new-field-name", mut v) { v =>
+                v.el("input", id: "new-field-name") { v =>
+                    v.attr("type", "text")
+                    v.attr("name", "name")
+                    v.attr("maxlength", "60")
+                    v.attr("placeholder", "Effort")
+                    v.attr("required", "")
+                }
+            }
+            labelled("Kind", "new-field-kind", mut v) { v =>
+                v.el("select", id: "new-field-kind") { v => v.attr("name", "kind"); choices(FIELD_KINDS, "", mut v) }
+            }
+        }
+        labelled("Options (for a choice)", "new-field-options", mut v) { v =>
+            v.el("input", id: "new-field-options") { v => v.attr("type", "text"); v.attr("name", "options"); v.attr("placeholder", "Low, Medium, High") }
+        }
+        ask_why("Ask why when it's set", false, mut v)
+        v.div(class: "form-actions") { v => v.submit("Add field", class: "btn-primary btn-small") }
+    }
+}
+
+fn field_preset_form(csrf: str, mut v: web.View<()>) {
+    v.el("form", class: "inline-form field-preset-form") { v =>
+        hx_post("/settings/fields/preset/", "#field-list", "innerHTML", mut v)
+        csrf_input(csrf, mut v)
+        field_label("Add a preset", "field-preset", mut v)
+        v.el("select", id: "field-preset") { v =>
+            v.attr("name", "preset")
+            for preset in FIELD_PRESETS {
+                v.el("option") { v => v.attr("value", preset.0); v.attr("title", preset.2); v.text("${preset.1}: ${preset.2}") }
+            }
+        }
+        v.submit("Add its fields", class: "btn-secondary btn-small")
+    }
+}
+
+pub fn saved_view_rows(of: Settings, mut v: web.View<()>) {
+    for saved in of.saved_filters {
+        v.div(class: "config-row") { v =>
+            v.div(class: "config-main") { v =>
+                v.div(class: "config-title") { v => v.el("strong") { v => v.text(saved.name) } }
+                v.div(class: "config-description") { v =>
+                    for filter in saved.filters { v.span(class: "pill") { v => v.text(filter) } }
+                    if saved.filters.len() == 0 { v.span(class: "pill") { v => v.text("All active tasks") } }
+                }
+            }
+            if of.can_admin {
+                row_removal("trash", "/settings/saved-views/${saved.id}/delete/", "#saved-views-list", "Delete saved view", "Delete saved view ${saved.name}",
+                    "Delete saved view “${saved.name}”?", mut v)
+            }
+        }
+    }
+    if of.saved_filters.len() == 0 { empty_list("No saved views yet. Save a filter combination from the board to see it here.", mut v) }
+}
+
+fn archived_project(project: NavProject, of: Settings, mut v: web.View<()>) {
+    v.div(class: "frame-settings-row") { v =>
+        v.div(class: "frame-settings-row-copy") { v =>
+            v.div(class: "frame-settings-row-label") { v =>
+                v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color) }
+                v.link("/projects/${project.id}/") { v => v.text(project.name) }
+            }
+        }
+        if of.can_write {
+            v.div(class: "frame-settings-row-control") { v =>
+                post_form("/projects/${project.id}/archive/", of.csrf, mut v) { v =>
+                    hidden_input("archived", "0", mut v)
+                    v.submit("Restore", class: "btn-secondary btn-small")
+                }
+            }
+        }
+    }
+}
+
+fn people(of: Settings, mut v: web.View<()>) {
+    if of.workspace.kind == "personal" {
+        setting("Personal workspace", "Personal is always just yours. To work with other people, make a shared workspace and invite them to it.", mut v) { v =>
+            v.link("/workspaces/new/", class: "button-link btn-primary") { v => v.text("New shared workspace") }
+        }
+        return
+    }
+    for member in of.members {
+        setting(member.name, member.email, mut v) { v =>
+            if of.can_admin { member_forms(member, of, mut v) } else { settings_pill(capitalized(member.role), "", mut v) }
+        }
+    }
+    if of.can_admin {
+        v.div(class: "frame-settings-card-foot") { v =>
+            post_form("/workspaces/members/add/", of.csrf, mut v, "settings-inline-add") { v =>
+                email_input("member-email", "Email", mut v)
+                v.el("select", id: "member-role", label: "Role") { v => v.attr("name", "role"); choices(ROLES, "member", mut v) }
+                v.submit("Add person", class: "btn-primary")
+            }
+            setting_text("They need to have signed in with that email already. Owners change the board. Members change tasks. Viewers can look.", mut v)
+        }
+    }
+}
+
+fn member_forms(member: Member, of: Settings, mut v: web.View<()>) {
+    post_form("/workspaces/members/${member.membership_id}/role/", of.csrf, mut v) { v =>
+        v.el("select") { v =>
+            v.attr("name", "role")
+            v.attr("aria-label", "Role for ${member.name}")
+            v.attr("data-submit-on-change", "")
+            choices(ROLES, member.role, mut v)
+        }
+    }
+    post_form("/workspaces/members/${member.membership_id}/remove/", of.csrf, mut v) { v =>
+        asking_button("Remove", "btn-danger btn-small", "Remove ${member.name} from ${of.workspace.name}?", mut v)
+    }
+}
+
+pub fn email_input(id: str, label: str, mut v: web.View<()>) {
+    v.el("input", id: id, label: label) { v =>
+        v.attr("type", "email")
+        v.attr("name", "email")
+        v.attr("placeholder", "person@example.com")
+        v.attr("required", "")
+    }
+}
+
+fn import_export(of: Settings, mut v: web.View<()>) {
+    let name = of.workspace.name
+    setting("Export tasks (.ics)", "Downloads every task in $name, including done and archived tasks. Comments, activity, statuses and assignees are not included.", mut v) { v =>
+        v.link("/settings/export.ics", class: "button-link btn-secondary") { v => v.attr("download", ""); v.text("Export tasks (.ics)") }
+    }
+    if !of.can_write { return }
+    v.div(class: "frame-settings-row-stack") { v =>
+        v.div { v =>
+            v.div(class: "frame-settings-row-label") { v => v.text("Import tasks (.ics)") }
+            setting_text("Add tasks to $name from a vTodo export or another task app. You'll preview additions and updates before anything is saved.", mut v)
+        }
+        v.el("form", class: "settings-inline-add") { v =>
+            v.attr("method", "post")
+            v.attr("action", "/settings/import/")
+            v.attr("enctype", "multipart/form-data")
+            csrf_input(of.csrf, mut v)
+            v.el("input", id: "task-import-file", label: ".ics file") { v =>
+                v.attr("type", "file")
+                v.attr("name", "file")
+                v.attr("accept", ".ics,text/calendar")
+                v.attr("required", "")
+            }
+            v.submit("Preview import", class: "btn-secondary")
+        }
+    }
+}
+
+/// Turning the workspace into a project of another one, when nobody else is in it.
+fn danger_zone(of: Settings, mut v: web.View<()>) {
+    let name = of.workspace.name
+    let can_fold = of.fold_targets.len() > 0
+    v.section(class: "frame-settings-section frame-settings-section-danger") { v =>
+        settings_heading("Danger zone", mut v) { v =>
+            v.text("Workspaces are for sharing. If $name is really a group of your own tasks, fold it into a project in another workspace.")
+        }
+        v.div(class: "frame-settings-card-danger") { v =>
+            v.div(class: "frame-settings-row") { v =>
+                v.div(class: "frame-settings-row-copy") { v =>
+                    v.div(class: "frame-settings-row-label") { v => v.text("Turn into a project") }
+                    setting_text(if can_fold { "Every task moves over with its comments, files and history, and $name is deleted." } else { of.fold_reason }, mut v)
+                }
+                if can_fold { v.div(class: "frame-settings-row-control") { v => fold_form(of, mut v) } }
+            }
+        }
+    }
+}
+
+fn fold_form(of: Settings, mut v: web.View<()>) {
+    v.el("form", class: "settings-inline-add") { v =>
+        v.attr("method", "post")
+        v.attr("action", "/workspaces/fold/")
+        v.attr("hx-post", "/workspaces/fold/")
+        v.attr("hx-confirm", "Turn ${of.workspace.name} into a project? Its tasks move, and the workspace is deleted.")
+        csrf_input(of.csrf, mut v)
+        v.el("select", id: "fold-target", label: "Target workspace") { v =>
+            v.attr("name", "target")
+            v.attr("required", "")
+            for target in of.fold_targets { choice("${target.id}", target.name, mut v) }
+        }
+        v.submit("Turn into a project", class: "btn-danger")
+    }
+}

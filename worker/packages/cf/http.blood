@@ -1,10 +1,10 @@
-/// What a handler is given and what it answers with: blood-web's `web.WorkerReq` and
-/// `web.WorkerAction`, with bodies that are bytes and an answer that can still be changed.
+/// What a handler is given and what it answers with: blood-web's `web.worker.Request` and
+/// `web.worker.Response`, with bodies that are bytes and an answer that can still be changed.
 // Adapted from Artery (https://github.com/matthewp/artery), MIT: see LICENSE-Artery.
 namespace cf
 
 /// Header names and values, in order. Names match whatever their case.
-pub struct Headers { priv items: Vec<web.Header> }
+pub struct Headers { priv items: Vec<web.worker.Header> }
 
 pub fn Headers.new() -> Headers { Headers { items: [] } }
 
@@ -23,7 +23,7 @@ pub fn Headers.at(h: Headers, i: u64) -> (str, str) { (h.items[i].name.clone(), 
 /// value can't add a header of its own.
 pub fn Headers.add(mut h: Headers, name: str, value: str) {
     if name.contains("\n") || name.contains("\r") || value.contains("\n") || value.contains("\r") || name.contains(":") { return }
-    h.items.push(web.Header.new(name, value))
+    h.items.push(web.worker.Header.new(name, value))
 }
 
 /// Sets `name` to `value` instead of every earlier value.
@@ -41,11 +41,11 @@ pub struct Request {
     pub body: Vec<u8> = []
 }
 
-/// The request in what blood-web's Worker wrote. The body is taken as it came: `web.WorkerReq` holds
+/// The request in what blood-web's Worker wrote. The body is taken as it came: `web.worker.Request` holds
 /// it as text, which a picture wouldn't survive.
 pub fn Request.read(raw: [u8]) -> Request {
     let end = head_end(raw)
-    let r = web.WorkerReq.parse(std.text.from_utf8_lossy(raw[0..end]))
+    let r = web.worker.Request.parse(std.text.from_utf8_lossy(raw[0..end]))
     Request { method: r.method.clone(), url: r.url.clone(), headers: Headers { items: r.headers.clone() }, body: raw[end..raw.len()].to_vec() }
 }
 
@@ -87,16 +87,16 @@ pub fn Request.query_string(r: Request) -> str {
 
 /// The first query parameter `name`, decoded (`+` is a space).
 pub fn Request.query(r: Request, name: str) -> Option<str> {
-    form_param(r.query_string(), name)
+    web.query(r.url, name)
 }
 
 /// The first `name=value` pair of urlencoded `text` named `name`, decoded.
 pub fn form_param(text: str, name: str) -> Option<str> {
     for pair in text.split("&") {
         let eq: u64 = pair.find("=") ?? pair.len()
-        let k: str = url_decode(pair[0..eq].clone(), true)
+        let k: str = web.percent_decode(pair[0..eq].clone(), true)
         if k == name {
-            return .Some(if eq < pair.len() { url_decode(pair[eq + 1..].clone(), true) } else { "" })
+            return .Some(if eq < pair.len() { web.percent_decode(pair[eq + 1..].clone(), true) } else { "" })
         }
     }
     .None
@@ -113,36 +113,6 @@ pub fn Request.cookie(r: Request, name: str) -> Option<str> {
 /// The body as text (invalid UTF-8 replaced).
 pub fn Request.text(r: Request) -> str {
     std.text.from_utf8_lossy(r.body)
-}
-
-priv fn hex_val(c: u8) -> u8 {
-    if c >= '0' && c <= '9' { c - '0' }
-    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
-    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
-    else { 255 }
-}
-
-/// `s` percent-decoded (and `+` as space when `plus`); bad escapes stay as written, and
-/// invalid UTF-8 is replaced.
-pub fn url_decode(s: str, plus: bool) -> str {
-    if !s.contains("%") && !(plus && s.contains("+")) { return s.clone() }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c == '%' && i + 2 < s.len() {
-            let hi: u8 = hex_val(s.byte(i + 1))
-            let lo: u8 = hex_val(s.byte(i + 2))
-            if hi < 16 && lo < 16 {
-                out.push_byte(hi * 16 + lo)
-                i += 3
-                continue
-            }
-        }
-        if c == '+' && plus { out.push_byte(' ') } else { out.push_byte(c) }
-        i += 1
-    }
-    out.into_str_lossy()
 }
 
 /// An answer that is still being made. `action` is what blood-web sends.
@@ -178,11 +148,11 @@ pub fn Response.not_found() -> Response { Response.text(404, "Not Found\n") }
 pub fn Response.text_body(r: Response) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
 
 /// The same as blood-web's action. Text goes as it is, and what isn't text as base64.
-pub fn Response.action(r: Response) -> web.WorkerAction {
+pub fn Response.action(r: Response) -> web.worker.Response {
     let headers = r.headers.items.clone()
     let text = r.text_body()
-    if std.bytes.eq(text, r.body.view_of()) { return web.WorkerAction.Reply { status: r.status, headers, body: text } }
-    web.WorkerAction.ReplyBytes { status: r.status, headers, body: r.body.view_of().to_vec() }
+    if std.bytes.eq(text, r.body.view_of()) { return web.worker.Response.Reply { status: r.status, headers, body: text } }
+    web.worker.Response.ReplyBytes { status: r.status, headers, body: r.body.view_of().to_vec() }
 }
 
 /// Cookie `name` in a Cookie header.
@@ -193,7 +163,7 @@ pub fn cookie_value(header: str, name: str) -> Option<str> {
         if eq >= p.len() || p[0..eq].trim() != name { continue }
         let v: str = p[eq + 1..].trim()
         if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
-        return .Some(url_decode(v, false))
+        return .Some(web.percent_decode(v, false))
     }
     .None
 }

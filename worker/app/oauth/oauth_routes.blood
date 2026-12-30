@@ -42,40 +42,6 @@ fn oauth_login_redirect(req: cf.Request) -> cf.Response {
     oauth_login_redirect_with(req, .None)
 }
 
-fn hex_val(c: u8) -> i64 {
-    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
-    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
-    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
-    -1
-}
-
-fn pct_decode(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: i64 = 0
-    let n: i64 = s.len().to_i64()
-    while i < n {
-        let c = s.byte(i.to_u64())
-        if c == 43 {
-            out.push_byte(32)
-            i = i + 1
-        } else if c == 37 && i + 2 < n {
-            let h1 = hex_val(s.byte((i + 1).to_u64()))
-            let h2 = hex_val(s.byte((i + 2).to_u64()))
-            if h1 >= 0 && h2 >= 0 {
-                out.push_byte((h1 * 16 + h2).to_u8())
-                i = i + 3
-            } else {
-                out.push_byte(c)
-                i = i + 1
-            }
-        } else {
-            out.push_byte(c)
-            i = i + 1
-        }
-    }
-    std.text.from_utf8_lossy(out)
-}
-
 fn form_pairs(raw: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for piece in raw.split("&") {
@@ -83,7 +49,7 @@ fn form_pairs(raw: str) -> Vec<(str, str)> {
         let eq = piece.find("=") ?? piece.len()
         let kraw = if eq < piece.len() { piece[0..eq].clone() } else { piece.clone() }
         let vraw = if eq < piece.len() { piece[eq + 1..piece.len()].clone() } else { "".clone() }
-        out.push((pct_decode(kraw), pct_decode(vraw)))
+        out.push((web.percent_decode(kraw, true), web.percent_decode(vraw, true)))
     }
     out
 }
@@ -106,35 +72,9 @@ fn remove_param(raw: str, name: str) -> str {
     let kept: Vec<str> = []
     for p in form_pairs(raw) {
         if p.0 == name { continue }
-        kept.push("${form_encode(p.0)}=${form_encode(p.1)}")
+        kept.push("${query_encode(p.0)}=${query_encode(p.1)}")
     }
     std.text.join(kept, "&")
-}
-
-fn hex_upper(n: i64) -> str {
-    let d = "0123456789ABCDEF"
-    let idx = n.to_u64()
-    d[idx..idx + 1].clone()
-}
-
-fn form_encode(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
-        if unreserved {
-            out.push_byte(c)
-        } else if c == 32 {
-            out.push_byte(43)
-        } else {
-            let hi = (c / 16).to_i64()
-            let lo = (c % 16).to_i64()
-            out.push_byte(37)
-            out.push_byte(hex_upper(hi).byte(0))
-            out.push_byte(hex_upper(lo).byte(0))
-        }
-    }
-    std.text.from_utf8_lossy(out)
 }
 
 fn json_string_array(items: Vec<str>) -> str {
@@ -147,27 +87,27 @@ fn auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -
     let sep = if base.contains("?") { "&" } else { "?" }
     let q = ""
     q.push("error=")
-    q.push(form_encode(error))
+    q.push(query_encode(error))
     if desc.len() > 0 {
         q.push("&error_description=")
-        q.push(form_encode(desc))
+        q.push(query_encode(desc))
     }
     if state.len() > 0 {
         q.push("&state=")
-        q.push(form_encode(state))
+        q.push(query_encode(state))
     }
     if iss.len() > 0 {
         q.push("&iss=")
-        q.push(form_encode(iss))
+        q.push(query_encode(iss))
     }
     vsuite.go("${base}${sep}${q}")
 }
 
 fn auth_success_response(base: str, code: str, state: str, iss: str) -> cf.Response {
     let sep = if base.contains("?") { "&" } else { "?" }
-    let q = "code=${form_encode(code)}"
-    if state.len() > 0 { q.push("&state=${form_encode(state)}") }
-    if iss.len() > 0 { q.push("&iss=${form_encode(iss)}") }
+    let q = "code=${query_encode(code)}"
+    if state.len() > 0 { q.push("&state=${query_encode(state)}") }
+    if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
     vsuite.go("${base}${sep}${q}")
 }
 
@@ -264,16 +204,18 @@ fn oauth_result(out: str, no_store: bool) -> cf.Response {
 }
 
 /// A page with a form, and the cookie its token goes with.
-fn form_page(req: cf.Request, origin: str, status: u16, template: str, title: str, person: std.json.Value, answer: std.json.Value) -> cf.Response needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
+fn form_page(req: cf.Request, origin: str, status: u16, view: str -> str) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
     let known = req.cookie(vsuite.csrf_cookie_name(origin)) ?? ""
     let csrf = if known.len() >= 32 { known } else { vsuite.new_csrf_token()? }
-    let data = shown_pairs(answer)
-    data.push(("title", .Text(title.clone())))
-    data.push(("user", shown_json(person)))
-    data.push(("csrf_token", .Text(csrf.clone())))
-    let res = cf.Response.html(status, draw(template, move data)?)
+    let res = cf.Response.html(status, view(csrf))
     if known.len() < 32 { res.headers.add("set-cookie", vsuite.csrf_cookie(origin, csrf)) }
     res
+}
+
+/// What to call someone: the name they chose, or else their username.
+fn shown_name(person: std.json.Value) -> str {
+    let chosen = str_of(person, "display_name")
+    if chosen.len() > 0 { chosen } else { str_of(person, "username") }
 }
 
 fn oauth_405(allow: str) -> cf.Response {
@@ -460,7 +402,10 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
                 return .Some(auth_success_response(red, code, st, "${origin}/o"))
             }
         }
-        return .Some(form_page(req, origin, 200, "oauth/authorize.html", "Authorize", person, v)?)
+        let asked: Vec<(str, str)> = [("response_type", "code")]
+        for name in ["client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method", "nonce", "resource"] { asked.push((name.clone(), str_of(v, name))) }
+        let app = str_of(v, "app_name")
+        return .Some(form_page(req, origin, 200) { csrf => authorize_view(if app.len() > 0 { app } else { str_of(v, "client_id") }, shown_name(person), csrf, asked) }?)
     }
     if method == "POST" {
         if uid <= 0 { return .Some(oauth_login_redirect(req)) }
@@ -529,6 +474,11 @@ fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Respon
     .Some(oauth_result_error(405, "invalid_request", "Method not allowed.", false))
 }
 
+fn device_answer(req: cf.Request, origin: str, status: u16, person: std.json.Value, out: str) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
+    let at: DeviceStep = answer_as(out)?
+    form_page(req, origin, status) { csrf => device_view(at, shown_name(person), csrf) }?
+}
+
 fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
     let person = oauth_session_person(req, origin)?
@@ -543,7 +493,7 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
         ])
         let out = Data.call("device_check", args)?
         let v = json_or_null(out.clone())
-        return form_page(req, origin, 200, "oauth/device.html", "Connect an app", person, v)?
+        return device_answer(req, origin, 200, person, out)?
     }
     if method == "POST" {
         if !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
@@ -574,7 +524,7 @@ fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs {
             return r
         }
         let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
-        return form_page(req, origin, st, "oauth/device.html", "Connect an app", person, v)?
+        return device_answer(req, origin, st, person, out)?
     }
     message_page(405, "Method not allowed", "Method not allowed")?
 }

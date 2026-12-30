@@ -1,0 +1,588 @@
+/// What the Board and the List both have: where you are, and the tools with the filters and how the tasks are laid out.
+namespace vtodo
+
+const PROJECT_COLORS: [(str, str); 8] = [
+    ("marigold", "Marigold"), ("teal", "Teal"), ("copper", "Copper"), ("rose", "Rose"), ("plum", "Plum"), ("sky", "Sky"), ("sage", "Sage"), ("slate", "Slate"),
+]
+
+/// What a card can show.
+const CARD_PROPS: [(str, str); 6] = [("id", "ID"), ("tags", "Tags"), ("fields", "Fields"), ("due", "Due date"), ("assignee", "Assignee"), ("files", "Files")]
+
+/// Where List, Board and Calendar are looking: a whole workspace, its Inbox, or one of its projects.
+pub fn scope_heading(shown: TaskView, mut v: web.View<()>) {
+    if shown.current_project is .Some(project) {
+        v.p(class: "page-kicker") { v => v.text("${shown.active_workspace_name}${if project.is_archived { " · Archived" } else { "" }}") }
+        v.div(class: "page-heading-row") { v =>
+            v.span(class: "project-dot project-dot--lg", decorative: true) { v => v.attr("data-color", project.color) }
+            v.h1(class: "page-heading") { v => v.text(project.name) }
+            if shown.can_write { project_menu(shown.csrf, project, mut v) }
+        }
+    } else if shown.project_scope == "inbox" {
+        v.p(class: "page-kicker") { v => v.text(shown.active_workspace_name) }
+        v.h1(class: "page-heading") { v => v.text("Inbox") }
+    } else {
+        v.h1(class: "page-heading") { v => v.text(shown.active_workspace_name) }
+    }
+}
+
+/// A project's name, color, archive and delete.
+fn project_menu(csrf: str, project: ViewProject, mut v: web.View<()>) {
+    v.el("details", class: "project-menu") { v =>
+        v.el("summary", class: "icon-btn", title: "Project settings", label: "Project settings") { v => icon("more-h", "i sm", mut v) }
+        v.div(class: "project-menu-card") { v =>
+            v.el("form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/projects/${project.id}/edit/")
+                csrf_input(csrf, mut v)
+                v.label(class: "field-label") { v => v.attr("for", "project-name"); v.text("Name") }
+                v.el("input", id: "project-name") { v =>
+                    v.attr("type", "text")
+                    v.attr("name", "name")
+                    v.attr("value", project.name)
+                    v.attr("maxlength", "100")
+                    v.attr("required", "")
+                }
+                v.el("fieldset", class: "swatches", label: "Color") { v =>
+                    for choice in PROJECT_COLORS {
+                        v.label(title: choice.1) { v =>
+                            v.el("input", label: choice.1) { v =>
+                                v.attr("type", "radio")
+                                v.attr("name", "color")
+                                v.attr("value", choice.0)
+                                if project.color == choice.0 { v.attr("checked", "") }
+                            }
+                            v.span(class: "project-dot") { v => v.attr("data-color", choice.0) }
+                        }
+                    }
+                }
+                v.el("button", class: "btn-primary btn-small") { v => v.attr("type", "submit"); v.text("Save") }
+            }
+            v.div(class: "project-menu-actions") { v =>
+                if project.is_archived {
+                    v.el("form") { v =>
+                        v.attr("method", "post")
+                        v.attr("action", "/projects/${project.id}/archive/")
+                        csrf_input(csrf, mut v)
+                        hidden_input("archived", "0", mut v)
+                        v.el("button", class: "btn-secondary btn-small") { v =>
+                            v.attr("type", "submit")
+                            icon("restore", "i sm", mut v)
+                            v.text("Restore")
+                        }
+                    }
+                } else {
+                    v.el("form") { v =>
+                        v.attr("method", "post")
+                        v.attr("action", "/projects/${project.id}/archive/")
+                        csrf_input(csrf, mut v)
+                        v.el("button", class: "btn-secondary btn-small") { v =>
+                            v.attr("type", "submit")
+                            icon("archive", "i sm", mut v)
+                            v.text("Archive")
+                        }
+                    }
+                }
+                v.el("form") { v =>
+                    v.attr("hx-post", "/projects/${project.id}/delete/")
+                    v.attr("hx-confirm", "Delete ${project.name}? Its tasks move to the Inbox.")
+                    csrf_input(csrf, mut v)
+                    v.el("button", class: "btn-ghost btn-small text-danger") { v =>
+                        v.attr("type", "submit")
+                        icon("trash", "i sm", mut v)
+                        v.text("Delete")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two buttons beside New task, and the chips below.
+///
+/// Filter (F or /) opens a menu with a box at the top. Typing narrows the menu to matching fields and values, and offers
+/// to search task titles for what you typed. Each field opens a list of checkboxes, so a filter can take several values.
+/// Display holds List | Board, the list's grouping and sort, which properties cards show, Select tasks and Archive done.
+///
+/// All of it is redrawn after every filter or layout change (hx-swap-oob on #board-filter); static/app.js keeps an open
+/// menu open, at the same field. data-hide-props on the bar hides card properties (static/app.css).
+pub fn filter_tools(shown: TaskView, mut v: web.View<()>) {
+    v.div(class: "view-bar", role: "toolbar") { v =>
+        v.attr("aria-label", "${if shown.list_view { "List" } else { "Board" }} tools")
+        v.attr("data-hide-props", std.text.join(shown.filter.hidden_props, " "))
+        v.div(class: "filter-bar-trigger-container") { v =>
+            v.el("button", class: "btn-ghost btn-small icon-only filter-bar-trigger", title: "Filter (F)") { v =>
+                v.attr("aria-label", "Filter${if shown.active_count != 0 { " (${shown.active_count} on)" } else { "" }}")
+                if shown.active_count != 0 { v.class("is-on") }
+                v.attr("type", "button")
+                v.attr("data-disclosure-toggle", "")
+                v.attr("data-filter-trigger", "")
+                v.attr("aria-haspopup", "true")
+                icon("filter", "i sm", mut v)
+                if shown.active_count != 0 { v.span(class: "filter-count-badge") { v => v.text("${shown.active_count}") } }
+            }
+            filter_popover(shown, mut v)
+        }
+        v.div(class: "filter-bar-trigger-container") { v =>
+            v.el("button", class: "btn-ghost btn-small icon-only filter-bar-trigger", label: "Display", title: "Display") { v =>
+                v.attr("type", "button")
+                v.attr("data-disclosure-toggle", "")
+                v.attr("aria-haspopup", "true")
+                icon("sliders", "i sm", mut v)
+            }
+            display_menu(shown, mut v)
+        }
+    }
+    filter_chips(shown, mut v)
+    save_view_modal(shown.csrf, mut v)
+}
+
+fn filter_popover(shown: TaskView, mut v: web.View<()>) {
+    v.div(class: "filter-bar-popover filter-menu") { v =>
+        v.attr("data-popover", "filter")
+        v.attr("data-filter-menu", "")
+        v.div(class: "filter-menu-search") { v =>
+            icon("search", "i sm", mut v)
+            v.el("input", label: "Search tasks, or find a filter") { v =>
+                v.attr("type", "text")
+                v.attr("data-filter-menu-q", "")
+                v.attr("placeholder", "Search or filter…")
+                v.attr("autocomplete", "off")
+                v.attr("spellcheck", "false")
+            }
+        }
+        filter_form(shown, mut v)
+        if shown.saved.len() > 0 {
+            v.div(class: "filter-menu-pane", hidden: true) { v =>
+                v.attr("data-menu-pane", "saved")
+                v.el("button", class: "menu-item menu-back") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-menu-back", "")
+                    v.text("‹ Saved views")
+                }
+                for sf in shown.saved {
+                    v.el("button", class: "menu-item") { v =>
+                        v.attr("type", "button")
+                        if sf.1 == shown.active_saved_name { v.class("is-current") }
+                        v.attr("data-menu-option", "")
+                        v.attr("data-menu-text", "${sf.1} Saved view")
+                        hx_post("/board/filters/${sf.0}/load/", "#task-list-content", "innerHTML", mut v)
+                        v.span(class: "menu-option-label") { v => v.text(sf.1) }
+                        v.span(class: "menu-option-field") { v => v.text("Saved view") }
+                        if sf.1 == shown.active_saved_name {
+                            v.el("svg", class: "i sm menu-current", label: "Showing now") { v =>
+                                v.el("use") { v => v.attr("href", "#i-check") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.p(class: "menu-empty", hidden: true) { v =>
+            v.attr("data-menu-nothing", "")
+            v.text("No filters match. Press Enter to search titles.")
+        }
+    }
+}
+
+/// How the tasks are laid out, and what each shows.
+fn display_menu(shown: TaskView, mut v: web.View<()>) {
+    v.div(class: "filter-bar-popover display-popover") { v =>
+        v.attr("data-popover", "display")
+        v.nav(class: "view-tabs view-tabs--full", label: "View") { v =>
+            v.link("/list/") { v =>
+                if shown.list_view { v.class("is-active"); v.attr("aria-current", "page") }
+                icon("list", "i sm", mut v)
+                v.text("List")
+            }
+            v.link("/board/") { v =>
+                if !shown.list_view { v.class("is-active"); v.attr("aria-current", "page") }
+                icon("board", "i sm", mut v)
+                v.text("Board")
+            }
+        }
+        layout_form(shown, mut v)
+        if shown.list_view { show_done_switch(shown.layout_show_done, mut v) }
+        shown_props_form(shown, mut v)
+        if shown.can_write {
+            v.div(class: "display-actions") { v =>
+                if shown.list_view {
+                    v.el("button", class: "menu-item") { v =>
+                        v.attr("type", "button")
+                        v.attr("data-select-start", "")
+                        icon("checkbox", "i sm", mut v)
+                        v.text("Select tasks")
+                        v.span(class: "menu-hint") { v => v.text("Shift-click") }
+                    }
+                }
+                v.div(id: "archive-done-slot") { v => archive_done_button(shown, mut v) }
+            }
+        }
+    }
+}
+
+/// What's filtering the page. A field's chip names the field, how it matches, and the values picked; its field and values
+/// open the menu at that field.
+fn filter_chips(shown: TaskView, mut v: web.View<()>) {
+    v.div(class: "filter-chips") { v =>
+        if shown.filter.q.len() > 0 {
+            v.span(class: "filter-chip") { v =>
+                v.el("button", class: "filter-chip-part filter-chip-field") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-filter-open", "search")
+                    icon("search", "i xs", mut v)
+                    v.text("Title")
+                }
+                v.span(class: "filter-chip-op") { v => v.text("contains") }
+                v.el("button", class: "filter-chip-part") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-filter-open", "search")
+                    v.text("“${shown.filter.q}”")
+                }
+                v.el("button", class: "filter-chip-x") { v =>
+                    v.attr("aria-label", "Clear search “${shown.filter.q}”")
+                    v.attr("type", "button")
+                    v.attr("data-filter-drop", "q")
+                    v.text("×")
+                }
+            }
+        }
+        for entry in shown.menu {
+            if entry.picked.len() > 0 {
+                v.span(class: "filter-chip") { v =>
+                    v.el("button", class: "filter-chip-part filter-chip-field") { v =>
+                        v.attr("type", "button")
+                        v.attr("data-filter-open", entry.key)
+                        icon(entry.icon, "i xs", mut v)
+                        v.text(entry.label)
+                    }
+                    v.span(class: "filter-chip-op") { v =>
+                        if entry.key == "tags" {
+                            v.text(if entry.picked.len() > 1 { "has all of" } else { "has" })
+                        } else if entry.picked.len() > 1 {
+                            v.text("is any of")
+                        } else {
+                            v.text("is")
+                        }
+                    }
+                    v.el("button", class: "filter-chip-part") { v =>
+                        v.attr("type", "button")
+                        v.attr("data-filter-open", entry.key)
+                        for i in 0..entry.picked.len() {
+                            let value = entry.picked[i]
+                            if value.color.len() > 0 { v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", value.color) } }
+                            v.text("${value.label}${if i + 1 < entry.picked.len() { ", " } else { "" }}")
+                        }
+                    }
+                    v.el("button", class: "filter-chip-x") { v =>
+                        v.attr("aria-label", "Stop filtering by ${entry.label}")
+                        v.attr("type", "button")
+                        v.attr("data-filter-drop", entry.name)
+                        v.text("×")
+                    }
+                }
+            }
+        }
+        for tag in shown.filter.exclude_tags {
+            v.span(class: "filter-chip filter-chip--danger") { v =>
+                v.span(class: "filter-chip-part filter-chip-field") { v =>
+                    icon("tag", "i xs", mut v)
+                    v.text("Tags")
+                }
+                v.span(class: "filter-chip-op") { v => v.text("hide") }
+                v.span(class: "filter-chip-part") { v => v.text("#${tag}") }
+                v.el("button", class: "filter-chip-x") { v =>
+                    v.attr("aria-label", "Stop hiding ${tag}")
+                    v.attr("type", "button")
+                    v.attr("data-filter-drop", "exclude_tags")
+                    v.attr("data-value", tag)
+                    v.text("×")
+                }
+            }
+        }
+        if shown.list_view && !shown.layout_show_done {
+            v.span(class: "filter-chip") { v =>
+                v.span(class: "filter-chip-part filter-chip-field") { v => v.text("Done tasks") }
+                v.span(class: "filter-chip-op") { v => v.text("hidden") }
+                v.el("button", class: "filter-chip-x", label: "Show done tasks") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-filter-drop", "show_done")
+                    v.text("×")
+                }
+            }
+        }
+        if shown.active_count != 0 {
+            v.el("button", class: "btn-ghost btn-small icon-only filter-chip-add", label: "Add a filter", title: "Add a filter") { v =>
+                v.attr("type", "button")
+                v.attr("data-filter-open", "")
+                icon("plus", "i sm", mut v)
+            }
+        }
+        v.span(id: "hidden-count-slot") { v => hidden_hint(shown, mut v) }
+        if shown.active_count != 0 {
+            v.span(class: "filter-chips-end") { v =>
+                if shown.can_admin {
+                    v.el("button", class: "btn-link") { v =>
+                        v.attr("type", "button")
+                        v.attr("data-open-modal", "save-filter-modal")
+                        v.text("Save view")
+                    }
+                }
+                v.el("form") { v =>
+                    hx_post("/board/filter/", "#task-list-content", "innerHTML", mut v)
+                    hidden_input("board_id", "${shown.board_id}", mut v)
+                    v.el("button", class: "btn-link btn-link--quiet") { v => v.attr("type", "submit"); v.text("Clear filters") }
+                }
+            }
+        }
+    }
+}
+
+fn save_view_modal(csrf: str, mut v: web.View<()>) {
+    v.el("dialog", id: "save-filter-modal", class: "save-filter-modal") { v =>
+        v.attr("aria-labelledby", "save-filter-modal-title")
+        v.attr("data-close-on-backdrop", "")
+        v.el("form", class: "save-filter-modal-card") { v =>
+            hx_post("/board/filters/save/", "#task-list-content", "innerHTML", mut v)
+            v.attr("hx-include", "#board-filter-form")
+            csrf_input(csrf, mut v)
+            v.div(class: "save-filter-modal-copy") { v =>
+                v.span(class: "eyebrow") { v => v.text("Save filters") }
+                v.h2(id: "save-filter-modal-title", class: "save-filter-modal-title") { v => v.text("Save this view") }
+            }
+            v.label(class: "field-label") { v => v.attr("for", "save-filter-name"); v.text("View name") }
+            v.el("input", id: "save-filter-name") { v =>
+                v.attr("type", "text")
+                v.attr("name", "name")
+                v.attr("placeholder", "e.g. My tasks this week")
+            }
+            v.div(class: "save-filter-modal-actions") { v =>
+                v.el("button", class: "btn-ghost") { v => v.attr("type", "button"); v.attr("data-close-modal", ""); v.text("Cancel") }
+                v.el("button", class: "btn-primary") { v => v.attr("type", "submit"); v.text("Save") }
+            }
+        }
+    }
+}
+
+fn filter_form(shown: TaskView, mut v: web.View<()>) {
+    v.el("form", id: "board-filter-form", class: "filter-menu-form") { v =>
+        hx_post("/board/filter/", "#task-list-content", "innerHTML", mut v)
+        v.attr("hx-trigger", "change")
+        hidden_input("board_id", "${shown.board_id}", mut v)
+        v.el("input", id: "board-filter-q") { v => v.attr("type", "hidden"); v.attr("name", "q"); v.attr("value", shown.filter.q) }
+        // The list's "Show done" switch (in Display) follows this and wins when on. Elsewhere this carries the current value.
+        hidden_input("show_done", if shown.list_view || !shown.filter.show_done { "0" } else { "1" }, mut v)
+        // Tags hidden from a card's ⊘, carried with every change. Their chips drop them.
+        v.text(" ")
+        for tag in shown.filter.exclude_tags {
+            v.el("input", hidden: true) { v =>
+                v.attr("type", "checkbox")
+                v.attr("name", "exclude_tags")
+                v.attr("value", tag)
+                v.attr("checked", "")
+            }
+        }
+        v.div(class: "filter-menu-pane") { v =>
+            v.attr("data-menu-pane", "")
+            v.el("button", class: "menu-item filter-menu-search-hit", hidden: true) { v =>
+                v.attr("type", "button")
+                v.attr("data-filter-search", "")
+                icon("search", "i sm", mut v)
+                v.span { v =>
+                    v.text("Search titles for “")
+                    v.span { v => v.attr("data-filter-search-text", "") }
+                    v.text("”")
+                }
+                v.span(class: "menu-hint") { v => v.text("Enter") }
+            }
+            v.p(class: "menu-label") { v => v.attr("data-menu-heading", ""); v.text("Filter by") }
+            for entry in shown.menu {
+                v.el("button", class: "menu-item") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-menu-open", entry.key)
+                    v.attr("data-menu-text", entry.label)
+                    icon(entry.icon, "i sm", mut v)
+                    v.span { v => v.text(entry.label) }
+                    if entry.picked.len() > 0 { v.span(class: "menu-count") { v => v.text("${entry.picked.len()}") } }
+                    v.span(class: "menu-chev", decorative: true) { v => v.text("›") }
+                }
+            }
+            if shown.saved.len() > 0 {
+                v.div(class: "menu-sep") { v => v.attr("data-menu-browse", "") }
+                v.el("button", class: "menu-item") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-menu-open", "saved")
+                    v.attr("data-menu-text", "Saved views")
+                    icon("folder", "i sm", mut v)
+                    v.span { v => v.text("Saved views") }
+                    v.span(class: "menu-chev", decorative: true) { v => v.text("›") }
+                }
+            }
+        }
+        for entry in shown.menu {
+            v.div(class: "filter-menu-pane", role: "group", label: entry.label, hidden: true) { v =>
+                v.attr("data-menu-pane", entry.key)
+                v.el("button", class: "menu-item menu-back") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-menu-back", "")
+                    v.text("‹ ${entry.label}")
+                }
+                for option in entry.options {
+                    v.label(class: "menu-item menu-check") { v =>
+                        v.attr("data-menu-option", "")
+                        v.attr("data-menu-text", "${option.label} ${entry.label}")
+                        v.el("input") { v =>
+                            v.attr("type", "checkbox")
+                            v.attr("name", entry.name)
+                            v.attr("value", option.value)
+                            if option.checked { v.attr("checked", "") }
+                        }
+                        if option.color.len() > 0 { v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", option.color) } }
+                        v.span(class: "menu-option-label") { v => v.text(option.label) }
+                        v.span(class: "menu-option-field") { v => v.text(entry.label) }
+                    }
+                }
+                if entry.options.len() == 0 {
+                    v.p(class: "menu-empty") { v =>
+                        v.text(if entry.key == "tags" { "No tags on these tasks yet." } else { "Nothing to choose." })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn layout_form(shown: TaskView, mut v: web.View<()>) {
+    v.el("form", class: "list-layout-form") { v =>
+        hx_post("/list/layout/", "#task-list-content", "innerHTML", mut v)
+        v.attr("hx-trigger", "change, submit")
+        hidden_input("board_id", "${shown.board_id}", mut v)
+        if shown.list_view {
+            layout_choice("Group by", "group", shown.group_options, shown.layout_group, mut v)
+        } else {
+            layout_choice("Columns", "columns", shown.column_options, shown.layout_columns, mut v)
+        }
+        let order_label = if shown.list_view { "Sort by" } else { "Ordering" }
+        v.div(class: "list-control") { v =>
+            v.span(class: "list-control-label") { v => v.text(order_label) }
+            v.span(class: "list-control-pair") { v =>
+                v.el("select", label: order_label) { v =>
+                    v.attr("name", "sort")
+                    choices(shown.sort_options, shown.layout_sort, mut v)
+                }
+                v.el("button", class: "btn-ghost btn-small list-sort-dir", title: if shown.layout_sort_desc { "Descending: click for ascending" } else { "Ascending: click for descending" }, label: if shown.layout_sort_desc { "Sorted descending" } else { "Sorted ascending" }) { v =>
+                    v.attr("type", "submit")
+                    v.attr("name", "sort_dir")
+                    v.attr("value", if shown.layout_sort_desc { "asc" } else { "desc" })
+                    v.text(if shown.layout_sort_desc { "↓" } else { "↑" })
+                }
+            }
+        }
+    }
+}
+
+fn layout_choice(label: str, name: str, options: Vec<(str, str)>, chosen: str, mut v: web.View<()>) {
+    v.label(class: "list-control") { v =>
+        v.span(class: "list-control-label") { v => v.text(label) }
+        v.el("select", label: label) { v =>
+            v.attr("name", name)
+            choices(options, chosen, mut v)
+        }
+    }
+}
+
+/// A filter, so it belongs to the filter form; it sits here with how the list looks.
+fn show_done_switch(is_on: bool, mut v: web.View<()>) {
+    v.label(class: "display-switch") { v =>
+        v.span { v => v.text("Show done tasks") }
+        v.el("input", role: "switch") { v =>
+            v.attr("type", "checkbox")
+            v.attr("name", "show_done")
+            v.attr("value", "1")
+            v.attr("form", "board-filter-form")
+            if is_on { v.attr("checked", "") }
+            hx_post("/board/filter/", "#task-list-content", "innerHTML", mut v)
+            v.attr("hx-include", "#board-filter-form")
+        }
+    }
+}
+
+fn shown_props_form(shown: TaskView, mut v: web.View<()>) {
+    v.el("form", class: "display-props") { v =>
+        hx_post("/list/layout/", "#task-list-content", "innerHTML", mut v)
+        v.attr("hx-trigger", "change")
+        hidden_input("board_id", "${shown.board_id}", mut v)
+        hidden_input("props_form", "1", mut v)
+        v.span(class: "list-control-label") { v => v.text("On each ${if shown.list_view { "row" } else { "card" }}") }
+        v.span(class: "display-props-list") { v =>
+            for prop in CARD_PROPS {
+                v.label(class: "display-prop") { v =>
+                    v.el("input") { v =>
+                        v.attr("type", "checkbox")
+                        v.attr("name", "shown_props")
+                        v.attr("value", prop.0)
+                        if !shown.filter.hidden_props.contains(prop.0) { v.attr("checked", "") }
+                    }
+                    v.span { v => v.text(prop.1) }
+                }
+            }
+        }
+    }
+}
+
+pub fn archive_done_button(shown: TaskView, mut v: web.View<()>) {
+    if shown.done_tasks != 0 && shown.can_write {
+        v.el("form") { v =>
+            hx_post("/board/archive-done/", "#task-list-content", "innerHTML", mut v)
+            v.attr("hx-confirm", "Archive ${shown.done_tasks} done task${s_if(shown.done_tasks)}?")
+            hidden_input("board_id", "${shown.board_id}", mut v)
+            v.el("button", class: "menu-item") { v =>
+                v.attr("type", "submit")
+                icon("archive", "i sm", mut v)
+                v.text("Archive done tasks")
+                v.span(class: "menu-hint") { v => v.text("${shown.done_tasks}") }
+            }
+        }
+    }
+}
+
+pub fn hidden_hint(shown: TaskView, mut v: web.View<()>) {
+    if shown.active_count != 0 && shown.hidden_tasks != 0 { v.span(class: "filter-hidden-hint") { v => v.text("${shown.hidden_tasks} of ${shown.total_tasks} hidden") } }
+}
+
+/// The tools, to replace the ones on the page (htmx).
+pub fn tools_update(shown: TaskView, mut v: web.View<()>) {
+    v.div(id: "board-filter", class: "page-tools") { v =>
+        v.attr("hx-swap-oob", "true")
+        filter_tools(shown, mut v)
+    }
+}
+
+/// The parts of the tools that count tasks, to replace the ones on the page (htmx).
+pub fn counts_update(shown: TaskView, mut v: web.View<()>) {
+    v.div(id: "archive-done-slot") { v => v.attr("hx-swap-oob", "innerHTML"); archive_done_button(shown, mut v) }
+    v.span(id: "hidden-count-slot") { v => v.attr("hx-swap-oob", "innerHTML"); hidden_hint(shown, mut v) }
+}
+
+/// That the task waits for others.
+pub fn blocked_chip(count: i64, mut v: web.View<()>) {
+    if count == 0 { return }
+    v.span(class: "blocked-chip") { v =>
+        v.attr("title", blocked_text(count))
+        icon("blocked", "i xs", mut v)
+        v.text("Blocked")
+    }
+}
+
+pub fn blocked_text(count: i64) -> str { "Blocked by $count open task${s_if(count)}" }
+
+/// When a row's task is due. It stands out when that is today or was before.
+pub fn due_pill(date: str, time: str, today: str, is_done: bool, mut v: web.View<()>) {
+    let at = if time.len() > 0 { time_label(time) } else { "" }
+    v.span(class: "task-row-due meta-pill") { v =>
+        if is_done { v.class("meta-pill--success") }
+        else if before(date, today) { v.class("meta-pill--danger") }
+        else if date == today { v.class("meta-pill--warm") }
+        v.attr("title", "Due ${long_date(date)}${if at.len() > 0 { " at $at" } else { "" }}")
+        v.text("${if date == today { "Today" } else { short_date(date, today) }}${if at.len() > 0 { " · $at" } else { "" }}")
+    }
+}

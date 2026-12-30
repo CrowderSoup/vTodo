@@ -1,4 +1,4 @@
-// blood-web's js/blood-worker.js at 84b98590412b, with `imports` added so that a module can have host functions.
+// blood-web's js/blood-worker.js at 7455e0ebf55a, with `imports` added so that a module can have host functions.
 // MIT, https://github.com/anomalyco/blood-web: see LICENSE-blood-web. Goes once upstream has it.
 // blood-worker.js — zero-dependency Cloudflare / Fetch API adapter for Blood `web.worker`.
 // Matches the line-framed `WorkerReq` / `WorkerAction` protocol in pkg/web/worker.blood.

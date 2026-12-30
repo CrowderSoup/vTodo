@@ -209,7 +209,6 @@
       field: container.querySelector("[data-tag-field]"),
       suggestions: container.querySelector("[data-tag-suggestions]"),
       hiddenInput: document.getElementById(container.dataset.fieldId),
-      knownTagsScript: document.getElementById(container.dataset.fieldId + "-known-tags"),
     };
   }
 
@@ -264,14 +263,7 @@
   }
 
   function tagInputKnownTags(els) {
-    if (!els.knownTagsScript) {
-      return [];
-    }
-    try {
-      return JSON.parse(els.knownTagsScript.textContent) || [];
-    } catch (e) {
-      return [];
-    }
+    return JSON.parse(els.container.dataset.knownTags);
   }
 
   function tagInputHideSuggestions(els) {
@@ -388,17 +380,11 @@
     var search = container.querySelector("[data-assignee-search]");
     var chipSlot = container.querySelector("[data-assignee-chip]");
     var list = container.querySelector("[data-assignee-options]");
-    var optionsScript = document.getElementById(fieldId + "-options");
     if (!hidden || !search || !chipSlot || !list) {
       return;
     }
 
-    var options = [];
-    try {
-      options = JSON.parse(optionsScript ? optionsScript.textContent : "[]") || [];
-    } catch (e) {
-      options = [];
-    }
+    var options = JSON.parse(container.dataset.options);
     var matches = [];
     var activeIndex = -1;
 
@@ -776,8 +762,8 @@
     openTaskInPanel(link.getAttribute("data-panel-task"), link.getAttribute("data-panel-workspace"));
   });
 
-  // A group that's only counted until it's opened (partials/_lazy_group.html:
-  // My work's Later, the calendar's No due date). Opening it fetches the
+  // A group that's only counted until it's opened (lazy_group in
+  // app/views/my_work.blood: My work's Later, the calendar's No due date). Opening it fetches the
   // first page; its Show more row fetches the next.
   function loadLazyGroup(group) {
     if (!group.open || group.dataset.lazyLoaded || !window.htmx) {
@@ -955,9 +941,7 @@
 
   // The sidebar and the phone's bar are hx-boost: a click fetches the next
   // page and swaps its body in, so the stylesheets, scripts and fonts stay
-  // loaded. htmx keeps <body>'s own attributes, so carry the page's class
-  // (page-board, page-list...) over, and drop what the last page left open.
-  var boostedBodyClass = null;
+  // loaded.
 
   // Snapshot the stylesheets, scripts and lazy editor URL this tab loaded.
   // If a deploy ships new hashed assets while the tab is open, an hx-boost
@@ -1021,18 +1005,16 @@
       }
       return;
     }
-    var match = /<body[^>]*\sclass="([^"]*)"/i.exec(response);
-    boostedBodyClass = match ? match[1] : "";
     // The panel and its editors are about to go with the old body.
     destroyEditors();
   });
 
   document.addEventListener("htmx:afterSwap", function (event) {
-    if (!isBoostedPage(event) || boostedBodyClass === null) {
+    if (!isBoostedPage(event)) {
       return;
     }
-    document.body.className = boostedBodyClass;
-    boostedBodyClass = null;
+    // htmx keeps <body>'s own classes, such as the open panel's.
+    document.body.className = "";
     setSidebarOpen(false);
   });
 
@@ -1268,7 +1250,7 @@
   });
 
   // What used to be inline handlers (onclick=, hx-on::), which the Content
-  // Security Policy no longer runs. Templates mark elements with data-*
+  // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
   document.addEventListener("click", function (event) {
     var target = event.target.closest("[data-close-panel], [data-new-task], [data-theme-choice], [data-confirm]");
@@ -1659,7 +1641,7 @@
     }
   });
 
-  // --- the toolbar: Filter menu, chips and shortcuts (_filter_bar.html) -----
+  // --- the toolbar: Filter menu, chips and shortcuts (app/views/task_tools.blood) -----
   // The Filter menu is a box over panes: the root lists fields, and each
   // field's pane lists checkboxes. Typing in the box shows every field and
   // value that matches, and offers to search titles for the text.

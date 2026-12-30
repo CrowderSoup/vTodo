@@ -1,0 +1,234 @@
+/// The List: the same tasks as the Board, as rows in groups.
+namespace vtodo
+
+pub fn list_view(shown: TaskView, mut v: web.View<()>) {
+    v.section(class: "page-shell page-shell--narrow") { v =>
+        v.header(class: "page-head") { v =>
+            v.div(class: "page-head-copy") { v => scope_heading(shown, mut v) }
+            // Filter and Display sit beside New task; the filter chips wrap below the heading (app.css).
+            v.div(id: "board-filter", class: "page-tools") { v => filter_tools(shown, mut v) }
+            if shown.can_write { new_task_button(mut v) }
+        }
+        if shown.can_write { select_bar(mut v) }
+        v.div(id: "task-list-content", class: "task-list-view") { v => list_body(shown, mut v) }
+        if shown.can_write { bulk_bar(shown, mut v) }
+    }
+}
+
+pub fn list_body(shown: TaskView, mut v: web.View<()>) {
+    if shown.visible_tasks != 0 {
+        for group in shown.groups { list_group(shown, group, mut v) }
+    } else if shown.total_tasks != 0 {
+        v.div(class: "task-empty list-empty") { v => v.text("No tasks match your filters.") }
+    } else {
+        v.div(class: "task-empty list-empty") { v =>
+            v.text("No tasks yet.${if shown.can_write { " Add one with “New task”." } else { "" }}")
+        }
+    }
+}
+
+fn list_row(shown: TaskView, task: ViewTask, mut v: web.View<()>) {
+    let assignee = shown.assignee_of(task)
+    v.li(class: "task-row") { v =>
+        if task.completed {
+            v.class("task-row--done")
+        } else if task.due_date.len() > 0 && before(task.due_date, shown.today) {
+            v.class("task-row--overdue")
+        }
+        v.attr("data-task-id", "${task.id}")
+        if shown.can_write {
+            // Shown in select mode, in the circle's place (static/app.js).
+            v.el("input", class: "task-row-select") { v =>
+                v.attr("aria-label", "Select “${task.title}”")
+                v.attr("type", "checkbox")
+                v.attr("name", "task_ids")
+                v.attr("value", "${task.id}")
+                v.attr("form", "bulk-form")
+            }
+        }
+        if shown.can_write {
+            if task.completed {
+                v.el("button", class: "task-row-check is-checked", title: "Move back to active") { v =>
+                    v.attr("aria-label", "“${task.title}” is done. Move back to active")
+                    v.attr("type", "button")
+                    v.attr("hx-post", "/board/tasks/${task.id}/move/")
+                    v.attr("hx-vals", json_obj([("new_status", json_str(or_else(task.previous_status, shown.active_slug)))]))
+                    v.attr("hx-swap", "none")
+                    icon("check", "i", mut v)
+                }
+            } else {
+                v.el("button", class: "task-row-check", title: "Mark complete") { v =>
+                    v.attr("aria-label", "Mark “${task.title}” complete")
+                    v.attr("type", "button")
+                    v.attr("hx-post", "/board/tasks/${task.id}/move/")
+                    v.attr("hx-vals", json_obj([("new_status", json_str(shown.done_slug))]))
+                    v.attr("hx-swap", "none")
+                    icon("check", "i", mut v)
+                }
+            }
+        } else {
+            v.span(class: "task-row-check", decorative: true) { v =>
+                if task.completed {
+                    v.class("is-checked")
+                    icon("check", "i", mut v)
+                }
+            }
+        }
+        v.div(class: "task-row-main") { v =>
+            v.el("button", class: "task-row-title") { v =>
+                v.attr("type", "button")
+                hx_get("/board/tasks/${task.id}/panel/", "#task-panel-content", "innerHTML", mut v)
+                v.attr("data-opens-panel", "")
+                v.text(task.title)
+            }
+            row_facts(shown, task, mut v)
+        }
+        if task.attach_count != 0 || task.due_date.len() > 0 || (assignee.len() > 0 && shown.layout_group != "assignee") { row_end(shown, task, assignee, mut v) }
+    }
+}
+
+fn select_bar(mut v: web.View<()>) {
+    v.div(class: "select-bar", role: "toolbar", label: "Selection", hidden: true) { v =>
+        v.attr("data-select-bar", "")
+        v.span(class: "select-count") { v => v.attr("data-bulk-count", ""); v.attr("aria-live", "polite"); v.text("0 selected") }
+        v.el("button", class: "btn-link") { v => v.attr("type", "button"); v.attr("data-select-all", ""); v.text("Select all") }
+        v.span(class: "select-bar-gap") { _ => }
+        v.el("button", class: "btn-secondary btn-small") { v => v.attr("type", "button"); v.attr("data-select-end", ""); v.text("Done") }
+    }
+}
+
+/// Select mode (static/app.js): Display → Select tasks, Shift-click or a long press on a row. The rows' circles become
+/// checkboxes (form="bulk-form"), select_bar takes the toolbar's place, and the actions float at the bottom.
+fn bulk_bar(shown: TaskView, mut v: web.View<()>) {
+    v.el("form", id: "bulk-form", class: "bulk-bar", hidden: true, label: "Do with the selected tasks") { v =>
+        hx_post("/list/bulk/", "#task-list-content", "innerHTML", mut v)
+        csrf_input(shown.csrf, mut v)
+        hidden_input("board_id", "${shown.board_id}", mut v)
+        v.el("input") { v => v.attr("type", "hidden"); v.attr("name", "action"); v.attr("value", ""); v.attr("data-bulk-action-field", "") }
+        v.el("fieldset", class: "bulk-actions", disabled: true) { v =>
+            v.attr("data-bulk-actions", "")
+            v.el("select", label: "Move the selected tasks to") { v =>
+                v.attr("name", "destination")
+                v.attr("data-bulk-action", "move")
+                choice("", "Move", mut v)
+                for space in shown.shell.project_nav {
+                    if space.can_write {
+                        v.el("optgroup") { v =>
+                            v.attr("label", space.name)
+                            choice("inbox:${space.ws_id}", "Inbox", mut v)
+                            for project in space.projects { choice("project:${project.id}", project.name, mut v) }
+                        }
+                    }
+                }
+            }
+            v.el("select", label: "Due date for the selected tasks") { v =>
+                v.attr("name", "due")
+                v.attr("data-bulk-action", "due")
+                choice("", "Due", mut v)
+                choice("today", "Today", mut v)
+                choice("tomorrow", "Tomorrow", mut v)
+                choice("next_week", "In a week", mut v)
+                choice("pick", "Pick a date…", mut v)
+                choice("none", "No due date", mut v)
+            }
+            v.el("input", class: "bulk-date", label: "Pick a due date") { v =>
+                v.attr("type", "date")
+                v.attr("name", "due_date")
+                v.attr("data-bulk-date", "")
+                v.attr("tabindex", "-1")
+            }
+            v.el("select", label: "Status for the selected tasks") { v =>
+                v.attr("name", "status")
+                v.attr("data-bulk-action", "status")
+                choice("", "Status", mut v)
+                for status in shown.statuses { choice(status.slug, status.name, mut v) }
+            }
+            v.el("button", class: "btn-primary bulk-complete") { v =>
+                v.attr("type", "button")
+                v.attr("data-bulk-run", "complete")
+                v.text("Complete")
+            }
+        }
+    }
+}
+
+fn list_group(shown: TaskView, group: ListGroup, mut v: web.View<()>) {
+    v.section(class: "list-group", id: group.dom_id) { v =>
+        if group.collapsed { v.class("is-collapsed") }
+        if group.color.len() > 0 { v.attr("style", "--group-accent: ${group.color};") }
+        if shown.grouped {
+            v.h2(class: "list-group-heading") { v =>
+                v.el("button", class: "list-group-toggle") { v =>
+                    v.attr("type", "button")
+                    v.attr("aria-expanded", if group.collapsed { "false" } else { "true" })
+                    hx_post("/list/groups/toggle/", "#task-list-content", "innerHTML", mut v)
+                    v.attr("hx-vals", json_obj([("key", json_str(group.key)), ("board_id", json_str("${shown.board_id}"))]))
+                    v.span(class: "list-group-caret", decorative: true) { v => icon("chevron-down", "i xs", mut v) }
+                    v.span(class: "list-group-label") { v => v.text(group.label) }
+                    v.span(class: "column-badge") { v => v.text("${group.tasks.len()}") }
+                }
+            }
+        }
+        if !group.collapsed {
+            v.ul(class: "list-rows") { v =>
+                for task in group.tasks { list_row(shown, task, mut v) }
+            }
+        }
+    }
+}
+
+fn row_facts(shown: TaskView, task: ViewTask, mut v: web.View<()>) {
+    let fields = shown.fields_of(task)
+    v.div(class: "task-row-meta") { v =>
+        v.span(class: "task-card-id") { v => v.text("#${task.id}") }
+        blocked_chip(task.blocker_count, mut v)
+        if shown.project_of(task) is .Some(project) && shown.project_scope.len() == 0 {
+            v.span(class: "project-chip") { v =>
+                v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color) }
+                v.text(project.name)
+            }
+        }
+        if shown.layout_group != "status" && shown.status_of(task) is .Some(status) {
+            v.span(class: "task-row-status") { v =>
+                if status.color.len() > 0 { v.attr("style", "--status-color: ${status.color};") }
+                v.text(status.name)
+            }
+        }
+        if fields.len() > 0 { field_chips(fields, mut v) }
+        if task.recurrence_days != 0 {
+            v.span(class: "meta-item") { v =>
+                v.attr("title", "Repeats every ${task.recurrence_days} day${s_if(task.recurrence_days)}")
+                icon("repeat", "i xs", mut v)
+                v.text("${task.recurrence_days}d")
+            }
+        }
+        for tag in task.tags {
+            v.el("button", class: "tag-pill") { v =>
+                v.attr("title", "Filter to tasks tagged “${tag}”")
+                v.attr("type", "button")
+                hx_post("/board/filter/add-tag/", "#task-list-content", "innerHTML", mut v)
+                v.attr("hx-vals", json_obj([("tag", json_str(tag)), ("board_id", json_str("${shown.board_id}"))]))
+                v.text(tag)
+            }
+        }
+    }
+}
+
+fn row_end(shown: TaskView, task: ViewTask, assignee: str, mut v: web.View<()>) {
+    v.div(class: "task-row-end") { v =>
+        if task.attach_count != 0 {
+            v.span(class: "meta-item") { v =>
+                v.attr("title", "${task.attach_count} file${s_if(task.attach_count)}")
+                icon("attach", "i xs", mut v)
+                v.text("${task.attach_count}")
+            }
+        }
+        if task.due_date.len() > 0 { due_pill(task.due_date, task.due_time, shown.today, task.completed, mut v) }
+        if assignee.len() > 0 && shown.layout_group != "assignee" {
+            v.span(class: "avatar-mini") { v =>
+                v.attr("title", "Assigned to ${assignee}")
+                v.text(initial(assignee))
+            }
+        }
+    }
+}

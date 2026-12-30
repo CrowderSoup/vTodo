@@ -1,5 +1,5 @@
 // What people do in the app, in a real browser. Every change is looked at again after the page is loaded anew.
-import { CORNER, PANEL, confirm, editTask, expect, go, newTask, openTask, save, saveWithoutReason, settle, task, test, write } from "./app.mjs";
+import { CORNER, NOW, PANEL, confirm, editTask, expect, go, newTask, openTask, save, saveWithoutReason, settle, task, test, write } from "./app.mjs";
 
 const lane = (page, n) => page.locator(".task-list").nth(n);
 const laneOf = (page, id) => task(page, id).evaluate((card) => card.closest(".task-list").id);
@@ -270,6 +270,19 @@ test("the sidebar changes the page without loading it anew", async ({ as }) => {
 	expect(await page.evaluate(() => window.stillHere)).toBe(true);
 	await openTask(page, 400);
 	await expect(page.locator(PANEL)).toContainText("Own overdue no time");
+});
+
+test("the API's documentation is drawn, and tries out a request", async ({ as }) => {
+	const page = await as("owner");
+	// Swagger UI opens a request only once some time has passed, so here the clock runs.
+	await page.clock.setSystemTime(NOW * 1000);
+	await page.goto("/api/redoc/");
+	await expect(page).toHaveURL(/\/api\/docs\/$/);
+	const agents = page.locator("#operations-v1-v1_agents_list");
+	await agents.locator(".opblock-summary-control").click();
+	await agents.getByRole("button", { name: "Try it out" }).click();
+	await agents.getByRole("button", { name: "Execute" }).click();
+	await expect(agents.locator(".live-responses-table tbody .response-col_status")).toContainText("200");
 });
 
 test("nobody sees what isn't theirs", async ({ as }) => {

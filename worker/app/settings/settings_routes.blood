@@ -4,7 +4,7 @@ namespace vtodo
 fn settings_login_redirect(req: cf.Request, origin: str, path: str) -> cf.Response needs { cf.Vars } {
     let qs = cf.Request.query_string(req.clone())
     let full = if qs.len() > 0 { "${path}?${qs}" } else { path.clone() }
-    page_redirect("/login/?next=${urlencode(full)}", origin)
+    page_redirect("/login/?next=${cf.url_encode(full)}", origin)
 }
 
 fn has_method(allow: str, method: str) -> bool {
@@ -52,20 +52,30 @@ fn settings_page_args(token: str, page: str, now_iso: str, workspace_header: str
     ])
 }
 
-/// A page of Settings in the frame. `tab` is the section that is open.
-fn settings_html(ctx: PageCtx, template: str, tab: str, shell: std.json.Value, user: std.json.Value, answer: std.json.Value, now_iso: str, move more: Vec<(str, Shown)>) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
-    let tz = str_of(user, "timezone")
-    let data = settings_data(answer, ctx.csrf, SettingsMoment { now_iso: now_iso.clone(), today: today_from_ms(tz, ctx.now_ms)?, tz: tz })
-    data.push(("active_tab", .Text(tab.clone())))
-    data.push(("can_admin", .Bool(bool_of(shell, "can_admin_workspace"))))
-    data.push(("timezones", shown_texts(timezone_choices())))
-    for x in move more { data.push(move x) }
-    draw_page(ctx, template, shell, user, move data)?
+/// What the object answered with, and its moments in words. `tz` is the person's time zone.
+fn settings_of(answer: std.json.Value, csrf: str, tz: str, now_iso: str, now_ms: i64) -> Settings needs { cf.Intl } fails { cf.BindingError } {
+    let of: Settings = read_as(answer)?
+    let today = today_from_ms(tz, now_ms)?
+    of.csrf = csrf.clone()
+    of.devices = connected_in_words(of.devices, tz, today, now_iso)
+    of.oauth_apps = connected_in_words(of.oauth_apps, tz, today, now_iso)
+    of.agents = connected_in_words(of.agents, tz, today, now_iso)
+    if of.connection is .Some(google) && google.last_synced_at.len() > 0 { of.last_synced = ago_text(google.last_synced_at, now_iso) }
+    of
 }
 
-fn serve_settings_page(ctx: PageCtx, now_iso: str, page: str, template: str, tab: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+fn connected_in_words(rows: Vec<Connected>, tz: str, today: str, now: str) -> Vec<Connected> needs { cf.Intl } {
+    let out: Vec<Connected> = []
+    for row in rows {
+        let last_used = if row.last_used_at.len() > 0 { ago_text(row.last_used_at, now) } else { "" }
+        out.push(Connected { since_day: day_text(row.since, tz, today), last_used, ..row.clone() })
+    }
+    out
+}
+
+fn serve_settings_page(ctx: PageCtx, now_iso: str, tab: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
     let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
-    let args = settings_page_args(ctx.session_token, page, now_iso, ctx.workspace_header, admin_emails)
+    let args = settings_page_args(ctx.session_token, "settings_$tab", now_iso, ctx.workspace_header, admin_emails)
     let out = Data.call("settings_page", args)?
     let .Some(v) = parse_json(out.clone()) else { return html_page(500, error_page(), ctx.origin, false) }
     if !(value_bool(json_at(v.clone(), "auth")) ?? false) {
@@ -76,11 +86,20 @@ fn serve_settings_page(ctx: PageCtx, now_iso: str, page: str, template: str, tab
         if status == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
         return html_page(500, error_page(), ctx.origin, false)
     }
-    let shell = json_at(v.clone(), "shell")
-    let user = json_at(v.clone(), "user")
-    let settings = json_at(v, "settings")
-    let data = json_at(settings.clone(), "data")
-    let html = settings_html(ctx, template, tab, shell, user, data, now_iso, [])?
+    let shell: Shell = read_as(json_at(v, "shell"))?
+    let person: Person = read_as(json_at(v, "user"))?
+    let of = settings_of(json_at(v, "settings"), ctx.csrf, person.timezone, now_iso, ctx.now_ms)?
+    let title = match tab { "board" => "Workspace", "api" => "API & Agents", "calendar" => "Integrations", _ => "General" }
+    let html = app_page(ctx, "$title — vTodo", shell, person, "page-settings") { v =>
+        settings_view(tab, shell.is_site_admin, mut v) { v =>
+            match tab {
+                "board" => workspace_view(of, mut v),
+                "api" => api_view(of, mut v),
+                "calendar" => integrations_view(of, mut v),
+                _ => general_view(of, person, mut v),
+            }
+        }
+    }
     let res = html_page(200, html, ctx.origin, true)
     attach_csrf(mut res, ctx.origin, ctx.csrf, ctx.now_ms)
     if value_bool(json_at(parse_json(out.clone()) ?? std.json.Value.Null, "session_changed")) ?? false {
@@ -127,13 +146,8 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
             res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
             return .Some(res)
         }
-        let (page, template, tab) = match path {
-            "/settings/board/" => ("settings_board", "settings/board.html", "board"),
-            "/settings/api/" => ("settings_api", "settings/api.html", "api"),
-            "/settings/calendar/" => ("settings_calendar", "settings/calendar.html", "calendar"),
-            _ => ("settings_general", "settings/general.html", "general"),
-        }
-        return .Some(serve_settings_page(page_ctx(req, origin, path, method)?, now_iso, page, template, tab)?)
+        let tab = match path { "/settings/board/" => "board", "/settings/api/" => "api", "/settings/calendar/" => "calendar", _ => "general" }
+        return .Some(serve_settings_page(page_ctx(req, origin, path, method)?, now_iso, tab)?)
     }
 
     if path == "/settings/import/" {
@@ -142,7 +156,7 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
         if method == "GET" || method == "HEAD" {
             return .Some(page_redirect("/settings/board/".clone(), origin.clone()))
         }
-        // Ensure write access first, like the Django view (viewer gets 403 before parsing).
+        // Ensure write access first, so a viewer gets 403 before the file is read.
         let chk_args = json_obj([("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone()))])
         let chk_out = Data.call("settings_session_check", chk_args)?
         let .Some(ck) = parse_json(chk_out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
@@ -217,10 +231,14 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
                         let page_out = Data.call("settings_page", page_args)?
                         let .Some(pv2) = parse_json(page_out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
                         if !is_signed_in(pv2.clone()) { return .Some(settings_login_redirect(req.clone(), origin.clone(), path.clone())) }
-                        let shell = json_at(pv2.clone(), "shell")
-                        let user = json_at(pv2.clone(), "user")
+                        let shell: Shell = read_as(json_at(pv2, "shell"))?
+                        let person: Person = read_as(json_at(pv2, "user"))?
                         let ctx = page_ctx(req, origin, path, method)?
-                        let html = settings_html(ctx, "settings/import_preview.html", "board", shell, user, .Null, now_iso, [("preview", shown_import(rv, mut_filename, mut_text))])?
+                        let of = settings_of(json_at(pv2, "settings"), ctx.csrf, person.timezone, now_iso, now_ms)?
+                        let preview: ImportPreview = read_as(rv)?
+                        let html = app_page(ctx, "Import preview — vTodo", shell, person, "page-settings") { v =>
+                            settings_view("board", shell.is_site_admin, mut v) { v => import_view(preview, mut_filename, mut_text, of, mut v) }
+                        }
                         let res = html_page(200, html, origin.clone(), true)
                         attach_csrf(mut res, origin, ctx.csrf, now_ms)
                         if value_bool(json_at(pv2.clone(), "session_changed")) ?? false {
@@ -303,7 +321,7 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
     let form = if change.reads { "" } else { form_text(req) }
     let args: Vec<(str, str)> = [("token", json_str(token)), ("now_iso", json_str(now_iso)), ("pk", json_num(change.id))]
     for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form, name) ?? ""))) }
-    if change.template == "settings/_field_list.html" {
+    if change.shows is .Fields {
         args.push(("ask_reason", json_bool((cf.form_param(form, "ask_reason") ?? "") == "1")))
         for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form, name)))) }
     }
@@ -312,20 +330,30 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
     if value_bool(json_at(v, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
     if value_bool(json_at(v, "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin, true)) }
     if value_bool(json_at(v, "invalid")) ?? false { return .Some(html_page(422, "", origin, true)) }
-    let tz = str_arg(v, "tz", "UTC")
-    let data = settings_data(v, csrf, SettingsMoment { now_iso: now_iso.clone(), today: today_from_ms(tz, now_ms)?, tz: tz })
-    // Only someone who may change them gets here.
-    data.push(("can_admin", .Bool(true)))
-    let html = draw(change.template, move data)?
+    let of = settings_of(v, csrf, str_arg(v, "tz", "UTC"), now_iso, now_ms)?
+    let html = web.render_html { v =>
+        match change.shows {
+            .Token => if of.api_token.len() > 0 { token_row(of.api_token, mut v) },
+            .Statuses => status_rows(of, mut v),
+            .Fields => field_rows(of, mut v),
+            .SavedViews => saved_view_rows(of, mut v),
+            .Devices => device_rows(of.devices, mut v),
+            .Apps => app_rows(of.oauth_apps, mut v),
+            .Agents => agent_rows(of, mut v),
+        }
+    }
     let res = html_page(200, html, origin, true)
     if html.contains("csrfmiddlewaretoken") { attach_csrf(mut res, origin, csrf, now_ms) }
     .Some(res)
 }
 
-/// A button or form in Settings: what it calls in the object, and the list it draws again.
+/// The parts of Settings that are drawn again by themselves.
+enum SettingsPart { Token, Statuses, Fields, SavedViews, Devices, Apps, Agents }
+
+/// A button or form in Settings: what it calls in the object, and the part it draws again.
 struct SettingsChange {
     pub operation: str = ""
-    pub template: str = ""
+    pub shows: SettingsPart = .Token
     pub id: i64 = 0
     /// The inputs of its form that go along.
     pub inputs: Vec<str> = []
@@ -333,34 +361,31 @@ struct SettingsChange {
 }
 
 fn settings_change(path: str) -> Option<SettingsChange> {
-    let token = "settings/_api_token.html"
-    let fields = "settings/_field_list.html"
-    let agents = "settings/_agents.html"
     match path {
-        "/settings/api-token/" => return .Some(SettingsChange { operation: "api_token_get", template: token, reads: true }),
-        "/settings/api-token/regenerate/" => return .Some(SettingsChange { operation: "api_token_regen", template: token }),
-        "/settings/fields/" => return .Some(SettingsChange { operation: "settings_field_create", template: fields, inputs: ["name", "kind", "options"] }),
-        "/settings/fields/preset/" => return .Some(SettingsChange { operation: "settings_field_preset", template: fields, inputs: ["preset"] }),
-        "/settings/agents/create/" => return .Some(SettingsChange { operation: "settings_agent_create", template: agents, inputs: ["name"] }),
+        "/settings/api-token/" => return .Some(SettingsChange { operation: "api_token_get", shows: .Token, reads: true }),
+        "/settings/api-token/regenerate/" => return .Some(SettingsChange { operation: "api_token_regen", shows: .Token }),
+        "/settings/fields/" => return .Some(SettingsChange { operation: "settings_field_create", shows: .Fields, inputs: ["name", "kind", "options"] }),
+        "/settings/fields/preset/" => return .Some(SettingsChange { operation: "settings_field_preset", shows: .Fields, inputs: ["preset"] }),
+        "/settings/agents/create/" => return .Some(SettingsChange { operation: "settings_agent_create", shows: .Agents, inputs: ["name"] }),
         _ => {},
     }
-    if id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsChange { operation: "settings_status_color", template: "settings/_status_list.html", id: id, inputs: ["color"] }) }
-    if id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "saved_view_delete", template: "settings/_saved_views_list.html", id: id }) }
-    if id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_move", template: fields, id: id, inputs: ["direction"] }) }
-    if id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_delete", template: fields, id: id }) }
-    if id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_update", template: fields, id: id, inputs: ["name", "options"] }) }
-    if id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_device_revoke", template: "settings/_device_tokens.html", id: id }) }
-    if id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_oauth_revoke", template: "settings/_oauth_apps.html", id: id }) }
-    if id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_rename", template: agents, id: id, inputs: ["name"] }) }
-    if id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_token", template: agents, id: id }) }
-    if id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_delete", template: agents, id: id }) }
+    if id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsChange { operation: "settings_status_color", shows: .Statuses, id, inputs: ["color"] }) }
+    if id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "saved_view_delete", shows: .SavedViews, id }) }
+    if id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_move", shows: .Fields, id, inputs: ["direction"] }) }
+    if id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_delete", shows: .Fields, id }) }
+    if id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_update", shows: .Fields, id, inputs: ["name", "options"] }) }
+    if id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_device_revoke", shows: .Devices, id }) }
+    if id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_oauth_revoke", shows: .Apps, id }) }
+    if id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_rename", shows: .Agents, id, inputs: ["name"] }) }
+    if id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_token", shows: .Agents, id }) }
+    if id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_delete", shows: .Agents, id }) }
     .None
 }
 
 fn has_form_field(body: str, key: str) -> bool {
     for pair in body.split("&") {
         let eq: u64 = pair.find("=") ?? pair.len()
-        let k = cf.url_decode(pair[0..eq].clone(), true)
+        let k = web.percent_decode(pair[0..eq].clone(), true)
         if k == key { return true }
     }
     false

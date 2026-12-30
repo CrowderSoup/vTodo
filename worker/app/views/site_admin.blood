@@ -1,0 +1,75 @@
+/// Admin: who can join, the invitations, and the waitlist.
+namespace vtodo
+
+@derive(std.Json)
+pub struct SiteAdmin {
+    /// private, invite_only or open.
+    pub signup_mode: str = ""
+    pub pending_invites: Vec<PendingInvite> = []
+    pub waitlist: Vec<Waiting> = []
+}
+
+@derive(std.Json)
+pub struct PendingInvite {
+    pub email: str = ""
+    pub expires_at: str = ""
+}
+
+@derive(std.Json)
+pub struct Waiting {
+    pub email: str = ""
+    pub joined_at: str = ""
+    pub invite_pending: bool = false
+    pub invited_before: bool = false
+}
+
+const SIGNUP_MODES: [(str, str); 3] = [
+    ("private", "Private — no one can join"), ("invite_only", "Invite-only — admins must invite users"), ("open", "Open — anyone can sign up"),
+]
+
+/// The `_at`s are days in words here.
+pub fn site_admin_view(admin: SiteAdmin, csrf: str, mut v: web.View<()>) {
+    settings_group("Access & signups", "Controls whether new people can create a vTodo account.", mut v) { v =>
+        setting("Signup mode", "Private: no one can join. Invite-only: only invited emails can sign up. Open: anyone can join.", mut v, "signup_mode") { v =>
+            post_form("/admin-panel/signup-mode/", csrf, mut v, "settings-inline-add") { v =>
+                v.el("select", id: "signup_mode") { v => v.attr("name", "signup_mode"); choices(SIGNUP_MODES, admin.signup_mode, mut v) }
+                v.submit("Save", class: "btn-primary")
+            }
+        }
+    }
+    settings_group("Invitations", "Only matters while signup mode is invite-only. Invited people can sign in at the login page with this email.", mut v) { v =>
+        v.div(class: "frame-settings-row-stack") { v =>
+            post_form("/admin-panel/invites/", csrf, mut v, "settings-inline-add") { v =>
+                email_input("invite-email", "Invite by email", mut v)
+                v.submit("Send invite", class: "btn-primary")
+            }
+        }
+        for invite in admin.pending_invites {
+            setting(invite.email, "Expires ${invite.expires_at}", mut v) { v => settings_pill("Pending", "warn", mut v) }
+        }
+        if admin.pending_invites.len() == 0 { setting_note("No pending invites.", mut v) }
+    }
+    let about = "People who joined from the landing page and confirmed their email, longest wait first."
+    if admin.signup_mode == "open" { about.push(" Signups are open, so anyone can join without an invite. Switch to invite-only to use the waitlist.") }
+    if admin.signup_mode == "private" { about.push(" Signups are private, so invites won't work until you switch to invite-only.") }
+    settings_group("Waitlist", about, mut v, "waitlist") { v =>
+        for person in admin.waitlist {
+            setting(person.email, "Joined ${person.joined_at}", mut v) { v =>
+                if person.invite_pending { settings_pill("Invited", "warn", mut v) } else { invite_form(person, csrf, mut v) }
+            }
+        }
+        if admin.waitlist.len() == 0 { setting_note("Nobody is waiting.", mut v) }
+    }
+}
+
+fn invite_form(person: Waiting, csrf: str, mut v: web.View<()>) {
+    let again = if person.invited_before { " again" } else { "" }
+    post_form("/admin-panel/invites/", csrf, mut v) { v =>
+        hidden_input("email", person.email, mut v)
+        v.el("button", class: "btn-secondary") { v =>
+            v.attr("type", "submit")
+            v.attr("aria-label", "Invite ${person.email}$again")
+            v.text("Invite$again")
+        }
+    }
+}

@@ -1,0 +1,191 @@
+/// Pages on their own, without the sidebar: signing in, connecting an app, and what went wrong.
+namespace vtodo
+
+fn auth_page(title: str, card: (mut web.View<()>) -> ()) -> str {
+    page("$title — vTodo", []) { v =>
+        v.main { v =>
+            v.section(class: "auth-shell auth-shell--single") { v =>
+                v.div(class: "auth-card surface-panel") { v => card(mut v) }
+            }
+        }
+    }
+}
+
+fn eyebrow(text: str, mut v: web.View<()>) { v.span(class: "eyebrow") { v => v.text(text) } }
+fn card_title(text: str, mut v: web.View<()>) { v.h1(class: "card-title") { v => v.text(text) } }
+fn card_text(text: str, mut v: web.View<()>) { v.p(class: "card-subtitle") { v => v.text(text) } }
+
+/// What went wrong, or what happened. `link` is where its button goes, when it has one.
+pub fn message_view(title: str, heading: str, text: str, link: str, link_text: str) -> str {
+    auth_page(title) { v =>
+        eyebrow(title, mut v)
+        card_title(heading, mut v)
+        if text.len() > 0 { card_text(text, mut v) }
+        if link.len() > 0 {
+            v.div(class: "auth-form") { v => v.link(link, class: "button-link btn-primary") { v => v.text(link_text) } }
+        }
+    }
+}
+
+/// The button to Antigen, at `url`, or the problem that keeps it from working.
+pub fn sign_in_view(url: str, problem: str) -> str {
+    page("Sign in — vTodo", []) { v =>
+        v.main { v =>
+            v.section(class: "auth-shell") { v =>
+                sign_in_splash(mut v)
+                v.div(class: "auth-card surface-panel") { v =>
+                    eyebrow("Sign in", mut v)
+                    v.h2(class: "card-title") { v => v.text("Get started with Antigen.") }
+                    if problem.len() > 0 {
+                        v.p(class: "text-danger") { v => v.text(problem) }
+                    } else {
+                        card_text("One click and you're on your board.", mut v)
+                        v.div(class: "auth-form") { v =>
+                            v.link(url, class: "button-link btn-primary") { v => v.attr("rel", "nofollow"); v.text("Sign in with Antigen") }
+                        }
+                    }
+                    v.p(class: "card-subtitle") { v =>
+                        v.text("No invite yet? ")
+                        v.link("/#waitlist", class: "auth-link") { v => v.text("Join the waitlist") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sign_in_splash(mut v: web.View<()>) {
+    v.div(class: "auth-splash surface-panel") { v =>
+        v.div { v =>
+            v.div(class: "auth-brand") { v =>
+                v.el("img", class: "auth-logo") { v => v.attr("src", static_url("logo.svg")); v.attr("alt", "vTodo") }
+                eyebrow("a calmer task board", mut v)
+            }
+            v.h1(class: "auth-heading") { v => v.text("A more polished place for the work you actually care about.") }
+            v.p(class: "auth-copy") { v =>
+                v.text("vTodo keeps the kanban board small, fast, and yours. Sign in with Antigen, then manage work with projects, quick notes, and saved views.")
+            }
+        }
+        v.div(class: "auth-feature-list") { v =>
+            for feature in ["Workspaces", "Saved views", "Antigen sign-in", "Keyboard-light flow"] {
+                v.span(class: "auth-feature") { v => v.text(feature) }
+            }
+        }
+    }
+}
+
+/// What an app is allowed to do, and as whom.
+fn granted(person: str, allowed: str, mut v: web.View<()>) {
+    v.p(class: "auth-note") { v => v.text("Signed in as $person. It will be able to:") }
+    v.ul(class: "auth-feature-list auth-feature-list--column") { v => v.li(class: "auth-feature") { v => v.text(allowed) } }
+}
+
+fn submit(text: str, class: str, name: str, value: str, mut v: web.View<()>) {
+    v.el("button", class: class) { v =>
+        v.attr("type", "submit")
+        if name.len() > 0 { v.attr("name", name); v.attr("value", value) }
+        v.text(text)
+    }
+}
+
+/// Asks whether `app` may have access. `asked` is what it asked for, and goes back with the answer.
+pub fn authorize_view(app: str, person: str, csrf: str, asked: Vec<(str, str)>) -> str {
+    auth_page("Authorize") { v =>
+        eyebrow("Authorize access", mut v)
+        card_title("$app wants to connect to your vTodo account.", mut v)
+        granted(person, "Read and change your tasks, projects, and workspaces", mut v)
+        v.el("form", id: "authorizationForm", class: "auth-form") { v =>
+            v.attr("method", "post")
+            v.attr("action", "/o/authorize/")
+            csrf_input(csrf, mut v)
+            for x in asked { hidden_input(x.0, x.1, mut v) }
+            submit("Authorize", "btn-primary", "allow", "Authorize", mut v)
+            submit("Cancel", "btn-secondary", "", "", mut v)
+        }
+    }
+}
+
+/// Connecting an app with a code: what the object answered with.
+@derive(std.Json)
+pub struct DeviceStep {
+    /// enter_code, confirm or done.
+    pub step: str = "enter_code"
+    pub app_name: str = ""
+    pub is_verified: bool = false
+    pub user_code: str = ""
+    pub scope_description: str = ""
+    pub approved: bool = false
+    pub error: str = ""
+}
+
+pub fn device_view(at: DeviceStep, person: str, csrf: str) -> str {
+    auth_page("Connect an app") { v =>
+        if at.step == "confirm" { device_confirm(at, person, csrf, mut v) }
+        else if at.step == "done" { device_done(at, mut v) }
+        else { device_code(at, csrf, mut v) }
+    }
+}
+
+fn device_form(csrf: str, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.el("form", class: "auth-form") { v =>
+        v.attr("method", "post")
+        v.attr("action", "/o/device/")
+        csrf_input(csrf, mut v)
+        body(mut v)
+    }
+}
+
+fn device_code(at: DeviceStep, csrf: str, mut v: web.View<()>) {
+    eyebrow("Connect app", mut v)
+    card_title("Enter your sign-in code", mut v)
+    card_text("Type the code shown in the app you want to connect to your vTodo account.", mut v)
+    if at.error.len() > 0 { v.p(class: "text-danger") { v => v.text(at.error) } }
+    device_form(csrf, mut v) { v =>
+        v.el("input", class: "auth-code", label: "Sign-in code", autofocus: true) { v =>
+            v.attr("type", "text")
+            v.attr("name", "user_code")
+            v.attr("value", at.user_code)
+            v.attr("placeholder", "BCDF-GHJK")
+            v.attr("autocomplete", "off")
+            v.attr("autocapitalize", "characters")
+            v.attr("spellcheck", "false")
+            v.attr("required", "")
+        }
+        submit("Continue", "btn-primary", "", "", mut v)
+    }
+}
+
+fn device_confirm(at: DeviceStep, person: str, csrf: str, mut v: web.View<()>) {
+    v.div(class: "auth-brand") { v =>
+        eyebrow("Connect app", mut v)
+        if at.is_verified { v.span(class: "frame-settings-pill frame-settings-pill-success") { v => v.text("Verified app") } }
+    }
+    card_title("${at.app_name} wants to connect to your vTodo account.", mut v)
+    card_text("Confirm this matches the code shown in ${at.app_name}:", mut v)
+    v.div(class: "auth-code", label: "Verification code") { v => v.text(at.user_code) }
+    v.p(class: "auth-note", role: "note") { v =>
+        v.el("strong") { v => v.text("Only approve if you just started connecting vTodo in ${at.app_name} on your own phone. vTodo will never send you this link.") }
+    }
+    granted(person, at.scope_description, mut v)
+    device_form(csrf, mut v) { v =>
+        hidden_input("user_code", at.user_code, mut v)
+        submit("Approve", "btn-primary", "action", "approve", mut v)
+        submit("Deny", "btn-secondary", "action", "deny", mut v)
+    }
+}
+
+fn device_done(at: DeviceStep, mut v: web.View<()>) {
+    if at.approved {
+        eyebrow("Connected", mut v)
+        card_title("${at.app_name} is connected.", mut v)
+        card_text("You can close this tab and return to ${at.app_name}.", mut v)
+    } else {
+        eyebrow("Request denied", mut v)
+        card_title("${at.app_name} was not connected.", mut v)
+        card_text("No access was granted. You can close this tab.", mut v)
+    }
+    v.div(class: "auth-form") { v =>
+        if at.approved { v.link("/settings/api/", class: "button-link btn-secondary") { v => v.text("Manage connected apps") } }
+        v.link("/home/", class: "auth-link") { v => v.text("Back to vTodo") }
+    }
+}

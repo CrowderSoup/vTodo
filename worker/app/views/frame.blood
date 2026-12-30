@@ -1,0 +1,372 @@
+/// The frame around every page of the app: the sidebar, a phone's bar at the bottom, the panel on the right and the
+/// question before something is deleted.
+namespace vtodo
+
+/// What the frame shows: the workspaces with their projects, and the saved views.
+@derive(std.Json)
+pub struct Shell {
+    pub active_workspace: Option<NavWorkspace> = .None
+    pub project_nav: Vec<NavSpace> = []
+    pub saved_filters: Vec<SavedView> = []
+    pub can_write_workspace: bool = false
+    pub is_site_admin: bool = false
+    /// What the last action has to say, once.
+    pub messages: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct NavWorkspace {
+    pub name: str = ""
+}
+
+/// A workspace in the sidebar.
+@derive(std.Json)
+pub struct NavSpace {
+    pub ws_id: i64 = 0
+    pub name: str = ""
+    pub can_write: bool = false
+    pub projects: Vec<NavProject> = []
+    pub inbox_count: i64 = 0
+    /// The page shows all of it.
+    pub all_current: bool = false
+    pub inbox_current: bool = false
+}
+
+@derive(std.Json)
+pub struct NavProject {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub color: str = ""
+    pub open_count: i64 = 0
+    pub is_current: bool = false
+}
+
+@derive(std.Json)
+pub struct SavedView {
+    pub id: i64 = 0
+    pub name: str = ""
+}
+
+/// Who is signed in.
+@derive(std.Json)
+pub struct Person {
+    pub username: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub timezone: str = ""
+}
+
+/// The name they chose, or else their username.
+pub fn Person.name(p: Person) -> str { or_else(p.display_name, p.username) }
+
+/// A whole page of the app. `class` is for the styles that are only for this page.
+pub fn app_page(ctx: PageCtx, title: str, shell: Shell, person: Person, class: str = "", body: (mut web.View<()>) -> ()) -> str needs { cf.Vars } {
+    let scripts: Vec<web.Head.Tag> = []
+    let dsn = cf.Vars.get("SENTRY_BROWSER_DSN") ?? ""
+    if dsn.len() > 0 {
+        scripts.push(deferred_script("telemetry.js").attr("data-dsn", dsn).attr("data-release", cf.Vars.get("SENTRY_RELEASE") ?? "")
+            .attr("data-environment", cf.Vars.get("SENTRY_ENVIRONMENT") ?? "production"))
+    }
+    for name in ["vendor/htmx-2.0.4.min.js", "app.js", "attachments.js"] { scripts.push(deferred_script(name)) }
+    page(title, move scripts) { v =>
+        icon_set(mut v)
+        v.div(class: "app-shell") { v =>
+            sidebar(ctx, shell, person, mut v)
+            v.div(class: "sidebar-scrim") { v => v.attr("data-sidebar-close", "") }
+            bottom_bar(ctx, shell.can_write_workspace, mut v)
+            v.div(class: "app-main") { v =>
+                if shell.messages.len() > 0 {
+                    v.div(class: "flash-stack") { v =>
+                        for message in shell.messages { v.div(class: "flash-message", role: "alert") { v => v.text(message) } }
+                    }
+                }
+                v.main(class: class) { v => body(mut v) }
+            }
+        }
+        v.div(id: "toast", class: "toast", role: "status", hidden: true) { v => v.attr("aria-live", "polite") }
+        v.div(id: "task-panel-overlay", class: "task-panel-overlay") { v => v.attr("data-close-panel", "") }
+        v.aside(id: "task-panel", class: "task-panel", label: "Task detail") { v => v.div(id: "task-panel-content") { _ => } }
+        confirm_modal(mut v)
+    }
+}
+
+/// hx-boost: a click swaps in the next page's body; CSS, JS and fonts stay loaded (static/app.js: initPage).
+fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
+    // Its address ends with a slash; "/" alone means that there is no vJournal.
+    let journal = vsuite.trim(ctx.vjournal_url)
+    let journal_url = if vsuite.trim(journal.replace("/", "")).len() == 0 { "" } else if journal.ends_with("/") { journal } else { "$journal/" }
+    let workspace = if shell.active_workspace is .Some(w) { w.name } else { "" }
+    v.aside(class: "sidebar", id: "sidebar", label: "vTodo") { v =>
+        v.attr("hx-boost", "true")
+        v.div(class: "sheet-handle", decorative: true) { _ => }
+        v.div(class: "sidebar-top") { v =>
+            v.link("/home/", class: "brand") { v =>
+                v.el("img") { v => v.attr("src", static_url("logo.svg")); v.attr("alt", "") }
+                v.text("vTodo")
+            }
+            if journal_url.len() > 0 { app_switcher(journal_url, mut v) }
+            v.el("button", class: "round-btn sidebar-close", label: "Close") { v =>
+                v.attr("type", "button")
+                v.attr("data-sidebar-close", "")
+                icon("close", "i", mut v)
+            }
+        }
+        v.div(class: "sidebar-scroll") { v =>
+            // Searches the active workspace's list; a search across every workspace can come later.
+            v.el("form", class: "sidebar-search", role: "search") { v =>
+                v.attr("action", "/list/")
+                v.attr("method", "get")
+                icon("search", "i sm", mut v)
+                v.el("input") { v =>
+                    v.attr("aria-label", "Search tasks in ${workspace}")
+                    v.attr("type", "search")
+                    v.attr("name", "q")
+                    v.attr("placeholder", "Search tasks")
+                    v.attr("autocomplete", "off")
+                    v.attr("enterkeyhint", "search")
+                    v.attr("data-sidebar-search", "")
+                }
+            }
+            v.nav(class: "sidebar-group", label: "Home") { v =>
+                v.link("/my-work/", class: "nav-link") { v =>
+                    if ctx.path == "/my-work/" { v.class("is-active"); v.attr("aria-current", "page") }
+                    icon("sun", "i sm", mut v)
+                    v.span(class: "nav-text") { v => v.text("My work") }
+                }
+                v.link("/calendar/", class: "nav-link") { v =>
+                    if ctx.path == "/calendar/" { v.class("is-active"); v.attr("aria-current", "page") }
+                    icon("calendar", "i sm", mut v)
+                    v.span(class: "nav-text") { v => v.text("Calendar") }
+                }
+            }
+            if shell.active_workspace.is_some() {
+                for space in shell.project_nav { workspace_group(ctx.csrf, space, mut v) }
+                v.nav(class: "sidebar-group", label: "Workspaces") { v =>
+                    v.link("/workspaces/new/", class: "nav-link nav-link--quiet") { v =>
+                        icon("people", "i sm", mut v)
+                        v.span(class: "nav-text") { v => v.text("New shared workspace") }
+                    }
+                }
+            }
+            if shell.saved_filters.len() > 0 {
+                v.nav(class: "sidebar-group", label: "Saved views") { v =>
+                    v.span(class: "menu-label") { v => v.text("Saved views") }
+                    for sf in shell.saved_filters {
+                        v.el("button", class: "nav-link") { v =>
+                            v.attr("type", "button")
+                            hx_post("/board/filters/${sf.id}/load/", "#task-list-content", "innerHTML", mut v)
+                            v.attr("data-sidebar-close", "")
+                            icon("sliders", "i sm", mut v)
+                            v.span(class: "nav-text") { v => v.text(sf.name) }
+                        }
+                    }
+                }
+            }
+        }
+        account_menu(ctx, person, shell.is_site_admin, mut v)
+    }
+}
+
+/// On a phone (below 900px): the floating bar. Browse is the sidebar, as a sheet from the bottom.
+fn bottom_bar(ctx: PageCtx, can_write: bool, mut v: web.View<()>) {
+    v.nav(class: "bottombar", label: "vTodo") { v =>
+        v.attr("hx-boost", "true")
+        v.link("/my-work/") { v =>
+            if ctx.path == "/my-work/" { v.attr("aria-current", "page") }
+            icon("sun", "i", mut v)
+            v.span { v => v.text("My work") }
+        }
+        v.link("/calendar/") { v =>
+            if ctx.path == "/calendar/" { v.attr("aria-current", "page") }
+            icon("calendar", "i", mut v)
+            v.span { v => v.text("Calendar") }
+        }
+        if can_write {
+            v.el("button", class: "bottombar-new", label: "New task") { v =>
+                v.attr("type", "button")
+                v.attr("data-new-task", "")
+                icon("plus", "i", mut v)
+            }
+        }
+        v.el("button") { v =>
+            v.attr("type", "button")
+            v.attr("data-sidebar-search-open", "")
+            v.attr("aria-controls", "sidebar")
+            icon("search", "i", mut v)
+            v.span { v => v.text("Search") }
+        }
+        v.el("button") { v =>
+            v.attr("type", "button")
+            v.attr("data-sidebar-toggle", "")
+            v.attr("aria-controls", "sidebar")
+            icon("grid", "i", mut v)
+            v.span { v => v.text("Browse") }
+        }
+    }
+}
+
+/// The question before something is deleted. static/app.js fills it in (hx-confirm).
+fn confirm_modal(mut v: web.View<()>) {
+    v.el("dialog", id: "confirm-modal", class: "confirm-modal") { v =>
+        v.attr("aria-labelledby", "confirm-modal-title")
+        v.attr("aria-describedby", "confirm-modal-message")
+        v.div(class: "confirm-modal-card") { v =>
+            v.div(class: "confirm-modal-copy") { v =>
+                v.h2(id: "confirm-modal-title", class: "confirm-modal-title") { v => v.text("Are you sure?") }
+                v.p(id: "confirm-modal-message", class: "confirm-modal-message") { _ => }
+            }
+            v.div(class: "confirm-modal-actions") { v =>
+                v.el("button", id: "confirm-modal-cancel", class: "btn-ghost") { v => v.attr("type", "button"); v.text("Cancel") }
+                v.el("button", id: "confirm-modal-confirm", class: "btn-primary") { v => v.attr("type", "button"); v.text("Confirm") }
+            }
+        }
+    }
+}
+
+/// From vTodo to vJournal.
+fn app_switcher(journal_url: str, mut v: web.View<()>) {
+    v.div(class: "user-menu app-switcher") { v =>
+        v.attr("hx-boost", "false")
+        v.el("button", class: "round-btn app-switcher-toggle", label: "Switch app", title: "Switch app") { v =>
+            v.attr("type", "button")
+            v.attr("data-disclosure-toggle", "")
+            v.attr("aria-haspopup", "true")
+            icon("switch", "i sm", mut v)
+        }
+        v.div(class: "user-menu-popover", role: "menu", label: "Apps") { v =>
+            v.link("/", class: "user-menu-link is-active", role: "menuitem") { v =>
+                v.attr("aria-current", "true")
+                v.span(class: "menu-text") { v => v.text("vTodo") }
+                icon("check", "i sm menu-check", mut v)
+            }
+            v.link(journal_url, class: "user-menu-link", role: "menuitem", title: "Opens in a new tab") { v =>
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener")
+                v.span(class: "menu-text") { v => v.text("vJournal") }
+                v.span(class: "visually-hidden") { v => v.text(" (opens in a new tab)") }
+            }
+        }
+    }
+}
+
+/// A workspace with its Inbox and its projects.
+fn workspace_group(csrf: str, space: NavSpace, mut v: web.View<()>) {
+    v.el("details", class: "sidebar-group project-group") { v =>
+        v.attr("data-project-group", "${space.ws_id}")
+        v.attr("open", "")
+        v.el("summary", class: "menu-label project-group-label") { v =>
+            icon("chevron-down", "i xs chevron", mut v)
+            v.text(" ")
+            v.link("/workspaces/${space.ws_id}/", class: "project-group-link") { v =>
+                v.attr("title", "All of ${space.name}'s tasks")
+                if space.all_current { v.class("is-active"); v.attr("aria-current", "page") }
+                v.text(space.name)
+            }
+        }
+        v.nav(label: space.name) { v =>
+            v.link("/workspaces/${space.ws_id}/inbox/", class: "nav-link") { v =>
+                if space.inbox_current { v.class("is-active"); v.attr("aria-current", "page") }
+                icon("inbox", "i sm", mut v)
+                v.span(class: "nav-text") { v => v.text("Inbox") }
+                if space.inbox_count != 0 { v.span(class: "nav-count") { v => v.text("${space.inbox_count}") } }
+            }
+            for project in space.projects {
+                v.link("/projects/${project.id}/", class: "nav-link") { v =>
+                    if project.is_current { v.class("is-active"); v.attr("aria-current", "page") }
+                    v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color) }
+                    v.span(class: "nav-text") { v => v.text(project.name) }
+                    if project.open_count != 0 { v.span(class: "nav-count") { v => v.text("${project.open_count}") } }
+                }
+            }
+            if space.can_write { new_project(csrf, space, mut v) }
+        }
+    }
+}
+
+fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.View<()>) {
+    v.div(class: "sidebar-foot user-menu frame-account-menu") { v =>
+        v.el("button", class: "frame-account-trigger user-menu-toggle", label: "Account menu", title: "Account menu") { v =>
+            v.attr("type", "button")
+            v.attr("data-disclosure-toggle", "")
+            v.attr("aria-haspopup", "menu")
+            v.attr("aria-expanded", "false")
+            if person.avatar_url.len() > 0 {
+                v.el("img", class: "frame-account-avatar") { v => v.attr("src", person.avatar_url); v.attr("alt", "") }
+            } else {
+                v.span(class: "frame-account-avatar") { v => v.text(initial(person.name())) }
+            }
+            v.span(class: "frame-account-name") { v => v.text(person.name()) }
+            icon("more-h", "i sm", mut v)
+        }
+        v.div(class: "frame-popover user-menu-popover", role: "menu", label: "Account") { v =>
+            v.div(class: "frame-popover-head") { v =>
+                v.div(class: "frame-popover-name") { v => v.text(person.name()) }
+                v.div(class: "frame-popover-sub") { v => v.text(person.username) }
+            }
+            v.link("/settings/", class: "frame-popover-item", role: "menuitem") { v =>
+                if ctx.path.starts_with("/settings/") { v.class("frame-popover-active") }
+                icon("settings", "i sm", mut v)
+                v.span { v => v.text("Settings") }
+            }
+            if is_site_admin {
+                v.link("/admin-panel/", class: "frame-popover-item", role: "menuitem") { v =>
+                    if ctx.path.starts_with("/admin-panel/") { v.class("frame-popover-active") }
+                    icon("shield", "i sm", mut v)
+                    v.span { v => v.text("Admin") }
+                }
+            }
+            theme_switch("frame-theme-switch", mut v)
+            v.div(class: "frame-popover-divider") { _ => }
+            v.el("form", class: "frame-popover-form") { v =>
+                v.attr("method", "post")
+                v.attr("action", "/login/logout/")
+                v.attr("hx-boost", "false")
+                csrf_input(ctx.csrf, mut v)
+                v.el("button", class: "frame-popover-item frame-popover-danger", role: "menuitem") { v =>
+                    v.attr("type", "submit")
+                    icon("logout", "i sm", mut v)
+                    v.span { v => v.text("Log out") }
+                }
+            }
+        }
+    }
+}
+
+/// static/app.js marks the one that is on.
+pub fn theme_switch(class: str, mut v: web.View<()>) {
+    v.div(class: class, role: "group", label: "Theme") { v =>
+        for theme in [("system", "monitor", "Auto"), ("light", "sun", "Light"), ("dark", "moon", "Dark")] {
+            v.el("button") { v =>
+                v.attr("type", "button")
+                v.attr("data-theme-choice", theme.0)
+                v.attr("aria-pressed", "false")
+                icon(theme.1, "i sm", mut v)
+                v.span { v => v.text(theme.2) }
+            }
+        }
+    }
+}
+
+fn new_project(csrf: str, space: NavSpace, mut v: web.View<()>) {
+    v.el("details", class: "new-project") { v =>
+        v.el("summary", class: "nav-link nav-link--quiet") { v =>
+            icon("plus", "i sm", mut v)
+            v.span(class: "nav-text") { v => v.text("New project") }
+        }
+        v.el("form", class: "new-project-form") { v =>
+            v.attr("method", "post")
+            v.attr("action", "/projects/new/")
+            csrf_input(csrf, mut v)
+            hidden_input("workspace", "${space.ws_id}", mut v)
+            v.el("input") { v =>
+                v.attr("aria-label", "Project name in ${space.name}")
+                v.attr("type", "text")
+                v.attr("name", "name")
+                v.attr("maxlength", "100")
+                v.attr("placeholder", "Project name")
+                v.attr("required", "")
+            }
+            v.el("button", class: "btn-primary btn-small") { v => v.attr("type", "submit"); v.text("Add") }
+        }
+    }
+}

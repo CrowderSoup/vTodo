@@ -13,19 +13,17 @@ reached through a service binding.
   - `accounts/` accounts and sign-in, `oauth/` the OAuth provider and device sign-in
   - `workspaces/`, `projects/`, `tasks/` (also custom fields and dependencies), `attachments/`, `ical/`
   - `api/` the REST API, `mcp/` the MCP server
-  - `web/` the frame of every page, the Board and the List; `calendar/`, `my_work/`, `settings/` and
-    `site/` (landing page, waitlist, site admin) the other pages; `markdown/` how notes are drawn
+  - `web/` the Board, the List and the task panel; `calendar/`, `my_work/`, `settings/` and `site/`
+    (landing page, waitlist, site admin) the other pages; `markdown/` how notes are drawn
+  - `views/` all the HTML, as blood-web views. See below
   - `jobs/` scheduled jobs, live updates and the nightly export; `google_calendar/` the sync
 
-  In most folders `*_routes` or `*_api` answers requests in the Worker, `*_view` prepares what a page
-  shows, and `*_data` or `*_actions` runs inside the object
-- `templates/` — all the HTML, in Django's template language, one folder per area. See below
+  In most folders `*_routes` or `*_api` answers requests in the Worker, `*_data` or `*_actions` runs inside the object
 - `packages/cf/` — what the app knows of Cloudflare: requests and answers, the object's storage,
   fetch, crypto. Built on blood-web
 - `packages/cf_host/` — the JavaScript side of that: `cloudflare.js`, and blood-web's
   `blood-worker.js` with host functions added
 - `packages/worker/` — what the module exports: requests, object operations
-- `packages/dtl/` — draws the templates. Copied from ichor
 - `packages/vsuite/` — sign-in, sessions, addresses, mail and sorting
 - `worker.js` — the entry point around the Blood module: gzip, headers, live updates, the object's class
 - `migrations/` — the database, as numbered SQL files. Each runs once, when the object starts
@@ -37,7 +35,7 @@ reached through a service binding.
 - `tests/local.mjs` — starts the Worker on this machine for both, with Cloudflare's limits (`limits.mjs`)
 
 `app/**/*_gen.blood` and `gate_exempt.mjs` are generated: commit them, but
-don't edit them. `app/web/templates_gen.blood` is the exception: every build makes it, and it isn't committed.
+don't edit them.
 
 Some names and formats come from the Django app this replaced and have to stay, because existing
 data uses them: tables such as `django_session`, password hashes, signed links and slugs. The same
@@ -45,15 +43,28 @@ goes for the keys in `app/core/stored_keys.blood`.
 
 ## Pages
 
-A route asks the object for data, and `draw_page(ctx, "calendar/calendar.html", …)` fills in a template that
-extends `base.html`. `draw("calendar/_day_cell.html", data)` does it for a part of a page; the names of parts
-start with `_`. What a template can show is a `Shown` (`app/web/templates.blood`): text, numbers, dates, lists
-and so on. Text is escaped, unless it is given as `.Html`.
+The HTML is Blood: a view is a function that draws on a `web.View`, blood-web's. `app/views/` has them all, and no
+other folder draws.
 
-The build compiles the templates into the Worker. It stops when one can't be read, or includes or extends one
-that isn't there. A name in a template that the data doesn't have shows nothing, as in Django.
-In tests (`TEST_MODE` is `1`) it is an error with the template and line, where it is shown or looped over.
-Conditions may ask for any name; for a value that can be absent, write `{{ name|default:"" }}`.
+```blood
+pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
+    v.section(class: "page-shell page-shell--narrow") { v =>
+        v.h1(class: "page-heading") { v => v.text("My work") }
+        for group in work.groups { ... }
+    }
+}
+```
+
+- What a view shows is a struct in the same file. A route asks the object for data and reads the answer into it with
+  `read_as` (`app/object/object.blood`). What is null or missing gets the struct's default.
+- `app_page` (`frame.blood`) draws a view as a whole page with the sidebar. `web.render_html` draws only a part, for
+  htmx to swap in.
+- `v.text` and `v.attr` escape what they are given, and addresses that could run a script are left out.
+  Only `markdown` (`text.blood`) puts in HTML as it is, after cleaning it.
+- Set an element's attributes before drawing inside it: a later one is dropped.
+- `id`, `class`, `title` and `label` can be arguments when the text is fixed or a variable. Text that is put together,
+  like `"task-${id}"`, goes in the body: `v.attr("id", "task-${id}")`.
+- blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/app.js` listens for.
 
 ## Operations on the object
 

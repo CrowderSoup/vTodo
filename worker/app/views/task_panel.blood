@@ -1,0 +1,532 @@
+/// A task's panel: what is known of it, its notes, the tasks it waits for, its files, comments and history.
+namespace vtodo
+
+/// What the form that links two tasks shows after it didn't work.
+@derive(std.Json)
+pub struct LinkForm {
+    pub error: str = ""
+    pub direction: str = ""
+    pub value: str = ""
+}
+
+pub fn panel_view(panel: TaskPanel, link: LinkForm, mut v: web.View<()>) {
+    panel_header(panel, mut v)
+    v.h2(class: "task-panel-title") { v => v.text(panel.task.title) }
+    v.div(class: "task-panel-body") { v =>
+        panel_facts(panel, mut v)
+        v.section(class: "task-panel-section") { v =>
+            v.span(class: "section-title") { v => v.text("Notes") }
+            if panel.task.notes.len() > 0 {
+                v.div(class: "task-panel-notes") { v => markdown(panel.task.notes, mut v) }
+            } else {
+                v.p(class: "task-panel-empty") { v => v.text("No notes yet.") }
+            }
+        }
+        links_section(panel, link, mut v)
+        if panel.attachments.len() > 0 || panel.attachments_enabled {
+            v.section(class: "task-panel-section") { v =>
+                v.span(class: "section-title") { v => v.text("Files") }
+                files_view(panel, "", mut v)
+            }
+        }
+        v.section(class: "task-panel-section") { v =>
+            v.span(class: "section-title") { v => v.text("Comments") }
+            v.div(id: "task-comments") { v => comments_view(panel, "", mut v) }
+            if panel.can_write_workspace { comment_form(panel, mut v) }
+        }
+        activity_section(panel, false, mut v)
+    }
+}
+
+fn panel_header(panel: TaskPanel, mut v: web.View<()>) {
+    v.div(class: "task-panel-header") { v =>
+        v.span(class: "task-panel-id") { v => v.text("#${panel.task.id}") }
+        if panel.can_write_workspace {
+            v.el("select", class: "task-panel-status-select", label: "Task status") { v =>
+                v.attr("id", "task-panel-status-${panel.task.id}")
+                v.attr("name", "new_status")
+                hx_post("/board/tasks/${panel.task.id}/move/", "#task-panel-content", "innerHTML", mut v)
+                v.attr("hx-trigger", "change")
+                v.value(panel.task.status)
+                for status in panel.statuses { choice(status.slug, status.name, mut v) }
+            }
+        } else {
+            for status in panel.statuses { if status.slug == panel.task.status { v.span(class: "status-pill") { v => v.text(status.name) } } }
+        }
+        v.span(class: "task-panel-spacer") { _ => }
+        if panel.can_write_workspace {
+            if panel.task.completed_at.len() == 0 {
+                v.el("button", class: "btn-secondary btn-small") { v =>
+                    v.attr("type", "button")
+                    v.attr("hx-post", "/board/tasks/${panel.task.id}/move/")
+                    v.attr("hx-vals", json_obj([("new_status", json_str(panel.done_slug))]))
+                    v.attr("hx-swap", "none")
+                    v.attr("data-closes-panel", "")
+                    icon("check", "i sm", mut v)
+                    v.text("Mark complete")
+                }
+            } else {
+                v.el("button", class: "btn-secondary btn-small") { v =>
+                    v.attr("type", "button")
+                    v.attr("hx-post", "/board/tasks/${panel.task.id}/move/")
+                    v.attr("hx-vals", json_obj([("new_status", json_str(or_else(panel.task.previous_status, panel.active_slug)))]))
+                    v.attr("hx-swap", "none")
+                    v.attr("data-closes-panel", "")
+                    icon("restore", "i sm", mut v)
+                    v.text("Move to active")
+                }
+            }
+            v.el("button", class: "icon-btn", title: "Edit task", label: "Edit task") { v =>
+                v.attr("type", "button")
+                hx_get("/board/tasks/${panel.task.id}/panel/edit/", "#task-panel-content", "innerHTML", mut v)
+                icon("edit", "i sm", mut v)
+            }
+            v.el("button", class: "icon-btn icon-btn--danger", title: "Delete task", label: "Delete task") { v =>
+                v.attr("type", "button")
+                v.attr("hx-post", "/board/tasks/${panel.task.id}/delete/")
+                v.attr("hx-swap", "none")
+                v.attr("data-closes-panel", "")
+                v.attr("hx-confirm", "Delete “${panel.task.title}”?")
+                icon("trash", "i sm", mut v)
+            }
+        }
+        close_button(mut v)
+    }
+}
+
+fn panel_facts(panel: TaskPanel, mut v: web.View<()>) {
+    let due_time = if panel.task.due_time.len() > 0 { time_label(panel.task.due_time) } else { "" }
+    v.el("dl", class: "task-props") { v =>
+        fact("folder", "Project", mut v) { v =>
+            if panel.can_write_workspace {
+                v.el("select", class: "task-panel-status-select", label: "Project") { v =>
+                    v.attr("name", "destination")
+                    v.value(if panel.task.project_id > 0 { "project:${panel.task.project_id}" } else { "inbox:${panel.task.workspace_id}" })
+                    hx_post("/board/tasks/${panel.task.id}/workspace/", "#task-panel-content", "innerHTML", mut v)
+                    v.attr("hx-trigger", "change")
+                    for space in panel.project_nav {
+                        if space.can_write {
+                            v.el("optgroup") { v =>
+                                v.attr("label", space.workspace.name)
+                                choice("inbox:${space.workspace.id}", "Inbox", mut v)
+                                for project in space.projects { choice("project:${project.id}", project.name, mut v) }
+                                if panel.task.project is .Some(project) && project.is_archived && space.workspace.id == panel.task.workspace_id {
+                                    v.el("option", disabled: true) { v =>
+                                        v.attr("value", "project:${project.id}")
+                                        v.attr("selected", "")
+                                        v.text("${project.name} (archived)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if panel.task.project is .Some(project) {
+                v.span(class: "project-chip") { v =>
+                    v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color) }
+                    v.text(project.name)
+                }
+            } else {
+                v.text("Inbox")
+            }
+        }
+        fact("clock", "Due", mut v) { v =>
+            if panel.task.due_date.len() > 0 {
+                v.span(class: "meta-pill") { v =>
+                    if panel.task.completed_at.len() == 0 {
+                        if before(panel.task.due_date, panel.today) {
+                            v.class("meta-pill--danger")
+                        } else if panel.task.due_date == panel.today {
+                            v.class("meta-pill--warm")
+                        }
+                    } else {
+                        v.class("meta-pill--success")
+                    }
+                    v.text("${if panel.task.due_date == panel.today { "Today" } else { short_date(panel.task.due_date, panel.today) }}${if due_time.len() > 0 { " · ${due_time}" } else { "" }}")
+                }
+            } else {
+                v.span(class: "muted") { v => v.text("No date") }
+            }
+        }
+        fact("user", "Assignee", mut v) { v =>
+            if panel.task.assignee_name.len() > 0 {
+                v.span(class: "avatar-mini", decorative: true) { v =>
+                    v.attr("title", "Assigned to ${panel.task.assignee_name}")
+                    v.text(initial(panel.task.assignee_name))
+                }
+                v.text(panel.task.assignee_name)
+            } else {
+                v.span(class: "muted") { v => v.text("Nobody") }
+            }
+        }
+        for row in panel.field_texts {
+            v.el("dt") { v => v.text(row.name) }
+            v.el("dd") { v =>
+                if row.kind == "select" {
+                    v.span(class: "field-chip") { v =>
+                        v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", row.color) }
+                        v.text(row.label)
+                    }
+                } else if row.kind == "person" {
+                    v.span(class: "avatar-mini", decorative: true) { v => v.text(initial(row.label)) }
+                    v.text(row.label)
+                } else {
+                    v.text(row.label)
+                }
+                if row.reason.len() > 0 { v.span(class: "field-reason") { v => v.text(row.reason) } }
+            }
+        }
+        fact("tag", "Tags", mut v) { v =>
+            for tag in panel.tag_list { v.span(class: "pill") { v => v.text(tag) } }
+            if panel.tag_list.len() == 0 { v.span(class: "muted") { v => v.text("None") } }
+        }
+        if panel.task.recurrence_days != 0 {
+            fact("repeat", "Repeats", mut v) { v => v.text("Every ${panel.task.recurrence_days} day${s_if(panel.task.recurrence_days)}") }
+        }
+        if panel.task.claim_holder_name.len() > 0 {
+            fact("lock", "Working on it", mut v) { v =>
+                v.span(class: "meta-pill meta-pill--warm") { v =>
+                    v.attr("title", "Claimed until ${panel.claimed_until}")
+                    v.text(panel.task.claim_holder_name)
+                }
+            }
+        }
+        if panel.task.completed_at.len() > 0 {
+            fact("check", "Completed", mut v) { v => v.span(class: "meta-pill meta-pill--success") { v => v.text(panel.completed_on) } }
+        }
+        fact("refresh", "Updated", mut v) { v => v.span(class: "muted") { v => v.text(panel.updated_on) } }
+    }
+}
+
+fn comment_form(panel: TaskPanel, mut v: web.View<()>) {
+    v.el("form", id: "task-comment-form", class: "panel-form comment-form") { v =>
+        hx_post("/board/tasks/${panel.task.id}/comments/", "#task-comments", "innerHTML", mut v)
+        csrf_input(panel.csrf, mut v)
+        v.el("textarea", id: "task-comment-editor", label: "Comment") { v =>
+            v.attr("name", "body")
+            v.attr("rows", "3")
+            v.attr("placeholder", "Add a comment")
+        }
+        v.div(class: "comment-form-actions") { v =>
+            if panel.attachments_enabled {
+                v.div(class: "comment-files") { v =>
+                    v.attr("data-comment-files", "")
+                    v.attr("data-start-url", "/tasks/${panel.task.id}/attachments/start/")
+                    v.label(class: "btn-ghost btn-small") { v =>
+                        icon("attach", "i sm", mut v)
+                        v.text("Attach files")
+                        v.el("input", hidden: true) { v =>
+                            v.attr("type", "file")
+                            v.attr("multiple", "")
+                            v.attr("accept", attachment_accept())
+                            v.attr("data-comment-file-input", "")
+                        }
+                    }
+                    v.span(class: "field-help") { v => v.attr("data-comment-file-names", "") }
+                }
+            }
+            v.el("button", class: "btn-primary btn-small") { v => v.attr("type", "submit"); v.text("Add comment") }
+        }
+    }
+}
+
+fn links_section(panel: TaskPanel, link: LinkForm, mut v: web.View<()>) {
+    v.section(class: "task-panel-section task-dependencies", id: "task-dependencies") { v =>
+        v.span(class: "section-title") { v => v.text("Dependencies") }
+        if link.error.len() > 0 { v.p(class: "field-help field-help--danger", role: "alert") { v => v.text(link.error) } }
+        for group in panel.deps.groups {
+            v.div(class: "dependency-group") { v =>
+                v.span(class: "dependency-label") { v =>
+                    if group.direction == "blocked_by" { icon("blocked", "i xs", mut v) }
+                    v.text(group.label)
+                }
+                v.ul(class: "dependency-list") { v =>
+                    for other in group.tasks { linked_task(panel, group.direction, other, mut v) }
+                    if group.tasks.len() == 0 { v.li(class: "dependency-item muted") { v => v.text("Nothing") } }
+                }
+            }
+        }
+        if panel.can_write_workspace { link_form(panel, link, mut v) }
+    }
+}
+
+fn linked_task(panel: TaskPanel, direction: str, other: LinkedTask, mut v: web.View<()>) {
+    v.li(class: "dependency-item") { v =>
+        if other.is_archived || other.completed_at.len() > 0 { v.class("dependency-item--done") }
+        v.el("button", class: "dependency-link") { v =>
+            v.attr("type", "button")
+            hx_get("/board/tasks/${other.id}/panel/", "#task-panel-content", "innerHTML", mut v)
+            v.span(class: "task-card-id") { v => v.text("#${other.id}") }
+            v.text(" ${other.title}")
+        }
+        v.span(class: "dependency-status") { v =>
+            if other.is_archived {
+                v.text("Archived")
+            } else {
+                for status in panel.statuses { if status.slug == other.status { v.text(status.name) } }
+            }
+        }
+        if panel.can_write_workspace {
+            v.el("button", class: "icon-btn") { v =>
+                v.attr("title", "Remove link to #${other.id}")
+                v.attr("aria-label", "Remove link to #${other.id}")
+                v.attr("type", "button")
+                hx_post("/board/tasks/${panel.task.id}/dependencies/", "#task-panel-content", "innerHTML", mut v)
+                v.attr("hx-vals", json_obj([("op", json_str("remove")), ("direction", json_str(direction)), ("task", json_str("${other.id}"))]))
+                icon("close", "i xs", mut v)
+            }
+        }
+    }
+}
+
+fn link_form(panel: TaskPanel, link: LinkForm, mut v: web.View<()>) {
+    v.el("form", class: "dependency-form") { v =>
+        hx_post("/board/tasks/${panel.task.id}/dependencies/", "#task-panel-content", "innerHTML", mut v)
+        csrf_input(panel.csrf, mut v)
+        hidden_input("op", "add", mut v)
+        v.el("select", label: "Link type") { v =>
+            v.attr("name", "direction")
+            choices([("blocked_by", "Blocked by"), ("blocks", "Blocks")], if link.direction == "blocks" { "blocks" } else { "blocked_by" }, mut v)
+        }
+        v.el("input", label: "Task") { v =>
+            v.attr("type", "text")
+            v.attr("name", "task")
+            v.attr("list", "dependency-candidates-${panel.task.id}")
+            v.attr("autocomplete", "off")
+            v.attr("placeholder", "Task # or title")
+            v.attr("value", link.value)
+            v.attr("required", "")
+        }
+        v.el("datalist") { v =>
+            v.attr("id", "dependency-candidates-${panel.task.id}")
+            for candidate in panel.deps.candidates { v.el("option") { v => v.attr("value", "#${candidate.id} ${candidate.title}") } }
+        }
+        v.el("button", class: "btn-secondary btn-small") { v => v.attr("type", "submit"); v.text("Add") }
+    }
+}
+
+/// The task's own files. Swapped as a whole by static/attachments.js and the delete buttons. `problem` is why the last
+/// one didn't work.
+pub fn files_view(panel: TaskPanel, problem: str, mut v: web.View<()>) {
+    v.div(id: "task-attachments") { v =>
+        v.attr("data-start-url", "/tasks/${panel.task.id}/attachments/start/")
+        v.attr("data-finish-url", "/tasks/${panel.task.id}/attachments/finish/")
+        if problem.len() > 0 { v.p(class: "attachment-error", role: "alert") { v => v.text(problem) } }
+        if panel.attachments.len() > 0 {
+            v.ul(class: "attachment-list") { v =>
+                for a in panel.attachments { file_item(panel, a, mut v) }
+            }
+        } else if !panel.can_write_workspace {
+            v.p(class: "field-help") { v => v.text("No files.") }
+        }
+        if panel.can_write_workspace && panel.attachments_enabled {
+            v.label(class: "attachment-drop") { v =>
+                v.attr("data-attachment-drop", "")
+                v.attr("tabindex", "0")
+                v.el("input", hidden: true) { v =>
+                    v.attr("type", "file")
+                    v.attr("multiple", "")
+                    v.attr("accept", attachment_accept())
+                    v.attr("data-attachment-input", "")
+                }
+                v.span { v =>
+                    v.text("Drop files here, paste, or ")
+                    v.el("u") { v => v.text("choose files") }
+                }
+                v.span(class: "field-help") { v => v.text("Images, PDFs, text, Office files · up to 25 MB") }
+            }
+            v.p(class: "attachment-progress field-help", hidden: true) { v => v.attr("data-attachment-progress", "") }
+        }
+    }
+}
+
+fn file_item(panel: TaskPanel, file: TaskFile, mut v: web.View<()>) {
+    v.li(class: "attachment-item") { v =>
+        if file.is_image {
+            v.link("/tasks/${file.task_id}/attachments/${file.id}/?inline=1", class: "attachment-thumb") { v =>
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener noreferrer")
+                v.el("img") { v =>
+                    v.attr("src", "/tasks/${file.task_id}/attachments/${file.id}/?inline=1")
+                    v.attr("alt", file.original_name)
+                    v.attr("loading", "lazy")
+                    v.attr("referrerpolicy", "no-referrer")
+                }
+            }
+        } else {
+            v.span(class: "attachment-icon", decorative: true) { v => icon("file", "i", mut v) }
+        }
+        v.span(class: "attachment-name") { v =>
+            v.link("/tasks/${file.task_id}/attachments/${file.id}/") { v => v.attr("rel", "noopener noreferrer"); v.text(file.original_name) }
+            v.span(class: "field-help") { v =>
+                v.text("${file_size_text(file.size)}${if file.uploaded_by_name.len() > 0 { " · ${file.uploaded_by_name}" } else { "" }}")
+            }
+        }
+        if panel.can_admin_workspace || (panel.can_write_workspace && file.uploaded_by_id == panel.viewer_id) {
+            v.el("button", class: "icon-btn icon-btn--danger") { v =>
+                v.attr("title", "Delete ${file.original_name}")
+                v.attr("aria-label", "Delete ${file.original_name}")
+                v.attr("type", "button")
+                let (target, swap) = if file.comment_id != 0 { ("#task-comments", "innerHTML") } else { ("#task-attachments", "outerHTML") }
+                hx_post("/tasks/${file.task_id}/attachments/${file.id}/delete/", target, swap, mut v)
+                v.attr("hx-confirm", "Delete ${file.original_name}?")
+                icon("trash", "i sm", mut v)
+            }
+        }
+    }
+}
+
+pub fn comments_view(panel: TaskPanel, problem: str, mut v: web.View<()>) {
+    if problem.len() > 0 { v.p(class: "attachment-error", role: "alert") { v => v.text(problem) } }
+    if panel.comments.len() > 0 {
+        v.div(class: "comment-list") { v =>
+            for entry in panel.comments { comment_card(panel, entry, mut v) }
+        }
+    } else {
+        v.p(class: "task-panel-empty") { v => v.text("No comments yet.") }
+    }
+}
+
+fn comment_card(panel: TaskPanel, entry: TaskComment, mut v: web.View<()>) {
+    v.div(class: "surface-card comment-card") { v =>
+        v.div(class: "comment-meta") { v =>
+            v.span { v =>
+                if entry.author_name.len() > 0 {
+                    v.el("strong", class: "comment-author") { v => v.text(entry.author_name) }
+                    v.text(" · ")
+                }
+                v.text(entry.when)
+            }
+            if panel.can_admin_workspace || (panel.can_write_workspace && entry.author_id == panel.viewer_id) {
+                v.el("button", class: "icon-btn icon-btn--danger", title: "Delete comment", label: "Delete comment") { v =>
+                    v.attr("type", "button")
+                    hx_post("/board/tasks/${panel.task.id}/comments/${entry.id}/delete/", "#task-comments", "innerHTML", mut v)
+                    v.attr("hx-confirm", "Delete this comment?")
+                    icon("trash", "i sm", mut v)
+                }
+            }
+        }
+        if entry.body.len() > 0 { v.div(class: "task-panel-notes") { v => markdown(entry.body, mut v) } }
+        if entry.attachments.len() > 0 {
+            v.ul(class: "attachment-list attachment-list--comment") { v =>
+                for a in entry.attachments { file_item(panel, a, mut v) }
+            }
+        }
+    }
+}
+
+/// Always there, hidden while empty, so that what changes the task can replace it (`is_update`).
+pub fn activity_section(panel: TaskPanel, is_update: bool, mut v: web.View<()>) {
+    v.section(class: "task-panel-section", id: "task-activity-section") { v =>
+        if panel.activity.len() == 0 { v.attr("hidden", "") }
+        if is_update { v.attr("hx-swap-oob", "true") }
+        v.span(class: "section-title") { v => v.text("Activity") }
+        v.ul(class: "activity-list", id: "task-activity") { v =>
+            for entry in panel.activity {
+                v.li(class: "activity-item") { v =>
+                    change_text(entry, mut v)
+                    v.span(class: "field-help activity-meta") { v =>
+                        v.text("${entry.when}${if entry.source != "web" { " · via ${entry.source_label}" } else { "" }}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn change_text(entry: TaskChange, mut v: web.View<()>) {
+    v.span(class: "activity-text") { v =>
+        v.el("strong") { v => v.text(or_else(entry.actor_name, "vTodo")) }
+        v.text(" ")
+        if entry.action == "moved" {
+            v.text("moved this from ")
+            v.el("em") { v => v.text(entry.old_value) }
+            v.text(" to ")
+            v.el("em") { v => v.text(entry.new_value) }
+        } else if entry.action == "updated" && entry.field == "notes" {
+            v.text("edited the notes")
+        } else if entry.action == "updated" {
+            v.text("changed ${entry.field_label}")
+            if entry.old_value.len() > 0 {
+                v.text(" from ")
+                v.el("em") { v => v.text(entry.old_value) }
+            }
+            v.text(" to ")
+            v.el("em") { v => v.text(or_else(entry.new_value, "nothing")) }
+        } else if entry.action == "created" {
+            v.text("created this task")
+        } else if entry.action == "commented" {
+            v.text("commented")
+        } else if entry.action == "comment_deleted" {
+            v.text("deleted a comment")
+        } else if entry.action == "attached" {
+            v.text("attached ")
+            v.el("em") { v => v.text(entry.new_value) }
+        } else if entry.action == "linked" && entry.field == "blocked_by" {
+            v.text("marked this blocked by ")
+            v.el("em") { v => v.text(entry.new_value) }
+        } else if entry.action == "linked" {
+            v.text("marked this as blocking ")
+            v.el("em") { v => v.text(entry.new_value) }
+        } else if entry.action == "unlinked" && entry.field == "blocked_by" {
+            v.text("removed the blocker ")
+            v.el("em") { v => v.text(entry.old_value) }
+        } else if entry.action == "unlinked" {
+            v.text("stopped this blocking ")
+            v.el("em") { v => v.text(entry.old_value) }
+        } else if entry.action == "attachment_deleted" {
+            v.text("deleted the file ")
+            v.el("em") { v => v.text(entry.old_value) }
+        } else {
+            v.text("${entry.action_label} this task")
+        }
+    }
+}
+
+/// What stands in the panel after the task moved to a workspace that isn't the one on the page.
+pub fn moved_view(task: NamedId, target: NamedId, project: Option<NamedId>, mut v: web.View<()>) {
+    panel_top("#${task.id}", mut v)
+    v.div(class: "task-panel-moved") { v =>
+        v.span(class: "task-panel-moved-mark", decorative: true) { v => icon("folder", "i", mut v) }
+        v.h2(class: "task-panel-title") { v => v.text("Moved to ${target.name}") }
+        v.p(class: "task-panel-empty") { v =>
+            v.text("“${task.name}” is in ${target.name}${if project is .Some(p) { " · ${p.name}" } else { "’s Inbox" }} now, with its comments, files and history.")
+        }
+        v.div(class: "task-panel-moved-actions") { v =>
+            v.link("${if project is .Some(p) { "/projects/${p.id}/" } else { "/workspaces/${target.id}/inbox/" }}?task=${task.id}", class: "btn-primary btn-small button-link") { v =>
+                v.text("Open ${if project is .Some(p) { p.name } else { target.name }}")
+            }
+            v.el("button", class: "btn-ghost btn-small") { v =>
+                v.attr("type", "button")
+                v.attr("data-close-panel", "")
+                v.text("Stay here")
+            }
+        }
+    }
+}
+
+/// The top of a panel that isn't a task's own.
+pub fn panel_top(text: str, mut v: web.View<()>) {
+    v.div(class: "task-panel-header") { v =>
+        v.span(class: "task-panel-id") { v => v.text(text) }
+        v.span(class: "task-panel-spacer") { _ => }
+        close_button(mut v)
+    }
+}
+
+fn close_button(mut v: web.View<()>) {
+    v.el("button", class: "icon-btn task-panel-close", title: "Close", label: "Close") { v =>
+        v.attr("type", "button")
+        v.attr("data-close-panel", "")
+        icon("close", "i", mut v)
+    }
+}
+
+/// One thing that is known of the task.
+fn fact(icon_name: str, label: str, mut v: web.View<()>, body: (mut web.View<()>) -> ()) {
+    v.el("dt") { v =>
+        icon(icon_name, "i sm", mut v)
+        v.text(label)
+    }
+    v.el("dd") { v => body(mut v) }
+}
