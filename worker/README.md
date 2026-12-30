@@ -19,6 +19,7 @@ reached through a service binding.
 - `patches/` — changes to artery-workers, applied by `npm ci`
 - `move/` — restoring from a backup, see [move/README.md](move/README.md)
 - `dev/` — the checks
+- `browser/` — the browser tests, their made-up data and their pictures
 
 `app/*_gen.blood`, `app/t03_web_assets.blood` and `gate_exempt.mjs` are generated: commit them, but
 don't edit them.
@@ -33,7 +34,17 @@ Worker in Miniflare. Build first. Not in CI:
 
 - `dev/check_export.mjs`, `dev/check_export_now.mjs`, `dev/check_restore.py` — the nightly export and
   restoring it. They need `vSuite-blood` next to this repository
-- `dev/check_perf.mjs`, `dev/check_t5.mjs`, `dev/check_t5_web.mjs` — timings with 20,000 tasks
+- `dev/check_perf.mjs`, `dev/check_t5_web.mjs` — timings with 20,000 tasks
+
+`npm run browser` uses the built app in a real browser, also in CI: what people do in it
+(`browser/flows.spec.mjs`), and pictures of its pages on a phone and a laptop
+(`browser/pictures.spec.mjs`). It needs Docker, because pictures depend on the machine's fonts. When a
+page is meant to look different, take new pictures and commit them:
+
+    npm run browser -- --update-snapshots
+    npm run browser -- -g calendar        # only some
+
+What differs is in `build/browser/report/index.html`; CI keeps it with the run as `browser-report`.
 
 ## Settings and deploys
 
@@ -42,3 +53,9 @@ Worker in Miniflare. Build first. Not in CI:
 `HEARTBEAT_URL`). The app's own secrets are kept on Cloudflare: `SECRET_KEY`, `ANTIGEN_CLIENT_SECRET`,
 `GOOGLE_CLIENT_SECRET`, `INTEGRATIONS_ENCRYPTION_KEY`, `VUPLOAD_APP_KEY`, `RESEND_KEY`, `CRON_KEY` and
 `LOADER_TOKEN`. `cloudflare.config.ts` lists them all.
+
+## Errors
+
+What the Worker or the object logs or throws is in Cloudflare's dashboard under the Worker's
+Observability, and grouped under Issues. Script errors in the browser go to GlitchTip
+(`SENTRY_BROWSER_DSN`).

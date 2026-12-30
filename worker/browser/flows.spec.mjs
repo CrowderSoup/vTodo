@@ -1,0 +1,255 @@
+// What people do in the app, in a real browser. Every change is looked at again after the page is loaded anew.
+import { CORNER, PANEL, confirm, editTask, expect, go, newTask, openTask, save, settle, task, test, write } from "./app.mjs";
+
+const lane = (page, n) => page.locator(".task-list").nth(n);
+const laneOf = (page, id) => task(page, id).evaluate((card) => card.closest(".task-list").id);
+const ids = (rows) => rows.evaluateAll((all) => all.map((one) => one.dataset.taskId));
+const day = (page, date) => page.locator(`.calendar-day-tasks[data-date="${date}"]`);
+
+test("a card goes to another lane, and to another place in its lane", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/board/");
+	const [first] = await ids(lane(page, 1).locator(".task-card"));
+	const target = await lane(page, 2).getAttribute("id");
+	await task(page, first).dragTo(lane(page, 2), CORNER);
+	await settle(page);
+	expect(await laneOf(page, first)).toBe(target);
+	const before = await ids(lane(page, 1).locator(".task-card"));
+	const under = await task(page, before[1]).boundingBox();
+	await task(page, before[0]).dragTo(task(page, before[1]), { sourcePosition: { x: 20, y: 20 }, targetPosition: { x: 20, y: under.height - 5 } });
+	await settle(page);
+	await go(page, "/board/");
+	expect(await laneOf(page, first)).toBe(target);
+	expect((await ids(lane(page, 1).locator(".task-card"))).slice(0, 2)).toEqual([before[1], before[0]]);
+});
+
+test("a move whose answer got lost can be made again", async ({ as }) => {
+	as.expectProblem(/ERR_CONNECTION_RESET|htmx:|undefined/);
+	const page = await as("owner");
+	await go(page, "/board/");
+	const [id] = await ids(lane(page, 1).locator(".task-card"));
+	const target = await lane(page, 2).getAttribute("id");
+	const move = `**/board/tasks/${id}/move/`;
+	let sent = 0;
+	await page.route(move, async (route) => { sent++; await route.fetch(); await route.abort("connectionreset"); });
+	await task(page, id).dragTo(lane(page, 2), CORNER);
+	await settle(page);
+	expect(sent).toBe(1);
+	await page.unroute(move);
+	await task(page, id).dragTo(lane(page, 2), CORNER);
+	await settle(page);
+	await go(page, "/board/");
+	expect(await laneOf(page, id)).toBe(target);
+	expect(await page.locator(`.task-card[data-task-id="${id}"]`).count()).toBe(1);
+});
+
+test("several tasks in the list get a status at once", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	const rows = page.locator(".task-row[data-task-id]");
+	const chosen = (await ids(rows)).slice(0, 3);
+	for (const id of chosen) await task(page, id).click({ modifiers: ["Shift"], position: { x: 8, y: 8 } });
+	await expect(page.locator(".task-row-select:checked")).toHaveCount(3);
+	await page.locator('[data-bulk-action="status"]').selectOption({ label: "In Progress" });
+	await settle(page);
+	await go(page, "/board/");
+	for (const id of chosen) expect(await laneOf(page, id)).toBe(await lane(page, 2).getAttribute("id"));
+});
+
+test("a comment is written, with a file, and taken away again", async ({ as }) => {
+	const page = await as("owner");
+	const asked = [];
+	page.on("response", (r) => { if (r.request().method() !== "GET") asked.push(`${r.request().method()} ${new URL(r.url()).pathname.replace(/[0-9a-f-]{36}/, "<id>")} ${r.status()}`); });
+	await go(page, "/board/");
+	await openTask(page, 111);
+	const file = (name) => ({ name, mimeType: "text/plain", buffer: Buffer.from("hello\n") });
+	const comments = page.locator("#task-comments");
+	await page.locator(`${PANEL} input[data-comment-file-input]`).setInputFiles(file("note.txt"));
+	await write(page, 'textarea[name="body"]', "From the browser <b onclick=\"alert(1)\">bold</b> <script>alert(1)</script>\n\n- [ ] a box");
+	await page.locator(`${PANEL} #task-comment-form [type="submit"]`).click();
+	await expect(comments).toContainText("From the browser bold");
+	await expect(comments.locator("script, [onclick]")).toHaveCount(0);
+	await expect(comments).toContainText("note.txt");
+	await settle(page);
+	expect(asked).toEqual(expect.arrayContaining(["POST /tasks/111/attachments/start/ 201", "PUT /bucket/<id> 200", "POST /board/tasks/111/comments/ 200"]));
+	await page.locator(`${PANEL} [hx-post*="/comments/"][hx-post$="/delete/"]`).last().click({ force: true });
+	await confirm(page);
+	await expect(comments).not.toContainText("From the browser");
+	await page.locator(`${PANEL} input[data-attachment-input]`).setInputFiles(file("on-the-task.txt"));
+	await expect(page.locator(PANEL)).toContainText("on-the-task.txt");
+	await expect.poll(() => asked).toContain("POST /tasks/111/attachments/finish/ 200");
+});
+
+test("one task waits for another, until it doesn't", async ({ as }) => {
+	as.expectProblem(/422/);
+	const page = await as("owner");
+	await go(page, "/board/");
+	await openTask(page, 111);
+	const add = async (text) => {
+		await page.locator(`${PANEL} input[name="task"]`).first().fill(text, { force: true });
+		await page.locator(`${PANEL} .dependency-form button[type="submit"]`).click();
+		await settle(page);
+	};
+	await add("nothing like this");
+	await expect(page.locator(`${PANEL} .field-help--danger`).first()).toBeVisible();
+	await add("#104");
+	const remove = page.locator(`${PANEL} button[title="Remove link to #104"]`);
+	await expect(remove).toHaveCount(1);
+	await remove.click({ force: true });
+	await expect(remove).toHaveCount(0);
+});
+
+test("the keyboard filters, changes the view and walks through the menu", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/board/");
+	const before = await ids(page.locator(".task-card"));
+	await page.keyboard.press("f");
+	await page.waitForSelector("[data-filter-menu].open");
+	await page.keyboard.type("week");
+	await page.keyboard.press("Enter");
+	await settle(page);
+	expect(await ids(page.locator(".task-card"))).not.toEqual(before);
+	await page.keyboard.press("Escape");
+	await page.locator("body").click({ position: { x: 600, y: 700 } });
+	await page.keyboard.press("v");
+	await page.waitForURL(/\/list\//);
+	await settle(page);
+	await page.keyboard.press("/");
+	await page.waitForSelector("[data-filter-menu].open");
+	await page.keyboard.press("ArrowDown");
+	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
+});
+
+test("two people save the same task: the form that is saved last counts", async ({ as }) => {
+	const one = await as("owner"), two = await as("member");
+	for (const page of [one, two]) await go(page, "/board/");
+	await editTask(one, 111);
+	await editTask(two, 111);
+	await one.locator(`${PANEL} [name="title"]`).fill("The owner saved first");
+	await write(two, '[name="notes"]', "Notes by the member");
+	await save(one);
+	await save(two);
+	await go(one, "/board/");
+	await expect(task(one, 111)).toContainText("Search plan target");
+	await openTask(one, 111);
+	await expect(one.locator(PANEL)).toContainText("Notes by the member");
+});
+
+test("My work: done, more, a new date and a new task", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/my-work/");
+	await task(page, 412).locator(".task-row-check").click();
+	await settle(page);
+	const later = page.locator("[data-lazy-group='later']");
+	await later.locator("summary").click();
+	await expect(later.locator(".task-row").first()).toBeVisible();
+	const few = await later.locator(".task-row").count();
+	await later.locator(".lazy-more button").click();
+	await settle(page);
+	expect(await later.locator(".task-row").count()).toBeGreaterThan(few);
+	await editTask(page, 400);
+	await page.locator(`${PANEL} [name="due_date"]`).fill("2026-11-05");
+	await save(page);
+	await expect(page.locator(PANEL)).toContainText("Nov 5");
+	await page.keyboard.press("Escape");
+	await newTask(page);
+	await page.locator(`${PANEL} [name="title"]`).fill("Made on My work");
+	await page.locator(`${PANEL} [name="due_date"]`).fill("2026-11-02");
+	await save(page);
+	await go(page, "/my-work/");
+	await expect(page.locator("main")).toContainText("Made on My work");
+});
+
+test("the Calendar: dragging gives a task another day, or none", async ({ as }) => {
+	const page = await as("owner");
+	await page.setViewportSize({ width: 1366, height: 3000 });
+	await go(page, "/calendar/?year=2026&month=11&everyone=1");
+	const asked = [];
+	page.on("request", (r) => { if (r.url().includes("/reschedule/")) asked.push(r.url()); });
+	const drag = async (what, where) => { await what.dragTo(where); await settle(page); };
+	await drag(task(page, 106), day(page, "2026-11-17"));
+	await expect(day(page, "2026-11-17").locator('[data-task-id="106"]')).toHaveCount(1);
+	const undated = page.locator("[data-lazy-group='undated']");
+	await undated.locator("summary").click();
+	const row = undated.locator(".task-row[draggable]").first();
+	const id = await row.getAttribute("data-task-id");
+	await drag(row, day(page, "2026-11-18"));
+	await expect(day(page, "2026-11-18").locator(`[data-task-id="${id}"]`)).toHaveCount(1);
+	await drag(task(page, 106), undated.locator("summary"));
+	await expect(page.locator('.calendar-grid-wrap [data-task-id="106"]')).toHaveCount(0);
+	expect(asked.length).toBe(3);
+	await drag(day(page, "2026-11-18").locator(`.task-card[data-task-id="${id}"]`), day(page, "2026-11-18"));
+	expect(asked.length, "the day it is already on").toBe(3);
+});
+
+test("the Calendar: change, add and delete a task, and look at another month", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/calendar/?year=2026&month=11");
+	await editTask(page, 106);
+	await page.locator(`${PANEL} [name="due_date"]`).fill("2026-11-19");
+	await save(page);
+	await expect(day(page, "2026-11-19").locator('[data-task-id="106"]')).toHaveCount(1);
+	await page.keyboard.press("Escape");
+	await page.waitForTimeout(200);
+	await page.locator('.calendar-day-add[data-due-date="2026-11-20"]').click({ force: true });
+	await page.waitForSelector(`${PANEL} #task-panel-create-form`);
+	await page.locator(`${PANEL} [name="title"]`).fill("Made on the Calendar");
+	await save(page);
+	await expect(day(page, "2026-11-20")).toContainText("Made on the Calendar");
+	await page.keyboard.press("Escape");
+	await page.waitForTimeout(200);
+	await openTask(page, 106);
+	await page.locator(`${PANEL} [hx-post$="/delete/"]`).first().click({ force: true });
+	await confirm(page);
+	await expect(page.locator('.calendar-grid-wrap [data-task-id="106"]')).toHaveCount(0);
+	await page.locator('a[aria-label="Next month"]').click();
+	await page.waitForURL(/month=12/);
+	await page.locator("#calendar-scope").selectOption("ws:10");
+	await page.waitForURL(/scope=ws(%3A|:)10/);
+});
+
+test("a calendar file is looked at first and then imported", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/settings/board/");
+	const todo = (uid, title) => `BEGIN:VTODO\r\nUID:${uid}\r\nSUMMARY:${title}\r\nDUE;VALUE=DATE:20261103\r\nEND:VTODO\r\n`;
+	const ics = `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n${todo("one", "Out of the file")}${Array.from({ length: 200 }, (_, i) => todo(`many-${i}`, `Imported ${i}`)).join("")}END:VCALENDAR\r\n`;
+	await page.locator('input[type="file"][name="file"]').setInputFiles({ name: "tasks.ics", mimeType: "text/calendar", buffer: Buffer.from(ics) });
+	const form = page.locator('form:has(input[type="file"][name="file"])');
+	await form.locator('[type="submit"]').first().click();
+	await settle(page);
+	await expect(page.locator("main")).toContainText("201");
+	await page.getByRole("button", { name: /^Import/ }).last().click();
+	await settle(page);
+	await go(page, "/list/?q=Out+of+the+file");
+	await expect(page.locator("main")).toContainText("Out of the file");
+});
+
+test("the sidebar changes the page without loading it anew", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/board/");
+	await page.evaluate(() => { window.stillHere = true; });
+	await page.locator('nav a[href="/my-work/"]:visible, aside a[href="/my-work/"]:visible').first().click();
+	await page.waitForURL(/\/my-work\//);
+	await settle(page);
+	expect(await page.evaluate(() => window.stillHere)).toBe(true);
+	await openTask(page, 400);
+	await expect(page.locator(PANEL)).toContainText("Own overdue no time");
+});
+
+test("nobody sees what isn't theirs", async ({ as }) => {
+	// Words that are in exactly one place of the fixture, and who may see them on these pages.
+	const secrets = {
+		ZMARKOWNER9137: ["owner", "agent"], ZMARKVIEWER5512: ["viewer"], ZMARKTEAM4421: ["owner", "member", "viewer", "agent"],
+		ZMARKARCHIVED7788: [], ZMARKCOMMENT3311: [], ZMARKDEVICE9911: ["owner"], ZMARKOAUTH7722: ["owner"], zmarkwaitlist8811: ["owner"],
+	};
+	const seen = Object.fromEntries(Object.keys(secrets).map((word) => [word, new Set()]));
+	for (const who of ["owner", "member", "viewer", "outsider", "agent"]) {
+		const page = await as(who);
+		for (const path of ["/board/", "/list/", "/my-work/", "/calendar/?year=2026&month=11&everyone=1", "/settings/", ...(who === "owner" ? ["/admin-panel/"] : [])]) {
+			await go(page, path);
+			const html = await page.content();
+			for (const word of Object.keys(secrets)) if (html.includes(word)) seen[word].add(who);
+		}
+	}
+	expect(Object.fromEntries(Object.entries(seen).map(([word, who]) => [word, [...who].sort()]))).toEqual(Object.fromEntries(Object.entries(secrets).map(([word, who]) => [word, [...who].sort()])));
+});
