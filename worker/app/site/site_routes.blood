@@ -62,13 +62,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
                 }
             }
         }
-        let public_url = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
-        let vj_raw = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
-        let mut_vj = vj_raw.clone()
-        while mut_vj.starts_with("/") { mut_vj = mut_vj[1..mut_vj.len()].clone() }
-        while mut_vj.ends_with("/") { mut_vj = mut_vj[0..mut_vj.len() - 1].clone() }
         let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-        let html = landing_html(public_url, mut_vj, csrf.clone(), "".clone(), "".clone())?
+        let html = landing_html(csrf)?
         let res = html_page(200, html, origin.clone(), true)
         attach_csrf(mut res, origin.clone(), csrf, now_ms)
         return .Some(res)
@@ -87,7 +82,7 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let body = form_text(req.clone())
         let company = cf.form_param(body.clone(), "company") ?? ""
         if company.len() > 0 {
-            let html = landing_status_html("sent".clone(), "".clone(), "".clone())?
+            let html = waitlist_html("sent")?
             return .Some(html_page(200, html, origin.clone(), true))
         }
         let raw_email = cf.form_param(body, "email") ?? ""
@@ -100,13 +95,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
         if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
             let err = str_arg(v, "error", "")
-            let public_url = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
-            let vj_raw = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
-            let mut_vj = vj_raw.clone()
-            while mut_vj.starts_with("/") { mut_vj = mut_vj[1..mut_vj.len()].clone() }
-            while mut_vj.ends_with("/") { mut_vj = mut_vj[0..mut_vj.len() - 1].clone() }
             let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-            let html = landing_html(public_url, mut_vj, csrf.clone(), raw_email.clone(), err)?
+            let html = landing_html(csrf, raw_email, err)?
             let res = html_page(400, html, origin.clone(), true)
             attach_csrf(mut res, origin.clone(), csrf, now_ms)
             return .Some(res)
@@ -121,11 +111,7 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
             let .Some(tok) = django_dumps(json_email, secret, "waitlist-confirm".clone(), now_epoch) else {
                 let err = "We couldn't send the confirmation email. Try again in a minute.".clone()
                 let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-                let vj_raw = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
-                let mut_vj = vj_raw.clone()
-                while mut_vj.starts_with("/") { mut_vj = mut_vj[1..mut_vj.len()].clone() }
-                while mut_vj.ends_with("/") { mut_vj = mut_vj[0..mut_vj.len() - 1].clone() }
-                let html = landing_html(public_url, mut_vj, csrf.clone(), raw_email.clone(), err)?
+                let html = landing_html(csrf, raw_email, err)?
                 let res = html_page(400, html, origin.clone(), true)
                 attach_csrf(mut res, origin.clone(), csrf, now_ms)
                 return .Some(res)
@@ -136,18 +122,13 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let mail_err = send_letter(email, subject, text)
         if mail_err.len() > 0 {
             let err = "We couldn't send the confirmation email. Try again in a minute.".clone()
-            let public_url2 = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
-            let vj_raw = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
-            let mut_vj = vj_raw.clone()
-            while mut_vj.starts_with("/") { mut_vj = mut_vj[1..mut_vj.len()].clone() }
-            while mut_vj.ends_with("/") { mut_vj = mut_vj[0..mut_vj.len() - 1].clone() }
             let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-            let html = landing_html(public_url2, mut_vj, csrf.clone(), raw_email.clone(), err)?
+            let html = landing_html(csrf, raw_email, err)?
             let res = html_page(400, html, origin.clone(), true)
             attach_csrf(mut res, origin.clone(), csrf, now_ms)
             return .Some(res)
         }
-        let html = landing_status_html("sent".clone(), "".clone(), "".clone())?
+        let html = waitlist_html("sent")?
         return .Some(html_page(200, html, origin.clone(), true))
     }
     if path.starts_with("/waitlist/confirm/") && !path.ends_with("/") {
@@ -174,22 +155,22 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let secret = cf.Vars.get("SECRET_KEY") ?? ""
         let (expired, ok, email) = confirm_decode(rest, secret, now_epoch)?
         if expired {
-            let html = landing_status_html("error".clone(), "".clone(), "That link has expired. Join the list again and we'll send a new one.".clone())?
+            let html = waitlist_html("error", "", "That link has expired. Join the list again and we'll send a new one.")?
             return .Some(html_page(400, html, origin.clone(), true))
         }
         if !ok {
-            let html = landing_status_html("error".clone(), "".clone(), "That link doesn't work. Check that you copied all of it, or join the list again.".clone())?
+            let html = waitlist_html("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")?
             return .Some(html_page(400, html, origin.clone(), true))
         }
         let args = json_obj([("email", json_str(email.clone())), ("now_iso", json_str(now_iso))])
         let out = Data.call("waitlist_confirm", args)?
         let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
         if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-            let html = landing_status_html("error".clone(), "".clone(), "That link doesn't work. Check that you copied all of it, or join the list again.".clone())?
+            let html = waitlist_html("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")?
             return .Some(html_page(400, html, origin.clone(), true))
         }
         let stored = str_arg(v, "email", email)
-        let html = landing_status_html("confirmed".clone(), stored, "".clone())?
+        let html = waitlist_html("confirmed", stored)?
         return .Some(html_page(200, html, origin.clone(), true))
     }
     .None
