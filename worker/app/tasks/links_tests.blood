@@ -1,0 +1,90 @@
+namespace vtodo
+
+const HOME: i64 = 1
+const ELSEWHERE: i64 = 2
+const OWNER: i64 = 1
+const VIEWER: i64 = 2
+const STRANGER: i64 = 3
+
+/// Tasks 1, 2 and 3 at home, and 4 elsewhere.
+fn some_tasks() needs { sql.Db } fails { sql.Error } {
+    make_tables()?
+    // Only what links look at: the rest of a person or a task is somebody else's test.
+    sql.exec_script("PRAGMA foreign_keys = OFF")?
+    add_account(OWNER)?
+    add_account(VIEWER)?
+    add_account(STRANGER)?
+    add_membership(HOME, OWNER, "owner")?
+    add_membership(ELSEWHERE, OWNER, "owner")?
+    add_membership(HOME, VIEWER, "viewer")?
+    add_task(1, "Dig", HOME)?
+    add_task(2, "Plant", HOME)?
+    add_task(3, "Water", HOME)?
+    add_task(4, "Paint", ELSEWHERE)?
+}
+
+fn add_account(id: i64) needs { sql.Db } fails { sql.Error } {
+    add_row("users_user", [("id", "$id"), ("username", "'person-$id'"), ("kind", "'human'"), ("is_active", "1")])?
+}
+
+fn add_membership(ws: i64, person: i64, role: str) needs { sql.Db } fails { sql.Error } {
+    add_row("workspaces_membership", [("workspace_id", "$ws"), ("user_id", "$person"), ("role", "'$role'")])?
+}
+
+fn add_task(id: i64, title: str, ws: i64) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_task", [
+        ("id", "$id"), ("title", "'$title'"), ("workspace_id", "$ws"), ("ical_uid", "'uid-$id'"),
+        ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+    ])?
+}
+
+@derive(sql.Row)
+struct HistoryLine { line: str }
+
+fn asks(blocker: i64, blocked: i64, actor: i64 = OWNER) -> LinkIn {
+    LinkIn { blocker_id: blocker, blocked_id: blocked, actor_id: actor, now: "2026-12-30T12:00:00Z" }
+}
+
+/// Why linking them is refused, or nothing when they were linked.
+fn refused(ask: LinkIn) -> Option<NoLink> needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    try { let _ = link_tasks(cf.Durable {}, ask)?; .None } catch { LinkRefused { why } => .Some(why), _ => ? }
+}
+
+test "a link is kept, and both tasks' histories say so" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        some_tasks()?
+        assert refused(asks(1, 2))? is .None
+        assert find_link(1, 2)? is .Some(_)
+        let lines = sql"SELECT field || ' ' || new_value AS line FROM tasks_taskactivity ORDER BY id".query_as<HistoryLine>()?
+        assert lines.len() == 2
+        assert lines[0].line == "blocked_by #1 Dig"
+        assert lines[1].line == "blocks #2 Plant"
+        unlink_tasks(cf.Durable {}, asks(1, 2))?
+        assert find_link(1, 2)? is .None
+    }
+}
+
+test "a link that makes no sense is refused" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        some_tasks()?
+        assert refused(asks(1, 1))? == .Some(.Itself)
+        assert refused(asks(1, 4))? == .Some(.OtherWorkspace)
+        assert refused(asks(1, 99))? == .Some(.TaskNotFound)
+        assert refused(asks(1, 2))? is .None
+        assert refused(asks(1, 2))? == .Some(.Already { blocker: 1, blocked: 2 })
+        assert refused(asks(2, 3))? is .None
+        // 3 waits for 2, which waits for 1.
+        assert refused(asks(3, 1))? == .Some(.Loop { blocker: 3, blocked: 1 })
+        assert refused(asks(1, 3))? is .None
+    }
+}
+
+test "only who may change the workspace links its tasks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        some_tasks()?
+        assert refused(asks(1, 2, VIEWER))? == .Some(.Forbidden)
+        assert refused(asks(1, 2, STRANGER))? == .Some(.TaskNotFound)
+        assert refused(LinkIn { workspace_id: ELSEWHERE, ..asks(1, 2) })? == .Some(.TaskNotFound)
+        assert refused(LinkIn { workspace_id: HOME, ..asks(1, 2) })? is .None
+    }
+}

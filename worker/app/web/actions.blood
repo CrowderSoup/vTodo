@@ -189,7 +189,7 @@ fn parse_destination(o: cf.Durable, uid: i64, raw_in: str) -> (bool, str, i64, i
     (false, "No such project.".clone(), 404, 0, 0, "".clone())
 }
 
-pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.Storage, cf.Intl } fails { cf.BindingError } {
+pub fn web_action(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let test_action = str_arg(args.clone(), "action", "")
     let test_mode = value_bool(json_at(args.clone(), "test_mode")) ?? false
@@ -1066,25 +1066,16 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             let mut_blocker = task_id
             let mut_blocked = mut_other
             if direction == "blocked_by" { mut_blocker = mut_other; mut_blocked = task_id }
-            let call_args = json_obj([
-                ("blocker_id", json_num(mut_blocker)), ("blocked_id", json_num(mut_blocked)), ("actor_id", json_num(uid)),
-                ("workspace_id", json_num(ws)), ("source", json_str("web")), ("now", json_str(now.clone())),
-            ])
-            let out = if op == "remove" { remove_dependency(o, call_args.clone())? } else { add_dependency(o, call_args.clone())? };
-            let v = parse_json(out.clone()) ?? std.json.Value.Null
-            if value_bool(json_at(v.clone(), "ok")) ?? false {
+            let ask = LinkIn { blocker_id: mut_blocker, blocked_id: mut_blocked, actor_id: uid, workspace_id: ws, source: "web", now: now.clone() }
+            try {
+                if op == "remove" { unlink_tasks(o, ask)? } else { let _ = link_tasks(o, ask)? }
                 mut_do_link = true
-            } else {
-                let err = str_arg(v.clone(), "error", "")
-                let detail = str_arg(v.clone(), "detail", "")
-                if err == "forbidden" { return action_error(403, "You can't change this workspace.") }
-                if err == "task_not_found" { mut_error = "Pick a task in this workspace, by its # or title.".clone() }
-                else if detail.len() > 0 { mut_error = detail.clone() }
-                else if err == "self_dependency" { mut_error = "A task can't block itself.".clone() }
-                else if err == "already_linked" { mut_error = "#${mut_blocker} already blocks #${mut_blocked}.".clone() }
-                else if err == "would_cycle" { mut_error = "#${mut_blocked} already blocks #${mut_blocker}, directly or through other tasks, so this would make a loop.".clone() }
-                else if err == "not_linked" { mut_error = "#${mut_blocker} doesn't block #${mut_blocked}.".clone() }
-                else { mut_error = "Pick a task in this workspace, by its # or title.".clone() }
+            } catch {
+                LinkRefused { why } => {
+                    if why == .Forbidden { return action_error(403, why.in_words()) }
+                    mut_error = why.in_words()
+                },
+                _ => ?,
             }
         }
         let panel_ctx = obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
