@@ -13,10 +13,10 @@ if ! command -v clang-$clang >/dev/null; then
   apt-get update -qq; apt-get install -y -qq --no-install-recommends clang-$clang lld-$clang >/dev/null
   for t in clang wasm-ld; do ln -sf "$(command -v $t-$clang)" /usr/local/bin/$t; done
 fi
-version=0.0.26; to=${1:-/opt/blood}
+version=0.0.28; to=${1:-/opt/blood}
 case "$(uname -m)" in
-  x86_64) arch=x86_64 sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
-  aarch64) arch=arm64 sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+  x86_64) arch=x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+  aarch64) arch=arm64 sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
   *) echo "no Blood for $(uname -m)"; exit 1 ;;
 esac
 file=$(mktemp)
