@@ -69,12 +69,17 @@ pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
 - blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/app.js` listens for.
 
 What reacts to every key or click, like the tag input, is an island: a blood-web `App` in `packages/islands/`, with its
-state, its messages and its tests in one file. A view draws it with `v.mount`, so it is in the page from the start, and
+state, its messages and its tests together. The largest is the task panel (`packages/islands/panel/`), with the tag input
+and the assignee picker in it. A view draws it with `v.mount`, so it is in the page from the start, and
 in the browser `islands.wasm` takes over. To add one, also name it in `packages/browser/browser.blood`.
 
 - Menus are the browser's popovers (`popover`, `popovertarget`), and copying text is `v.tap(.Copy { .. })`. They need
   no island.
-- An island's inputs are part of the form around it, which htmx sends.
+- The panel asks the server itself, and every answer is one struct, `Answer` (`panel/content.blood`), sent with
+  `web.encode`. The server puts dates, sizes and Markdown in words and HTML; the browser only draws them.
+- An element with `data-panel="/board/tasks/12/panel/"` opens that in the panel.
+- `static/elements.js` has what Blood can't do in a browser, as elements that tell an island what happened like an input
+  does: the Markdown editor, sending a file, and handing the rest of the page to htmx.
 - Don't let htmx swap something inside an island: swap all of it, or something beside it.
 
 ## Operations on the object

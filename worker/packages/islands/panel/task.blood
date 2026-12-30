@@ -1,0 +1,338 @@
+/// A task in the panel: what is known of it, its notes, the tasks it waits for, its files, comments and history.
+namespace islands.panel
+
+fn draw_task(s: State, task: Task, mut v: web.View<Msg>) {
+    task_header(s, task, mut v)
+    v.h2(class: "task-panel-title") { v => v.text(task.title) }
+    v.div(class: "task-panel-body") { v =>
+        facts(s, task, mut v)
+        section("Notes", mut v) { v =>
+            if task.notes_html.len() > 0 { markdown(task.notes_html, mut v) } else { v.p(class: "task-panel-empty") { v => v.text("No notes yet.") } }
+        }
+        section("Dependencies", mut v) { v => links(task, mut v) }
+        if task.files.len() > 0 || task.can_attach { section("Files", mut v) { v => task_files(s, task, mut v) } }
+        section("Comments", mut v) { v => comments(s, task, mut v) }
+        if task.changes.len() > 0 { section("Activity", mut v) { v => changes(task, mut v) } }
+    }
+}
+
+fn section(title: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    let id = "task-${std.text.lower(title)}"
+    v.section(id: id, class: "task-panel-section") { v =>
+        v.span(class: "section-title") { v => v.text(title) }
+        body(mut v)
+    }
+}
+
+/// The server made this HTML from Markdown, and left out what isn't safe.
+fn markdown(html: str, mut v: web.View<Msg>) {
+    v.html(web.Html.trusted("<div class=\"task-panel-notes\">$html</div>"))
+}
+
+fn task_header(s: State, task: Task, mut v: web.View<Msg>) {
+    let move_url = "/board/tasks/${task.id}/move/"
+    v.div(class: "task-panel-header") { v =>
+        v.span(class: "task-panel-id") { v => v.text("#${task.id}") }
+        if task.can_write {
+            let key = "status-${s.answers}"
+            v.el("select", key: key, id: "task-panel-status", class: "task-panel-status-select", label: "Task status") { v =>
+                v.on(web.CHANGE) { e => .Some(.Send(move_url.clone(), form_of([("new_status", e.value.clone()), ("panel", "show")]))) }
+                options(task.statuses, task.status, mut v)
+            }
+        } else {
+            for status in task.statuses { if status.value == task.status { v.span(class: "status-pill") { v => v.text(status.label) } } }
+        }
+        v.span(class: "task-panel-spacer") { _ => }
+        if task.can_write {
+            v.el("button", class: "btn-secondary btn-small") { v =>
+                v.attr("type", "button")
+                v.on_click(.Send(move_url.clone(), form_of([("new_status", task.next_status.clone()), ("panel", "close")])))
+                icon(if task.done { "restore" } else { "check" }, "i sm", mut v)
+                v.text(if task.done { "Move to active" } else { "Mark complete" })
+            }
+            icon_button("edit", "Edit task", .Load("/board/tasks/${task.id}/panel/edit/"), "icon-btn", mut v)
+            icon_button("trash", "Delete task", .Ask(Question { text: "Delete “${task.title}”?", url: "/board/tasks/${task.id}/delete/", closes: true }), "icon-btn icon-btn--danger", mut v)
+        }
+        close_button(mut v)
+    }
+}
+
+/// One thing that is known of the task.
+fn fact(icon_name: str, label: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.el("dt") { v =>
+        if icon_name.len() > 0 { icon(icon_name, "i sm", mut v) }
+        v.text(label)
+    }
+    v.el("dd") { v => body(mut v) }
+}
+
+fn muted(text: str, mut v: web.View<Msg>) { v.span(class: "muted") { v => v.text(text) } }
+
+fn pill(text: str, tone: str, mut v: web.View<Msg>) {
+    v.span(class: "meta-pill") { v =>
+        if tone.len() > 0 { v.class("meta-pill--$tone") }
+        v.text(text)
+    }
+}
+
+fn facts(s: State, task: Task, mut v: web.View<Msg>) {
+    v.el("dl", class: "task-props") { v =>
+        fact("folder", "Project", mut v) { v =>
+            if task.can_write {
+                let key = "place-${s.answers}"
+                let url = "/board/tasks/${task.id}/workspace/"
+                v.el("select", key: key, class: "task-panel-status-select", label: "Project") { v =>
+                    v.on(web.CHANGE) { e => .Some(.Send(url.clone(), form_of([("destination", e.value.clone())]))) }
+                    for group in task.places { v.el("optgroup") { v => v.attr("label", group.label); options(group.choices, task.place, mut v) } }
+                }
+            } else if task.project is .Some(project) {
+                v.span(class: "project-chip") { v => dot(project.color, mut v); v.text(project.name) }
+            } else {
+                v.text("Inbox")
+            }
+        }
+        fact("clock", "Due", mut v) { v => if task.due.len() > 0 { pill(task.due, task.due_tone, mut v) } else { muted("No date", mut v) } }
+        fact("user", "Assignee", mut v) { v =>
+            if task.assignee.len() > 0 { avatar(task.assignee, mut v); v.text(task.assignee) } else { muted("Nobody", mut v) }
+        }
+        for field in task.fields {
+            fact("", field.name, mut v) { v =>
+                if field.kind == "select" {
+                    v.span(class: "field-chip") { v => dot(field.color, mut v); v.text(field.value) }
+                } else {
+                    if field.kind == "person" { avatar(field.value, mut v) }
+                    v.text(field.value)
+                }
+                if field.reason.len() > 0 { v.span(class: "field-reason") { v => v.text(field.reason) } }
+            }
+        }
+        fact("tag", "Tags", mut v) { v =>
+            for tag in task.tags { v.span(class: "pill") { v => v.text(tag) } }
+            if task.tags.len() == 0 { muted("None", mut v) }
+        }
+        if task.repeats.len() > 0 { fact("repeat", "Repeats", mut v) { v => v.text(task.repeats) } }
+        if task.claimed_by.len() > 0 {
+            fact("lock", "Working on it", mut v) { v =>
+                v.span(class: "meta-pill meta-pill--warm") { v => v.attr("title", "Claimed until ${task.claimed_until}"); v.text(task.claimed_by) }
+            }
+        }
+        if task.completed.len() > 0 { fact("check", "Completed", mut v) { v => pill(task.completed, "success", mut v) } }
+        fact("refresh", "Updated", mut v) { v => muted(task.updated, mut v) }
+    }
+}
+
+fn problem_text(text: str, mut v: web.View<Msg>) {
+    if text.len() > 0 { v.p(class: "attachment-error", role: "alert") { v => v.text(text) } }
+}
+
+/// The tasks that wait for each other.
+fn links(task: Task, mut v: web.View<Msg>) {
+    let url = "/board/tasks/${task.id}/dependencies/"
+    problem_text(task.link_problem, mut v)
+    let count: u64 = 0
+    for group in task.links {
+        count += group.tasks.len()
+        v.div(class: "dependency-group") { v =>
+            v.span(class: "dependency-label") { v =>
+                if group.direction == "blocked_by" { icon("blocked", "i xs", mut v) }
+                v.text(group.label)
+            }
+            v.ul(class: "dependency-list") { v =>
+                for other in group.tasks { linked_task(task, url, group.direction, other, mut v) }
+                if group.tasks.len() == 0 { v.li(class: "dependency-item muted") { v => v.text("Nothing") } }
+            }
+        }
+    }
+    if !task.can_write { return }
+    // A new form once a link is made, which is empty again.
+    let key = "link-${task.id}-$count"
+    v.form(key, url, { move form => .Send(url.clone(), form) }) { v =>
+        v.class("dependency-form")
+        hidden_input("op", "add", mut v)
+        v.el("select", label: "Link type") { v =>
+            v.attr("name", "direction")
+            options([Choice { value: "blocked_by", label: "Blocked by" }, Choice { value: "blocks", label: "Blocks" }], "blocked_by", mut v)
+        }
+        v.el("input", label: "Task") { v =>
+            v.attr("type", "text")
+            v.attr("name", "task")
+            v.attr("list", "linkable-tasks")
+            v.attr("autocomplete", "off")
+            v.attr("placeholder", "Task # or title")
+            v.attr("required", "")
+        }
+        v.el("datalist", id: "linkable-tasks") { v => for one in task.linkable { v.el("option") { v => v.attr("value", one) } } }
+        v.submit("Add", class: "btn-secondary btn-small")
+    }
+}
+
+fn linked_task(task: Task, url: str, direction: str, other: LinkedTask, mut v: web.View<Msg>) {
+    v.li(class: "dependency-item") { v =>
+        if other.done { v.class("dependency-item--done") }
+        v.el("button", class: "dependency-link") { v =>
+            v.attr("type", "button")
+            v.on_click(.Load("/board/tasks/${other.id}/panel/"))
+            v.span(class: "task-card-id") { v => v.text("#${other.id}") }
+            v.text(" ${other.title}")
+        }
+        v.span(class: "dependency-status") { v => v.text(other.status) }
+        if task.can_write {
+            let remove = form_of([("op", "remove"), ("direction", direction.clone()), ("task", "${other.id}")])
+            icon_button("close", "Remove link to #${other.id}", .Send(url.clone(), remove), "icon-btn", mut v)
+        }
+    }
+}
+
+fn task_files(s: State, task: Task, mut v: web.View<Msg>) {
+    v.div(id: "task-attachments") { v =>
+        problem_text(task.file_problem, mut v)
+        problem_text(std.text.join(s.task_files.problems, " "), mut v)
+        file_list(task.files, "attachment-list", mut v)
+        if !task.can_write || !task.can_attach { return }
+        file_upload(s, task, mut v) { v =>
+            v.on(web.CHANGE) { e => .Some(.TaskFile(e.value.clone())) }
+            v.label(class: "attachment-drop") { v =>
+                v.attr("tabindex", "0")
+                file_input(task.accepts, mut v)
+                v.span { v => v.text("Drop files here, paste, or "); v.el("u") { v => v.text("choose files") } }
+                v.span(class: "field-help") { v => v.text("Images, PDFs, text, Office files · up to 25 MB") }
+            }
+        }
+        if s.task_files.now.len() > 0 { v.p(class: "attachment-progress field-help") { v => v.text("Uploading ${s.task_files.now}…") } }
+    }
+}
+
+/// Sends the files that are picked, dropped or pasted in it (static/elements.js).
+fn file_upload(s: State, task: Task, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.el("file-upload") { v =>
+        v.attr("start", "/tasks/${task.id}/attachments/start/")
+        v.attr("workspace", s.workspace)
+        body(mut v)
+    }
+}
+
+fn file_input(accept: str, mut v: web.View<Msg>) { v.el("input", hidden: true) { v => v.attr("type", "file"); v.attr("multiple", ""); v.attr("accept", accept) } }
+
+fn file_list(files: Vec<File>, class: str, mut v: web.View<Msg>) {
+    if files.len() == 0 { return }
+    v.ul(class: class) { v =>
+        for file in files {
+            v.li(class: "attachment-item") { v =>
+                if file.is_image {
+                    let picture = "${file.url}?inline=1"
+                    v.link(picture, class: "attachment-thumb") { v =>
+                        v.attr("target", "_blank")
+                        v.attr("rel", "noopener noreferrer")
+                        v.el("img") { v => v.attr("src", picture); v.attr("alt", file.name); v.attr("loading", "lazy"); v.attr("referrerpolicy", "no-referrer") }
+                    }
+                } else {
+                    v.span(class: "attachment-icon", decorative: true) { v => icon("file", "i", mut v) }
+                }
+                v.span(class: "attachment-name") { v =>
+                    v.link(file.url) { v => v.attr("rel", "noopener noreferrer"); v.text(file.name) }
+                    v.span(class: "field-help") { v => v.text(file.about) }
+                }
+                if file.can_delete {
+                    icon_button("trash", "Delete ${file.name}", .Ask(Question { text: "Delete ${file.name}?", url: "${file.url}delete/" }), "icon-btn icon-btn--danger", mut v)
+                }
+            }
+        }
+    }
+}
+
+fn comments(s: State, task: Task, mut v: web.View<Msg>) {
+    problem_text(task.comment_problem, mut v)
+    if task.comments.len() == 0 { v.p(class: "task-panel-empty") { v => v.text("No comments yet.") } }
+    v.div(class: "comment-list") { v =>
+        for comment in task.comments {
+            let key = "comment-${comment.id}"
+            v.div(key: key, class: "surface-card comment-card") { v =>
+                v.div(class: "comment-meta") { v =>
+                    v.span { v =>
+                        if comment.author.len() > 0 { v.el("strong", class: "comment-author") { v => v.text(comment.author) }; v.text(" · ") }
+                        v.text(comment.when)
+                    }
+                    if comment.can_delete {
+                        let question = Question { text: "Delete this comment?", url: "/board/tasks/${task.id}/comments/${comment.id}/delete/" }
+                        icon_button("trash", "Delete comment", .Ask(question), "icon-btn icon-btn--danger", mut v)
+                    }
+                }
+                if comment.html.len() > 0 { markdown(comment.html, mut v) }
+                file_list(comment.files, "attachment-list attachment-list--comment", mut v)
+            }
+        }
+    }
+    if task.can_write { comment_form(s, task, mut v) }
+}
+
+fn comment_form(s: State, task: Task, mut v: web.View<Msg>) {
+    let url = "/board/tasks/${task.id}/comments/"
+    // A new form once a comment is there, which is empty again.
+    let key = "comment-form-${task.id}-${s.comments_sent}"
+    v.form(key, url, { move form => .Comment(url.clone(), form) }) { v =>
+        v.attr("id", "task-comment-form")
+        v.class("panel-form comment-form")
+        v.el("markdown-editor") { v =>
+            v.attr("min-height", "90px")
+            v.el("textarea", label: "Comment") { v => v.attr("name", "body"); v.attr("rows", "3"); v.attr("placeholder", "Add a comment") }
+        }
+        v.div(class: "comment-form-actions") { v =>
+            if task.can_attach { comment_files(s, task, mut v) }
+            v.submit("Add comment", class: "btn-primary btn-small", disabled: s.comment_files.now.len() > 0)
+        }
+        problem_text(std.text.join(s.comment_files.problems, " "), mut v)
+    }
+}
+
+fn comment_files(s: State, task: Task, mut v: web.View<Msg>) {
+    file_upload(s, task, mut v) { v =>
+        v.class("comment-files")
+        v.on(web.CHANGE) { e => .Some(.CommentFile(e.value.clone())) }
+        v.label(class: "btn-ghost btn-small") { v =>
+            icon("attach", "i sm", mut v)
+            v.text("Attach files")
+            file_input(task.accepts, mut v)
+        }
+        for file in s.comment_files.done {
+            let remove = "Remove ${file.name}"
+            v.span(key: file.file_id, class: "tag-chip") { v =>
+                hidden_input("file_ids", file.file_id, mut v)
+                v.span(class: "tag-chip-label") { v => v.text(file.name) }
+                v.button("remove", "×", .DropCommentFile(file.file_id.clone()), class: "tag-chip-remove", label: remove)
+            }
+        }
+        if s.comment_files.now.len() > 0 { v.span(class: "field-help") { v => v.text("Uploading ${s.comment_files.now}…") } }
+    }
+}
+
+fn changes(task: Task, mut v: web.View<Msg>) {
+    v.ul(class: "activity-list") { v =>
+        for change in task.changes {
+            v.li(class: "activity-item") { v =>
+                v.span(class: "activity-text") { v =>
+                    v.el("strong") { v => v.text(change.who) }
+                    for part in change.words {
+                        v.text(" ")
+                        if part.value { v.el("em") { v => v.text(part.text) } } else { v.text(part.text) }
+                    }
+                }
+                v.span(class: "field-help activity-meta") { v => v.text(change.when) }
+            }
+        }
+    }
+}
+
+fn draw_moved(task: MovedTask, mut v: web.View<Msg>) {
+    top("#${task.id}", mut v)
+    v.div(class: "task-panel-moved") { v =>
+        v.span(class: "task-panel-moved-mark", decorative: true) { v => icon("folder", "i", mut v) }
+        v.h2(class: "task-panel-title") { v => v.text("Moved to ${task.workspace}") }
+        v.p(class: "task-panel-empty") { v =>
+            v.text("“${task.title}” is in ${task.workspace}${if task.project.len() > 0 { " · ${task.project}" } else { "’s Inbox" }} now, with its comments, files and history.")
+        }
+        v.div(class: "task-panel-moved-actions") { v =>
+            v.link(task.url, class: "btn-primary btn-small button-link") { v => v.text("Open ${if task.project.len() > 0 { task.project } else { task.workspace }}") }
+            v.button("stay", "Stay here", .Close, class: "btn-ghost btn-small")
+        }
+    }
+}

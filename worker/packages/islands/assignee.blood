@@ -1,4 +1,7 @@
 /// Who a task is assigned to: one person or agent, found by typing. A hidden input carries the choice to the server.
+///
+/// This is a part of an island: the island keeps its `State`, passes its messages on, and gives Enter and the arrows to it
+/// while it is `focused` (panel/panel.blood).
 namespace islands.assignee
 
 /// Someone who can be assigned.
@@ -12,19 +15,10 @@ pub struct Person {
 }
 
 @derive(Eq, Show, Default, web.Wire)
-pub struct Props {
-    /// The hidden input's id. The text field's is this with "-field" after it.
-    pub id: str = ""
+pub struct State {
     /// The id of who is assigned, or 0.
     pub chosen: i64 = 0
     pub people: Vec<Person> = []
-}
-
-@derive(Eq, Show, web.Wire)
-pub struct State {
-    pub id: str
-    pub chosen: i64
-    pub people: Vec<Person>
     pub typed: str = ""
     /// Whether the text field has the focus, and so Enter and the arrows are for it.
     pub focused: bool = false
@@ -44,15 +38,14 @@ pub enum Msg {
     Up
     /// 0 is nobody.
     Pick(i64)
-    Key(str)
+    Backspace
 }
 
 /// People in the list at a time.
 const SHOWN: u64 = 8
 
-pub fn app() -> web.App<State, Msg, Props> { web.App.from("assignee", init, draw, on).listen(listen) }
-
-fn init(move p: Props) -> State { State { id: p.id.clone(), chosen: p.chosen, people: p.people.clone() } }
+/// The key of the text field.
+pub const FIELD: str = "assignee-field"
 
 /// Who the list offers, without the one who is assigned.
 pub fn State.matches(s: State) -> Vec<Person> {
@@ -70,7 +63,7 @@ fn State.choose(mut s: State, id: i64) {
     s.close()
 }
 
-fn State.close(mut s: State) {
+pub fn State.close(mut s: State) {
     s.open = false
     s.active = .None
 }
@@ -86,7 +79,8 @@ fn State.step(mut s: State, down: bool) {
     })
 }
 
-fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+/// Whether the text field should get the focus back.
+pub fn on(mut s: State, move msg: Msg) -> bool {
     match move msg {
         .Focus => { s.focused = true; s.open = !s.picked; s.picked = false },
         .Leave => { s.focused = false; s.active = .None },
@@ -105,30 +99,18 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         .Pick(id) => {
             s.choose(id)
             s.picked = true
-            cmds.focus(web.Id.root().child("field"))
         },
-        .Key(key) => {
-            if key == "Escape" { s.close() }
-            if key == "Backspace" && s.typed.len() == 0 && s.chosen != 0 { s.choose(0); s.open = true }
-        },
+        .Backspace => { if s.typed.len() == 0 && s.chosen != 0 { s.choose(0); s.open = true } },
     }
+    s.picked
 }
 
-/// Enter would send the form, and the arrows would move the text cursor. Why Enter is always declared: see tags.blood.
-fn listen(s: State, mut subs: web.Subs<Msg>) {
-    subs.shortcut("Enter", .Enter, ignore_inputs: !s.focused, prevent: s.focused)
-    if s.focused {
-        subs.shortcut("ArrowDown", .Down, ignore_inputs: false, repeat: true)
-        subs.shortcut("ArrowUp", .Up, ignore_inputs: false, repeat: true)
-    }
-}
-
-fn draw(s: State, mut v: web.View<Msg>) {
-    let list = "${s.id}-listbox"
+/// `id` is the text field's.
+pub fn draw(s: State, id: str, mut v: web.View<islands.panel.Msg>) {
+    let list = "$id-listbox"
     v.div(class: "tag-input assignee-picker") { v =>
         v.div(class: "tag-input-chips") { v => chosen(s, mut v) }
-        v.el("input", key: "field", class: "tag-input-field", role: "combobox") { v =>
-            v.attr("id", "${s.id}-field")
+        v.el("input", key: FIELD, id: id, class: "tag-input-field", role: "combobox") { v =>
             v.attr("type", "text")
             v.attr("aria-autocomplete", "list")
             v.attr("aria-expanded", if s.open { "true" } else { "false" })
@@ -137,10 +119,10 @@ fn draw(s: State, mut v: web.View<Msg>) {
             v.attr("placeholder", if s.chosen != 0 { "Change…" } else { "Search people and agents…" })
             v.attr("autocomplete", "off")
             v.value(s.typed)
-            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Type(e.value.clone())) } }
-            v.on(web.KEY_DOWN) { e => if e.composing { .None } else { .Some(.Key(e.key.clone())) } }
-            v.on(web.FOCUS_IN) { _ => .Some(.Focus) }
-            v.on(web.FOCUS_OUT) { _ => .Some(.Leave) }
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Assignee(.Type(e.value.clone()))) } }
+            v.on(web.KEY_DOWN) { e => if e.key == "Backspace" && !e.composing { .Some(.Assignee(.Backspace)) } else { .None } }
+            v.on(web.FOCUS_IN) { _ => .Some(.Assignee(.Focus)) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Assignee(.Leave)) }
         }
         v.ul(class: "tag-input-suggestions", role: "listbox", label: "People and agents") { v =>
             v.attr("id", list)
@@ -148,14 +130,13 @@ fn draw(s: State, mut v: web.View<Msg>) {
         }
     }
     v.el("input") { v =>
-        v.attr("id", s.id)
         v.attr("type", "hidden")
         v.attr("name", "assignee")
         v.attr("value", if s.chosen != 0 { "${s.chosen}" } else { "" })
     }
 }
 
-fn chosen(s: State, mut v: web.View<Msg>) {
+fn chosen(s: State, mut v: web.View<islands.panel.Msg>) {
     if s.chosen == 0 { return }
     for person in s.people {
         if person.id == s.chosen {
@@ -163,7 +144,7 @@ fn chosen(s: State, mut v: web.View<Msg>) {
             v.span(key: "chosen", class: "tag-chip") { v =>
                 v.span(class: "tag-chip-label") { v => v.text(person.label()) }
                 if person.agent { agent_badge(mut v) }
-                v.button("remove", "×", .Pick(0), class: "tag-chip-remove", label: unassign)
+                v.button("remove", "×", .Assignee(.Pick(0)), class: "tag-chip-remove", label: unassign)
             }
             return
         }
@@ -173,7 +154,7 @@ fn chosen(s: State, mut v: web.View<Msg>) {
 }
 
 /// The part of the list around the one that Enter takes.
-fn options(s: State, list: str, mut v: web.View<Msg>) {
+fn options(s: State, list: str, mut v: web.View<islands.panel.Msg>) {
     let found = s.matches()
     let from = if s.active is .Some(at) { if at >= SHOWN { at + 1 - SHOWN } else { 0 } } else { 0 }
     for i in from..found.len() {
@@ -186,7 +167,7 @@ fn options(s: State, list: str, mut v: web.View<Msg>) {
                 v.attr("aria-selected", if s.active == .Some(i) { "true" } else { "false" })
                 // So that a click puts the focus here: the list shows while the focus is in the field or in the list.
                 v.attr("tabindex", "-1")
-                v.on_click(.Pick(person.id))
+                v.on_click(.Assignee(.Pick(person.id)))
                 v.span { v => v.text(person.label()) }
                 if person.agent { agent_badge(mut v) }
             }
@@ -206,54 +187,52 @@ fn options(s: State, list: str, mut v: web.View<Msg>) {
 
 fn Person.label(p: Person) -> str { if p.me { "${p.name} (you)" } else { p.name.clone() } }
 
-fn agent_badge(mut v: web.View<Msg>) { v.span(class: "assignee-agent-badge") { v => v.text("agent") } }
+fn agent_badge(mut v: web.View<islands.panel.Msg>) { v.span(class: "assignee-agent-badge") { v => v.text("agent") } }
 
 fn some_people() -> Vec<Person> {
     [Person { id: 1, name: "Ann", me: true }, Person { id: 2, name: "Bo" }, Person { id: 3, name: "Annex", agent: true }]
 }
 
+fn html(s: State) -> str { web.render_view<islands.panel.Msg> { v => draw(s, "x", mut v) } }
+
 test "typing finds people, and Enter takes the one that is marked" {
-    let t = web.TestApp.new(app(), Props { id: "x", chosen: 2, people: some_people() })?
-    t.send(.Focus)
-    assert t.state().matches().len() == 2
-    t.shortcut("Enter", ignore_inputs: false)
-    assert t.state().chosen == 2
-    t.send(.Type("ANN"))
-    assert t.state().active == .Some(0)
-    t.shortcut("ArrowDown", ignore_inputs: false, repeat: true)
-    t.shortcut("Enter", ignore_inputs: false)
-    assert t.state().chosen == 3 && t.state().typed == "" && !t.state().open
-    assert t.render_html().contains("value=\"3\"")
+    let s = State { chosen: 2, people: some_people() }
+    on(mut s, .Focus)
+    assert s.matches().len() == 2
+    on(mut s, .Enter)
+    assert s.chosen == 2
+    on(mut s, .Type("ANN"))
+    assert s.active == .Some(0)
+    on(mut s, .Down)
+    on(mut s, .Enter)
+    assert s.chosen == 3 && s.typed == "" && !s.open && html(s).contains("value=\"3\"")
 }
 
-test "the arrows go round, and open a list that Escape closed" {
-    let t = web.TestApp.new(app(), Props { id: "x", people: some_people() })?
-    t.send(.Focus)
-    t.send(.Key("Escape"))
-    assert !t.state().open
-    t.shortcut("ArrowUp", ignore_inputs: false, repeat: true)
-    assert t.state().open && t.state().active == .Some(2)
-    t.shortcut("ArrowDown", ignore_inputs: false, repeat: true)
-    assert t.state().active == .Some(0)
+test "the arrows go round, and open a closed list" {
+    let s = State { people: some_people() }
+    on(mut s, .Focus)
+    s.close()
+    on(mut s, .Up)
+    assert s.open && s.active == .Some(2)
+    on(mut s, .Down)
+    assert s.active == .Some(0)
 }
 
 test "a long list shows the part around the marked one" {
-    let people: Vec<Person> = []
-    for i in 1..21 { people.push(Person { id: i.to_i64(), name: "P$i." }) }
-    let t = web.TestApp.new(app(), Props { id: "x", people })?
-    t.send(.Focus)
-    assert t.render_html().contains("P8.") && !t.render_html().contains("P9.") && t.render_html().contains("12 more")
-    t.shortcut("ArrowUp", ignore_inputs: false, repeat: true)
-    assert t.render_html().contains("P20.") && !t.render_html().contains("P12.") && !t.render_html().contains("more. Type")
+    let s = State {}
+    for i in 1..21 { s.people.push(Person { id: i.to_i64(), name: "P$i." }) }
+    on(mut s, .Focus)
+    assert html(s).contains("P8.") && !html(s).contains("P9.") && html(s).contains("12 more")
+    on(mut s, .Up)
+    assert html(s).contains("P20.") && !html(s).contains("P12.") && !html(s).contains("more. Type")
 }
 
 test "Backspace in an empty field and × unassign, and someone who left stays until then" {
-    let t = web.TestApp.new(app(), Props { id: "x", chosen: 9, people: some_people() })?
-    assert t.render_html().contains("has left this workspace") && t.render_html().contains("value=\"9\"")
-    t.send(.Key("Backspace"))
-    assert t.state().chosen == 0 && t.state().open
-    t.send(.Pick(1))
-    assert t.render_html().contains("Ann (you)")
-    t.send(.Pick(0))
-    assert t.state().chosen == 0
+    let s = State { chosen: 9, people: some_people() }
+    assert html(s).contains("has left this workspace") && html(s).contains("value=\"9\"")
+    on(mut s, .Backspace)
+    assert s.chosen == 0 && s.open
+    assert on(mut s, .Pick(1)) && html(s).contains("Ann (you)")
+    on(mut s, .Pick(0))
+    assert s.chosen == 0
 }

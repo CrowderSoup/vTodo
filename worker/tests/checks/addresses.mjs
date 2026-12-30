@@ -58,7 +58,7 @@ try {
 		eq(h.res.headers.get("location"), `${NEW}${p}`, `old page HEAD location ${p}`);
 	}
 	// Program endpoints answer at both with no host redirect.
-	for (const p of ["/api/v1/me/", "/settings/export.ics", "/board/tasks/7/", "/board/tasks/7/update/", "/login/logout/", "/o/authorize/", "/.well-known/assetlinks.json", "/.well-known/oauth-authorization-server", "/static/app.css", "/integrations/google-calendar/callback/"]) {
+	for (const p of ["/api/v1/me/", "/settings/export.ics", "/board/tasks/7/panel/", "/board/tasks/7/panel/update/", "/login/logout/", "/o/authorize/", "/.well-known/assetlinks.json", "/.well-known/oauth-authorization-server", "/static/app.css", "/integrations/google-calendar/callback/"]) {
 		const r = await request(mf, `${OLD}${p}`);
 		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `no host redirect old ${p}`);
 	}

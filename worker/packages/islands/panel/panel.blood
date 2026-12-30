@@ -1,0 +1,451 @@
+/// The task panel, beside or over the page: a task, the form for changing it, or the form for a new one.
+///
+/// Everything it asks the server gets an `Answer`. JavaScript has a part in three things that blood-web can't do. Each is
+/// an element that tells what happened as an input does, with a value and a `change` event (static/elements.js):
+/// the Markdown editor, sending a file, and changing the page around the panel while that is still htmx's.
+namespace islands.panel
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub open: bool = false
+    pub content: Content = .Nothing
+    /// The workspace that the task is in, when it isn't the one on the page.
+    pub workspace: str = ""
+    /// The request whose answer the panel waits for.
+    pub waiting: Option<web.RequestId> = .None
+    /// Whether that request changes something.
+    pub saving: bool = false
+    /// Why the last request didn't work.
+    pub problem: str = ""
+    pub question: Option<Question> = .None
+    // The form's own state.
+    pub tags: islands.tags.State = islands.tags.State {}
+    pub assignee: islands.assignee.State = islands.assignee.State {}
+    /// The field that someone was just picked for, which needs a reason then.
+    pub needs_reason: Vec<i64> = []
+    pub task_files: Uploads = Uploads {}
+    pub comment_files: Uploads = Uploads {}
+    /// Counts the answers. An input that the server's answer has to replace has this in its key.
+    pub answers: u64 = 0
+    pub comments_sent: u64 = 0
+    /// See `Answer`. `pages` counts them, since the same change can come twice.
+    pub page: str = ""
+    pub pages: u64 = 0
+    pub toast: str = ""
+}
+
+/// Asked before something is deleted.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Question {
+    pub text: str = ""
+    /// What to send when the answer is yes.
+    pub url: str = ""
+    pub closes: bool = false
+}
+
+/// What <file-upload> is doing.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Uploads {
+    /// The name of the file that is on its way.
+    pub now: str = ""
+    pub done: Vec<Upload> = []
+    pub problems: Vec<str> = []
+}
+
+/// What <file-upload> tells of one file: that it started, that it is there (`file_id`), or why it isn't (`error`).
+@derive(Eq, Show, Default, web.Wire, std.Json)
+pub struct Upload {
+    pub name: str = ""
+    pub file_id: str = ""
+    pub error: str = ""
+}
+
+/// What a click on the page opens (static/app.js).
+@derive(std.Json)
+struct Opening {
+    url: str = ""
+    workspace: str = ""
+}
+
+pub enum Msg {
+    /// An `Opening`, from the page.
+    Open(str)
+    Load(str)
+    Send(str, web.Form)
+    Comment(str, web.Form)
+    Ask(Question)
+    /// The answer to the question.
+    Decide(bool)
+    Close
+    Escape
+    Answer(web.RequestId, Result<web.Response, web.NetError>)
+    Tags(islands.tags.Msg)
+    Assignee(islands.assignee.Msg)
+    /// Someone or nobody was picked for a field that asks why.
+    Picked(i64, bool)
+    TaskFile(str)
+    CommentFile(str)
+    DropCommentFile(str)
+    HideToast
+}
+
+pub fn app() -> web.App<State, Msg> { web.App.new("panel", draw, on).listen(listen).on_mount(mounted) }
+
+/// ?task=12 opens that task: so does a link from another page. It is taken out of the address, so that loading the page
+/// again doesn't open it again.
+fn mounted(mut s: State, env: web.Env, mut cmds: web.Cmds<Msg>) {
+    let rest: Vec<str> = []
+    let task = ""
+    for part in env.query.replace("?", "").split("&") {
+        if part.starts_with("task=") { task = part[5..part.len()].clone() } else if part.len() > 0 { rest.push(part.clone()) }
+    }
+    let id: Option<i64> = try { std.num.parse_i64(task)? }
+    if id is .Some(id) {
+        cmds.navigate(if rest.len() > 0 { "${env.path}?${std.text.join(rest, "&")}" } else { env.path.clone() }, replace: true)
+        s.load("/board/tasks/$id/panel/", mut cmds)
+    }
+}
+
+fn State.request(s: State, move request: web.Request) -> web.Request {
+    if s.workspace.len() > 0 { request.with_header("x-workspace-id", s.workspace) } else { request }
+}
+
+fn State.load(mut s: State, url: str, mut cmds: web.Cmds<Msg>) {
+    if s.waiting is .Some(id) { if !s.saving { cmds.abort(id) } }
+    s.waiting = .Some(cmds.fetch(s.request(web.Request.get(url))))
+    s.saving = false
+}
+
+/// One at a time, so a second click doesn't save twice.
+fn State.send(mut s: State, url: str, move form: web.Form, mut cmds: web.Cmds<Msg>) {
+    if s.saving { return }
+    s.waiting = .Some(cmds.fetch(s.request(web.Request.post(url, .Form(form)))))
+    s.saving = true
+    s.problem = ""
+}
+
+fn State.close(mut s: State) {
+    s.open = false
+    s.content = .Nothing
+    s.question = .None
+    s.problem = ""
+}
+
+fn State.show(mut s: State, move content: Content, mut cmds: web.Cmds<Msg>) {
+    s.answers += 1
+    s.problem = ""
+    s.question = .None
+    s.needs_reason = []
+    s.task_files = Uploads {}
+    if content is .Nothing { s.close(); return }
+    if content is .Form(form) {
+        s.tags = islands.tags.State.new(form.tags, form.known_tags)
+        s.assignee = islands.assignee.State { chosen: form.assignee, people: form.people.clone() }
+        cmds.focus(s.form_id().child("title"))
+    }
+    if s.shown_id() != content_id(content) { s.comment_files = Uploads {} }
+    s.open = true
+    s.content = move content
+}
+
+fn content_id(content: Content) -> i64 {
+    match content { .Task(task) => task.id, .Form(form) => form.id, .Moved(task) => task.id, .Nothing => 0 }
+}
+
+fn State.shown_id(s: State) -> i64 { content_id(s.content) }
+
+fn State.form_id(s: State) -> web.Id { web.Id.root().child(s.form_key()) }
+
+fn State.form_key(s: State) -> str { "form-${s.answers}" }
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Open(text) => {
+            if (try { std.json.decode<Opening>(text)? }) is .Ok(opening) {
+                s.workspace = opening.workspace.clone()
+                s.load(opening.url, mut cmds)
+            }
+        },
+        .Load(url) => { s.load(url, mut cmds) },
+        .Send(url, form) => { s.send(url, form, mut cmds) },
+        .Comment(url, form) => { if s.comment_files.now.len() == 0 { s.send(url, form, mut cmds) } },
+        .Ask(question) => { s.question = .Some(question); cmds.focus(web.Id.root().child("yes")) },
+        .Decide(yes) => {
+            if std.mem.replace(mut s.question, .None) is .Some(question) {
+                let form = web.Form.new()
+                form.set("panel", if question.closes { "close" } else { "show" })
+                if yes { s.send(question.url, form, mut cmds) }
+            }
+        },
+        .Close => { s.close() },
+        .Escape => {
+            if s.question is .Some(_) { s.question = .None } else if s.content is .Form(_) && s.tags.focused && s.tags.suggesting {
+                s.tags.suggesting = false
+            } else if s.content is .Form(_) && s.assignee.focused && s.assignee.open {
+                s.assignee.close()
+            } else {
+                s.close()
+            }
+        },
+        .Answer(id, result) => { s.take(id, result, mut cmds) },
+        .Tags(msg) => { if islands.tags.on(mut s.tags, msg) { cmds.focus(s.form_id().child(islands.tags.FIELD)) } },
+        .Assignee(msg) => { if islands.assignee.on(mut s.assignee, msg) { cmds.focus(s.form_id().child(islands.assignee.FIELD)) } },
+        .Picked(field, someone) => {
+            s.needs_reason.retain({ one => one != field })
+            if someone {
+                s.needs_reason.push(field)
+                cmds.focus(s.form_id().child("reason-$field"))
+            }
+        },
+        .TaskFile(text) => {
+            let done = s.task_files.done.len()
+            s.task_files.take(text)
+            if s.task_files.done.len() > done && s.content is .Task(task) {
+                let form = web.Form.new()
+                form.set("file_id", s.task_files.done[done].file_id)
+                // Not `send`, which drops it while an answer is on its way.
+                s.waiting = .Some(cmds.fetch(s.request(web.Request.post("/tasks/${task.id}/attachments/finish/", .Form(form)))))
+                s.saving = true
+            }
+        },
+        .CommentFile(text) => { s.comment_files.take(text) },
+        .DropCommentFile(id) => { s.comment_files.done.retain({ one => one.file_id != id }) },
+        .HideToast => { s.toast = "" },
+    }
+}
+
+fn State.take(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let current = s.waiting == .Some(id)
+    let saved = current && s.saving
+    if current { s.waiting = .None; s.saving = false }
+    let answer: Result<Answer, str> = match move result {
+        // Another page came, such as the one for signing in, or the answer of a newer vTodo.
+        .Ok(response) => match try { web.decode<Answer>(response.body)? } { .Ok(answer) => .Ok(answer), .Err(_) => .Err("Reload the page to go on.") },
+        .Err(.Aborted) => return,
+        .Err(.Status(_, text)) => .Err(if text.len() == 0 || text.contains("<") { "That didn't work. The task may have changed or be gone." } else { text }),
+        .Err(_) => .Err("vTodo can't be reached. Check your connection and try again."),
+    }
+    match move answer {
+        .Ok(answer) => {
+            // The page and the message are for what was done, also when the panel shows something else by now.
+            if answer.page.len() > 0 { s.page = answer.page.clone(); s.pages += 1 }
+            if answer.toast.len() > 0 { s.toast = answer.toast.clone() }
+            if !current { return }
+            if saved && answer.content is .Task(task) && s.content is .Task(before) {
+                if task.id == before.id && task.comments.len() > before.comments.len() { s.comments_sent += 1; s.comment_files = Uploads {} }
+            }
+            let uploads = s.task_files.clone()
+            s.show(answer.content.clone(), mut cmds)
+            s.task_files = uploads
+        },
+        .Err(problem) => {
+            // A select goes back to what is saved.
+            s.answers += if s.content is .Form(_) { 0 } else { 1 }
+            s.problem = problem
+            s.open = true
+        },
+    }
+}
+
+fn Uploads.take(mut u: Uploads, text: str) {
+    let .Ok(upload) = try { std.json.decode<Upload>(text)? } else { return }
+    if upload.error.len() > 0 {
+        u.now = ""
+        u.problems.push(upload.error.clone())
+    } else if upload.file_id.len() > 0 {
+        u.now = ""
+        u.done.push(upload)
+    } else {
+        if u.now.len() == 0 && u.done.len() == 0 { u.problems = [] }
+        u.now = upload.name.clone()
+    }
+}
+
+fn listen(s: State, mut subs: web.Subs<Msg>) {
+    subs.responses({ id, move result => .Answer(id, result) })
+    if s.toast.len() > 0 { subs.after("toast", std.time.millis(3500), .HideToast) }
+    if !s.open { return }
+    subs.shortcut("Escape", .Escape, ignore_inputs: false)
+    if s.content is .Form(_) {
+        // These would send the form, or move the text cursor.
+        if s.tags.focused { subs.shortcut("Enter", .Tags(.Enter), ignore_inputs: false) }
+        if s.assignee.focused {
+            subs.shortcut("Enter", .Assignee(.Enter), ignore_inputs: false)
+            subs.shortcut("ArrowDown", .Assignee(.Down), ignore_inputs: false, repeat: true)
+            subs.shortcut("ArrowUp", .Assignee(.Up), ignore_inputs: false, repeat: true)
+        }
+    }
+}
+
+fn draw(s: State, mut v: web.View<Msg>) {
+    v.el("input", id: "open-panel") { v =>
+        v.attr("type", "hidden")
+        v.on(web.CHANGE) { e => .Some(.Open(e.value.clone())) }
+    }
+    v.el("page-changes") { v => v.attr("count", "${s.pages}"); v.value(s.page) }
+    v.div(class: "toast", role: "status") { v =>
+        if s.toast.len() == 0 { v.attr("hidden", "") }
+        v.text(s.toast)
+    }
+    v.div(class: "task-panel-overlay") { v =>
+        if s.open { v.class("open") }
+        v.on_click(.Close)
+    }
+    v.aside(id: "task-panel", class: "task-panel", label: "Task detail") { v =>
+        if s.open { v.class("open") }
+        v.div(id: "task-panel-content") { v =>
+            if s.saving { v.attr("aria-busy", "true") }
+            if s.content is .Nothing && s.open { top("", mut v) }
+            if s.problem.len() > 0 { v.p(class: "task-panel-problem", role: "alert") { v => v.text(s.problem) } }
+            match s.content {
+                .Nothing => {},
+                .Task(task) => draw_task(s, task, mut v),
+                .Form(form) => draw_form(s, form, mut v),
+                .Moved(task) => draw_moved(task, mut v),
+            }
+        }
+    }
+    if s.question is .Some(question) { draw_question(question, mut v) }
+}
+
+fn draw_question(question: Question, mut v: web.View<Msg>) {
+    v.div(class: "task-panel-question") { v =>
+        v.div(class: "confirm-modal-card", role: "alertdialog", label: "Are you sure?") { v =>
+            v.attr("aria-modal", "true")
+            v.div(class: "confirm-modal-copy") { v =>
+                v.h2(class: "confirm-modal-title") { v => v.text("Are you sure?") }
+                v.p(class: "confirm-modal-message") { v => v.text(question.text) }
+            }
+            v.div(class: "confirm-modal-actions") { v =>
+                v.button("no", "Cancel", .Decide(false), class: "btn-ghost")
+                v.button("yes", "Delete", .Decide(true), class: "btn-danger")
+            }
+        }
+    }
+}
+
+fn a_task() -> Task {
+    Task {
+        id: 12, title: "Water the plants", can_write: true, can_attach: true, status: "todo", next_status: "done",
+        statuses: [Choice { value: "todo", label: "To do" }, Choice { value: "done", label: "Done" }],
+        links: [LinkGroup { direction: "blocks", label: "Blocks", tasks: [LinkedTask { id: 7, title: "Go away" }] }],
+        comments: [Comment { id: 3, author: "Ann", html: "<p>Hi</p>", can_delete: true }],
+    }
+}
+
+fn opened(content: Content) -> web.TestApp<State, Msg> fails { NotFound } {
+    let t = web.TestApp.new(app(), ())?
+    t.send(.Open("{\"url\":\"/board/tasks/12/panel/\",\"workspace\":\"5\"}"))
+    answer(mut t, Answer { content: content.clone() })
+    t
+}
+
+/// Answers the last request.
+fn answer(mut t: web.TestApp<State, Msg>, what: Answer) {
+    let fetches = t.pending_fetches()
+    t.reply(fetches[fetches.len() - 1].0, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn last_url(t: web.TestApp<State, Msg>) -> str { let all = t.fetches(); all[all.len() - 1].1.url.clone() }
+
+fn last_form(t: web.TestApp<State, Msg>) -> str {
+    let all = t.fetches()
+    match all[all.len() - 1].1.body { .Form(form) => form.to_urlencoded(), _ => "" }
+}
+
+test "it opens a task in its own workspace, and closes with Escape" {
+    let t = opened(.Task(a_task()))?
+    assert t.fetches()[0].1.headers == [("x-workspace-id", "5")]
+    assert t.state().open && t.render_html().contains("Water the plants") && t.render_html().contains("<p>Hi</p>")
+    t.shortcut("Escape", ignore_inputs: false)
+    assert !t.state().open && !t.render_html().contains("Water the plants")
+}
+
+test "an address with ?task= opens that task once" {
+    let t = web.TestApp.new(app(), (), web.Env { path: "/projects/3/", query: "?a=1&task=12" })?
+    assert last_url(t) == "/board/tasks/12/panel/" && t.navigations()[0].0 == "/projects/3/?a=1"
+    assert web.TestApp.new(app(), (), web.Env { query: "?task=x" })?.fetches().len() == 0
+}
+
+test "deleting asks first, and then closes the panel and changes the page" {
+    let t = opened(.Task(a_task()))?
+    let question = Question { text: "Delete it?", url: "/board/tasks/12/delete/", closes: true }
+    t.send(.Ask(question.clone()))
+    t.shortcut("Escape", ignore_inputs: false)
+    assert t.state().open && t.state().question is .None && t.fetches().len() == 1
+    t.send(.Ask(question))
+    t.send(.Decide(true))
+    assert last_form(t) == "panel=close"
+    // A second click while that is on its way.
+    t.send(.Send("/board/tasks/12/move/", web.Form.new()))
+    assert t.fetches().len() == 2
+    answer(mut t, Answer { page: "<p>without it</p>", toast: "Deleted." })
+    assert !t.state().open && t.state().page == "<p>without it</p>" && t.render_html().contains("Deleted.")
+    t.tick("toast")
+    assert t.state().toast == ""
+}
+
+test "what didn't work is said, and the task stays" {
+    let t = opened(.Task(a_task()))?
+    for (error, says) in [(web.NetError.Offline, "can't be reached"), (.Status(404, "No such project."), "No such project."), (.Status(403, "<html>"), "That didn't work")] {
+        t.send(.Send("/board/tasks/12/move/", web.Form.new()))
+        let fetches = t.pending_fetches()
+        t.reply_error(fetches[fetches.len() - 1].0, error)
+        assert t.state().problem.contains(says) && t.render_html().contains("Water the plants")
+    }
+    t.send(.Load("/board/tasks/12/panel/"))
+    t.reply_text(t.pending_fetches()[0].0, 200, "<!doctype html>Sign in")
+    assert t.state().problem.contains("Reload")
+}
+
+test "only the last one that was opened shows, but every change reaches the page" {
+    let t = opened(.Task(a_task()))?
+    t.send(.Send("/board/tasks/12/move/", web.Form.new()))
+    let move_id = t.pending_fetches()[0].0
+    t.send(.Load("/board/tasks/7/panel/"))
+    answer(mut t, Answer { content: .Task(Task { id: 7, title: "Go away" }) })
+    t.reply(move_id, .Ok(web.Response { body: web.encode(Answer { content: .Task(a_task()), page: "moved" }) }))
+    assert t.state().shown_id() == 7 && t.state().page == "moved"
+}
+
+test "files are kept one by one, and a comment waits for its own" {
+    let t = opened(.Task(a_task()))?
+    t.send(.TaskFile("{\"name\":\"a.txt\"}"))
+    assert t.state().task_files.now == "a.txt"
+    t.send(.TaskFile("{\"name\":\"a.txt\",\"file_id\":\"id-a\"}"))
+    assert last_url(t) == "/tasks/12/attachments/finish/" && last_form(t) == "file_id=id-a"
+    t.send(.TaskFile("{\"name\":\"b.txt\"}"))
+    t.send(.TaskFile("{\"name\":\"b.txt\",\"error\":\"b.txt is over 25 MB.\"}"))
+    answer(mut t, Answer { content: .Task(a_task()) })
+    assert t.render_html().contains("b.txt is over 25 MB.")
+    t.send(.CommentFile("{\"name\":\"c.txt\"}"))
+    let asked = t.fetches().len()
+    t.send(.Comment("/board/tasks/12/comments/", web.Form.new()))
+    assert t.fetches().len() == asked
+    t.send(.CommentFile("{\"name\":\"c.txt\",\"file_id\":\"id-c\"}"))
+    assert t.render_html().contains("name=\"file_ids\" value=\"id-c\"")
+    t.send(.Comment("/board/tasks/12/comments/", web.Form.new()))
+    let more = a_task()
+    more.comments.push(Comment { id: 4 })
+    answer(mut t, Answer { content: .Task(more) })
+    assert t.state().comments_sent == 1 && t.state().comment_files.done.len() == 0
+}
+
+test "a form has its tags, person and reasons, and Escape closes a list before the panel" {
+    let field = FieldInput { id: 4, field_name: "Waiting on", kind: "person", ask_reason: true, input_name: "field_f4", reason_name: "field_reason_f4", choices: [Choice { value: "2", label: "Bo" }] }
+    let form = TaskForm { id: 12, heading: "Water", title: "Water", tags: ["home"], known_tags: ["work"], assignee: 2, people: [islands.assignee.Person { id: 2, name: "Bo" }], fields: [field] }
+    let t = opened(.Form(form))?
+    assert t.render_html().contains("name=\"tags\" value=\"home\"") && t.render_html().contains("name=\"assignee\" value=\"2\"")
+    t.send(.Tags(.Focus))
+    assert t.state().tags.suggestions() == ["work"]
+    t.shortcut("Escape", ignore_inputs: false)
+    assert t.state().open && t.state().tags.suggestions().len() == 0
+    t.send(.Tags(.Type("new")))
+    t.shortcut("Enter", ignore_inputs: false)
+    assert t.state().tags.tags == ["home", "new"]
+    let before = t.render_html().split("required").len()
+    t.send(.Picked(4, true))
+    assert t.render_html().split("required").len() == before + 1
+    t.send(.Picked(4, false))
+    assert t.render_html().split("required").len() == before
+}

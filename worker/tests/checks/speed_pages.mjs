@@ -87,13 +87,11 @@ try {
   const ics = (await ask("GET", "settings/export.ics")).text;
   checks++;
   if ((ics.match(/^BEGIN:VTODO/gm) ?? []).length !== N) broken.push(`export.ics has ${(ics.match(/^BEGIN:VTODO/gm) ?? []).length} of ${N} tasks`);
-  for (const tail of ["", "edit/", "panel/", "panel/edit/"]) await measure(`GET task ${tail}`, "GET", (i) => [`board/tasks/${open(i)}/${tail}`]);
+  for (const tail of ["panel/", "panel/edit/"]) await measure(`GET task ${tail}`, "GET", (i) => [`board/tasks/${open(i)}/${tail}`]);
   // Writes
   const B = { board_id: "15" };
   await measure("new task (panel)", "POST", (i) => ["board/tasks/panel/create/", { title: `New ${i}`, status: "todo" }]);
-  await measure("new task", "POST", (i) => ["board/tasks/create/", { title: `New ${i}`, status: "todo" }]);
   await measure("change task", "POST", (i) => [`board/tasks/${open(i)}/panel/update/`, { title: `Changed ${i}`, status: "todo", notes: "n", tags: "t1, t9" }]);
-  await measure("update task", "POST", (i) => [`board/tasks/${open(i + 5)}/update/`, { title: `Changed ${i}`, status: "todo" }]);
   await measure("move task", "POST", (i) => [`board/tasks/${open(i)}/move/`, { new_status: i % 2 ? "backlog" : "done", status: i % 2 ? "backlog" : "done", order: "0" }]);
   await measure("comment", "POST", (i) => [`board/tasks/${open(i)}/comments/`, { body: `Hello ${i}` }]);
   await measure("dependency", "POST", (i) => [`board/tasks/${open(i)}/dependencies/`, { action: "add", blocker: String(open(i + 20)), blocker_id: String(open(i + 20)) }]);

@@ -1,0 +1,107 @@
+/// The form for a new task, or for changing one. Its inputs keep their own values until the form is sent; only the tags,
+/// the assignee and the reasons need the island while someone types.
+namespace islands.panel
+
+fn draw_form(s: State, form: TaskForm, mut v: web.View<Msg>) {
+    let url = if form.id > 0 { "/board/tasks/${form.id}/panel/update/" } else { "/board/tasks/panel/create/" }
+    top(if form.id > 0 { "Editing #${form.id}" } else { "New task" }, mut v)
+    v.h2(class: "task-panel-title") { v => v.text(form.heading) }
+    v.div(class: "task-panel-body") { v =>
+        if form.id == 0 { v.div(class: "task-panel-meta") { v => v.span(class: "status-pill") { v => v.text(form.status) } } }
+        v.form(s.form_key(), url, { move sent => .Send(url.clone(), sent) }) { v =>
+            v.attr("id", "task-panel-form")
+            v.class("panel-form")
+            if form.id > 0 { hidden_input("was", form.was, mut v) } else { hidden_input("lane", form.lane, mut v) }
+            if form.problem.len() > 0 { v.p(class: "field-help field-help--danger", role: "alert") { v => v.text(form.problem) } }
+            labelled("Title", "task-panel-title", mut v) { v => input("text", "title", "task-panel-title", form.title, mut v) { v => v.attr("required", "") } }
+            labelled("Notes", "task-panel-notes", mut v) { v =>
+                v.el("markdown-editor") { v =>
+                    v.attr("min-height", "180px")
+                    v.el("textarea", id: "task-panel-notes") { v => v.attr("name", "notes"); v.value(form.notes) }
+                }
+            }
+            labelled("Tags", "task-panel-tags", mut v) { v => islands.tags.draw(s.tags, "task-panel-tags", mut v) }
+            labelled("Due date", "task-panel-due", mut v) { v => input("date", "due_date", "task-panel-due", form.due, mut v) { _ => } }
+            if form.id == 0 {
+                labelled("Project", "task-panel-project", mut v) { v =>
+                    v.el("select", id: "task-panel-project") { v => v.attr("name", "project"); options(form.projects, form.project, mut v) }
+                }
+            }
+            labelled("Assigned to", "task-panel-assignee", mut v) { v => islands.assignee.draw(s.assignee, "task-panel-assignee", mut v) }
+            if form.fields.len() > 0 {
+                v.div(class: "form-grid form-grid--two task-field-inputs") { v => for field in form.fields { field_input(s, field, mut v) } }
+            }
+            v.div(class: "form-grid form-grid--two") { v =>
+                labelled("Repeat every", "task-panel-repeat-days", mut v) { v =>
+                    input("number", "recurrence_days", "task-panel-repeat-days", form.repeat_days, mut v) { v => v.attr("min", "1"); v.attr("placeholder", "e.g. 7") }
+                }
+                labelled("Repeat from", "task-panel-repeat-from", mut v) { v =>
+                    v.el("select", id: "task-panel-repeat-from") { v =>
+                        v.attr("name", "recurrence_from")
+                        options([Choice { value: "completion", label: "Completion date" }, Choice { value: "due_date", label: "Due date" }], form.repeat_from, mut v)
+                    }
+                }
+            }
+        }
+    }
+    v.div(class: "task-panel-footer") { v =>
+        v.div(class: "panel-footer-actions") { v =>
+            v.button("cancel", "Cancel", if form.id > 0 { .Load("/board/tasks/${form.id}/panel/") } else { .Close }, class: "btn-ghost")
+        }
+        v.div(class: "panel-footer-secondary") { v =>
+            v.el("button", class: "btn-primary", disabled: s.saving) { v =>
+                v.attr("type", "submit")
+                v.attr("form", "task-panel-form")
+                v.text(if form.id > 0 { "Save changes" } else { "Create task" })
+            }
+        }
+    }
+}
+
+/// `more` gives it other attributes. Its key is its name, which `show` focuses the title by.
+fn input(kind: str, name: str, id: str, value: str, mut v: web.View<Msg>, more: (mut web.View<Msg>) -> ()) {
+    v.el("input", key: name, id: id) { v => v.attr("type", kind); v.attr("name", name); v.attr("value", value); more(mut v) }
+}
+
+/// One of the workspace's own fields.
+fn field_input(s: State, field: FieldInput, mut v: web.View<Msg>) {
+    let id = "task-panel-${field.input_name}"
+    v.div(class: "form-field") { v =>
+        if field.ask_reason || field.kind == "text" { v.class("form-field--wide") }
+        v.label(class: "field-label") { v => v.attr("for", id); v.text(field.field_name) }
+        if field.kind == "select" || field.kind == "person" {
+            v.el("select", id: id) { v =>
+                v.attr("name", field.input_name)
+                if field.ask_reason { v.on(web.CHANGE) { e => .Some(.Picked(field.id, e.value.len() > 0 && e.value != field.current)) } }
+                options([Choice { label: if field.kind == "person" { "Nobody" } else { "None" } }], field.current, mut v)
+                options(field.choices, field.current, mut v)
+            }
+        } else if field.kind == "checkbox" {
+            // What is sent when it isn't checked.
+            hidden_input(field.input_name, "", mut v)
+            v.label(class: "checkbox-row") { v =>
+                input("checkbox", field.input_name, id, "yes", mut v) { v => if field.current.len() > 0 { v.attr("checked", "") } }
+                v.text(" Yes")
+            }
+        } else {
+            input(if field.kind == "number" || field.kind == "date" { field.kind } else { "text" }, field.input_name, id, field.current, mut v) { v =>
+                if field.kind == "number" { v.attr("step", "any") }
+                if field.kind == "text" { v.attr("maxlength", "500") }
+            }
+        }
+        if field.ask_reason { reason(s, field, mut v) }
+    }
+}
+
+fn reason(s: State, field: FieldInput, mut v: web.View<Msg>) {
+    if field.reason.len() > 0 { v.p(class: "field-help") { v => v.text("Now: ${field.reason}") } }
+    let key = "reason-${field.id}"
+    v.el("textarea", key: key) { v =>
+        v.attr("aria-label", "Why ${std.text.lower(field.field_name)} them")
+        v.attr("name", field.reason_name)
+        v.attr("rows", "2")
+        v.attr("placeholder", if field.reason.len() > 0 { "What's needed now? Or, if you clear it, the answer." } else { "What do you need from them? Needed when you pick someone." })
+        if s.needs_reason.contains(field.id) { v.attr("required", "") }
+        v.value(field.reason_value)
+    }
+}
