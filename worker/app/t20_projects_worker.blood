@@ -49,8 +49,8 @@ fn t20_find_route(path: str, method: str) -> Option<T20Route> {
 }
 
 /// Storage trouble or a closed object: 503 and when to come back, never a sign-in page.
-fn t20_busy(ctx: T19Ctx) -> artery.Response needs { artery.Vars } {
-    let res = artery.Response.text(503, "Service temporarily unavailable\n")
+fn t20_busy(ctx: T19Ctx) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response.text(503, "Service temporarily unavailable\n")
     res.headers.set("content-type", "text/plain; charset=utf-8")
     res.headers.set("content-length", "32")
     res.headers.set("retry-after", "30")
@@ -61,7 +61,7 @@ fn t20_busy(ctx: T19Ctx) -> artery.Response needs { artery.Vars } {
 
 /// check_projects.py's faults: "before:N" fails the first N calls, "after:N" loses N answers.
 /// Only with the test loader token on a test server.
-fn t20_fault(req: artery.Request) -> (str, i64) needs { artery.Vars, artery.RequestData } {
+fn t20_fault(req: cf.Request) -> (str, i64) needs { cf.Vars } {
     let raw = req.header("x-test-fault") ?? ""
     if raw.len() == 0 || !t00_loader_testing() { return ("", 0) }
     let want = t00_loader_token()
@@ -73,21 +73,21 @@ fn t20_fault(req: artery.Request) -> (str, i64) needs { artery.Vars, artery.Requ
 
 /// One call of the object. The same request id goes along every time, so a change whose
 /// answer got lost is not made twice. None: nothing came back.
-fn t20_call(ctx: T19Ctx, route: T20Route, action: str, params: str, extra: str) -> Option<std.json.Value> needs { Data, artery.Vars, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+fn t20_call(ctx: T19Ctx, route: T20Route, action: str, params: str, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let args = t00_jobj([
         ("action", t00_jstr(action)), ("method", t00_jstr(ctx.method.clone())), ("allow", t00_jstr(route.allow.clone())),
         ("pk", t00_jnum(route.pk)), ("pk2", t00_jnum(route.pk2)), ("params", params.clone()), ("extra", extra.clone()),
         ("token", t00_jstr(ctx.session_token.clone())), ("query", t00_jstr(ctx.query.clone())), ("workspace_header", t00_jstr(ctx.workspace_header.clone())),
-        ("now", t00_jstr(t04_now_iso(ctx.req.clone()))), ("admin_emails", t00_jstr(artery.Vars.get("ADMIN_EMAILS") ?? "")),
+        ("now", t00_jstr(t04_now_iso(ctx.req.clone()))), ("admin_emails", t00_jstr(cf.Vars.get("ADMIN_EMAILS") ?? "")),
         ("attachments_enabled", t00_jbool(t14_enabled())), ("request_id", t00_jstr(t00_new_request_id()?)),
     ])
     let (fault, times) = t20_fault(ctx.req.clone())
     for i in 0..3 {
         let attempt: i64 = i.to_i64()
         if fault == "before" && attempt < times { continue }
-        let got = try { Data.t20_act(Data.named("vTodo"), args.clone())? } catch { artery.BindingError { binding, reason } => {
+        let got = try { Data.call("t20_act", args.clone())? } catch { cf.BindingError { binding, reason } => {
             // Closed for a move: t03_dispatch gives the one closed answer.
-            if reason.contains("vtodo-closed") { fail artery.BindingError { binding: binding, reason: reason } }
+            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
             ""
         } }
         if fault == "after" && attempt < times { continue }
@@ -99,24 +99,24 @@ fn t20_call(ctx: T19Ctx, route: T20Route, action: str, params: str, extra: str) 
 }
 
 /// Django renews the session cookie whenever the session was saved.
-fn t20_cookies(ctx: T19Ctx, v: std.json.Value, mut res: artery.Response) {
+fn t20_cookies(ctx: T19Ctx, v: std.json.Value, mut res: cf.Response) {
     if t00_value_bool(t00_at(v, "session_changed")) ?? false { res.headers.add("set-cookie", t19_session_cookie_header(ctx.origin.clone(), ctx.session_token.clone(), ctx.now_ms)) }
 }
 
-fn t20_json(ctx: T19Ctx, status: u16, v: std.json.Value) -> artery.Response needs { artery.Vars } {
+fn t20_json(ctx: T19Ctx, status: u16, v: std.json.Value) -> cf.Response needs { cf.Vars } {
     t19_text_response(status, t19_py_json(v), "application/json", ctx.origin.clone(), true, true, "")
 }
 
-fn t20_json_error(ctx: T19Ctx, status: i64, message: str) -> artery.Response needs { artery.Vars } {
+fn t20_json_error(ctx: T19Ctx, status: i64, message: str) -> cf.Response needs { cf.Vars } {
     t20_json(ctx, status.to_u16(), t00_parse(t00_jobj([("error", t00_jstr(message))])) ?? std.json.Value.Null)
 }
 
-fn t20_answer(ctx: T19Ctx, route: T20Route, v: std.json.Value) -> artery.Response needs { artery.Vars, artery.Intl } fails { artery.BindingError } {
+fn t20_answer(ctx: T19Ctx, route: T20Route, v: std.json.Value) -> cf.Response needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
     if !t20_is_ok(v.clone()) { return t19_login_redirect(ctx.clone()) }
     let a = t00_at(v.clone(), "answer")
     let kind = t00_str_arg(a.clone(), "kind", "")
     let status = t00_i64_arg(a.clone(), "status", 200)
-    let res: artery.Response = if kind == "redirect" { t19_redirect(t20_iri(t00_str_arg(a, "location", "/home/")), ctx.origin.clone()) }
+    let res: cf.Response = if kind == "redirect" { t19_redirect(t20_iri(t00_str_arg(a, "location", "/home/")), ctx.origin.clone()) }
     else if kind == "go" {
         // HX-Redirect goes out as it is; only Location is encoded.
         let to = t00_str_arg(a, "location", "/home/")
@@ -149,14 +149,14 @@ fn t20_answer(ctx: T19Ctx, route: T20Route, v: std.json.Value) -> artery.Respons
 }
 
 /// Every address of this package, or None for all others.
-pub fn t20_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Intl, artery.Fetch } fails { artery.BindingError } {
+pub fn t20_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
     let verb = std.text.ascii_lower_str(req.method.clone())
     let real: str = if verb == "head" { "HEAD" } else if verb == "options" { "OPTIONS" } else { method.clone() }
     if !path.ends_with("/") {
         // Django's APPEND_SLASH: whatever the method, before CSRF and signing in.
         if t20_find_route("${path}/", real) is .None { return .None }
-        let query = artery.Request.query_string(req.clone())
-        let res = artery.Response { status: 301, headers: artery.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
+        let query = cf.Request.query_string(req.clone())
+        let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
         res.headers.set("location", if query.len() > 0 { "${path}/?${query}" } else { "${path}/" })
         res.headers.set("content-type", "text/html; charset=utf-8")
         res.headers.set("content-length", "0")
@@ -169,13 +169,13 @@ pub fn t20_route(req: artery.Request, origin: str, path: str, method: str) -> Op
         let (ok, no_cookie, no_referer) = t19_csrf_check(req.clone(), origin.clone())?
         if !ok { return .Some(t19_csrf_forbidden(origin.clone(), no_cookie, no_referer)) }
     }
-    let query = artery.Request.query_string(req.clone())
+    let query = cf.Request.query_string(req.clone())
     let (csrf, csrf_new) = t19_csrf_state(req.clone(), origin.clone())?
     let ctx = T19Ctx {
         req: req.clone(), path: path.clone(), query: query.clone(), full_path: if query.len() > 0 { "${path}?${query}" } else { path.clone() },
         method: real.clone(), origin: origin.clone(), main_origin: t03_new_main(), old_origin: t03_old_main(), at_old: origin != t03_new_main(),
         secure: origin.starts_with("https://"), csrf: csrf, csrf_new: csrf_new, now_ms: t04_now_i64(req.clone()) * 1000,
-        tz: artery.Vars.get("TIME_ZONE") ?? "UTC", vjournal_url: artery.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
+        tz: cf.Vars.get("TIME_ZONE") ?? "UTC", vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
         referer: req.header("referer") ?? "", session_token: req.cookie(vsuite.session_cookie_name(origin.clone())) ?? "",
         hx_request: (req.header("hx-request") ?? "").len() > 0, hx_current_url: req.header("hx-current-url") ?? "", hx_target: req.header("hx-target") ?? "",
         workspace_header: req.header("x-workspace-id") ?? "",

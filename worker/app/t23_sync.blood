@@ -31,7 +31,7 @@ fn t23_offset_text(delta_seconds: i64) -> str {
     "${sign}${t23_pad2(hh)}:${t23_pad2(mm)}"
 }
 
-fn t23_zone_or_utc(zone: str) -> str needs { artery.Intl } {
+fn t23_zone_or_utc(zone: str) -> str needs { cf.Intl } {
     let z = vsuite.trim(zone.clone())
     if z.len() == 0 || !t02_zone_valid(z.clone()) { return "UTC".clone() }
     z
@@ -39,7 +39,7 @@ fn t23_zone_or_utc(zone: str) -> str needs { artery.Intl } {
 
 /// Builds the Google Calendar event payload and the local snapshot. Timed events
 /// use the owner's IANA wall time with its offset and explicit timeZone.
-fn t23_gcal_payload_snapshot(task: std.json.Value, raw_zone: str) -> (str, str) needs { artery.Intl } fails { artery.BindingError } {
+fn t23_gcal_payload_snapshot(task: std.json.Value, raw_zone: str) -> (str, str) needs { cf.Intl } fails { cf.BindingError } {
     let tz = t23_zone_or_utc(raw_zone)
     let title = t23_json_str_or_empty(task.clone(), "title")
     let notes = t23_json_str_or_empty(task.clone(), "notes")
@@ -128,14 +128,13 @@ fn t23_meta_core(v: std.json.Value) -> str {
     ])
 }
 
-fn t23_sync_fail(cid: i64, err: str, auth_fail: bool, now: str) -> T23SyncCounts needs { Data } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
+fn t23_sync_fail(cid: i64, err: str, auth_fail: bool, now: str) -> T23SyncCounts needs { Data } fails { cf.BindingError } {
     let args = t00_jobj([("id", t00_jnum(cid)), ("error", t00_jstr(t23_cut(err.clone(), 500))), ("now", t00_jstr(now))])
     if auth_fail {
-        let _ = Data.t23_gcal_conn_revoked(obj, args)?
+        let _ = Data.call("t23_gcal_conn_revoked", args)?
         return T23SyncCounts { ok: false, revoked: true, err: err.clone(), created: 0, updated: 0, deleted: 0 }
     }
-    let _ = Data.t23_gcal_conn_failed(obj, args)?
+    let _ = Data.call("t23_gcal_conn_failed", args)?
     T23SyncCounts { ok: false, revoked: false, err: err.clone(), created: 0, updated: 0, deleted: 0 }
 }
 
@@ -144,8 +143,7 @@ fn t23_find_task(tasks: Vec<std.json.Value>, id: i64) -> Option<std.json.Value> 
     .None
 }
 
-fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Data, artery.Fetch, artery.Vars, artery.Intl } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
+fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Data, cf.Fetch, cf.Vars, cf.Intl } fails { cf.BindingError } {
     let cid = t00_i64_arg(conn.clone(), "id", 0)
     let user_id = t00_i64_arg(conn.clone(), "user_id", 0)
     let cal_id = t00_str_arg(conn.clone(), "calendar_id", "")
@@ -157,7 +155,7 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
         return t23_sync_fail(cid, "Couldn't decrypt the refresh token".clone(), false, now_iso.clone())?
     }
     let snap_args = t00_jobj([("user_id", t00_jnum(user_id))])
-    let snap_raw = Data.t23_gcal_sync_snapshot(obj, snap_args)?
+    let snap_raw = Data.call("t23_gcal_sync_snapshot", snap_args)?
     let .Some(snap_v) = t00_parse(snap_raw) else {
         return t23_sync_fail(cid, "Couldn't read the sync snapshot".clone(), false, now_iso.clone())?
     }
@@ -165,7 +163,7 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
     let links = t00_list_items(t00_at(snap_v.clone(), "links"))
     let seen: Vec<i64> = []
     let counts = T23SyncCounts { ok: true, revoked: false, err: "", created: 0, updated: 0, deleted: 0 }
-    let cal_enc = artery.url_encode(cal_id.clone())
+    let cal_enc = cf.url_encode(cal_id.clone())
     for link in links {
         let lid = t00_i64_arg(link.clone(), "id", 0)
         let tid = t00_i64_arg(link.clone(), "task_id", 0)
@@ -173,11 +171,11 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
         let meta = t00_str_arg(link.clone(), "metadata", "{}")
         let found = t23_find_task(tasks.clone(), tid)
         if found is .None {
-            let path = "/calendars/${cal_enc}/events/${artery.url_encode(ext)}"
+            let path = "/calendars/${cal_enc}/events/${cf.url_encode(ext)}"
             let r = t23_google_cal(mut_refresh.clone(), "DELETE", path, .None)?
             if !r.ok { return t23_sync_fail(cid, r.err, r.auth_fail, now_iso.clone())? }
             let da = t00_jobj([("id", t00_jnum(lid))])
-            let _ = Data.t23_gcal_link_delete(obj, da)?
+            let _ = Data.call("t23_gcal_link_delete", da)?
             counts.deleted += 1
             continue
         }
@@ -195,13 +193,13 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
             let all_day = t23_json_str_or_empty(task_v, "due_time").len() == 0
             let skip_put = core_same && (all_day || t23_zone_or_utc(raw_tz.clone()) == "UTC")
             if !skip_put {
-                let path = "/calendars/${cal_enc}/events/${artery.url_encode(ext)}"
+                let path = "/calendars/${cal_enc}/events/${cf.url_encode(ext)}"
                 let r = t23_google_cal(mut_refresh.clone(), "PUT", path, .Some(payload))?
                 if !r.ok { return t23_sync_fail(cid, r.err, r.auth_fail, now_iso.clone())? }
                 counts.updated += 1
             }
             let ua = t00_jobj([("id", t00_jnum(lid)), ("metadata", t00_jstr(new_snap)), ("now", t00_jstr(now_iso.clone()))])
-            let _ = Data.t23_gcal_link_update(obj, ua)?
+            let _ = Data.call("t23_gcal_link_update", ua)?
         }
     }
     for task in tasks {
@@ -219,17 +217,16 @@ fn t23_sync_one(conn: std.json.Value, now_iso: str) -> T23SyncCounts needs { Dat
             return t23_sync_fail(cid, "Google created an event without an id".clone(), false, now_iso.clone())?
         }
         let ca = t00_jobj([("task_id", t00_jnum(tid)), ("external_id", t00_jstr(ext_id)), ("metadata", t00_jstr(new_snap)), ("now", t00_jstr(now_iso.clone()))])
-        let _ = Data.t23_gcal_link_create(obj, ca)?
+        let _ = Data.call("t23_gcal_link_create", ca)?
         counts.created += 1
     }
     let sa = t00_jobj([("id", t00_jnum(cid)), ("now", t00_jstr(now_iso))])
-    let _ = Data.t23_gcal_conn_synced(obj, sa)?
+    let _ = Data.call("t23_gcal_conn_synced", sa)?
     counts
 }
 
-pub fn t23_google_job_run(now_iso: str) -> str needs { Data, artery.Fetch, artery.Vars, artery.Intl } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
-    let raw = Data.t23_gcal_connections_syncable(obj, "{}")?
+pub fn t23_google_job_run(now_iso: str) -> str needs { Data, cf.Fetch, cf.Vars, cf.Intl } fails { cf.BindingError } {
+    let raw = Data.call("t23_gcal_connections_syncable", "{}")?
     let .Some(v) = t00_parse(raw) else { return t00_jobj([("ok", "true"), ("connections", t00_jnum(0)), ("synced", t00_jnum(0)), ("failed", t00_jnum(0)), ("revoked", t00_jnum(0)), ("errors", "[]")]) }
     let conns = t00_list_items(t00_at(v, "connections"))
     let mut_synced: i64 = 0
@@ -284,21 +281,20 @@ fn t23_job_in_list(list: str, job: str) -> bool {
     false
 }
 
-fn t23_sched_json(status: u16, body: str) -> artery.Response {
-    let res = artery.Response.text(status, body)
+fn t23_sched_json(status: u16, body: str) -> cf.Response {
+    let res = cf.Response.text(status, body)
     res.headers.set("content-type", "application/json; charset=utf-8")
     res.headers.set("cache-control", "private, no-store")
     res
 }
 
-pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.Response needs { Data, artery.Fetch, artery.Vars, artery.Crypto, artery.Intl } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
+pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> cf.Response needs { Data, cf.Fetch, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
     let mut_now = if now_ms_raw > 0 { now_ms_raw } else { 1 }
     let only = t00_str_arg(body.clone(), "only", "")
     let action = t00_str_arg(body.clone(), "action", "")
     let fail_names = t23_fail_names(body.clone())
     let pargs = t00_jobj([("now_ms", t00_jnum(mut_now)), ("only", t00_jstr(only.clone())), ("action", t00_jstr(action.clone()))])
-    let plan_raw = Data.t23_jobs_plan(obj, pargs)?
+    let plan_raw = Data.call("t23_jobs_plan", pargs)?
     let .Some(pv) = t00_parse(plan_raw) else { return t23_sched_json(500, t00_jobj([("error", t00_jstr("job plan failed"))])) }
     let planned = t00_str_list(pv, "jobs")
     let results: Vec<str> = []
@@ -307,7 +303,7 @@ pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.R
     let mut_now_iso = ""
     for job in planned {
         let cargs = t00_jobj([("job", t00_jstr(job.clone())), ("now_ms", t00_jnum(mut_now))])
-        let claim_raw = Data.t23_job_claim(obj, cargs)?
+        let claim_raw = Data.call("t23_job_claim", cargs)?
         let .Some(cv) = t00_parse(claim_raw) else { continue }
         if !(t00_value_bool(t00_at(cv, "claimed")) ?? false) {
             results.push(t00_jobj([("job", t00_jstr(job.clone())), ("ok", "true"), ("skipped", "true"), ("busy", "true")]))
@@ -324,13 +320,13 @@ pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.R
             let stats = t14_process_outbox_stats(25)?
             mut_detail = stats
         } else if job == T23_JOB_GOOGLE {
-            if mut_now_iso.len() == 0 { let clk = Data.t23_clock(obj, t00_jobj([("now_ms", t00_jnum(mut_now))]))?; let cv = t00_parse(clk) ?? std.json.Value.Null; mut_now_iso = t00_str_arg(cv, "iso", "") }
+            if mut_now_iso.len() == 0 { let clk = Data.call("t23_clock", t00_jobj([("now_ms", t00_jnum(mut_now))]))?; let cv = t00_parse(clk) ?? std.json.Value.Null; mut_now_iso = t00_str_arg(cv, "iso", "") }
             mut_detail = t23_google_job_run(mut_now_iso.clone())?
         } else if job == T23_JOB_PURGE {
-            let pur = Data.t23_job_purge(obj, t00_jobj([("now_ms", t00_jnum(mut_now))]))?
+            let pur = Data.call("t23_job_purge", t00_jobj([("now_ms", t00_jnum(mut_now))]))?
             mut_detail = pur
         } else if job == T23_JOB_EXPORT {
-            let ex = Data.t23_export_run(obj, t00_jobj([("now_ms", t00_jnum(mut_now))]))?
+            let ex = Data.call("t23_export_run", t00_jobj([("now_ms", t00_jnum(mut_now))]))?
             mut_detail = ex.clone()
             let ev = t00_parse(ex) ?? std.json.Value.Null
             if !(t00_value_bool(t00_at(ev, "ok")) ?? false) {
@@ -345,7 +341,7 @@ pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.R
             ("job", t00_jstr(job.clone())), ("now_ms", t00_jnum(mut_now)),
             ("ok", t00_jbool(mut_ok)), ("error", t00_jstr(mut_err.clone())), ("detail", t00_jstr(mut_detail.clone())),
         ])
-        let _ = Data.t23_job_finish(obj, fargs)?
+        let _ = Data.call("t23_job_finish", fargs)?
         if !mut_ok { failed.push(job.clone()) }
         let status: i64 = if mut_ok { 200 } else { 503 }
         results.push(t00_jobj([
@@ -353,11 +349,11 @@ pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.R
             ("error", t00_jstr(mut_err)), ("detail", mut_detail.clone()),
         ]))
     }
-    let arm_raw = Data.t23_jobs_arm(obj, t00_jobj([("now_ms", t00_jnum(mut_now))]))?
+    let arm_raw = Data.call("t23_jobs_arm", t00_jobj([("now_ms", t00_jnum(mut_now))]))?
     let next_alarm = if t00_parse(arm_raw) is .Some(av) { t00_i64_arg(av, "next_alarm_ms", 0) } else { 0 }
     let all_ok = failed.len() == 0
     let mut_heartbeat = false
-    let hb_url = artery.Vars.get("HEARTBEAT_URL") ?? ""
+    let hb_url = cf.Vars.get("HEARTBEAT_URL") ?? ""
     if all_ok && mut_executed > 0 && hb_url.len() > 0 {
         let hb_body = t00_jobj([("ok", "true"), ("executed", t00_jnum(mut_executed)), ("next_alarm_ms", if next_alarm > 0 { t00_jnum(next_alarm) } else { t00_jnull() })])
         let hres = t23_http("POST", hb_url, [("content-type", "application/json")], .Some(hb_body))
@@ -374,24 +370,24 @@ pub fn t23_scheduled_response(body: std.json.Value, now_ms_raw: i64) -> artery.R
     t23_sched_json(status, body_out)
 }
 
-pub fn t23_scheduled_route(req: artery.Request, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+pub fn t23_scheduled_route(req: cf.Request, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let is_test = path == "/api/_test/scheduled"
     let is_cron = path == "/api/_cron"
     let is_internal = path == "/__vtodo/scheduled"
     if !is_test && !is_cron && !is_internal { return .None }
-    if is_test && (artery.Vars.get("TEST_MODE") ?? "") != "1" { return .Some(artery.Response.not_found()) }
+    if is_test && (cf.Vars.get("TEST_MODE") ?? "") != "1" { return .Some(cf.Response.not_found()) }
     if is_cron {
-        let expected = artery.Vars.get("CRON_KEY") ?? ""
+        let expected = cf.Vars.get("CRON_KEY") ?? ""
         let given = req.header("x-cron-key") ?? ""
         if expected.len() == 0 || !t23_eq_constant(given, expected)? {
             return .Some(t23_sched_json(404, t00_jobj([("error", t00_jstr("not found"))])))
         }
     }
     if is_internal && (req.header("x-vtodo-internal-cron") ?? "") != "1" {
-        return .Some(artery.Response.not_found())
+        return .Some(cf.Response.not_found())
     }
     if method != "POST" {
-        let res = artery.Response.text(405, "Method Not Allowed\n")
+        let res = cf.Response.text(405, "Method Not Allowed\n")
         res.headers.set("content-type", "text/plain; charset=utf-8")
         res.headers.set("allow", "POST")
         return .Some(res)
@@ -410,11 +406,11 @@ pub fn t23_scheduled_route(req: artery.Request, path: str, method: str) -> Optio
     .Some(t23_scheduled_response(body_val, mut_now)?)
 }
 
-pub fn t23_live_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto } fails { artery.BindingError } {
+pub fn t23_live_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let is_live = path == "/api/v1/events/" || path == "/api/v1/events" || path == "/events/" || path == "/events"
     if !is_live { return .None }
     if method != "GET" && method != "HEAD" {
-        let res = artery.Response.text(405, t00_jobj([("detail", t00_jstr("Method \"${method}\" not allowed."))]))
+        let res = cf.Response.text(405, t00_jobj([("detail", t00_jstr("Method \"${method}\" not allowed."))]))
         res.headers.set("content-type", "application/json; charset=utf-8")
         res.headers.set("allow", "GET, HEAD")
         return .Some(res)
@@ -424,17 +420,17 @@ pub fn t23_live_route(req: artery.Request, origin: str, path: str, method: str) 
     let ok = t00_value_bool(t00_at(auth_v.clone(), "ok")) ?? false
     if !ok {
         if path.starts_with("/api/") {
-            let res = artery.Response.text(401, t00_jobj([("detail", t00_jstr("Authentication credentials were not provided."))]))
+            let res = cf.Response.text(401, t00_jobj([("detail", t00_jstr("Authentication credentials were not provided."))]))
             res.headers.set("content-type", "application/json; charset=utf-8")
             res.headers.set("www-authenticate", "Bearer")
             return .Some(res)
         }
-        let full = if artery.Request.query_string(req.clone()).len() > 0 { "${path}?${artery.Request.query_string(req.clone())}" } else { path.clone() }
+        let full = if cf.Request.query_string(req.clone()).len() > 0 { "${path}?${cf.Request.query_string(req.clone())}" } else { path.clone() }
         return .Some(t19_redirect("/login/?next=${t19_urlencode(full)}", origin))
     }
     let uid = t00_i64_arg(auth_v.clone(), "account_id", t00_i64_arg(auth_v.clone(), "id", 0))
     let marker = t00_jobj([("uid", t00_jnum(uid)), ("user_id", t00_jnum(t00_i64_arg(auth_v, "user_id", uid)))])
-    let res = artery.Response.text(200, marker)
+    let res = cf.Response.text(200, marker)
     res.headers.set("content-type", "application/json; charset=utf-8")
     res.headers.set("x-vtodo-live", "events")
     .Some(res)

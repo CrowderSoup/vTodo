@@ -1,5 +1,5 @@
 // Test-only/helper routes answer 404 unless TEST_MODE=1; loader routes need their token.
-// Route list is scanned from app/*.blood annotations so a new test route is covered.
+// Route list is scanned from app/*.blood, so a new test route is covered.
 import fs from "node:fs";
 import path from "node:path";
 import { start } from "./local.mjs";
@@ -12,10 +12,9 @@ const testRoutes = new Map();
 const loaderRoutes = new Map();
 for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");
-  for (const m of src.matchAll(/@artery\.(get|post|put|patch|delete)\("(\/[^"]*)"\)/g)) {
-    const method = m[1].toUpperCase();
+  for (const m of src.matchAll(/"(GET|POST) (\/[^"]*)"/g)) {
+    const method = m[1];
     const p = m[2];
-    if (p.includes("*")) continue;
     if (p.startsWith("/_test/") || p.startsWith("/_load/test/")) testRoutes.set(p, method);
     else if (p.startsWith("/_load/")) loaderRoutes.set(p, method);
   }

@@ -370,7 +370,7 @@ async function runFix8() {
 	} finally { await ctx.mf.dispose(); }
 	// structural check: token comparison uses hashed constant-time equal, never direct string !=.
 	const src = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
-	ok(src.includes("artery.equal(a, b)") && !src.includes("got != want"), "fix8 constant-time token comparison in use");
+	ok(src.includes("cf.equal(a, b)") && !src.includes("got != want"), "fix8 constant-time token comparison in use");
 	console.log(`PASS Fix 8 loader/test routes 404 without secret and constant-time compare (${checks} checks so far)`);
 }
 

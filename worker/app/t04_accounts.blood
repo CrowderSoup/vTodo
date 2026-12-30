@@ -25,13 +25,13 @@ fn t04_profile_name(args: std.json.Value) -> str {
     vsuite.collapse_ws(name.clone())
 }
 
-fn t04_user_row(o: artery.Durable, id: i64) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+fn t04_user_row(o: cf.Durable, id: i64) -> Option<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id, username, display_name, avatar_url, is_active, kind, parent_id, timezone FROM users_user WHERE id = ?", [t00_value(id)])?
     if rows.len() == 0 { return .None }
     .Some(rows[0].clone())
 }
 
-priv fn t04_user_brief(row: artery.Row) -> str {
+priv fn t04_user_brief(row: cf.Row) -> str {
     t00_ok([
         ("id", t00_jnum(row.int("id"))),
         ("username", t00_jstr(row.text("username"))),
@@ -44,29 +44,29 @@ priv fn t04_user_brief(row: artery.Row) -> str {
     ])
 }
 
-fn t04_sync_profile(o: artery.Durable, user_id: i64, name: str, picture: str) needs { artery.Storage } fails { artery.BindingError } {
+fn t04_sync_profile(o: cf.Durable, user_id: i64, name: str, picture: str) needs { cf.Storage } fails { cf.BindingError } {
     if name.len() == 0 && picture.len() == 0 { return }
     let row = t04_user_row(o, user_id)?
     let .Some(u) = row else { return }
     if u.text("display_name").len() == 0 && name.len() > 0 {
-        let _ = o.exec("UPDATE users_user SET display_name = ? WHERE id = ?", [t00_textv(t04_trunc(name, 255)), t00_value(user_id)])?
+        o.exec("UPDATE users_user SET display_name = ? WHERE id = ?", [t00_textv(t04_trunc(name, 255)), t00_value(user_id)])?
     }
     if picture.len() > 0 && u.text("avatar_url") != picture {
-        let _ = o.exec("UPDATE users_user SET avatar_url = ? WHERE id = ?", [t00_textv(t04_trunc(picture, 2000)), t00_value(user_id)])?
+        o.exec("UPDATE users_user SET avatar_url = ? WHERE id = ?", [t00_textv(t04_trunc(picture, 2000)), t00_value(user_id)])?
     }
 }
 
-fn t04_mode(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t04_mode(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT signup_mode FROM siteadmin_sitesettings WHERE id = 1", [])?
     if rows.len() == 0 { "open" } else { rows[0].text("signup_mode") }
 }
 
-fn t04_invite_pending(o: artery.Durable, email: str, now: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t04_invite_pending(o: cf.Durable, email: str, now: str) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id FROM siteadmin_siteinvite WHERE lower(email) = lower(?) AND accepted_at IS NULL AND CAST(COALESCE(strftime('%s', expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) LIMIT 1", [t00_textv(email), t00_textv(now)])?
     rows.len() > 0
 }
 
-fn t04_signup_open(o: artery.Durable, email: str, now: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t04_signup_open(o: cf.Durable, email: str, now: str) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let mode = t04_mode(o)?
     if mode == "open" { return true }
     if mode == "private" { return false }
@@ -74,18 +74,18 @@ fn t04_signup_open(o: artery.Durable, email: str, now: str) -> bool needs { arte
     t04_invite_pending(o, email, now)?
 }
 
-fn t04_consume_slot(o: artery.Durable, email: str, now: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t04_consume_slot(o: cf.Durable, email: str, now: str) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let mode = t04_mode(o)?
     if mode == "open" { return true }
     if mode == "private" { return false }
     if email.len() == 0 { return false }
     let rows = o.sql("SELECT id FROM siteadmin_siteinvite WHERE lower(email) = lower(?) AND accepted_at IS NULL AND CAST(COALESCE(strftime('%s', expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) ORDER BY created_at DESC, id DESC LIMIT 1", [t00_textv(email), t00_textv(now)])?
     if rows.len() == 0 { return false }
-    let _ = o.exec("UPDATE siteadmin_siteinvite SET accepted_at = ? WHERE id = ?", [t00_textv(now), t00_value(rows[0].int("id"))])?
+    o.exec("UPDATE siteadmin_siteinvite SET accepted_at = ? WHERE id = ?", [t00_textv(now), t00_value(rows[0].int("id"))])?
     true
 }
 
-fn t04_email_owners(o: artery.Durable, email: str) -> Vec<vsuite.AccountFact> needs { artery.Storage } fails { artery.BindingError } {
+fn t04_email_owners(o: cf.Durable, email: str) -> Vec<vsuite.AccountFact> needs { cf.Storage } fails { cf.BindingError } {
     let out: Vec<vsuite.AccountFact> = []
     if email.len() == 0 { return out }
     let ids: Vec<i64> = []
@@ -107,7 +107,7 @@ fn t04_email_owners(o: artery.Durable, email: str) -> Vec<vsuite.AccountFact> ne
     out
 }
 
-fn t04_facts(o: artery.Durable, issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool) -> vsuite.LinkFacts needs { artery.Storage } fails { artery.BindingError } {
+fn t04_facts(o: cf.Durable, issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool) -> vsuite.LinkFacts needs { cf.Storage } fails { cf.BindingError } {
     let matched: Option<vsuite.AccountFact> = .None
     let mrows = o.sql("SELECT l.user_id AS uid, u.is_active AS active FROM auth_account_links l JOIN users_user u ON u.id = l.user_id WHERE l.issuer = ? AND l.sub = ?", [t00_textv(issuer.clone()), t00_textv(sub.clone())])?
     if mrows.len() > 0 {
@@ -133,14 +133,14 @@ fn t04_facts(o: artery.Durable, issuer: str, sub: str, verified_email: str, unve
     }
 }
 
-fn t04_claim_link(o: artery.Durable, issuer: str, sub: str, account: i64, now: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t04_claim_link(o: cf.Durable, issuer: str, sub: str, account: i64, now: str) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let taken = o.sql("SELECT id FROM auth_account_links WHERE issuer = ? AND (sub = ? OR user_id = ?) LIMIT 1", [t00_textv(issuer.clone()), t00_textv(sub.clone()), t00_value(account)])?
     if taken.len() > 0 { return false }
-    let _ = o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer), t00_textv(sub), t00_value(account), t00_textv(now)])?
+    o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer), t00_textv(sub), t00_value(account), t00_textv(now)])?
     true
 }
 
-fn t04_create_user_bootstrap(o: artery.Durable, name: str, picture: str, now: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+fn t04_create_user_bootstrap(o: cf.Durable, name: str, picture: str, now: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
     let username = ""
     for _ in 0..8 {
         let rows = o.sql("SELECT lower(hex(randomblob(8))) AS u", [])?
@@ -150,21 +150,21 @@ fn t04_create_user_bootstrap(o: artery.Durable, name: str, picture: str, now: st
     }
     if username.len() == 0 { return 0 }
     let disp = if name.len() > 0 { t04_trunc(name, 255) } else { username.clone() }
-    let _ = o.exec("INSERT INTO users_user (password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
-        t00_textv("!"), artery.Value.Null, t00_textv("0"), t00_textv(username.clone()), t00_textv(disp),
+    o.exec("INSERT INTO users_user (password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv("!"), cf.Value.Null, t00_textv("0"), t00_textv(username.clone()), t00_textv(disp),
         t00_textv(t04_trunc(picture, 2000)), t00_textv("1"), t00_textv("0"), t00_textv(now.clone()), t00_textv("UTC"),
-        t00_textv("human"), artery.Value.Null,
+        t00_textv("human"), cf.Value.Null,
     ])?
     let uid = t00_last_id(o)?
-    let _ = o.exec("INSERT INTO workspaces_workspace (name, kind, created_at, owner_id) VALUES (?,?,?,?)", [t00_textv("Personal"), t00_textv("personal"), t00_textv(now.clone()), t00_value(uid)])?
+    o.exec("INSERT INTO workspaces_workspace (name, kind, created_at, owner_id) VALUES (?,?,?,?)", [t00_textv("Personal"), t00_textv("personal"), t00_textv(now.clone()), t00_value(uid)])?
     let ws = t00_last_id(o)?
-    let _ = o.exec("INSERT INTO workspaces_membership (role, joined_at, user_id, workspace_id) VALUES (?,?,?,?)", [t00_textv("owner"), t00_textv(now.clone()), t00_value(uid), t00_value(ws)])?
+    o.exec("INSERT INTO workspaces_membership (role, joined_at, user_id, workspace_id) VALUES (?,?,?,?)", [t00_textv("owner"), t00_textv(now.clone()), t00_value(uid), t00_value(ws)])?
     let _ = t08_provision_children(o, ws, uid, "My Board", now)?
     uid
 }
 
 /// The one atomic sign-in core, composing common's pure decision. Returns account/created/reason.
-fn t04_sign_in_core(o: artery.Durable, issuer: str, sub: str, args: std.json.Value, now: str) -> (i64, bool, str, str, str) needs { artery.Storage } fails { artery.BindingError } {
+fn t04_sign_in_core(o: cf.Durable, issuer: str, sub: str, args: std.json.Value, now: str) -> (i64, bool, str, str, str) needs { cf.Storage } fails { cf.BindingError } {
     let raw_email = t00_str_arg(args.clone(), "email", "")
     let email = t04_email(raw_email.clone())
     let verified = (t00_value_bool(t00_at(args.clone(), "email_verified")) ?? false) && email.len() > 0
@@ -187,7 +187,7 @@ fn t04_sign_in_core(o: artery.Durable, issuer: str, sub: str, args: std.json.Val
             .Link { account: a } => {
                 if t04_claim_link(o, issuer.clone(), sub.clone(), a, now.clone())? {
                     account = a
-                    let _ = o.exec("UPDATE emailauth_emailidentity SET verified = 1 WHERE lower(email) = lower(?) AND user_id = ?", [t00_textv(verified_email.clone()), t00_value(a)])?
+                    o.exec("UPDATE emailauth_emailidentity SET verified = 1 WHERE lower(email) = lower(?) AND user_id = ?", [t00_textv(verified_email.clone()), t00_value(a)])?
                     break
                 }
             },
@@ -196,9 +196,9 @@ fn t04_sign_in_core(o: artery.Durable, issuer: str, sub: str, args: std.json.Val
                 let uid = t04_create_user_bootstrap(o, name.clone(), picture.clone(), now.clone())?
                 if uid > 0 {
                     if verified_email.len() > 0 {
-                        let _ = o.exec("INSERT INTO emailauth_emailidentity (email, verified, created_at, user_id) VALUES (?,?,?,?)", [t00_textv(verified_email.clone()), t00_textv("1"), t00_textv(now.clone()), t00_value(uid)])?
+                        o.exec("INSERT INTO emailauth_emailidentity (email, verified, created_at, user_id) VALUES (?,?,?,?)", [t00_textv(verified_email.clone()), t00_textv("1"), t00_textv(now.clone()), t00_value(uid)])?
                     }
-                    let _ = o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer.clone()), t00_textv(sub.clone()), t00_value(uid), t00_textv(now.clone())])?
+                    o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer.clone()), t00_textv(sub.clone()), t00_value(uid), t00_textv(now.clone())])?
                     account = uid
                     created = true
                     break
@@ -215,15 +215,15 @@ fn t04_sign_in_core(o: artery.Durable, issuer: str, sub: str, args: std.json.Val
     (account, created, reason, name.clone(), picture.clone())
 }
 
-fn t04_issue_device_token(o: artery.Durable, user_id: i64, name: str, now: str) -> (i64, str) needs { artery.Storage } fails { artery.BindingError } {
+fn t04_issue_device_token(o: cf.Durable, user_id: i64, name: str, now: str) -> (i64, str) needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT lower(hex(randomblob(32))) AS r", [])?
     let raw = "vtd_${if rows.len() > 0 { rows[0].text("r") } else { "" }}"
     let hash = t04_sha(raw.clone())
-    let _ = o.exec("INSERT INTO api_devicetoken (name, key_hash, created_at, last_used_at, user_id) VALUES (?,?,?,?,?)", [t00_textv(t04_trunc(name.trim(), 100)), t00_textv(hash), t00_textv(now), artery.Value.Null, t00_value(user_id)])?
+    o.exec("INSERT INTO api_devicetoken (name, key_hash, created_at, last_used_at, user_id) VALUES (?,?,?,?,?)", [t00_textv(t04_trunc(name.trim(), 100)), t00_textv(hash), t00_textv(now), cf.Value.Null, t00_value(user_id)])?
     (t00_last_id(o)?, raw)
 }
 
-pub fn t04_sign_in_session(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_sign_in_session(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let issuer = t00_str_arg(args.clone(), "issuer", "")
     let sub = t00_str_arg(args.clone(), "sub", "")
@@ -236,12 +236,12 @@ pub fn t04_sign_in_session(o: artery.Durable, args_json: str) -> str needs { art
     let key = t04_sha(token.clone())
     let exp = t00_str_arg(args.clone(), "expires_at", "")
     let data = t00_jobj([("user_id", t00_jnum(account))])
-    let _ = o.exec("DELETE FROM django_session WHERE expire_date <= ?", [t00_textv(now.clone())])?
-    let _ = o.exec("INSERT OR REPLACE INTO django_session (session_key, session_data, expire_date) VALUES (?,?,?)", [t00_textv(key), t00_textv(data), t00_textv(exp)])?
+    o.exec("DELETE FROM django_session WHERE expire_date <= ?", [t00_textv(now.clone())])?
+    o.exec("INSERT OR REPLACE INTO django_session (session_key, session_data, expire_date) VALUES (?,?,?)", [t00_textv(key), t00_textv(data), t00_textv(exp)])?
     t00_ok([("account", t00_jnum(account)), ("created", t00_jbool(created)), ("reason", t00_jstr(""))])
 }
 
-pub fn t04_session_user(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_session_user(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now = t00_str_arg(args.clone(), "now", "")
@@ -259,16 +259,16 @@ pub fn t04_session_user(o: artery.Durable, args_json: str) -> str needs { artery
     t04_user_brief(u)
 }
 
-pub fn t04_logout(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_logout(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args, "token", "")
     if token.len() > 0 {
-        let _ = o.exec("DELETE FROM django_session WHERE session_key = ?", [t00_textv(t04_sha(token))])?
+        o.exec("DELETE FROM django_session WHERE session_key = ?", [t00_textv(t04_sha(token))])?
     }
     t00_ok([("removed", "true")])
 }
 
-pub fn t04_apply_mapping(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_apply_mapping(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let now = t00_str_arg(args.clone(), "now", "")
     let links = t00_list_items(t00_at(args.clone(), "links"))
@@ -294,19 +294,19 @@ pub fn t04_apply_mapping(o: artery.Durable, args_json: str) -> str needs { arter
     for (issuer, sub, account) in pending {
         let ex = o.sql("SELECT id FROM auth_account_links WHERE issuer = ? AND sub = ? AND user_id = ?", [t00_textv(issuer.clone()), t00_textv(sub.clone()), t00_value(account)])?
         if ex.len() == 0 {
-            let _ = o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer), t00_textv(sub), t00_value(account), t00_textv(now.clone())])?
+            o.exec("INSERT INTO auth_account_links (issuer, sub, user_id, created_at) VALUES (?,?,?,?)", [t00_textv(issuer), t00_textv(sub), t00_value(account), t00_textv(now.clone())])?
             n += 1
         }
     }
     t00_ok([("applied", t00_jnum(n))])
 }
 
-priv fn t04_user_row_exists(o: artery.Durable, id: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+priv fn t04_user_row_exists(o: cf.Durable, id: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id FROM users_user WHERE id = ?", [t00_value(id)])?
     rows.len() > 0
 }
 
-pub fn t04_google_sign_in(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_google_sign_in(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let email = t04_email(t00_str_arg(args.clone(), "email", ""))
     let verified = t00_value_bool(t00_at(args.clone(), "email_verified")) ?? false
@@ -319,12 +319,12 @@ pub fn t04_google_sign_in(o: artery.Durable, args_json: str) -> str needs { arte
     let rows = o.sql("SELECT user_id, verified FROM emailauth_emailidentity WHERE lower(email) = lower(?)", [t00_textv(email.clone())])?
     if rows.len() > 0 {
         uid = rows[0].int("user_id")
-        if rows[0].int("verified") == 0 { let _ = o.exec("UPDATE emailauth_emailidentity SET verified = 1 WHERE lower(email) = lower(?)", [t00_textv(email.clone())])? }
+        if rows[0].int("verified") == 0 { o.exec("UPDATE emailauth_emailidentity SET verified = 1 WHERE lower(email) = lower(?)", [t00_textv(email.clone())])? }
     } else {
         if !t04_consume_slot(o, email.clone(), now.clone())? { return t00_err("signup_closed") }
         uid = t04_create_user_bootstrap(o, name.clone(), picture.clone(), now.clone())?
         if uid <= 0 { return t00_err("create_failed") }
-        let _ = o.exec("INSERT INTO emailauth_emailidentity (email, verified, created_at, user_id) VALUES (?,?,?,?)", [t00_textv(email.clone()), t00_textv("1"), t00_textv(now.clone()), t00_value(uid)])?
+        o.exec("INSERT INTO emailauth_emailidentity (email, verified, created_at, user_id) VALUES (?,?,?,?)", [t00_textv(email.clone()), t00_textv("1"), t00_textv(now.clone()), t00_value(uid)])?
     }
     let .Some(u) = t04_user_row(o, uid)? else { return t00_err("user_missing") }
     if u.int("is_active") == 0 { return t00_err("account_disabled") }
@@ -333,7 +333,7 @@ pub fn t04_google_sign_in(o: artery.Durable, args_json: str) -> str needs { arte
     t00_ok([("token", t00_jstr(raw)), ("user_id", t00_jnum(uid)), ("device_token_id", t00_jnum(did))])
 }
 
-pub fn t04_antigen_device(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_antigen_device(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let issuer = t00_str_arg(args.clone(), "issuer", "")
     let sub = t00_str_arg(args.clone(), "sub", "")
@@ -348,7 +348,7 @@ pub fn t04_antigen_device(o: artery.Durable, args_json: str) -> str needs { arte
     t00_ok([("token", t00_jstr(raw)), ("user_id", t00_jnum(account)), ("device_token_id", t00_jnum(did)), ("created", t00_jbool(created))])
 }
 
-pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_auth_api(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let raw = t00_str_arg(args.clone(), "token", "")
     let session = t00_str_arg(args.clone(), "session", "")
@@ -371,7 +371,7 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
             auth_type = "device"
             let lu = if rows[0].is_null("lu") { "" } else { rows[0].text("lu") }
             let need = lu.len() < 13 || now.len() < 13 || now[0..13] != lu[0..13]
-            if need { let _ = o.exec("UPDATE api_devicetoken SET last_used_at = ? WHERE id = ?", [t00_textv(now.clone()), t00_value(device_id)])? }
+            if need { o.exec("UPDATE api_devicetoken SET last_used_at = ? WHERE id = ?", [t00_textv(now.clone()), t00_value(device_id)])? }
         } else {
             let rows = o.sql("SELECT t.user_id AS uid, u.is_active AS active FROM authtoken_token t JOIN users_user u ON u.id = t.user_id WHERE t.key = ?", [t00_textv(raw.clone())])?
             if rows.len() > 0 {
@@ -473,16 +473,16 @@ pub fn t04_auth_api(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     ])
 }
 
-pub fn t04_sign_out(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_sign_out(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let did = t00_i64_arg(args, "device_token_id", 0)
     if did > 0 {
-        let _ = o.exec("DELETE FROM api_devicetoken WHERE id = ?", [t00_value(did)])?
+        o.exec("DELETE FROM api_devicetoken WHERE id = ?", [t00_value(did)])?
     }
     t00_ok([("removed", "true")])
 }
 
-pub fn t04_agents(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_agents(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let account = t00_i64_arg(args, "account_id", 0)
     if account <= 0 { return t00_err("no_account") }
@@ -504,7 +504,7 @@ fn t04_clean_agent_name(raw: str) -> str {
     if n.len() == 0 || std.text.char_count(n.clone()) > 255 { "" } else { n.clone() }
 }
 
-pub fn t04_agent_create(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_agent_create(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let parent = t00_i64_arg(args.clone(), "parent_id", 0)
     let name = t04_clean_agent_name(t00_str_arg(args.clone(), "name", ""))
@@ -519,8 +519,8 @@ pub fn t04_agent_create(o: artery.Durable, args_json: str) -> str needs { artery
         let seen = o.sql("SELECT id FROM users_user WHERE username = ? LIMIT 1", [t00_textv(cand.clone())])?
         if seen.len() == 0 { username = cand; break }
     }
-    let _ = o.exec("INSERT INTO users_user (password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
-        t00_textv("!"), artery.Value.Null, t00_textv("0"), t00_textv(username), t00_textv(name.clone()),
+    o.exec("INSERT INTO users_user (password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+        t00_textv("!"), cf.Value.Null, t00_textv("0"), t00_textv(username), t00_textv(name.clone()),
         t00_textv(""), t00_textv("1"), t00_textv("0"), t00_textv(now.clone()), t00_textv(p.text("timezone")),
         t00_textv("agent"), t00_value(parent),
     ])?
@@ -529,38 +529,38 @@ pub fn t04_agent_create(o: artery.Durable, args_json: str) -> str needs { artery
     t00_ok([("agent_id", t00_jnum(agent_id)), ("id", t00_jnum(agent_id)), ("name", t00_jstr(name)), ("token", t00_jstr(raw)), ("device_token_id", t00_jnum(did))])
 }
 
-fn t04_owned_agent(o: artery.Durable, parent: i64, agent: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t04_owned_agent(o: cf.Durable, parent: i64, agent: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id FROM users_user WHERE id = ? AND parent_id = ? AND kind = 'agent'", [t00_value(agent), t00_value(parent)])?
     rows.len() > 0
 }
 
-pub fn t04_agent_rename(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_agent_rename(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let parent = t00_i64_arg(args.clone(), "parent_id", 0)
     let agent = t00_i64_arg(args.clone(), "agent_id", 0)
     let name = t04_clean_agent_name(t00_str_arg(args.clone(), "name", ""))
     if name.len() == 0 { return t00_err("bad_agent_name") }
     if !t04_owned_agent(o, parent, agent)? { return t00_err("not_found") }
-    let _ = o.exec("UPDATE users_user SET display_name = ? WHERE id = ?", [t00_textv(name.clone()), t00_value(agent)])?
+    o.exec("UPDATE users_user SET display_name = ? WHERE id = ?", [t00_textv(name.clone()), t00_value(agent)])?
     t00_ok([("agent_id", t00_jnum(agent)), ("name", t00_jstr(name))])
 }
 
-pub fn t04_agent_reissue(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_agent_reissue(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let parent = t00_i64_arg(args.clone(), "parent_id", 0)
     let agent = t00_i64_arg(args.clone(), "agent_id", 0)
     let now = t00_str_arg(args.clone(), "now", "")
     if !t04_owned_agent(o, parent, agent)? { return t00_err("not_found") }
-    let _ = o.exec("DELETE FROM api_devicetoken WHERE user_id = ?", [t00_value(agent)])?
+    o.exec("DELETE FROM api_devicetoken WHERE user_id = ?", [t00_value(agent)])?
     let (did, raw) = t04_issue_device_token(o, agent, "Agent token", now)?
     t00_ok([("agent_id", t00_jnum(agent)), ("token", t00_jstr(raw)), ("device_token_id", t00_jnum(did))])
 }
 
-pub fn t04_agent_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t04_agent_delete(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let parent = t00_i64_arg(args.clone(), "parent_id", 0)
     let agent = t00_i64_arg(args.clone(), "agent_id", 0)
     if !t04_owned_agent(o, parent, agent)? { return t00_err("not_found") }
-    let _ = o.exec("DELETE FROM users_user WHERE id = ?", [t00_value(agent)])?
+    o.exec("DELETE FROM users_user WHERE id = ?", [t00_value(agent)])?
     t00_ok([("deleted", "true")])
 }

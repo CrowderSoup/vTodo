@@ -1,7 +1,7 @@
 /// T16: task comments list/create/delete.
 namespace vtodo
 
-fn t16_comment_json(o: artery.Durable, row: artery.Row) -> str {
+fn t16_comment_json(o: cf.Durable, row: cf.Row) -> str {
     let _ = o
     t00_jobj([
         ("id", t00_jnum(row.int("id"))), ("task", t00_jnum(row.int("task_id"))),
@@ -10,7 +10,7 @@ fn t16_comment_json(o: artery.Durable, row: artery.Row) -> str {
     ])
 }
 
-pub fn t16_comments_list(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t16_comments_list(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let viewer = t00_i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -25,7 +25,7 @@ pub fn t16_comments_list(o: artery.Durable, args_json: str) -> str needs { arter
     t00_jarr(items)
 }
 
-pub fn t16_comment_check(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t16_comment_check(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let user = t00_i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -40,7 +40,7 @@ pub fn t16_comment_check(o: artery.Durable, args_json: str) -> str needs { arter
     t00_ok([("workspace_id", t00_jnum(active))])
 }
 
-pub fn t16_comment_create(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+pub fn t16_comment_create(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let actor = t00_i64_arg(args.clone(), "user_id", 0)
     let ws = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -54,7 +54,7 @@ pub fn t16_comment_create(o: artery.Durable, args_json: str) -> str needs { arte
     let tr = o.sql("SELECT id, user_id, workspace_id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(task_id), t00_value(ws)])?
     if tr.len() == 0 { return t00_err("task_not_found") }
     let task_owner = if tr[0].is_null("user_id") { 0 } else { tr[0].int("user_id") }
-    let _ = o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [t00_textv(body.clone()), t00_textv(now.clone()), t00_value(task_id), t00_value(actor)])?
+    o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [t00_textv(body.clone()), t00_textv(now.clone()), t00_value(task_id), t00_value(actor)])?
     let cid = t00_last_id(o)?
     t10_activity(o, task_id, task_id, task_owner, ws, actor, source, "commented", "", "", "$cid", now.clone())?
     let row = o.sql("SELECT id, task_id, author_id, body, created_at FROM tasks_taskcomment WHERE id = ?", [t00_value(cid)])?
@@ -65,7 +65,7 @@ pub fn t16_comment_create(o: artery.Durable, args_json: str) -> str needs { arte
     out
 }
 
-pub fn t16_comment_delete(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+pub fn t16_comment_delete(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let actor = t00_i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = t00_i64_arg(args.clone(), "workspace_id", 0)
@@ -86,7 +86,7 @@ pub fn t16_comment_delete(o: artery.Durable, args_json: str) -> str needs { arte
     let task_owner = if row.is_null("task_user_id") { 0 } else { row.int("task_user_id") }
     t10_activity(o, task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now.clone())?
     t14_queue_comment_attachments(o, comment_id, now.clone())?
-    let _ = o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
+    o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
     let _ = t23_live_emit(o, active, "comment".clone(), "deleted".clone(), comment_id, now.clone())?
     t00_ok([("deleted", "true")])
 }
@@ -125,12 +125,11 @@ fn t16_add_ids_from_json(v: std.json.Value, mut out: Vec<str>) {
     }
 }
 
-pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, origin: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
+pub fn t16_handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     let user_id = t00_i64_arg(auth.clone(), "id", 0)
     if method == "GET" || method == "HEAD" {
         let args = t00_jobj([("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(ws_hdr)), ("task_id", t00_jnum(task_id))])
-        let out = Data.t16_comments_list(obj, args)?
+        let out = Data.call("t16_comments_list", args)?
         if out.starts_with("[") { return .Some(t10_api_json(200, out)) }
         let (_, v) = t10_result_ok(out)
         return .Some(t10_map_domain_error(v, "comments"))
@@ -138,7 +137,7 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
     if method != "POST" { return .Some(t10_method_not_allowed(method.clone())) }
     // permissions and task visibility before parsing the body (DRF order)
     let chk_args = t00_jobj([("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(ws_hdr)), ("task_id", t00_jnum(task_id))])
-    let chk = Data.t16_comment_check(obj, chk_args)?
+    let chk = Data.call("t16_comment_check", chk_args)?
     let (cok, cv) = t10_result_ok(chk)
     if !cok { return .Some(t10_map_domain_error(cv, "comments")) }
     let active_ws = t00_i64_arg(cv, "workspace_id", 0)
@@ -188,7 +187,7 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
             if mut_file_ids.len() > before { mut_attachments = true }
         } else {
             // Django raises AttributeError on request.data.get for a non-dict
-            return .Some(artery.Response.html(500, artery.SafeHtml.trusted("<!doctype html><html><body><h1>Server Error (500)</h1></body></html>")))
+            return .Some(cf.Response.html(500, "<!doctype html><html><body><h1>Server Error (500)</h1></body></html>"))
         }
     } else if ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
         let parts = t13_urlencoded_parts(req.text())
@@ -211,7 +210,7 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         return .Some(t10_api_json(400, t00_jobj([("files", t00_jarr([t00_jstr("Up to 10 files per comment.")]))])))
     }
     if !mut_body_is_str {
-        return .Some(artery.Response.html(500, artery.SafeHtml.trusted("<!doctype html><html><body><h1>Server Error (500)</h1></body></html>")))
+        return .Some(cf.Response.html(500, "<!doctype html><html><body><h1>Server Error (500)</h1></body></html>"))
     }
     let trimmed = vsuite.trim(mut_body.clone())
     if trimmed.len() == 0 && !mut_attachments {
@@ -223,7 +222,7 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         ("user_id", t00_jnum(user_id)), ("workspace_id", t00_jnum(active_ws)), ("task_id", t00_jnum(task_id)),
         ("body", t00_jstr(trimmed.clone())), ("source", t00_jstr(source)), ("now", t00_jstr(now.clone())),
     ]))
-    let out = Data.t16_comment_create(obj, args)?
+    let out = Data.call("t16_comment_create", args)?
     let .Some(v) = t00_parse(out.clone()) else { return .Some(t10_api_detail(400, "Validation failed.")) }
     if !(t00_value_bool(t00_at(v.clone(), "ok")) ?? false) {
         return .Some(t10_map_domain_error(v, "comments"))
@@ -239,8 +238,8 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
         let (ok, res) = t14_upload_bytes(req.clone(), auth.clone(), ws_hdr, task_id, fname, fpart.content_type.clone(), fpart.data.clone(), comment_id, origin.clone())?
         if !ok {
             if trimmed.len() == 0 {
-                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+                let atts = Data.call("t14_comment_attachments", t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.call("t14_comment_drop_empty", t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
             }
             return .Some(res)
         }
@@ -248,30 +247,29 @@ pub fn t16_handle_comments(req: artery.Request, auth: std.json.Value, ws_hdr: i6
     for raw_id in mut_file_ids {
         let canonical = match t14_uuid_canon(raw_id) { .Some(c) => c, .None => {
             if trimmed.len() == 0 {
-                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+                let atts = Data.call("t14_comment_attachments", t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.call("t14_comment_drop_empty", t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
             }
             return .Some(t10_api_detail(404, "That upload wasn't found."))
         } }
         let (ok, res) = t14_do_finish(req.clone(), auth.clone(), ws_hdr, task_id, canonical, comment_id, origin.clone())?
         if !ok {
             if trimmed.len() == 0 {
-                let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.t14_comment_drop_empty(obj, t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
+                let atts = Data.call("t14_comment_attachments", t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+                if atts == "[]" { let _ = Data.call("t14_comment_drop_empty", t00_jobj([("comment_id", t00_jnum(comment_id))]))? }
             }
             return .Some(res)
         }
     }
-    let atts = Data.t14_comment_attachments(obj, t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
+    let atts = Data.call("t14_comment_attachments", t00_jobj([("comment_id", t00_jnum(comment_id)), ("origin", t00_jstr(origin.clone()))]))?
     let base = t02_json_encode_value(data, false)
     let marker = ",\"attachments\":[]}"
     let replaced: str = if base.ends_with(marker.clone()) { "${base[0..base.len() - marker.len()]},\"attachments\":${atts}}" } else { base }
     .Some(t10_api_json(201, replaced))
 }
 
-pub fn t16_handle_comment_delete(req: artery.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk_txt: str) -> Option<artery.Response> needs { Data, artery.RequestData, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+pub fn t16_handle_comment_delete(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk_txt: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     if method != "DELETE" { return .Some(t10_method_not_allowed(method.clone())) }
-    let obj = Data.named("vTodo")
     let t = pk_txt.trim()
     let mut_numeric = t.len() > 0
     let mut_start: u64 = 0
@@ -287,7 +285,7 @@ pub fn t16_handle_comment_delete(req: artery.Request, auth: std.json.Value, ws_h
         ("user_id", t00_jnum(actor)), ("workspace_id", t00_jnum(ws_hdr)), ("comment_id", t00_jnum(comment_id)),
         ("source", t00_jstr(source)), ("now", t00_jstr(t04_now_iso(req))),
     ]))
-    let out = Data.t16_comment_delete(obj, args)?
+    let out = Data.call("t16_comment_delete", args)?
     let (ok, v) = t10_result_ok(out)
     if !ok { return .Some(t10_map_domain_error(v, "comment_delete")) }
     let _ = t14_process_outbox()?

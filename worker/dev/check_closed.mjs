@@ -7,13 +7,12 @@ import { start } from "./local.mjs";
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const routes = new Map();
 for (const p of fs.readFileSync(path.join(root, "dev", "routes.txt"), "utf8").split("\n").filter(Boolean)) routes.set(p, "GET");
-// Test/helper routes from route annotations (probe routes and catch-alls are omitted).
+// Test/helper routes from the table in t01_routes.blood.
 for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");
-  for (const m of src.matchAll(/@artery\.(get|post|put|patch|delete)\("(\/[^"]*)"\)/g)) {
-    const method = m[1].toUpperCase();
+  for (const m of src.matchAll(/"(GET|POST) (\/[^"]*)"/g)) {
+    const method = m[1];
     const p = m[2];
-    if (p.includes("*")) continue;
     if (p.startsWith("/_test/") || p.startsWith("/_load/test/") || p.startsWith("/_load/open") || p.startsWith("/_load/close") || p.startsWith("/_load/reopen") || p.startsWith("/_load/state") || p.startsWith("/_load/admin/")) {
       routes.set(p, method);
     }

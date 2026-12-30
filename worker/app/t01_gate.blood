@@ -1,25 +1,18 @@
-/// One guarded object entry: check the closed flag inside the object in the same
-/// call as the operation, then dispatch. Generated dispatch is in t01_gate_gen.blood.
+/// Whether an operation may run, and the receipts that let a lost answer be asked for again.
 namespace vtodo
 
-fn t01_wrapper_arg_field(args: str, key: str) -> str {
-    let parts = args.split("\n")
-    if parts.len() == 0 { return "" }
-    let .Some(.Str { value: arg0_raw }) = t00_parse(parts[0].clone()) else { return "" }
-    let .Some(.Object { keys, values }) = t00_parse(arg0_raw) else { return "" }
-    for i in 0..keys.len() {
-        if keys[i] == key {
-            match values[i].clone() { .Str { value } => return value, _ => {} }
-        }
-    }
-    ""
+/// Why vTodo is closed, or nothing when it is open. Asked in the same call as the operation, so nothing slips through while it closes.
+pub fn t01_closed_reason(o: cf.Durable) -> Option<str> needs { cf.Storage } fails { cf.BindingError } {
+    if (o.get("move:ever_opened")? ?? "") != "1" { return .Some("loading; try again") }
+    if (o.get("move:open")? ?? "") != "1" { return .Some("closed") }
+    .None
 }
 
 fn t01_gate_sha(data: str) -> str {
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(data)))
 }
 
-fn t01_receipt_role(o: artery.Durable, actor: i64, ws: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t01_receipt_role(o: cf.Durable, actor: i64, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
     if actor <= 0 || ws <= 0 { return "".clone() }
     let rows = o.sql("SELECT kind, parent_id, is_active FROM users_user WHERE id = ?", [t00_value(actor)])?
     if rows.len() == 0 || rows[0].int("is_active") == 0 { return "missing".clone() }
@@ -35,15 +28,7 @@ fn t01_receipt_role(o: artery.Durable, actor: i64, ws: i64) -> str needs { arter
     if kind == "agent" && role == "owner" { "member".clone() } else { role }
 }
 
-fn t01_receipt_args_obj(args_json: str) -> Option<std.json.Value> {
-    let parts = args_json.split("\n")
-    if parts.len() == 0 { return .None }
-    let .Some(.Str { value: raw }) = t00_parse(parts[0].clone()) else { return .None }
-    t00_parse(raw)
-}
-
-fn t01_receipt_rights(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let .Some(args) = t01_receipt_args_obj(args_json) else { return "bad".clone() }
+fn t01_receipt_rights(o: cf.Durable, args: std.json.Value) -> str needs { cf.Storage } fails { cf.BindingError } {
     let ids: Vec<i64> = []
     for key in ["user_id", "actor_id", "viewer_id", "account_id", "acting_as", "act_as"] {
         let id = t00_i64_arg(args.clone(), key.clone(), 0)
@@ -92,7 +77,7 @@ fn t01_receipt_rights(o: artery.Durable, args_json: str) -> str needs { artery.S
 const T01_RECEIPT_PART: u64 = 1000000
 
 /// The answer kept under `id`, if there is one.
-pub fn t01_receipt_get(o: artery.Durable, id: str) -> Option<str> needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_receipt_get(o: cf.Durable, id: str) -> Option<str> needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv(id.clone())])?
     if rows.len() == 0 { return .None }
     let first = rows[0].text("answer")
@@ -101,31 +86,31 @@ pub fn t01_receipt_get(o: artery.Durable, id: str) -> Option<str> needs { artery
     let out = ""
     for n in 0..count {
         let part = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t00_textv("${id}#${n}")])?
-        if part.len() == 0 { fail artery.BindingError { binding: "Data", reason: "a receipt misses a part" } }
+        if part.len() == 0 { fail cf.BindingError { binding: "Data", reason: "a receipt misses a part" } }
         out.push(part[0].text("answer"))
     }
     .Some(out)
 }
 
 /// Keeps an answer under `id`; `now` "" is the clock.
-pub fn t01_receipt_put(o: artery.Durable, id: str, answer: str, now: str) needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_receipt_put(o: cf.Durable, id: str, answer: str, now: str) needs { cf.Storage } fails { cf.BindingError } {
     // A lost answer is asked for again at once, so what is older than ten minutes can go. Whole
     // boards are in here: they don't wait for the hourly purge.
-    let _ = o.exec("DELETE FROM request_receipts WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', CASE ?1 WHEN '' THEN 'now' ELSE ?1 END, '-10 minutes')", [t00_textv(now.clone())])?
+    o.exec("DELETE FROM request_receipts WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', CASE ?1 WHEN '' THEN 'now' ELSE ?1 END, '-10 minutes')", [t00_textv(now.clone())])?
     let sql = "INSERT OR REPLACE INTO request_receipts (id, answer, created_at) VALUES (?, ?, CASE ?3 WHEN '' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE ?3 END)"
     if answer.len() <= T01_RECEIPT_PART {
-        let _ = o.exec(sql, [t00_textv(id), t00_textv(answer), t00_textv(now)])?
+        o.exec(sql, [t00_textv(id), t00_textv(answer), t00_textv(now)])?
         return
     }
     let count: i64 = 0
     let from: u64 = 0
     while from < answer.len() {
         let to = if from + T01_RECEIPT_PART < answer.len() { answer.floor_char_boundary(from + T01_RECEIPT_PART) } else { answer.len() }
-        let _ = o.exec(sql, [t00_textv("${id}#${count}"), t00_textv(answer[from..to].clone()), t00_textv(now.clone())])?
+        o.exec(sql, [t00_textv("${id}#${count}"), t00_textv(answer[from..to].clone()), t00_textv(now.clone())])?
         count += 1
         from = to
     }
-    let _ = o.exec(sql, [t00_textv(id), t00_textv("parts:${count}"), t00_textv(now)])?
+    o.exec(sql, [t00_textv(id), t00_textv("parts:${count}"), t00_textv(now)])?
 }
 
 /// The key of a web action's own receipt, or "" without a request id. Made only after the person
@@ -137,50 +122,36 @@ pub fn t01_web_receipt_key(op: str, person: i64, args_json: str) -> str {
     "web:${op}:${t01_gate_sha("${person}|${args_json}")}"
 }
 
-/// Runs one guarded object operation, using request_receipts when the write was given a
-/// request id. Errors are answered normally so the receipt records the exact first answer.
-pub fn t01_obj_receipt_dispatch(o: artery.Durable, op: str, args: str) -> str needs { artery.Storage, artery.Sockets, artery.Vars, artery.Intl, ExportFiles } fails { artery.BindingError } {
-    let rid = t01_wrapper_arg_field(args.clone(), "_request_id")
-    if rid.len() == 0 { return t01_gate_dispatch(o, op, args)? }
+/// The key of the receipt for this call, or "" when it was given no request id.
+pub fn t01_receipt_key(o: cf.Durable, op: str, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let args = t00_parse(args_json) ?? std.json.Value.Null
+    let id = t00_str_arg(args.clone(), "_request_id", "")
+    if id.len() == 0 { return "" }
     // A client may ask again much later. Rights withdrawn since the first answer change this
     // key, so the operation runs again and answers with its normal refusal instead of the
     // stored answer. The Worker's own id is asked again within the same request, and there the
     // operation itself can be what changed the rights (leaving or deleting a workspace).
-    let rights = if rid.starts_with("client:") { t01_receipt_rights(o, args.clone())? } else { "".clone() }
-    let key = "${op}:${rid}:${rights}"
-    if t01_receipt_get(o, key.clone())? is .Some(prior) { return prior }
-    let out = t01_gate_dispatch(o, op, args.clone())?
-    t01_receipt_put(o, key, out.clone(), t01_wrapper_arg_field(args, "_receipt_now"))?
-    out
+    let rights = if id.starts_with("client:") { t01_receipt_rights(o, args)? } else { "".clone() }
+    "${op}:${id}:${rights}"
 }
 
-pub fn t01_obj_gate_reason(o: artery.Durable, op: str) -> Option<str> needs { artery.Storage } fails { artery.BindingError } {
-    let _ = op
-    let ever = (o.get("move:ever_opened")? ?? "") == "1"
-    let open = (o.get("move:open")? ?? "") == "1"
-    if ever && open { return .None }
-    if ever { return .Some("closed".clone()) }
-    .Some("loading; try again".clone())
-}
+// What the checks do to the database.
 
-// Implementations used by the generated dispatcher for methods whose service layer
-// bodies are special (typed test helpers, sockets and alarm).
-
-fn t01_g_t(v: str) -> artery.Value { artery.Value.Text { value: v.clone() } }
-fn t01_g_id(id: i64) -> artery.Value {
+fn t01_g_t(v: str) -> cf.Value { cf.Value.Text { value: v.clone() } }
+fn t01_g_id(id: i64) -> cf.Value {
     let safe: i64 = 9007199254740991
-    if id > safe || id < -safe { artery.Value.Text { value: "$id" } } else { artery.Value.Int { value: id } }
+    if id > safe || id < -safe { cf.Value.Text { value: "$id" } } else { cf.Value.Int { value: id } }
 }
 
-pub fn t01_impl_test_fk_off(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
-    let _ = o.exec("PRAGMA foreign_keys = OFF", [])?
+pub fn t01_test_fk_off(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
+    o.exec("PRAGMA foreign_keys = OFF", [])?
     let rows = o.sql("PRAGMA foreign_keys", [])?
     let on: str = if rows.len() > 0 { rows[0].text("foreign_keys") } else { "0" }
     if on == "0" { return t00_ok([("fk", t00_jstr("off"))]) }
     t00_err("fk_still_on")
 }
 
-pub fn t01_impl_test_migration(o: artery.Durable, migrations_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_test_migration(o: cf.Durable, migrations_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(doc) = t02_json_parse(migrations_json) else { return t00_err("bad_json") }
     let .List { items } = doc else { return t00_err("bad_migrations") }
     let migs: Vec<T01Migration> = []
@@ -196,73 +167,58 @@ pub fn t01_impl_test_migration(o: artery.Durable, migrations_json: str) -> str n
     t00_ok([("last", t00_jstr(out))])
 }
 
-pub fn t01_impl_probe_next_waitlist(o: artery.Durable, email: str, joined_at: str, request_id: str) -> T01Seq needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_probe_next_waitlist(o: cf.Durable, email: str, joined_at: str, request_id: str) -> T01Seq needs { cf.Storage } fails { cf.BindingError } {
     let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t01_g_t(request_id)])?
     if prior.len() > 0 {
         let ans = prior[0].text("answer")
         let idv: i64 = try { std.num.parse_i64(ans)? } catch { _ => 0 }
         return T01Seq { ok: true, id: idv, error: "replayed" }
     }
-    let _ = o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
+    o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
     let idrow = o.sql("SELECT CAST(last_insert_rowid() AS TEXT) AS rid", [])?
     let answer = if idrow.len() > 0 { idrow[0].text("rid") } else { "0" }
     let idv: i64 = try { std.num.parse_i64(answer.clone())? } catch { _ => 0 }
-    let _ = o.exec("INSERT INTO request_receipts (id, answer, created_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))", [t01_g_t(request_id), t01_g_t(answer.clone())])?
+    o.exec("INSERT INTO request_receipts (id, answer, created_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))", [t01_g_t(request_id), t01_g_t(answer.clone())])?
     T01Seq { ok: true, id: idv }
 }
 
-pub fn t01_impl_receipt_write(o: artery.Durable, id: str, email: str, joined_at: str, now_iso: str) -> T01Result needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_receipt_write(o: cf.Durable, id: str, email: str, joined_at: str, now_iso: str) -> T01Result needs { cf.Storage } fails { cf.BindingError } {
     if id.len() == 0 || id.len() > 200 { return T01Result { ok: false, error: "bad request id" } }
     let prior = o.sql("SELECT answer FROM request_receipts WHERE id = ?", [t01_g_t(id.clone())])?
     if prior.len() > 0 {
         return T01Result { ok: true, replayed: true, answer: prior[0].text("answer") }
     }
-    let _ = o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
+    o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
     let idrow = o.sql("SELECT CAST(last_insert_rowid() AS TEXT) AS rid", [])?
     let rid = if idrow.len() > 0 { idrow[0].text("rid") } else { "0" }
     let answer = "row:${rid}"
-    let _ = o.exec("INSERT INTO request_receipts (id, answer, created_at) VALUES (?, ?, ?)", [t01_g_t(id.clone()), t01_g_t(answer.clone()), t01_g_t(now_iso)])?
+    o.exec("INSERT INTO request_receipts (id, answer, created_at) VALUES (?, ?, ?)", [t01_g_t(id.clone()), t01_g_t(answer.clone()), t01_g_t(now_iso)])?
     T01Result { ok: true, replayed: false, answer: answer, loaded: 1 }
 }
 
-pub fn t01_impl_receipt_cleanup(o: artery.Durable, cutoff: str) -> T01Seq needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_receipt_cleanup(o: cf.Durable, cutoff: str) -> T01Seq needs { cf.Storage } fails { cf.BindingError } {
     let which: str = if cutoff.len() > 0 { cutoff.clone() } else { "strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')" }
     let sql: str = if cutoff.len() > 0 {
         "DELETE FROM request_receipts WHERE created_at < ?"
     } else {
         "DELETE FROM request_receipts WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')"
     }
-    let params: Vec<artery.Value> = if cutoff.len() > 0 { [t01_g_t(cutoff.clone())] } else { [] }
-    let _ = o.exec(sql, params)?
-    let chg = o.sql("SELECT changes() AS c", [])?
-    T01Seq { ok: true, id: if chg.len() > 0 { chg[0].int("c") } else { 0 }, error: which }
+    let params: Vec<cf.Value> = if cutoff.len() > 0 { [t01_g_t(cutoff.clone())] } else { [] }
+    o.exec(sql, params)?
+    T01Seq { ok: true, id: o.changed()?, error: which }
 }
 
-pub fn t01_impl_test_change_email(o: artery.Durable, id: i64, email: str) -> T01Result needs { artery.Storage } fails { artery.BindingError } {
-    let _ = o.exec("UPDATE waitlist_waitlistentry SET email = ? WHERE id = ?", [t01_g_t(email), t01_g_id(id)])?
-    let chg = o.sql("SELECT changes() AS c", [])?
-    T01Result { ok: true, loaded: if chg.len() > 0 { chg[0].int("c") } else { 0 } }
+pub fn t01_test_change_email(o: cf.Durable, id: str, email: str) -> T01Result needs { cf.Storage } fails { cf.BindingError } {
+    o.exec("UPDATE waitlist_waitlistentry SET email = ? WHERE id = ?", [t01_g_t(email), t01_g_id(try { std.num.parse_i64(id)? } catch { _ => 0 })])?
+    T01Result { ok: true, loaded: o.changed()? }
 }
 
-pub fn t01_impl_test_delete_waitlist(o: artery.Durable, id: i64) -> T01Result needs { artery.Storage } fails { artery.BindingError } {
-    let _ = o.exec("DELETE FROM waitlist_waitlistentry WHERE id = ?", [t01_g_id(id)])?
-    let chg = o.sql("SELECT changes() AS c", [])?
-    T01Result { ok: true, loaded: if chg.len() > 0 { chg[0].int("c") } else { 0 } }
+pub fn t01_test_delete_waitlist(o: cf.Durable, id: str) -> T01Result needs { cf.Storage } fails { cf.BindingError } {
+    o.exec("DELETE FROM waitlist_waitlistentry WHERE id = ?", [t01_g_id(try { std.num.parse_i64(id)? } catch { _ => 0 })])?
+    T01Result { ok: true, loaded: o.changed()? }
 }
 
-pub fn t01_impl_test_extra_waitlist(o: artery.Durable, email: str, joined_at: str) -> T01Result needs { artery.Storage } fails { artery.BindingError } {
-    let run = o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
-    T01Result { ok: true, loaded: 1, answer: "${run.last_row_id}" }
+pub fn t01_test_extra_waitlist(o: cf.Durable, email: str, joined_at: str) -> T01Result needs { cf.Storage } fails { cf.BindingError } {
+    o.exec("INSERT INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t01_g_t(email), t01_g_t(joined_at)])?
+    T01Result { ok: true, loaded: 1, answer: "${o.last_id()?}" }
 }
-
-pub fn t01_impl_alarm(o: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
-    let open = (o.get("move:open")? ?? "") == "1"
-    if open {
-        let now = t23_now_ms(o)?
-        t23_jobs_ensure(o, now)?
-    }
-}
-
-pub fn t01_impl_on_connect(o: artery.Durable, socket: artery.Socket) fails { artery.BindingError } { vsuite.live_on_connect(o, socket)? }
-pub fn t01_impl_on_message(o: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } { vsuite.live_on_message(o, socket, text)? }
-pub fn t01_impl_on_close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } { vsuite.live_on_close(o, socket, code, reason)? }

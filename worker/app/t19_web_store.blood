@@ -96,7 +96,7 @@ fn t19_scope_of(config_text: str) -> str {
     t
 }
 
-fn t19_new_count(rows: Vec<artery.Row>, pid: i64) -> i64 {
+fn t19_new_count(rows: Vec<cf.Row>, pid: i64) -> i64 {
     for r in rows {
         if r.is_null("project_id") {
             if pid == 0 { return r.int("n") }
@@ -138,7 +138,7 @@ pub fn t19_cmp_utf8(a: str, b: str) -> i64 {
     if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
 }
 
-fn t19_task_from_row(r: artery.Row) -> T19Task {
+fn t19_task_from_row(r: cf.Row) -> T19Task {
     let due_date: str = if r.is_null("due_date") { "".clone() } else { r.text("due_date") }
     let due_time: str = if r.is_null("due_time") { "".clone() } else { r.text("due_time") }
     let completed_at: str = if r.is_null("completed_at") { "".clone() } else { r.text("completed_at") }
@@ -194,7 +194,7 @@ fn t19_field_token_sql(key: str) -> str {
     "(CASE WHEN json_type(t.field_values, ${path}) IS NULL THEN '' WHEN json_type(t.field_values, ${path}) = 'true' THEN 'yes' WHEN json_type(t.field_values, ${path}) = 'false' THEN 'False' WHEN json_type(t.field_values, ${path}) IN ('integer','real') THEN CAST(json_extract(t.field_values, ${path}) AS TEXT) WHEN json_type(t.field_values, ${path}) = 'text' THEN json_extract(t.field_values, ${path}) ELSE '' END)"
 }
 
-fn t19_project_sql(project: str, where: str, params: Vec<artery.Value>) -> (str, Vec<artery.Value>) {
+fn t19_project_sql(project: str, where: str, params: Vec<cf.Value>) -> (str, Vec<cf.Value>) {
     let out = where.clone()
     let ps = params.clone()
     if project == "inbox" {
@@ -209,7 +209,7 @@ fn t19_project_sql(project: str, where: str, params: Vec<artery.Value>) -> (str,
 
 /// Filter and order in the object: scope stats and menu tags are small aggregate
 /// queries; only matching tasks (without notes) cross to the Worker, already sorted.
-fn t19_query_tasks(o: artery.Durable, ws: i64, filter: T19Filter, today: str, is_list: bool, only_task: i64 = 0) -> (Vec<artery.Row>, i64, i64, Vec<str>) needs { artery.Storage } fails { artery.BindingError } {
+fn t19_query_tasks(o: cf.Durable, ws: i64, filter: T19Filter, today: str, is_list: bool, only_task: i64 = 0) -> (Vec<cf.Row>, i64, i64, Vec<str>) needs { cf.Storage } fails { cf.BindingError } {
     let (scope_sql, scope_params) = t19_project_sql(filter.project.clone(), if only_task > 0 { "t.id = ? AND +t.workspace_id = ? AND t.is_archived = 0" } else { "t.workspace_id = ? AND t.is_archived = 0" }, if only_task > 0 { [t00_value(only_task), t00_value(ws)] } else { [t00_value(ws)] })
     let srows = o.sql("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.completed_at IS NOT NULL THEN 1 ELSE 0 END),0) AS done FROM tasks_task t WHERE ${scope_sql}", scope_params.clone())?
     let mut_total: i64 = 0
@@ -223,7 +223,7 @@ fn t19_query_tasks(o: artery.Durable, ws: i64, filter: T19Filter, today: str, is
     for r in tagrows { scope_tags.push(r.text("tag")) }
 
     let mut_where = "${scope_sql}".clone()
-    let params: Vec<artery.Value> = []
+    let params: Vec<cf.Value> = []
     for p in scope_params { params.push(p.clone()) }
     if is_list && !filter.show_done { mut_where = "${mut_where} AND t.completed_at IS NULL" }
 
@@ -280,13 +280,13 @@ fn t19_query_tasks(o: artery.Durable, ws: i64, filter: T19Filter, today: str, is
         }
     }
     let sql = "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM tasks_task t LEFT JOIN (SELECT d.blocked_id AS id, COUNT(*) AS c FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE b.workspace_id = ? AND b.is_archived = 0 AND b.completed_at IS NULL GROUP BY d.blocked_id) dep ON dep.id = t.id LEFT JOIN (SELECT a.task_id AS id, COUNT(*) AS c FROM attachments_attachment a JOIN tasks_task ta ON ta.id = a.task_id WHERE ta.workspace_id = ? GROUP BY a.task_id) att ON att.id = t.id WHERE ${mut_where} ORDER BY t.\"order\", t.created_at, t.id"
-    let all_params: Vec<artery.Value> = [t00_value(ws), t00_value(ws)]
+    let all_params: Vec<cf.Value> = [t00_value(ws), t00_value(ws)]
     for p in params { all_params.push(p.clone()) }
     let rows = o.sql(sql, all_params)?
     (rows, mut_total, mut_done, scope_tags)
 }
 
-pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t19_web_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let b0rows = o.sql("SELECT CAST(julianday('now') * 86400000 AS INTEGER) AS ms", [])?
     let mut_b0: i64 = if b0rows.len() > 0 { b0rows[0].int("ms") } else { 0 }
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
@@ -408,7 +408,7 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     // Persist session only if changed.
     let session_changed = mut_sess != sess_raw
     if session_changed {
-        let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
+        o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
     }
 
     // Current project scope (from the filter we will render with).
@@ -439,15 +439,15 @@ pub fn t19_web_page(o: artery.Durable, args_json: str) -> str needs { artery.Sto
     // (projects and open-task counts), instead of two queries per workspace.
     let ws_list: Vec<str> = []
     for sp in sorted_spaces.clone() { ws_list.push(t00_jnum(sp.ws_id)) }
-    let ws_params: Vec<artery.Value> = [t00_textv(t00_jarr(ws_list))]
+    let ws_params: Vec<cf.Value> = [t00_textv(t00_jarr(ws_list))]
     let ws_in = "SELECT value FROM json_each(?)"
     let all_projects = o.sql("SELECT workspace_id, id, name, color, is_archived FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (${ws_in}) ORDER BY workspace_id, id", ws_params.clone())?
     let all_counts = o.sql("SELECT t.workspace_id AS ws_id, t.project_id AS project_id, COUNT(*) AS n FROM tasks_task t LEFT JOIN tasks_taskstatus st ON st.workspace_id = t.workspace_id AND st.slug = t.status WHERE t.workspace_id IN (${ws_in}) AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(st.is_done, 0) = 0 GROUP BY t.workspace_id, t.project_id", ws_params.clone())?
     let nav_parts: Vec<str> = []
     for s in sorted_spaces.clone() {
-        let prows: Vec<artery.Row> = []
+        let prows: Vec<cf.Row> = []
         for i in 0..all_projects.len() { let r = all_projects[i].clone(); if r.int("workspace_id") == s.ws_id { prows.push(r) } }
-        let counts: Vec<artery.Row> = []
+        let counts: Vec<cf.Row> = []
         for i in 0..all_counts.len() { let r = all_counts[i].clone(); if r.int("ws_id") == s.ws_id { counts.push(r) } }
         let plist: Vec<T19Proj> = []
         for i in 0..prows.len() {

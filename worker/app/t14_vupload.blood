@@ -12,14 +12,14 @@ pub struct TVResp {
     pub body: str = ""
 }
 
-pub fn t14_enabled() -> bool needs { artery.Vars } {
-    let url = artery.Vars.get("VUPLOAD_URL") ?? ""
-    let key = artery.Vars.get("VUPLOAD_APP_KEY") ?? ""
+pub fn t14_enabled() -> bool needs { cf.Vars } {
+    let url = cf.Vars.get("VUPLOAD_URL") ?? ""
+    let key = cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
     url.len() > 0 && key.len() > 0
 }
 
-fn t14_app_key() -> str needs { artery.Vars } {
-    artery.Vars.get("VUPLOAD_APP_KEY") ?? ""
+fn t14_app_key() -> str needs { cf.Vars } {
+    cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
 }
 
 fn t14_text_200(s: str) -> str {
@@ -45,17 +45,17 @@ fn t14_parse_err(status: i64, body: str) -> TVErr {
     TVErr { status: status, code: mut_code, message: mut_msg }
 }
 
-pub fn t14_api_call(method: str, path: str, json_body: Option<str>) -> Result<TVResp, TVErr> needs { artery.Fetch, artery.Vars } {
+pub fn t14_api_call(method: str, path: str, json_body: Option<str>) -> Result<TVResp, TVErr> needs { cf.Fetch, cf.Vars } {
     let key = t14_app_key()
     for attempt in 1..=2 {
-        let h = artery.Headers.new()
+        let h = cf.Headers.new()
         h.set("authorization", "Bearer ${key}")
         h.set("accept", "application/json")
         let body: Vec<u8> = if json_body is .Some(b) { std.bytes.of_str(b.clone()) } else { [] }
         if json_body is .Some(_) { h.set("content-type", "application/json") }
-        let req = artery.Request { method: method.clone(), url: "https://vupload.internal${path}", headers: h, body: body }
-        let got_res = try { artery.Fetch.send(req)? } catch {
-            artery.BindingError { reason } => {
+        let req = cf.Request { method: method.clone(), url: "https://vupload.internal${path}", headers: h, body: body }
+        let got_res = try { cf.Fetch.send(req)? } catch {
+            cf.BindingError { reason } => {
                 let low = vsuite.lower(reason.clone())
                 let timeout = low.contains("timeout") || low.contains("abort") || low.contains("timed out")
                 if attempt == 1 && !timeout { continue }
@@ -159,7 +159,7 @@ pub fn t14_check_declared(filename: str, content_type: str, size: i64) -> (str, 
     ("".clone(), 0)
 }
 
-pub fn t14_download_url(file_id: str, inline: bool) -> Result<str, TVErr> needs { artery.Fetch, artery.Vars } {
+pub fn t14_download_url(file_id: str, inline: bool) -> Result<str, TVErr> needs { cf.Fetch, cf.Vars } {
     let disp = if inline { "inline".clone() } else { "attachment".clone() }
     match t14_api_call("GET", "/v1/files/${file_id}/url?disposition=${disp}", .None) {
         .Ok(res) => {
@@ -173,7 +173,7 @@ pub fn t14_download_url(file_id: str, inline: bool) -> Result<str, TVErr> needs 
     }
 }
 
-pub fn t14_delete_file(file_id: str) -> Result<(), TVErr> needs { artery.Fetch, artery.Vars } {
+pub fn t14_delete_file(file_id: str) -> Result<(), TVErr> needs { cf.Fetch, cf.Vars } {
     match t14_api_call("DELETE", "/v1/files/${file_id}", .None) {
         .Ok(res) => {
             if res.status == 204 || res.status == 404 || (res.status >= 200 && res.status < 300) { return .Ok(()) }
@@ -186,7 +186,7 @@ pub fn t14_delete_file(file_id: str) -> Result<(), TVErr> needs { artery.Fetch, 
     }
 }
 
-pub fn t14_delete_owner(owner: str) -> Result<(), TVErr> needs { artery.Fetch, artery.Vars } {
+pub fn t14_delete_owner(owner: str) -> Result<(), TVErr> needs { cf.Fetch, cf.Vars } {
     match t14_api_call("DELETE", "/v1/owners/${owner}", .None) {
         .Ok(_) => .Ok(()),
         .Err(e) => {
@@ -199,15 +199,14 @@ pub fn t14_delete_owner(owner: str) -> Result<(), TVErr> needs { artery.Fetch, a
 /// Processes up to `limit` queued vUpload deletions in id order, one atomic
 /// claim/update per row. A failure on one row is recorded and isolated; later
 /// rows in the same bounded batch still run.
-pub fn t14_process_outbox_stats(limit: i64) -> str needs { Data, artery.Fetch, artery.Vars } fails { artery.BindingError } {
-    let obj = Data.named("vTodo")
+pub fn t14_process_outbox_stats(limit: i64) -> str needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     if !t14_enabled() {
-        let cr = Data.t14_pending_count(obj, "{}")?
+        let cr = Data.call("t14_pending_count", "{}")?
         let remaining = if t00_parse(cr) is .Some(cv) { t00_i64_arg(cv, "remaining", 0) } else { 0 }
         return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(remaining)), ("limit", t00_jnum(limit)), ("enabled", "false")])
     }
     let mut_lim = if limit <= 0 { 25 } else if limit > 100 { 100 } else { limit }
-    let raw = Data.t14_pending_list(obj, t00_jobj([("limit", t00_jnum(mut_lim))]))?
+    let raw = Data.call("t14_pending_list", t00_jobj([("limit", t00_jnum(mut_lim))]))?
     let .Some(v) = t00_parse(raw.clone()) else { return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(0)), ("limit", t00_jnum(mut_lim))]) }
     let .List { items } = v else { return t00_jobj([("processed", t00_jnum(0)), ("failed", t00_jnum(0)), ("remaining", t00_jnum(0)), ("limit", t00_jnum(mut_lim))]) }
     let mut_done: i64 = 0
@@ -220,23 +219,23 @@ pub fn t14_process_outbox_stats(limit: i64) -> str needs { Data, artery.Fetch, a
         let res: Result<(), TVErr> = if kind == "owner" { t14_delete_owner(target) } else { t14_delete_file(target) }
         match res {
             .Ok(_) => {
-                let _ = Data.t14_outbox_done(obj, t00_jobj([("id", t00_jnum(id))]))?
+                let _ = Data.call("t14_outbox_done", t00_jobj([("id", t00_jnum(id))]))?
                 mut_done += 1
             },
             .Err(e) => {
                 let msg = t14_vup_error_string(e.clone())
-                let _ = Data.t14_outbox_fail(obj, t00_jobj([("id", t00_jnum(id)), ("error", t00_jstr(msg))]))?
+                let _ = Data.call("t14_outbox_fail", t00_jobj([("id", t00_jnum(id)), ("error", t00_jstr(msg))]))?
                 mut_failed += 1
                 if e.status == 0 { break }
             },
         }
     }
-    let cr = Data.t14_pending_count(obj, "{}")?
+    let cr = Data.call("t14_pending_count", "{}")?
     let remaining = if t00_parse(cr) is .Some(cv) { t00_i64_arg(cv, "remaining", 0) } else { 0 }
     t00_jobj([("processed", t00_jnum(mut_done)), ("failed", t00_jnum(mut_failed)), ("remaining", t00_jnum(remaining)), ("limit", t00_jnum(mut_lim)), ("enabled", "true")])
 }
 
-pub fn t14_process_outbox() -> i64 needs { Data, artery.Fetch, artery.Vars } fails { artery.BindingError } {
+pub fn t14_process_outbox() -> i64 needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     let raw = t14_process_outbox_stats(25)?
     if t00_parse(raw) is .Some(v) { return t00_i64_arg(v, "processed", 0) }
     0

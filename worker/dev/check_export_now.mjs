@@ -240,7 +240,7 @@ try {
 }
 // The route is the one constant-time loader guard; ask uses the timer's own export job claim lock.
 const routesSrc = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
-ok(routesSrc.includes("fn load_export_now") && routesSrc.includes("guard(req.clone(), false)") && routesSrc.includes("artery.equal(a, b)"),
+ok(routesSrc.includes("fn load_export_now") && routesSrc.includes("guard(req, false)") && routesSrc.includes("cf.equal(a, b)"),
   "export_now is protected by the constant-time loader guard");
 const jobsSrc = fs.readFileSync(path.join(root, "app", "t23_jobs.blood"), "utf8");
 ok(jobsSrc.includes('t23_export_claim_key()') && jobsSrc.includes('t23_job_set_next(o, T23_JOB_EXPORT.clone(), mut_now)'),

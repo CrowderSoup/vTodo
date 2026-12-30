@@ -14,7 +14,7 @@ const rev = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding:
 const env = { ...process.env, ...settings, SENTRY_RELEASE: `vtodo@${rev}` };
 const run = (cmd, ...args) => execFileSync(cmd, args, { env, stdio: "inherit" });
 run("npm", "run", "-s", "build");
-run("npx", "--no-install", "artery", "deploy", "--tag", rev);
+run("npx", "--no-install", "cf", "deploy", "--tag", rev);
 (async () => {
 	for (const url of ["https://todo.crowder.cloud/up/", "https://vtodo.crowdersoup.com/up/"]) {
 		let status = 0;

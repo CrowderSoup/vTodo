@@ -2,22 +2,22 @@
 /// State lives in the object's key-value storage so the 45-table schema stays unchanged.
 namespace vtodo
 
-fn t01_move_ever(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t01_move_ever(o: cf.Durable) -> bool needs { cf.Storage } fails { cf.BindingError } {
     (o.get("move:ever_opened")? ?? "") == "1"
 }
 
-fn t01_move_open_flag(o: artery.Durable) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t01_move_open_flag(o: cf.Durable) -> bool needs { cf.Storage } fails { cf.BindingError } {
     (o.get("move:open")? ?? "") == "1"
 }
 
-pub fn t01_load_active(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_load_active(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let _ = args_json
     let run = o.get("load:run")? ?? ""
     let finished = o.get("load:finished")? ?? ""
     t00_jobj([("active", t00_jbool(run.len() > 0 && finished != "1"))])
 }
 
-pub fn t01_move_gate(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_move_gate(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let _ = args_json
     if t01_move_ever(o)? {
         if t01_move_open_flag(o)? { return t00_jobj([("open", "true")]) }
@@ -26,7 +26,7 @@ pub fn t01_move_gate(o: artery.Durable, args_json: str) -> str needs { artery.St
     t00_jobj([("open", "false"), ("status", t00_jnum(503)), ("error", t00_jstr("loading; try again"))])
 }
 
-pub fn t01_move_status(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+pub fn t01_move_status(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
     let _ = args_json
     let ever = t01_move_ever(o)?
     let open = t01_move_open_flag(o)?
@@ -34,7 +34,7 @@ pub fn t01_move_status(o: artery.Durable, args_json: str) -> str needs { artery.
     let closed_at = o.get("move:closed_at")? ?? ""
     let opened_at = o.get("move:opened_at")? ?? ""
     let snapshot = o.get("move:snapshot")? ?? ""
-    let sockets = artery.Sockets.sockets(o)?
+    let sockets = o.socket_count()?
     t00_jobj([
         ("ok", "true"),
         ("load_finalized", t00_jbool(ever)),
@@ -45,18 +45,18 @@ pub fn t01_move_status(o: artery.Durable, args_json: str) -> str needs { artery.
         ("closed_at", if closed_at.len() > 0 { t00_jstr(closed_at) } else { t00_jnull() }),
         ("opened_at", if opened_at.len() > 0 { t00_jstr(opened_at) } else { t00_jnull() }),
         ("snapshot_id", t00_jstr(snapshot)),
-        ("sockets", t00_jnum(sockets.len().to_i64())),
+        ("sockets", t00_jnum(sockets)),
     ])
 }
 
-pub fn t01_move_open(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Vars } fails { artery.BindingError } {
+pub fn t01_move_open(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Vars } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
     if t01_move_ever(o)? {
         return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("already open"))])
     }
     let finished = (o.get("load:finished")? ?? "") == "1"
     let test_flag = t00_value_bool(t00_at(args.clone(), "test")) ?? false
-    let testing = (artery.Vars.get("TEST_MODE") ?? "") == "1"
+    let testing = (cf.Vars.get("TEST_MODE") ?? "") == "1"
     if !finished && !(test_flag && testing) {
         return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("load is not finished"))])
     }
@@ -78,7 +78,7 @@ pub fn t01_move_open(o: artery.Durable, args_json: str) -> str needs { artery.St
     t00_jobj([("ok", "true"), ("opened_at", t00_jstr(now)), ("snapshot_id", t00_jstr(snapshot))])
 }
 
-pub fn t01_move_close(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+pub fn t01_move_close(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
     let ever = t01_move_ever(o)?
     if !ever {
@@ -91,13 +91,12 @@ pub fn t01_move_close(o: artery.Durable, args_json: str) -> str needs { artery.S
     let now = t00_str_arg(args, "now", "")
     o.put("move:open", "0".clone())?
     o.put("move:closed_at", now.clone())?
-    let socks = artery.Sockets.sockets(o)?
-    let n = socks.len().to_i64()
-    for s in socks { let _ = artery.Sockets.close(o, s, 1001, "service closed")? }
+    let n = o.socket_count()?
+    o.close_sockets(1001, "service closed")?
     t00_jobj([("ok", "true"), ("closed", "true"), ("already", "false"), ("closed_at", t00_jstr(now)), ("sockets_closed", t00_jnum(n))])
 }
 
-pub fn t01_move_reopen(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_move_reopen(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_jobj([("ok", "false"), ("status", t00_jnum(400)), ("error", t00_jstr("invalid JSON"))]) }
     let ever = t01_move_ever(o)?
     if !ever { return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("not open"))]) }
@@ -116,7 +115,7 @@ pub fn t01_move_reopen(o: artery.Durable, args_json: str) -> str needs { artery.
     t00_jobj([("ok", "true"), ("reopened", "true"), ("reopened_at", t00_jstr(now))])
 }
 
-pub fn t01_reset_load(o: artery.Durable, run: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_reset_load(o: cf.Durable, run: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     if t01_move_ever(o)? {
         return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("the new app has been opened; reset is refused"))])
     }
@@ -127,20 +126,20 @@ pub fn t01_reset_load(o: artery.Durable, run: str) -> str needs { artery.Storage
     if run.len() == 0 || run != current {
         return t00_jobj([("ok", "false"), ("status", t00_jnum(409)), ("error", t00_jstr("run does not match the move"))])
     }
-    let _ = o.exec("PRAGMA defer_foreign_keys = ON", [])?
+    o.exec("PRAGMA defer_foreign_keys = ON", [])?
     for table in t01_table_names() {
-        let _ = o.exec("DELETE FROM \"${table}\"", [])?
+        o.exec("DELETE FROM \"${table}\"", [])?
     }
-    let _ = o.exec("DELETE FROM sqlite_sequence", [])?
+    o.exec("DELETE FROM sqlite_sequence", [])?
     let load_keys: Vec<str> = []
-    for st in o.list(artery.StorageList { prefix: "load:", start: "", limit: 0 })? {
+    for st in o.list("load:", 0)? {
         load_keys.push(st.key.clone())
     }
-    for key in load_keys { let _ = o.delete(key)? }
+    for key in load_keys { o.delete(key)? }
     t00_jobj([("ok", "true"), ("reset", "true"), ("run", t00_jstr(run.clone()))])
 }
 
-pub fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_dump_table(o: cf.Durable, table: str, after: str, limit: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
     // json_array is exact here: the reviewed 45-table schema has only INTEGER and TEXT columns
     // (no REAL/BLOB affinity to round or reject); dev/check_dump.mjs checks the schema and extremes.
     let name_ok = table.len() > 0 && table.len() <= 128
@@ -190,7 +189,7 @@ pub fn t01_dump_table(o: artery.Durable, table: str, after: str, limit: i64) -> 
     ])
 }
 
-pub fn t01_dump_sequences(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t01_dump_sequences(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence ORDER BY name", [])?
     let items: Vec<str> = []
     for r in rows {

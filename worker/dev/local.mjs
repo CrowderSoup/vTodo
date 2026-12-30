@@ -10,31 +10,28 @@ import { Miniflare, Response, fetch as mfFetch } from "miniflare";
 export const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
 
-// The built shim with Cloudflare's limits in front of the object's storage. A release build is minified and a
-// --debug build isn't, so the calls are found by their form and not by their names; as many as expected have to be there.
-function limitedShim() {
-	let s = read("build/shim.mjs");
-	const id = "[\\w$]+", str = `${id}\\((${id}),\\s*(${id})\\)`;
-	const every = (what, times, form, by) => {
-		const n = [...s.matchAll(new RegExp(form, "g"))].length;
-		if (n !== times) throw new Error(`local shim: ${what} found ${n} times, expected ${times}`);
-		s = s.replace(new RegExp(form, "g"), by);
-	};
-	every("st_put", 1, `(${id})\\.kv\\.put\\((${str}),\\s*(${str})\\)`,
-		(_, st, key, _kp, kn, value, _vp, vn) => `(checkDOValueBytes("key",${kn}),checkDOValueBytes("value",${vn}),${st}.kv.put(${key},${value}))`);
-	every("st_get", 1, `(${id})\\.kv\\.get\\((${str})\\)`, (_, st, key) => `__limitedValue(${st}.kv.get(${key}))`);
-	every("st_sql", 2, /* whole answers and cursors */ `\\.sql\\.exec\\((${str}),\\s*\\.\\.\\.(${id}\\(${str}\\))\\)`,
-		(_, sql, _qp, _qn, values) => `.sql.exec(${sql},...__limitedRow(${values}))`);
-	every("st_sql rows", 1, `\\[\\.\\.\\.(${id})\\.raw\\(\\)\\]`, (_, cur) => `__limitedRows([...${cur}.raw()])`);
-	return `import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./do_limits.js";
-const __limitedValue = (v) => { if (v !== undefined && v !== null) checkDOValueBytes("value", new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v)).length); return v; };
-const __limitedRow = (v) => { checkDORowValues(v); return v; };
-const __limitedRows = (v) => { checkDOValueRows(v); return v; };
-` + s;
-}
+const localEntry = `import app, { Data as Real } from "./worker.js";
+import { checkDOValueBytes, checkDORowValues, checkDOValueRows } from "./d1_limits.js";
 
-const localEntry = `import app, { Data } from "./worker.js";
-export { Data };
+// Cloudflare's limits in front of the object's storage, which Miniflare doesn't have.
+const enc = new TextEncoder();
+const over = (target, own) => new Proxy(target, { get(t, k) { if (k in own) return own[k]; const v = t[k]; return typeof v === "function" ? v.bind(t) : v; } });
+const limited = (storage) => over(storage, {
+  kv: over(storage.kv, {
+    get(key) { const v = storage.kv.get(key); if (typeof v === "string") checkDOValueBytes("value", enc.encode(v).length); return v; },
+    put(key, value) { checkDOValueBytes("key", enc.encode(key).length); checkDOValueBytes("value", enc.encode(value).length); storage.kv.put(key, value); },
+  }),
+  sql: over(storage.sql, {
+    exec(sql, ...values) {
+      checkDORowValues(values);
+      const cursor = storage.sql.exec(sql, ...values);
+      return over(cursor, { raw() { const rows = [...cursor.raw()]; checkDOValueRows(rows); return rows; } });
+    },
+  }),
+});
+export class Data extends Real {
+  get storage() { return (this.limited ??= limited(super.storage)); }
+}
 export default {
   async fetch(request, env, ctx) {
     const limit = 30000000;
@@ -54,15 +51,10 @@ export function manifest() {
 		mainModule: "local_entry.js",
 		modules: {
 			"local_entry.js": { type: "esm", contents: localEntry },
-			"build/do_limits.js": { type: "esm", contents: fs.readFileSync(path.join(root, "dev/d1_limits.mjs"), "utf8") },
-			"worker.js": { type: "esm", contents: read("worker.js") },
-			"gate_exempt.mjs": { type: "esm", contents: read("gate_exempt.mjs") },
-			"build/worker.js": { type: "esm", contents: read("build/worker.js") },
-			"build/shim.mjs": { type: "esm", contents: limitedShim() },
+			"d1_limits.js": { type: "esm", contents: read("dev/d1_limits.mjs") },
 			"build/app.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/app.wasm")) },
-			"build/static.mjs": { type: "esm", contents: read("build/static.mjs") },
-			"vendor/vsuite/js/fetch.mjs": { type: "esm", contents: read("vendor/vsuite/js/fetch.mjs") },
-			"vendor/vsuite/js/sse.mjs": { type: "esm", contents: read("vendor/vsuite/js/sse.mjs") },
+			...Object.fromEntries(["worker.js", "gate_exempt.mjs", "fetch.mjs", "sse.mjs", "build/static.mjs", "packages/cf_host/cloudflare.js", "packages/cf_host/blood-worker.js"]
+				.map((f) => [f, { type: "esm", contents: read(f) }])),
 		},
 	};
 }

@@ -16,27 +16,8 @@ const ok = (cond, msg, more = "") => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
-// ---- (b) static operation coverage and explicit exception list ----
-const objSrc = fs.readFileSync(path.join(root, "app/t01_object.blood"), "utf8");
-const a = objSrc.indexOf("pub service Data {"), b = objSrc.indexOf("pub layer Data.Live");
-ok(a >= 0 && b > a, "Data service block found");
-const serviceOps = [];
-let atomic = false;
-for (const rawLine of objSrc.slice(a, b).split("\n")) {
-  const line = rawLine.trim();
-  if (!line || line.startsWith("//")) continue;
-  if (line === "@artery.atomic") { atomic = true; continue; }
-  const m = /^fn (\w+)\(([^)]*)\)(?:\s*->\s*([^;]+?))?\s*fails\s*\{\s*artery\.BindingError\s*\};$/.exec(line);
-  if (!m) continue;
-  serviceOps.push({ name: m[1], atomic, ret: (m[3] || "void").trim() });
-  atomic = false;
-}
-ok(serviceOps.length >= 150, `object service operations listed (${serviceOps.length})`);
-const gateMod = await import(new URL("../gate_exempt.mjs", import.meta.url));
-const { GATE_EXEMPT, GATE_INTERNAL, GATE_WAIT, GATE_GATED, GATE_WRITERS, GATE_RECEIPT, GATE_OWN_RECEIPT, GATE_NO_RECEIPT } = gateMod;
-const generated = fs.readFileSync(path.join(root, "app/t01_gate_gen.blood"), "utf8");
-const arms = new Set([...generated.matchAll(/^    if op == "([^"]+)" \{$/gm)].map((m) => m[1]));
-ok((generated.match(/^pub fn t01_gate_dispatch\(/gm) ?? []).length === 1, "one generated guarded dispatcher");
+// ---- (b) the tables of operations ----
+const { EXEMPT, GATED, WAITING, WRITERS, RECEIPT, OWN_RECEIPT, NO_RECEIPT } = await import(new URL("../gate_exempt.mjs", import.meta.url));
 const allowedExempt = (name) =>
   name === "init" ||
   name.startsWith("t01_load_") ||
@@ -46,33 +27,20 @@ const allowedExempt = (name) =>
   name === "t23_export_now_state" ||
   name.startsWith("t01_move_") ||
   ["t01_verify_table", "t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
-for (const op of serviceOps) {
-  const inExempt = GATE_EXEMPT.has(op.name), inInternal = GATE_INTERNAL.has(op.name), inGated = GATE_GATED.has(op.name);
-  ok([inExempt, inInternal, inGated].filter(Boolean).length === 1, `operation ${op.name} is in exactly one of gated/exempt/internal`);
-  if (inExempt) ok(allowedExempt(op.name), `exception ${op.name} is only load/move/dump/verify/health/bootstrap`);
-  if (inGated) {
-    ok(arms.has(op.name), `gated operation ${op.name} has a generated dispatch arm`);
-    if (!op.atomic) ok(GATE_WAIT.has(op.name), `non-atomic ${op.name} keeps its non-atomic wrapper`);
-  }
-  if (inInternal) ok(op.name === "t01_obj_call" || op.name === "t01_obj_call_wait", `internal wrapper ${op.name}`);
-}
-for (const name of GATE_GATED) ok(serviceOps.some((o) => o.name === name), `generated gated op ${name} still exists in service`);
-for (const name of arms) ok(GATE_GATED.has(name), `dispatch arm ${name} is a gated service op`);
-ok(GATE_EXEMPT.size + GATE_INTERNAL.size + GATE_GATED.size === serviceOps.length, "complete operation partition");
-ok(GATE_EXEMPT.size === 21 && GATE_INTERNAL.size === 2, `exception list size stays explicit (${GATE_EXEMPT.size}/${GATE_INTERNAL.size})`);
+for (const name of EXEMPT) ok(allowedExempt(name) && !GATED.has(name), `exception ${name} is only load/move/dump/verify/health/bootstrap`);
+ok(EXEMPT.size === 21, `exception list size stays explicit (${EXEMPT.size})`);
+ok(GATED.size >= 150, `the other operations are found (${GATED.size})`);
 // Every operation that writes is atomic and has a receipt, or a written reason why not.
-ok(GATE_WRITERS.size > 110, `operations that write are found in the code (${GATE_WRITERS.size})`);
-for (const name of GATE_WRITERS) {
-  const op = serviceOps.find((o) => o.name === name);
-  ok(op?.atomic || ["t23_export_run", "alarm", "t23_jobs_arm"].includes(name), `${name} writes and is atomic`);
-  const how = [GATE_RECEIPT.has(name), GATE_OWN_RECEIPT.has(name), typeof GATE_NO_RECEIPT[name] === "string" && GATE_NO_RECEIPT[name].length > 5, ["t23_export_run", "alarm"].includes(name)].filter(Boolean).length;
+ok(WRITERS.size > 110, `operations that write are found in the code (${WRITERS.size})`);
+for (const name of WRITERS) {
+  ok(!WAITING.has(name) || ["t23_export_run", "t23_jobs_arm"].includes(name), `${name} writes and is atomic`);
+  const how = [RECEIPT.has(name), OWN_RECEIPT.has(name), typeof NO_RECEIPT[name] === "string" && NO_RECEIPT[name].length > 5, name === "t23_export_run"].filter(Boolean).length;
   ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
 }
-for (const name of ["t19_action", "t20_act", "t20m_complete", "t20c_reschedule", "t21_agent_create", "t06_token", "t10_task_create"]) ok(GATE_WRITERS.has(name), `${name} is seen as writing`);
-// No per-method gate copies: only the two wrapper entry points name the reason helper in the object layer.
-const objectGateCalls = (objSrc.match(/t01_obj_gate_reason\(/g) ?? []).length;
-ok(objectGateCalls === 2, `gate reason helper used once per wrapper entry, not per method (${objectGateCalls})`);
-ok(!fs.readFileSync(path.join(root, "app/t01_gate.blood"), "utf8").includes("pub fn t01_obj_guarded"), "no unused duplicate wrapper helper");
+for (const name of ["t19_action", "t20_act", "t20m_complete", "t20c_reschedule", "t21_agent_create", "t06_token", "t10_task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
+// One place asks whether vTodo is closed, before every operation that isn't an exception.
+const opsSrc = fs.readFileSync(path.join(root, "app/t01_ops.blood"), "utf8");
+ok((opsSrc.match(/t01_closed_reason\(/g) ?? []).length === 1, "one closed check for all operations");
 
 // ---- (a) held-request races on the real HTTP paths ----
 const NOW = 1800000000;

@@ -25,8 +25,8 @@ pub struct OidcServer {
     pub jwks: str = "",
 }
 
-priv fn json_res(req: artery.Request) -> std.json.Value needs { artery.Fetch } fails { Refused, artery.BindingError } {
-    let res = artery.Fetch.send(req)?
+priv fn json_res(req: cf.Request) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
+    let res = cf.Fetch.send(req)?
     if res.status != 200 { fail Refused { why: "${req.url} answered ${res.status}" } }
     let .Some(v) = parsed(res.text_body()) else { fail Refused { why: "${req.url} didn't answer in JSON" } }
     v
@@ -34,9 +34,9 @@ priv fn json_res(req: artery.Request) -> std.json.Value needs { artery.Fetch } f
 
 /// Reads `<issuer>/.well-known/openid-configuration` and checks it is this issuer and uses
 /// https (or http only when the issuer itself is local http, for the fake server in tests).
-pub fn discover(issuer: str) -> OidcServer needs { artery.Fetch } fails { Refused, artery.BindingError } {
+pub fn discover(issuer: str) -> OidcServer needs { cf.Fetch } fails { Refused, cf.BindingError } {
     let base: str = if issuer.ends_with("/") { issuer[0..issuer.len() - 1].clone() } else { issuer.clone() }
-    let v = json_res(artery.Request { url: "${base}/.well-known/openid-configuration" })?
+    let v = json_res(cf.Request { url: "${base}/.well-known/openid-configuration" })?
     if text_at(v, "issuer") != .Some(issuer.clone()) { fail Refused { why: "the sign-in server says it is another one" } }
     let s = OidcServer {
         issuer: issuer.clone(),
@@ -61,16 +61,16 @@ pub struct Trip {
 }
 
 /// What a new sign-in remembers in its sealed trip cookie.
-pub fn new_trip(back: str, now: i64) -> Trip needs { artery.Crypto } fails { artery.BindingError } {
+pub fn new_trip(back: str, now: i64) -> Trip needs { cf.Crypto } fails { cf.BindingError } {
     Trip { state: new_secret()?, nonce: new_secret()?, verifier: new_secret()?, back: safe_next(back, "/"), exp: now + 600 }
 }
 
-pub fn pkce_challenge(verifier: str) -> str needs { artery.Crypto } fails { artery.BindingError } { sha256_b64(std.bytes.of_str(verifier))? }
+pub fn pkce_challenge(verifier: str) -> str needs { cf.Crypto } fails { cf.BindingError } { sha256_b64(std.bytes.of_str(verifier))? }
 
 /// The authorization redirect URL for `s`, with the trip's state, nonce and PKCE challenge.
-pub fn authorize_url(s: OidcServer, client_id: str, redirect_uri: str, t: Trip) -> str needs { artery.Crypto } fails { artery.BindingError } {
+pub fn authorize_url(s: OidcServer, client_id: str, redirect_uri: str, t: Trip) -> str needs { cf.Crypto } fails { cf.BindingError } {
     let mark: str = if s.authorize.contains("?") { "&" } else { "?" }
-    "${s.authorize}${mark}response_type=code&client_id=${artery.url_encode(client_id)}&redirect_uri=${artery.url_encode(redirect_uri)}&scope=openid%20profile%20email&state=${artery.url_encode(t.state)}&nonce=${artery.url_encode(t.nonce)}&code_challenge=${pkce_challenge(t.verifier)?}&code_challenge_method=S256"
+    "${s.authorize}${mark}response_type=code&client_id=${cf.url_encode(client_id)}&redirect_uri=${cf.url_encode(redirect_uri)}&scope=openid%20profile%20email&state=${cf.url_encode(t.state)}&nonce=${cf.url_encode(t.nonce)}&code_challenge=${pkce_challenge(t.verifier)?}&code_challenge_method=S256"
 }
 
 priv fn trip_obj(t: Trip) -> std.json.Value {
@@ -84,15 +84,15 @@ priv fn trip_obj(t: Trip) -> std.json.Value {
 }
 
 /// Seals a trip with the Worker's 32-byte key. `about` separates cookie purposes.
-pub fn seal_trip(key: [u8], about: str, t: Trip) -> str needs { artery.Crypto } fails { artery.BindingError } {
-    b64(artery.seal(key, std.bytes.of_str(about), std.bytes.of_str(std.json.encode<std.json.Value>(trip_obj(t))))?)
+pub fn seal_trip(key: [u8], about: str, t: Trip) -> str needs { cf.Crypto } fails { cf.BindingError } {
+    b64(cf.seal(key, std.bytes.of_str(about), std.bytes.of_str(std.json.encode<std.json.Value>(trip_obj(t))))?)
 }
 
 /// Opens a trip and checks `state` and expiry. Any failure is nothing.
-pub fn open_trip(key: [u8], about: str, sealed_text: str, state: str, now: i64) -> Option<Trip> needs { artery.Crypto } fails { artery.BindingError } {
+pub fn open_trip(key: [u8], about: str, sealed_text: str, state: str, now: i64) -> Option<Trip> needs { cf.Crypto } fails { cf.BindingError } {
     if sealed_text.len() == 0 || state.len() == 0 { return .None }
     let .Some(raw) = unb64(sealed_text) else { return .None }
-    let plain: Vec<u8> = artery.unseal(key, std.bytes.of_str(about), raw) catch { _ => return .None }
+    let plain: Vec<u8> = cf.unseal(key, std.bytes.of_str(about), raw) catch { _ => return .None }
     let text: str = std.text.from_utf8_lossy(plain)
     let .Some(v) = parsed(text) else { return .None }
     let st = text_at(v, "state") ?? ""
@@ -104,7 +104,7 @@ pub fn open_trip(key: [u8], about: str, sealed_text: str, state: str, now: i64) 
 }
 
 /// Checks an ID token as OpenID Connect Core 3.1.3.7 says, and returns its `sub`.
-pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> str needs { artery.Crypto } fails { Refused, artery.BindingError } {
+pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> str needs { cf.Crypto } fails { Refused, cf.BindingError } {
     let parts = jwt.split(".")
     if parts.len() != 3 || jwt.len() > 20000 { fail Refused { why: "the ID token isn't one" } }
     let head = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) ?? std.json.Value.Null
@@ -122,7 +122,7 @@ pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, 
     }
     if found.len() != 1 { fail Refused { why: "the ID token is signed with a key the server doesn't list" } }
     let .Some(sig) = unb64(parts[2]) else { fail Refused { why: "the ID token has no signature" } }
-    if !artery.verify("RS256", found[0], sig, std.bytes.of_str("${parts[0]}.${parts[1]}"))? { fail Refused { why: "the ID token's signature is wrong" } }
+    if !cf.verify_rs256(found[0], sig, std.bytes.of_str("${parts[0]}.${parts[1]}"))? { fail Refused { why: "the ID token's signature is wrong" } }
     let v = parsed(std.text.from_utf8_lossy(unb64(parts[1]) ?? [])) ?? std.json.Value.Null
     if text_at(v, "iss") != .Some(issuer.clone()) { fail Refused { why: "the ID token is from another server" } }
     let ours = text_at(v, "aud") == .Some(client.clone())
@@ -140,19 +140,19 @@ pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, 
 }
 
 /// Exchanges the authorization code for tokens at `s.token`.
-pub fn redeem_code(s: OidcServer, client_id: str, client_secret: str, code: str, redirect_uri: str, verifier: str) -> std.json.Value needs { artery.Fetch } fails { Refused, artery.BindingError } {
-    let headers = artery.Headers.new()
+pub fn redeem_code(s: OidcServer, client_id: str, client_secret: str, code: str, redirect_uri: str, verifier: str) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
+    let headers = cf.Headers.new()
     headers.set("content-type", "application/x-www-form-urlencoded")
     headers.set("accept", "application/json")
-    let form = "grant_type=authorization_code&code=${artery.url_encode(code)}&redirect_uri=${artery.url_encode(redirect_uri)}&client_id=${artery.url_encode(client_id)}&client_secret=${artery.url_encode(client_secret)}&code_verifier=${artery.url_encode(verifier)}"
-    json_res(artery.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) })?
+    let form = "grant_type=authorization_code&code=${cf.url_encode(code)}&redirect_uri=${cf.url_encode(redirect_uri)}&client_id=${cf.url_encode(client_id)}&client_secret=${cf.url_encode(client_secret)}&code_verifier=${cf.url_encode(verifier)}"
+    json_res(cf.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) })?
 }
 
 /// Reads `/userinfo` with the access token and checks it names the same `sub`.
-pub fn userinfo_for(s: OidcServer, token_json: std.json.Value, sub: str) -> std.json.Value needs { artery.Fetch } fails { Refused, artery.BindingError } {
-    let headers = artery.Headers.new()
+pub fn userinfo_for(s: OidcServer, token_json: std.json.Value, sub: str) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
+    let headers = cf.Headers.new()
     headers.set("authorization", "Bearer ${text_at(token_json, "access_token") ?? ""}")
-    let v = json_res(artery.Request { url: s.userinfo.clone(), headers })?
+    let v = json_res(cf.Request { url: s.userinfo.clone(), headers })?
     if text_at(v, "sub") != .Some(sub.clone()) { fail Refused { why: "/userinfo is about someone else" } }
     v
 }

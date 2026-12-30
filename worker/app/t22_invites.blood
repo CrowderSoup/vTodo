@@ -22,7 +22,7 @@ fn t22_admin_set(admin_emails: str) -> Vec<str> {
     out
 }
 
-pub fn t22_auth(o: artery.Durable, token: str, now_iso: str, admin_emails: str) -> T22Auth needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_auth(o: cf.Durable, token: str, now_iso: str, admin_emails: str) -> T22Auth needs { cf.Storage } fails { cf.BindingError } {
     if token.len() == 0 { return T22Auth {} }
     let key = t22_sha(token)
     let rows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ?", [t00_textv(key.clone())])?
@@ -49,7 +49,7 @@ pub fn t22_auth(o: artery.Durable, token: str, now_iso: str, admin_emails: str) 
     T22Auth { logged: true, admin: admin, uid: uid, key: key, raw: raw, display: display, username: username }
 }
 
-pub fn t22_session_msg(o: artery.Durable, auth: T22Auth, msg: str, level: i64, tags: str) needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_session_msg(o: cf.Durable, auth: T22Auth, msg: str, level: i64, tags: str) needs { cf.Storage } fails { cf.BindingError } {
     if !auth.logged || auth.key.len() == 0 { return }
     let .Some(sess) = t00_parse(auth.raw.clone()) else { return }
     let items: Vec<str> = []
@@ -61,10 +61,10 @@ pub fn t22_session_msg(o: artery.Durable, auth: T22Auth, msg: str, level: i64, t
     }
     items.push(t00_jobj([("message", t00_jstr(msg)), ("level", t00_jnum(level)), ("tags", t00_jstr(tags))]))
     let next = t19_json_put(auth.raw.clone(), "_messages", t00_jarr(items))
-    let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(next), t00_textv(auth.key.clone())])?
+    o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(next), t00_textv(auth.key.clone())])?
 }
 
-fn t22_kv_count(o: artery.Durable, key: str, now_epoch: i64) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+fn t22_kv_count(o: cf.Durable, key: str, now_epoch: i64) -> i64 needs { cf.Storage } fails { cf.BindingError } {
     let raw = o.get(key)? ?? ""
     if raw.len() == 0 { return 0 }
     let parts = raw.split(":")
@@ -75,7 +75,7 @@ fn t22_kv_count(o: artery.Durable, key: str, now_epoch: i64) -> i64 needs { arte
     count
 }
 
-fn t22_kv_hit(o: artery.Durable, key: str, limit: i64, window: i64, now_epoch: i64) -> bool needs { artery.Storage } fails { artery.BindingError } {
+fn t22_kv_hit(o: cf.Durable, key: str, limit: i64, window: i64, now_epoch: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
     let raw = o.get(key.clone())? ?? ""
     let mut_end: i64 = now_epoch + window
     let mut_count: i64 = 1
@@ -94,7 +94,7 @@ fn t22_kv_hit(o: artery.Durable, key: str, limit: i64, window: i64, now_epoch: i
     mut_count <= limit
 }
 
-pub fn t22_waitlist_prepare(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_waitlist_prepare(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let raw_email = t00_str_arg(args.clone(), "email", "")
     let ip = t00_str_arg(args.clone(), "ip", "127.0.0.1")
@@ -118,16 +118,16 @@ pub fn t22_waitlist_prepare(o: artery.Durable, args_json: str) -> str needs { ar
     t00_jobj([("ok", "true"), ("kind", t00_jstr(mut_kind)), ("email", t00_jstr(email))])
 }
 
-pub fn t22_waitlist_confirm(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_waitlist_confirm(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let email = vsuite.normalize_email(t00_str_arg(args.clone(), "email", ""))
     let now_iso = t00_str_arg(args, "now_iso", "")
     if email.len() == 0 { return t00_err("bad_email") }
-    let _ = o.exec("INSERT OR IGNORE INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t00_textv(email.clone()), t00_textv(now_iso)])?
+    o.exec("INSERT OR IGNORE INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [t00_textv(email.clone()), t00_textv(now_iso)])?
     t00_ok([("email", t00_jstr(email))])
 }
 
-pub fn t22_signup_mode(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_signup_mode(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -140,13 +140,13 @@ pub fn t22_signup_mode(o: artery.Durable, args_json: str) -> str needs { artery.
         t22_session_msg(o, auth, "Not a valid signup mode.".clone(), 40, "error".clone())?
         return t00_ok([("auth", "true"), ("saved", "false")])
     }
-    let _ = o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
-    let _ = o.exec("UPDATE siteadmin_sitesettings SET signup_mode = ? WHERE id = 1", [t00_textv(mode.clone())])?
+    o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
+    o.exec("UPDATE siteadmin_sitesettings SET signup_mode = ? WHERE id = 1", [t00_textv(mode.clone())])?
     t22_session_msg(o, auth, "Signup mode updated.".clone(), 25, "success".clone())?
     t00_ok([("auth", "true"), ("saved", "true")])
 }
 
-pub fn t22_invite_prepare(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_invite_prepare(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -166,13 +166,13 @@ pub fn t22_invite_prepare(o: artery.Durable, args_json: str) -> str needs { arte
         t22_session_msg(o, auth, "Too many invites sent to that address. Try again later.".clone(), 40, "error".clone())?
         return t00_ok([("auth", "true"), ("sent", "false")])
     }
-    let _ = o.exec("INSERT INTO siteadmin_siteinvite (email, invited_by_id, created_at, expires_at, accepted_at) VALUES (?,?,?,?,NULL)", [t00_textv(email.clone()), t00_value(auth.uid), t00_textv(now_iso.clone()), t00_textv(expires.clone())])?
+    o.exec("INSERT INTO siteadmin_siteinvite (email, invited_by_id, created_at, expires_at, accepted_at) VALUES (?,?,?,?,NULL)", [t00_textv(email.clone()), t00_value(auth.uid), t00_textv(now_iso.clone()), t00_textv(expires.clone())])?
     let id = t00_last_id(o)?
     let inviter = if auth.display.len() > 0 { auth.display.clone() } else { auth.username.clone() }
     t00_ok([("auth", "true"), ("sent", "true"), ("invite_id", t00_jnum(id)), ("email", t00_jstr(email)), ("inviter", t00_jstr(inviter))])
 }
 
-pub fn t22_invite_commit(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_invite_commit(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -188,7 +188,7 @@ pub fn t22_invite_commit(o: artery.Durable, args_json: str) -> str needs { arter
     t00_ok([("auth", "true"), ("invited", t00_jstr(email))])
 }
 
-pub fn t22_invite_rollback(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_invite_rollback(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -196,12 +196,12 @@ pub fn t22_invite_rollback(o: artery.Durable, args_json: str) -> str needs { art
     let invite_id = t00_i64_arg(args, "invite_id", 0)
     let auth = t22_auth(o, token, now_iso, admin_emails)?
     if !auth.logged || !auth.admin { return t00_ok([("auth", "false")]) }
-    if invite_id > 0 { let _ = o.exec("DELETE FROM siteadmin_siteinvite WHERE id = ?", [t00_value(invite_id)])? }
+    if invite_id > 0 { o.exec("DELETE FROM siteadmin_siteinvite WHERE id = ?", [t00_value(invite_id)])? }
     t22_session_msg(o, auth, "Failed to send invite email. Please try again later.".clone(), 40, "error".clone())?
     t00_ok([("auth", "true"), ("deleted", t00_jbool(invite_id > 0))])
 }
 
-pub fn t22_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -212,7 +212,7 @@ pub fn t22_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage
     let base_raw = t19_web_page(o, args_json)?
     let .Some(base) = t00_parse(base_raw.clone()) else { return t00_err("bad_page") }
     if !(t00_value_bool(t00_at(base.clone(), "ok")) ?? false) { return base_raw.clone() }
-    let _ = o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
+    o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
     let srows = o.sql("SELECT signup_mode FROM siteadmin_sitesettings WHERE id = 1", [])?
     let mode = if srows.len() > 0 { srows[0].text("signup_mode") } else { "open".clone() }
     let inv_rows = o.sql("SELECT email, expires_at FROM siteadmin_siteinvite WHERE accepted_at IS NULL AND CAST(COALESCE(strftime('%s', expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) ORDER BY created_at DESC", [t00_textv(now_iso.clone())])?
@@ -245,7 +245,7 @@ pub fn t22_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage
     ])
 }
 
-pub fn t22_admin_check(o: artery.Durable, args_json: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t22_admin_check(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let token = t00_str_arg(args.clone(), "token", "")
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")

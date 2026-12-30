@@ -27,7 +27,7 @@ A personal kanban-style task manager, written in [Blood](https://github.com/anom
 
 ## Development
 
-You need Node 24 or newer, Python 3, Clang and Blood 0.0.19 in `~/.blood/bin`.
+You need Node 24 or newer, Python 3, Clang and Blood 0.0.26 (`worker/workspace.blood` names the version).
 
 ```bash
 cd worker

@@ -1,35 +1,21 @@
 // Worker-held Server-Sent Events stream. The Durable Object holds a hibernating WebSocket
-// (tagged with the channel); the Worker's stream listens to it and forwards each message as an
+// (tagged with who it is for); the Worker's stream listens to it and forwards each message as an
 // SSE event. Heartbeats are produced here, never by calling the object, so they don't wake it.
 // Closing/cancelling the stream closes the WebSocket, which lets the object clean up on close.
 const enc = new TextEncoder();
 
 /**
- * @param {Request} request
- * @param {DurableObjectStub} stub
- * @param {{channel?: string, sseEvent?: string, heartbeatMs?: number, maxMs?: number, retryMs?: number}} opts
+ * Answers `request` with a stream of what the object sends to `tags`.
+ * @param {{tags: string[], sseEvent: string, heartbeatMs: number, maxMs: number, retryMs: number}} options
  * @returns {Promise<Response>}
  */
-export async function openSse(request, stub, opts = {}) {
-	const channel = opts.channel ?? "changed";
-	const name = opts.name ?? "global";
-	const sseEvent = opts.sseEvent ?? "changed";
-	const heartbeatMs = Math.max(0, Number(opts.heartbeatMs ?? 10000));
-	const maxMs = Math.max(1000, Number(opts.maxMs ?? 30 * 60 * 1000));
-	const retryMs = Math.max(0, Number(opts.retryMs ?? 5000));
-
-	// Connect the Worker to the object over a hibernatable WebSocket. The object accepts it
-	// with channel as its tag; the runtime keeps it alive across object eviction.
-	const headers = new Headers();
-	headers.set("upgrade", "websocket");
-	headers.set("x-artery-name", encodeURIComponent(name));
-	const tags = [channel, ...(opts.tags ?? [])].filter(Boolean).map((t) => encodeURIComponent(t)).join(",");
-	headers.set("x-artery-tags", tags);
+export async function openSse(request, stub, { tags, sseEvent, heartbeatMs, maxMs, retryMs }) {
+	const headers = new Headers({ upgrade: "websocket", "x-live-tags": JSON.stringify(tags) });
 	let ws;
 	{
 		let resp;
 		try {
-			resp = await stub.fetch(new Request("http://vsuite-live/ws", { headers }));
+			resp = await stub.fetch(new Request("http://object/live", { headers }));
 		} catch (e) {
 			return new Response("live updates aren't available\n", { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 		}

@@ -1,7 +1,7 @@
 # The vTodo Worker
 
-Website, REST API (`/api/v1/`), OAuth (`/o/`) and MCP server (`/mcp`), written in Blood with
-artery-workers. One SQLite Durable Object (`Data`) holds every table. Attachments are in vUpload,
+Website, REST API (`/api/v1/`), OAuth (`/o/`) and MCP server (`/mcp`), written in Blood.
+One SQLite Durable Object (`Data`) holds every table. Attachments are in vUpload,
 reached through a service binding.
 
 ## Layout
@@ -11,12 +11,16 @@ reached through a service binding.
   accounts and sign-in, `t06`/`t07` OAuth and device sign-in, `t08`-`t13` workspaces, fields, tasks,
   dependencies and iCalendar, `t14`-`t16` attachments, REST API and comments, `t17` MCP,
   `t19`-`t22` web pages, `t23` scheduled jobs, Google Calendar and the nightly export
-- `worker.js` — the entry point around the Blood module: gzip, headers, the object's class
+- `packages/cf/` — what the app knows of Cloudflare: requests and answers, the object's storage,
+  fetch, crypto. Built on blood-web
+- `packages/cf_host/` — the JavaScript side of that: `cloudflare.js`, and blood-web's
+  `blood-worker.js` with host functions added
+- `packages/worker/` — what the module exports: requests, object operations
+- `packages/vsuite/` — sign-in, sessions, addresses, mail and sorting
+- `worker.js` — the entry point around the Blood module: gzip, headers, live updates, the object's class
 - `migrations/` — the database, as numbered SQL files. Each runs once, when the object starts
 - `static/` — images, scripts and styles, served under hashed names
-- `vendor/vsuite/` — Blood shared by the vSuite apps. Don't edit the copy
 - `tools/` — generators the build runs, plus `gen_slug.py` and `gen_zones.py`, run by hand
-- `patches/` — changes to artery-workers, applied by `npm ci`
 - `move/` — restoring from a backup, see [move/README.md](move/README.md)
 - `dev/` — the checks
 - `browser/` — the browser tests, their made-up data and their pictures
@@ -26,6 +30,14 @@ don't edit them.
 
 Some names and formats come from the Django app this replaced and have to stay, because existing
 data uses them: tables such as `django_session`, password hashes, signed links and slugs.
+
+## Operations on the object
+
+The Worker reaches the data only with `Data.call("name", args)`, JSON in and out. `app/t01_ops.blood`
+lists every operation, in four tables: also while vTodo is closed or only while it is open, and one
+transaction or allowed to wait. To add one, write the function and put it in a table. The build
+stops when one that writes isn't a transaction, or has no receipt (which makes a repeated call safe)
+and no reason why not in `tools/gen_gate.mjs`.
 
 ## Checks
 

@@ -22,7 +22,7 @@ pub struct T20mWho {
 /// Session, account, time zone and active workspace, as Django's middlewares leave them.
 /// status 401: not signed in. status 404: an X-Workspace-Id that isn't one of theirs.
 /// Writes nothing: t20m_keep_session does, after the caller's own checks.
-pub fn t20m_bind(o: artery.Durable, args: std.json.Value) -> T20mWho needs { artery.Storage, artery.Intl } fails { artery.BindingError } {
+pub fn t20m_bind(o: cf.Durable, args: std.json.Value) -> T20mWho needs { cf.Storage, cf.Intl } fails { cf.BindingError } {
     let token = t00_str_arg(args.clone(), "token", "")
     if token.len() == 0 { return T20mWho {} }
     let now_iso = t00_str_arg(args.clone(), "now_iso", "")
@@ -38,7 +38,7 @@ pub fn t20m_bind(o: artery.Durable, args: std.json.Value) -> T20mWho needs { art
     let zone = urows[0].text("timezone")
     let tz = if zone.len() > 0 && t02_zone_valid(zone.clone()) { zone } else { "UTC".clone() }
     let now_sec = t00_i64_arg(args.clone(), "now_sec", 0)
-    let wall = try { t02_epoch_to_wall(tz.clone(), now_sec)? } catch { artery.BindingError { .. } => now_iso.clone() }
+    let wall = try { t02_epoch_to_wall(tz.clone(), now_sec)? } catch { cf.BindingError { .. } => now_iso.clone() }
     let today = if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01".clone() }
     let header = vsuite.trim(t00_str_arg(args.clone(), "workspace_header", ""))
     let stored = t19_parse_i(t00_str_arg(doc.clone(), "active_workspace_id", ""), t00_i64_arg(doc.clone(), "active_workspace_id", 0))
@@ -57,9 +57,9 @@ pub fn t20m_bind(o: artery.Durable, args: std.json.Value) -> T20mWho needs { art
     }
 }
 
-pub fn t20m_keep_session(o: artery.Durable, who: T20mWho) needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_keep_session(o: cf.Durable, who: T20mWho) needs { cf.Storage } fails { cf.BindingError } {
     if who.sess_changed {
-        let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(who.sess.clone()), t00_textv(who.key.clone())])?
+        o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(who.sess.clone()), t00_textv(who.key.clone())])?
     }
 }
 
@@ -102,7 +102,7 @@ pub struct T20mMine {
 }
 
 /// The workspaces they are in, which they can write, and which have only one member (mine_q).
-pub fn t20m_mine(o: artery.Durable, uid: i64) -> T20mMine needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_mine(o: cf.Durable, uid: i64) -> T20mMine needs { cf.Storage } fails { cf.BindingError } {
     let spaces = t10_spaces(o, uid)?
     let ids: Vec<str> = []
     let writable: Vec<i64> = []
@@ -124,7 +124,7 @@ pub fn t20m_mine_sql() -> str {
     "(t.assignee_id = ? OR (t.assignee_id IS NULL AND (t.user_id = ? OR t.workspace_id IN (SELECT value FROM json_each(?)))))"
 }
 
-pub fn t20m_mine_params(uid: i64, mine: T20mMine) -> Vec<artery.Value> {
+pub fn t20m_mine_params(uid: i64, mine: T20mMine) -> Vec<cf.Value> {
     [t00_textv(mine.ids.clone()), t00_value(uid), t00_value(uid), t00_textv(mine.solo.clone())]
 }
 
@@ -132,7 +132,7 @@ pub fn t20m_select() -> str {
     "SELECT t.id AS id, t.title AS title, t.status AS status, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.completed_at AS completed_at, t.project_id AS project_id, p.name AS p_name, p.color AS p_color, t.workspace_id AS ws_id, w.name AS ws_name, w.kind AS ws_kind, (SELECT COUNT(*) FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE d.blocked_id = t.id AND b.is_archived = 0 AND b.completed_at IS NULL) AS blocker_count FROM tasks_task t JOIN workspaces_workspace w ON w.id = t.workspace_id LEFT JOIN tasks_project p ON p.id = t.project_id"
 }
 
-pub fn t20m_row(r: artery.Row, writable: Vec<i64>) -> str {
+pub fn t20m_row(r: cf.Row, writable: Vec<i64>) -> str {
     let ws = r.int("ws_id")
     let can = false
     for id in writable.clone() { if id == ws { can = true } }
@@ -153,14 +153,14 @@ pub fn t20m_row(r: artery.Row, writable: Vec<i64>) -> str {
 }
 
 /// my_work_context: what is due within a week or in progress, and Later only counted.
-pub fn t20m_mywork(o: artery.Durable, uid: i64, today: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_mywork(o: cf.Durable, uid: i64, today: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let mine = t20m_mine(o, uid)?
     let soon = t19_date_add_days(today.clone(), 7)
     let base = "t.workspace_id IN (SELECT value FROM json_each(?)) AND t.is_archived = 0 AND t.completed_at IS NULL AND ${t20m_mine_sql()}"
     let later = "((t.due_date IS NULL OR t.due_date > ?) AND t.status <> 'in_progress')"
     // Group 0 overdue, 1 today, 2 in progress without a date soon, 3 the next week.
     let grp = "(CASE WHEN t.due_date < ? THEN 0 WHEN t.due_date = ? THEN 1 WHEN t.due_date <= ? THEN 3 ELSE 2 END)"
-    let params: Vec<artery.Value> = [t00_textv(today.clone()), t00_textv(today.clone()), t00_textv(soon.clone())]
+    let params: Vec<cf.Value> = [t00_textv(today.clone()), t00_textv(today.clone()), t00_textv(soon.clone())]
     for p in t20m_mine_params(uid, mine.clone()) { params.push(p.clone()) }
     params.push(t00_textv(soon.clone()))
     let rows = o.sql("SELECT *, ${grp.replace("t.due_date", "x.due_date")} AS grp FROM (${t20m_select().replace("FROM tasks_task t JOIN", ", t.\"order\" AS ord, t.created_at AS created FROM tasks_task t JOIN")} WHERE ${base} AND NOT ${later}) x ORDER BY grp, x.due_date IS NULL, x.due_date, CASE WHEN grp <> 2 THEN x.due_time IS NULL END, CASE WHEN grp <> 2 THEN x.due_time END, x.ord, x.created, x.id", params)?
@@ -197,7 +197,7 @@ pub fn t20m_mywork(o: artery.Durable, uid: i64, today: str) -> str needs { arter
 }
 
 /// later_page: one page of Later, dated first, soonest first, then by workspace.
-pub fn t20m_later_rows(o: artery.Durable, uid: i64, today: str, page: i64) -> (Vec<str>, bool) needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_later_rows(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<str>, bool) needs { cf.Storage } fails { cf.BindingError } {
     let mine = t20m_mine(o, uid)?
     let soon = t19_date_add_days(today, 7)
     let params = t20m_mine_params(uid, mine.clone())
@@ -213,7 +213,7 @@ pub fn t20m_later_rows(o: artery.Durable, uid: i64, today: str, page: i64) -> (V
 /// What templates/base.html needs on a page that is no workspace's own: the person, every
 /// workspace with its Inbox and projects, the active workspace's rights and the messages,
 /// which drawing the page uses up.
-pub fn t20m_frame(o: artery.Durable, mut who: T20mWho, admin_emails: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_frame(o: cf.Durable, mut who: T20mWho, admin_emails: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let urows = o.sql("SELECT username, display_name, avatar_url FROM users_user WHERE id = ?", [t00_value(who.uid)])?
     let u = urows[0].clone()
     let spaces: Vec<T19Space> = []
@@ -289,7 +289,7 @@ pub struct T20mProject {
 }
 
 /// Projects that aren't archived in these workspaces, by name (Project.Meta: Lower("name")).
-pub fn t20m_projects(o: artery.Durable, ids: str) -> Vec<T20mProject> needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_projects(o: cf.Durable, ids: str) -> Vec<T20mProject> needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id, workspace_id, name, color FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (SELECT value FROM json_each(?)) ORDER BY id", [t00_textv(ids)])?
     let out: Vec<T20mProject> = []
     for r in rows { out.push(T20mProject { id: r.int("id"), ws_id: r.int("workspace_id"), name: r.text("name"), color: r.text("color"), key: t20m_collate_key(r.text("name")) }) }
@@ -304,7 +304,7 @@ fn t20m_answer(who: T20mWho, data: str) -> str {
 fn t20m_no(status: i64) -> str { t00_jobj([("ok", "false"), ("status", t00_jnum(status))]) }
 
 /// My work and a page of Later.
-pub fn t20m_page(o: artery.Durable, args_json: str) -> str needs { artery.Storage, artery.Intl } fails { artery.BindingError } {
+pub fn t20m_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Intl } fails { cf.BindingError } {
     let args = t00_parse(args_json) ?? std.json.Value.Null
     let who = t20m_bind(o, args.clone())?
     if !who.ok { return t20m_no(who.status) }
@@ -327,7 +327,7 @@ pub fn t20m_page(o: artery.Durable, args_json: str) -> str needs { artery.Storag
 
 /// MyWorkCompleteView: tick a task off, whichever workspace it is in. Everything is checked
 /// before the first write. Runs as one atomic operation.
-pub fn t20m_complete(o: artery.Durable, args_json: str) -> str needs { artery.Sockets, artery.Storage, artery.Intl } fails { artery.BindingError } {
+pub fn t20m_complete(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.Storage, cf.Intl } fails { cf.BindingError } {
     let args = t00_parse(args_json) ?? std.json.Value.Null
     let who = t20m_bind(o, args.clone())?
     if !who.ok && who.status == 401 { return t20m_no(401) }
@@ -374,13 +374,13 @@ pub fn t20m_complete(o: artery.Durable, args_json: str) -> str needs { artery.So
     answer
 }
 
-pub fn t20m_max_id(o: artery.Durable, table: str) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_max_id(o: cf.Durable, table: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM ${table}", [])?
     rows[0].int("m")
 }
 
 /// The signed-in account even when the workspace header was refused.
-pub fn t20m_session_uid(o: artery.Durable, args: std.json.Value) -> i64 needs { artery.Storage } fails { artery.BindingError } {
+pub fn t20m_session_uid(o: cf.Durable, args: std.json.Value) -> i64 needs { cf.Storage } fails { cf.BindingError } {
     let token = t00_str_arg(args, "token", "")
     let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
     let rows = o.sql("SELECT session_data FROM django_session WHERE session_key = ?", [t00_textv(key)])?

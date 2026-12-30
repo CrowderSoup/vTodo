@@ -1,0 +1,70 @@
+/// A Durable Object: calls to it, and inside it its storage (SQLite, keys and the alarm) and its sockets.
+// Adapted from Artery (https://github.com/matthewp/artery), MIT: see LICENSE-Artery.
+namespace cf
+
+/// Calls to an object from outside: `env[binding].run(op, args)`, which the Worker's own JavaScript provides.
+pub service Objects { fn call(binding: str, op: str, args: str) -> str fails { BindingError }; }
+
+/// The object that is running. A function that takes one can only run inside the object, and reaches its storage
+/// and sockets through it: `o.sql(..)`, `o.get(key)`, `o.broadcast(..)`.
+pub struct Durable {}
+
+/// One stored key and its value.
+pub struct Stored {
+    pub key: str
+    pub value: str
+}
+
+pub service Storage {
+    fn get(key: str) -> Option<str> fails { BindingError };
+    fn put(key: str, value: str) fails { BindingError };
+    fn delete(key: str) fails { BindingError };
+    /// The keys that start with `prefix`, in order: at most `limit`, or all for 0.
+    fn list(prefix: str, limit: u32) -> Vec<Stored> fails { BindingError };
+    /// A statement's rows.
+    fn sql(query: str, params: Vec<Value>) -> Vec<Row> fails { BindingError };
+    /// A statement run for what it does.
+    fn exec(query: str, params: Vec<Value>) fails { BindingError };
+    /// In an operation that is one transaction: nothing it writes is kept, but its answer still reaches the caller.
+    fn rollback() fails { BindingError };
+    /// The alarm, at `at_ms` (since 1970), in place of the one there was. It waits, so not in a transaction.
+    fn set_alarm(at_ms: u64) fails { BindingError };
+    fn cancel_alarm() fails { BindingError };
+}
+
+/// The object's open WebSockets, each with the tags it was opened with.
+pub service Sockets {
+    /// Sends `text` to those tagged `tag`.
+    fn broadcast(tag: str, text: str) fails { BindingError };
+    fn count() -> i64 fails { BindingError };
+    fn close_all(code: u32, reason: str) fails { BindingError };
+}
+
+pub fn Durable.get(o: Durable, key: str) -> Option<str> needs { Storage } fails { BindingError } { let _ = o; Storage.get(key)? }
+pub fn Durable.put(o: Durable, key: str, value: str) needs { Storage } fails { BindingError } { let _ = o; Storage.put(key, value)? }
+pub fn Durable.delete(o: Durable, key: str) needs { Storage } fails { BindingError } { let _ = o; Storage.delete(key)? }
+pub fn Durable.list(o: Durable, prefix: str, limit: u32) -> Vec<Stored> needs { Storage } fails { BindingError } { let _ = o; Storage.list(prefix, limit)? }
+pub fn Durable.sql(o: Durable, query: str, params: Vec<Value>) -> Vec<Row> needs { Storage } fails { BindingError } { let _ = o; Storage.sql(query, params)? }
+pub fn Durable.exec(o: Durable, query: str, params: Vec<Value>) needs { Storage } fails { BindingError } { let _ = o; Storage.exec(query, params)? }
+/// How many rows the last statement added, changed or deleted.
+pub fn Durable.changed(o: Durable) -> i64 needs { Storage } fails { BindingError } { o.sql("SELECT changes() AS n", [])?[0].int("n") }
+/// The id of the last row that was added.
+pub fn Durable.last_id(o: Durable) -> i64 needs { Storage } fails { BindingError } { o.sql("SELECT last_insert_rowid() AS id", [])?[0].int("id") }
+pub fn Durable.rollback(o: Durable) needs { Storage } fails { BindingError } { let _ = o; Storage.rollback()? }
+pub fn Durable.set_alarm(o: Durable, at_ms: u64) needs { Storage } fails { BindingError } { let _ = o; Storage.set_alarm(at_ms)? }
+pub fn Durable.cancel_alarm(o: Durable) needs { Storage } fails { BindingError } { let _ = o; Storage.cancel_alarm()? }
+pub fn Durable.broadcast(o: Durable, tag: str, text: str) needs { Sockets } fails { BindingError } { let _ = o; Sockets.broadcast(tag, text)? }
+pub fn Durable.socket_count(o: Durable) -> i64 needs { Sockets } fails { BindingError } { let _ = o; Sockets.count()? }
+pub fn Durable.close_sockets(o: Durable, code: u32, reason: str) needs { Sockets } fails { BindingError } { let _ = o; Sockets.close_all(code, reason)? }
+
+/// What `list` gives, as cloudflare.js writes it: how many, then each key and value.
+pub fn decode_stored(b: [u8]) -> Vec<Stored> fails { std.Malformed } {
+    let at: u64 = 0
+    let n: u64 = wire_u32(b, mut at)?
+    let out: Vec<Stored> = []
+    for _ in 0..n {
+        let key: str = wire_str(b, mut at)?
+        out.push(Stored { key, value: wire_str(b, mut at)? })
+    }
+    out
+}

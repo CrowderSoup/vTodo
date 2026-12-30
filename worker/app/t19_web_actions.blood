@@ -53,7 +53,7 @@ fn t19_a_ok(status: i64, action_json: str, snapshot_json: str) -> str {
 }
 
 /// The page as JSON text: it goes on as it is, reading and writing it again would double the time.
-fn t19_snapshot(o: artery.Durable, token: str, view: str, query: str, now_iso: str, ws_header: str, today: str, admin: str, target_ws: i64 = 0, only_task: i64 = 0) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t19_snapshot(o: cf.Durable, token: str, view: str, query: str, now_iso: str, ws_header: str, today: str, admin: str, target_ws: i64 = 0, only_task: i64 = 0) -> str needs { cf.Storage } fails { cf.BindingError } {
     // snapshot is read by calling t19_web_page after the mutation, still inside this atomic call
     let page = if view == "list" { "list".clone() } else if view == "board" { "board".clone() } else { "t20".clone() }
     if page == "board" || page == "list" {
@@ -69,7 +69,7 @@ fn t19_snapshot(o: artery.Durable, token: str, view: str, query: str, now_iso: s
     "null"
 }
 
-fn t19_board_of(o: artery.Durable, board_id: i64) -> (i64, bool) needs { artery.Storage } fails { artery.BindingError } {
+fn t19_board_of(o: cf.Durable, board_id: i64) -> (i64, bool) needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id, workspace_id FROM boards_board WHERE id = ? LIMIT 1", [t00_value(board_id)])?
     if rows.len() == 0 { return (0, false) }
     (rows[0].int("workspace_id"), true)
@@ -92,13 +92,13 @@ fn t19_save_filter_to_session(sess: std.json.Value, board_id: i64, f: T19Filter)
     t19_session_save_filter(old, board_id, t19_filter_to_config(f))
 }
 
-fn t19_task_in_active(o: artery.Durable, task_id: i64, ws: i64) -> Option<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+fn t19_task_in_active(o: cf.Durable, task_id: i64, ws: i64) -> Option<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
     let rows = o.sql("SELECT id, user_id, workspace_id, title, notes, status, due_date, due_time, tags, recurrence_days, recurrence_from, project_id, assignee_id, field_values, field_reasons, is_archived FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [t00_value(task_id), t00_value(ws)])?
     if rows.len() == 0 { return .None }
     .Some(rows[0].clone())
 }
 
-fn t19_test_snapshot_raw(o: artery.Durable) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t19_test_snapshot_raw(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
     let parts: Vec<str> = []
     for t in t01_table_names() {
         let cols = t01_columns_of(t.clone())
@@ -118,13 +118,13 @@ fn t19_test_snapshot_raw(o: artery.Durable) -> str needs { artery.Storage } fail
     "{\"tables\":{${std.text.join(parts, ",")}},\"sequences\":[${std.text.join(seqparts, ",")}]}"
 }
 
-fn t19_test_restore_raw(o: artery.Durable, raw: str) -> str needs { artery.Storage } fails { artery.BindingError } {
+fn t19_test_restore_raw(o: cf.Durable, raw: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let .Some(doc) = t00_parse(raw.clone()) else { return t00_err("bad_snapshot") }
     let .Some(tables_val) = t00_val_at(doc.clone(), "tables") else { return t00_err("bad_snapshot") }
     let .Object { keys, values } = tables_val else { return t00_err("bad_snapshot") }
-    let _ = o.exec("PRAGMA defer_foreign_keys = ON", [])?
+    o.exec("PRAGMA defer_foreign_keys = ON", [])?
     for t in t01_table_names() {
-        let _ = o.exec("DELETE FROM \"${t}\"", [])?
+        o.exec("DELETE FROM \"${t}\"", [])?
     }
     for i in 0..keys.len() {
         let rows_json = t02_json_encode_value(values[i].clone(), false)
@@ -138,16 +138,16 @@ fn t19_test_restore_raw(o: artery.Durable, raw: str) -> str needs { artery.Stora
             exprs.push("json_extract(je.value, '$[${j}]')")
         }
         let sql = "INSERT INTO \"${t}\" (${std.text.join(qcols, ",")}) SELECT ${std.text.join(exprs, ",")} FROM json_each(?) je ORDER BY CAST(je.key AS INTEGER)"
-        let _ = o.exec(sql, [t00_textv(rows_json)])?
+        o.exec(sql, [t00_textv(rows_json)])?
     }
-    let _ = o.exec("DELETE FROM sqlite_sequence", [])?
+    o.exec("DELETE FROM sqlite_sequence", [])?
     match t00_val_at(doc.clone(), "sequences") {
         .Some(.List { items }) => {
             for j in 0..items.len() {
                 let it = items[j].clone()
                 let name = t00_str_arg(it.clone(), "name", "")
                 let seq = t00_i64_arg(it, "seq", 0)
-                let _ = o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?,?)", [t00_textv(name), t00_value(seq)])?
+                o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES (?,?)", [t00_textv(name), t00_value(seq)])?
             }
         },
         _ => {},
@@ -157,7 +157,7 @@ fn t19_test_restore_raw(o: artery.Durable, raw: str) -> str needs { artery.Stora
     t00_ok([("restored", "true")])
 }
 
-fn t19_dest_parse(o: artery.Durable, uid: i64, raw_in: str) -> (bool, str, i64, i64, i64, str) needs { artery.Storage } fails { artery.BindingError } {
+fn t19_dest_parse(o: cf.Durable, uid: i64, raw_in: str) -> (bool, str, i64, i64, i64, str) needs { cf.Storage } fails { cf.BindingError } {
     let raw = vsuite.trim(raw_in.clone())
     let mut_kind = "inbox".clone()
     let mut_pk = raw.clone()
@@ -196,7 +196,7 @@ fn t19_dest_parse(o: artery.Durable, uid: i64, raw_in: str) -> (bool, str, i64, 
     (false, "No such project.".clone(), 404, 0, 0, "".clone())
 }
 
-pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Sockets, artery.Storage, artery.Intl } fails { artery.BindingError } {
+pub fn t19_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.Storage, cf.Intl } fails { cf.BindingError } {
     let .Some(args) = t00_parse(args_json) else { return t00_err("bad_json") }
     let test_action = t00_str_arg(args.clone(), "action", "")
     let test_mode = t00_value_bool(t00_at(args.clone(), "test_mode")) ?? false
@@ -215,11 +215,11 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         return t19_test_restore_raw(o, base.clone())?
     }
     if test_action == "__test_deactivate_member" {
-        let _ = o.exec("UPDATE users_user SET is_active = 0 WHERE id = 2", [])?
+        o.exec("UPDATE users_user SET is_active = 0 WHERE id = 2", [])?
         return t00_ok([("deactivated", "true")])
     }
     if test_action == "__test_member_viewer" {
-        let _ = o.exec("UPDATE workspaces_membership SET role = 'viewer' WHERE workspace_id = 14 AND user_id = 2", [])?
+        o.exec("UPDATE workspaces_membership SET role = 'viewer' WHERE workspace_id = 14 AND user_id = 2", [])?
         return t00_ok([("changed", "true")])
     }
     let token = t00_str_arg(args.clone(), "token", "")
@@ -274,14 +274,14 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
     // The active workspace may fall back to the personal one; Django saves that in the session.
     if active.changed && ws_header.len() == 0 {
         mut_sess = t19_json_put(mut_sess, "active_workspace_id", t00_jnum(ws))
-        let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
+        o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
     }
     let mut_sess_doc = t00_parse(mut_sess.clone()) ?? sess_doc.clone()
     // Local date in the acting person's time zone (Django's TimezoneMiddleware), like the API fix.
     let now_epoch = if now_epoch_arg > 0 { now_epoch_arg } else { t10_iso_epoch(now_iso.clone()) }
     let tz_raw = uinfo[0].text("timezone")
     let tz_use = if tz_raw.len() > 0 && t02_zone_valid(tz_raw.clone()) { tz_raw } else { "UTC".clone() }
-    let wall = try { t02_epoch_to_wall(tz_use.clone(), now_epoch)? } catch { artery.BindingError { .. } => now_iso.clone() }
+    let wall = try { t02_epoch_to_wall(tz_use.clone(), now_epoch)? } catch { cf.BindingError { .. } => now_iso.clone() }
     let local_date = if wall.len() >= 10 { wall[0..10].clone() } else { now_iso[0..10].clone() }
     let today = local_date.clone()
     let mut_status: i64 = 200
@@ -303,7 +303,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             let atts = o.sql("SELECT COUNT(*) AS n FROM attachments_attachment WHERE comment_id = ?", [t00_value(comment_id)])?
             let n = if atts.len() > 0 { atts[0].int("n") } else { 0 }
             if n == 0 {
-                let _ = o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
+                o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [t00_value(comment_id)])?
                 mut_cid = 0
             }
         }
@@ -432,7 +432,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         mut_sess = t19_save_filter_to_session(mut_sess_doc.clone(), board_id, mut_f.clone())
         mut_sess_doc = t00_parse(mut_sess.clone()) ?? mut_sess_doc
         if mut_sess != sess_raw {
-            let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
+            o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
         }
         let rview = if action == "group_toggle" { "list".clone() } else { view.clone() }
         let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
@@ -460,13 +460,13 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 let cfg = t19_filter_to_config(stored)
                 let existing = o.sql("SELECT id FROM boards_savedfilter WHERE board_id = ? AND name = ? LIMIT 1", [t00_value(board), t00_textv(name.clone())])?
                 if existing.len() > 0 {
-                    let _ = o.exec("UPDATE boards_savedfilter SET filter_config = ? WHERE id = ?", [t00_textv(cfg.clone()), t00_value(existing[0].int("id"))])?
+                    o.exec("UPDATE boards_savedfilter SET filter_config = ? WHERE id = ?", [t00_textv(cfg.clone()), t00_value(existing[0].int("id"))])?
                 } else {
-                    let _ = o.exec("INSERT INTO boards_savedfilter (name, filter_config, created_at, board_id) VALUES (?,?,?,?)", [t00_textv(name.clone()), t00_textv(cfg), t00_textv(now.clone()), t00_value(board)])?
+                    o.exec("INSERT INTO boards_savedfilter (name, filter_config, created_at, board_id) VALUES (?,?,?,?)", [t00_textv(name.clone()), t00_textv(cfg), t00_textv(now.clone()), t00_value(board)])?
                 }
             }
         } else if action == "saved_filter_delete" {
-            let _ = o.exec("DELETE FROM boards_savedfilter WHERE id = ?", [t00_value(pk)])?
+            o.exec("DELETE FROM boards_savedfilter WHERE id = ?", [t00_value(pk)])?
         } else {
             let rows = o.sql("SELECT filter_config FROM boards_savedfilter WHERE id = ?", [t00_value(pk)])?
             if rows.len() == 0 { return t19_a_err(404, "No such saved view.") }
@@ -478,7 +478,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             mut_sess = t19_save_filter_to_session(mut_sess_doc.clone(), board, loaded)
             mut_sess_doc = t00_parse(mut_sess.clone()) ?? mut_sess_doc
             if mut_sess != sess_raw {
-                let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
+                o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
             }
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
@@ -511,7 +511,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         mut_sess = t19_save_filter_to_session(mut_sess_doc.clone(), mut_board_id, mut_f)
         mut_sess_doc = t00_parse(mut_sess.clone()) ?? mut_sess_doc
         if mut_sess != sess_raw {
-            let _ = o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
+            o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [t00_textv(mut_sess.clone()), t00_textv(key.clone())])?
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
         let sn = t19_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_lws)?;
@@ -526,7 +526,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
         let rows = o.sql("SELECT t.id AS id, t.user_id AS user_id, t.title AS title FROM tasks_task t WHERE ${scope_sql} ORDER BY t.\"order\", t.created_at, t.id", scope_params)?
         for i in 0..rows.len() {
             let r = rows[i].clone()
-            let _ = o.exec("UPDATE tasks_task SET is_archived = 1 WHERE id = ?", [t00_value(r.int("id"))])?
+            o.exec("UPDATE tasks_task SET is_archived = 1 WHERE id = ?", [t00_value(r.int("id"))])?
             t10_activity(o, r.int("id"), r.int("id"), if r.is_null("user_id") { 0 } else { r.int("user_id") }, bws, uid, "web".clone(), "archived", "", "", "", now.clone())?
         }
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
@@ -654,7 +654,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                     let variant = "89ab"[((t19_parse_i(mut_uid[19..20].clone(), 0) % 4)).to_u64()..((t19_parse_i(mut_uid[19..20].clone(), 0) % 4) + 1).to_u64()].clone()
                     mut_uid = "${mut_uid[0..14]}4${mut_uid[15..19]}${variant}${mut_uid[20..36]}"
                 }
-                let _ = o.exec("UPDATE tasks_task SET notes = ?, \"order\" = 0, ical_uid = ? WHERE id = ?", [t00_textv(f_notes.clone()), t00_textv(mut_uid.clone()), t00_value(tid)])?
+                o.exec("UPDATE tasks_task SET notes = ?, \"order\" = 0, ical_uid = ? WHERE id = ?", [t00_textv(f_notes.clone()), t00_textv(mut_uid.clone()), t00_value(tid)])?
                 let panel_ctx = t19_obj_task_ctx(o, uid, tid, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
                 let mut_pairs2: Vec<(str, str)> = [
                     ("kind", t00_jstr("panel_create")), ("mode", t00_jstr("success")), ("task_id", t00_jnum(tid)),
@@ -710,7 +710,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             return t19_a_err(422, "")
         }
         let tid = t19_jint(t00_at(v, "task"), "id")
-        let _ = o.exec("UPDATE tasks_task SET \"order\" = 0 WHERE id = ?", [t00_value(tid)])?
+        o.exec("UPDATE tasks_task SET \"order\" = 0 WHERE id = ?", [t00_value(tid)])?
         let _ = t19_obj_fix_ical_uid(o, tid)?
         let ctx = t19_obj_task_card_ctx(o, uid, tid, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
         mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_create")), ("task_id", t00_jnum(tid)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
@@ -765,7 +765,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             return t19_a_err(422, "")
         }
         if notes_raw != old_notes {
-            let _ = o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [t00_textv(notes_raw.clone()), t00_value(task_id)])?
+            o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [t00_textv(notes_raw.clone()), t00_value(task_id)])?
         }
         let ctx = t19_obj_task_card_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch)?
         mut_resp = t19_a_ok(200, t00_jobj([("kind", t00_jstr("task_update")), ("task_id", t00_jnum(task_id)), ("context", ctx.clone()), ("session_changed", "false")]), "null".clone());
@@ -877,10 +877,10 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             } else { return t19_a_err(422, "") }
         } else {
             if notes_raw != old_notes {
-                let _ = o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [t00_textv(notes_raw.clone()), t00_value(task_id)])?
+                o.exec("UPDATE tasks_task SET notes = ? WHERE id = ?", [t00_textv(notes_raw.clone()), t00_value(task_id)])?
             }
             if old_owner != uid {
-                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { artery.Value.Null }, t00_value(mut_before_max), t00_value(uid)])?
+                o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { cf.Value.Null }, t00_value(mut_before_max), t00_value(uid)])?
             }
             let panel_ctx = t19_obj_task_ctx(o, uid, task_id, ws, can_write, can_admin, mut_sess_doc.clone(), today.clone(), tz_use.clone(), now_iso.clone(), now_epoch, att_enabled)?
             let mut_pairs2: Vec<(str, str)> = [
@@ -942,7 +942,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 mut_field_error = true
                 mut_field_err_msg = t00_str_arg(v, "message", "")
             } else if old_owner != uid {
-                let _ = o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { artery.Value.Null }, t00_value(max_act), t00_value(uid)])?
+                o.exec("UPDATE tasks_taskactivity SET user_id = ? WHERE id > ? AND user_id = ?", [if old_owner > 0 { t00_value(old_owner) } else { cf.Value.Null }, t00_value(max_act), t00_value(uid)])?
             }
         } else {
             let max_t_row = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM tasks_task", [])?
@@ -1023,7 +1023,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
             let prows = o.sql("SELECT id FROM attachments_pendingdeletion WHERE id > ? ORDER BY id", [t00_value(max_pending)])?
             for i in 0..prows.len() {
                 if i < files_before.len() {
-                    let _ = o.exec("UPDATE attachments_pendingdeletion SET target = ? WHERE id = ?", [t00_textv(files_before[i].text("file_id")), t00_value(prows[i].int("id"))])?
+                    o.exec("UPDATE attachments_pendingdeletion SET target = ? WHERE id = ?", [t00_textv(files_before[i].text("file_id")), t00_value(prows[i].int("id"))])?
                 }
             }
         }
@@ -1361,7 +1361,7 @@ pub fn t19_action(o: artery.Durable, args_json: str) -> str needs { artery.Socke
                 let prows = o.sql("SELECT id FROM attachments_pendingdeletion WHERE id > ? ORDER BY id", [t00_value(max_pending)])?
                 for i in 0..prows.len() {
                     if i < files_before.len() {
-                        let _ = o.exec("UPDATE attachments_pendingdeletion SET target = ? WHERE id = ?", [t00_textv(files_before[i].text("file_id")), t00_value(prows[i].int("id"))])?
+                        o.exec("UPDATE attachments_pendingdeletion SET target = ? WHERE id = ?", [t00_textv(files_before[i].text("file_id")), t00_value(prows[i].int("id"))])?
                     }
                 }
             }
@@ -1560,12 +1560,12 @@ fn t00_p_obj_get(v: std.json.Value, key: str) -> std.json.Value {
 
 /// The form as url-encoded text, whichever way it was sent: a script's FormData comes as
 /// multipart (attachments.js finishes a file that way). Files in it are left out, as in request.POST.
-pub fn t19_form_text(req: artery.Request) -> str needs { artery.RequestData } {
+pub fn t19_form_text(req: cf.Request) -> str {
     let ct = req.header("content-type") ?? ""
     if !std.text.ascii_lower_str(ct.clone()).starts_with("multipart/form-data") { return req.text() }
     let out: Vec<str> = []
     for part in t14_multipart_parts(req.body.clone(), ct) {
-        if !part.is_file { out.push("${artery.url_encode(part.name.clone())}=${artery.url_encode(part.text.clone())}") }
+        if !part.is_file { out.push("${cf.url_encode(part.name.clone())}=${cf.url_encode(part.text.clone())}") }
     }
     std.text.join(out, "&")
 }
@@ -1615,7 +1615,7 @@ fn t19_action_sync_header(q: str) -> str {
     "{\"boardSearchSync\": {\"q\": ${t02_json_quote(q, true)}}}"
 }
 
-fn t19_action_finish_cookies(ctx: T19Ctx, mut res: artery.Response, data: std.json.Value, act: std.json.Value, html: str, token: str) {
+fn t19_action_finish_cookies(ctx: T19Ctx, mut res: cf.Response, data: std.json.Value, act: std.json.Value, html: str, token: str) {
     if t00_value_bool(t00_at(act.clone(), "session_changed")) ?? false {
         res.headers.add("set-cookie", t19_session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
     }
@@ -1663,7 +1663,7 @@ fn t19_act_dom_ids(v: T19View, pks: Vec<i64>) -> Vec<str> {
     out
 }
 
-fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str, method: str, action: str, params_json: str, view: str, allowed: str, raw_body: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Intl, artery.Fetch } fails { artery.BindingError } {
+fn t19_action_response(ctx: T19Ctx, req: cf.Request, origin: str, path: str, method: str, action: str, params_json: str, view: str, allowed: str, raw_body: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
     let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
     let now_sec = t04_now_i64(req.clone())
     let now_iso = t04_now_iso(req.clone())
@@ -1676,7 +1676,7 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
         }
     }
     let request_id = mut_request_id
-    let q = artery.Request.query_string(req.clone())
+    let q = cf.Request.query_string(req.clone())
     let pairs: Vec<(str, str)> = [
         ("token", t00_jstr(token.clone())), ("action", t00_jstr(action.clone())),
         ("method", t00_jstr(method.clone())), ("allowed", t00_jstr(allowed.clone())),
@@ -1684,25 +1684,25 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
         ("now_iso", t00_jstr(now_iso.clone())), ("now", t00_jstr(now_iso.clone())),
         ("now_epoch", t00_jnum(now_sec)), ("local_date", t00_jstr(now_iso.clone())), ("today", t00_jstr(now_iso.clone())),
         ("workspace_header", t00_jstr(req.header("x-workspace-id") ?? "")),
-        ("admin_emails", t00_jstr(artery.Vars.get("ADMIN_EMAILS") ?? "")),
+        ("admin_emails", t00_jstr(cf.Vars.get("ADMIN_EMAILS") ?? "")),
         ("request_id", t00_jstr(request_id.clone())),
         ("raw_body", t00_jstr(raw_body.clone())),
         ("hx_current_url", t00_jstr(req.header("hx-current-url") ?? "")),
         ("hx_target", t00_jstr(req.header("hx-target") ?? "")),
-        ("attachments_enabled", if (artery.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (artery.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
+        ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
     ]
     let args = t00_jobj(pairs)
     let mut_out = ""
     for attempt in 0..3 {
-        let got = try { Data.t19_action(Data.named("vTodo"), args.clone())? } catch { artery.BindingError { binding, reason } => {
+        let got = try { Data.call("t19_action", args.clone())? } catch { cf.BindingError { binding, reason } => {
             // Closed for a move: t03_dispatch gives the one closed answer.
-            if reason.contains("vtodo-closed") { fail artery.BindingError { binding: binding, reason: reason } }
+            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
             "".clone()
         } }
         if got.len() > 0 { mut_out = got; break }
     }
     if mut_out.len() == 0 {
-        let res = artery.Response.text(503, "Service temporarily unavailable\n")
+        let res = cf.Response.text(503, "Service temporarily unavailable\n")
         res.headers.set("content-type", "text/plain; charset=utf-8")
         res.headers.set("retry-after", "30")
         res.headers.set("cache-control", "no-store")
@@ -2011,7 +2011,7 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
             if !mut_uuid_ok {
                 mut_msg = "That upload wasn't found.".clone()
             } else {
-                let fh = artery.Headers.new()
+                let fh = cf.Headers.new()
                 fh.set("content-type", "application/json")
                 let nowh = req.header("x-vtodo-now") ?? ""
                 if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
@@ -2020,8 +2020,8 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
                 // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
                 fh.set("x-vtodo-request-id", t00_new_request_id()?)
                 let fbody = t00_jobj([("file_id", t00_jstr(fid.clone())), ("comment", t00_jnum(comment_id))])
-                let fq = artery.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
-                let mut_fres = try { t14_handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { artery.BindingError { .. } => .Some(t10_api_detail(503, "Attachments aren't available right now.".clone())) }
+                let fq = cf.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
+                let mut_fres = try { t14_handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { cf.BindingError { .. } => .Some(t10_api_detail(503, "Attachments aren't available right now.".clone())) }
                 let fres = mut_fres ?? t10_api_detail(503, "Attachments aren't available right now.".clone())
                 if fres.status != 201 {
                     let ftxt = std.text.from_utf8_lossy(fres.body.view_of())
@@ -2057,21 +2057,21 @@ fn t19_action_response(ctx: T19Ctx, req: artery.Request, origin: str, path: str,
             ("now_iso", t00_jstr(now_iso2.clone())), ("now", t00_jstr(now_iso2.clone())),
             ("now_epoch", t00_jnum(now_sec2)), ("local_date", t00_jstr(now_iso2.clone())), ("today", t00_jstr(now_iso2.clone())),
             ("workspace_header", t00_jstr(req.header("x-workspace-id") ?? "")),
-            ("admin_emails", t00_jstr(artery.Vars.get("ADMIN_EMAILS") ?? "")),
+            ("admin_emails", t00_jstr(cf.Vars.get("ADMIN_EMAILS") ?? "")),
             ("hx_current_url", t00_jstr(req.header("hx-current-url") ?? "")),
             ("hx_target", t00_jstr(req.header("hx-target") ?? "")),
-            ("attachments_enabled", if (artery.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (artery.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
+            ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
         ])
         let mut_out2 = ""
         for attempt in 0..3 {
-            let got = try { Data.t19_action(Data.named("vTodo"), next_args.clone())? } catch { artery.BindingError { binding, reason } => {
-                if reason.contains("vtodo-closed") { fail artery.BindingError { binding: binding, reason: reason } }
+            let got = try { Data.call("t19_action", next_args.clone())? } catch { cf.BindingError { binding, reason } => {
+                if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
                 "".clone()
             } }
             if got.len() > 0 { mut_out2 = got; break }
         }
         if mut_out2.len() == 0 {
-            let res = artery.Response.text(503, "Service temporarily unavailable\n")
+            let res = cf.Response.text(503, "Service temporarily unavailable\n")
             res.headers.set("content-type", "text/plain; charset=utf-8")
             res.headers.set("retry-after", "30")
             res.headers.set("cache-control", "no-store")
@@ -2215,7 +2215,7 @@ fn t19_render_action_fragment(ctx: T19Ctx, kind: str, act: std.json.Value, task:
     "<div class=\"task-panel-header\"><span class=\"task-panel-id\">#${task_id}</span><select id=\"task-panel-status-${task_id}\" class=\"task-panel-status-select\" name=\"new_status\" aria-label=\"Task status\" hx-post=\"/board/tasks/${task_id}/move/\" hx-trigger=\"change\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\">${status_opts}</select><span class=\"task-panel-spacer\"></span><button class=\"btn-secondary btn-small\" type=\"button\" hx-post=\"/board/tasks/${task_id}/move/\" hx-vals='{\"new_status\": \"done\"}' hx-swap=\"none\" data-closes-panel><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-check\"/></svg>Mark complete</button><button class=\"icon-btn\" type=\"button\" title=\"Edit task\" aria-label=\"Edit task\" hx-get=\"/board/tasks/${task_id}/panel/edit/\" hx-target=\"#task-panel-content\" hx-swap=\"innerHTML\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-edit\"/></svg></button><button class=\"icon-btn icon-btn--danger\" type=\"button\" title=\"Delete task\" aria-label=\"Delete task\" hx-post=\"/board/tasks/${task_id}/delete/\" hx-swap=\"none\" data-closes-panel><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg></button><button class=\"icon-btn task-panel-close\" type=\"button\" data-close-panel title=\"Close\" aria-label=\"Close\"><svg class=\"i\" aria-hidden=\"true\"><use href=\"#i-close\"/></svg></button></div><h2 class=\"task-panel-title\">${t19_esc(title)}</h2><div class=\"task-panel-body\"><dl class=\"task-props\"><dt>Status</dt><dd>${t19_esc(status)}</dd><dt>Due</dt><dd>${if due.len() > 0 { t19_esc(due) } else { "<span class=\"muted\">No date</span>".clone() }}</dd></dl><section class=\"task-panel-section\"><span class=\"section-title\">Notes</span>${note_html}</section><section class=\"task-panel-section\"><span class=\"section-title\">Comments</span><div id=\"task-comments\"><p class=\"task-panel-empty\">No comments yet.</p></div><form id=\"task-comment-form\" class=\"panel-form comment-form\" hx-post=\"/board/tasks/${task_id}/comments/\" hx-target=\"#task-comments\" hx-swap=\"innerHTML\">${csrf}<textarea id=\"task-comment-editor\" name=\"body\" rows=\"3\" placeholder=\"Add a comment\" aria-label=\"Comment\"></textarea><div class=\"comment-form-actions\"><button type=\"submit\" class=\"btn-primary btn-small\">Add comment</button></div></form></section><section class=\"task-panel-section\" id=\"task-activity-section\" hidden><span class=\"section-title\">Activity</span></section></div>"
 }
 
-pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: str) -> Option<artery.Response> needs { Data, artery.Vars, artery.RequestData, artery.Crypto, artery.Fetch, artery.Intl } fails { artery.BindingError } {
+pub fn t19_actions_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let actual_method = {
         let m = std.text.ascii_lower_str(req.method.clone())
         if m == "head" { "HEAD".clone() } else if m == "options" { "OPTIONS".clone() } else { method.clone() }
@@ -2226,7 +2226,7 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
             if !ok { return .Some(t19_csrf_forbidden(origin.clone(), no_cookie, no_referer)) }
             let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
             if token.len() > 0 {
-                let _ = Data.t04_logout(Data.named("vTodo"), t00_jobj([("token", t00_jstr(token.clone()))]))?
+                let _ = Data.call("t04_logout", t00_jobj([("token", t00_jstr(token.clone()))]))?
             }
             let res = t19_redirect("/login/".clone(), origin.clone())
             if token.len() > 0 {
@@ -2259,7 +2259,7 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
         else if segs.len() == 3 && segs[1] == "filters" && segs[2] == "save" { action = "saved_filter_save".clone() }
         else if segs.len() == 4 && segs[1] == "filters" && segs[3] == "load" && t19_seg_int(segs[2].clone()) >= 0 { action = "saved_filter_load".clone(); addr = t00_jobj([("pk", t00_jnum(t19_seg_int(segs[2].clone())))]) }
         else if segs.len() == 4 && segs[1] == "filters" && segs[3] == "delete" && t19_seg_int(segs[2].clone()) >= 0 { action = "saved_filter_delete".clone(); addr = t00_jobj([("pk", t00_jnum(t19_seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "lanes" && segs[3] == "hide" && segs[2].len() > 0 { action = "lane_hide".clone(); addr = t00_jobj([("lane_key", t00_jstr(artery.url_decode(segs[2].clone(), true)))]) }
+        else if segs.len() == 4 && segs[1] == "lanes" && segs[3] == "hide" && segs[2].len() > 0 { action = "lane_hide".clone(); addr = t00_jobj([("lane_key", t00_jstr(cf.url_decode(segs[2].clone(), true)))]) }
         else if segs.len() == 2 && segs[1] == "archive-done" { action = "archive_done".clone() }
         else if segs.len() == 3 && segs[1] == "tasks" && segs[2] == "reorder" { action = "reorder".clone(); view = "board".clone() }
         else if segs.len() == 3 && segs[1] == "tasks" && segs[2] == "create" { action = "task_create".clone() }
@@ -2300,7 +2300,7 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
         else if hx_path == "/calendar/" { view = "calendar".clone() }
         else { view = "board".clone() }
     }
-    let q = artery.Request.query_string(req.clone())
+    let q = cf.Request.query_string(req.clone())
     let form_json = "{}".clone()
     if actual_method == "GET" || actual_method == "HEAD" {
         form_json = t19_form_params(q.clone())
@@ -2320,8 +2320,8 @@ pub fn t19_actions_route(req: artery.Request, origin: str, path: str, method: st
         method: actual_method.clone(), origin: origin.clone(), main_origin: t03_new_main(), old_origin: t03_old_main(),
         at_old: origin != t03_new_main(), secure: origin.starts_with("https://"),
         csrf: csrf_pair.0.clone(), csrf_new: csrf_pair.1, now_ms: now_ms,
-        tz: artery.Vars.get("TIME_ZONE") ?? "UTC",
-        vjournal_url: artery.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
+        tz: cf.Vars.get("TIME_ZONE") ?? "UTC",
+        vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
         referer: req.header("referer") ?? "", session_token: req.cookie(vsuite.session_cookie_name(origin.clone())) ?? "",
         hx_request: req.header("hx-request") is .Some(_),
         hx_current_url: req.header("hx-current-url") ?? "",
