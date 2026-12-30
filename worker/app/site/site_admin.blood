@@ -1,0 +1,207 @@
+/// /admin-panel: the dashboard and what it can change.
+namespace vtodo
+
+fn signup_mode_label(mode: str) -> str {
+    if mode == "private" { "Private — no one can join".clone() }
+    else if mode == "invite_only" { "Invite-only — admins must invite users".clone() }
+    else { "Open — anyone can sign up".clone() }
+}
+
+fn site_admin_content(admin: std.json.Value, csrf: str, today: str, tz: str) -> str needs { cf.Intl } {
+    let mode = str_of(admin.clone(), "signup_mode")
+    let s = ""
+    s.push("<div class=\"frame-settings\">\n")
+    s.push("  <header class=\"frame-settings-head\">\n    <div>\n      <h1 class=\"frame-settings-title\">Admin</h1>\n      <p class=\"frame-settings-kicker\">Manage site-wide access and invitations for vTodo.</p>\n    </div>\n  </header>\n\n")
+    s.push("  <div class=\"frame-settings-layout\">\n")
+    // settings nav rail with active_tab admin
+    s.push("    <nav class=\"frame-settings-rail\" aria-label=\"Settings sections\" hx-boost=\"true\">\n")
+    s.push("      <a class=\"frame-settings-rail-link\" href=\"/settings/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-user\"/></svg><span>General</span></a>\n")
+    s.push("      <a class=\"frame-settings-rail-link\" href=\"/settings/board/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><span>Workspace</span></a>\n")
+    s.push("      <a class=\"frame-settings-rail-link\" href=\"/settings/calendar/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-calendar\"/></svg><span>Integrations</span></a>\n")
+    s.push("      <a class=\"frame-settings-rail-link\" href=\"/settings/api/\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-key\"/></svg><span>API &amp; Agents</span></a>\n")
+    s.push("      <div class=\"frame-settings-rail-divider\" aria-hidden=\"true\"></div>\n")
+    s.push("      <a class=\"frame-settings-rail-link\" href=\"/admin-panel/\" aria-current=\"page\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-shield\"/></svg><span>Admin</span></a>\n")
+    s.push("    </nav>\n")
+    s.push("    <div class=\"frame-settings-body\">\n")
+    s.push("<section class=\"frame-settings-section\">\n")
+    s.push("  <div class=\"frame-settings-section-head\">\n    <h2>Access &amp; signups</h2>\n    <p>Controls whether new people can create a vTodo account.</p>\n  </div>\n")
+    s.push("  <div class=\"frame-settings-card\">\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <label class=\"frame-settings-row-label\" for=\"signup_mode\">Signup mode</label>\n        <p class=\"frame-settings-row-desc\">\n          Private: no one can join. Invite-only: only invited emails can sign up. Open: anyone can join.\n        </p>\n      </div>\n")
+    s.push("      <div class=\"frame-settings-row-control\">\n        <form class=\"settings-inline-add\" method=\"post\" action=\"/admin-panel/signup-mode/\">\n          ${csrf_input(csrf.clone())}\n          <select id=\"signup_mode\" name=\"signup_mode\">\n")
+    for m in ["private".clone(), "invite_only".clone(), "open".clone()] {
+        let sel = if mode == m { " selected" } else { "" }
+        s.push("            <option value=\"${m}\"${sel}>${signup_mode_label(m.clone())}</option>\n")
+    }
+    s.push("          </select>\n          <button type=\"submit\" class=\"btn-primary\">Save</button>\n        </form>\n      </div>\n    </div>\n  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n")
+    s.push("  <div class=\"frame-settings-section-head\">\n    <h2>Invitations</h2>\n    <p>Only matters while signup mode is invite-only. Invited people can sign in at the login page with this email.</p>\n  </div>\n")
+    s.push("  <div class=\"frame-settings-card\">\n    <div class=\"frame-settings-row-stack\">\n      <form class=\"settings-inline-add\" method=\"post\" action=\"/admin-panel/invites/\">\n        ${csrf_input(csrf.clone())}\n        <input id=\"invite-email\" type=\"email\" name=\"email\" placeholder=\"person@example.com\" aria-label=\"Invite by email\" required>\n        <button type=\"submit\" class=\"btn-primary\">Send invite</button>\n      </form>\n    </div>\n\n")
+    let invs = list_of(admin.clone(), "pending_invites")
+    if invs.len() > 0 {
+        for inv in invs {
+            let iemail = str_of(inv.clone(), "email")
+            let iexp = short_date(tz_local_date(str_of(inv, "expires_at"), tz.clone()), today.clone())
+            s.push("      <div class=\"frame-settings-row\">\n        <div class=\"frame-settings-row-copy\">\n          <div class=\"frame-settings-row-label\">${html_esc(iemail)}</div>\n          <p class=\"frame-settings-row-desc\">Expires ${iexp}</p>\n        </div>\n        <div class=\"frame-settings-row-control\">\n          <span class=\"frame-settings-pill frame-settings-pill-warn\">Pending</span>\n        </div>\n      </div>\n")
+        }
+    } else {
+        s.push("      <div class=\"frame-settings-row\">\n        <div class=\"frame-settings-row-copy\">\n          <p class=\"frame-settings-row-desc\">No pending invites.</p>\n        </div>\n      </div>\n")
+    }
+    s.push("  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\" id=\"waitlist\">\n")
+    s.push("  <div class=\"frame-settings-section-head\">\n    <h2>Waitlist</h2>\n    <p>\n      People who joined from the landing page and confirmed their email, longest wait first.\n")
+    if mode == "open" { s.push("      Signups are open, so anyone can join without an invite. Switch to invite-only to use the waitlist.\n") }
+    else if mode == "private" { s.push("      Signups are private, so invites won't work until you switch to invite-only.\n") }
+    s.push("    </p>\n  </div>\n  <div class=\"frame-settings-card\">\n")
+    let wl = list_of(admin.clone(), "waitlist")
+    if wl.len() == 0 {
+        s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <p class=\"frame-settings-row-desc\">Nobody is waiting.</p>\n      </div>\n    </div>\n")
+    } else {
+        for e in wl {
+            let wemail = str_of(e.clone(), "email")
+            let wjoin = short_date(tz_local_date(str_of(e.clone(), "joined_at"), tz.clone()), today.clone())
+            let pending = bool_of(e.clone(), "invite_pending")
+            let before = bool_of(e.clone(), "invited_before")
+            s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">${html_esc(wemail.clone())}</div>\n        <p class=\"frame-settings-row-desc\">Joined ${wjoin}</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n")
+            if pending {
+                s.push("        <span class=\"frame-settings-pill frame-settings-pill-warn\">Invited</span>\n")
+            } else {
+                let aria = if before { "Invite ${html_esc(wemail.clone())} again" } else { "Invite ${html_esc(wemail.clone())}" }
+                let btntext = if before { "Invite again" } else { "Invite" }
+                s.push("        <form method=\"post\" action=\"/admin-panel/invites/\">\n          ${csrf_input(csrf.clone())}\n          <input type=\"hidden\" name=\"email\" value=\"${html_esc(wemail.clone())}\">\n          <button type=\"submit\" class=\"btn-secondary\" aria-label=\"${aria}\">${btntext}</button>\n        </form>\n")
+            }
+            s.push("      </div>\n    </div>\n")
+        }
+    }
+    s.push("  </div>\n</section>\n")
+    s.push("    </div>\n  </div>\n</div>\n")
+    s
+}
+
+fn session_token_of(req: cf.Request, origin: str) -> str {
+    req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+}
+
+fn site_login_redirect(origin: str, path: str) -> cf.Response needs { cf.Vars } {
+    page_redirect("/login/?next=${urlencode(path.clone())}", origin)
+}
+
+fn site_forbidden(origin: str) -> cf.Response needs { cf.Vars } {
+    html_page(403, forbidden_page(), origin, true)
+}
+
+fn set_session_cookie(mut res: cf.Response, origin: str, token: str, now_ms: i64) {
+    res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms))
+}
+
+pub fn site_admin_route(req: cf.Request, origin: str, path: str, method: str, now_iso: str, now_epoch: i64, now_ms: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let known = path == "/admin-panel/" || path == "/admin-panel/signup-mode/" || path == "/admin-panel/invites/";
+    if !known { return .None }
+    let m = std.text.ascii_upper_str(method.clone())
+    let unsafe_m = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
+    if unsafe_m {
+        let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
+        if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)) }
+    }
+    let token = session_token_of(req.clone(), origin.clone())
+    let qs = cf.Request.query_string(req.clone())
+    let full = if qs.len() > 0 { "${path}?${qs}" } else { path.clone() }
+    if token.len() == 0 { return .Some(site_login_redirect(origin.clone(), full.clone())) }
+    let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
+    let chk_args = json_obj([
+        ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+        ("admin_emails", json_str(admin_emails.clone())),
+    ])
+    let chk_out = Data.call("site_admin_check", chk_args)?
+    let .Some(ck) = parse_json(chk_out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+    if !(value_bool(json_at(ck.clone(), "auth")) ?? false) { return .Some(site_login_redirect(origin.clone(), full.clone())) }
+    if value_bool(json_at(ck, "forbidden")) ?? false { return .Some(site_forbidden(origin.clone())) }
+    if path == "/admin-panel/" {
+        if m != "GET" && m != "HEAD" {
+            let r = html_page(405, "".clone(), origin.clone(), true)
+            r.headers.set("allow", "GET, HEAD, OPTIONS".clone())
+            return .Some(r)
+        }
+        let args = json_obj([
+            ("token", json_str(token.clone())), ("page", json_str("admin")), ("now_iso", json_str(now_iso.clone())),
+            ("admin_emails", json_str(admin_emails)), ("workspace_header", json_str("")),
+        ])
+        let out = Data.call("site_page", args)?
+        let .Some(v) = parse_json(out.clone()) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        if !(value_bool(json_at(v.clone(), "auth")) ?? false) { return .Some(site_login_redirect(origin.clone(), full.clone())) }
+        if value_bool(json_at(v.clone(), "forbidden")) ?? false { return .Some(site_forbidden(origin.clone())) }
+        let shell = json_at(v.clone(), "shell")
+        let user = json_at(v.clone(), "user")
+        let admin = json_at(v, "admin")
+        let tz = str_of(user.clone(), "timezone")
+        let today = today_in(if tz.len() > 0 { tz.clone() } else { "UTC".clone() }, now_ms)?
+        let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
+        let ctx = PageCtx { req: req.clone(), path: "/admin-panel/".clone(), query: "".clone(), full_path: if qs.len() > 0 { "/admin-panel/?${qs}" } else { "/admin-panel/".clone() }, method: m.clone(), origin: origin.clone(), main_origin: new_main(), old_origin: old_main(), at_old: false, secure: origin.starts_with("https://"), csrf: csrf.clone(), csrf_new: csrf_new, now_ms: now_ms, tz: tz.clone(), vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/", referer: req.header("referer") ?? "", session_token: token.clone(), hx_request: req.header("hx-request") is .Some(_), hx_current_url: "", hx_target: "", workspace_header: "" }
+        let content = site_admin_content(admin, csrf.clone(), today, tz)
+        let html = frame_page(ctx.clone(), "Admin — vTodo".clone(), "page-settings".clone(), content, shell, user)
+        let res = html_page(200, html, origin.clone(), true)
+        attach_csrf(mut res, origin.clone(), csrf, now_ms)
+        if value_bool(json_at(parse_json(out.clone()) ?? std.json.Value.Null, "session_changed")) ?? false { res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms)) }
+        return .Some(res)
+    }
+    if path == "/admin-panel/signup-mode/" {
+        if m != "POST" {
+            let r = html_page(405, "".clone(), origin.clone(), true)
+            r.headers.set("allow", "POST, OPTIONS".clone())
+            return .Some(r)
+        }
+        let body = form_text(req.clone())
+        let mode = cf.form_param(body, "signup_mode") ?? ""
+        let args = json_obj([
+            ("token", json_str(token.clone())), ("mode", json_str(mode)), ("now_iso", json_str(now_iso)),
+            ("admin_emails", json_str(admin_emails)),
+        ])
+        let out = Data.call("set_signup_mode", args)?
+        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        if !(value_bool(json_at(v.clone(), "auth")) ?? false) { return .Some(site_login_redirect(origin.clone(), full.clone())) }
+        if value_bool(json_at(v, "forbidden")) ?? false { return .Some(site_forbidden(origin.clone())) }
+        let res = page_redirect("/admin-panel/".clone(), origin.clone())
+        if token.len() > 0 { set_session_cookie(mut res, origin.clone(), token, now_ms) }
+        return .Some(res)
+    }
+    // invites
+    if m != "POST" {
+        let r = html_page(405, "".clone(), origin.clone(), true)
+        r.headers.set("allow", "POST, OPTIONS".clone())
+        return .Some(r)
+    }
+    let body = form_text(req.clone())
+    let email = cf.form_param(body, "email") ?? ""
+    let expires = iso_plus_days(now_iso.clone(), 7)
+    let args = json_obj([
+        ("token", json_str(token.clone())), ("email", json_str(email.clone())), ("now_iso", json_str(now_iso.clone())),
+        ("now_epoch", json_num(now_epoch)), ("expires_iso", json_str(expires)),
+        ("admin_emails", json_str(admin_emails.clone())),
+    ])
+    let out = Data.call("invite_prepare", args)?
+    let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+    if !(value_bool(json_at(v.clone(), "auth")) ?? false) { return .Some(site_login_redirect(origin.clone(), full.clone())) }
+    if value_bool(json_at(v.clone(), "forbidden")) ?? false { return .Some(site_forbidden(origin.clone())) }
+    if value_bool(json_at(v.clone(), "sent")) ?? false {
+        let inv_id = i64_arg(v.clone(), "invite_id", 0)
+        let inviter = str_arg(v.clone(), "inviter", "")
+        let (subject, body_text) = invite_letter(inviter, login_url(origin.clone()))
+        let err = send_letter(str_arg(v, "email", ""), subject, body_text)
+        if err.len() == 0 {
+            let cargs = json_obj([("token", json_str(token.clone())), ("email", json_str(email.clone())), ("now_iso", json_str(now_iso.clone())), ("now_epoch", json_num(now_epoch)), ("admin_emails", json_str(admin_emails))])
+            let _ = Data.call("invite_commit", cargs)?
+        } else {
+            let rargs = json_obj([("token", json_str(token.clone())), ("invite_id", json_num(inv_id)), ("now_iso", json_str(now_iso.clone())), ("admin_emails", json_str(admin_emails))])
+            let _ = Data.call("invite_rollback", rargs)?
+        }
+    }
+    let res = page_redirect("/admin-panel/".clone(), origin.clone())
+    if token.len() > 0 { set_session_cookie(mut res, origin.clone(), token, now_ms) }
+    .Some(res)
+}
+
+pub fn iso_plus_days(now_iso: str, days: i64) -> str {
+    if now_iso.len() < 19 { return now_iso.clone() }
+    let date = now_iso[0..10].clone()
+    let new_date = date_add_days(date, days)
+    let time = now_iso[11..19].clone()
+    "${new_date}T${time}.000000Z"
+}

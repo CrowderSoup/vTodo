@@ -1,0 +1,690 @@
+/// The HTML of Settings.
+namespace vtodo
+
+/// Parses an ISO timestamp to microseconds since epoch (UTC). Returns (ok, us).
+fn iso_to_microseconds(s: str) -> (bool, i64) {
+    if s.len() < 19 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(13) != ':' || s.byte(16) != ':' { return (false, 0) }
+    let .Some(y) = digits_at(s.clone(), 0, 4) else { return (false, 0) }
+    let .Some(mo) = digits_at(s.clone(), 5, 2) else { return (false, 0) }
+    let .Some(d) = digits_at(s.clone(), 8, 2) else { return (false, 0) }
+    let .Some(h) = digits_at(s.clone(), 11, 2) else { return (false, 0) }
+    let .Some(mi) = digits_at(s.clone(), 14, 2) else { return (false, 0) }
+    let .Some(se) = digits_at(s.clone(), 17, 2) else { return (false, 0) }
+    let mut_frac: i64 = 0
+    if s.len() > 19 && s.byte(19) == '.' {
+        let mut_n: u64 = 0
+        let mut_i: u64 = 20
+        while mut_i < s.len() && mut_n < 6 {
+            let c = s.byte(mut_i)
+            if c < 48 || c > 57 { break }
+            mut_frac = mut_frac * 10 + (c - 48).to_i64()
+            mut_n += 1
+            mut_i += 1
+        }
+        while mut_n < 6 { mut_frac = mut_frac * 10; mut_n += 1 }
+    }
+    let days = days_from_date(y, mo, d)
+    let secs = days * 86400 + h * 3600 + mi * 60 + se
+    (true, secs * 1000000 + mut_frac)
+}
+
+pub fn iso_seconds(s: str) -> i64 {
+    let (ok, us) = iso_to_microseconds(s)
+    if !ok { return 0 }
+    us / 1000000
+}
+
+/// Django's timesince filter (default depth 2) on aware UTC datetimes.
+pub fn time_since(now_iso: str, then_iso: str) -> str {
+    let (nok, now_us) = iso_to_microseconds(now_iso.clone())
+    let (tok, then_us) = iso_to_microseconds(then_iso.clone())
+    if !nok || !tok || now_us <= then_us { return "0 minutes".clone() }
+    let now_sec = now_us / 1000000
+    let then_sec = then_us / 1000000
+    let ndays = if now_sec >= 0 { now_sec / 86400 } else { (now_sec - 86399) / 86400 }
+    let tdays = if then_sec >= 0 { then_sec / 86400 } else { (then_sec - 86399) / 86400 }
+    let nt = now_sec - ndays * 86400
+    let tt = then_sec - tdays * 86400
+    let (ny, nmo, nd) = date_from_days(ndays)
+    let (ty, tmo, td) = date_from_days(tdays)
+    // Only the fractional part of the seconds matters for calendar boundary comparisons.
+    let now_frac = now_us - now_sec * 1000000
+    let then_frac = then_us - then_sec * 1000000
+    // total_months = (ny - ty) * 12 + (nmo - tmo)
+    let mut_months = (ny - ty) * 12 + (nmo - tmo)
+    if td > nd || (td == nd && (tt * 1000000 + then_frac) > (nt * 1000000 + now_frac)) { mut_months -= 1 }
+    let mut_years = mut_months / 12
+    let mut_mons = mut_months - mut_years * 12
+    if mut_years < 0 { mut_years = 0; mut_mons = 0 }
+    // Pivot: then shifted by years and months.
+    let mut_py = ty + mut_years
+    let mut_pm = tmo + mut_mons
+    if mut_pm > 12 { mut_pm -= 12; mut_py += 1 }
+    let mut_pd = td
+    let dim = days_in_month(mut_py, mut_pm)
+    if mut_pd > dim { mut_pd = dim }
+    let pivot_days = days_from_date(mut_py, mut_pm, mut_pd)
+    let pivot_sec = pivot_days * 86400 + tt
+    let mut_remaining = now_us - (pivot_sec * 1000000 + then_frac)
+    let chunks: Vec<i64> = [604800000000, 86400000000, 3600000000, 60000000]
+    let names: Vec<str> = ["week".clone(), "day".clone(), "hour".clone(), "minute".clone()]
+    let partials: Vec<i64> = [mut_years, mut_mons]
+    for c in chunks.clone() {
+        let count = mut_remaining / c
+        partials.push(count)
+        mut_remaining -= c * count
+    }
+    let labels: Vec<str> = ["year".clone(), "month".clone(), "week".clone(), "day".clone(), "hour".clone(), "minute".clone()]
+    let mut_idx: i64 = 0
+    let mut_started = false
+    for i in 0..partials.len() {
+        if !mut_started && partials[i] != 0 { mut_idx = i.to_i64(); mut_started = true; break }
+    }
+    if !mut_started { return "0 minutes".clone() }
+    let out: Vec<str> = []
+    let mut_i = mut_idx
+    while mut_i < partials.len().to_i64() && out.len() < 2 {
+        let val = partials[mut_i.to_u64()]
+        if val == 0 { break }
+        out.push("${val} ${labels[mut_i.to_u64()]}${plural_s(val)}")
+        mut_i += 1
+    }
+    if out.len() == 0 { return "0 minutes".clone() }
+    std.text.join(out, ", ")
+}
+
+fn tz_local_date(iso: str, tz: str) -> str needs { cf.Intl } {
+    let epoch = iso_seconds(iso.clone())
+    if epoch == 0 { return iso[0..(if iso.len() >= 10 { 10 } else { iso.len() })].clone() }
+    let zone = tz_name(tz)
+    let wall = try { epoch_to_wall(zone, epoch)? } catch { _ => return iso[0..(if iso.len() >= 10 { 10 } else { iso.len() })].clone() }
+    if wall.len() >= 10 { wall[0..10].clone() } else { wall }
+}
+
+fn cut_chars(s: str, max_chars: u64) -> str {
+    if std.text.char_count(s.clone()) <= max_chars { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max_chars - 1 { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    "${out}…"
+}
+
+fn capitalize_first(s: str) -> str {
+    if s.len() == 0 { return s.clone() }
+    let d = std.text.decode_char(s.clone(), 0)
+    let up = std.text.ascii_upper_str(s[0..d.len].clone())
+    "${up}${s[d.len..s.len()]}"
+}
+
+fn text_or_empty(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn field_kind_label(kind: str) -> str {
+    if kind == "select" { "Choice".clone() }
+    else if kind == "person" { "Person".clone() }
+    else if kind == "number" { "Number".clone() }
+    else if kind == "text" { "Text".clone() }
+    else if kind == "date" { "Date".clone() }
+    else if kind == "checkbox" { "Yes/no".clone() }
+    else { kind.clone() }
+}
+
+fn workspace_kind_label(kind: str) -> str {
+    if kind == "personal" { "Personal".clone() }
+    else if kind == "shared" { "Shared".clone() }
+    else { kind.clone() }
+}
+
+fn role_label(role: str) -> str {
+    if role == "owner" { "Owner".clone() }
+    else if role == "member" { "Member".clone() }
+    else if role == "viewer" { "Viewer".clone() }
+    else { role.clone() }
+}
+
+fn python_list_repr(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value } => parts.push("'${value}'"),
+                    _ => parts.push(json_encode_value(items[i].clone(), false)),
+                }
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Str { value } => value.clone(),
+        _ => json_encode_value(v, false),
+    }
+}
+
+pub fn settings_rail_html(active: str, is_admin: bool) -> str {
+    let s = ""
+    s.push("<nav class=\"frame-settings-rail\" aria-label=\"Settings sections\" hx-boost=\"true\">\n")
+    let a1 = if active == "general" { " aria-current=\"page\"" } else { "" }
+    let a2 = if active == "board" { " aria-current=\"page\"" } else { "" }
+    let a3 = if active == "calendar" { " aria-current=\"page\"" } else { "" }
+    let a4 = if active == "api" { " aria-current=\"page\"" } else { "" }
+    s.push("  <a class=\"frame-settings-rail-link\" href=\"/settings/\"${a1}>\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-user\"/></svg><span>General</span>\n  </a>\n")
+    s.push("  <a class=\"frame-settings-rail-link\" href=\"/settings/board/\"${a2}>\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><span>Workspace</span>\n  </a>\n")
+    s.push("  <a class=\"frame-settings-rail-link\" href=\"/settings/calendar/\"${a3}>\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-calendar\"/></svg><span>Integrations</span>\n  </a>\n")
+    s.push("  <a class=\"frame-settings-rail-link\" href=\"/settings/api/\"${a4}>\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-key\"/></svg><span>API &amp; Agents</span>\n  </a>\n")
+    if is_admin {
+        let a5 = if active == "admin" { " aria-current=\"page\"" } else { "" }
+        s.push("  <div class=\"frame-settings-rail-divider\" aria-hidden=\"true\"></div>\n")
+        s.push("  <a class=\"frame-settings-rail-link\" href=\"/admin-panel/\"${a5}>\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-shield\"/></svg><span>Admin</span>\n  </a>\n")
+    }
+    s.push("</nav>")
+    s
+}
+
+pub fn settings_frame_html(ctx: PageCtx, shell: std.json.Value, user: std.json.Value, title: str, active: str, content: str) -> str needs { cf.Vars } {
+    let is_admin = bool_of(shell.clone(), "is_site_admin")
+    let s = ""
+    s.push("<div class=\"frame-settings\">\n")
+    s.push("  <header class=\"frame-settings-head\">\n    <div>\n      <h1 class=\"frame-settings-title\">Settings</h1>\n      <p class=\"frame-settings-kicker\">Manage your vTodo preferences, workspaces, and connected tools.</p>\n    </div>\n  </header>\n\n")
+    s.push("  <div class=\"frame-settings-layout\">\n")
+    s.push(settings_rail_html(active.clone(), is_admin))
+    s.push("\n\n    <div class=\"frame-settings-body\">\n")
+    s.push(content.clone())
+    s.push("\n    </div>\n  </div>\n</div>")
+    frame_page(ctx, "${title} — vTodo", "page-settings".clone(), s, shell, user)
+}
+
+// --- partials -------------------------------------------------------------------------------
+
+pub fn device_rows(devices: std.json.Value, tz: str, today: str, now_iso: str) -> str needs { cf.Intl } {
+    let s = ""
+    let list: Vec<std.json.Value> = []
+    match devices.clone() { .List { items: xs } => { for i in 0..xs.len() { list.push(xs[i].clone()) } }, _ => {} }
+    if list.len() == 0 {
+        s.push("<div class=\"settings-empty-state\">\n  <p class=\"field-help\">No devices are signed in with Google.</p>\n</div>")
+        return s
+    }
+    for i in 0..list.len() {
+        let d = list[i].clone()
+        let pk = int_of(d.clone(), "id")
+        let name = str_of(d.clone(), "name")
+        let visible = if name.len() > 0 { name.clone() } else { "Unnamed device".clone() }
+        let created_raw = tz_local_date(str_of(d.clone(), "created_at"), tz.clone())
+        let created = short_date(created_raw, today.clone())
+        let lu = str_of(d.clone(), "last_used_at")
+        let used = if lu.len() > 0 { "last used ${time_since(now_iso.clone(), lu.clone())} ago" } else { "not used yet".clone() }
+        s.push("<div class=\"config-row\">\n  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <span>${html_esc(visible.clone())}</span>\n    </div>\n    <p class=\"field-help\">\n      Signed in ${created}\n      · ${used}\n    </p>\n  </div>\n")
+        s.push("  <button type=\"button\" class=\"icon-btn icon-btn--danger\"\n          hx-post=\"/settings/devices/${pk}/revoke/\"\n          hx-target=\"#device-list\"\n          hx-swap=\"innerHTML\"\n          hx-confirm=\"Sign out &ldquo;${html_esc(visible.clone())}&rdquo;? It will need to sign in again.\"\n          title=\"Sign out this device\"\n          aria-label=\"Sign out ${html_esc(visible.clone())}\">\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-logout\"/></svg>\n  </button>\n</div>\n")
+    }
+    s
+}
+
+pub fn oauth_rows(apps: std.json.Value, tz: str, today: str, now_iso: str) -> str needs { cf.Intl } {
+    let s = ""
+    let list: Vec<std.json.Value> = []
+    match apps.clone() { .List { items: xs } => { for i in 0..xs.len() { list.push(xs[i].clone()) } }, _ => {} }
+    if list.len() == 0 {
+        s.push("<div class=\"settings-empty-state\">\n  <p class=\"field-help\">No apps are connected.</p>\n</div>")
+        return s
+    }
+    for i in 0..list.len() {
+        let a = list[i].clone()
+        let id = int_of(a.clone(), "id")
+        let name = str_of(a.clone(), "name")
+        let created_raw = str_of(a.clone(), "created")
+        let updated_raw = str_of(a.clone(), "updated")
+        let created = short_date(tz_local_date(created_raw.clone(), tz.clone()), today.clone())
+        let mut_extra = ""
+        if updated_raw.len() > 0 && updated_raw != created_raw {
+            mut_extra = "· last active ${time_since(now_iso.clone(), updated_raw.clone())} ago"
+        }
+        s.push("<div class=\"config-row\">\n  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <span>${html_esc(name.clone())}</span>\n    </div>\n    <p class=\"field-help\">\n      Connected ${created}\n      ${mut_extra}\n    </p>\n  </div>\n")
+        s.push("  <button type=\"button\" class=\"icon-btn icon-btn--danger\"\n          hx-post=\"/settings/apps/${id}/revoke/\"\n          hx-target=\"#oauth-app-list\"\n          hx-swap=\"innerHTML\"\n          hx-confirm=\"Disconnect &ldquo;${html_esc(name.clone())}&rdquo;? It will need to sign in again.\"\n          title=\"Disconnect ${html_esc(name.clone())}\"\n          aria-label=\"Disconnect ${html_esc(name.clone())}\">\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-logout\"/></svg>\n  </button>\n</div>\n")
+    }
+    s
+}
+
+fn connected_accounts_html(signed_in_email: str, signed_in_provider: str, socials: std.json.Value, oidc_url: str, oidc_name: str, csrf: str) -> str {
+    let s = ""
+    let extra = if oidc_url.len() > 0 { " Connecting ${html_esc(oidc_name.clone())} keeps your tasks, API tokens, and devices on this user." } else { "" }
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Connected accounts</h2>\n    <p>\n      Sign-in methods linked to this account (${html_esc(signed_in_email.clone())}).${extra}\n    </p>\n  </div>\n\n  <div class=\"frame-settings-card\">\n")
+    let list: Vec<std.json.Value> = []
+    match socials.clone() { .List { items: xs } => { for i in 0..xs.len() { list.push(xs[i].clone()) } }, _ => {} }
+    if list.len() == 0 {
+        s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <p class=\"frame-settings-row-desc\">No sign-in methods linked yet.</p>\n      </div>\n    </div>\n")
+    } else {
+        for i in 0..list.len() {
+            let acct = list[i].clone()
+            let label = str_of(acct.clone(), "label")
+            s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">${html_esc(label.clone())}</div>\n")
+            if label == signed_in_provider && signed_in_email.len() > 0 {
+                s.push("        <p class=\"frame-settings-row-desc\">${html_esc(signed_in_email.clone())}</p>\n")
+            }
+            s.push("      </div>\n      <div class=\"frame-settings-row-control\">\n        <span class=\"frame-settings-pill frame-settings-pill-success\">Connected</span>\n      </div>\n    </div>\n")
+        }
+    }
+    if oidc_url.len() > 0 {
+        s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">${html_esc(oidc_name.clone())}</div>\n        <p class=\"frame-settings-row-desc\">Link ${html_esc(oidc_name.clone())} to sign in with the same account.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <form method=\"post\" action=\"${html_esc(oidc_url.clone())}\">\n          ${csrf_input(csrf.clone())}\n          <button type=\"submit\" class=\"btn-secondary\">Connect ${html_esc(oidc_name.clone())}</button>\n        </form>\n      </div>\n    </div>\n")
+    }
+    s.push("  </div>\n</section>")
+    s
+}
+
+// --- General page ---------------------------------------------------------------------------
+
+pub fn settings_general(data: std.json.Value, user: std.json.Value, csrf: str, tz: str, today: str, now_iso: str) -> str needs { cf.Intl } {
+    let display = str_of(user.clone(), "display_name")
+    let user_tz = str_of(user.clone(), "timezone")
+    let s = ""
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Profile</h2>\n    <p>How you appear across workspaces, comments, and integrations.</p>\n  </div>\n  <form method=\"post\" action=\"/settings/\" class=\"frame-settings-card\">\n    ${csrf_input(csrf.clone())}\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <label class=\"frame-settings-row-label\" for=\"display_name\">Display name</label>\n        <p class=\"frame-settings-row-desc\">Your avatar mirrors the picture from the account you sign in with.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <input type=\"text\" id=\"display_name\" name=\"display_name\" value=\"${html_esc(display)}\">\n      </div>\n    </div>\n\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <label class=\"frame-settings-row-label\" for=\"timezone\">Timezone</label>\n        <p class=\"frame-settings-row-desc\">Used to figure out &quot;today&quot; for due dates, overdue tasks, and recurring schedules.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <select id=\"timezone\" name=\"timezone\">\n")
+    for z in timezone_choices() {
+        let sel = if user_tz == z { "selected" } else { "" }
+        s.push("          <option value=\"${html_esc(z.clone())}\" ${sel}>${html_esc(z)}</option>\n")
+    }
+    s.push("        </select>\n      </div>\n    </div>\n\n    <div class=\"frame-settings-card-foot\">\n      <button type=\"submit\" class=\"btn-primary\">Save profile</button>\n    </div>\n  </form>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Appearance</h2>\n    <p>Choose how vTodo looks in this browser.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">Theme</div>\n        <p class=\"frame-settings-row-desc\">Synced with the quick toggle in your sidebar account menu.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <div class=\"frame-theme-switch frame-theme-inline\" role=\"group\" aria-label=\"Theme\">\n          <button type=\"button\" data-theme-choice=\"system\" aria-pressed=\"false\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-monitor\"/></svg><span>Auto</span></button>\n          <button type=\"button\" data-theme-choice=\"light\" aria-pressed=\"false\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-sun\"/></svg><span>Light</span></button>\n          <button type=\"button\" data-theme-choice=\"dark\" aria-pressed=\"false\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-moon\"/></svg><span>Dark</span></button>\n        </div>\n      </div>\n    </div>\n  </div>\n</section>\n\n")
+    s.push(connected_accounts_html(
+        str_of(data.clone(), "signed_in_email"), str_of(data.clone(), "signed_in_provider"),
+        json_at(data.clone(), "social_accounts"), str_of(data.clone(), "oidc_connect_url"), str_of(data.clone(), "oidc_name"), csrf.clone()))
+    s.push("\n\n<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Signed-in devices</h2>\n    <p>Phones signed in to the Android app with Google. Signing one out leaves your REST API token and other devices alone.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"device-list\" class=\"settings-list\">\n      ${device_rows(json_at(data.clone(), "devices"), tz.clone(), today.clone(), now_iso.clone())}\n    </div>\n  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Connected apps</h2>\n    <p>Apps connected to your account with OAuth, such as vChat or MCP clients. Disconnecting one signs it out immediately.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"oauth-app-list\" class=\"settings-list\">\n      ${oauth_rows(json_at(data.clone(), "oauth_apps"), tz, today, now_iso)}\n    </div>\n  </div>\n</section>")
+    s
+}
+
+// --- API page -------------------------------------------------------------------------------
+
+pub fn agents_html(agents: std.json.Value, new_token: str, new_token_agent: str, agent_error: str, csrf: str, tz: str, today: str, now_iso: str) -> str needs { cf.Intl } {
+    let s = ""
+    if new_token.len() > 0 {
+        s.push("<div class=\"settings-empty-state\">\n  <p class=\"field-help\">Token for <strong>${html_esc(new_token_agent.clone())}</strong>. Copy it now: it won't be shown again.</p>\n  <div class=\"token-shell\">\n    <code class=\"frame-settings-code token-value\">${html_esc(new_token.clone())}</code>\n    <button type=\"button\" class=\"btn-secondary btn-small\" data-copy=\"${html_esc(new_token.clone())}\">\n      <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-copy\"/></svg>\n      <span data-copy-label>Copy</span>\n    </button>\n  </div>\n  <p class=\"token-hint\">Send it as <code>Authorization: Token ${html_esc(new_token.clone())}</code></p>\n</div>\n")
+    }
+    if agent_error.len() > 0 {
+        s.push("<p class=\"field-help field-help--danger\" role=\"alert\" style=\"padding:10px 18px 0\">${html_esc(agent_error.clone())}</p>\n")
+    }
+    let list = list_of(agents.clone(), "")
+    // agents arrives as a JSON array value; copy its items.
+    let items: Vec<std.json.Value> = []
+    match agents.clone() { .List { items: xs } => { for i in 0..xs.len() { items.push(xs[i].clone()) } }, _ => {} }
+    let _ = list
+    if items.len() == 0 {
+        s.push("<div class=\"settings-empty-state\">\n  <p class=\"field-help\">No agents yet.</p>\n</div>")
+        return s
+    }
+    for i in 0..items.len() {
+        let ag = items[i].clone()
+        let pk = int_of(ag.clone(), "id")
+        let username = str_of(ag.clone(), "username")
+        let display_name = str_of(ag.clone(), "display_name")
+        let shown = if display_name.len() > 0 { display_name.clone() } else { username.clone() }
+        let joined = short_date(tz_local_date(str_of(ag.clone(), "date_joined"), tz.clone()), today.clone())
+        let lu = str_of(ag.clone(), "last_used_at")
+        let used = if lu.len() > 0 { "last used ${time_since(now_iso.clone(), lu.clone())} ago" } else { "not used yet".clone() }
+        s.push("<div class=\"config-row\">\n  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <span>${html_esc(shown.clone())}</span>\n    </div>\n    <p class=\"field-help\">\n      Added ${joined}\n      · ${used}\n      · user id ${pk}\n    </p>\n    <details class=\"field-def-edit\">\n      <summary class=\"btn-ghost btn-small\">Rename</summary>\n      <form class=\"panel-form\"\n            hx-post=\"/settings/agents/${pk}/rename/\"\n            hx-target=\"#agent-list\"\n            hx-swap=\"innerHTML\">\n        ${csrf_input(csrf.clone())}\n        <div class=\"form-field\">\n          <label class=\"field-label\" for=\"agent-name-${pk}\">Name</label>\n          <input id=\"agent-name-${pk}\" type=\"text\" name=\"name\" value=\"${html_esc(display_name.clone())}\" maxlength=\"255\" required>\n          <p class=\"field-help\">Its token, tasks and history stay the same.</p>\n        </div>\n        <div class=\"form-actions\">\n          <button type=\"submit\" class=\"btn-primary btn-small\">Save</button>\n        </div>\n      </form>\n    </details>\n  </div>\n")
+        s.push("  <button type=\"button\" class=\"btn-secondary btn-small\"\n          hx-post=\"/settings/agents/${pk}/token/\"\n          hx-target=\"#agent-list\"\n          hx-swap=\"innerHTML\"\n          hx-confirm=\"Replace the token for &ldquo;${html_esc(display_name.clone())}&rdquo;? The old one stops working.\"\n          title=\"Replace this agent's token\">New token</button>\n")
+        s.push("  <button type=\"button\" class=\"icon-btn icon-btn--danger\"\n          hx-post=\"/settings/agents/${pk}/delete/\"\n          hx-target=\"#agent-list\"\n          hx-swap=\"innerHTML\"\n          hx-confirm=\"Delete &ldquo;${html_esc(display_name.clone())}&rdquo;? Its token stops working and its tasks are unassigned.\"\n          title=\"Delete this agent\"\n          aria-label=\"Delete ${html_esc(shown.clone())}\">\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg>\n  </button>\n</div>\n")
+    }
+    s
+}
+
+pub fn settings_api(data: std.json.Value, csrf: str, tz: str, today: str, now_iso: str) -> str needs { cf.Intl } {
+    let s = ""
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>REST API token</h2>\n    <p>\n      Use this token to authenticate scripts and tools with the <a class=\"auth-link\" href=\"/api/docs/\">REST API</a>.\n    </p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"api-token-section\"\n         hx-get=\"/settings/api-token/\"\n         hx-trigger=\"load\">\n    </div>\n  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Agents</h2>\n    <p>\n      An agent is a sub-account that works for you through the API with task leases and member-level access.\n      Through your vTodo MCP connector, tell each Claude session which agent it is (&ldquo;You are Spotter&rdquo;) so its changes and claims show under that agent's name.\n    </p>\n  </div>\n\n  <div class=\"frame-settings-card\">\n    <div id=\"agent-list\" class=\"settings-list\">\n      ${agents_html(json_at(data.clone(), "agents"), "".clone(), "".clone(), "".clone(), csrf.clone(), tz.clone(), today.clone(), now_iso.clone())}\n    </div>\n\n    <div class=\"frame-settings-card-foot\">\n      <form hx-post=\"/settings/agents/create/\"\n            hx-target=\"#agent-list\"\n            hx-swap=\"innerHTML\"\n            data-reset-after\n            class=\"settings-inline-add\">\n        ${csrf_input(csrf.clone())}\n        <input id=\"agent-name\" type=\"text\" name=\"name\" maxlength=\"255\" placeholder=\"New agent name (e.g. Coder)\" aria-label=\"Agent name\" required>\n        <button type=\"submit\" class=\"btn-primary\">Add agent</button>\n      </form>\n    </div>\n  </div>\n</section>")
+    s
+}
+
+pub fn api_token_html(api_token: str) -> str {
+    if api_token.len() == 0 { return "".clone() }
+    let s = ""
+    s.push("<div class=\"frame-settings-row\">\n  <div class=\"frame-settings-row-copy\">\n    <div class=\"frame-settings-row-label\">\n      <code class=\"frame-settings-code token-value\">${html_esc(api_token.clone())}</code>\n    </div>\n    <p class=\"frame-settings-row-desc\">\n      Send it as <code>Authorization: Token ${html_esc(api_token.clone())}</code>\n    </p>\n  </div>\n  <div class=\"frame-settings-row-control\">\n    <button type=\"button\" class=\"btn-secondary\" data-copy=\"${html_esc(api_token.clone())}\">\n      <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-copy\"/></svg>\n      <span data-copy-label>Copy</span>\n    </button>\n    <button type=\"button\" class=\"btn-danger\"\n            hx-post=\"/settings/api-token/regenerate/\"\n            hx-target=\"#api-token-section\"\n            hx-swap=\"innerHTML\"\n            hx-confirm=\"Regenerate your API token? Anything using the current token will stop working.\">Regenerate</button>\n  </div>\n</div>")
+    s
+}
+
+// --- Board page -----------------------------------------------------------------------------
+
+pub fn status_rows(statuses: std.json.Value, can_admin: bool) -> str {
+    let s = ""
+    let items: Vec<std.json.Value> = []
+    match statuses.clone() { .List { items: xs } => { for i in 0..xs.len() { items.push(xs[i].clone()) } }, _ => {} }
+    for i in 0..items.len() {
+        let st = items[i].clone()
+        let pk = int_of(st.clone(), "id")
+        let name = str_of(st.clone(), "name")
+        let color = str_of(st.clone(), "color")
+        let is_done = bool_of(st.clone(), "is_done")
+        s.push("<div class=\"config-row status-row\" data-status-id=\"${pk}\">\n")
+        if can_admin {
+            let shown = if color.len() > 0 { color.clone() } else { "#94a3b8".clone() }
+            s.push("  <input type=\"color\" name=\"color\" class=\"status-color-input\"\n         value=\"${html_esc(shown)}\"\n         hx-post=\"/settings/statuses/${pk}/color/\"\n         hx-trigger=\"change\"\n         hx-target=\"#status-list\"\n         hx-swap=\"innerHTML\"\n         title=\"Color for ${html_esc(name.clone())}\"\n         aria-label=\"Color for ${html_esc(name.clone())}\">\n")
+        }
+        s.push("  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <span>${html_esc(name.clone())}</span>\n")
+        if is_done { s.push("      <span class=\"badge badge--done\">done</span>\n") }
+        s.push("    </div>\n  </div>\n")
+        if can_admin && color.len() > 0 {
+            s.push("  <button type=\"button\" class=\"icon-btn\"\n          hx-post=\"/settings/statuses/${pk}/color/\"\n          hx-vals='{\"color\": \"\"}'\n          hx-target=\"#status-list\"\n          hx-swap=\"innerHTML\"\n          title=\"Reset to the default color\"\n          aria-label=\"Reset ${html_esc(name.clone())} to the default color\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-restore\"/></svg></button>\n")
+        }
+        s.push("</div>\n")
+    }
+    s
+}
+
+pub fn fields_html(fields: std.json.Value, can_admin: bool, field_error: str, csrf: str) -> str {
+    let s = ""
+    if field_error.len() > 0 {
+        s.push("<p class=\"field-help field-help--danger\" role=\"alert\">${html_esc(field_error.clone())}</p>\n")
+    }
+    let items: Vec<std.json.Value> = []
+    match fields.clone() { .List { items: xs } => { for i in 0..xs.len() { items.push(xs[i].clone()) } }, _ => {} }
+    if items.len() == 0 {
+        s.push("<p class=\"field-help\">No fields yet.</p>\n")
+    } else {
+        for fi in 0..items.len() {
+            let f = items[fi].clone()
+            let pk = int_of(f.clone(), "id")
+            let name = str_of(f.clone(), "name")
+            let kind = str_of(f.clone(), "kind")
+            let ask = bool_of(f.clone(), "ask_reason")
+            let opts_val = parse_json(str_of(f.clone(), "options")) ?? std.json.Value.Null
+            let opts: Vec<std.json.Value> = []
+            match opts_val.clone() { .List { items: xs } => { for k in 0..xs.len() { opts.push(xs[k].clone()) } }, _ => {} }
+            s.push("<div class=\"config-row field-def-row\" data-field-id=\"${pk}\">\n  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <span>${html_esc(name.clone())}</span>\n      <span class=\"badge\">${field_kind_label(kind.clone())}</span>\n")
+            if ask { s.push("      <span class=\"badge badge--attention\">asks why</span>\n") }
+            s.push("    </div>\n")
+            if kind == "select" {
+                s.push("    <div class=\"config-meta field-option-dots\">\n")
+                for oi in 0..opts.len() {
+                    let o = opts[oi].clone()
+                    s.push("      <span class=\"field-chip\"><span class=\"project-dot\" data-color=\"${html_esc(str_of(o.clone(), "color"))}\" aria-hidden=\"true\"></span>${html_esc(str_of(o, "label"))}</span>\n")
+                }
+                s.push("    </div>\n")
+            }
+            if can_admin {
+                let mut_labels: Vec<str> = []
+                for oi in 0..opts.len() { mut_labels.push(str_of(opts[oi].clone(), "label")) }
+                let options_value = std.text.join(mut_labels, ", ")
+                s.push("    <details class=\"field-def-edit\">\n      <summary class=\"btn-ghost btn-small\">Edit</summary>\n      <form class=\"panel-form\"\n            hx-post=\"/settings/fields/${pk}/\"\n            hx-target=\"#field-list\"\n            hx-swap=\"innerHTML\">\n        ${csrf_input(csrf.clone())}\n        <div class=\"form-field\">\n          <label class=\"field-label\" for=\"field-name-${pk}\">Name</label>\n          <input id=\"field-name-${pk}\" type=\"text\" name=\"name\" value=\"${html_esc(name.clone())}\" maxlength=\"60\" required>\n        </div>\n")
+                if kind == "select" {
+                    s.push("        <div class=\"form-field\">\n          <label class=\"field-label\" for=\"field-options-${pk}\">Options</label>\n          <input id=\"field-options-${pk}\" type=\"text\" name=\"options\" value=\"${html_esc(options_value.clone())}\" required>\n          <p class=\"field-help\">Separate them with commas. Renaming one in place keeps it on its tasks. Removing one clears it from them.</p>\n        </div>\n")
+                }
+                let checked = if ask { " checked" } else { "" }
+                s.push("        <label class=\"checkbox-row\"><input type=\"checkbox\" name=\"ask_reason\" value=\"1\"${checked}> Ask why when it's set (saved as a comment)</label>\n        <div class=\"form-actions\">\n          <button type=\"submit\" class=\"btn-primary btn-small\">Save</button>\n        </div>\n      </form>\n    </details>\n")
+            }
+            s.push("  </div>\n")
+            if can_admin {
+                s.push("  <div class=\"config-actions\">\n")
+                if fi > 0 {
+                    s.push("    <button type=\"button\" class=\"icon-btn\" title=\"Move up\" aria-label=\"Move ${html_esc(name.clone())} up\"\n            hx-post=\"/settings/fields/${pk}/move/\" hx-vals='{\"direction\": \"up\"}'\n            hx-target=\"#field-list\" hx-swap=\"innerHTML\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-up\"/></svg></button>\n")
+                }
+                if fi + 1 < items.len() {
+                    s.push("    <button type=\"button\" class=\"icon-btn\" title=\"Move down\" aria-label=\"Move ${html_esc(name.clone())} down\"\n            hx-post=\"/settings/fields/${pk}/move/\" hx-vals='{\"direction\": \"down\"}'\n            hx-target=\"#field-list\" hx-swap=\"innerHTML\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-down\"/></svg></button>\n")
+                }
+                s.push("    <button type=\"button\" class=\"icon-btn icon-btn--danger\" title=\"Delete field\" aria-label=\"Delete ${html_esc(name.clone())}\"\n            hx-post=\"/settings/fields/${pk}/delete/\"\n            hx-target=\"#field-list\" hx-swap=\"innerHTML\"\n            hx-confirm=\"Delete the ${escapejs(name.clone())} field? Its values come off every task.\"><svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg></button>\n  </div>\n")
+            }
+            s.push("</div>\n")
+        }
+    }
+    if can_admin {
+        s.push("<form class=\"panel-form field-add-form\"\n      hx-post=\"/settings/fields/\"\n      hx-target=\"#field-list\"\n      hx-swap=\"innerHTML\">\n  ${csrf_input(csrf.clone())}\n  <div class=\"form-grid form-grid--two\">\n    <div class=\"form-field\">\n      <label class=\"field-label\" for=\"new-field-name\">New field</label>\n      <input id=\"new-field-name\" type=\"text\" name=\"name\" maxlength=\"60\" placeholder=\"Effort\" required>\n    </div>\n    <div class=\"form-field\">\n      <label class=\"field-label\" for=\"new-field-kind\">Kind</label>\n      <select id=\"new-field-kind\" name=\"kind\">\n")
+        for k in ["select".clone(), "person".clone(), "number".clone(), "text".clone(), "date".clone(), "checkbox".clone()] {
+            s.push("        <option value=\"${k}\">${field_kind_label(k.clone())}</option>\n")
+        }
+        s.push("      </select>\n    </div>\n  </div>\n  <div class=\"form-field\">\n    <label class=\"field-label\" for=\"new-field-options\">Options (for a choice)</label>\n    <input id=\"new-field-options\" type=\"text\" name=\"options\" placeholder=\"Low, Medium, High\">\n  </div>\n  <label class=\"checkbox-row\"><input type=\"checkbox\" name=\"ask_reason\" value=\"1\"> Ask why when it's set</label>\n  <div class=\"form-actions\">\n    <button type=\"submit\" class=\"btn-primary btn-small\">Add field</button>\n  </div>\n</form>\n\n")
+        s.push("<form class=\"inline-form field-preset-form\"\n      hx-post=\"/settings/fields/preset/\"\n      hx-target=\"#field-list\"\n      hx-swap=\"innerHTML\">\n  ${csrf_input(csrf.clone())}\n  <label class=\"field-label\" for=\"field-preset\">Add a preset</label>\n  <select id=\"field-preset\" name=\"preset\">\n    <option value=\"planning\" title=\"Priority, Size, Waiting on, Type and Firm deadline, for projects with a backlog.\">Planning: Priority, Size, Waiting on, Type and Firm deadline, for projects with a backlog.</option>\n    <option value=\"household\" title=\"Where it happens, and who it's waiting on.\">Household: Where it happens, and who it's waiting on.</option>\n    <option value=\"reading\" title=\"Author, Format and Rating, for a list of books.\">Reading list: Author, Format and Rating, for a list of books.</option>\n  </select>\n  <button type=\"submit\" class=\"btn-secondary btn-small\">Add its fields</button>\n</form>")
+    }
+    s
+}
+
+pub fn saved_views_html(saved_filters: std.json.Value, can_admin: bool, csrf: str) -> str {
+    let _ = csrf
+    let s = ""
+    let items: Vec<std.json.Value> = []
+    match saved_filters.clone() { .List { items: xs } => { for i in 0..xs.len() { items.push(xs[i].clone()) } }, _ => {} }
+    if items.len() == 0 {
+        s.push("<div class=\"settings-empty-state\">\n  <p class=\"field-help\">No saved views yet. Save a filter combination from the board to see it here.</p>\n</div>")
+        return s
+    }
+    for i in 0..items.len() {
+        let sf = items[i].clone()
+        let pk = int_of(sf.clone(), "id")
+        let name = str_of(sf.clone(), "name")
+        let cfg = parse_json(str_of(sf.clone(), "filter_config")) ?? std.json.Value.Null
+        let tags = list_of(cfg.clone(), "tags")
+        let ex_tags = list_of(cfg.clone(), "exclude_tags")
+        let due_val = json_at(cfg.clone(), "due")
+        let hidden = list_of(sf.clone(), "hidden_column_labels")
+        let mut_due_nonempty = false
+        if due_val is .List { items: xs } { if xs.len() > 0 { mut_due_nonempty = true } }
+        if due_val is .Str { value } { if value.len() > 0 { mut_due_nonempty = true } }
+        let due_nonempty = mut_due_nonempty
+        s.push("<div class=\"config-row\">\n  <div class=\"config-main\">\n    <div class=\"config-title\">\n      <strong>${html_esc(name.clone())}</strong>\n    </div>\n    <div class=\"config-description\">\n")
+        for t in tags { s.push("      <span class=\"pill\">Tags: ${html_esc(text_or_empty(t))}</span>\n") }
+        for t in ex_tags { s.push("      <span class=\"pill\">Not: ${html_esc(text_or_empty(t))}</span>\n") }
+        if due_nonempty {
+            s.push("      <span class=\"pill\">Due: ${html_esc(python_list_repr(due_val.clone()))}</span>\n")
+        }
+        for l in hidden { s.push("      <span class=\"pill\">Hidden: ${html_esc(text_or_empty(l))}</span>\n") }
+        if tags.len() == 0 && ex_tags.len() == 0 && !due_nonempty && hidden.len() == 0 {
+            s.push("      <span class=\"pill\">All active tasks</span>\n")
+        }
+        s.push("    </div>\n  </div>\n")
+        if can_admin {
+            s.push("  <button type=\"button\" class=\"icon-btn icon-btn--danger\"\n          hx-post=\"/settings/saved-views/${pk}/delete/\"\n          hx-target=\"#saved-views-list\"\n          hx-swap=\"innerHTML\"\n          hx-confirm=\"Delete saved view &ldquo;${escapejs(name.clone())}&rdquo;?\"\n          title=\"Delete saved view\"\n          aria-label=\"Delete saved view ${html_esc(name.clone())}\">\n    <svg class=\"i sm\" aria-hidden=\"true\"><use href=\"#i-trash\"/></svg>\n  </button>\n")
+        }
+        s.push("</div>\n")
+    }
+    s
+}
+
+pub fn settings_board(data: std.json.Value, shell: std.json.Value, csrf: str) -> str {
+    let active_ws = json_at(shell.clone(), "active_workspace")
+    let active_id = int_of(active_ws.clone(), "id")
+    let active_name = str_of(active_ws.clone(), "name")
+    let active_kind = str_of(active_ws.clone(), "kind")
+    let can_admin = bool_of(shell.clone(), "can_admin_workspace")
+    let can_write = bool_of(shell.clone(), "can_write_workspace")
+    let statuses = json_at(data.clone(), "statuses")
+    let fields = json_at(data.clone(), "fields")
+    let saved = json_at(data.clone(), "saved_filters")
+    let archived = list_of(data.clone(), "archived_projects")
+    let members = list_of(data.clone(), "members")
+    let fold_show = bool_of(data.clone(), "fold_show")
+    let fold_targets = list_of(data.clone(), "fold_targets")
+    let fold_reason = str_of(data.clone(), "fold_reason")
+    let s = ""
+    s.push("<div class=\"frame-settings-card settings-workspace-bar\">\n  <form method=\"post\" action=\"/workspaces/switch/\" class=\"settings-workspace-picker\">\n    ${csrf_input(csrf.clone())}\n    <input type=\"hidden\" name=\"next\" value=\"/settings/board/\">\n    <label for=\"settings-workspace-select\">Workspace</label>\n    <select id=\"settings-workspace-select\" name=\"workspace\" data-submit-on-change>\n")
+    let wss = list_of(data.clone(), "workspaces")
+    for w in wss {
+        let wid = int_of(w.clone(), "id")
+        let wname = str_of(w.clone(), "name")
+        let wkind = workspace_kind_label(str_of(w.clone(), "kind"))
+        let sel = if wid == active_id { "selected" } else { "" }
+        s.push("      <option value=\"${wid}\" ${sel}>${html_esc(wname)} (${html_esc(wkind)})</option>\n")
+    }
+    s.push("    </select>\n  </form>\n  <a class=\"button-link btn-secondary btn-small\" href=\"/workspaces/new/\">+ New shared workspace</a>\n</div>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Statuses</h2>\n    <p>Every workspace has the same four statuses. Pick colors for ${html_esc(active_name.clone())}.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"status-list\" class=\"settings-list\">\n      ${status_rows(statuses.clone(), can_admin)}\n    </div>\n  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Fields</h2>\n    <p>What every task in ${html_esc(active_name.clone())} can have, besides its tags. Owners change them.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"field-list\" class=\"settings-list\">\n      ${fields_html(fields.clone(), can_admin, "".clone(), csrf.clone())}\n    </div>\n  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Saved views</h2>\n    <p>Filter combinations you've saved from the board. Create new ones using &quot;Save view&quot; on the board's filter bar.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div id=\"saved-views-list\" class=\"settings-list\">\n      ${saved_views_html(saved.clone(), can_admin, csrf.clone())}\n    </div>\n  </div>\n</section>\n\n")
+    if archived.len() > 0 {
+        s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Archived projects</h2>\n    <p>Out of the sidebar. Their tasks still have them.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n")
+        for p in archived {
+            let pid = int_of(p.clone(), "id")
+            let pname = str_of(p.clone(), "name")
+            let pcolor = str_of(p.clone(), "color")
+            s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">\n          <span class=\"project-dot\" data-color=\"${html_esc(pcolor)}\" aria-hidden=\"true\"></span>\n          <a href=\"/projects/${pid}/\">${html_esc(pname)}</a>\n        </div>\n      </div>\n")
+            if can_write {
+                s.push("      <div class=\"frame-settings-row-control\">\n        <form method=\"post\" action=\"/projects/${pid}/archive/\">\n          ${csrf_input(csrf.clone())}<input type=\"hidden\" name=\"archived\" value=\"0\">\n          <button type=\"submit\" class=\"btn-secondary btn-small\">Restore</button>\n        </form>\n      </div>\n")
+            }
+            s.push("    </div>\n")
+        }
+        s.push("  </div>\n</section>\n\n")
+    }
+    let role = str_of(shell.clone(), "role")
+    let role_lower = std.text.ascii_lower_str(role_label(role))
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>People</h2>\n    <p>You are ${role_lower} of ${html_esc(active_name.clone())}.</p>\n  </div>\n\n  <div class=\"frame-settings-card\">\n")
+    if active_kind == "personal" {
+        s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">Personal workspace</div>\n        <p class=\"frame-settings-row-desc\">Personal is always just yours. To work with other people, make a shared workspace and invite them to it.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <a class=\"button-link btn-primary\" href=\"/workspaces/new/\">New shared workspace</a>\n      </div>\n    </div>\n")
+    } else {
+        for m in members {
+            let mid = int_of(m.clone(), "membership_id")
+            let mname = str_of(m.clone(), "name")
+            let memail = str_of(m.clone(), "email")
+            let mrole = str_of(m.clone(), "role")
+            s.push("      <div class=\"frame-settings-row\">\n        <div class=\"frame-settings-row-copy\">\n          <div class=\"frame-settings-row-label\">${html_esc(mname.clone())}</div>\n          <p class=\"frame-settings-row-desc\">${html_esc(memail.clone())}</p>\n        </div>\n        <div class=\"frame-settings-row-control\">\n")
+            if can_admin {
+                s.push("          <form method=\"post\" action=\"/workspaces/members/${mid}/role/\">\n            ${csrf_input(csrf.clone())}\n            <select name=\"role\" aria-label=\"Role for ${html_esc(mname.clone())}\" data-submit-on-change>\n")
+                for opt in ["owner".clone(), "member".clone(), "viewer".clone()] {
+                    let sel = if mrole == opt { "selected" } else { "" }
+                    s.push("              <option value=\"${opt}\" ${sel}>${role_label(opt.clone())}</option>\n")
+                }
+                s.push("            </select>\n          </form>\n")
+                s.push("          <form method=\"post\" action=\"/workspaces/members/${mid}/remove/\">\n            ${csrf_input(csrf.clone())}\n            <button type=\"submit\" class=\"btn-danger btn-small\"\n                    data-confirm=\"Remove ${html_esc(mname.clone())} from ${html_esc(active_name.clone())}?\">Remove</button>\n          </form>\n")
+            } else {
+                s.push("          <span class=\"frame-settings-pill\">${role_label(mrole.clone())}</span>\n")
+            }
+            s.push("        </div>\n      </div>\n")
+        }
+        if can_admin {
+            s.push("      <div class=\"frame-settings-card-foot\">\n        <form method=\"post\" action=\"/workspaces/members/add/\" class=\"settings-inline-add\">\n          ${csrf_input(csrf.clone())}\n          <input id=\"member-email\" type=\"email\" name=\"email\" placeholder=\"person@example.com\" aria-label=\"Email\" required>\n          <select id=\"member-role\" name=\"role\" aria-label=\"Role\">\n")
+            for opt in ["owner".clone(), "member".clone(), "viewer".clone()] {
+                let sel = if opt == "member" { "selected" } else { "" }
+                s.push("            <option value=\"${opt}\" ${sel}>${role_label(opt.clone())}</option>\n")
+            }
+            s.push("          </select>\n          <button type=\"submit\" class=\"btn-primary\">Add person</button>\n        </form>\n        <p class=\"frame-settings-row-desc\" style=\"width:100%\">They need to have signed in with that email already. Owners change the board. Members change tasks. Viewers can look.</p>\n      </div>\n")
+        }
+    }
+    s.push("  </div>\n</section>\n\n")
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Import &amp; export</h2>\n    <p>Workspace-scoped iCalendar (.ics) backup and import for ${html_esc(active_name.clone())}.</p>\n  </div>\n  <div class=\"frame-settings-card\">\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">Export tasks (.ics)</div>\n        <p class=\"frame-settings-row-desc\">Downloads every task in ${html_esc(active_name.clone())}, including done and archived tasks. Comments, activity, statuses and assignees are not included.</p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n        <a class=\"button-link btn-secondary\" href=\"/settings/export.ics\" download>Export tasks (.ics)</a>\n      </div>\n    </div>\n")
+    if can_write {
+        s.push("    <div class=\"frame-settings-row-stack\">\n      <div>\n        <div class=\"frame-settings-row-label\">Import tasks (.ics)</div>\n        <p class=\"frame-settings-row-desc\">Add tasks to ${html_esc(active_name.clone())} from a vTodo export or another task app. You'll preview additions and updates before anything is saved.</p>\n      </div>\n      <form method=\"post\" action=\"/settings/import/\" enctype=\"multipart/form-data\" class=\"settings-inline-add\">\n        ${csrf_input(csrf.clone())}\n        <input type=\"file\" id=\"task-import-file\" name=\"file\" accept=\".ics,text/calendar\" aria-label=\".ics file\" required>\n        <button type=\"submit\" class=\"btn-secondary\">Preview import</button>\n      </form>\n    </div>\n")
+    }
+    s.push("  </div>\n</section>\n\n")
+    if fold_show {
+        s.push("<section class=\"frame-settings-section frame-settings-section-danger\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Danger zone</h2>\n    <p>Workspaces are for sharing. If ${html_esc(active_name.clone())} is really a group of your own tasks, fold it into a project in another workspace.</p>\n  </div>\n  <div class=\"frame-settings-card-danger\">\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">Turn into a project</div>\n        <p class=\"frame-settings-row-desc\">")
+        if fold_targets.len() > 0 {
+            s.push("Every task moves over with its comments, files and history, and ${html_esc(active_name.clone())} is deleted.")
+        } else {
+            s.push(html_esc(fold_reason.clone()))
+        }
+        s.push("</p>\n      </div>\n")
+        if fold_targets.len() > 0 {
+            s.push("      <div class=\"frame-settings-row-control\">\n        <form method=\"post\" action=\"/workspaces/fold/\" class=\"settings-inline-add\"\n              hx-post=\"/workspaces/fold/\"\n              hx-confirm=\"Turn ${html_esc(active_name.clone())} into a project? Its tasks move, and the workspace is deleted.\">\n          ${csrf_input(csrf.clone())}\n          <select id=\"fold-target\" name=\"target\" aria-label=\"Target workspace\" required>\n")
+            for t in fold_targets {
+                s.push("            <option value=\"${int_of(t.clone(), "id")}\">${html_esc(str_of(t, "name"))}</option>\n")
+            }
+            s.push("          </select>\n          <button type=\"submit\" class=\"btn-danger\">Turn into a project</button>\n        </form>\n      </div>\n")
+        }
+        s.push("    </div>\n  </div>\n</section>\n")
+    }
+    s
+}
+
+// --- Calendar page --------------------------------------------------------------------------
+
+pub fn settings_calendar(connection: std.json.Value, csrf: str, now_iso: str) -> str {
+    let is_null = connection is .Null
+    let s = ""
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Google Calendar</h2>\n    <p>\n      vTodo creates its own &quot;vTodo&quot; calendar in your Google account and keeps it in sync with every\n      task that has a due date. It's one-way: editing an event in Google doesn't change the task.\n    </p>\n  </div>\n\n  <div class=\"frame-settings-card\">\n    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <div class=\"frame-settings-row-label\">\n          <span>vTodo calendar</span>\n")
+    if !is_null {
+        let state = str_of(connection.clone(), "state")
+        let last_synced = str_of(connection.clone(), "last_synced_at")
+        if state == "revoked" {
+            s.push("            <span class=\"frame-settings-pill frame-settings-pill-danger\">Disconnected by Google</span>\n")
+        } else if state == "connecting" {
+            s.push("            <span class=\"frame-settings-pill frame-settings-pill-danger\">Setup incomplete</span>\n")
+        } else if state == "failing" {
+            s.push("            <span class=\"frame-settings-pill frame-settings-pill-danger\">Sync failing</span>\n")
+        } else if last_synced.len() > 0 {
+            s.push("            <span class=\"frame-settings-pill frame-settings-pill-success\">Connected</span>\n")
+        } else {
+            s.push("            <span class=\"frame-settings-pill frame-settings-pill-teal\">Sync pending</span>\n")
+        }
+    }
+    s.push("        </div>\n        <p class=\"frame-settings-row-desc\">\n")
+    if is_null {
+        s.push("            Not connected.\n")
+    } else {
+        let state = str_of(connection.clone(), "state")
+        let last_synced = str_of(connection.clone(), "last_synced_at")
+        let err = str_of(connection.clone(), "last_sync_error")
+        if state == "revoked" {
+            s.push("              Disconnected by Google — disconnect and reconnect below.\n")
+        } else if state == "connecting" {
+            s.push("              Couldn't create the vTodo calendar — disconnect and connect again.\n")
+        } else if state == "failing" {
+            s.push("              Last sync failed: ${html_esc(cut_chars(err, 80))}\n")
+        } else if last_synced.len() > 0 {
+            s.push("              Last synced ${time_since(now_iso.clone(), last_synced)} ago.\n")
+        } else {
+            s.push("              Connected — first sync pending.\n")
+        }
+    }
+    s.push("        </p>\n      </div>\n      <div class=\"frame-settings-row-control\">\n")
+    if is_null {
+        s.push("        <a class=\"button-link btn-primary\" href=\"/integrations/google-calendar/connect/\">Connect Google Calendar</a>\n")
+    } else {
+        s.push("        <form method=\"post\" action=\"/integrations/google-calendar/disconnect/\">\n          ${csrf_input(csrf.clone())}\n          <button type=\"submit\" class=\"btn-danger\"\n                  data-confirm=\"Disconnect Google Calendar? Your vTodo calendar and its events will be deleted from Google.\">Disconnect</button>\n        </form>\n")
+    }
+    s.push("      </div>\n    </div>\n  </div>\n</section>")
+    s
+}
+
+pub fn import_preview_content(data: std.json.Value, shell: std.json.Value, csrf: str) -> str {
+    let active_ws = json_at(shell.clone(), "active_workspace")
+    let ws_name = str_of(active_ws, "name")
+    let filename = str_of(data.clone(), "filename")
+    let ics = str_of(data.clone(), "ics")
+    let summary = str_of(data.clone(), "summary")
+    let warnings = list_of(data.clone(), "warnings")
+    let tasks = list_of(data.clone(), "tasks")
+    let created = int_of(data.clone(), "created")
+    let updated = int_of(data.clone(), "updated")
+    let fname = if filename.len() > 0 { filename.clone() } else { "tasks".clone() }
+    let s = ""
+    s.push("<section class=\"frame-settings-section\">\n  <div class=\"frame-settings-section-head\">\n    <h2>Import ${html_esc(fname.clone())}</h2>\n    <p>Into ${html_esc(ws_name)}: <strong>${html_esc(summary)}</strong>. Nothing has been imported yet.</p>\n  </div>\n\n  <div class=\"frame-settings-card\">\n")
+    if warnings.len() > 0 {
+        s.push("    <div class=\"frame-settings-row-stack\">\n      <div class=\"frame-settings-row-label\">Warnings</div>\n      <ul class=\"import-warnings\" style=\"margin:0;padding-left:18px\">\n")
+        for w in warnings { s.push("        <li class=\"frame-settings-row-desc\">${html_esc(text_or_empty(w))}</li>\n") }
+        s.push("      </ul>\n    </div>\n")
+    }
+    if tasks.len() > 0 {
+        for i in 0..tasks.len() {
+            let t = tasks[i].clone()
+            let action = str_of(t.clone(), "action")
+            let title = str_of(t.clone(), "title")
+            let reason = str_of(t.clone(), "reason")
+            let changes = list_of(t.clone(), "changes")
+            s.push("      <div class=\"frame-settings-row\">\n        <div class=\"frame-settings-row-copy\">\n          <div class=\"frame-settings-row-label\">\n")
+            if action == "create" {
+                s.push("            <span class=\"frame-settings-pill frame-settings-pill-success\">New</span>\n")
+            } else if action == "update" {
+                s.push("            <span class=\"frame-settings-pill frame-settings-pill-teal\">Update</span>\n")
+            } else {
+                s.push("            <span class=\"frame-settings-pill\">Skip</span>\n")
+            }
+            s.push("            <span>${html_esc(title.clone())}</span>\n          </div>\n")
+            if changes.len() > 0 {
+                let labels: Vec<str> = []
+                for c in changes { labels.push(text_or_empty(c).replace("_", " ")) }
+                s.push("          <p class=\"frame-settings-row-desc\">Changes: ${html_esc(std.text.join(labels, ", "))}</p>\n")
+            } else if reason.len() > 0 {
+                s.push("          <p class=\"frame-settings-row-desc\">${html_esc(capitalize_first(reason.clone()))}</p>\n")
+            }
+            s.push("        </div>\n      </div>\n")
+        }
+    } else {
+        s.push("    <div class=\"frame-settings-row\">\n      <div class=\"frame-settings-row-copy\">\n        <p class=\"frame-settings-row-desc\">The file has no tasks (VTODOs) in it.</p>\n      </div>\n    </div>\n")
+    }
+    s.push("    <div class=\"frame-settings-card-foot\">\n      <form method=\"post\" action=\"/settings/import/\" class=\"settings-actions\">\n        ${csrf_input(csrf.clone())}\n        <input type=\"hidden\" name=\"confirm\" value=\"1\">\n        <input type=\"hidden\" name=\"filename\" value=\"${html_esc(filename.clone())}\">\n        <textarea name=\"ics\" hidden>${html_esc(ics.clone())}</textarea>\n        <a class=\"button-link btn-secondary\" href=\"/settings/board/\">Cancel</a>\n")
+    if created > 0 || updated > 0 {
+        s.push("        <button type=\"submit\" class=\"btn-primary\">Import</button>\n")
+    }
+    s.push("      </form>\n    </div>\n  </div>\n</section>")
+    s
+}

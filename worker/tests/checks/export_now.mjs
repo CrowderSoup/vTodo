@@ -148,7 +148,7 @@ try {
     const scheduled = () => good.mf.getWorker().then((w) => w.scheduled({ cron: "* * * * *", scheduledTime: new Date() }));
     const beforeRun = JSON.parse(Buffer.from(await (await bucket.get("exports/latest.json")).arrayBuffer()).toString("utf8")).run;
     const H = { "x-loader-token": "loadtok" };
-    let r = await good.call("POST", "api/_test/gate-hold", { action: "arm", op: "t23_export_run" }, H);
+    let r = await good.call("POST", "api/_test/gate-hold", { action: "arm", op: "export_run" }, H);
     ok(r.status === 200 && r.json?.ok === true, "arm hold before export run", r.text);
     const pending = good.call("POST", "api/_test/scheduled", { action: "export", nowMs: Date.now() }, H).catch((e) => ({ status: 0, error: String(e) }));
     let reached = false;
@@ -237,10 +237,10 @@ try {
   fs.rmSync(work, { recursive: true, force: true });
 }
 // The route is the one constant-time loader guard; ask uses the timer's own export job claim lock.
-const routesSrc = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
+const routesSrc = fs.readFileSync(path.join(root, "app", "entry.blood"), "utf8");
 ok(routesSrc.includes("fn load_export_now") && routesSrc.includes("guard(req, false)") && routesSrc.includes("cf.equal(a, b)"),
   "export_now is protected by the constant-time loader guard");
-const jobsSrc = fs.readFileSync(path.join(root, "app", "t23_jobs.blood"), "utf8");
-ok(jobsSrc.includes('t23_export_claim_key()') && jobsSrc.includes('t23_job_set_next(o, T23_JOB_EXPORT.clone(), mut_now)'),
+const jobsSrc = fs.readFileSync(path.join(root, "app/jobs/jobs.blood"), "utf8");
+ok(jobsSrc.includes('export_claim_key()') && jobsSrc.includes('job_set_next(o, JOB_EXPORT.clone(), mut_now)'),
   "ask marks the timer's export job and checks its claim lock");
 console.log(`${checks} export-now checks`);

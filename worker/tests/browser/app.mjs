@@ -54,8 +54,8 @@ export const test = base.extend({
 		const must = async (path, body) => { const r = await call("POST", path, body); if (r.status !== 200) throw new Error(`${path}: ${r.status} ${r.text.slice(0, 300)}`); };
 		const statements = fs.readFileSync(new URL("fixture.sql", import.meta.url), "utf8").split("\n").filter((line) => line && !line.startsWith("--"));
 		await must("_load/test/migration", { migrations: JSON.stringify([{ version: 100101, name: "browser_fixture", statements }]) });
-		await must("__test/t19/snapshot", {});
-		await use({ url, reset: () => must("__test/t19/restore", {}) });
+		await must("__test/web/snapshot", {});
+		await use({ url, reset: () => must("__test/web/restore", {}) });
 		await mf.dispose();
 		await upload.stop();
 	}, { scope: "worker", timeout: 90_000 }],

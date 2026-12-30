@@ -105,8 +105,8 @@ async function run(N) {
     // Dependency answers and order are exact, and the list's object time stays bounded.
     const bench = await ctx.call("GET", "api/v1/tasks/", undefined, { ...auth, "x-bench": "1" });
     ok(bench.status === 200, `bench list succeeds at ${N}`);
-    const bm = /t10_tasks_list=([0-9.]+)/.exec(bench.headers.get("x-bench-ops") ?? "");
-    ok(!!bm, `bench reports t10_tasks_list at ${N}`, bench.headers.get("x-bench-ops"));
+    const bm = /tasks_all=([0-9.]+)/.exec(bench.headers.get("x-bench-ops") ?? "");
+    ok(!!bm, `bench reports tasks_all at ${N}`, bench.headers.get("x-bench-ops"));
     out.list_object_ms = Number(bm[1]);
     const listed = JSON.parse(bench.text);
     ok(listed.length === N + 5, `list returns all ${N + 5} tasks at ${N} (${listed.length})`);

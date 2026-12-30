@@ -10,7 +10,7 @@ const ok = (cond, msg, more = "") => {
 };
 
 // ---- schema: list all REAL/BLOB columns across all 45 tables ----
-const sql = fs.readFileSync(path.join(root, "migrations/0001_t01_init.sql"), "utf8");
+const sql = fs.readFileSync(path.join(root, "migrations/0001_init.sql"), "utf8");
 const schema = new Map();
 const types = {};
 const realBlob = [];
@@ -51,15 +51,15 @@ ok(types.INTEGER === 128 && types.TEXT === 174 && Object.keys(types).length === 
   "every column is INTEGER or TEXT", types);
 ok(realBlob.length === 0, `REAL/BLOB columns in the 45 tables: none (${realBlob.length})`, realBlob);
 console.log(`schema columns: ${colTotal}, INTEGER ${types.INTEGER || 0}, TEXT ${types.TEXT || 0}, REAL/BLOB columns ${realBlob.length}`);
-const genSrc = fs.readFileSync(path.join(root, "app/t01_schema_gen.blood"), "utf8");
+const genSrc = fs.readFileSync(path.join(root, "app/object/schema_gen.blood"), "utf8");
 for (const [table, cols] of schema) {
   const re = new RegExp(`if table == "${table}" \\{ return \\[([^\\]]*)\\] \\}`);
   const gm = re.exec(genSrc);
   const got = gm ? [...gm[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]) : [];
   ok(JSON.stringify(got) === JSON.stringify(cols), `generated columns match migration for ${table}`);
 }
-const moveSrc = fs.readFileSync(path.join(root, "app/t01_move.blood"), "utf8");
-ok(moveSrc.includes("if !name_ok") && !moveSrc.includes("let _ = name_ok"), "t01_dump_table uses name_ok");
+const moveSrc = fs.readFileSync(path.join(root, "app/object/open_close.blood"), "utf8");
+ok(moveSrc.includes("if !name_ok") && !moveSrc.includes("let _ = name_ok"), "dump_table uses name_ok");
 
 // ---- dynamic: length/character validation, all tables dump, extreme INTEGER/TEXT exact ----
 const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "dump-check-secret-key" } });

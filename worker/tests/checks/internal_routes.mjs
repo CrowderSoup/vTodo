@@ -1,5 +1,5 @@
 // Test-only/helper routes answer 404 unless TEST_MODE=1; loader routes need their token.
-// Route list is scanned from app/*.blood, so a new test route is covered.
+// Route list is scanned from app/, so a new test route is covered.
 import fs from "node:fs";
 import path from "node:path";
 import { start } from "../local.mjs";
@@ -10,7 +10,7 @@ const ok = (c, msg) => { checks++; if (!c) { failed++; console.error("FAIL", msg
 
 const testRoutes = new Map();
 const loaderRoutes = new Map();
-for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
+for (const f of fs.readdirSync(path.join(root, "app"), { recursive: true }).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");
   for (const m of src.matchAll(/"(GET|POST) (\/[^"]*)"/g)) {
     const method = m[1];
@@ -21,9 +21,9 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
   // Test routes matched by hand inside a handler.
   for (const m of src.matchAll(/"(\/__test\/[^"]+)"/g)) testRoutes.set(m[1], "POST");
 }
-for (const p of ["/_test/t03/csrf", "/_test/outbox", "/_test/domain", "/_load/test/new-id"]) if (!testRoutes.has(p)) testRoutes.set(p, p.endsWith("/new-id") || p === "/_test/t03/csrf" ? "GET" : "POST");
+for (const p of ["/_test/csrf", "/_test/outbox", "/_test/domain", "/_load/test/new-id"]) if (!testRoutes.has(p)) testRoutes.set(p, p.endsWith("/new-id") || p === "/_test/csrf" ? "GET" : "POST");
 for (const p of ["/api/_test/scheduled"]) if (!testRoutes.has(p)) testRoutes.set(p, "POST");
-for (const p of ["/api/_test/t23_state/"]) if (!testRoutes.has(p)) testRoutes.set(p, "GET");
+for (const p of ["/api/_test/jobs_state/"]) if (!testRoutes.has(p)) testRoutes.set(p, "GET");
 
 const bodyFor = (p) => {
   if (p === "/_load/test/migration") return { migrations: "[]" };
@@ -51,7 +51,7 @@ const req = async (ctx, method, p, token, overrideBody) => {
   return r;
 };
 
-ok([...testRoutes.keys()].some((p) => p.startsWith("/__test/t19/")), "hand-matched test routes are found");
+ok([...testRoutes.keys()].some((p) => p.startsWith("/__test/web/")), "hand-matched test routes are found");
 ok(testRoutes.size >= 15, `found test/helper routes (${testRoutes.size})`);
 ok(loaderRoutes.size >= 10, `found loader routes (${loaderRoutes.size})`);
 

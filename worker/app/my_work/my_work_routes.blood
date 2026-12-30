@@ -1,0 +1,221 @@
+/// /my-work/, /my-work/later/, /my-work/tasks/<pk>/complete/ and the steps My work and Calendar
+/// share, in this order: CSRF, signed in, method, then the page.
+namespace vtodo
+
+/// Python's int(): surrounding whitespace, a sign, digit groups with single underscores and any
+/// Unicode decimal digit. Saturates far beyond every limit used here.
+pub fn python_int_loose(text: str) -> Option<i64> {
+    let s = text.trim()
+    let value: i64 = 0
+    let negative = false
+    let digits: i64 = 0
+    let underscore = false
+    let first = true
+    for c in s.chars() {
+        if first && (c == 43 || c == 45) { negative = c == 45; first = false; continue }
+        first = false
+        if c == 95 {
+            if digits == 0 || underscore { return .None }
+            underscore = true
+            continue
+        }
+        let d = unicode_digit(c)
+        if d < 0 { return .None }
+        underscore = false
+        digits += 1
+        if value < 100000000000000 { value = value * 10 + d }
+    }
+    if digits == 0 || underscore { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+/// The value of a Unicode decimal digit, or -1.
+pub fn unicode_digit(c: u32) -> i64 {
+    let zeros: Vec<u32> = [48, 1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046, 3174, 3302, 3430, 3558, 3664, 3792, 3872, 4160, 4240, 6112, 6160, 6470, 6608, 6784, 6800, 6992, 7088, 7232, 7248, 42528, 43216, 43264, 43472, 43504, 43600, 44016, 65296, 66720, 68912, 69734, 69872, 69942, 70096, 70384, 70736, 70864, 71248, 71360, 71472, 71904, 72016, 72784, 73040, 73120, 92768, 92864, 93008, 120782, 120792, 120802, 120812, 120822, 123200, 123632, 125264, 130032]
+    for z in zeros { if c >= z && c < z + 10 { return (c - z).to_i64() } }
+    -1
+}
+
+/// views_my_work.page_number.
+pub fn page_number(raw: str) -> i64 {
+    if raw.len() == 0 { return 1 }
+    for c in raw.chars() { if unicode_digit(c) < 0 { return 1 } }
+    let n = python_int_loose(raw) ?? 1
+    if n < 1 { 1 } else if n > 100000000 { 100000000 } else { n }
+}
+
+/// The last value of a query key (QueryDict.get).
+pub fn last_query_value(query: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in query_pairs(query) { if p.key == key { found = .Some(p.val.clone()) } }
+    found
+}
+
+pub fn my_work_ctx(req: cf.Request, origin: str, path: str, method: str) -> PageCtx needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    let query = cf.Request.query_string(req.clone())
+    let full_path = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
+    let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
+    PageCtx {
+        req: req.clone(), path: path.clone(), query, full_path, method: method.clone(), origin: origin.clone(), main_origin: new_main(),
+        old_origin: old_main(), at_old: origin != new_main(), secure: origin.starts_with("https://"),
+        csrf, csrf_new, now_ms: now_i64(req.clone()) * 1000, tz: "UTC",
+        vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
+        referer: req.header("referer") ?? "", session_token: req.cookie(vsuite.session_cookie_name(origin.clone())) ?? "",
+        hx_request: req.header("hx-request") is .Some(_),
+        hx_current_url: req.header("hx-current-url") ?? "",
+        hx_target: req.header("hx-target") ?? "",
+        workspace_header: req.header("x-workspace-id") ?? "",
+    }
+}
+
+/// CSRF, login and method, before any view. reads: a page (GET, HEAD), else a POST action.
+/// .Some: the answer is already decided.
+pub fn my_work_gate(ctx: PageCtx, reads: bool) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let method = ctx.method.clone()
+    if method != "GET" && method != "HEAD" && method != "OPTIONS" && method != "TRACE" {
+        let (ok, no_cookie, no_referer) = csrf_check(ctx.req.clone(), ctx.origin.clone())?
+        if !ok { return .Some(csrf_forbidden(ctx.origin.clone(), no_cookie, no_referer)) }
+    }
+    let wanted = if reads { method == "GET" || method == "HEAD" } else { method == "POST" }
+    if wanted {
+        if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx.clone())) }
+        return .None
+    }
+    // Signed out comes first (LoginRequiredMixin), then OPTIONS or 405.
+    let out = my_work_call(ctx.clone(), "check", json_obj([]))?
+    if out is .None { return .Some(busy_page(ctx.clone())) }
+    let v = out ?? std.json.Value.Null
+    if i64_arg(v.clone(), "status", 200) == 401 { return .Some(page_login_redirect(ctx.clone())) }
+    let status: u16 = if method == "OPTIONS" { 200 } else { 405 }
+    let res = html_page(status, "", ctx.origin.clone(), true)
+    res.headers.set("allow", if reads { "GET, HEAD, OPTIONS" } else { "POST, OPTIONS" })
+    .Some(res)
+}
+
+/// Storage or object trouble: 503 and when to come back, never a sign-in page.
+pub fn busy_page(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response.text(503, "Service temporarily unavailable\n")
+    res.headers.set("content-type", "text/plain; charset=utf-8")
+    res.headers.set("content-length", "32")
+    res.headers.set("retry-after", "30")
+    res.headers.set("cache-control", "no-store")
+    security_headers(mut res, ctx.origin.clone(), true)
+    res
+}
+
+/// One object call, again with the same request id when an answer got lost. .None: no answer.
+pub fn my_work_call(ctx: PageCtx, op: str, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let request_id = new_request_id()?
+    if loader_testing() && loader_token().len() > 0 && (ctx.req.header("x-loader-token") ?? "") == loader_token() {
+        let given = ctx.req.header("x-test-request-id") ?? ""
+        if given.len() > 0 { request_id = given }
+    }
+    let args = json_put(json_put(json_put(json_put(json_put(json_put(extra,
+        "token", json_str(ctx.session_token.clone())),
+        "now_iso", json_str(request_time(ctx.req.clone()))),
+        "now_sec", json_num(ctx.now_ms / 1000)),
+        "workspace_header", json_str(ctx.workspace_header.clone())),
+        "admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
+        "request_id", json_str(request_id))
+    for attempt in 0..3 {
+        let got = try { my_work_operation(op.clone(), args.clone())? } catch { cf.BindingError { binding, reason } => {
+            // Closed for a move: dispatch gives the one closed answer.
+            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
+            ""
+        } }
+        if got.len() > 0 { return parse_json(got) }
+    }
+    .None
+}
+
+fn my_work_operation(op: str, args: str) -> str needs { Data } fails { cf.BindingError } {
+    if op == "complete" { return Data.call("my_work_complete", args)? }
+    if op == "calendar" { return Data.call("calendar_page", args)? }
+    if op == "reschedule" { return Data.call("calendar_reschedule", args)? }
+    if op == "check" { return Data.call("my_work_page", json_put(args, "what", json_str("check")))? }
+    Data.call("my_work_page", args)?
+}
+
+/// What to answer when the object refused.
+pub fn my_work_refused(ctx: PageCtx, v: std.json.Value) -> cf.Response needs { cf.Vars } {
+    let status = i64_arg(v, "status", 500)
+    if status == 401 { return page_login_redirect(ctx.clone()) }
+    if status == 403 { return html_page(403, "", ctx.origin.clone(), true) }
+    if status == 404 { return html_page(404, not_found_page(), ctx.origin.clone(), true) }
+    if status == 422 { return html_page(422, "", ctx.origin.clone(), true) }
+    html_page(500, error_page(), ctx.origin.clone(), true)
+}
+
+pub fn renew_session_cookie(ctx: PageCtx, v: std.json.Value, mut res: cf.Response) {
+    if value_bool(json_at(v, "session_changed")) ?? false {
+        res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), ctx.session_token.clone(), ctx.now_ms))
+    }
+}
+
+/// A whole page: the frame holds the CSRF token, so Django renews its cookie with every one.
+pub fn my_work_full_page(ctx: PageCtx, title: str, body_class: str, content: str, frame: std.json.Value, v: std.json.Value) -> cf.Response needs { cf.Vars } {
+    let html = frame_page(ctx.clone(), title, body_class, content, json_at(frame.clone(), "shell"), json_at(frame, "user"))
+    let res = html_page(200, html, ctx.origin.clone(), true)
+    attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms)
+    renew_session_cookie(ctx, v, mut res)
+    res
+}
+
+pub fn my_work_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    if path == "/home/" {
+        let is_get = method == "GET" || method == "HEAD"
+        if !is_get {
+            let r = html_page(405, "".clone(), origin.clone(), false)
+            r.headers.set("allow", "GET, HEAD")
+            return .Some(r)
+        }
+        let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+        if token.len() > 0 {
+            let who = Data.call("session_user", json_obj([("token", json_str(token)), ("now", json_str(request_time(req.clone())))]))?
+            if value_bool(json_at(parse_json(who) ?? std.json.Value.Null, "ok")) ?? false {
+                return .Some(page_redirect("/my-work/", origin.clone()))
+            }
+        }
+        let ctx = my_work_ctx(req.clone(), origin.clone(), path.clone(), method.clone())?
+        return .Some(page_login_redirect(ctx))
+    }
+    if !path.starts_with("/my-work/") || !path.ends_with("/") { return .None }
+    let segs = path_segs(path.clone())
+    let page = segs.len() == 1
+    let later = segs.len() == 2 && segs[1] == "later"
+    let complete = segs.len() == 4 && segs[1] == "tasks" && segs[3] == "complete" && is_digits(segs[2].clone())
+    if !page && !later && !complete { return .None }
+    let actual = if std.text.ascii_lower_str(req.method.clone()) == "head" { "HEAD".clone() } else { method }
+    let ctx = my_work_ctx(req.clone(), origin.clone(), path.clone(), actual)?
+    if my_work_gate(ctx.clone(), !complete)? is .Some(res) { return .Some(res) }
+
+    if complete {
+        let task_id: i64 = try { std.num.parse_i64(segs[2].clone())? } catch { _ => 0 }
+        let out = my_work_call(ctx.clone(), "complete", json_obj([("task_id", json_num(task_id))]))?
+        if out is .None { return .Some(busy_page(ctx)) }
+        let v = out ?? std.json.Value.Null
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
+        let data = json_at(v.clone(), "data")
+        let res = html_page(200, my_work_update_html(json_at(data.clone(), "mywork")), origin, true)
+        let title = "Done: ${str_arg(data, "title", "")}"
+        res.headers.set("hx-trigger", "{\"vtodoToast\": ${json_quote(title, true)}}")
+        renew_session_cookie(ctx, v, mut res)
+        return .Some(res)
+    }
+
+    let number = page_number(last_query_value(ctx.query.clone(), "page") ?? "1")
+    let out = my_work_call(ctx.clone(), "mywork", json_obj([("what", json_str(if later { "later" } else { "page" })), ("page", json_num(number))]))?
+    if out is .None { return .Some(busy_page(ctx)) }
+    let v = out ?? std.json.Value.Null
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
+    let data = json_at(v.clone(), "data")
+    if later {
+        let html = my_work_lazy_rows(list_of(data.clone(), "tasks"), str_of(data.clone(), "today"), bool_of(data, "more"), "/my-work/later/?page=${number + 1}", "later", false)
+        let res = html_page(200, html, origin, true)
+        renew_session_cookie(ctx, v, mut res)
+        return .Some(res)
+    }
+    let frame = json_at(data.clone(), "frame")
+    let content = my_work_page_content(json_at(data, "mywork"), bool_of(json_at(frame.clone(), "shell"), "can_write_workspace"))
+    .Some(my_work_full_page(ctx, "My work — vTodo", "page-my-work", content, frame, v))
+}

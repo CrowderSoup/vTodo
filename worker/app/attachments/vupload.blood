@@ -1,0 +1,242 @@
+/// Talking to vUpload through its service binding, and deleting the files that are waiting for it.
+namespace vtodo
+
+pub struct VuploadErr {
+    pub status: i64 = 0
+    pub code: str = ""
+    pub message: str = ""
+}
+
+pub struct VuploadAnswer {
+    pub status: i64 = 0
+    pub body: str = ""
+}
+
+pub fn uploads_enabled() -> bool needs { cf.Vars } {
+    let url = cf.Vars.get("VUPLOAD_URL") ?? ""
+    let key = cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
+    url.len() > 0 && key.len() > 0
+}
+
+fn vupload_key() -> str needs { cf.Vars } {
+    cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
+}
+
+fn first_200(s: str) -> str {
+    if s.len() <= 200 { return s.clone() }
+    s[0..s.floor_char_boundary(200)].clone()
+}
+
+fn vupload_parse_error(status: i64, body: str) -> VuploadErr {
+    let mut_code = "error"
+    let mut_msg = first_200(body)
+    match parse_json(body.clone()) {
+        .Some(v) => {
+            match json_find(v.clone(), "error") {
+                .Some(e) => {
+                    match json_find(e.clone(), "code") { .Some(.Str { value }) => { mut_code = value }, _ => {} }
+                    match json_find(e, "message") { .Some(.Str { value }) => { mut_msg = value }, _ => {} }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    VuploadErr { status: status, code: mut_code, message: mut_msg }
+}
+
+pub fn vupload_call(method: str, path: str, json_body: Option<str>) -> Result<VuploadAnswer, VuploadErr> needs { cf.Fetch, cf.Vars } {
+    let key = vupload_key()
+    for attempt in 1..=2 {
+        let h = cf.Headers.new()
+        h.set("authorization", "Bearer ${key}")
+        h.set("accept", "application/json")
+        let body: Vec<u8> = if json_body is .Some(b) { std.bytes.of_str(b.clone()) } else { [] }
+        if json_body is .Some(_) { h.set("content-type", "application/json") }
+        let req = cf.Request { method: method.clone(), url: "https://vupload.internal${path}", headers: h, body: body }
+        let got_res = try { cf.Fetch.send(req)? } catch {
+            cf.BindingError { reason } => {
+                let low = vsuite.lower(reason.clone())
+                let timeout = low.contains("timeout") || low.contains("abort") || low.contains("timed out")
+                if attempt == 1 && !timeout { continue }
+                return .Err(VuploadErr { status: 0, code: "unreachable", message: "unreachable: ${reason}" })
+            }
+        }
+        let status: i64 = got_res.status.to_i64()
+        if status >= 200 && status < 300 {
+            let text = got_res.text_body()
+            return .Ok(VuploadAnswer { status: status, body: text })
+        }
+        if status >= 400 {
+            return .Err(vupload_parse_error(status, got_res.text_body()))
+        }
+        return .Ok(VuploadAnswer { status: status, body: got_res.text_body() })
+    }
+    .Err(VuploadErr { status: 0, code: "unreachable", message: "unreachable: vUpload unreachable" })
+}
+
+pub fn vupload_error_detail(err: VuploadErr) -> (str, i64) {
+    if err.code == "file_too_large" { return ("Files can be up to 25 MB.".clone(), 413) }
+    if err.code == "unsupported_type" { return ("That kind of file can't be attached.".clone(), 415) }
+    if err.code == "quota_exceeded" { return ("This workspace is out of attachment storage (1 GB).".clone(), 409) }
+    if err.code == "upload_missing" { return ("The file hasn't finished uploading. Try again.".clone(), 409) }
+    if err.code == "upload_rejected" { return ("The file isn't what its name says it is, so it wasn't attached.".clone(), 422) }
+    if err.code == "not_found" { return ("That upload wasn't found. It may have expired; try again.".clone(), 404) }
+    ("Attachments aren't available right now. Try again in a moment.".clone(), 503)
+}
+
+pub fn vupload_error_text(err: VuploadErr) -> str {
+    "${err.status} ${err.code}: ${err.message}"
+}
+
+pub fn is_allowed_type(ct: str) -> bool {
+    let allow: [str; 16] = [
+        "image/jpeg", "image/png", "image/webp", "image/gif", "image/heic", "image/heif",
+        "application/pdf", "text/plain", "text/markdown", "text/csv",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.presentation",
+    ]
+    for x in allow { if x == ct { return true } }
+    false
+}
+
+fn type_of_extension(ext: str) -> str {
+    let map: [str; 20] = [
+        ".jpg", "image/jpeg", ".jpeg", "image/jpeg", ".png", "image/png", ".webp", "image/webp",
+        ".gif", "image/gif", ".heic", "image/heic", ".heif", "image/heif", ".pdf", "application/pdf",
+        ".txt", "text/plain", ".md", "text/markdown",
+    ]
+    let mut_i: u64 = 0
+    while mut_i + 1 < 20 {
+        if map[mut_i] == ext { return map[mut_i + 1].clone() }
+        mut_i += 2
+    }
+    let more: [str; 12] = [
+        ".markdown", "text/markdown", ".csv", "text/csv", ".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".odt", "application/vnd.oasis.opendocument.text",
+    ]
+    mut_i = 0
+    while mut_i + 1 < 12 {
+        if more[mut_i] == ext { return more[mut_i + 1].clone() }
+        mut_i += 2
+    }
+    if ext == ".ods" { return "application/vnd.oasis.opendocument.spreadsheet".clone() }
+    if ext == ".odp" { return "application/vnd.oasis.opendocument.presentation".clone() }
+    if ext == ".pdf" { return "application/pdf".clone() }
+    "".clone()
+}
+
+pub fn guess_type(filename: str, declared_raw: str) -> str {
+    let ct = declared_raw.clone()
+    let semi: u64 = ct.find(";") ?? ct.len()
+    if semi < ct.len() { ct = ct[0..semi].clone() }
+    ct = vsuite.trim(ct)
+    ct = vsuite.lower(ct)
+    if is_allowed_type(ct.clone()) { return ct }
+    let name = vsuite.lower(filename.clone())
+    let dot: u64 = name.rfind(".") ?? name.len()
+    if dot < name.len() {
+        let ext = name[dot..name.len()].clone()
+        let g = type_of_extension(ext)
+        if g.len() > 0 { return g }
+    }
+    ct
+}
+
+/// Returns (error message, status) when declared fields are invalid, else empty.
+pub fn check_declared_file(filename: str, content_type: str, size: i64) -> (str, i64) {
+    if vsuite.trim(filename.clone()).len() == 0 { return ("The file needs a name.".clone(), 400) }
+    if !is_allowed_type(content_type) {
+        return ("That kind of file can't be attached. Images, PDFs, text, and Office or OpenDocument files work.".clone(), 415)
+    }
+    if size < 0 { return ("The file size is missing.".clone(), 400) }
+    if size > ATTACHMENT_MAX_BYTES { return ("Files can be up to 25 MB.".clone(), 413) }
+    ("".clone(), 0)
+}
+
+pub fn download_url(file_id: str, inline: bool) -> Result<str, VuploadErr> needs { cf.Fetch, cf.Vars } {
+    let disp = if inline { "inline".clone() } else { "attachment".clone() }
+    match vupload_call("GET", "/v1/files/${file_id}/url?disposition=${disp}", .None) {
+        .Ok(res) => {
+            let v = parse_json(res.body.clone()) ?? std.json.Value.Null
+            match json_at(v, "url") {
+                .Str { value } => .Ok(value),
+                _ => .Err(VuploadErr { status: 500, code: "error", message: "vUpload returned no url" }),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn vupload_delete_file(file_id: str) -> Result<(), VuploadErr> needs { cf.Fetch, cf.Vars } {
+    match vupload_call("DELETE", "/v1/files/${file_id}", .None) {
+        .Ok(res) => {
+            if res.status == 204 || res.status == 404 || (res.status >= 200 && res.status < 300) { return .Ok(()) }
+            .Ok(())
+        },
+        .Err(e) => {
+            if e.status == 404 { return .Ok(()) }
+            .Err(e)
+        },
+    }
+}
+
+pub fn vupload_delete_owner(owner: str) -> Result<(), VuploadErr> needs { cf.Fetch, cf.Vars } {
+    match vupload_call("DELETE", "/v1/owners/${owner}", .None) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.status == 404 { return .Ok(()) }
+            .Err(e)
+        },
+    }
+}
+
+/// Processes up to `limit` queued vUpload deletions in id order, one atomic
+/// claim/update per row. A failure on one row is recorded and isolated; later
+/// rows in the same bounded batch still run.
+pub fn process_outbox_stats(limit: i64) -> str needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
+    if !uploads_enabled() {
+        let cr = Data.call("pending_deletion_count", "{}")?
+        let remaining = if parse_json(cr) is .Some(cv) { i64_arg(cv, "remaining", 0) } else { 0 }
+        return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(remaining)), ("limit", json_num(limit)), ("enabled", "false")])
+    }
+    let mut_lim = if limit <= 0 { 25 } else if limit > 100 { 100 } else { limit }
+    let raw = Data.call("pending_deletions", json_obj([("limit", json_num(mut_lim))]))?
+    let .Some(v) = parse_json(raw.clone()) else { return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(0)), ("limit", json_num(mut_lim))]) }
+    let .List { items } = v else { return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(0)), ("limit", json_num(mut_lim))]) }
+    let mut_done: i64 = 0
+    let mut_failed: i64 = 0
+    for idx in 0..items.len() {
+        let item = items[idx].clone()
+        let id = i64_arg(item.clone(), "id", 0)
+        let kind = str_arg(item.clone(), "kind", "")
+        let target = str_arg(item.clone(), "target", "")
+        let res: Result<(), VuploadErr> = if kind == "owner" { vupload_delete_owner(target) } else { vupload_delete_file(target) }
+        match res {
+            .Ok(_) => {
+                let _ = Data.call("outbox_done", json_obj([("id", json_num(id))]))?
+                mut_done += 1
+            },
+            .Err(e) => {
+                let msg = vupload_error_text(e.clone())
+                let _ = Data.call("outbox_fail", json_obj([("id", json_num(id)), ("error", json_str(msg))]))?
+                mut_failed += 1
+                if e.status == 0 { break }
+            },
+        }
+    }
+    let cr = Data.call("pending_deletion_count", "{}")?
+    let remaining = if parse_json(cr) is .Some(cv) { i64_arg(cv, "remaining", 0) } else { 0 }
+    json_obj([("processed", json_num(mut_done)), ("failed", json_num(mut_failed)), ("remaining", json_num(remaining)), ("limit", json_num(mut_lim)), ("enabled", "true")])
+}
+
+pub fn process_outbox() -> i64 needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
+    let raw = process_outbox_stats(25)?
+    if parse_json(raw) is .Some(v) { return i64_arg(v, "processed", 0) }
+    0
+}

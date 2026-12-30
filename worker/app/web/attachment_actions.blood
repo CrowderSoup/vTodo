@@ -1,0 +1,51 @@
+/// A task's files on the web, inside the object. The Worker asks vUpload
+/// between two of these calls; each call checks the person's rights again.
+namespace vtodo
+
+fn attachment_task_ctx(o: cf.Durable, who: ProjectVisitor, ask: ProjectAsk, kind: str, error: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let ctx = obj_task_ctx(o, who.uid, ask.pk, who.ws, who.can_write, who.can_admin, parse_json(who.sess.clone()) ?? std.json.Value.Null, ask.today.clone(), who.tz.clone(), ask.now.clone(), iso_to_epoch(ask.now.clone()), ask.att_enabled)?
+    json_obj([("kind", json_str(kind)), ("error", json_str(error)), ("context", ctx)])
+}
+
+fn attachment_action(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> str needs { cf.Sockets, cf.Storage } fails { cf.BindingError } {
+    let act = ask.action.clone()
+    if act == "att_get" {
+        // Any workspace the person is in, not only the active one.
+        let rows = o.sql("SELECT a.file_id AS file_id, a.content_type AS ct, t.workspace_id AS ws FROM attachments_attachment a JOIN tasks_task t ON t.id = a.task_id WHERE a.id = ? AND t.id = ?", [int_value(ask.pk2), int_value(ask.pk)])?
+        if rows.len() == 0 || membership_role(o, who.uid, rows[0].int("ws"))? == "" { return answer_status(404) }
+        return json_obj([("kind", json_str("file")), ("file_id", json_str(rows[0].text("file_id"))), ("is_image", json_bool(is_image(rows[0].text("ct"))))])
+    }
+    if act == "att_unavailable" { return workspace_page_shell(o, mut who, ask.clone(), i64_arg(ask.extra.clone(), "status", 503), [])? }
+    if !bind_workspace(o, mut who, ask.clone())? { return answer_status(404) }
+    if act != "att_delete" && !who.can_write { return answer_status(403) }
+    if task_in_active(o, ask.pk, who.ws)? is .None { return answer_status(404) }
+    if act == "att_start" { return json_obj([("kind", json_str("start")), ("workspace_id", json_num(who.ws))]) }
+    if act == "att_delete" {
+        let att = o.sql("SELECT comment_id FROM attachments_attachment WHERE id = ? AND task_id = ?", [int_value(ask.pk2), int_value(ask.pk)])?
+        if att.len() == 0 { return answer_status(404) }
+        let v = parsed_or_null(attachment_delete(o, json_obj([
+            ("user_id", json_num(who.uid)), ("workspace_id", json_num(who.ws)), ("attachment_id", json_num(ask.pk2)), ("source", json_str("web")), ("now", json_str(ask.now.clone())),
+        ]))?)
+        if !answer_is_ok(v) { return answer_status(403) }
+        return attachment_task_ctx(o, who.clone(), ask.clone(), if att[0].is_null("comment_id") { "files" } else { "comments" }, "")?
+    }
+    // att_finish, first without "info" (is there anything to ask vUpload?), then with it.
+    let file_id = str_arg(ask.extra.clone(), "file_id", "")
+    let error = str_arg(ask.extra.clone(), "error", "")
+    if error.len() > 0 { return attachment_task_ctx(o, who.clone(), ask.clone(), "files", error)? }
+    let existing = o.sql("SELECT task_id FROM attachments_attachment WHERE file_id = ?", [text_value(file_id.clone())])?
+    if existing.len() > 0 {
+        return attachment_task_ctx(o, who.clone(), ask.clone(), "files", if existing[0].int("task_id") == ask.pk { "" } else { "That upload wasn't found." })?
+    }
+    let info = json_at(ask.extra.clone(), "info")
+    if info is .Null { return json_obj([("kind", json_str("ask")), ("workspace_id", json_num(who.ws))]) }
+    let owner = str_arg(info.clone(), "owner", "")
+    if owner != attachment_owner(who.ws) { return attachment_task_ctx(o, who.clone(), ask.clone(), "files", "That upload wasn't found.")? }
+    let v = parsed_or_null(attachment_finish(o, json_obj([
+        ("user_id", json_num(who.uid)), ("workspace_id", json_num(who.ws)), ("task_id", json_num(ask.pk)), ("file_id", json_str(file_id)),
+        ("original_name", json_str(str_arg(info.clone(), "filename", ""))), ("content_type", json_str(str_arg(info.clone(), "content_type", ""))),
+        ("size", json_num(i64_arg(info, "size", 0))), ("vupload_owner", json_str(owner)), ("source", json_str("web")), ("now", json_str(ask.now.clone())),
+    ]))?)
+    if !answer_is_ok(v) { fail cf.BindingError { binding: "Data", reason: "attachment not saved" } }
+    attachment_task_ctx(o, who.clone(), ask.clone(), "files", "")?
+}

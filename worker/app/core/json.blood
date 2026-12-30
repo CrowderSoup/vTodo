@@ -1,0 +1,98 @@
+/// JSON encoding/decoding helpers, including Django's JSON serializer form.
+namespace vtodo
+
+priv fn hex4(cp: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let n: u32 = cp & 65535
+    let out: str = "\\u"
+    out.push_scalar(digits.byte(((n >> 12) & 15).to_u64()).to_u32())
+    out.push_scalar(digits.byte(((n >> 8) & 15).to_u64()).to_u32())
+    out.push_scalar(digits.byte(((n >> 4) & 15).to_u64()).to_u32())
+    out.push_scalar(digits.byte((n & 15).to_u64()).to_u32())
+    out
+}
+
+/// A JSON string literal; `ascii` escapes non-ASCII like Python's json.dumps(ensure_ascii=True).
+pub fn json_quote(s: str, ascii: bool) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 12 { out.push("\\f") }
+        else if c == 13 { out.push("\\r") }
+        else if c < 32 { out.push(hex4(c)) }
+        else if ascii && c > 127 {
+            if c <= 65535 { out.push(hex4(c)) }
+            else {
+                let cp: u32 = c - 65536
+                let hi: u32 = 55296 + (cp >> 10)
+                let lo: u32 = 56320 + (cp & 1023)
+                out.push(hex4(hi))
+                out.push(hex4(lo))
+            }
+        } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_encode_value(v: std.json.Value, ascii: bool) -> str {
+    match v {
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { value } => if value { "true" } else { "false" },
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Str { value } => json_quote(value, ascii),
+        std.json.Value.List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(json_encode_value(items[i].clone(), ascii))
+            }
+            out.push("]")
+            out
+        },
+        std.json.Value.Object { keys, values } => {
+            let out: str = "{"
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push(json_quote(keys[i].clone(), ascii))
+                out.push(":")
+                out.push(json_encode_value(values[i].clone(), ascii))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+pub fn json_parse_text(s: str) -> Option<std.json.Value> {
+    (try std.json.Value.parse(s)).ok()
+}
+
+pub fn json_valid(s: str) -> bool { json_parse_text(s) is .Some(_) }
+
+/// Compact JSON with non-ASCII left as UTF-8 (Python json.dumps(..., ensure_ascii=False, separators=(",", ":"))).
+pub fn json_canonical(s: str) -> Option<str> {
+    let .Some(v) = json_parse_text(s) else { return .None }
+    .Some(json_encode_value(v, false))
+}
+
+/// Django JSONSerializer form: ensure_ascii=True (used by signing.dumps).
+pub fn json_django(s: str) -> Option<str> {
+    let .Some(v) = json_parse_text(s) else { return .None }
+    .Some(json_encode_value(v, true))
+}
+
+/// A JSON array of strings (for Intl arguments and small lists).
+pub fn json_strings(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_quote(items[i].clone(), false))
+    }
+    out.push("]")
+    out
+}

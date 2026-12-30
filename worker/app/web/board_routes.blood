@@ -1,0 +1,109 @@
+/// The addresses of the Board and List.
+namespace vtodo
+
+fn page_login_redirect(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
+    let next = urlencode(ctx.full_path.clone())
+    page_redirect("/login/?next=${next}", ctx.origin.clone())
+}
+
+fn test_state_route(req: cf.Request, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    if path != "/__test/web/snapshot" && path != "/__test/web/dump" && path != "/__test/web/restore" && path != "/__test/web/deactivate_member" && path != "/__test/web/member_viewer" { return .None }
+    if !loader_testing() { return .None }
+    let want = loader_token()
+    if want.len() == 0 { return .None }
+    let got = req.header("x-loader-token") ?? ""
+    let ok = vsuite.same_bytes(std.bytes.of_str(got), std.bytes.of_str(want))?
+    if !ok { return .None }
+    let action = if path == "/__test/web/snapshot" { "__test_snapshot" } else if path == "/__test/web/dump" { "__test_dump" } else if path == "/__test/web/deactivate_member" { "__test_deactivate_member" } else if path == "/__test/web/member_viewer" { "__test_member_viewer" } else { "__test_restore" }
+    if method != "POST" && method != "GET" { return .None }
+    let out = Data.call("web_action", json_obj([("action", json_str(action)), ("test_mode", "true".clone())]))?
+    let res = cf.Response.text(200, out.clone())
+    res.headers.set("content-type", "application/json")
+    res.headers.set("content-length", "${out.len()}")
+    .Some(res)
+}
+
+pub fn board_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+    if test_state_route(req.clone(), path.clone(), method.clone())? is .Some(res) { return .Some(res) }
+    if web_actions_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) { return .Some(res) }
+    if my_work_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) { return .Some(res) }
+    if calendar_route(req.clone(), origin.clone(), path.clone(), method.clone())? is .Some(res) { return .Some(res) }
+    let mut_page = ""
+    if path == "/board/" { mut_page = "board".clone() }
+    else if path == "/list/" { mut_page = "list".clone() }
+    if mut_page.len() == 0 { return .None }
+    let actual_method = if std.text.ascii_lower_str(req.method.clone()) == "head" { "HEAD".clone() } else { method.clone() }
+    if actual_method != "GET" && actual_method != "HEAD" {
+        let res = html_page(405, "".clone(), origin.clone(), false)
+        res.headers.set("allow", "GET, HEAD")
+        return .Some(res)
+    }
+    let query = cf.Request.query_string(req.clone())
+    let full_path = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
+    let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    if token.len() == 0 {
+        let ctx = PageCtx { req: req.clone(), path: path.clone(), query: query.clone(), full_path: full_path.clone(), method: actual_method.clone(), origin: origin.clone() }
+        return .Some(page_login_redirect(ctx))
+    }
+    let now_sec = now_i64(req.clone())
+    let now_iso = request_time(req.clone())
+    let now_ms = now_sec * 1000
+    let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
+    let main_origin = new_main()
+    let old_origin = old_main()
+    let ctx = PageCtx {
+        req: req.clone(), path: path.clone(), query: query.clone(), full_path: full_path.clone(),
+        method: actual_method.clone(), origin: origin.clone(), main_origin: main_origin,
+        old_origin: old_origin, at_old: origin != new_main(), secure: origin.starts_with("https://"),
+        csrf: csrf.clone(), csrf_new: csrf_new, now_ms: now_ms,
+        tz: cf.Vars.get("TIME_ZONE") ?? "UTC",
+        vjournal_url: cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/",
+        referer: req.header("referer") ?? "", session_token: token.clone(),
+        hx_request: req.header("hx-request") is .Some(_),
+        hx_current_url: req.header("hx-current-url") ?? "",
+        hx_target: req.header("hx-target") ?? "",
+        workspace_header: req.header("x-workspace-id") ?? "",
+    }
+    let args = json_obj([
+        ("token", json_str(token)),
+        ("page", json_str(mut_page.clone())),
+        ("query", json_str(query)),
+        ("now_iso", json_str(now_iso)),
+        ("workspace_header", json_str(ctx.workspace_header.clone())),
+        ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
+    ])
+    let today = today_in(ctx.tz.clone(), now_ms)?
+    let args2 = json_put(args.clone(), "today", json_str(today.clone()))
+    let out = Data.call("web_page", args2)?
+    let stage = req.header("x-bench-stage") ?? ""
+    if stage == "out" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
+    let .Some(data) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+    if stage == "parse" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
+    if !(value_bool(json_at(data.clone(), "ok")) ?? false) {
+        if value_bool(json_at(data.clone(), "auth")) ?? false {
+            let status = i64_arg(data, "status", 500)
+            if status == 404 { return .Some(html_page(404, not_found_page(), origin.clone(), false)) }
+            return .Some(html_page(500, error_page(), origin.clone(), false))
+        }
+        return .Some(page_login_redirect(ctx))
+    }
+    let bench_want = req.header("x-bench") is .Some(_)
+    let bench_page = json_at(data.clone(), "page")
+    let bench = json_at(bench_page, "bench")
+    let view = build_view(ctx.clone(), data, mut_page.clone(), now_ms)?
+    if stage == "build" { return .Some(html_page(200, "ok".clone(), origin.clone(), false)) }
+    let html = if mut_page == "list" { render_list(ctx.clone(), view.clone()) } else { render_board(ctx.clone(), view.clone()) }
+    let res = html_page(200, html, origin.clone(), true)
+    // Django 6's get_token() marks the CSRF cookie for renewal on every page with a form.
+    if csrf_new || html.contains("name=\"csrfmiddlewaretoken\"") { attach_csrf(mut res, origin.clone(), csrf.clone(), now_ms) }
+    if value_bool(json_at(data.clone(), "session_changed")) ?? false {
+        res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
+    }
+    if bench_want {
+        res.headers.set("x-bench-object-ms", "${int_of(bench.clone(), "object_ms")}")
+        res.headers.set("x-bench-rows", "${int_of(bench.clone(), "rows_read")}")
+        res.headers.set("x-bench-tasks", "${int_of(bench.clone(), "tasks_returned")}")
+        res.headers.set("x-bench-task-json-bytes", "${int_of(bench.clone(), "task_json_bytes")}")
+    }
+    .Some(res)
+}

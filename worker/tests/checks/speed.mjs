@@ -32,16 +32,16 @@ try {
   ok(r.status === 200, `seed: ${r.text}`);
 
   // warm the object and JIT
-  await objCall("t12_reorder", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", order: [3000] });
+  await objCall("reorder_tasks", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", order: [3000] });
 
   // bulk move 500 across workspaces
   const moveIds = Array.from({ length: 500 }, (_, i) => 2000 + i);
-  const moved = await objCall("t11_move_tasks", { actor_id: 1, task_ids: moveIds, target_workspace_id: 14, source: "api", now: "2027-01-15T08:00:00Z", source_workspace_id: 15 });
+  const moved = await objCall("move_tasks", { actor_id: 1, task_ids: moveIds, target_workspace_id: 14, source: "api", now: "2027-01-15T08:00:00Z", source_workspace_id: 15 });
   ok(moved.json?.ok === true && moved.json.moved.length === 500, "bulk move 500 result");
 
   // reorder 500
   const reorderIds = Array.from({ length: 500 }, (_, i) => 3000 + i).reverse();
-  const reordered = await objCall("t12_reorder", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", order: reorderIds });
+  const reordered = await objCall("reorder_tasks", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", order: reorderIds });
   ok(reordered.json?.reordered === true, "reorder 500 result");
 
   // 2 MB calendar: ~100 VTODOs with 20.5 KB descriptions
@@ -59,7 +59,7 @@ try {
   ok(ics.length > 2000000 && ics.length < 2097152, `calendar size ${ics.length}`);
   const items = [];
   for (let i = 0; i < n; i++) items.push({ uid: `speed-${i}`, title: `Bench ${i}`, notes: notePad, tags: [], due_date: "2026-12-31", due_time: null, duration_minutes: null, recurrence_days: null, recurrence_from: null, recurrence_known: true, done: false, completed_at: null, is_archived: false, created_at: null, is_override: false });
-  const imported = await objCall("t13_import", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: JSON.stringify(items), warnings_json: "[]" });
+  const imported = await objCall("import_calendar", { user_id: 1, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: JSON.stringify(items), warnings_json: "[]" });
   ok(imported.json?.created === n, `import created ${imported.json?.created} of ${n}`);
 
   console.log(JSON.stringify({ tasks: 20000, move500_ms: Math.round(moved.ms * 10) / 10, reorder500_ms: Math.round(reordered.ms * 10) / 10, import_bytes: ics.length, import_items: n, import_ms: Math.round(imported.ms * 10) / 10 }));

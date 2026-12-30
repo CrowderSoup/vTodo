@@ -33,7 +33,7 @@ def pk_text(v):
 
 def target_schema():
     """Read table columns, primary keys and FK edges from the reviewed schema SQL."""
-    sql = (Path(__file__).resolve().parents[1] / "migrations" / "0001_t01_init.sql").read_text()
+    sql = (Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql").read_text()
     tables = {}
     edges = {}
     for stmt in sql.split(";"):

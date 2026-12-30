@@ -22,205 +22,205 @@ async function runDomain() {
 	try {
 		const now = "2026-01-01T00:00:00.000000Z";
 		// bootstrap personal workspaces, statuses, default fields
-		const ada = await dom("t08_create_human", { id: 1001, username: "ada", display_name: "Ada", timezone: "America/Denver", now });
+		const ada = await dom("create_human", { id: 1001, username: "ada", display_name: "Ada", timezone: "America/Denver", now });
 		ok(ada.ok === true, "create ada");
-		const bo = await dom("t08_create_human", { id: 1002, username: "bo", display_name: "Bo", timezone: "Asia/Tokyo", now });
+		const bo = await dom("create_human", { id: 1002, username: "bo", display_name: "Bo", timezone: "Asia/Tokyo", now });
 		ok(bo.ok === true, "create bo");
-		ok((await dom("t08_create_human", { id: 1001, username: "dup", now })).error === "user_exists", "duplicate user refused");
-		const snapAda = await dom("t08_snapshot", { workspace_id: ada.workspace_id });
+		ok((await dom("create_human", { id: 1001, username: "dup", now })).error === "user_exists", "duplicate user refused");
+		const snapAda = await dom("test_workspace_snapshot", { workspace_id: ada.workspace_id });
 		ok(snapAda.workspace.kind === "personal" && snapAda.members.length === 1 && snapAda.members[0].role === "owner", "personal workspace owner");
 		ok(snapAda.board === null || true, "board provisioned");
 		ok(snapAda.statuses.map((s) => s.slug).join(",") === "backlog,todo,in_progress,done" && snapAda.statuses[3].is_done === true, "four fixed statuses");
 		ok(snapAda.fields.map((f) => f.name).join(",") === "Priority,Size,Waiting on", "three default fields");
 		ok(snapAda.fields[2].ask_reason === true && snapAda.fields[2].kind === "person", "Waiting on asks reason");
-		ok((await dom("t08_add_member", { workspace_id: ada.workspace_id, user_id: 1002, role: "member" })).error === "not_shared", "cannot add to personal workspace");
+		ok((await dom("add_member", { workspace_id: ada.workspace_id, user_id: 1002, role: "member" })).error === "not_shared", "cannot add to personal workspace");
 
 		// shared workspace, memberships, last-owner guards
-		const casa = await dom("t08_create_shared", { owner_id: 1001, name: "  Casa  ", now });
+		const casa = await dom("create_shared", { owner_id: 1001, name: "  Casa  ", now });
 		ok(casa.ok === true, "create shared workspace");
 		const ws = casa.workspace_id;
-		const add = await dom("t08_add_member", { workspace_id: ws, user_id: 1002, role: "member", now });
+		const add = await dom("add_member", { workspace_id: ws, user_id: 1002, role: "member", now });
 		ok(add.ok === true && add.changed === true, "add member");
-		const addAgain = await dom("t08_add_member", { workspace_id: ws, user_id: 1002, role: "member", now });
+		const addAgain = await dom("add_member", { workspace_id: ws, user_id: 1002, role: "member", now });
 		ok(addAgain.ok === true && addAgain.changed === false, "same-role add is idempotent");
-		ok((await dom("t08_add_member", { workspace_id: ws, user_id: 1002, role: "boss" })).error === "bad_role", "bad role refused");
-		ok((await dom("t08_set_role", { workspace_id: ws, user_id: 1001, role: "member" })).error === "last_owner", "cannot demote last owner");
-		ok((await dom("t08_remove_member", { workspace_id: ws, user_id: 1001 })).error === "last_owner", "cannot remove last owner");
-		ok((await dom("t08_set_role", { workspace_id: ws, user_id: 1002, role: "owner" })).ok === true, "promote second owner");
-		ok((await dom("t08_remove_member", { workspace_id: ws, user_id: 1001 })).ok === true, "remove owner when another remains");
-		ok((await dom("t08_set_role", { workspace_id: ws, user_id: 1002, role: "viewer" })).error === "last_owner", "remaining owner still protected");
+		ok((await dom("add_member", { workspace_id: ws, user_id: 1002, role: "boss" })).error === "bad_role", "bad role refused");
+		ok((await dom("set_role", { workspace_id: ws, user_id: 1001, role: "member" })).error === "last_owner", "cannot demote last owner");
+		ok((await dom("remove_member", { workspace_id: ws, user_id: 1001 })).error === "last_owner", "cannot remove last owner");
+		ok((await dom("set_role", { workspace_id: ws, user_id: 1002, role: "owner" })).ok === true, "promote second owner");
+		ok((await dom("remove_member", { workspace_id: ws, user_id: 1001 })).ok === true, "remove owner when another remains");
+		ok((await dom("set_role", { workspace_id: ws, user_id: 1002, role: "viewer" })).error === "last_owner", "remaining owner still protected");
 
 		// projects: color choice, duplicate active names, archive/restore, delete moves tasks
-		const p1 = await dom("t08_create_project", { workspace_id: ws, name: "  Chores  ", created_by_id: 1002, now });
+		const p1 = await dom("create_project", { workspace_id: ws, name: "  Chores  ", created_by_id: 1002, now });
 		ok(p1.ok === true && p1.name === "Chores" && p1.color === "marigold", "project default color is least used first");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: " chores ", created_by_id: 1002, now })).error === "project_exists", "active project name unique case-insensitively");
-		const p2 = await dom("t08_create_project", { workspace_id: ws, name: "Cars", color: "", created_by_id: 1002, now });
+		ok((await dom("create_project", { workspace_id: ws, name: " chores ", created_by_id: 1002, now })).error === "project_exists", "active project name unique case-insensitively");
+		const p2 = await dom("create_project", { workspace_id: ws, name: "Cars", color: "", created_by_id: 1002, now });
 		ok(p2.ok === true && p2.color === "teal", "second project gets next least-used color");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "Bad", color: "red", created_by_id: 1002, now })).error === "bad_color", "bad project color refused");
+		ok((await dom("create_project", { workspace_id: ws, name: "Bad", color: "red", created_by_id: 1002, now })).error === "bad_color", "bad project color refused");
 		// Unicode case folding (SQLite's lower and LIKE only fold ASCII)
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "Équipe", created_by_id: 1002, now })).ok === true, "create Équipe");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "équipe", created_by_id: 1002, now })).error === "project_exists", "É/é project duplicate refused");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "España", created_by_id: 1002, now })).ok === true, "create España");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "ESPAÑA", created_by_id: 1002, now })).error === "project_exists", "Ñ/ñ project duplicate refused");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "Straße", created_by_id: 1002, now })).ok === true, "create Straße");
-		ok((await dom("t08_create_project", { workspace_id: ws, name: "STRASSE", created_by_id: 1002, now })).error === "project_exists", "ß/SS project duplicate refused");
-		ok((await dom("t08_update_project", { project_id: p2.project_id, name: "Autos", color: "copper" })).ok === true, "update project name and color");
-		ok((await dom("t08_update_project", { project_id: p1.project_id, is_archived: true })).ok === true, "archive project");
-		const p3 = await dom("t08_create_project", { workspace_id: ws, name: "Chores", created_by_id: 1002, now });
+		ok((await dom("create_project", { workspace_id: ws, name: "Équipe", created_by_id: 1002, now })).ok === true, "create Équipe");
+		ok((await dom("create_project", { workspace_id: ws, name: "équipe", created_by_id: 1002, now })).error === "project_exists", "É/é project duplicate refused");
+		ok((await dom("create_project", { workspace_id: ws, name: "España", created_by_id: 1002, now })).ok === true, "create España");
+		ok((await dom("create_project", { workspace_id: ws, name: "ESPAÑA", created_by_id: 1002, now })).error === "project_exists", "Ñ/ñ project duplicate refused");
+		ok((await dom("create_project", { workspace_id: ws, name: "Straße", created_by_id: 1002, now })).ok === true, "create Straße");
+		ok((await dom("create_project", { workspace_id: ws, name: "STRASSE", created_by_id: 1002, now })).error === "project_exists", "ß/SS project duplicate refused");
+		ok((await dom("update_project", { project_id: p2.project_id, name: "Autos", color: "copper" })).ok === true, "update project name and color");
+		ok((await dom("update_project", { project_id: p1.project_id, is_archived: true })).ok === true, "archive project");
+		const p3 = await dom("create_project", { workspace_id: ws, name: "Chores", created_by_id: 1002, now });
 		ok(p3.ok === true, "archived project frees its name");
-		ok((await dom("t08_update_project", { project_id: p1.project_id, is_archived: false })).error === "project_exists", "restore conflicts with active name");
-		const mvTask = await dom("t08_probe_task", { workspace_id: ws, title: "Old chore", user_id: 1002, project_id: p3.project_id, now, seq: "mv" });
-		ok((await dom("t08_delete_project", { project_id: p3.project_id })).moved_to_inbox === 1, "delete project moves its tasks to Inbox");
-		const taskProbe = await dom("t08_probe_task", { workspace_id: ws, title: "Field task", user_id: 1002, project_id: p2.project_id, now, seq: "t" });
+		ok((await dom("update_project", { project_id: p1.project_id, is_archived: false })).error === "project_exists", "restore conflicts with active name");
+		const mvTask = await dom("test_add_task", { workspace_id: ws, title: "Old chore", user_id: 1002, project_id: p3.project_id, now, seq: "mv" });
+		ok((await dom("delete_project", { project_id: p3.project_id })).moved_to_inbox === 1, "delete project moves its tasks to Inbox");
+		const taskProbe = await dom("test_add_task", { workspace_id: ws, title: "Field task", user_id: 1002, project_id: p2.project_id, now, seq: "t" });
 		const task = taskProbe.task_id;
-		ok((await dom("t08_delete_project", { project_id: p2.project_id })).moved_to_inbox === 1, "deleting project with task counts move");
+		ok((await dom("delete_project", { project_id: p2.project_id })).moved_to_inbox === 1, "deleting project with task counts move");
 
 		// field creation, duplicates, options merge ids, move, presets, values/reasons/comments
-		const fieldsSnap = (await dom("t08_snapshot", { workspace_id: ws })).fields;
+		const fieldsSnap = (await dom("test_workspace_snapshot", { workspace_id: ws })).fields;
 		const byName = Object.fromEntries(fieldsSnap.map((f) => [f.name, f]));
 		const priorityId = byName.Priority.id;
 		const sizeId = byName.Size.id;
 		const waitingId = byName["Waiting on"].id;
 		const normalId = byName.Priority.options.find((o) => o.label === "Normal").id;
 		const sizeM = byName.Size.options.find((o) => o.label === "M").id;
-		const status = await dom("t09_create_field", { workspace_id: ws, name: "Status", kind: "select", options: "Todo, Doing, Done", now });
+		const status = await dom("create_field", { workspace_id: ws, name: "Status", kind: "select", options: "Todo, Doing, Done", now });
 		ok(status.ok === true && status.options.length === 3 && status.key === `f${status.id}`, "create select field");
 		const doingId = status.options.find((o) => o.label === "Doing").id;
-		ok((await dom("t09_create_field", { workspace_id: ws, name: "status", kind: "text", now })).error === "field_exists", "field name unique case-insensitively");
-		ok((await dom("t09_create_field", { workspace_id: ws, name: "Nope", kind: "weird", now })).error === "bad_kind", "bad field kind refused");
-		ok((await dom("t09_create_field", { workspace_id: ws, name: "Empty", kind: "select", options: "", now })).error === "select_needs_option", "select needs options");
-		ok((await dom("t09_create_field", { workspace_id: ws, name: "x".repeat(61), kind: "text", now })).error === "name_too_long", "field name max 60");
-		const score = await dom("t09_create_field", { workspace_id: ws, name: "Score", kind: "number", now });
-		const when = await dom("t09_create_field", { workspace_id: ws, name: "When", kind: "date", now });
-		const flag = await dom("t09_create_field", { workspace_id: ws, name: "Flag", kind: "checkbox", now });
-		const notes = await dom("t09_create_field", { workspace_id: ws, name: "Notes", kind: "text", ask_reason: false, now });
+		ok((await dom("create_field", { workspace_id: ws, name: "status", kind: "text", now })).error === "field_exists", "field name unique case-insensitively");
+		ok((await dom("create_field", { workspace_id: ws, name: "Nope", kind: "weird", now })).error === "bad_kind", "bad field kind refused");
+		ok((await dom("create_field", { workspace_id: ws, name: "Empty", kind: "select", options: "", now })).error === "select_needs_option", "select needs options");
+		ok((await dom("create_field", { workspace_id: ws, name: "x".repeat(61), kind: "text", now })).error === "name_too_long", "field name max 60");
+		const score = await dom("create_field", { workspace_id: ws, name: "Score", kind: "number", now });
+		const when = await dom("create_field", { workspace_id: ws, name: "When", kind: "date", now });
+		const flag = await dom("create_field", { workspace_id: ws, name: "Flag", kind: "checkbox", now });
+		const notes = await dom("create_field", { workspace_id: ws, name: "Notes", kind: "text", ask_reason: false, now });
 		ok(score.ok && when.ok && flag.ok && notes.ok, "create number/date/checkbox/text fields");
 		// add ada back as member so two assignable people exist
-		ok((await dom("t08_add_member", { workspace_id: ws, user_id: 1001, role: "member", now })).ok === true, "re-add ada member");
-		const set1 = await dom("t09_set_task_fields", {
+		ok((await dom("add_member", { workspace_id: ws, user_id: 1001, role: "member", now })).ok === true, "re-add ada member");
+		const set1 = await dom("set_task_fields", {
 			task_id: task,
 			values: { Priority: "Normal", Size: "M", "Waiting on": 1002, Status: "Doing", Score: 12.5, When: "2026-12-01", Flag: "yes", Notes: "hello" },
 			reasons: { "Waiting on": "need Bo" }, actor_id: 1002, source: "web", now,
 		});
 		ok(set1.ok === true && set1.changed === 8 && set1.comments === 1, `set task fields ${JSON.stringify(set1)}`);
-		const snap1 = await dom("t09_snapshot_task", { task_id: task });
+		const snap1 = await dom("test_task_fields", { task_id: task });
 		const fv1 = JSON.parse(snap1.field_values);
 		const fr1 = JSON.parse(snap1.field_reasons);
 		ok(fv1[`f${priorityId}`] === normalId && fv1[`f${sizeId}`] === sizeM && fv1[`f${waitingId}`] === 1002, "select/person values stored by id");
 		ok(fv1[`f${status.id}`] === doingId && fv1[`f${score.id}`] === 12.5 && fv1[`f${when.id}`] === "2026-12-01" && fv1[`f${flag.id}`] === true && fv1[`f${notes.id}`] === "hello", "typed field values stored as JSON types");
 		ok(fr1[`f${waitingId}`] === "need Bo" && snap1.comments === 1 && snap1.field_updates === 8, "reason, comment and activity recorded");
 		// missing reason rejects the whole set before writing
-		const badReason = await dom("t09_set_task_fields", { task_id: task, values: { "Waiting on": 1001, Score: 99 }, actor_id: 1002, source: "web", now });
+		const badReason = await dom("set_task_fields", { task_id: task, values: { "Waiting on": 1001, Score: 99 }, actor_id: 1002, source: "web", now });
 		ok(badReason.error === "missing_reason", "missing reason refused");
-		ok((await dom("t09_snapshot_task", { task_id: task })).field_values === snap1.field_values, "failed set changed nothing");
+		ok((await dom("test_task_fields", { task_id: task })).field_values === snap1.field_values, "failed set changed nothing");
 		for (const [values, want] of [[{ Priority: "Bogus" }, "bad_select"], [{ When: "2026-02-30" }, "bad_date"], [{ Score: "abc" }, "bad_number"], [{ Flag: "maybe" }, "bad_checkbox"], [{ NoSuch: "x" }, "unknown_field"]]) {
-			ok((await dom("t09_set_task_fields", { task_id: task, values, actor_id: 1002, source: "web", now })).error === want, `reject ${JSON.stringify(values)} -> ${want}`);
+			ok((await dom("set_task_fields", { task_id: task, values, actor_id: 1002, source: "web", now })).error === want, `reject ${JSON.stringify(values)} -> ${want}`);
 		}
 		// clear with answer, same value with a new reason
-		const cleared = await dom("t09_set_task_fields", { task_id: task, values: { "Waiting on": null }, answers: { "Waiting on": "they answered" }, actor_id: 1002, source: "web", now });
+		const cleared = await dom("set_task_fields", { task_id: task, values: { "Waiting on": null }, answers: { "Waiting on": "they answered" }, actor_id: 1002, source: "web", now });
 		ok(cleared.ok === true && cleared.comments === 1 && cleared.changed === 1, "clear Waiting on with answer");
-		const snap2 = await dom("t09_snapshot_task", { task_id: task });
+		const snap2 = await dom("test_task_fields", { task_id: task });
 		const fv2 = JSON.parse(snap2.field_values);
 		const fr2 = JSON.parse(snap2.field_reasons);
 		ok(fv2[`f${waitingId}`] === undefined && fr2[`f${waitingId}`] === undefined && snap2.comments === 2, "clear removes value, reason, posts answer comment");
-		const setAgain = await dom("t09_set_task_fields", { task_id: task, values: { "Waiting on": "Bo" }, reasons: { "Waiting on": "who?" }, actor_id: 1002, source: "web", now });
+		const setAgain = await dom("set_task_fields", { task_id: task, values: { "Waiting on": "Bo" }, reasons: { "Waiting on": "who?" }, actor_id: 1002, source: "web", now });
 		ok(setAgain.ok === true && setAgain.comments === 1, "person matched by name with reason");
-		const sameVal = await dom("t09_set_task_fields", { task_id: task, values: { "Waiting on": "Bo" }, reasons: { "Waiting on": "still who" }, actor_id: 1002, source: "web", now });
+		const sameVal = await dom("set_task_fields", { task_id: task, values: { "Waiting on": "Bo" }, reasons: { "Waiting on": "still who" }, actor_id: 1002, source: "web", now });
 		ok(sameVal.ok === true && sameVal.changed === 0 && sameVal.comments === 1, "same value with new reason only comments");
-		const snap3 = await dom("t09_snapshot_task", { task_id: task });
+		const snap3 = await dom("test_task_fields", { task_id: task });
 		ok(JSON.parse(snap3.field_reasons)[`f${waitingId}`] === "still who", "same-value reason updated");
 
 		// option merge preserves ids; removed option clears task value
-		const updPriority = await dom("t09_update_field", { workspace_id: ws, field_id: priorityId, options: "Critical, Medium, Low" });
+		const updPriority = await dom("update_field", { workspace_id: ws, field_id: priorityId, options: "Critical, Medium, Low" });
 		ok(updPriority.ok === true && updPriority.options[1].id === normalId && updPriority.cleared === 0, "rename option keeps id by position");
-		const updSize = await dom("t09_update_field", { workspace_id: ws, field_id: sizeId, options: ["S", "L"] });
+		const updSize = await dom("update_field", { workspace_id: ws, field_id: sizeId, options: ["S", "L"] });
 		ok(updSize.ok === true && updSize.cleared === 1 && updSize.options.length === 2, "removed option clears task value");
-		const snap4 = await dom("t09_snapshot_task", { task_id: task });
+		const snap4 = await dom("test_task_fields", { task_id: task });
 		ok(JSON.parse(snap4.field_values)[`f${sizeId}`] === undefined && JSON.parse(snap4.field_values)[`f${priorityId}`] === normalId, "preserved vs cleared task values");
 		// move field and bounds
-		const beforeMove = (await dom("t08_snapshot", { workspace_id: ws })).fields.map((f) => f.id);
-		const moved = await dom("t09_move_field", { field_id: status.id, direction: -1 });
+		const beforeMove = (await dom("test_workspace_snapshot", { workspace_id: ws })).fields.map((f) => f.id);
+		const moved = await dom("move_field", { field_id: status.id, direction: -1 });
 		ok(moved.ok === true && moved.order >= 0, "move field up");
-		const afterMove = (await dom("t08_snapshot", { workspace_id: ws })).fields.map((f) => f.id);
+		const afterMove = (await dom("test_workspace_snapshot", { workspace_id: ws })).fields.map((f) => f.id);
 		const si = beforeMove.indexOf(status.id);
 		ok(afterMove[si - 1] === status.id, "field order swapped");
-		ok((await dom("t09_move_field", { field_id: afterMove[0], direction: -1 })).error === "edge", "move past top refused");
+		ok((await dom("move_field", { field_id: afterMove[0], direction: -1 })).error === "edge", "move past top refused");
 		// preset only adds missing names
-		const preset = await dom("t09_apply_preset", { workspace_id: ws, preset: "household", now });
+		const preset = await dom("apply_preset", { workspace_id: ws, preset: "household", now });
 		ok(preset.ok === true && preset.added.length === 1, "household preset adds only Where because Waiting on exists");
-		const preset2 = await dom("t09_apply_preset", { workspace_id: ws, preset: "household", now });
+		const preset2 = await dom("apply_preset", { workspace_id: ws, preset: "household", now });
 		ok(preset2.ok === true && preset2.added.length === 0, "preset repeat adds nothing");
 		// delete field clears values/reasons
-		const delField = await dom("t09_delete_field", { field_id: status.id });
+		const delField = await dom("delete_field", { field_id: status.id });
 		ok(delField.ok === true && delField.cleared === 1, "delete field clears task value");
-		const snap5 = await dom("t09_snapshot_task", { task_id: task });
+		const snap5 = await dom("test_task_fields", { task_id: task });
 		ok(JSON.parse(snap5.field_values)[`f${status.id}`] === undefined, "deleted field key gone");
 		// checkbox false clears; clearing reason posts comment
-		const clearFlag = await dom("t09_set_task_fields", { task_id: task, values: { Flag: "no" }, actor_id: 1002, source: "web", now });
+		const clearFlag = await dom("set_task_fields", { task_id: task, values: { Flag: "no" }, actor_id: 1002, source: "web", now });
 		ok(clearFlag.ok === true && clearFlag.changed === 1, "checkbox no clears value");
-		ok(JSON.parse((await dom("t09_snapshot_task", { task_id: task })).field_values)[`f${flag.id}`] === undefined, "checkbox cleared");
+		ok(JSON.parse((await dom("test_task_fields", { task_id: task })).field_values)[`f${flag.id}`] === undefined, "checkbox cleared");
 
 		// removing a member takes only the membership: what they were assigned or claimed,
 		// saved views and agents stay, and they fall back to their personal workspace.
-		const eve = await dom("t08_create_human", { id: 1005, username: "eve", display_name: "Eve", timezone: "UTC", now });
-		const frank = await dom("t08_create_human", { id: 1006, username: "frank", display_name: "Frank", timezone: "UTC", now });
-		const teamW = await dom("t08_create_shared", { owner_id: 1006, name: "Team", now });
+		const eve = await dom("create_human", { id: 1005, username: "eve", display_name: "Eve", timezone: "UTC", now });
+		const frank = await dom("create_human", { id: 1006, username: "frank", display_name: "Frank", timezone: "UTC", now });
+		const teamW = await dom("create_shared", { owner_id: 1006, name: "Team", now });
 		const teamWs = teamW.workspace_id;
-		await dom("t08_add_member", { workspace_id: teamWs, user_id: 1005, role: "member", now });
-		const agent = await dom("t08_probe_agent", { id: 1010, parent_id: 1005, username: "eve-agent", now });
+		await dom("add_member", { workspace_id: teamWs, user_id: 1005, role: "member", now });
+		const agent = await dom("test_add_agent", { id: 1010, parent_id: 1005, username: "eve-agent", now });
 		ok(agent.ok === true, "agent created");
-		const assignedTask = await dom("t08_probe_task", { workspace_id: teamWs, title: "Assigned", user_id: 1006, assignee_id: 1005, claimed_by_id: 1005, claim_expires_at: "2026-01-01T00:15:00.000000Z", now, seq: "fix7" });
-		const saved = await dom("t08_probe_saved_filter", { workspace_id: teamWs, name: "Eve view", now });
+		const assignedTask = await dom("test_add_task", { workspace_id: teamWs, title: "Assigned", user_id: 1006, assignee_id: 1005, claimed_by_id: 1005, claim_expires_at: "2026-01-01T00:15:00.000000Z", now, seq: "fix7" });
+		const saved = await dom("test_add_saved_filter", { workspace_id: teamWs, name: "Eve view", now });
 		ok(saved.ok === true, "saved view created");
-		const beforeMem = await dom("t08_effective_memberships", { user_id: 1005 });
-		const beforeAgent = await dom("t08_effective_memberships", { user_id: 1010 });
+		const beforeMem = await dom("effective_memberships", { user_id: 1005 });
+		const beforeAgent = await dom("effective_memberships", { user_id: 1010 });
 		ok(beforeMem.memberships.some((m) => m.workspace_id === teamWs && m.role === "member"), "eve member before");
 		ok(beforeAgent.memberships.some((m) => m.workspace_id === teamWs && m.role === "member" && m.agent === true), "agent derives parent membership");
-		const beforeResolve = await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs });
+		const beforeResolve = await dom("resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs });
 		ok(beforeResolve.workspace_id === teamWs && beforeResolve.fallback === false, "stored workspace resolves while member");
-		ok((await dom("t08_remove_member", { workspace_id: teamWs, user_id: 1005 })).ok === true, "remove member");
-		const snapAfter = await dom("t08_snapshot", { workspace_id: teamWs });
+		ok((await dom("remove_member", { workspace_id: teamWs, user_id: 1005 })).ok === true, "remove member");
+		const snapAfter = await dom("test_workspace_snapshot", { workspace_id: teamWs });
 		const taskAfter = snapAfter.tasks.find((t) => t.id === assignedTask.task_id);
 		ok(taskAfter.assignee_id === 1005 && taskAfter.claimed_by_id === 1005 && taskAfter.claim_expires_at === "2026-01-01T00:15:00.000000Z", "assignments and claims untouched");
 		ok(snapAfter.saved_filters.some((f) => f.id === saved.saved_filter_id && f.name === "Eve view"), "saved views untouched");
 		ok(snapAfter.members.every((m) => m.user_id !== 1005) && snapAfter.members.some((m) => m.user_id === 1006 && m.role === "owner"), "membership row gone, owner remains");
-		const afterMem = await dom("t08_effective_memberships", { user_id: 1005 });
-		const afterAgent = await dom("t08_effective_memberships", { user_id: 1010 });
+		const afterMem = await dom("effective_memberships", { user_id: 1005 });
+		const afterAgent = await dom("effective_memberships", { user_id: 1010 });
 		ok(!afterMem.memberships.some((m) => m.workspace_id === teamWs) && afterMem.memberships.some((m) => m.workspace_id === eve.workspace_id), "removed member keeps personal workspace only");
 		ok(!afterAgent.memberships.some((m) => m.workspace_id === teamWs), "agent loses derived access without deleting agent");
-		ok((await dom("t08_resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs })).workspace_id === eve.workspace_id, "active workspace falls back to Personal");
-		const eveAgentRow = (await dom("t08_effective_memberships", { user_id: 1010 }));
+		ok((await dom("resolve_workspace", { user_id: 1005, stored_workspace_id: teamWs })).workspace_id === eve.workspace_id, "active workspace falls back to Personal");
+		const eveAgentRow = (await dom("effective_memberships", { user_id: 1010 }));
 		ok(eveAgentRow.account_id === 1005, "agent account remains parented");
 
 		// handoff and workspace deletion outbox
-		const carol = await dom("t08_create_human", { id: 1003, username: "carol", display_name: "Carol", timezone: "UTC", now });
-		const dave = await dom("t08_create_human", { id: 1004, username: "dave", display_name: "Dave", timezone: "UTC", now });
-		const handW = await dom("t08_create_shared", { owner_id: 1003, name: "Handoff", now });
-		await dom("t08_add_member", { workspace_id: handW.workspace_id, user_id: 1004, role: "member", now });
-		const hand = await dom("t08_handoff_user", { user_id: 1003, now });
+		const carol = await dom("create_human", { id: 1003, username: "carol", display_name: "Carol", timezone: "UTC", now });
+		const dave = await dom("create_human", { id: 1004, username: "dave", display_name: "Dave", timezone: "UTC", now });
+		const handW = await dom("create_shared", { owner_id: 1003, name: "Handoff", now });
+		await dom("add_member", { workspace_id: handW.workspace_id, user_id: 1004, role: "member", now });
+		const hand = await dom("handoff_user", { user_id: 1003, now });
 		ok(hand.ok === true && hand.promoted.includes(handW.workspace_id) && hand.deleted.length === 0, "handoff promotes longest-standing member");
-		const handSnap = await dom("t08_snapshot", { workspace_id: handW.workspace_id });
+		const handSnap = await dom("test_workspace_snapshot", { workspace_id: handW.workspace_id });
 		ok(handSnap.members.find((m) => m.user_id === 1004).role === "owner", "heir is owner");
-		const loneW = await dom("t08_create_shared", { owner_id: 1003, name: "Lone", now });
-		const loneTask = await dom("t08_probe_task", { workspace_id: loneW.workspace_id, title: "Lonely", user_id: 1003, now, seq: "lone" });
-		await dom("t08_probe_attachment", { workspace_id: loneW.workspace_id, task_id: loneTask.task_id, file_id: "11111111-1111-1111-1111-111111111111", now });
-		const hand2 = await dom("t08_handoff_user", { user_id: 1003, now });
+		const loneW = await dom("create_shared", { owner_id: 1003, name: "Lone", now });
+		const loneTask = await dom("test_add_task", { workspace_id: loneW.workspace_id, title: "Lonely", user_id: 1003, now, seq: "lone" });
+		await dom("test_add_attachment", { workspace_id: loneW.workspace_id, task_id: loneTask.task_id, file_id: "11111111-1111-1111-1111-111111111111", now });
+		const hand2 = await dom("handoff_user", { user_id: 1003, now });
 		ok(hand2.ok === true && hand2.deleted.includes(loneW.workspace_id), "workspace with no other member is deleted on handoff");
-		const pending1 = (await dom("t08_snapshot_pending", {})).pending;
+		const pending1 = (await dom("test_pending_deletions", {})).pending;
 		ok(pending1.some((p) => p.kind === "owner" && p.target === `workspace:${loneW.workspace_id}`), "workspace deletion queues one owner deletion");
 		ok(!pending1.some((p) => p.kind === "file" && p.target === "11111111-1111-1111-1111-111111111111"), "owned file covered by owner deletion");
 		// moved-away attachment causes per-file deletion instead of owner deletion
-		const movedW = await dom("t08_create_shared", { owner_id: 1003, name: "Moved", now });
-		const movedTask = await dom("t08_probe_task", { workspace_id: movedW.workspace_id, title: "Moved task", user_id: 1003, now, seq: "moved" });
-		await dom("t08_probe_attachment", { workspace_id: movedW.workspace_id, task_id: movedTask.task_id, file_id: "22222222-2222-2222-2222-222222222222", now });
-		const outsideTask = await dom("t08_probe_task", { workspace_id: dave.workspace_id, title: "Outside", user_id: 1004, now, seq: "outside" });
-		await dom("t08_probe_attachment", { workspace_id: dave.workspace_id, task_id: outsideTask.task_id, file_id: "33333333-3333-3333-3333-333333333333", vupload_owner: `workspace:${movedW.workspace_id}`, now });
-		const delMoved = await dom("t08_delete_workspace", { workspace_id: movedW.workspace_id, now });
+		const movedW = await dom("create_shared", { owner_id: 1003, name: "Moved", now });
+		const movedTask = await dom("test_add_task", { workspace_id: movedW.workspace_id, title: "Moved task", user_id: 1003, now, seq: "moved" });
+		await dom("test_add_attachment", { workspace_id: movedW.workspace_id, task_id: movedTask.task_id, file_id: "22222222-2222-2222-2222-222222222222", now });
+		const outsideTask = await dom("test_add_task", { workspace_id: dave.workspace_id, title: "Outside", user_id: 1004, now, seq: "outside" });
+		await dom("test_add_attachment", { workspace_id: dave.workspace_id, task_id: outsideTask.task_id, file_id: "33333333-3333-3333-3333-333333333333", vupload_owner: `workspace:${movedW.workspace_id}`, now });
+		const delMoved = await dom("delete_workspace", { workspace_id: movedW.workspace_id, now });
 		ok(delMoved.ok === true && delMoved.moved_away === true && delMoved.queued === 1, "delete workspace with moved-away attachment queues file only");
-		const pending2 = (await dom("t08_snapshot_pending", {})).pending;
+		const pending2 = (await dom("test_pending_deletions", {})).pending;
 		ok(pending2.some((p) => p.kind === "file" && p.target === "22222222-2222-2222-2222-222222222222"), "one-by-one file deletion queued");
 		ok(!pending2.some((p) => p.target === `workspace:${movedW.workspace_id}`), "no owner deletion when files moved away");
-		ok((await dom("t08_snapshot", { workspace_id: movedW.workspace_id })).error === "workspace_not_found", "deleted workspace gone");
+		ok((await dom("test_workspace_snapshot", { workspace_id: movedW.workspace_id })).error === "workspace_not_found", "deleted workspace gone");
 	} finally { await ctx.mf.dispose(); }
 	console.log(`PASS workspaces, projects and fields (${checks} checks so far)`);
 }
@@ -252,7 +252,7 @@ async function migrations() {
 	const ctx = await start();
 	try {
 		const before = (await ctx.call("GET", "_load/schema")).json;
-		ok(before.migrations.length === 1 && before.migrations[0] === "t01_init" && before.tables === 45, "initial migration recorded");
+		ok(before.migrations.length === 1 && before.migrations[0] === "init" && before.tables === 45, "initial migration recorded");
 		const bad = {
 			migrations: JSON.stringify([
 				{ version: 9001, name: "bad_test_migration", statements: ["CREATE TABLE new_table (id INTEGER PRIMARY KEY)", "THIS IS NOT VALID SQL"] },
@@ -277,7 +277,7 @@ async function migrations() {
 }
 
 async function endOfLoad() {
-	const sql = fs.readFileSync(path.join(root, "migrations", "0001_t01_init.sql"), "utf8");
+	const sql = fs.readFileSync(path.join(root, "migrations", "0001_init.sql"), "utf8");
 	const schemaTables = [...sql.matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]);
 	ok(schemaTables.length === 45, "parsed 45 schema tables");
 	const ctx = await start({ autoOpen: false });
@@ -337,7 +337,7 @@ async function loaderKey() {
 		["GET", "_load/test/new-id", undefined],
 		["POST", "_load/test/migration", { migrations: "[]" }],
 		["POST", "_load/test/fk-off", undefined],
-		["POST", "_test/domain", { op: "t08_snapshot", args: "{}" }],
+		["POST", "_test/domain", { op: "test_workspace_snapshot", args: "{}" }],
 	];
 	for (const cfg of [{ omitLoader: true }, { loader: "" }]) {
 		const ctx = await start({ ...cfg, loader: cfg.loader ?? "x" });
@@ -365,7 +365,7 @@ async function loaderKey() {
 		ok(good.status === 200, "correct token works");
 	} finally { await ctx.mf.dispose(); }
 	// structural check: token comparison uses hashed constant-time equal, never direct string !=.
-	const src = fs.readFileSync(path.join(root, "app", "t01_routes.blood"), "utf8");
+	const src = fs.readFileSync(path.join(root, "app", "entry.blood"), "utf8");
 	ok(src.includes("cf.equal(a, b)") && !src.includes("got != want"), "constant-time token comparison in use");
 	console.log(`PASS the key of the loader and test routes (${checks} checks so far)`);
 }

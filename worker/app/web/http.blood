@@ -1,0 +1,290 @@
+/// Answers of the web pages: escaping, CSRF, headers, redirects and error pages.
+namespace vtodo
+
+pub fn html_esc(s: str) -> str { vsuite.html_escape(s) }
+
+/// Django's `escapejs` filter: hex-escape JS-sensitive characters for attributes.
+pub fn escapejs(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 92 { out.push("\\u005C") }
+        else if c == 39 { out.push("\\u0027") }
+        else if c == 34 { out.push("\\u0022") }
+        else if c == 62 { out.push("\\u003E") }
+        else if c == 60 { out.push("\\u003C") }
+        else if c == 38 { out.push("\\u0026") }
+        else if c == 61 { out.push("\\u003D") }
+        else if c == 45 { out.push("\\u002D") }
+        else if c == 59 { out.push("\\u003B") }
+        else if c == 96 { out.push("\\u0060") }
+        else if c == 0x2028 { out.push("\\u2028") }
+        else if c == 0x2029 { out.push("\\u2029") }
+        else if c < 32 {
+            let hx: str = "0123456789ABCDEF"
+            let hi: u64 = (c >> 4).to_u64() & 15
+            let lo: u64 = c.to_u64() & 15
+            out.push("\\u00")
+            out.push(hx[hi..hi + 1].clone())
+            out.push(hx[lo..lo + 1].clone())
+        } else { out.push(s[i..i + d.len].clone()) }
+        i += d.len
+    }
+    out
+}
+
+/// Django's `urlencode` filter (quote with safe='/'): spaces are %20, slash kept.
+pub fn urlencode(s: str) -> str {
+    let out: str = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s.clone()) {
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || b == '/'
+        if keep { out.push_byte(b) } else {
+            let hi: u64 = (b >> 4).to_u64()
+            let lo: u64 = (b & 15).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1].clone())
+            out.push(hex[lo..lo + 1].clone())
+        }
+    }
+    out
+}
+
+pub fn query_encode(s: str) -> str {
+    let out: str = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s.clone()) {
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if keep { out.push_byte(b) }
+        else if b == ' ' { out.push("+") }
+        else {
+            let hi: u64 = (b >> 4).to_u64()
+            let lo: u64 = (b & 15).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1].clone())
+            out.push(hex[lo..lo + 1].clone())
+        }
+    }
+    out
+}
+
+pub fn csrf_input(token: str) -> str {
+    "<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${html_esc(token.clone())}\">"
+}
+
+/// Add the production security headers Django's middleware sends on app responses.
+pub fn security_headers(mut res: cf.Response, origin: str, frame: bool) needs { cf.Vars } {
+    res.headers.set("x-content-type-options", "nosniff")
+    res.headers.set("referrer-policy", "same-origin")
+    res.headers.set("cross-origin-opener-policy", "same-origin")
+    if frame { res.headers.set("x-frame-options", "DENY") }
+    if origin.starts_with("https://") { res.headers.set("strict-transport-security", "max-age=31536000; includeSubDomains") }
+    res.headers.set("content-security-policy", content_security_policy())
+}
+
+pub fn content_security_policy() -> str needs { cf.Vars } {
+    let upload = cf.Vars.get("VUPLOAD_UPLOAD_ORIGIN") ?? "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
+    let sentry = cf.Vars.get("SENTRY_BROWSER_DSN") ?? ""
+    let connect = if sentry.len() > 0 { "connect-src 'self' ${upload} https://errors.crowder.cloud" } else { "connect-src 'self' ${upload}" }
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+}
+
+pub fn set_vary(mut res: cf.Response, cookie: bool, compress: bool, big: bool) {
+    let parts: Vec<str> = []
+    let cur = res.headers.get("vary") ?? ""
+    if cur.len() > 0 {
+        for p in cur.split(",") { let t = vsuite.trim(p.clone()); if t.len() > 0 { parts.push(t.clone()) } }
+    }
+    if cookie && !contains_ignoring_case(parts.clone(), "cookie") { parts.push("Cookie") }
+    if compress && big && !contains_ignoring_case(parts.clone(), "accept-encoding") { parts.push("Accept-Encoding") }
+    if parts.len() > 0 { res.headers.set("vary", std.text.join(parts, ", ")) }
+}
+
+fn contains_ignoring_case(items: Vec<str>, want: str) -> bool {
+    for x in items { if std.text.ascii_lower_str(x) == want { return true } }
+    false
+}
+
+pub fn html_page(status: u16, html: str, origin: str, vary_cookie: bool) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response.html(status, html.clone())
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("content-length", "${html.len()}")
+    set_vary(mut res, vary_cookie, true, html.len() > 200)
+    security_headers(mut res, origin.clone(), true)
+    res
+}
+
+pub fn text_page(status: u16, body: str, ctype: str, origin: str, vary_cookie: bool, vary_compress: bool, cache_control: str) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response.text(status, body.clone())
+    res.headers.set("content-type", ctype)
+    res.headers.set("content-length", "${body.len()}")
+    if cache_control.len() > 0 { res.headers.set("cache-control", cache_control) }
+    set_vary(mut res, vary_cookie, vary_compress, body.len() > 200)
+    security_headers(mut res, origin.clone(), true)
+    res
+}
+
+pub fn page_redirect(location: str, origin: str) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response { status: 302, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
+    res.headers.set("location", location)
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("content-length", "0")
+    set_vary(mut res, true, false, false)
+    security_headers(mut res, origin.clone(), true)
+    res
+}
+
+pub fn not_found_page() -> str {
+    r##"
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Not Found</title>
+</head>
+<body>
+  <h1>Not Found</h1><p>The requested resource was not found on this server.</p>
+</body>
+</html>
+"##
+}
+
+pub fn forbidden_page() -> str {
+    r##"
+<!doctype html>
+<html lang="en">
+<head>
+  <title>403 Forbidden</title>
+</head>
+<body>
+  <h1>403 Forbidden</h1><p></p>
+</body>
+</html>
+"##
+}
+
+pub fn error_page() -> str {
+    r##"
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Server Error (500)</title>
+</head>
+<body>
+  <h1>Server Error (500)</h1><p></p>
+</body>
+</html>
+"##
+}
+
+fn csrf_page_body(with_referer: bool, with_cookie: bool) -> str {
+    let s: str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta http-equiv="content-type" content="text/html; charset=utf-8">
+  <meta name="robots" content="NONE,NOARCHIVE">
+  <title>403 Forbidden</title>
+  <style>
+    html * { padding:0; margin:0; }
+    body * { padding:10px 20px; }
+    body * * { padding:0; }
+    body { font-family: sans-serif; background:#eee; color:#000; }
+    body>div { border-bottom:1px solid #ddd; }
+    h1 { font-weight:normal; margin-bottom:.4em; }
+    h1 span { font-size:60%; color:#666; font-weight:normal; }
+    #info { background:#f6f6f6; }
+    #info ul { margin: 0.5em 4em; }
+    #info p, #summary p { padding-top:10px; }
+    #summary { background: #ffc; }
+    #explanation { background:#eee; border-bottom: 0px none; }
+  </style>
+</head>
+<body>
+<div id="summary">
+  <h1>Forbidden <span>(403)</span></h1>
+  <p>CSRF verification failed. Request aborted.</p>
+"##
+    if with_referer {
+        s.push("\n  <p>You are seeing this message because this HTTPS site requires a “Referer header” to be sent by your web browser, but none was sent. This header is required for security reasons, to ensure that your browser is not being hijacked by third parties.</p>\n")
+        s.push("  <p>If you have configured your browser to disable “Referer” headers, please re-enable them, at least for this site, or for HTTPS connections, or for “same-origin” requests.</p>\n")
+        s.push("  <p>If you are using the &lt;meta name=&quot;referrer&quot; content=&quot;no-referrer&quot;&gt; tag or including the “Referrer-Policy: no-referrer” header, please remove them. The CSRF protection requires the “Referer” header to do strict referer checking. If you’re concerned about privacy, use alternatives like &lt;a rel=&quot;noreferrer&quot; …&gt; for links to third-party sites.</p>\n")
+    }
+    if with_cookie {
+        s.push("\n  <p>You are seeing this message because this site requires a CSRF cookie when submitting forms. This cookie is required for security reasons, to ensure that your browser is not being hijacked by third parties.</p>\n")
+        s.push("  <p>If you have configured your browser to disable cookies, please re-enable them, at least for this site, or for “same-origin” requests.</p>\n\n")
+    }
+    s.push("</div>\n\n<div id=\"explanation\">\n  <p><small>More information is available with DEBUG=True.</small></p>\n</div>\n\n</body>\n</html>\n")
+    s
+}
+
+pub fn csrf_forbidden(origin: str, no_cookie: bool, no_referer: bool) -> cf.Response needs { cf.Vars } {
+    let html = csrf_page_body(no_referer, no_cookie)
+    html_page(403, html, origin, true)
+}
+
+pub fn csrf_state(req: cf.Request, origin: str) -> (str, bool) needs { cf.Crypto } fails { cf.BindingError } {
+    let name = vsuite.csrf_cookie_name(origin.clone())
+    let existing = req.cookie(name) ?? ""
+    if existing.len() >= 32 && existing.len() <= 128 { return (existing, false) }
+    let fresh = vsuite.new_csrf_token()?
+    (fresh, true)
+}
+
+pub fn csrf_cookie_header(origin: str, token: str, now_ms: i64) -> str {
+    let base = vsuite.csrf_cookie(origin.clone(), token.clone())
+    let expires = http_date(now_ms / 1000 + 31449600)
+    "${base}; expires=${expires}"
+}
+
+pub fn attach_csrf(mut res: cf.Response, origin: str, token: str, now_ms: i64) {
+    res.headers.add("set-cookie", csrf_cookie_header(origin, token, now_ms))
+}
+
+pub fn session_cookie_header(origin: str, token: str, now_ms: i64) -> str {
+    let name = vsuite.session_cookie_name(origin.clone())
+    let expires = http_date(now_ms / 1000 + 1209600)
+    let secure = if origin.starts_with("https://") { "; Secure" } else { "" }
+    "${name}=${token}; expires=${expires}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax${secure}"
+}
+
+fn csrf_form_token(req: cf.Request) -> str {
+    let body = req.text()
+    let t = cf.form_param(body.clone(), "csrfmiddlewaretoken") ?? ""
+    if t.len() > 0 { return t }
+    let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
+    if !ct.contains("multipart/form-data") { return "" }
+    let marker = "name=\"csrfmiddlewaretoken\""
+    let at = body.clone().find(marker.clone()) ?? body.len()
+    if at >= body.len() { return "" }
+    let after = body[at..].clone()
+    let sep = after.find("\r\n\r\n") ?? after.len()
+    if sep >= after.len() { return "" }
+    let val = after[sep + 4..].clone()
+    let end = val.find("\r\n") ?? val.len()
+    val[0..end].clone()
+}
+
+/// Django CSRF validation for browser forms. Returns (ok, no_cookie, no_referer).
+pub fn csrf_check(req: cf.Request, origin: str) -> (bool, bool, bool) needs { cf.Crypto } fails { cf.BindingError } {
+    if req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS" || req.method == "TRACE" { return (true, false, false) }
+    let from = req.header("origin") ?? ""
+    if from.len() > 0 {
+        let want = if origin.starts_with("https://") || origin.starts_with("http://") { origin.clone() } else { origin.clone() }
+        if from != want { return (false, false, false) }
+    } else if origin.starts_with("https://") {
+        let referer = req.header("referer") ?? ""
+        if referer.len() == 0 { return (false, false, true) }
+        if !referer.starts_with("${origin}/") { return (false, false, false) }
+    }
+    let cookie_token = req.cookie(vsuite.csrf_cookie_name(origin.clone())) ?? ""
+    if cookie_token.len() == 0 { return (false, true, false) }
+    if cookie_token.len() < 32 || cookie_token.len() > 128 { return (false, false, false) }
+    let given: str = if req.header("x-csrftoken") is .Some(v) { v } else { csrf_form_token(req.clone()) }
+    if given.len() == 0 || given.len() > 256 { return (false, false, false) }
+    let ok = false
+    try { ok = vsuite.same_bytes(std.bytes.of_str(cookie_token), std.bytes.of_str(given))? } catch { cf.BindingError { .. } => { ok = false } }
+    (ok, false, false)
+}

@@ -1,0 +1,281 @@
+/// Preprocessors: NormalizeWhitespace and FencedBlockPreprocessor.
+namespace vtodo
+
+pub fn md_html_store(mut doc: MdDoc, html: str) -> str {
+    let idx = doc.html_blocks.len()
+    doc.html_blocks.push(html.clone())
+    "\u{2}wzxhzdk:${idx}\u{3}"
+}
+
+pub fn md_normalize(text: str) -> str {
+    // join lines is identity, remove STX/ETX, normalize newlines, append blank lines
+    let src = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 2 || b == 3 { i += 1; continue }
+        if b == 13 {
+            if i + 1 < text.len() && text.byte(i + 1) == 10 { i += 2 } else { i += 1 }
+            src.push("\n")
+            continue
+        }
+        let n = md_clen(text.clone(), i)
+        src.push(text[i..i + n].clone())
+        i += n
+    }
+    src.push("\n\n")
+    let ex = md_expandtabs(src)
+    // re.sub(r'(?<=\n) +\n', '\n', source)
+    let out = ""
+    let pos: u64 = 0
+    while pos < ex.len() {
+        if ex.byte(pos) == 32 && pos > 0 && ex.byte(pos - 1) == 10 {
+            let j = pos
+            while j < ex.len() && ex.byte(j) == 32 { j += 1 }
+            if j < ex.len() && ex.byte(j) == 10 {
+                // drop spaces, keep newline at j
+                out.push("\n")
+                pos = j + 1
+                continue
+            }
+        }
+        let n = md_clen(ex.clone(), pos)
+        out.push(ex[pos..pos + n].clone())
+        pos += n
+    }
+    out
+}
+
+fn md_fence_char(b: u8) -> bool { b == 126 || b == 96 }
+
+struct MdFenceOpen {
+    pub ok: bool,
+    pub fence: str,
+    pub lang: str,
+    pub attrs: str,
+    pub has_attrs: bool,
+    pub line_end: u64,
+}
+
+fn md_fence_lang_char(s: str, i: u64) -> bool {
+    let cp = md_cp(s.clone(), i)
+    if md_is_word_cp(cp) { return true }
+    cp == 35 || cp == 46 || cp == 43 || cp == 45
+}
+
+fn md_fence_parse_line(text: str, ls: u64) -> MdFenceOpen {
+    let bad = MdFenceOpen { ok: false, fence: "", lang: "", attrs: "", has_attrs: false, line_end: ls }
+    let n = text.len()
+    if ls >= n || !md_fence_char(text.byte(ls)) { return bad }
+    let fc = text.byte(ls)
+    let i = ls
+    while i < n && text.byte(i) == fc { i += 1 }
+    let flen = i - ls
+    if flen < 3 { return bad }
+    let fence = text[ls..i].clone()
+    let j = i
+    while j < n && text.byte(j) == 32 { j += 1 }
+    let line_end = text.find_from("\n", j) ?? n
+    if j < line_end && text.byte(j) == 123 { // '{'
+        if text.byte(line_end - 1) != 125 { return bad }
+        let attrs = text[j + 1..line_end - 1].clone()
+        // get_attrs_and_remainder validation
+        if md_attrs_valid(attrs.clone()) {
+            return MdFenceOpen { ok: true, fence, lang: "", attrs, has_attrs: true, line_end }
+        }
+        return bad
+    }
+    // optional .? lang chars
+    if j < line_end && text.byte(j) == 46 { j += 1 }
+    let lstart = j
+    while j < line_end && md_fence_lang_char(text.clone(), j) { j = md_next(text.clone(), j) }
+    let lang = text[lstart..j].clone()
+    while j < line_end && text.byte(j) == 32 { j += 1 }
+    if j < line_end {
+        // hl_lines=("|')(.*?)\1[ ]*
+        let rest = text[j..line_end].clone()
+        if !rest.starts_with("hl_lines=") { return bad }
+        if rest.len() < 10 { return bad }
+        let q = rest.byte(9)
+        if q != 34 && q != 39 { return bad }
+        // non-greedy (.*?) with backtracking until closing quote + spaces + end of line
+        let kstart = 10
+        let candidate: i64 = -1
+        let mut_k = kstart
+        while mut_k < rest.len() {
+            if rest.byte(mut_k) == q {
+                let mut_t = mut_k + 1
+                while mut_t < rest.len() && rest.byte(mut_t) == 32 { mut_t += 1 }
+                if mut_t == rest.len() { candidate = mut_k.to_i64(); break }
+            }
+            mut_k += 1
+        }
+        if candidate < 0 { return bad }
+    }
+    MdFenceOpen { ok: true, fence, lang, attrs: "", has_attrs: false, line_end }
+}
+
+fn md_attrs_scan(attrs: str) -> (Vec<(str, str)>, str) {
+    let out: Vec<(str, str)> = []
+    let n = attrs.len()
+    let pos: u64 = 0
+    while pos < n {
+        if attrs.byte(pos) == 32 { pos += 1; continue }
+        // token key: [^ =}]+
+        let kstart = pos
+        while pos < n {
+            let b = attrs.byte(pos)
+            if b == 32 || b == 61 || b == 125 { break }
+            pos += 1
+        }
+        if pos == kstart { break }
+        let key = attrs[kstart..pos].clone()
+        if pos < n && attrs.byte(pos) == 61 {
+            pos += 1
+            if pos < n && (attrs.byte(pos) == 34 || attrs.byte(pos) == 39) {
+                let q = attrs.byte(pos)
+                pos += 1
+                let vstart = pos
+                let found = false
+                while pos < n {
+                    if attrs.byte(pos) == q { found = true; break }
+                    pos += 1
+                }
+                if !found { // key=quote with no close: fall back to word? scanner pattern fails at pos before =? leave remainder
+                    pos = kstart
+                    break
+                }
+                let val = attrs[vstart..pos].clone()
+                pos += 1
+                out.push((key, val))
+                continue
+            }
+            // unquoted [^ =}]+
+            let vstart = pos
+            while pos < n {
+                let b = attrs.byte(pos)
+                if b == 32 || b == 61 || b == 125 { break }
+                pos += 1
+            }
+            if pos > vstart { out.push((key.clone(), attrs[vstart..pos].clone())); continue }
+            // failed; scanner would not match this pattern, try word key? Pattern 3 requires =value; pattern4 matches key only
+            out.push((key.clone(), attrs[kstart + key.len()..pos].clone()))
+            continue
+        }
+        // word
+        if key.starts_with(".") { out.push((".", key[1..key.len()].clone())) }
+        else if key.starts_with("#") { out.push(("id", key[1..key.len()].clone())) }
+        else { out.push((key.clone(), key)) }
+    }
+    let rem = attrs[pos..n].clone()
+    (out, rem)
+}
+
+fn md_attrs_valid(attrs: str) -> bool {
+    let sc = md_attrs_scan(attrs)
+    let rem = sc.1
+    if rem.len() == 0 { return true }
+    // get_attrs_and_remainder keeps from first '}' onward; if remainder contains } it is '}'... -> Python `if remainder:` always true?
+    false
+}
+
+pub fn md_fenced_preprocess(mut doc: MdDoc, text_in: str) -> str {
+    let text = text_in.clone()
+    let index: u64 = 0
+    while index <= text.len() {
+        // find next line start >= index
+        let ls = index
+        if ls > text.len() { break }
+        if ls > 0 && ls < text.len() && text.byte(ls - 1) != 10 {
+            let nl = text.find_from("\n", ls) ?? text.len()
+            if nl >= text.len() { break }
+            ls = nl + 1
+        } else if ls == text.len() {
+            break
+        }
+        let found = false
+        let op = MdFenceOpen { ok: false, fence: "", lang: "", attrs: "", has_attrs: false, line_end: 0 }
+        let scan = ls
+        while scan < text.len() {
+            let line_end = text.find_from("\n", scan) ?? text.len()
+            if line_end >= text.len() { break }
+            let cand = md_fence_parse_line(text.clone(), scan)
+            if cand.ok {
+                op = cand
+                ls = scan
+                found = true
+                break
+            }
+            scan = line_end + 1
+        }
+        if !found { break }
+        // find closing fence line starting after opening newline
+        let code_start = op.line_end + 1
+        let close_start = -1i64
+        let close_end: u64 = 0
+        let cs = code_start
+        // closing can be at code_start (empty code) if line starts with fence and rest spaces
+        while cs <= text.len() {
+            let ce = text.find_from("\n", cs) ?? text.len()
+            let line = text[cs..ce].clone()
+            if line.starts_with(op.fence.clone()) {
+                let rest = line[op.fence.len()..line.len()].clone()
+                let only_sp = true
+                for k in 0..rest.len() { if rest.byte(k) != 32 { only_sp = false; break } }
+                if only_sp {
+                    // ensure exact fence start and not longer run? line starts with op.fence then rest must spaces; yes
+                    close_start = cs.to_i64()
+                    close_end = ce
+                    break
+                }
+            }
+            if ce >= text.len() { break }
+            cs = ce + 1
+        }
+        if close_start < 0 {
+            // no closing fence; regex fails at this opening; Python search from index would find later opening fences. Continue search from ls+1 line
+            let cur_end = text.find_from("\n", ls) ?? text.len()
+            if cur_end >= text.len() { break }
+            index = cur_end + 1
+            continue
+        }
+        let cstart = close_start.to_u64()
+        let code = text[code_start..cstart].clone()
+        let lang = op.lang.clone()
+        let id_v = ""
+        let classes: Vec<str> = []
+        if op.has_attrs {
+            let sc = md_attrs_scan(op.attrs.clone())
+            for a in sc.0 {
+                if a.0 == "id" { id_v = a.1.clone() }
+                else if a.0 == "." { classes.push(a.1.clone()) }
+                else if a.0 == "hl_lines" { }
+                else { }
+            }
+            if classes.len() > 0 {
+                lang = classes[0].clone()
+            }
+        }
+        let html = "<pre"
+        if id_v.len() > 0 { html.push(" id=\"${md_escape_attrib_html(id_v.clone())}\"") }
+        if classes.len() > 1 {
+            let cls: Vec<str> = []
+            for i in 1..classes.len() { cls.push(classes[i].clone()) }
+            html.push(" class=\"${md_escape_attrib_html(std.text.join(cls, " "))}\"")
+        }
+        html.push("><code")
+        if lang.len() > 0 {
+            html.push(" class=\"language-${md_escape_attrib_html(lang.clone())}\"")
+        }
+        html.push(">")
+        html.push(md_fenced_escape(code))
+        html.push("</code></pre>")
+        let ph = md_html_store(mut doc, html)
+        let before = text[0..ls].clone()
+        let after = text[close_end..text.len()].clone()
+        // Python closes fence matches through closing fence (not newline? $ matches before newline so after starts at newline)
+        text = md_cat(md_cat(md_cat(before, "\n".clone()), ph.clone()), md_cat("\n".clone(), after))
+        index = ls + 1 + ph.len()
+    }
+    text.clone()
+}

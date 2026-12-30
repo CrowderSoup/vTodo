@@ -36,13 +36,13 @@ const { mf } = await start({ autoOpen: false, env: { SECRET_KEY: "test-secret-ke
 const base = "http://localhost";
 try {
 	// loader sequences: missing and lower than MAX are refused.
-	const seqTables = [...fs.readFileSync(path.join(root, "migrations/0001_t01_init.sql"), "utf8").matchAll(/CREATE TABLE "([^"]+)" \("id" INTEGER PRIMARY KEY AUTOINCREMENT/g)].map((m) => m[1]);
+	const seqTables = [...fs.readFileSync(path.join(root, "migrations/0001_init.sql"), "utf8").matchAll(/CREATE TABLE "([^"]+)" \("id" INTEGER PRIMARY KEY AUTOINCREMENT/g)].map((m) => m[1]);
 	ok(seqTables.length === 42, `42 id tables parsed (${seqTables.length})`);
 	const emptyExpected = {};
 	for (const t of seqTables) emptyExpected[t] = 0;
 	// add new/internal tables with no id
 	for (const t of ["auth_account_links", "request_receipts"]) emptyExpected[t] = 0;
-	const allTables = [...new Set([...seqTables, ...fs.readFileSync(path.join(root, "migrations/0001_t01_init.sql"), "utf8").matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]))];
+	const allTables = [...new Set([...seqTables, ...fs.readFileSync(path.join(root, "migrations/0001_init.sql"), "utf8").matchAll(/CREATE TABLE "([^"]+)"/g)].map((m) => m[1]))];
 	for (const t of allTables) emptyExpected[t] = emptyExpected[t] ?? 0;
 	await req(mf, `${base}/_load/begin`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ run: "seq-test", manifest_hash: "h" }) });
 	let fin = (await req(mf, `${base}/_load/finish`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ run: "seq-test", expected: JSON.stringify(emptyExpected), sequences: "{}" }) })).json;
@@ -57,12 +57,12 @@ try {
 	// Four people, and a workspace with the first three.
 	const tok = {};
 	for (const id of [1, 2, 3, 4]) {
-		tok[id] = await dom(mf, "t04_google_sign_in", { email: `u${id}@example.com`, email_verified: true, name: `U${id}`, device_name: "Phone", now: "2026-01-01T00:00:00Z" });
+		tok[id] = await dom(mf, "google_sign_in", { email: `u${id}@example.com`, email_verified: true, name: `U${id}`, device_name: "Phone", now: "2026-01-01T00:00:00Z" });
 	}
 	const uid = (k) => tok[k].user_id;
-	const ws = (await dom(mf, "t08_create_shared", { owner_id: uid(1), name: "Team", now: "2026-01-01T00:00:00Z" })).workspace_id;
-	await dom(mf, "t08_add_member", { workspace_id: ws, user_id: uid(2), role: "member", now: "2026-01-01T00:00:00Z" });
-	await dom(mf, "t08_add_member", { workspace_id: ws, user_id: uid(3), role: "viewer", now: "2026-01-01T00:00:00Z" });
+	const ws = (await dom(mf, "create_shared", { owner_id: uid(1), name: "Team", now: "2026-01-01T00:00:00Z" })).workspace_id;
+	await dom(mf, "add_member", { workspace_id: ws, user_id: uid(2), role: "member", now: "2026-01-01T00:00:00Z" });
+	await dom(mf, "add_member", { workspace_id: ws, user_id: uid(3), role: "viewer", now: "2026-01-01T00:00:00Z" });
 	const H = (k, w) => { const h = { authorization: "Token " + tok[k].token }; if (w !== undefined) h["x-workspace-id"] = String(w); return h; };
 	const now = 1767225600; // 2026-01-01T00:00:00Z
 	const frozen = { "x-vtodo-now": String(now) };
@@ -72,7 +72,7 @@ try {
 
 	// X-Workspace-Id is enforced on single task.
 	let r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, 0), ...frozen } });
-	const otherWs = (await dom(mf, "t08_create_shared", { owner_id: uid(1), name: "Other", now: "2026-01-01T00:00:00Z" })).workspace_id;
+	const otherWs = (await dom(mf, "create_shared", { owner_id: uid(1), name: "Other", now: "2026-01-01T00:00:00Z" })).workspace_id;
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, otherWs), ...frozen } });
 	eq(r.status, 404, "single task wrong X-Workspace-Id 404");
 	r = await req(mf, `${base}/api/v1/tasks/${t1.id}/`, { headers: { ...H(1, ws), ...frozen } });
@@ -106,9 +106,9 @@ try {
 
 	// viewer 0 has no access.
 	for (const [op, args] of [
-		["t10_task_get", { task_id: t1.id, viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
-		["t10_tasks_list", { viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
-		["t10_task_activity", { task_pk: t1.id, viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
+		["task_get", { task_id: t1.id, viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
+		["tasks_all", { viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
+		["task_activity", { task_pk: t1.id, viewer_id: 0, workspace_id: ws, now: "2026-01-01T00:00:00Z" }],
 	]) {
 		const o = await dom(mf, op, args);
 		if (Array.isArray(o)) ok(o.length === 0 || o[0].ok === false, `${op} viewer 0 denied`);
@@ -131,13 +131,13 @@ try {
 	eq(r.json.title, "Renamed", "known field updated");
 
 	// sign-in linking and new-person signup modes / old links ignored.
-	const s1 = await dom(mf, "t04_sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-1", email: "link@example.com", email_verified: true, name: "L", now: "2026-01-01T00:00:00Z", session_token: "sess-a", expires_at: "2030-01-01T00:00:00Z" });
+	const s1 = await dom(mf, "sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-1", email: "link@example.com", email_verified: true, name: "L", now: "2026-01-01T00:00:00Z", session_token: "sess-a", expires_at: "2030-01-01T00:00:00Z" });
 	eq(s1.ok, true, "antigen creates new person");
 	// old social/google rows do not count: simulate existing EmailIdentity owner via google sign-in, then antigen first link.
-	const g = await dom(mf, "t04_google_sign_in", { email: "known@example.com", email_verified: true, name: "Known", device_name: "D", now: "2026-01-01T00:00:00Z" });
-	const a = await dom(mf, "t04_sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-2", email: "known@example.com", email_verified: true, name: "Known2", now: "2026-01-01T00:00:00Z", session_token: "sess-b", expires_at: "2030-01-01T00:00:00Z" });
+	const g = await dom(mf, "google_sign_in", { email: "known@example.com", email_verified: true, name: "Known", device_name: "D", now: "2026-01-01T00:00:00Z" });
+	const a = await dom(mf, "sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-2", email: "known@example.com", email_verified: true, name: "Known2", now: "2026-01-01T00:00:00Z", session_token: "sess-b", expires_at: "2030-01-01T00:00:00Z" });
 	eq(a.account, g.user_id, "verified email first-sign-in links existing account");
-	const a2 = await dom(mf, "t04_sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-3", email: "known@example.com", email_verified: true, name: "X", now: "2026-01-01T00:00:00Z" });
+	const a2 = await dom(mf, "sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-3", email: "known@example.com", email_verified: true, name: "X", now: "2026-01-01T00:00:00Z" });
 	eq(a2.ok, false, "email already linked to another sub refused");
 
 	// DCR, code+PKCE, refresh grace, parallel refresh, device flow, revocation.

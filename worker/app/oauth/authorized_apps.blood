@@ -1,0 +1,90 @@
+/// /o/authorized_tokens/: a person's own OAuth access tokens, and revoking one.
+namespace vtodo
+
+/// One operation for the page, the question and the answer, all about the person's own tokens.
+/// Revoking takes the refresh token with it, or the app would just get a new one.
+pub fn authorized_tokens(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let uid = i64_arg(args.clone(), "user_id", 0)
+    let action = str_arg(args.clone(), "action", "list")
+    if uid <= 0 { return json_err("not_found") }
+    if action == "list" {
+        let rows = o.sql("SELECT t.id AS id, t.scope AS scope, t.application_id AS application_id, COALESCE(a.name, '') AS name, COALESCE(a.client_id, '') AS client_id FROM oauth2_provider_accesstoken t LEFT JOIN oauth2_provider_application a ON a.id = t.application_id WHERE t.user_id = ? ORDER BY t.id", [int_value(uid)])?
+        let out: Vec<str> = []
+        for r in rows {
+            let app = if r.is_null("application_id") { "None" } else if r.text("name").len() > 0 { r.text("name") } else { r.text("client_id") }
+            out.push(json_obj([("id", json_num(r.int("id"))), ("app", json_str(app)), ("scope", json_str(r.text("scope")))]))
+        }
+        return json_ok([("tokens", json_list(out))])
+    }
+    let rows = o.sql("SELECT id FROM oauth2_provider_accesstoken WHERE id = ? AND user_id = ?", [int_value(i64_arg(args.clone(), "token_id", 0)), int_value(uid)])?
+    if rows.len() == 0 { return json_err("not_found") }
+    if action == "revoke" { revoke_access_rows(o, rows, str_arg(args, "now", ""))? }
+    json_ok([])
+}
+
+fn authorized_apps_page(content: str) -> str {
+    "<!DOCTYPE html>
+<html lang=\"en\">
+<head>
+    <meta charset=\"utf-8\">
+    <title></title>
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">
+    <meta name=\"description\" content=\"\">
+    <meta name=\"author\" content=\"\">
+
+    
+        <link href=\"${static_url("oauth2_provider/css/oauth2_provider.css")}\" rel=\"stylesheet\">
+    
+</head>
+
+<body>
+
+<div class=\"container\">
+    ${content}
+</div>
+
+</body>
+</html>
+"
+}
+
+pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+        let (csrf_ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
+        if !csrf_ok { return csrf_forbidden(origin, no_cookie, no_referer) }
+    }
+    let uid = oauth_session_user(req.clone(), origin.clone())?
+    if uid <= 0 { return oauth_login_redirect(req) }
+    let rest = path["/o/authorized_tokens/".len()..path.len()].clone()
+    let allow = if rest.len() == 0 { "GET, HEAD, OPTIONS" } else { "GET, POST, PUT, HEAD, OPTIONS" }
+    if method == "OPTIONS" || !(method == "GET" || method == "HEAD" || (rest.len() > 0 && (method == "POST" || method == "PUT"))) {
+        let res = html_page(if method == "OPTIONS" { 200 } else { 405 }, "", origin, false)
+        res.headers.set("allow", allow)
+        return res
+    }
+    if rest.len() == 0 {
+        let v = json_or_null(Data.call("authorized_tokens", json_obj([("user_id", json_num(uid)), ("action", json_str("list"))]))?)
+        let items = ""
+        for t in list_items(json_at(v, "tokens")) {
+            // The names a token has, with what settings.py says about them.
+            let scopes = ""
+            if (" ${str_arg(t.clone(), "scope", "")} ").contains(" tasks ") {
+                scopes = "\n                <li>tasks: Read and change your tasks, projects, and workspaces</li>\n            "
+            }
+            items.push("\n            <li>\n                ${vsuite.html_escape(str_arg(t.clone(), "app", ""))}\n                (<a href=\"/o/authorized_tokens/${i64_arg(t, "id", 0)}/delete/\">revoke</a>)\n            </li>\n            <ul>\n            ${scopes}\n            </ul>\n        ")
+        }
+        if items.len() == 0 { items = "\n            <li>There are no authorized tokens yet.</li>\n        " }
+        return html_page(200, authorized_apps_page("\n    <div class=\"block-center\">\n    <h1>Tokens</h1>\n        <ul>\n        ${items}\n        </ul>\n    </div>\n"), origin, false)
+    }
+    let id = if rest.ends_with("/delete/") { parse_int(rest[0..rest.len() - 8].clone(), 0) } else { 0 }
+    let revoke = method == "POST" || method == "PUT"
+    let args = with_receipt(req.clone(), [("user_id", json_num(uid)), ("token_id", json_num(id)), ("action", json_str(if revoke { "revoke" } else { "ask" })), ("now", json_str(request_time(req.clone())))])
+    let v = json_or_null(Data.call("authorized_tokens", json_obj(args))?)
+    if !(value_bool(json_at(v, "ok")) ?? false) { return html_page(404, not_found_page(), origin, false) }
+    if revoke { return page_redirect("/o/authorized_tokens/", origin) }
+    let (csrf, _) = csrf_state(req.clone(), origin.clone())?
+    let res = html_page(200, authorized_apps_page("\n    <form action=\"\" method=\"post\">${csrf_input(csrf.clone())}\n        <p>Are you sure you want to delete this token?</p>\n        <input type=\"submit\" value=\"Delete\" />\n    </form>\n"), origin.clone(), false)
+    attach_csrf(mut res, origin, csrf, now_iso_ms(req))
+    res
+}

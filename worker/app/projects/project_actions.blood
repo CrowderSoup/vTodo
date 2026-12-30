@@ -1,0 +1,238 @@
+/// Projects, workspaces, members and task files inside the object. One request is one
+/// atomic call: receipt, who is asking, the change and the session together.
+namespace vtodo
+
+/// What a request knows about its person, and the session as it will be saved.
+struct ProjectVisitor {
+    pub uid: i64 = 0
+    pub tz: str = "UTC"
+    pub sess: str = "{}"
+    /// Django saves a session (and renews its cookie) once anything was assigned to it.
+    pub touched: bool = false
+    pub ws: i64 = 0
+    pub ws_name: str = ""
+    pub ws_kind: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+}
+
+pub struct ProjectAsk {
+    pub action: str = ""
+    pub pk: i64 = 0
+    pub pk2: i64 = 0
+    pub params: std.json.Value = .Null
+    pub query: str = ""
+    pub ws_header: str = ""
+    pub admin_emails: str = ""
+    pub now: str = ""
+    pub today: str = ""
+    pub att_enabled: bool = false
+    pub token: str = ""
+    pub extra: std.json.Value = .Null
+}
+
+fn answer_status(code: i64) -> str { json_obj([("kind", json_str("status")), ("status", json_num(code))]) }
+fn answer_redirect(url: str) -> str { json_obj([("kind", json_str("redirect")), ("location", json_str(url))]) }
+/// Django's _go: 204 with HX-Redirect for HTMX, a plain redirect otherwise.
+fn answer_go(url: str) -> str { json_obj([("kind", json_str("go")), ("location", json_str(url))]) }
+
+fn session_put(mut who: ProjectVisitor, key: str, value_json: str) {
+    who.sess = json_put(who.sess.clone(), key, value_json)
+    who.touched = true
+}
+
+fn session_drop(mut who: ProjectVisitor, key: str) {
+    let .Object { keys, values } = parse_json(who.sess.clone()) ?? std.json.Value.Null else { return }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() { if keys[i] != key { pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) } }
+    who.sess = json_obj(pairs)
+    who.touched = true
+}
+
+/// messages.error / messages.success: after the ones not shown yet.
+fn session_say(mut who: ProjectVisitor, level: i64, text: str) {
+    let items: Vec<str> = []
+    for m in list_items(json_at(parse_json(who.sess.clone()) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(m, false)) }
+    let tag = if level == 40 { "error" } else { "success" }
+    items.push(json_obj([("message", json_str(text)), ("level", json_num(level)), ("tags", json_str(tag))]))
+    session_put(mut who, "_messages", json_list(items))
+}
+
+/// bind_request_workspace: the header, else the session's workspace, else the personal one
+/// (which is then remembered). False is Django's 404.
+fn bind_workspace(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> bool needs { cf.Storage } fails { cf.BindingError } {
+    let header = python_strip(ask.ws_header.clone())
+    if header.len() > 0 {
+        let .Some(n) = python_digits(header) else { return false }
+        header = "${n}"
+    }
+    let stored = i64_arg(parse_json(who.sess.clone()) ?? std.json.Value.Null, "active_workspace_id", 0)
+    let active = resolve_active_workspace(o, who.uid, header.clone(), stored)?
+    if !active.found { return false }
+    if active.changed && header.len() == 0 { session_put(mut who, "active_workspace_id", json_num(active.ws_id)) }
+    who.ws = active.ws_id
+    who.ws_name = active.name.clone()
+    who.ws_kind = active.kind.clone()
+    who.can_write = active.can_write
+    who.can_admin = active.can_admin
+    true
+}
+
+fn parsed_or_null(out: str) -> std.json.Value { parse_json(out) ?? std.json.Value.Null }
+fn answer_is_ok(v: std.json.Value) -> bool { value_bool(json_at(v, "ok")) ?? false }
+
+/// The sentence Django shows for a project or fold rule.
+fn project_message(v: std.json.Value) -> str {
+    let err = str_arg(v.clone(), "error", "")
+    if err == "name_required" { return "Give the project a name." }
+    if err == "name_too_long" { return "Keep the name under 100 characters." }
+    if err == "bad_color" { return "Pick one of: ${std.text.join(color_names(), ", ")}." }
+    if err == "same_workspace" { return "Pick another workspace." }
+    if err == "personal_cannot_fold" { return "Your personal workspace can't be turned into a project." }
+    if err == "owner_required" { return "Only an owner can do that." }
+    if err == "members_remain" { return "Other people are in this workspace. Remove them first, so nobody loses access to these tasks." }
+    if err == "target_forbidden" { return "You can't add tasks to that workspace." }
+    str_arg(v, "message", "")
+}
+
+/// open_scope: make a workspace active, look at all of it, its Inbox or one project, and go
+/// to the view used last (?view= and ?task= choose otherwise).
+fn open_project_scope(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk, ws: i64, project: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+    if membership_role(o, who.uid, ws)? == "" { return answer_status(404) }
+    session_put(mut who, "active_workspace_id", json_num(ws))
+    let boards = o.sql("SELECT id FROM boards_board WHERE workspace_id = ? ORDER BY id LIMIT 1", [int_value(ws)])?
+    if boards.len() > 0 {
+        let bid = boards[0].int("id")
+        let doc = parse_json(who.sess.clone()) ?? std.json.Value.Null
+        let f = filter_with_project(filter_from_session(doc.clone(), bid), project)
+        who.sess = save_filter_to_session(doc, bid, f)
+    }
+    let pairs = query_pairs(ask.query.clone())
+    let view = query_get(pairs.clone(), "view") ?? ""
+    if view.len() == 0 { view = str_arg(parse_json(who.sess.clone()) ?? std.json.Value.Null, "vtodo_last_view", "list") }
+    let url: str = if view == "board" { "/board/" } else { "/list/" }
+    let task = query_get(pairs, "task") ?? ""
+    if python_isdigit(task.clone()) { url = "${url}?task=${task}" }
+    answer_redirect(url)
+}
+
+fn project_row(o: cf.Durable, pk: i64) -> Option<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT id, workspace_id, name FROM tasks_project WHERE id = ?", [int_value(pk)])?
+    if rows.len() == 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+fn project_action(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> str needs { cf.Storage } fails { cf.BindingError } {
+    let act = ask.action.clone()
+    if act == "project_create" {
+        let .Some(ws) = python_digits(param_get(ask.params.clone(), "workspace")) else { return answer_status(404) }
+        let role = membership_role(o, who.uid, ws)?
+        if role == "" { return answer_status(404) }
+        if !role_can_write(role) { return answer_status(403) }
+        let v = parsed_or_null(create_project(o, json_obj([
+            ("workspace_id", json_num(ws)), ("name", json_str(python_collapse(param_get(ask.params.clone(), "name")))),
+            ("color", json_str(python_strip(param_get(ask.params.clone(), "color")))),
+            ("created_by_id", json_num(who.uid)), ("now", json_str(ask.now.clone())),
+        ]))?)
+        if !answer_is_ok(v.clone()) {
+            session_say(mut who, 40, project_message(v))
+            let back = str_arg(ask.extra.clone(), "referer", "")
+            return answer_go(if back.len() > 0 { back } else { "/home/" })
+        }
+        return answer_go("/projects/${i64_arg(v, "project_id", 0)}/")
+    }
+    let .Some(row) = project_row(o, ask.pk)? else { return answer_status(404) }
+    let ws = row.int("workspace_id")
+    let name = row.text("name")
+    let role = membership_role(o, who.uid, ws)?
+    if role == "" { return answer_status(404) }
+    if act == "project_open" { return open_project_scope(o, mut who, ask.clone(), ws, "${ask.pk}")? }
+    if !role_can_write(role) { return answer_status(403) }
+    if act == "project_edit" {
+        let args: Vec<(str, str)> = [("project_id", json_num(ask.pk))]
+        if param_has(ask.params.clone(), "name") { args.push(("name", json_str(python_collapse(param_get(ask.params.clone(), "name"))))) }
+        if param_has(ask.params.clone(), "color") { args.push(("color", json_str(python_strip(param_get(ask.params.clone(), "color"))))) }
+        let v = parsed_or_null(update_project(o, json_obj(args))?)
+        if !answer_is_ok(v.clone()) { session_say(mut who, 40, project_message(v)) }
+        return answer_go("/projects/${ask.pk}/")
+    }
+    if act == "project_archive" {
+        let archive = !(param_has(ask.params.clone(), "archived") && param_get(ask.params.clone(), "archived") == "0")
+        let v = parsed_or_null(update_project(o, json_obj([("project_id", json_num(ask.pk)), ("is_archived", json_bool(archive))]))?)
+        if !answer_is_ok(v.clone()) {
+            session_say(mut who, 40, project_message(v))
+            return answer_go("/settings/board/")
+        }
+        if archive {
+            session_say(mut who, 25, "Archived ${name}. Restore it from Settings → Workspace.")
+            return answer_go("/workspaces/${ws}/")
+        }
+        session_say(mut who, 25, "Restored ${name}.")
+        return answer_go("/projects/${ask.pk}/")
+    }
+    let v = parsed_or_null(delete_project(o, json_obj([("project_id", json_num(ask.pk))]))?)
+    if !answer_is_ok(v) { return answer_status(404) }
+    session_say(mut who, 25, "Deleted ${name}. Its tasks are in the Inbox.")
+    answer_go("/workspaces/${ws}/inbox/")
+}
+
+/// The one entry for every address of this package. The answer is
+/// {"ok":true,"session_changed":bool,"answer":{"kind":...}}.
+pub fn page_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.Storage, cf.Intl } fails { cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = ProjectAsk {
+        action: str_arg(args.clone(), "action", ""), pk: i64_arg(args.clone(), "pk", 0), pk2: i64_arg(args.clone(), "pk2", 0),
+        params: json_at(args.clone(), "params"), query: str_arg(args.clone(), "query", ""), ws_header: str_arg(args.clone(), "workspace_header", ""),
+        admin_emails: str_arg(args.clone(), "admin_emails", ""), now: str_arg(args.clone(), "now", ""),
+        att_enabled: value_bool(json_at(args.clone(), "attachments_enabled")) ?? false, token: str_arg(args.clone(), "token", ""),
+        extra: json_at(args.clone(), "extra"),
+    }
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(ask.token.clone())))
+    let rows = o.sql("SELECT session_data, expire_date, CAST(COALESCE(strftime('%s', expire_date), '0') AS INTEGER) <= CAST(strftime('%s', ?) AS INTEGER) AS old FROM django_session WHERE session_key = ?", [text_value(ask.now.clone()), text_value(key.clone())])?
+    if rows.len() == 0 || rows[0].int("old") != 0 { return json_err("login") }
+    let before = rows[0].text("session_data")
+    let who = ProjectVisitor { uid: i64_arg(parse_json(before.clone()) ?? std.json.Value.Null, "user_id", 0), sess: before.clone() }
+    let person = o.sql("SELECT is_active, timezone FROM users_user WHERE id = ?", [int_value(who.uid)])?
+    if person.len() == 0 || person[0].int("is_active") == 0 { return json_err("login") }
+    let receipt = web_receipt_key("page_action", who.uid, args_json.clone())
+    if receipt.len() > 0 {
+        if receipt_get(o, receipt.clone())? is .Some(prior) { return prior }
+    }
+    if zone_valid(person[0].text("timezone")) { who.tz = person[0].text("timezone") }
+    let wall = try { epoch_to_wall(who.tz.clone(), iso_to_epoch(ask.now.clone()))? } catch { _ => ask.now.clone() }
+    ask.today = wall[0..10].clone()
+
+    // A method the view doesn't have is only answered once the person is known.
+    let allow = str_arg(args.clone(), "allow", "")
+    let method = str_arg(args.clone(), "method", "POST")
+    let answer: str = if method == "OPTIONS" || !has_text(split_words(allow.clone()), method.clone()) {
+        json_obj([("kind", json_str("allow")), ("status", json_num(if method == "OPTIONS" { 200 } else { 405 })), ("allow", json_str(allow))])
+    } else if ask.action.starts_with("project_") { project_action(o, mut who, ask.clone())? }
+    else if ask.action.starts_with("att_") { attachment_action(o, mut who, ask.clone())? }
+    else { workspace_action(o, mut who, ask.clone())? }
+
+    // Django keeps a changed session on every answer below 500, and gives none back above it.
+    let kind = str_arg(parsed_or_null(answer.clone()), "kind", "")
+    let failing = i64_arg(parsed_or_null(answer.clone()), "status", 200) >= 500
+    if failing {
+        o.exec("UPDATE django_session SET session_data = ?, expire_date = ? WHERE session_key = ?", [text_value(before), text_value(rows[0].text("expire_date")), text_value(key.clone())])?
+        who.touched = false
+    }
+    // "start" is not an answer yet: the Worker saves it (extra.save) once vUpload said yes.
+    let hold = kind == "start" && !(value_bool(json_at(ask.extra.clone(), "save")) ?? false)
+    if who.touched && !hold {
+        // Like Django's session: saving it also starts its two weeks again.
+        o.exec("UPDATE django_session SET session_data = ?, expire_date = strftime('%Y-%m-%dT%H:%M:%S.000000Z', ?, '+14 days') WHERE session_key = ?", [text_value(who.sess.clone()), text_value(ask.now.clone()), text_value(key)])?
+    }
+    let out = json_obj([("ok", "true"), ("session_changed", json_bool(who.touched)), ("answer", answer)])
+    if receipt.len() > 0 {
+        receipt_put(o, receipt, out.clone(), ask.now.clone())?
+    }
+    out
+}
+
+fn split_words(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list.split(", ") { out.push(w.clone()) }
+    out
+}

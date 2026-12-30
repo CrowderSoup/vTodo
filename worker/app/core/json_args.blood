@@ -1,0 +1,114 @@
+/// Small helpers to read arguments from JSON and to write JSON.
+namespace vtodo
+
+pub fn json_str(s: str) -> str { json_quote(s, false) }
+pub fn json_num(n: i64) -> str { "$n" }
+pub fn json_bool(b: bool) -> str { if b { "true" } else { "false" } }
+pub fn json_null() -> str { "null" }
+pub fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+pub fn json_obj(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for pair in pairs { parts.push("${json_quote(pair.0, false)}:${pair.1}") }
+    "{${std.text.join(parts, ",")}}"
+}
+pub fn json_err(code: str) -> str { json_obj([("ok", "false"), ("error", json_str(code))]) }
+pub fn json_ok(pairs: Vec<(str, str)>) -> str {
+    let out: Vec<(str, str)> = [("ok", "true")]
+    for pair in pairs { out.push(pair.clone()) }
+    json_obj(out)
+}
+
+pub fn parse_json(s: str) -> Option<std.json.Value> { json_parse_text(s) }
+
+pub fn json_find(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    .None
+}
+
+pub fn json_at(v: std.json.Value, key: str) -> std.json.Value {
+    json_find(v, key.clone()) ?? std.json.Value.Null
+}
+
+pub fn value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        std.json.Value.Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn value_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        std.json.Value.Number { value } => (try std.num.parse_i64(value.text.clone())).ok(),
+        std.json.Value.Str { value } => (try std.num.parse_i64(value.clone())).ok(),
+        _ => .None,
+    }
+}
+
+pub fn value_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => .Some(value.clone()),
+        std.json.Value.Number { value } => .Some(value.text != "0" && value.text.len() > 0),
+        std.json.Value.Str { value } => {
+            let t = std.text.ascii_lower_str(value.clone().trim())
+            if t == "1" || t == "true" || t == "yes" { .Some(true) }
+            else if t == "0" || t == "false" || t == "no" || t.len() == 0 { .Some(false) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn str_arg(v: std.json.Value, key: str, fallback: str) -> str {
+    match json_find(v, key.clone()) {
+        .Some(x) => value_str(x) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn i64_arg(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match json_find(v, key.clone()) {
+        .Some(x) => value_i64(x) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn has_arg(v: std.json.Value, key: str) -> bool { json_find(v, key.clone()) is .Some(_) }
+
+pub fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        std.json.Value.List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } },
+        _ => {}
+    }
+    out
+}
+
+pub fn str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = json_at(v, key.clone())
+    for item in list_items(x) {
+        match value_str(item) { .Some(s) => out.push(s), .None => {} }
+    }
+    out
+}
+
+pub fn int_value(v: i64) -> cf.Value {
+    let safe: i64 = 9007199254740991
+    if v > safe || v < -safe { cf.Value.Text { value: "$v" } } else { cf.Value.Int { value: v } }
+}
+
+pub fn text_value(s: str) -> cf.Value { cf.Value.Text { value: s.clone() } }
+
+pub fn last_row_id(o: cf.Durable) -> i64 needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT CAST(last_insert_rowid() AS TEXT) AS id", [])?
+    if rows.len() == 0 { return 0 }
+    try { std.num.parse_i64(rows[0].text("id"))? } catch { _ => 0 }
+}
+
+pub fn changed_rows(o: cf.Durable) -> i64 needs { cf.Storage } fails { cf.BindingError } {
+    let rows = o.sql("SELECT changes() AS c", [])?
+    if rows.len() == 0 { return 0 }
+    rows[0].int("c")
+}

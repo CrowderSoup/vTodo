@@ -1,5 +1,5 @@
 // Closed-until-open state over every address in routes.txt and every test/helper route
-// registered in app/*.blood. Add a new address to routes.txt.
+// registered in app/. Add a new address to routes.txt.
 import fs from "node:fs";
 import path from "node:path";
 import { start } from "../local.mjs";
@@ -7,8 +7,8 @@ import { start } from "../local.mjs";
 const root = path.resolve(import.meta.dirname, "../..");
 const routes = new Map();
 for (const p of fs.readFileSync(path.join(import.meta.dirname, "routes.txt"), "utf8").split("\n").filter(Boolean)) routes.set(p, "GET");
-// Test/helper routes from the table in t01_routes.blood.
-for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(".blood"))) {
+// Test/helper routes from the table in entry.blood.
+for (const f of fs.readdirSync(path.join(root, "app"), { recursive: true }).filter((x) => x.endsWith(".blood"))) {
   const src = fs.readFileSync(path.join(root, "app", f), "utf8");
   for (const m of src.matchAll(/"(GET|POST) (\/[^"]*)"/g)) {
     const method = m[1];
@@ -19,7 +19,7 @@ for (const f of fs.readdirSync(path.join(root, "app")).filter((x) => x.endsWith(
   }
   for (const m of src.matchAll(/"(\/__test\/[^"]+)"/g)) routes.set(m[1], "POST");
 }
-for (const p of ["/", "/up", "/up/", "/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/board/", "/list/", "/api/v1/tasks/", "/o/token/", "/o/authorize/", "/integrations/google-calendar/callback/", "/integrations/google-calendar/connect/", "/integrations/google-calendar/disconnect/", "/settings/calendar/", "/api/v1/events/", "/api/_test/scheduled", "/api/_test/t23_state/", "/static/app.css"]) routes.set(p, routes.get(p) ?? (p === "/integrations/google-calendar/disconnect/" || p === "/api/_test/scheduled" ? "POST" : "GET"));
+for (const p of ["/", "/up", "/up/", "/mcp", "/mcp/", "/.well-known/oauth-protected-resource/mcp", "/board/", "/list/", "/api/v1/tasks/", "/o/token/", "/o/authorize/", "/integrations/google-calendar/callback/", "/integrations/google-calendar/connect/", "/integrations/google-calendar/disconnect/", "/settings/calendar/", "/api/v1/events/", "/api/_test/scheduled", "/api/_test/jobs_state/", "/static/app.css"]) routes.set(p, routes.get(p) ?? (p === "/integrations/google-calendar/disconnect/" || p === "/api/_test/scheduled" ? "POST" : "GET"));
 
 let checks = 0, failed = 0;
 const ok = (c, msg) => { checks++; if (!c) { failed++; console.error("FAIL", msg); } };

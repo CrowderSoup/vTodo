@@ -6,11 +6,19 @@ reached through a service binding.
 
 ## Layout
 
-- `app/` — the app. The number in a file name is its area: `t01` the object, its gate and the
-  loader routes, `t02` time zones, signing and JSON, `t03` routing and static files, `t04`/`t05`
-  accounts and sign-in, `t06`/`t07` OAuth and device sign-in, `t08`-`t13` workspaces, fields, tasks,
-  dependencies and iCalendar, `t14`-`t16` attachments, REST API and comments, `t17` MCP,
-  `t19`-`t22` web pages, `t23` scheduled jobs, Google Calendar and the nightly export
+- `app/` — the app, one folder per area:
+  - `entry.blood` sends every request on its way; `addresses.blood` says which address leads where
+  - `object/` the object: its operations, opening and closing it, receipts, loading a backup
+  - `core/` what everything uses: JSON, text, dates and time zones, passwords, signing
+  - `accounts/` accounts and sign-in, `oauth/` the OAuth provider and device sign-in
+  - `workspaces/`, `projects/`, `tasks/` (also custom fields and dependencies), `attachments/`, `ical/`
+  - `api/` the REST API, `mcp/` the MCP server
+  - `web/` the frame of every page, the Board and the List; `calendar/`, `my_work/`, `settings/` and
+    `site/` (landing page, waitlist, site admin) the other pages; `markdown/` how notes are drawn
+  - `jobs/` scheduled jobs, live updates and the nightly export; `google_calendar/` the sync
+
+  In most folders `*_routes` or `*_api` answers requests in the Worker, `*_html` draws, and `*_data` or
+  `*_actions` runs inside the object
 - `packages/cf/` — what the app knows of Cloudflare: requests and answers, the object's storage,
   fetch, crypto. Built on blood-web
 - `packages/cf_host/` — the JavaScript side of that: `cloudflare.js`, and blood-web's
@@ -26,15 +34,16 @@ reached through a service binding.
 - `tests/browser/` — the browser tests, their made-up data and their pictures
 - `tests/local.mjs` — starts the Worker on this machine for both, with Cloudflare's limits (`limits.mjs`)
 
-`app/*_gen.blood`, `app/t03_web_assets.blood` and `gate_exempt.mjs` are generated: commit them, but
+`app/**/*_gen.blood` and `gate_exempt.mjs` are generated: commit them, but
 don't edit them.
 
 Some names and formats come from the Django app this replaced and have to stay, because existing
-data uses them: tables such as `django_session`, password hashes, signed links and slugs.
+data uses them: tables such as `django_session`, password hashes, signed links and slugs. The same
+goes for the keys in `app/core/stored_keys.blood`.
 
 ## Operations on the object
 
-The Worker reaches the data only with `Data.call("name", args)`, JSON in and out. `app/t01_ops.blood`
+The Worker reaches the data only with `Data.call("name", args)`, JSON in and out. `app/object/operations.blood`
 lists every operation, in four tables: also while vTodo is closed or only while it is open, and one
 transaction or allowed to wait. To add one, write the function and put it in a table. The build
 stops when one that writes isn't a transaction, or has no receipt (which makes a repeated call safe)

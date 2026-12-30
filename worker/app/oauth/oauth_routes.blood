@@ -1,0 +1,827 @@
+/// Its addresses: register, authorize, token, revoke, introspect and device sign-in.
+namespace vtodo
+
+fn oauth_json(status: u16, body: str, no_store: bool) -> cf.Response {
+    let r = cf.Response.text(status, body)
+    r.headers.set("content-type", "application/json")
+    if no_store {
+        r.headers.set("cache-control", "no-store")
+        r.headers.set("pragma", "no-cache")
+    }
+    r
+}
+
+fn oauth_html(status: u16, title: str, body: str) -> cf.Response {
+    let page = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>${vsuite.html_escape(title)} — vTodo</title></head><body><main>${body}</main></body></html>\n"
+    cf.Response.html(status, page)
+}
+
+fn form_field(form: str, name: str) -> str { cf.form_param(form.clone(), name.clone()) ?? "" }
+
+fn query_field(req: cf.Request, name: str) -> str { req.query(name) ?? "" }
+
+fn json_or_null(v: str) -> std.json.Value { parse_json(v) ?? std.json.Value.Null }
+
+fn oauth_session_user(req: cf.Request, origin: str) -> i64 needs { Data } fails { cf.BindingError } {
+    let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    if session.len() == 0 { return 0 }
+    let args = json_obj([("token", json_str(session)), ("now", json_str(request_time(req.clone())))])
+    let who = Data.call("session_user", args)?
+    let v = json_or_null(who)
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return 0 }
+    i64_arg(v, "id", 0)
+}
+
+fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response {
+    let q = match q_override {
+        .Some(x) => x,
+        .None => cf.Request.query_string(req.clone()),
+    }
+    let path = cf.Request.path(req)
+    let full = if q.len() > 0 { "${path}?${q}" } else { path }
+    let enc = cf.url_encode(full.clone()).replace("%2F", "/")
+    vsuite.go("/login/?next=${enc}")
+}
+
+fn oauth_login_redirect(req: cf.Request) -> cf.Response {
+    oauth_login_redirect_with(req, .None)
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+fn pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: i64 = 0
+    let n: i64 = s.len().to_i64()
+    while i < n {
+        let c = s.byte(i.to_u64())
+        if c == 43 {
+            out.push_byte(32)
+            i = i + 1
+        } else if c == 37 && i + 2 < n {
+            let h1 = hex_val(s.byte((i + 1).to_u64()))
+            let h2 = hex_val(s.byte((i + 2).to_u64()))
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte((h1 * 16 + h2).to_u8())
+                i = i + 3
+            } else {
+                out.push_byte(c)
+                i = i + 1
+            }
+        } else {
+            out.push_byte(c)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn form_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for piece in raw.split("&") {
+        if piece.len() == 0 { continue }
+        let eq = piece.find("=") ?? piece.len()
+        let kraw = if eq < piece.len() { piece[0..eq].clone() } else { piece.clone() }
+        let vraw = if eq < piece.len() { piece[eq + 1..piece.len()].clone() } else { "".clone() }
+        out.push((pct_decode(kraw), pct_decode(vraw)))
+    }
+    out
+}
+
+fn param_values(raw: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in form_pairs(raw) {
+        if p.0 == name { out.push(p.1.clone()) }
+    }
+    out
+}
+
+fn param_last(raw: str, name: str) -> Option<str> {
+    let vals = param_values(raw, name)
+    if vals.len() == 0 { return .None }
+    .Some(vals[vals.len() - 1].clone())
+}
+
+fn remove_param(raw: str, name: str) -> str {
+    let kept: Vec<str> = []
+    for p in form_pairs(raw) {
+        if p.0 == name { continue }
+        kept.push("${form_encode(p.0)}=${form_encode(p.1)}")
+    }
+    std.text.join(kept, "&")
+}
+
+fn hex_upper(n: i64) -> str {
+    let d = "0123456789ABCDEF"
+    let idx = n.to_u64()
+    d[idx..idx + 1].clone()
+}
+
+fn form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+        if unreserved {
+            out.push_byte(c)
+        } else if c == 32 {
+            out.push_byte(43)
+        } else {
+            let hi = (c / 16).to_i64()
+            let lo = (c % 16).to_i64()
+            out.push_byte(37)
+            out.push_byte(hex_upper(hi).byte(0))
+            out.push_byte(hex_upper(lo).byte(0))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn json_string_array(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(json_str(x)) }
+    json_list(out)
+}
+
+fn auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -> cf.Response {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let q = ""
+    q.push("error=")
+    q.push(form_encode(error))
+    if desc.len() > 0 {
+        q.push("&error_description=")
+        q.push(form_encode(desc))
+    }
+    if state.len() > 0 {
+        q.push("&state=")
+        q.push(form_encode(state))
+    }
+    if iss.len() > 0 {
+        q.push("&iss=")
+        q.push(form_encode(iss))
+    }
+    vsuite.go("${base}${sep}${q}")
+}
+
+fn auth_success_response(base: str, code: str, state: str, iss: str) -> cf.Response {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let q = "code=${form_encode(code)}"
+    if state.len() > 0 { q.push("&state=${form_encode(state)}") }
+    if iss.len() > 0 { q.push("&iss=${form_encode(iss)}") }
+    vsuite.go("${base}${sep}${q}")
+}
+
+fn prompt_has(req: cf.Request, value: str) -> bool {
+    let prompt = req.query("prompt") ?? ""
+    for p in prompt.split(" ") { if p == value { return true } }
+    false
+}
+
+fn oauth_404() -> cf.Response {
+    let r = cf.Response.text(404, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r
+}
+
+fn basic_credentials(req: cf.Request) -> (str, str) {
+    let h = req.header("authorization") ?? ""
+    let low = vsuite.lower(h.clone())
+    if !low.starts_with("basic ") { return ("", "") }
+    let enc = vsuite.trim(h[6..h.len()].clone())
+    let dec = try { std.enc.base64_decode_vec(enc, .Standard)? } catch { _ => return ("", "") }
+    let text = std.text.from_utf8_lossy(dec)
+    let colon = text.find(":") ?? text.len()
+    if colon >= text.len() { return (text.clone(), "") }
+    (text[0..colon].clone(), text[colon + 1..text.len()].clone())
+}
+
+fn request_args(req: cf.Request, form: str, args_extra: Vec<(str, str)>) -> str {
+    let (bid, bsec) = basic_credentials(req)
+    let raw_cid = form_field(form.clone(), "client_id")
+    let mut_cid = raw_cid.clone()
+    let mut_sec = form_field(form.clone(), "client_secret")
+    let basic_used = bid.len() > 0
+    if basic_used { mut_cid = bid; mut_sec = bsec }
+    let code_present = param_values(form.clone(), "code").len() > 0
+    let redirect_present = param_values(form.clone(), "redirect_uri").len() > 0
+    let verifier_present = param_values(form.clone(), "code_verifier").len() > 0
+    let refresh_present = param_values(form.clone(), "refresh_token").len() > 0
+    let pairs: Vec<(str, str)> = [
+        ("client_id", json_str(mut_cid)), ("client_secret", json_str(mut_sec)),
+        ("grant_type", json_str(form_field(form.clone(), "grant_type"))),
+        ("code", json_str(form_field(form.clone(), "code"))),
+        ("redirect_uri", json_str(form_field(form.clone(), "redirect_uri"))),
+        ("code_verifier", json_str(form_field(form.clone(), "code_verifier"))),
+        ("refresh_token", json_str(form_field(form.clone(), "refresh_token"))),
+        ("device_code", json_str(form_field(form.clone(), "device_code"))),
+        ("resource", json_str(form_field(form.clone(), "resource"))),
+        ("code_present", json_bool(code_present)),
+        ("redirect_uri_present", json_bool(redirect_present)),
+        ("code_verifier_present", json_bool(verifier_present)),
+        ("refresh_token_present", json_bool(refresh_present)),
+        ("basic_used", json_bool(basic_used)),
+        ("body_client_id", json_str(raw_cid)),
+    ]
+    let all: Vec<(str, str)> = []
+    for p in pairs { all.push(p.clone()) }
+    for p in args_extra { all.push(p.clone()) }
+    json_obj(all)
+}
+
+fn tokens_from_args(req: cf.Request, extra: Vec<(str, str)>) -> str {
+    let form = req.text()
+    let extra2 = extra.clone()
+    extra2.push(("now", json_str(request_time(req.clone()))))
+    extra2.push(("now_epoch", json_num(now_i64(req))))
+    request_args(req, form, extra2)
+}
+
+fn oauth_result_error(status_in: i64, err: str, desc: str, no_store: bool) -> cf.Response {
+    let pairs: Vec<(str, str)> = [("error", json_str(err))]
+    let all: Vec<(str, str)> = []
+    for p in pairs { all.push(p.clone()) }
+    if desc.len() > 0 { all.push(("error_description", json_str(desc))) }
+    let st: u16 = if status_in <= 0 { 400 } else { status_in.to_u16() }
+    oauth_json(st, json_obj(all), no_store)
+}
+
+fn oauth_result(out: str, no_store: bool) -> cf.Response {
+    let v = json_or_null(out.clone())
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        let st = i64_arg(v.clone(), "status", 400)
+        let err = str_arg(v.clone(), "error", "invalid_request")
+        let desc = str_arg(v.clone(), "error_description", "")
+        return oauth_result_error(st, err, desc, no_store)
+    }
+    // Pass the success body through, minus the internal ok flag.
+    let .Object { keys, values } = v else { return oauth_json(200, out, no_store) }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        if keys[i] == "ok" || keys[i] == "status" { continue }
+        pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false)))
+    }
+    oauth_json(200, json_obj(pairs), no_store)
+}
+
+fn csrf_for_get(req: cf.Request, origin: str, mut res: cf.Response) -> str needs { cf.Crypto } fails { cf.BindingError } {
+    let existing = req.cookie(vsuite.csrf_cookie_name(origin.clone())) ?? ""
+    if existing.len() >= 32 { return existing }
+    let tok = vsuite.new_csrf_token()?
+    res.headers.add("set-cookie", vsuite.csrf_cookie(origin, tok.clone()))
+    tok
+}
+
+fn oauth_405(allow: str) -> cf.Response {
+    let r = cf.Response.text(405, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r.headers.set("allow", allow)
+    r
+}
+
+fn dcr_result(out: str, origin: str, include_secret: bool, status: u16) -> cf.Response {
+    let v = json_or_null(out.clone())
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        let st_i = i64_arg(v.clone(), "status", 400)
+        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+        let err = str_arg(v.clone(), "error", "invalid_request")
+        let desc = str_arg(v.clone(), "error_description", "")
+        let res = oauth_result_error(st_i, err.clone(), desc.clone(), false)
+        if st == 401 && err == "invalid_token" {
+            res.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"${desc}\"")
+        }
+        return res
+    }
+    let cid = str_arg(v.clone(), "client_id", "")
+    let reg = str_arg(v.clone(), "registration_access_token", "")
+    let name = str_arg(v.clone(), "client_name", "")
+    let auth_method = str_arg(v.clone(), "token_endpoint_auth_method", "client_secret_basic")
+    let secret = str_arg(v.clone(), "client_secret", "")
+    let resp_pairs: Vec<(str, str)> = [
+        ("client_id", json_str(cid.clone())),
+        ("redirect_uris", json_encode_value(json_at(v.clone(), "redirect_uris"), false)),
+        ("grant_types", json_encode_value(json_at(v.clone(), "grant_types"), false)),
+        ("token_endpoint_auth_method", json_str(auth_method)),
+        ("registration_access_token", json_str(reg)),
+        ("registration_client_uri", json_str("${origin}/o/register/${cid}/")),
+    ]
+    if name.len() > 0 { resp_pairs.push(("client_name", json_str(name))) }
+    if include_secret && secret.len() > 0 { resp_pairs.push(("client_secret", json_str(secret))) }
+    oauth_json(status, json_obj(resp_pairs), false)
+}
+
+fn dcr_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
+    if path == "/o/register/" || path == "/o/register" {
+        if method != "POST" { return .Some(oauth_405("POST, OPTIONS")) }
+        let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
+        let .Object { keys, values } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
+        let pairs: Vec<(str, str)> = []
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key.starts_with("_") || key == "now" { continue }
+            pairs.push((key, json_encode_value(values[i].clone(), false)))
+        }
+        pairs.push(("now", json_str(request_time(req.clone()))))
+        let out = Data.call("dcr_register", json_obj(pairs))?
+        return .Some(dcr_result(out, origin.clone(), true, 201))
+    }
+    if path.starts_with("/o/register/") {
+        let rest = path["/o/register/".len()..path.len()].clone()
+        let cid = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+        let reg = bearer_token(req.clone())
+        let now = request_time(req.clone())
+        if method == "GET" {
+            let args = json_obj([("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)), ("read_only", "true")]);
+            let out = Data.call("dcr_update", args)?;
+            return .Some(dcr_result(out, origin.clone(), false, 200));
+        }
+        if method == "PUT" {
+            // DOT authenticates the registration token before parsing the body.
+            let pre = json_obj([("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now.clone())), ("read_only", "true")]);
+            let preout = Data.call("dcr_update", pre)?;
+            let pv = json_or_null(preout.clone());
+            if !(value_bool(json_at(pv, "ok")) ?? false) { return .Some(dcr_result(preout, origin.clone(), false, 200)) }
+            let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
+            let .Object { keys, values } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
+            let all: Vec<(str, str)> = [
+                ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
+            ]
+            let pairs: Vec<(str, str)> = []
+            for p in all { pairs.push(p.clone()) }
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key.starts_with("_") || key == "now" { continue }
+                pairs.push((key, json_encode_value(values[i].clone(), false)))
+            }
+            let out = Data.call("dcr_update", json_obj(pairs))?;
+            return .Some(dcr_result(out, origin.clone(), false, 200));
+        }
+        return .Some(oauth_405("GET, PUT, DELETE, HEAD, OPTIONS"));
+    }
+    .None
+}
+
+fn form_trim(raw: str, name: str) -> str {
+    match param_last(raw.clone(), name.clone()) {
+        .Some(v) => vsuite.trim(v),
+        .None => "".clone(),
+    }
+}
+
+fn form_present(raw: str, name: str) -> bool {
+    param_values(raw.clone(), name).len() > 0
+}
+
+fn query_auth_args(req: cf.Request, uid: i64, auto_approve: bool) -> str {
+    let qs = cf.Request.query_string(req.clone())
+    let pairs: Vec<(str, str)> = []
+    match param_last(qs.clone(), "client_id") { .Some(v) => { pairs.push(("client_id", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "redirect_uri") { .Some(v) => { pairs.push(("redirect_uri", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "response_type") { .Some(v) => { pairs.push(("response_type", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "scope") { .Some(v) => { pairs.push(("scope", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "state") { .Some(v) => { pairs.push(("state", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "code_challenge") { .Some(v) => { pairs.push(("code_challenge", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "code_challenge_method") { .Some(v) => { pairs.push(("code_challenge_method", json_str(v))) }, .None => {} }
+    match param_last(qs.clone(), "nonce") { .Some(v) => { pairs.push(("nonce", json_str(v))) }, .None => {} }
+    let resources = param_values(qs.clone(), "resource")
+    pairs.push(("resource", json_string_array(resources)))
+    pairs.push(("auto", json_bool(auto_approve)))
+    pairs.push(("user_id", json_num(uid)))
+    pairs.push(("now", json_str(request_time(req.clone()))))
+    pairs.push(("now_epoch", json_num(now_i64(req))))
+    json_obj(pairs)
+}
+
+fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Response> needs { Data, cf.Crypto } fails { cf.BindingError } {
+    if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return .Some(vsuite.csrf_forbidden()) }
+    let uid = oauth_session_user(req.clone(), origin.clone())?
+    if method == "GET" || method == "HEAD" {
+        let prompt_create = prompt_has(req.clone(), "create")
+        let auto_approve = (req.query("approval_prompt") ?? "") == "auto"
+        if uid <= 0 && prompt_create {
+            return .Some(oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false))
+        }
+        let args = query_auth_args(req.clone(), uid, auto_approve)
+        if uid <= 0 {
+            if prompt_has(req.clone(), "none") {
+                let out = Data.call("authorize_check", args)?
+                let v = json_or_null(out.clone())
+                if value_bool(json_at(v.clone(), "ok")) ?? false {
+                    let red = str_arg(v.clone(), "redirect_uri", "")
+                    let st = str_arg(v, "state", "")
+                    return .Some(auth_error_response(red, "login_required", "", st, ""))
+                }
+                let fatal = value_bool(json_at(v.clone(), "fatal")) ?? false
+                let desc = str_arg(v.clone(), "error_description", "Invalid authorization request.")
+                let red = str_arg(v.clone(), "redirect_uri", "")
+                if !fatal && red.len() > 0 {
+                    let err = str_arg(v.clone(), "error", "invalid_request")
+                    let st = str_arg(v, "state", "")
+                    return .Some(auth_error_response(red, err, desc, st, ""))
+                }
+                return .Some(oauth_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+            }
+            if prompt_has(req.clone(), "login") {
+                let qs = cf.Request.query_string(req.clone())
+                let stripped = remove_param(qs, "prompt")
+                return .Some(oauth_login_redirect_with(req, .Some(stripped)))
+            }
+            return .Some(oauth_login_redirect(req))
+        }
+        let out = Data.call("authorize_check", args.clone())?
+        let v = json_or_null(out.clone())
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let fatal = value_bool(json_at(v.clone(), "fatal")) ?? false
+            let desc = str_arg(v.clone(), "error_description", "Invalid authorization request.")
+            let red = str_arg(v.clone(), "redirect_uri", "")
+            if !fatal && red.len() > 0 {
+                let err = str_arg(v.clone(), "error", "invalid_request")
+                let st = str_arg(v, "state", "")
+                return .Some(auth_error_response(red, err, desc, st, ""))
+            }
+            return .Some(oauth_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+        }
+        if prompt_create {
+            return .Some(oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false))
+        }
+        let auto_grant = value_bool(json_at(v.clone(), "auto_grant")) ?? false
+        if auto_grant {
+            let gout = Data.call("create_grant", args.clone())?
+            let gv = json_or_null(gout.clone())
+            if value_bool(json_at(gv.clone(), "ok")) ?? false {
+                let code = str_arg(gv.clone(), "code", "")
+                let red = str_arg(gv.clone(), "redirect_uri", "")
+                let st = str_arg(gv, "state", "")
+                return .Some(auth_success_response(red, code, st, "${origin}/o"))
+            }
+        }
+        let app_name = str_arg(v.clone(), "app_name", "")
+        let client_id = str_arg(v.clone(), "client_id", "")
+        let redirect_uri = str_arg(v.clone(), "redirect_uri", "")
+        let scope = str_arg(v.clone(), "scope", "tasks")
+        let state = str_arg(v.clone(), "state", "")
+        let challenge = str_arg(v.clone(), "code_challenge", "")
+        let cmethod = str_arg(v.clone(), "code_challenge_method", "S256")
+        let nonce = str_arg(v.clone(), "nonce", "")
+        let resource = str_arg(v.clone(), "resource", "")
+        let res = oauth_html(200, "Authorize", "")
+        let csrf = csrf_for_get(req, origin, mut res)?
+        let hidden = "<form id=\"authorizationForm\" method=\"post\" action=\"/o/authorize/\">"
+        hidden.push("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${vsuite.html_escape(csrf.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"response_type\" value=\"code\">")
+        hidden.push("<input type=\"hidden\" name=\"client_id\" value=\"${vsuite.html_escape(client_id.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"redirect_uri\" value=\"${vsuite.html_escape(redirect_uri.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"scope\" value=\"${vsuite.html_escape(scope.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"state\" value=\"${vsuite.html_escape(state.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"code_challenge\" value=\"${vsuite.html_escape(challenge.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"code_challenge_method\" value=\"${vsuite.html_escape(cmethod.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"nonce\" value=\"${vsuite.html_escape(nonce.clone())}\">")
+        hidden.push("<input type=\"hidden\" name=\"resource\" value=\"${vsuite.html_escape(resource.clone())}\">")
+        hidden.push("<h3>Authorize ${vsuite.html_escape(app_name.clone())}?</h3>")
+        hidden.push("<p>Read and change your tasks, projects, and workspaces</p>")
+        hidden.push("<input type=\"submit\" value=\"Cancel\">")
+        hidden.push("<input type=\"submit\" name=\"allow\" value=\"Authorize\"></form>")
+        let page = oauth_html(200, "Authorize", hidden)
+        if res.headers.get("set-cookie") is .Some(cookie_val) { page.headers.add("set-cookie", cookie_val) }
+        return .Some(page)
+    }
+    if method == "POST" {
+        if uid <= 0 { return .Some(oauth_login_redirect(req)) }
+        let form_raw = req.text()
+        let fc = form_trim(form_raw.clone(), "client_id")
+        let fr = form_trim(form_raw.clone(), "redirect_uri")
+        let frt = form_trim(form_raw.clone(), "response_type")
+        let fs = form_trim(form_raw.clone(), "scope")
+        if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 {
+            let res = oauth_html(200, "Authorize", "")
+            let _ = csrf_for_get(req, origin, mut res)?
+            return .Some(res)
+        }
+        let allow_present = form_present(form_raw.clone(), "allow")
+        let allow_val = match param_last(form_raw.clone(), "allow") { .Some(v) => v, .None => "".clone() }
+        let allow_raw = if allow_present { allow_val } else { "".clone() }
+        let allow = allow_present
+        if allow_present {
+            let low = vsuite.lower(allow_raw.clone())
+            if low == "false" || allow_raw.len() == 0 { allow = false }
+        }
+        let fstate = form_trim(form_raw.clone(), "state")
+        if !allow {
+            return .Some(auth_error_response(fr, "access_denied", "", fstate, ""))
+        }
+        let pairs: Vec<(str, str)> = [
+            ("client_id", json_str(fc)),
+            ("redirect_uri", json_str(fr)),
+            ("response_type", json_str(frt)),
+            ("scope", json_str(fs)),
+            ("state", json_str(fstate)),
+        ]
+        let fchal = form_trim(form_raw.clone(), "code_challenge")
+        if fchal.len() > 0 { pairs.push(("code_challenge", json_str(fchal))) }
+        let fmethod = form_trim(form_raw.clone(), "code_challenge_method")
+        if fmethod.len() > 0 { pairs.push(("code_challenge_method", json_str(fmethod))) }
+        let fnonce = form_trim(form_raw.clone(), "nonce")
+        if fnonce.len() > 0 { pairs.push(("nonce", json_str(fnonce))) }
+        let fres = form_trim(form_raw.clone(), "resource")
+        if fres.len() > 0 {
+            pairs.push(("resource", json_str(fres)))
+            pairs.push(("pre_resource", json_bool(true)))
+        }
+        pairs.push(("user_id", json_num(uid)))
+        pairs.push(("now", json_str(request_time(req.clone()))))
+        pairs.push(("now_epoch", json_num(now_i64(req.clone()))))
+        let out = Data.call("create_grant", json_obj(pairs))?
+        let v = json_or_null(out.clone())
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let fatal = value_bool(json_at(v.clone(), "fatal")) ?? false
+            let desc = str_arg(v.clone(), "error_description", "")
+            if fatal {
+                return .Some(oauth_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>"))
+            }
+            let err = str_arg(v.clone(), "error", "invalid_request")
+            let st = str_arg(v.clone(), "state", "")
+            let red = str_arg(v.clone(), "redirect_uri", "")
+            let stage = str_arg(v.clone(), "stage", "validate")
+            let iss = if stage == "validate" { "${origin}/o".clone() } else { "".clone() }
+            if red.len() == 0 { return .Some(oauth_html(400, "Authorize", "<h1>${vsuite.html_escape(desc)}</h1>")) }
+            return .Some(auth_error_response(red, err, desc, st, iss))
+        }
+        let code = str_arg(v.clone(), "code", "")
+        let red = str_arg(v.clone(), "redirect_uri", "")
+        let st = str_arg(v, "state", "")
+        return .Some(auth_success_response(red, code, st, "${origin}/o"))
+    }
+    .Some(oauth_result_error(405, "invalid_request", "Method not allowed.", false))
+}
+
+fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if method == "POST" && !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
+    let uid = oauth_session_user(req.clone(), origin.clone())?
+    if uid <= 0 { return oauth_login_redirect(req.clone()) }
+    let allowed = { let a = cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"; a }
+    if method == "GET" || method == "HEAD" {
+        let code = query_field(req.clone(), "user_code")
+        let args = json_obj([
+            ("user_code", json_str(code)), ("allowed_clients", json_str(allowed)),
+            ("now_epoch", json_num(now_i64(req.clone()))),
+        ])
+        let out = Data.call("device_check", args)?
+        let v = json_or_null(out.clone())
+        let step = str_arg(v.clone(), "step", "enter_code")
+        let error = str_arg(v.clone(), "error", "")
+        let shown_code = str_arg(v.clone(), "user_code", "")
+        let res = oauth_html(200, "Connect an app", "")
+        let csrf = csrf_for_get(req, origin.clone(), mut res)?
+        let err_html = if error.len() > 0 { "<p>${vsuite.html_escape(error)}</p>" } else { "" }
+        let body = ""
+        if step == "confirm" {
+            let app_name = str_arg(v.clone(), "app_name", "")
+            let scope = str_arg(v.clone(), "scope_description", "")
+            body = "<h1>Connect ${vsuite.html_escape(app_name.clone())} to your account?</h1>"
+            body.push("<p><strong>Verified app</strong></p>")
+            body.push("<p>Only approve if you just started connecting vTodo in ${vsuite.html_escape(app_name.clone())} on your own phone. vTodo will never send you this link.</p>")
+            body.push("<p>${vsuite.html_escape(scope)}</p>")
+            body.push("<p>Code: <strong>${vsuite.html_escape(shown_code.clone())}</strong></p>")
+            body.push("<form method=\"post\" action=\"/o/device/\">")
+            body.push("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${vsuite.html_escape(csrf.clone())}\">")
+            body.push("<input type=\"hidden\" name=\"user_code\" value=\"${vsuite.html_escape(shown_code.clone())}\">")
+            body.push("<button type=\"submit\" name=\"action\" value=\"approve\">Approve</button>")
+            body.push("<button type=\"submit\" name=\"action\" value=\"deny\">Deny</button></form>")
+        } else {
+            body = "<h1>Enter your sign-in code</h1>${err_html}"
+            body.push("<form method=\"post\" action=\"/o/device/\">")
+            body.push("<input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${vsuite.html_escape(csrf.clone())}\">")
+            body.push("<label>Code <input name=\"user_code\" value=\"${vsuite.html_escape(shown_code.clone())}\"></label>")
+            body.push("<button type=\"submit\">Continue</button></form>")
+        }
+        let page = oauth_html(200, "Connect an app", body)
+        for i in 0..res.headers.len() {
+            let (k, val) = res.headers.at(i)
+            if k == "set-cookie" { page.headers.add("set-cookie", val) }
+        }
+        return page
+    }
+    if method == "POST" {
+        if !vsuite.csrf_ok(req.clone(), origin.clone()) { return vsuite.csrf_forbidden() }
+        let form = req.text()
+        let user_code = form_field(form.clone(), "user_code")
+        let action = form_field(form.clone(), "action")
+        let ulim: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_USER_RATE_LIMIT") ?? "20")? } catch { _ => 20 }
+        let ilim: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_IP_RATE_LIMIT") ?? "30")? } catch { _ => 30 }
+        let vwin: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_RATE_WINDOW") ?? "900")? } catch { _ => 900 }
+        let args = json_obj([
+            ("user_code", json_str(user_code.clone())), ("action", json_str(action.clone())),
+            ("user_id", json_num(uid)), ("allowed_clients", json_str(allowed)),
+            ("now", json_str(request_time(req.clone()))), ("now_epoch", json_num(now_i64(req.clone()))),
+            ("ip", json_str(req.header("cf-connecting-ip") ?? "local")),
+            ("user_limit", json_num(ulim)), ("ip_limit", json_num(ilim)), ("verify_window", json_num(vwin)),
+        ])
+        let out = Data.call("device_decide", args)?
+        let v = json_or_null(out.clone())
+        let status_i = i64_arg(v.clone(), "status", 200)
+        let step = str_arg(v.clone(), "step", "enter_code")
+        if step == "redirect" {
+            let loc = str_arg(v, "redirect", "/o/device/")
+            return vsuite.go(loc)
+        }
+        if step == "done" {
+            let approved = value_bool(json_at(v.clone(), "approved")) ?? false
+            let app_name = str_arg(v.clone(), "app_name", "")
+            let body = if approved { "<h1>${vsuite.html_escape(app_name.clone())} is connected.</h1>" } else { "<h1>${vsuite.html_escape(app_name.clone())} was not connected.</h1>" }
+            let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
+            return oauth_html(st, "Connect an app", body)
+        }
+        if status_i == 400 {
+            let r = cf.Response.text(400, "Invalid action.")
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return r
+        }
+        let error = str_arg(v.clone(), "error", "")
+        let shown = str_arg(v.clone(), "user_code", "")
+        let res = oauth_html(200, "Connect an app", "")
+        let csrf = csrf_for_get(req, origin.clone(), mut res)?
+        let body = "<h1>Enter your sign-in code</h1><p>${vsuite.html_escape(error)}</p>"
+        body.push("<form method=\"post\" action=\"/o/device/\"><input type=\"hidden\" name=\"csrfmiddlewaretoken\" value=\"${vsuite.html_escape(csrf.clone())}\">")
+        body.push("<label>Code <input name=\"user_code\" value=\"${vsuite.html_escape(shown.clone())}\"></label><button type=\"submit\">Continue</button></form>")
+        let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
+        let page = oauth_html(st, "Connect an app", body)
+        for i in 0..res.headers.len() {
+            let (k, val) = res.headers.at(i)
+            if k == "set-cookie" { page.headers.add("set-cookie", val) }
+        }
+        return page
+    }
+    oauth_html(405, "Method not allowed", "<h1>Method not allowed</h1>")
+}
+
+pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if path == "/o/register/" || path == "/o/register" || path.starts_with("/o/register/") {
+        return dcr_route(req, origin, path, method)?
+    }
+    if path == "/o/authorize/" || path == "/o/authorize" {
+        return authorize_page(req, origin, method)?
+    }
+    if path == "/o/token/" || path == "/o/token" {
+        if method != "POST" { return .Some(oauth_405("POST, OPTIONS")) }
+        let allowed = cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"
+        let args = tokens_from_args(req, [("allowed_clients", json_str(allowed))])
+        let args_v = json_or_null(args.clone())
+        let gt = str_arg(args_v, "grant_type", "")
+        let out = Data.call("oauth_token", args)?
+        let v = json_or_null(out.clone())
+        if value_bool(json_at(v.clone(), "ok")) ?? false { return .Some(oauth_result(out, true)) }
+        let st_i = i64_arg(v.clone(), "status", 400)
+        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+        let err = str_arg(v.clone(), "error", "invalid_request")
+        let desc = str_arg(v, "error_description", "")
+        if err == "invalid_target" {
+            let r = oauth_result_error(st_i, err, desc, false)
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return .Some(r)
+        }
+        let r = oauth_result_error(st_i, err.clone(), desc, true)
+        if st == 401 && err == "invalid_client" && gt != "urn:ietf:params:oauth:grant-type:device_code" {
+            r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+        }
+        return .Some(r)
+    }
+    if path == "/o/revoke_token/" || path == "/o/revoke" {
+        if method != "POST" { return .Some(oauth_405("POST, OPTIONS")) }
+        let qs = cf.Request.query_string(req.clone())
+        if qs.len() > 0 { return .Some(oauth_result_error(400, "invalid_request", "URL query parameters are not allowed", true)) }
+        let form = req.text()
+        let tok = form_field(form.clone(), "token")
+        if tok.len() == 0 { return .Some(oauth_result_error(400, "invalid_request", "Missing token parameter.", true)) }
+        let (bid, bsec) = basic_credentials(req.clone())
+        let basic_used_r = bid.len() > 0
+        let mut_cid = bid
+        let mut_sec = bsec
+        if mut_cid.len() == 0 {
+            mut_cid = form_field(form.clone(), "client_id")
+            mut_sec = form_field(form.clone(), "client_secret")
+        }
+        let args = json_obj([
+            ("token", json_str(tok)),
+            ("client_id", json_str(mut_cid)),
+            ("client_secret", json_str(mut_sec)),
+            ("basic_used", json_bool(basic_used_r)),
+            ("token_type_hint", json_str(form_field(form, "token_type_hint"))),
+            ("now", json_str(request_time(req.clone()))),
+            ("now_epoch", json_num(now_i64(req))),
+        ])
+        let out = Data.call("oauth_revoke", args)?
+        let v = json_or_null(out.clone())
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let st_i = i64_arg(v.clone(), "status", 400)
+            let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
+            let err = str_arg(v.clone(), "error", "invalid_request")
+            let desc = str_arg(v, "error_description", "")
+            let r = oauth_result_error(st_i, err.clone(), desc, true)
+            if st == 401 && err == "invalid_client" {
+                r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+            }
+            return .Some(r)
+        }
+        let r = cf.Response.text(200, "")
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        return .Some(r)
+    }
+    if path == "/o/introspect/" || path == "/o/introspect" {
+        let qs = cf.Request.query_string(req.clone())
+        let form = if method == "POST" { req.text() } else { "".clone() }
+        let token = if method == "GET" || method == "HEAD" { param_last(qs.clone(), "token") ?? "" } else if method == "POST" { form_field(form.clone(), "token") } else { "".clone() }
+        let token_present = if method == "GET" || method == "HEAD" { param_values(qs.clone(), "token").len() > 0 } else if method == "POST" { param_values(form.clone(), "token").len() > 0 } else { false }
+        let (bid, bsec) = basic_credentials(req.clone())
+        let mut_cid = bid
+        let mut_sec = bsec
+        if mut_cid.len() == 0 {
+            if method == "POST" {
+                mut_cid = form_field(form.clone(), "client_id")
+                mut_sec = form_field(form.clone(), "client_secret")
+            } else {
+                mut_cid = param_last(qs.clone(), "client_id") ?? ""
+                mut_sec = param_last(qs.clone(), "client_secret") ?? ""
+            }
+        }
+        if mut_cid.len() == 0 {
+            let r = oauth_404()
+            r.status = 403
+            return .Some(r)
+        }
+        let auth = Data.call("oauth_introspect", json_obj([
+            ("client_id", json_str(mut_cid)),
+            ("client_secret", json_str(mut_sec)),
+            ("token", json_str(token)),
+            ("token_present", json_bool(token_present)),
+            ("now", json_str(request_time(req.clone()))),
+            ("now_epoch", json_num(now_i64(req))),
+        ]))?
+        let av = json_or_null(auth.clone())
+        if !(value_bool(json_at(av.clone(), "ok")) ?? false) {
+            let r = oauth_404()
+            r.status = 403
+            return .Some(r)
+        }
+        if method != "GET" && method != "POST" && method != "HEAD" {
+            return .Some(oauth_405("GET, POST, HEAD, OPTIONS"))
+        }
+        let st = i64_arg(av.clone(), "status", 200).to_u16()
+        let body = json_encode_value(json_at(av, "body"), false)
+        return .Some(oauth_json(st, body, false))
+    }
+    if path == "/o/device-authorization/" || path == "/o/device-authorization" {
+        if method != "POST" { return .Some(oauth_405("POST, OPTIONS")) }
+        let ct = vsuite.lower(req.header("content-type") ?? "")
+        if !ct.starts_with("application/x-www-form-urlencoded") {
+            return .Some(oauth_result_error(400, "invalid_request", "Content-Type must be application/x-www-form-urlencoded.", true))
+        }
+        let form = req.text()
+        let allowed = cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"
+        let lim_raw = cf.Vars.get("DEVICE_AUTH_RATE_LIMIT") ?? "20"
+        let win_raw = cf.Vars.get("DEVICE_AUTH_RATE_WINDOW") ?? "3600"
+        let lim: i64 = try { std.num.parse_i64(lim_raw)? } catch { _ => 20 }
+        let win: i64 = try { std.num.parse_i64(win_raw)? } catch { _ => 3600 }
+        let args = json_obj([
+            ("client_id", json_str(form_field(form.clone(), "client_id"))),
+            ("scope", json_str(form_field(form, "scope"))),
+            ("allowed_clients", json_str(allowed)), ("auth_limit", json_num(lim)), ("auth_window", json_num(win)),
+            ("ip", json_str(req.header("cf-connecting-ip") ?? "local")),
+            ("origin", json_str(origin)),
+            ("now", json_str(request_time(req.clone()))), ("now_epoch", json_num(now_i64(req))),
+        ])
+        let out = Data.call("device_start", args)?
+        let v = json_or_null(out.clone())
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+            let res = oauth_result(out, true)
+            let ra = i64_arg(v, "retry_after", 0)
+            if ra > 0 { res.headers.set("retry-after", "$ra") }
+            return .Some(res)
+        }
+        let pairs: Vec<(str, str)> = [
+            ("verification_uri", json_str(str_arg(v.clone(), "verification_uri", ""))),
+            ("expires_in", json_num(i64_arg(v.clone(), "expires_in", 600))),
+            ("user_code", json_str(str_arg(v.clone(), "user_code", ""))),
+            ("device_code", json_str(str_arg(v.clone(), "device_code", ""))),
+            ("interval", json_num(i64_arg(v.clone(), "interval", 5))),
+            ("verification_uri_complete", json_str(str_arg(v, "verification_uri_complete", ""))),
+        ]
+        return .Some(oauth_json(200, json_obj(pairs), true))
+    }
+    if path == "/o/device/" || path == "/o/device" {
+        return .Some(device_page(req, origin, method)?)
+    }
+    if path.starts_with("/o/device-confirm/") || path.starts_with("/o/device-grant-status/") {
+        return .Some(oauth_404())
+    }
+    if path == "/o/.well-known/openid-configuration" || path == "/o/.well-known/openid-configuration/" || path == "/o/.well-known/jwks.json" || path == "/o/userinfo/" || path == "/o/logout/" {
+        return .Some(oauth_404())
+    }
+    if path == "/o/authorized_tokens/" || (path.starts_with("/o/authorized_tokens/") && path.ends_with("/delete/")) {
+        return .Some(authorized_apps_route(req, origin, path, method)?)
+    }
+    .None
+}

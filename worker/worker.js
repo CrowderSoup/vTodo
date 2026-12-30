@@ -257,7 +257,7 @@ async function callScheduledInternal(env, ctx, payload) {
 	});
 	return await appFetch(req, env, ctx);
 }
-/** The one object with all of vTodo's data. Its operations are in app/t01_ops.blood. */
+/** The one object with all of vTodo's data. Its operations are in app/object/operations.blood. */
 export class Data extends DurableObject {
 	constructor(ctx, env) {
 		super(ctx, env);
@@ -478,7 +478,7 @@ export default {
 			});
 			let cursor = Number(request.headers.get("last-event-id") || url.searchParams.get("last_event_id") || 0);
 			if (!Number.isSafeInteger(cursor) || cursor < 0) cursor = 0;
-			try { await stub.run("t23_live_replay", JSON.stringify({ user_id: Number(info.uid), cursor, reply_tag: streamTag })); } catch {}
+			try { await stub.run("live_replay", JSON.stringify({ user_id: Number(info.uid), cursor, reply_tag: streamTag })); } catch {}
 			const liveHeaders = new Headers(sse.headers);
 			liveHeaders.set("x-content-type-options", "nosniff");
 			liveHeaders.set("referrer-policy", "same-origin");

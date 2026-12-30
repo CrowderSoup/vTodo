@@ -202,15 +202,15 @@ try {
 	eq((await request(mf, `${MCP}/static/app.css`)).res.status, 404, "old mcp no static");
 	// CSRF: host-scoped tokens and Origin.
 	const tok = "A".repeat(32);
-	const csrfOldOk = await request(mf, `${OLD}/_test/t03/csrf`, { method: "POST", headers: { origin: OLD, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
+	const csrfOldOk = await request(mf, `${OLD}/_test/csrf`, { method: "POST", headers: { origin: OLD, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
 	eq(csrfOldOk.res.status, 200, "csrf old own origin ok");
-	const csrfNewOk = await request(mf, `${NEW}/_test/t03/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
+	const csrfNewOk = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
 	eq(csrfNewOk.res.status, 200, "csrf new own origin ok");
-	const csrfCross = await request(mf, `${OLD}/_test/t03/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
+	const csrfCross = await request(mf, `${OLD}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
 	eq(csrfCross.res.status, 403, "csrf cross-host origin rejected");
-	const csrfNoToken = await request(mf, `${NEW}/_test/t03/csrf`, { method: "POST", headers: { origin: NEW, cookie: "__Host-csrftoken=" + "B".repeat(32), "x-csrftoken": tok } });
+	const csrfNoToken = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: "__Host-csrftoken=" + "B".repeat(32), "x-csrftoken": tok } });
 	eq(csrfNoToken.res.status, 403, "csrf token mismatch rejected");
-	const csrfNoOrigin = await request(mf, `${NEW}/_test/t03/csrf`, { method: "POST", headers: { cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
+	const csrfNoOrigin = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
 	eq(csrfNoOrigin.res.status, 403, "csrf missing origin rejected");
 	// Login shell only at new host (old GET redirected above).
 	const login = await request(mf, `${NEW}/login/`);

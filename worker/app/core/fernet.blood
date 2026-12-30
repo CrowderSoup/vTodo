@@ -1,0 +1,268 @@
+/// AES-128-CBC (for Fernet) in Blood, no platform crypto needed.
+namespace vtodo
+
+priv fn aes_sbox() -> Vec<u8> {
+    try { std.enc.hex_decode_vec("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16")? } catch { _ => [] }
+}
+
+priv fn aes_inv_sbox() -> Vec<u8> {
+    try { std.enc.hex_decode_vec("52096ad53036a538bf40a39e81f3d7fb7ce339829b2fff87348e4344c4dee9cb547b9432a6c2233dee4c950b42fac34e082ea16628d924b2765ba2496d8bd12572f8f66486689816d4a45ccc5d65b6926c704850fdedb9da5e154657a78d9d8490d8ab008cbcd30af7e45805b8b34506d02c1e8fca3f0f02c1afbd0301138a6b3a9111414f67dcea97f2cfcef0b4e67396ac7422e7ad3585e2f937e81c75df6e47f11a711d29c5896fb7620eaa18be1bfc563e4bc6d279209adbc0fe78cd5af41fdda8338807c731b11210592780ec5f60517fa919b54a0d2de57a9f93c99cefa0e03b4dae2af5b0c8ebbb3c83539961172b047eba77d626e169146355210c7d")? } catch { _ => [] }
+}
+
+priv fn aes_xtime(x: u8) -> u8 {
+    let v: u16 = x.to_u16()
+    let shifted: u16 = (v << 1) & 255
+    if (v & 128) != 0 { (shifted ^ 27).to_u8() } else { shifted.to_u8() }
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let aa: u16 = a.to_u16()
+    let bb: u16 = b.to_u16()
+    let p: u16 = 0
+    for _ in 0..8 {
+        if (bb & 1) != 0 { p = p ^ aa }
+        let hi: u16 = aa & 128
+        aa = (aa << 1) & 255
+        if hi != 0 { aa = aa ^ 27 }
+        bb = bb >> 1
+    }
+    p.to_u8()
+}
+
+priv fn aes_expand_key(key: Vec<u8>, sbox: Vec<u8>) -> Vec<u8> {
+    let rk: Vec<u8> = []
+    for b in key { rk.push(b) }
+    let rcon: Vec<u8> = [1, 2, 4, 8, 16, 32, 64, 128, 27, 54]
+    let i: u64 = 4
+    while rk.len() < 176 {
+        let base_prev: u64 = rk.len() - 4
+        let t: Vec<u8> = [rk[base_prev], rk[base_prev + 1], rk[base_prev + 2], rk[base_prev + 3]]
+        if (i % 4) == 0 {
+            let a: u8 = t[1]
+            let b: u8 = t[2]
+            let c: u8 = t[3]
+            let d: u8 = t[0]
+            t[0] = sbox[a.to_u64()] ^ rcon[i / 4 - 1]
+            t[1] = sbox[b.to_u64()]
+            t[2] = sbox[c.to_u64()]
+            t[3] = sbox[d.to_u64()]
+        }
+        let src: u64 = rk.len() - 16
+        for j in 0..4 { rk.push(rk[src + j] ^ t[j]) }
+        i += 1
+    }
+    rk
+}
+
+priv fn aes_add_round_key(state: Vec<u8>, rk: Vec<u8>, round: u64) -> Vec<u8> {
+    let base: u64 = round * 16
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(state[i] ^ rk[base + i]) }
+    out
+}
+
+priv fn aes_sub_bytes(state: Vec<u8>, table: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(table[state[i].to_u64()]) }
+    out
+}
+
+priv fn aes_shift_rows(state: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            out.push(state[r + 4 * ((c + r) % 4)])
+        }
+    }
+    out
+}
+
+priv fn aes_inv_shift_rows(state: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            out.push(state[r + 4 * ((c + 4 - r) % 4)])
+        }
+    }
+    out
+}
+
+priv fn aes_mix_columns(state: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..4u64 {
+        let b: u64 = c * 4
+        let a0: u8 = state[b]
+        let a1: u8 = state[b + 1]
+        let a2: u8 = state[b + 2]
+        let a3: u8 = state[b + 3]
+        out.push(aes_xtime(a0) ^ aes_xtime(a1) ^ a1 ^ a2 ^ a3)
+        out.push(a0 ^ aes_xtime(a1) ^ aes_xtime(a2) ^ a2 ^ a3)
+        out.push(a0 ^ a1 ^ aes_xtime(a2) ^ aes_xtime(a3) ^ a3)
+        out.push(aes_xtime(a0) ^ a0 ^ a1 ^ a2 ^ aes_xtime(a3))
+    }
+    out
+}
+
+priv fn aes_inv_mix_columns(state: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..4u64 {
+        let b: u64 = c * 4
+        let a0: u8 = state[b]
+        let a1: u8 = state[b + 1]
+        let a2: u8 = state[b + 2]
+        let a3: u8 = state[b + 3]
+        out.push(gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9))
+        out.push(gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13))
+        out.push(gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11))
+        out.push(gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14))
+    }
+    out
+}
+
+priv fn aes_encrypt_block(block: Vec<u8>, rk: Vec<u8>, sbox: Vec<u8>) -> Vec<u8> {
+    let state: Vec<u8> = []
+    for b in block { state.push(b) }
+    state = aes_add_round_key(state, rk.clone(), 0)
+    for round in 1..10u64 {
+        state = aes_sub_bytes(state, sbox.clone())
+        state = aes_shift_rows(state)
+        state = aes_mix_columns(state)
+        state = aes_add_round_key(state, rk.clone(), round)
+    }
+    state = aes_sub_bytes(state, sbox.clone())
+    state = aes_shift_rows(state)
+    state = aes_add_round_key(state, rk, 10)
+    state
+}
+
+priv fn aes_decrypt_block(block: Vec<u8>, rk: Vec<u8>, inv_sbox: Vec<u8>) -> Vec<u8> {
+    let state: Vec<u8> = []
+    for b in block { state.push(b) }
+    state = aes_add_round_key(state, rk.clone(), 10)
+    for round in 1..10u64 {
+        let r: u64 = 10 - round
+        state = aes_inv_shift_rows(state)
+        state = aes_sub_bytes(state, inv_sbox.clone())
+        state = aes_add_round_key(state, rk.clone(), r)
+        if r > 0 { state = aes_inv_mix_columns(state) }
+    }
+    state = aes_inv_shift_rows(state)
+    state = aes_sub_bytes(state, inv_sbox)
+    state = aes_add_round_key(state, rk, 0)
+    state
+}
+
+pub fn aes_cbc_encrypt(key: Vec<u8>, iv: Vec<u8>, plain: Vec<u8>) -> Vec<u8> {
+    let sbox = aes_sbox()
+    let rk = aes_expand_key(key, sbox.clone())
+    let padded: Vec<u8> = []
+    for b in plain { padded.push(b) }
+    let pad: u64 = 16 - (padded.len() % 16)
+    for _ in 0..pad { padded.push(pad.to_u8()) }
+    let out: Vec<u8> = []
+    let prev: Vec<u8> = []
+    for b in iv { prev.push(b) }
+    let blocks: u64 = padded.len() / 16
+    for blk in 0..blocks {
+        let state: Vec<u8> = []
+        for i in 0..16 { state.push(padded[blk * 16 + i] ^ prev[i]) }
+        let enc = aes_encrypt_block(state, rk.clone(), sbox.clone());
+        for b in enc.clone() { out.push(b) }
+        prev = enc
+    }
+    out
+}
+
+pub fn aes_cbc_decrypt(key: Vec<u8>, iv: Vec<u8>, cipher: Vec<u8>) -> Option<Vec<u8>> {
+    if cipher.len() == 0 || (cipher.len() % 16) != 0 { return .None }
+    let inv = aes_inv_sbox()
+    let rk = aes_expand_key(key, aes_sbox())
+    let out: Vec<u8> = []
+    let prev: Vec<u8> = []
+    for b in iv { prev.push(b) }
+    let blocks: u64 = cipher.len() / 16
+    for blk in 0..blocks {
+        let block: Vec<u8> = []
+        for i in 0..16 { block.push(cipher[blk * 16 + i]) }
+        let dec = aes_decrypt_block(block.clone(), rk.clone(), inv.clone())
+        for i in 0..16 { out.push(dec[i] ^ prev[i]) }
+        prev = block
+    }
+    // PKCS#7 unpad
+    let n: u64 = out.len()
+    let pad: u64 = out[n - 1].to_u64()
+    if pad == 0 || pad > 16 || pad > n { return .None }
+    for i in 0..pad {
+        if out[n - 1 - i].to_u64() != pad { return .None }
+    }
+    let stripped: Vec<u8> = []
+    for i in 0..(n - pad) { stripped.push(out[i]) }
+    .Some(stripped)
+}
+
+priv fn strip_eq(s: str) -> str {
+    let mut_end: u64 = s.len()
+    while mut_end > 0 && s.byte(mut_end - 1) == '=' { mut_end -= 1 }
+    s[0..mut_end].clone()
+}
+
+priv fn be64(n: i64) -> Vec<u8> {
+    let v: u64 = n.to_u64()
+    let out: Vec<u8> = []
+    for i in 0..8u64 {
+        out.push(((v >> ((7 - i) * 8)) & 255).to_u8())
+    }
+    out
+}
+
+pub fn fernet_key_bytes(key_b64: str) -> Option<Vec<u8>> {
+    let clean = strip_eq(key_b64)
+    let key = try { std.enc.base64_decode_vec(clean, .UrlNoPad)? } catch { _ => return .None }
+    if key.len() != 32 { return .None }
+    .Some(key)
+}
+
+/// Fernet encryption with a chosen timestamp and 16-byte IV (hex), matching cryptography.fernet.
+pub fn fernet_encrypt_at(key_b64: str, timestamp: i64, iv_hex: str, plaintext: str) -> Option<str> {
+    let key = fernet_key_bytes(key_b64)?
+    let iv = try { std.enc.hex_decode_vec(iv_hex)? } catch { _ => return .None }
+    if iv.len() != 16 { return .None }
+    let signing: Vec<u8> = []
+    let encryption: Vec<u8> = []
+    for i in 0..16 { signing.push(key[i]); encryption.push(key[16 + i]) }
+    let cipher = aes_cbc_encrypt(encryption, iv.clone(), std.bytes.of_str(plaintext))
+    let data = std.bytes.Bytes.new()
+    data.push_byte(0x80)
+    data.push_bytes(be64(timestamp))
+    data.push_bytes(iv)
+    data.push_bytes(cipher)
+    let d = data.into_vec()
+    let mac = std.crypto.hmac_sha256(signing, d.clone())
+    let full = std.bytes.Bytes.new()
+    full.push_bytes(d)
+    full.push_bytes(mac)
+    .Some(base64url(full.into_vec()))
+}
+
+pub fn fernet_decrypt(key_b64: str, token: str) -> Option<str> {
+    let key = fernet_key_bytes(key_b64)?
+    let raw = try { std.enc.base64_decode_vec(strip_eq(token), .UrlNoPad)? } catch { _ => return .None }
+    if raw.len() < 1 + 8 + 16 + 16 + 32 { return .None }
+    let signing: Vec<u8> = []
+    let encryption: Vec<u8> = []
+    for i in 0..16 { signing.push(key[i]); encryption.push(key[16 + i]) }
+    let body_len: u64 = raw.len() - 32
+    let body: Vec<u8> = []
+    for i in 0..body_len { body.push(raw[i]) }
+    let mac: Vec<u8> = []
+    for i in body_len..raw.len() { mac.push(raw[i]) }
+    if !std.crypto.hmac_sha256_verify(signing, body.clone(), mac) { return .None }
+    if body[0] != 0x80 { return .None }
+    let iv: Vec<u8> = []
+    for i in 9..25 { iv.push(body[i]) }
+    let cipher: Vec<u8> = []
+    for i in 25..body.len() { cipher.push(body[i]) }
+    let plain = aes_cbc_decrypt(encryption, iv, cipher)?
+    let text = try { std.text.from_utf8(plain)? } catch { _ => return .None }
+    .Some(text)
+}

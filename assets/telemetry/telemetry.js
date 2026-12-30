@@ -1,5 +1,5 @@
 // Browser errors and page/request traces to GlitchTip (errors.crowder.cloud,
-// project vtodo-web). worker/app/t19_web_frame.blood loads this only when
+// project vtodo-web). worker/app/web/frame.blood loads this only when
 // SENTRY_BROWSER_DSN is set, with the settings on this script's data
 // attributes. The page-load trace continues the server's (the sentry-trace
 // and baggage meta tags), and htmx's requests to this site carry the trace

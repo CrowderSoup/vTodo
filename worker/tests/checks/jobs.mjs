@@ -119,7 +119,7 @@ const ctx = await start({
 
 let migN = 99200;
 const sqlStatements = async (statements) => {
-  const r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: migN++, name: "t23_seed", statements }]) }, { "x-vtodo-now": String(NOW) });
+  const r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: migN++, name: "jobs_seed", statements }]) }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && r.json?.ok === true, "seed migration", r.text);
 };
 const dump = async (table, after = "") => {
@@ -411,12 +411,12 @@ try {
   ok(sr.status === 200 && sr.json.jobs[0].detail.processed === 1 && sr.json.jobs[0].detail.remaining === 0, "recovered outbox row finishes", sr.text);
   // injected outbox job failure leaves rows untouched and does not send heartbeat
   await sqlStatements(["INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES ('file','f90',0,'','2026-01-01T00:00:00Z')"]);
-  let stBefore = await (async () => { const x = await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) }); return x.json; })();
+  let stBefore = await (async () => { const x = await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) }); return x.json; })();
   const outboxPrevSuccess = stBefore.jobs.find((j) => j.job === "outbox").last_success_at;
   const hbBeforeFail = state.heartbeats.length;
   sr = await sched({ action: "outbox", nowMs: NOW * 1000 + 10000, fail_jobs: "outbox" });
   ok(sr.status === 500 && sr.json.failed[0] === "outbox" && sr.json.heartbeat === false, "injected outbox job failure returns 500", sr.text);
-  let stAfter = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  let stAfter = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   let outboxJob = stAfter.jobs.find((j) => j.job === "outbox");
   ok(outboxJob.consecutive_failures === 1 && outboxJob.last_success_at === outboxPrevSuccess && outboxJob.next_run_ms === NOW * 1000 + 10000 + 60000, "outbox job failure backs off and keeps last success", outboxJob);
   ok(state.heartbeats.length === hbBeforeFail, "failed job sends no heartbeat");
@@ -424,7 +424,7 @@ try {
   ok(pending.some((x) => x[2] === "f90" && x[3] === 0), "injected job failure does not consume outbox rows");
   sr = await sched({ action: "outbox", nowMs: outboxJob.next_run_ms });
   ok(sr.status === 200 && sr.json.heartbeat === true && state.heartbeats.length === hbBeforeFail + 1, "outbox recovery succeeds, sends one heartbeat", sr.text);
-  stAfter = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  stAfter = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   outboxJob = stAfter.jobs.find((j) => j.job === "outbox");
   ok(outboxJob.consecutive_failures === 0 && outboxJob.last_success_at > outboxPrevSuccess && Date.parse(outboxJob.last_attempt_at) + 600000 === outboxJob.next_run_ms, "outbox job resets failures after success", outboxJob);
 
@@ -438,23 +438,23 @@ try {
   ok(pr.status === 200 && pr.json.jobs[0].detail.deleted_device_grants >= 1 && pr.json.jobs[0].detail.deleted_receipts >= 1, "purge deletes expired device grant/receipts", pr.text);
   const grants = await dump("oauth2_provider_devicegrant");
   ok(!grants.some((g) => g[0] === 501) && grants.some((g) => g[0] === 502), "purge keeps live device grant");
-  const stP = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  const stP = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   let purgeJob = stP.jobs.find((j) => j.job === "purge");
   const purgeSuccess = purgeJob.last_success_at;
   const hbP = state.heartbeats.length;
   pr = await sched({ action: "purge", nowMs: NOW * 1000 + 2000, fail_jobs: "purge" });
   ok(pr.status === 500 && pr.json.failed[0] === "purge", "injected purge failure");
-  let pst = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  let pst = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   purgeJob = pst.jobs.find((j) => j.job === "purge");
   ok(purgeJob.consecutive_failures === 1 && purgeJob.last_success_at === purgeSuccess && purgeJob.next_run_ms === NOW * 1000 + 2000 + 60000, "purge failure backoff 60s, last success unchanged", purgeJob);
   ok(state.heartbeats.length === hbP, "failed purge sends no heartbeat");
   const fail1 = purgeJob.next_run_ms;
   pr = await sched({ action: "purge", nowMs: fail1, fail_jobs: "purge" });
-  pst = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  pst = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   purgeJob = pst.jobs.find((j) => j.job === "purge");
   ok(purgeJob.consecutive_failures === 2 && purgeJob.next_run_ms === fail1 + 120000, "purge growing retry pause", purgeJob);
   pr = await sched({ action: "purge", nowMs: purgeJob.next_run_ms });
-  pst = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  pst = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   purgeJob = pst.jobs.find((j) => j.job === "purge");
   ok(pr.status === 200 && purgeJob.consecutive_failures === 0 && purgeJob.last_success_at > purgeSuccess && Date.parse(purgeJob.last_attempt_at) + 3600000 === purgeJob.next_run_ms, "purge recovers after success", purgeJob);
   ok(state.heartbeats.length === hbP + 1, "successful purge heartbeat only after success");
@@ -465,7 +465,7 @@ try {
   const ovMs = NOW * 1000 + 700000;
   const firstRun = sched({ action: "google", nowMs: ovMs });
   await sleep(80);
-  const mid = (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
+  const mid = (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json;
   const midJob = mid.jobs.find((j) => j.job === "google");
   ok(midJob.next_run_ms === ovMs + 600000, "claim advances next_run_ms before finish", midJob);
   const second = await sched({ action: "google", nowMs: ovMs + 61000 });
@@ -565,7 +565,7 @@ try {
   await sse3b.cancel();
 
   // ---- live events for moves, reorder, dependencies, claims, attachments and imports ----
-  const liveSeq = async () => (await ctx.call("GET", "api/_test/t23_state/", undefined, { "x-vtodo-now": String(NOW) })).json.seq;
+  const liveSeq = async () => (await ctx.call("GET", "api/_test/jobs_state/", undefined, { "x-vtodo-now": String(NOW) })).json.seq;
   const streamEvents = (stream) => [...stream.buf.matchAll(/event: change\ndata: (\{.*\})\n(?:id: \d+\n)?\n/g)].map((m) => JSON.parse(m[1]));
   const waitEvents = async (stream, after, pred, count, timeout = 3000) => {
     const end = Date.now() + timeout;
@@ -653,7 +653,7 @@ try {
   const createBody = { title: "Receipt task" };
   const idemHeaders = (key) => ({ ...auth15, "idempotency-key": key });
   let n0 = await taskCount();
-  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "t10_task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
+  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && r.json?.ok === true, "arm drop after commit", r.text);
   r = await ctx.call("POST", "api/v1/tasks/", createBody, idemHeaders("api-key-1"));
   ok(r.status === 201 && r.json?.id > 0, "API create with key survives lost response after commit", r.text);
@@ -681,7 +681,7 @@ try {
   });
   const mcpCall = () => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_task", arguments: { title: "MCP receipt task" } } });
   n0 = await taskCount();
-  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "t10_task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
+  r = await ctx.call("POST", "api/_test/drop-after-commit", { action: "arm", op: "task_create", count: 1 }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && r.json?.ok === true, "arm MCP drop after commit", r.text);
   r = await ctx.call("POST", "mcp", JSON.parse(mcpCall()), mcpHeaders("mcp-key-1"));
   ok(r.status === 200 && r.text.includes("MCP receipt task"), "MCP create with key survives lost response after commit", r.text);
@@ -781,7 +781,7 @@ try {
     "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (700,'viewer','2026-01-01T00:00:00Z',7,15)",
   ]);
   const beforeImp = (await dump("tasks_task")).length;
-  r = await ctx.call("POST", "_test/domain", { op: "t13_import", args: JSON.stringify({ user_id: 7, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: "[]", warnings_json: "[]" }) }, { "x-vtodo-now": String(NOW) });
+  r = await ctx.call("POST", "_test/domain", { op: "import_calendar", args: JSON.stringify({ user_id: 7, workspace_id: 15, now: "2027-01-15T08:00:00Z", source: "api", dry_run: false, items_json: "[]", warnings_json: "[]" }) }, { "x-vtodo-now": String(NOW) });
   ok(r.status === 200 && r.json?.ok === false && r.json?.error === "forbidden", "import refuses viewer inside object op", r.text);
   ok((await dump("tasks_task")).length === beforeImp, "viewer import wrote nothing");
   // no legacy SSE path

@@ -19,33 +19,33 @@ const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const { EXEMPT, GATED, WAITING, WRITERS, RECEIPT, OWN_RECEIPT, NO_RECEIPT } = await import(new URL("../../gate_exempt.mjs", import.meta.url));
 const allowedExempt = (name) =>
   name === "init" ||
-  name.startsWith("t01_load_") ||
-  name === "t23_export_restore" ||
-  name === "t23_export_ask" ||
-  name === "t23_export_now_state" ||
-  name.startsWith("t01_move_") ||
-  ["t01_dump_table", "t01_dump_sequences", "t01_schema_counts", "t01_test_dump", "t01_test_fk_off"].includes(name);
-for (const name of EXEMPT) ok(allowedExempt(name) && !GATED.has(name), `exception ${name} is only load/move/dump/verify/health/bootstrap`);
-ok(EXEMPT.size === 18, `exception list size stays explicit (${EXEMPT.size})`);
+  name.startsWith("load_") ||
+  name === "export_restore" ||
+  name === "export_ask" ||
+  name === "export_now_state" ||
+  ["open_state", "app_state", "open_app", "close_app", "reopen_app"].includes(name) ||
+  ["dump_table", "dump_sequences", "schema_counts", "test_fk_off"].includes(name);
+for (const name of EXEMPT) ok(allowedExempt(name) && !GATED.has(name), `exception ${name} is for loading, opening and closing, or the export`);
+ok(EXEMPT.size === 17, `exception list size stays explicit (${EXEMPT.size})`);
 ok(GATED.size >= 150, `the other operations are found (${GATED.size})`);
 // Every operation that writes is atomic and has a receipt, or a written reason why not.
 ok(WRITERS.size > 110, `operations that write are found in the code (${WRITERS.size})`);
 for (const name of WRITERS) {
-  ok(!WAITING.has(name) || ["t23_export_run", "t23_jobs_arm"].includes(name), `${name} writes and is atomic`);
-  const how = [RECEIPT.has(name), OWN_RECEIPT.has(name), typeof NO_RECEIPT[name] === "string" && NO_RECEIPT[name].length > 5, name === "t23_export_run"].filter(Boolean).length;
+  ok(!WAITING.has(name) || ["export_run", "jobs_arm"].includes(name), `${name} writes and is atomic`);
+  const how = [RECEIPT.has(name), OWN_RECEIPT.has(name), typeof NO_RECEIPT[name] === "string" && NO_RECEIPT[name].length > 5, name === "export_run"].filter(Boolean).length;
   ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
 }
-for (const name of ["t19_action", "t20_act", "t20m_complete", "t20c_reschedule", "t21_agent_create", "t06_token", "t10_task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
+for (const name of ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "settings_agent_create", "oauth_token", "task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
 // One place asks whether vTodo is closed, before every operation that isn't an exception.
-const opsSrc = fs.readFileSync(path.join(root, "app/t01_ops.blood"), "utf8");
-ok((opsSrc.match(/t01_closed_reason\(/g) ?? []).length === 1, "one closed check for all operations");
+const opsSrc = fs.readFileSync(path.join(root, "app/object/operations.blood"), "utf8");
+ok((opsSrc.match(/closed_reason\(/g) ?? []).length === 1, "one closed check for all operations");
 
 // ---- (a) held-request races on the real HTTP paths ----
 const NOW = 1800000000;
 const NOW_ISO = new Date(NOW * 1000).toISOString().replace(".000Z", "Z");
-const node = path.join(root, "app/t01_schema_gen.blood");
+const node = path.join(root, "app/object/schema_gen.blood");
 const tablesSrc = fs.readFileSync(node, "utf8");
-const tm = /pub fn t01_table_names\(\) -> Vec<str> \{\s*\[([^\]]+)\]/.exec(tablesSrc);
+const tm = /pub fn schema_tables\(\) -> Vec<str> \{\s*\[([^\]]+)\]/.exec(tablesSrc);
 const tables = [...(tm?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 ok(tables.length === 45, `all 45 table names listed (${tables.length})`);
 
@@ -198,11 +198,11 @@ try {
   const taskId = r.json.id;
 
   // API write race
-  await race("API task create", "t10_task_create", () =>
+  await race("API task create", "task_create", () =>
     raw("api/v1/tasks/", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ title: "Raced API task" }) }));
 
   // MCP tool call race
-  await race("MCP create_task", "t10_task_create", () =>
+  await race("MCP create_task", "task_create", () =>
     raw("mcp", {
       method: "POST",
       headers: {
@@ -218,24 +218,24 @@ try {
     cookie: `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`,
     origin: "https://todo.crowder.cloud", "x-csrftoken": csrf, "x-vtodo-now": String(NOW),
   };
-  await race("web form disconnect", "t23_gcal_disconnect_cleanup", () =>
+  await race("web form disconnect", "gcal_disconnect_cleanup", () =>
     raw("integrations/google-calendar/disconnect/", { method: "POST", headers: webHeaders }));
 
   // Every kind of web action and page that keeps something.
   const form = (fields) => ({ method: "POST", headers: { ...webHeaders, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() });
   const WEB = [
-    ["board: new task", "t19_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
-    ["project: new", "t20_act", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
-    ["workspace: new", "t20_act", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
-    ["My work: done", "t20m_complete", `my-work/tasks/${taskId}/complete/`, {}, "tasks_taskactivity"],
-    ["Calendar: drag", "t20c_reschedule", `calendar/tasks/${taskId}/reschedule/`, { due_date: "2027-01-20" }, "tasks_taskactivity"],
-    ["settings: agent", "t21_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
-    ["settings: field", "t21_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
+    ["board: new task", "web_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
+    ["project: new", "page_action", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
+    ["workspace: new", "page_action", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
+    ["My work: done", "my_work_complete", `my-work/tasks/${taskId}/complete/`, {}, "tasks_taskactivity"],
+    ["Calendar: drag", "calendar_reschedule", `calendar/tasks/${taskId}/reschedule/`, { due_date: "2027-01-20" }, "tasks_taskactivity"],
+    ["settings: agent", "settings_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
+    ["settings: field", "settings_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
   ];
   for (const [name, op, p, fields] of WEB) await race(name, op, () => raw(p, form(fields)));
   const keep = (extra) => seed([`UPDATE django_session SET session_data = '${JSON.stringify({ user_id: 1, ...extra })}' WHERE session_key = '${sha("sess1")}'`], seedVersion++);
   let seedVersion = 99200;
-  for (const [p, op] of [["board/", "t19_web_page"], ["list/", "t19_web_page"], ["my-work/", "t20m_page"], ["calendar/", "t20c_page"], ["settings/", "t21_page"]]) {
+  for (const [p, op] of [["board/", "web_page"], ["list/", "web_page"], ["my-work/", "my_work_page"], ["calendar/", "calendar_page"], ["settings/", "settings_page"]]) {
     await keep({ _messages: [{ message: "Kept", level: 25, tags: "success" }] });
     await race(`page ${p} with a message`, op, () => raw(p, { headers: webHeaders }));
   }
@@ -249,7 +249,7 @@ try {
   const DCR = { method: "POST", headers: { "content-type": "application/json", "x-vtodo-now": String(NOW) }, body: JSON.stringify({ client_name: "Lost", redirect_uris: ["https://client.example/lost"], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"] }) };
   for (const [name, op, send, table, plus] of [
     ...WEB.map(([n, op, p, fields, table]) => [n, op, () => raw(p, form(fields)), table, null]),
-    ["app registration", "t06_dcr_register", () => raw("o/register/", DCR), "oauth2_provider_application", 1],
+    ["app registration", "dcr_register", () => raw("o/register/", DCR), "oauth2_provider_application", 1],
   ]) {
     const plain = await snapshot();
     const n0 = plain[table].length;
@@ -269,11 +269,11 @@ try {
     await keep({ active_workspace_id: 14 });
     const beforeComments = (await snapshot()).tasks_taskcomment.length;
     const beforeAct = (await snapshot()).tasks_taskactivity.filter((r) => r.includes("commented")).length;
-    await lose("t19_action");
+    await lose("web_action");
     const sent = await raw(`board/tasks/${taskId}/comments/`, form({ body: "x", file_ids: "00000000-0000-4000-8000-000000000001" }));
     ok(sent.status < 400, `comment with a file answers after a lost answer (${sent.status})`, sent.text.slice(0, 200));
     const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
-    ok(armed.json?.count === 0, "comment with a file: t19_action answer was lost", armed.text);
+    ok(armed.json?.count === 0, "comment with a file: web_action answer was lost", armed.text);
     const snap = await snapshot();
     const newComments = snap.tasks_taskcomment.length - beforeComments;
     const newAct = snap.tasks_taskactivity.filter((r) => r.includes("commented")).length - beforeAct;
@@ -290,7 +290,7 @@ try {
       "INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (78,'owner','2026-01-01T00:00:00Z',1,77)",
     ], seedVersion++);
     await keep({ active_workspace_id: 77 });
-    const op = "t20_act";
+    const op = "page_action";
     const before = (await snapshot()).workspaces_membership.length;
     await lose(op);
     const r = await raw("workspaces/members/78/remove/", form({}));
@@ -314,11 +314,11 @@ try {
       headers: { ...webHeaders, cookie: `__Host-sessionid=${who}; __Host-csrftoken=${csrf}`, "content-type": "application/x-www-form-urlencoded",
         "idempotency-key": chosen, "x-test-request-id": chosen, "x-vtodo-request-id": chosen, "x-vtodo-client-key": chosen, "x-request-id": chosen } });
     for (const [name, p, fields, table] of [
-      ["t20_act", "workspaces/new/", { name: "Chosen" }, "workspaces_workspace"],
-      ["t19_action", "board/tasks/panel/create/", { title: "Chosen", status: "todo" }, "tasks_task"],
-      ["t21_agent_create", "settings/agents/create/", { name: "Chosen" }, "users_user"],
+      ["page_action", "workspaces/new/", { name: "Chosen" }, "workspaces_workspace"],
+      ["web_action", "board/tasks/panel/create/", { title: "Chosen", status: "todo" }, "tasks_task"],
+      ["settings_agent_create", "settings/agents/create/", { name: "Chosen" }, "users_user"],
     ]) for (const who of ["sess1", "sess77", "sess1"]) {
-      if (name === "t19_action" && who === "sess77") continue; // Bo has no board in this seed
+      if (name === "web_action" && who === "sess77") continue; // Bo has no board in this seed
       const n0 = (await snapshot())[table].length;
       const r = await raw(p, sent(who, fields));
       const n1 = (await snapshot())[table].length;
@@ -363,8 +363,8 @@ try {
     ok(left.length === 1, `only the newest web receipt is left (${left.length})`);
   }
 
-  // Job finish race (scheduled purge job held at t23_job_finish)
-  await race("job finish", "t23_job_finish", () =>
+  // Job finish race (scheduled purge job held at job_finish)
+  await race("job finish", "job_finish", () =>
     raw("api/_test/scheduled", { method: "POST", headers: { ...JSONL, "x-vtodo-now": String(NOW) }, body: JSON.stringify({ action: "purge", nowMs: NOW * 1000 }) }));
 
   // Attachment finish race: start an upload first, then hold only the finish write.
@@ -374,7 +374,7 @@ try {
   });
   ok(startRes.status === 201 && startRes.json?.file_id, "attachment upload started", `${startRes.status} ${startRes.text}`);
   const fileId = startRes.json.file_id;
-  await race("attachment finish", "t14_attachment_finish", () =>
+  await race("attachment finish", "attachment_finish", () =>
     raw(`api/v1/tasks/${taskId}/attachments/finish/`, {
       method: "POST", headers: { ...auth, "content-type": "application/json" },
       body: JSON.stringify({ file_id: fileId }),
