@@ -58,6 +58,7 @@ try {
 
 	// A task too long for the object's SQLite is left out, and the rest of the file still comes in.
 	r = await send(wrap(todo("huge", "Huge", "n".repeat(1_500_000)) + todo("beside", "Beside it")));
+	ok(r.ms < 5000, "a very long note is read in one go, not once for each letter", `${r.ms} ms`);
 	ok(r.json?.summary === "1 new, 0 updated, 1 skipped" && r.json.warnings.some((w) => w.includes("too long")), "a task over 1 MB is skipped with a warning", r.text);
 
 	// Where no status means done, completed tasks come in as open ones.

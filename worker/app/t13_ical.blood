@@ -254,7 +254,7 @@ pub fn t13_unfold(text: str) -> Vec<str> {
         let first: u8 = if raw.len() > 0 { raw.byte(0) } else { 0 }
         if (first == 32 || first == 9) && lines.len() > 0 {
             let last_i = lines.len() - 1
-            lines[last_i] = "${lines[last_i]}${raw[1..raw.len()].clone()}"
+            lines[last_i].push(raw[1..raw.len()])
         } else if raw.trim().len() > 0 {
             lines.push(raw.clone())
         }
@@ -262,32 +262,19 @@ pub fn t13_unfold(text: str) -> Vec<str> {
     lines
 }
 
-fn t13_scalar_len(s: str, i: u64) -> u64 {
-    if i >= s.len() { return 0 }
-    let b = s.byte(i)
-    if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
-}
-
 fn t13_split_unquoted(text: str, sep: u8) -> Vec<str> {
     let parts: Vec<str> = []
-    let cur = ""
     let quoted = false
-    let i: u64 = 0
-    while i < text.len() {
+    let start: u64 = 0
+    for i in 0..text.len() {
         let c = text.byte(i)
         if c == 34 { quoted = !quoted }
         if c == sep && !quoted {
-            parts.push(cur.clone())
-            cur = ""
-            i += 1
-        } else {
-            let ln = t13_scalar_len(text.clone(), i)
-            if ln == 0 { break }
-            cur.push(text[i..i + ln].clone())
-            i += ln
+            parts.push(text[start..i].clone())
+            start = i + 1
         }
     }
-    parts.push(cur)
+    parts.push(text[start..text.len()].clone())
     parts
 }
 
@@ -363,56 +350,41 @@ pub fn t13_vtodos(text: str) -> Option<Vec<Vec<T13Prop>>> {
     .Some(todos)
 }
 
+/// Copies what is between backslashes in one piece: a note can be nearly as long as the file.
 pub fn t13_unescape_text(value: str) -> str {
     let out = ""
+    let start: u64 = 0
     let i: u64 = 0
     while i < value.len() {
-        let c = value.byte(i)
-        if c == 92 && i + 1 < value.len() {
-            let n = value.byte(i + 1)
-            if n == 110 || n == 78 {
-                out.push("\n")
-                i += 2
-            } else {
-                let ln = t13_scalar_len(value.clone(), i + 1)
-                if ln == 0 { break }
-                out.push(value[i + 1..i + 1 + ln].clone())
-                i += 1 + ln
-            }
+        if value.byte(i) != 92 || i + 1 >= value.len() { i += 1; continue }
+        out.push(value[start..i])
+        let n = value.byte(i + 1)
+        if n == 110 || n == 78 {
+            out.push("\n")
+            start = i + 2
         } else {
-            let ln = t13_scalar_len(value.clone(), i)
-            if ln == 0 { break }
-            out.push(value[i..i + ln].clone())
-            i += ln
+            start = i + 1
         }
+        i += 2
     }
+    out.push(value[start..value.len()])
     out
 }
 
 pub fn t13_split_text_list(value: str) -> Vec<str> {
     let items: Vec<str> = []
-    let cur = ""
+    let start: u64 = 0
     let i: u64 = 0
     while i < value.len() {
         let c = value.byte(i)
-        if c == 92 && i + 1 < value.len() {
-            let ln = t13_scalar_len(value.clone(), i + 1)
-            if ln == 0 { break }
-            cur.push("\\")
-            cur.push(value[i + 1..i + 1 + ln].clone())
-            i += 1 + ln
-        } else if c == 44 {
-            items.push(t13_unescape_text(cur.clone()).trim())
-            cur = ""
-            i += 1
-        } else {
-            let ln = t13_scalar_len(value.clone(), i)
-            if ln == 0 { break }
-            cur.push(value[i..i + ln].clone())
-            i += ln
+        if c == 92 { i += 2; continue }
+        if c == 44 {
+            items.push(t13_unescape_text(value[start..i].clone()).trim())
+            start = i + 1
         }
+        i += 1
     }
-    items.push(t13_unescape_text(cur.clone()).trim())
+    items.push(t13_unescape_text(value[start..value.len()].clone()).trim())
     items
 }
 
@@ -760,4 +732,12 @@ pub fn t13_parse_ics(text: str, importer_tz: str) -> str needs { cf.Intl } fails
     let wparts: Vec<str> = []
     for w in warnings { wparts.push(t00_jstr(w)) }
     t00_jobj([("ok", "true"), ("items", t00_jarr(items)), ("warnings", t00_jarr(wparts))])
+}
+
+test "calendar texts: escapes, lists and quotes, next to letters of more than one byte" {
+    assert t13_unescape_text("é\\, b\\;\\é\\\\n\\nend\\N日\\") == "é, b;é\\n\nend\n日\\"
+    assert t13_unescape_text("") == ""
+    assert t13_split_text_list("a\\,é, b ,,日\\") == ["a,é", "b", "", "日\\"]
+    assert t13_split_unquoted("DTSTART;X=\"a;é\";Y=日", 59) == ["DTSTART", "X=\"a;é\"", "Y=日"]
+    assert t13_unfold("a:1\r\n 2\r\n\t日\r\n\r\nb:3") == ["a:12日", "b:3"]
 }
