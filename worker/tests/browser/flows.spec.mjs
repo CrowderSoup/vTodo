@@ -104,7 +104,7 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await go(page, "/board/");
 	const before = await ids(page.locator(".task-card"));
 	await page.keyboard.press("f");
-	await page.waitForSelector("[data-filter-menu].open");
+	await page.waitForSelector("#filter-menu:popover-open");
 	await page.keyboard.type("week");
 	await page.keyboard.press("Enter");
 	await settle(page);
@@ -115,7 +115,7 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await page.waitForURL(/\/list\//);
 	await settle(page);
 	await page.keyboard.press("/");
-	await page.waitForSelector("[data-filter-menu].open");
+	await page.waitForSelector("#filter-menu:popover-open");
 	await page.keyboard.press("ArrowDown");
 	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
 });
@@ -270,6 +270,58 @@ test("the sidebar changes the page without loading it anew", async ({ as }) => {
 	expect(await page.evaluate(() => window.stillHere)).toBe(true);
 	await openTask(page, 400);
 	await expect(page.locator(PANEL)).toContainText("Own overdue no time");
+});
+
+test("a menu closes with Escape and with a click beside it, and one opens at a time", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	const open = page.locator(":popover-open");
+	for (const close of [() => page.keyboard.press("Escape"), () => page.mouse.click(700, 700)]) {
+		await page.getByRole("button", { name: "Account menu" }).click();
+		await expect(open).toHaveAttribute("id", "account-menu");
+		await page.getByRole("button", { name: "Display" }).click();
+		await expect(open).toHaveAttribute("id", "display-menu");
+		await close();
+		await expect(open).toHaveCount(0);
+	}
+});
+
+test("a task opens from the rest of a full day", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/calendar/?year=2026&month=11");
+	const more = page.locator(".calendar-day-more").first();
+	const cell = await page.locator(".calendar-day-cell").filter({ has: more }).first().boundingBox();
+	await more.click();
+	const list = page.locator(":popover-open");
+	const at = await list.boundingBox();
+	expect(at.x).toBeGreaterThanOrEqual(cell.x);
+	expect(at.x + at.width).toBeLessThanOrEqual(cell.x + cell.width);
+	expect(Math.abs(at.y - (cell.y + cell.height))).toBeLessThan(10);
+	await list.locator(".task-title-btn").first().click();
+	await page.waitForSelector(`${PANEL} .task-panel-header`);
+	await expect(list).toHaveCount(0);
+});
+
+test("the theme that someone picks stays, and Auto follows the device", async ({ as }) => {
+	const page = await as("owner");
+	const html = page.locator("html"), choice = (name) => page.locator("#account-menu").getByRole("button", { name });
+	// Picked in an earlier version of the app.
+	await page.addInitScript(() => { if (!localStorage.length) localStorage.setItem("vtodo-theme", "dark"); });
+	await go(page, "/list/");
+	await expect(html).toHaveAttribute("data-theme", "dark");
+	await page.getByRole("button", { name: "Account menu" }).click();
+	await expect(choice("Dark")).toHaveAttribute("aria-pressed", "true");
+	await choice("Light").click();
+	await page.locator(".sidebar").getByRole("link", { name: "My work" }).click({ force: true });
+	await settle(page);
+	await expect(html).toHaveAttribute("data-theme", "light");
+	await page.reload();
+	await expect(html).toHaveAttribute("data-theme", "light");
+	await page.getByRole("button", { name: "Account menu" }).click();
+	await expect(choice("Light")).toHaveAttribute("aria-pressed", "true");
+	await choice("Auto").click();
+	await page.emulateMedia({ colorScheme: "dark" });
+	await expect(html).toHaveAttribute("data-theme", "dark");
 });
 
 test("the API's documentation is drawn, and tries out a request", async ({ as }) => {

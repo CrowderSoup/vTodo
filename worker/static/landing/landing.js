@@ -26,9 +26,7 @@
     var order = ["system", "light", "dark"];
     var names = { system: "Auto", light: "Light", dark: "Dark" };
     var icons = { system: "#i-monitor", light: "#i-sun", dark: "#i-moon" };
-    var choice = "system";
-    try { choice = localStorage.getItem("vtodo-theme") || choice; } catch (e) {}
-    if (!names[choice]) { choice = "system"; }
+    var choice = document.documentElement.getAttribute("data-theme-choice");
     var show = function () {
       button.querySelector("use").setAttribute("href", icons[choice]);
       button.setAttribute("aria-label", "Theme: " + names[choice]);
@@ -36,8 +34,8 @@
     };
     button.addEventListener("click", function () {
       choice = order[(order.indexOf(choice) + 1) % order.length];
-      try { localStorage.setItem("vtodo-theme", choice); } catch (e) {}
-      window.vtodoApplyTheme();
+      try { localStorage.setItem("bw:data-theme-choice", choice); } catch (e) {}
+      document.documentElement.setAttribute("data-theme-choice", choice);
       show();
     });
     show();

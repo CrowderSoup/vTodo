@@ -9,8 +9,8 @@ const lazy = async (page, group) => {
 	await settle(page);
 	await all.scrollIntoViewIfNeeded();
 };
-const filter = async (page) => { await go(page, "/board/"); await page.locator("[data-filter-trigger]").click(); await page.waitForSelector("[data-filter-menu].open"); };
-const display = async (page) => { await go(page, "/list/"); await page.locator('button[aria-label="Display"]').click(); await page.waitForSelector(".display-popover.open"); };
+const filter = async (page) => { await go(page, "/board/"); await page.locator("#board-filter [popovertarget=filter-menu]").click(); await page.waitForSelector("#filter-menu:popover-open"); };
+const display = async (page) => { await go(page, "/list/"); await page.locator('button[aria-label="Display"]').click(); await page.waitForSelector("#display-menu:popover-open"); };
 
 const AUTHORIZE = `/o/authorize/?${new URLSearchParams({ response_type: "code", client_id: "member-app-client", redirect_uri: "https://member.example.test/cb", code_challenge: "a".repeat(43), code_challenge_method: "S256", scope: "tasks", state: "x" })}`;
 /** The page a phone sends someone to, with the code it was given. */
@@ -36,6 +36,7 @@ const PICTURES = {
 	"my-work": { dark: true, to: (p) => go(p, "/my-work/") },
 	"my-work-later": { to: async (p) => { await go(p, "/my-work/"); await lazy(p, "later"); } },
 	"my-work-task": { to: async (p) => { await go(p, "/my-work/"); await openTask(p, 400); } },
+	"account-menu": { dark: true, to: async (p) => { await go(p, "/my-work/"); if (await p.locator("[data-sidebar-toggle]").isVisible()) await p.locator("[data-sidebar-toggle]").click(); await p.getByRole("button", { name: "Account menu" }).click(); } },
 	calendar: { dark: true, to: (p) => go(p, NOVEMBER) },
 	"calendar-everyone": { to: (p) => go(p, `${NOVEMBER}&everyone=1`) },
 	"calendar-undated": { to: async (p) => { await go(p, NOVEMBER); await lazy(p, "undated"); } },

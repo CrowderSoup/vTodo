@@ -610,44 +610,14 @@
     }
   }
 
-  // The theme switch in the user menu: Auto (follow the device), Light, Dark.
-  function themeChoice() {
-    try {
-      return localStorage.getItem("vtodo-theme") || "system";
-    } catch (e) {
-      return "system";
-    }
-  }
-
-  function syncThemeSwitch() {
-    var choice = themeChoice();
-    document.querySelectorAll("[data-theme-choice]").forEach(function (button) {
-      button.setAttribute("aria-pressed", button.dataset.themeChoice === choice ? "true" : "false");
-    });
-  }
-
-  function closeOpenDisclosures(exception) {
-    document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .user-menu-popover.open").forEach(function (menu) {
-      if (menu !== exception && !(exception && menu.contains(exception))) {
-        menu.classList.remove("open");
-        var host = menu.closest(".frame-account-menu");
-        if (host) {
-          host.classList.remove("frame-popover-open");
-        }
-        var opener = menu.previousElementSibling;
-        if (opener && opener.hasAttribute("data-disclosure-toggle")) {
-          opener.setAttribute("aria-expanded", "false");
-        }
-      }
-    });
-  }
-
   function openTaskPanel() {
     var panel = document.getElementById("task-panel");
     var overlay = document.getElementById("task-panel-overlay");
     if (!panel || !overlay) {
       return;
     }
+    // A task opened from the calendar's "+2 more": that list lies above the panel.
+    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
     panel.classList.add("open");
     overlay.classList.add("open");
     document.body.classList.add("panel-open");
@@ -663,20 +633,6 @@
     overlay.classList.remove("open");
     document.body.classList.remove("panel-open");
     destroyEditors();
-  }
-
-  function vtodoSetTheme(choice) {
-    try {
-      if (choice === "light" || choice === "dark") {
-        localStorage.setItem("vtodo-theme", choice);
-      } else {
-        localStorage.removeItem("vtodo-theme");
-      }
-    } catch (e) {}
-    if (window.vtodoApplyTheme) {
-      window.vtodoApplyTheme();
-    }
-    syncThemeSwitch();
   }
 
   // ?task=12 opens that task's panel: how a link from another page (a task
@@ -892,7 +848,6 @@
   // after each sidebar click (hx-boost swaps the whole body, so anything
   // bound to an element inside it is bound again).
   function initPage() {
-    syncThemeSwitch();
     openTaskFromUrl();
     initProjectGroups();
     initAssigneePickers(document);
@@ -1041,46 +996,10 @@
       setSidebarOpen(false);
     }
 
-    var copyBtn = event.target.closest("[data-copy]");
-    if (copyBtn && navigator.clipboard) {
-      var copyVal = copyBtn.getAttribute("data-copy") || "";
-      var copyLabel = copyBtn.querySelector("[data-copy-label]") || copyBtn;
-      var prevLabel = copyLabel.textContent;
-      navigator.clipboard.writeText(copyVal).then(function () {
-        copyLabel.textContent = "Copied";
-        window.setTimeout(function () {
-          copyLabel.textContent = prevLabel;
-        }, 1600);
-      }).catch(function () {});
-      return;
-    }
-
-    var disclosureToggle = event.target.closest("[data-disclosure-toggle]");
-    if (disclosureToggle) {
-      event.preventDefault();
-      var disclosure = disclosureToggle.nextElementSibling;
-      if (disclosure) {
-        var isOpen = disclosure.classList.contains("open");
-        closeOpenDisclosures(isOpen ? null : disclosure);
-        var nextOpen = !isOpen;
-        disclosure.classList.toggle("open", nextOpen);
-        disclosureToggle.setAttribute("aria-expanded", String(nextOpen));
-        var accountHost = disclosureToggle.closest(".frame-account-menu");
-        if (accountHost) {
-          accountHost.classList.toggle("frame-popover-open", nextOpen);
-        }
-        if (nextOpen && disclosure.matches("[data-filter-menu]")) {
-          resetFilterMenu(disclosure, true);
-        }
-      }
-      return;
-    }
-
     var modalOpenTrigger = event.target.closest("[data-open-modal]");
     if (modalOpenTrigger) {
       var modal = document.getElementById(modalOpenTrigger.getAttribute("data-open-modal"));
       if (modal && typeof modal.showModal === "function") {
-        closeOpenDisclosures(null);
         modal.showModal();
         var nameInput = modal.querySelector('input[type="text"]');
         if (nameInput) {
@@ -1105,13 +1024,6 @@
       event.target.close();
       return;
     }
-
-    if (
-      !event.target.closest(".filter-bar-trigger-container") &&
-      !event.target.closest(".user-menu")
-    ) {
-      closeOpenDisclosures(null);
-    }
   });
 
   document.addEventListener("keydown", function (event) {
@@ -1120,7 +1032,6 @@
         return;
       }
       closeTaskPanel();
-      closeOpenDisclosures(null);
       setSidebarOpen(false);
     }
   });
@@ -1247,7 +1158,7 @@
   // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
   document.addEventListener("click", function (event) {
-    var target = event.target.closest("[data-close-panel], [data-new-task], [data-theme-choice], [data-confirm]");
+    var target = event.target.closest("[data-close-panel], [data-new-task], [data-confirm]");
     if (!target) {
       return;
     }
@@ -1260,8 +1171,6 @@
       closeTaskPanel();
     } else if (target.hasAttribute("data-new-task")) {
       openNewTaskPanel(target.getAttribute("data-due-date"));
-    } else if (target.hasAttribute("data-theme-choice")) {
-      vtodoSetTheme(target.getAttribute("data-theme-choice"));
     }
   }, true);
 
@@ -1476,7 +1385,6 @@
       return;
     }
     root.classList.add("is-selecting");
-    closeOpenDisclosures(null);
     var box = row && row.querySelector(".task-row-select");
     if (box) {
       box.checked = true;
@@ -1702,9 +1610,9 @@
     if (!menu) {
       return;
     }
-    closeOpenDisclosures(menu);
-    menu.classList.add("open");
-    menu.previousElementSibling.setAttribute("aria-expanded", "true");
+    if (!menu.matches(":popover-open")) {
+      menu.showPopover();
+    }
     if (pane === "search") {
       var q = document.getElementById("board-filter-q");
       resetFilterMenu(menu, true);
@@ -1716,6 +1624,12 @@
     }
     resetFilterMenu(menu, true, pane);
   }
+
+  document.addEventListener("beforetoggle", function (event) {
+    if (event.target === filterMenu() && event.newState === "open") {
+      resetFilterMenu(event.target, false);
+    }
+  }, true);
 
   function searchTitles(text) {
     var form = document.getElementById("board-filter-form");
@@ -1856,11 +1770,11 @@
     if (event.detail.target.id !== "board-filter") {
       return;
     }
-    var open = event.detail.target.querySelector(".filter-bar-popover.open[data-popover]");
+    var open = event.detail.target.querySelector(":popover-open");
     if (!open) {
       return;
     }
-    var keep = { name: open.getAttribute("data-popover") };
+    var keep = { id: open.id };
     if (open.matches("[data-filter-menu]")) {
       var box = open.querySelector("[data-filter-menu-q]");
       keep.pane = open.getAttribute("data-pane") || "";
@@ -1880,14 +1794,11 @@
       return;
     }
     delete event.detail.keepPopover;
-    var again = document.querySelector('#board-filter [data-popover="' + keep.name + '"]');
+    var again = document.getElementById(keep.id);
     if (!again) {
       return;
     }
-    again.classList.add("open");
-    if (again.previousElementSibling) {
-      again.previousElementSibling.setAttribute("aria-expanded", "true");
-    }
+    again.showPopover();
     if (keep.pane === undefined) {
       return;
     }
@@ -1930,5 +1841,4 @@
   window.openNewTaskPanel = openNewTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
-  window.vtodoSetTheme = vtodoSetTheme;
 })();
