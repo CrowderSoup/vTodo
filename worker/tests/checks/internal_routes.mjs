@@ -21,7 +21,7 @@ for (const f of fs.readdirSync(path.join(root, "app"), { recursive: true }).filt
   // Test routes matched by hand inside a handler.
   for (const m of src.matchAll(/"(\/__test\/[^"]+)"/g)) testRoutes.set(m[1], "POST");
 }
-for (const p of ["/_test/csrf", "/_test/outbox", "/_test/domain", "/_load/test/new-id"]) if (!testRoutes.has(p)) testRoutes.set(p, p.endsWith("/new-id") || p === "/_test/csrf" ? "GET" : "POST");
+for (const p of ["/_test/own-form", "/_test/outbox", "/_test/domain", "/_load/test/new-id"]) if (!testRoutes.has(p)) testRoutes.set(p, p.endsWith("/new-id") || p === "/_test/own-form" ? "GET" : "POST");
 for (const p of ["/api/_test/scheduled"]) if (!testRoutes.has(p)) testRoutes.set(p, "POST");
 for (const p of ["/api/_test/jobs_state/"]) if (!testRoutes.has(p)) testRoutes.set(p, "GET");
 

@@ -94,11 +94,6 @@
     return true;
   }
 
-  function getCsrfToken() {
-    var match = document.cookie.match(/csrftoken=([^;]+)/);
-    return match ? match[1] : "";
-  }
-
   function restoreNode(parent, node, next) {
     if (!parent || !node) {
       return;
@@ -114,7 +109,6 @@
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-CSRFToken": getCsrfToken(),
       },
       body: JSON.stringify(payload),
     }).then(function (response) {
@@ -1295,11 +1289,6 @@
   });
 
   document.addEventListener("htmx:configRequest", function (event) {
-    var csrfToken = getCsrfToken();
-    if (csrfToken) {
-      event.detail.headers["X-CSRFToken"] = csrfToken;
-    }
-
     var panel = document.getElementById("task-panel-content");
     if (panel && event.detail.elt && panel.contains(event.detail.elt)) {
       Object.assign(event.detail.headers, panelWorkspaceHeaders());

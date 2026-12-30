@@ -137,7 +137,7 @@ test("two people save the same task: each save changes only what that person cha
 
 test("two people save the same task: every kind of input, and a save that was refused first", async ({ as }) => {
 	const one = await as("owner"), two = await as("member");
-	const form = (page) => page.locator(PANEL).locator("#task-panel-form").evaluate((f) => Object.fromEntries([...new FormData(f)].filter(([name]) => !["csrfmiddlewaretoken", "was"].includes(name))));
+	const form = (page) => page.locator(PANEL).locator("#task-panel-form").evaluate((f) => Object.fromEntries([...new FormData(f)].filter(([name]) => name !== "was")));
 	for (const page of [one, two]) { await go(page, "/board/"); await editTask(page, 111); }
 	// The member's first try is refused: a person without a reason.
 	await saveWithoutReason(two);
@@ -301,15 +301,4 @@ test("nobody sees what isn't theirs", async ({ as }) => {
 		}
 	}
 	expect(Object.fromEntries(Object.entries(seen).map(([word, who]) => [word, [...who].sort()]))).toEqual(Object.fromEntries(Object.entries(secrets).map(([word, who]) => [word, [...who].sort()])));
-});
-
-test("on a first visit, the forms of every page have the token that is in the cookie", async ({ as }) => {
-	const paths = ["/board/", "/list/", "/my-work/", "/calendar/", "/settings/", "/settings/board/", "/settings/api/", "/settings/calendar/", "/workspaces/new/", "/admin-panel/", "/o/device/"];
-	for (const [who, path] of [...paths.map((p) => ["owner", p]), ["", "/"]]) {
-		const page = await as(who);
-		await go(page, path);
-		const cookie = (await page.context().cookies()).find((c) => c.name === "csrftoken")?.value;
-		const tokens = new Set((await page.content()).match(/(?<=name="csrfmiddlewaretoken" value=")[^"]*/g));
-		expect([...tokens], path).toEqual([cookie]);
-	}
 });

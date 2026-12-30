@@ -187,8 +187,7 @@ try {
 	const q = { client_id: app.client_id, redirect_uri: "https://client.example/cb", response_type: "code", scope: "tasks", state: "st", code_challenge: challenge, code_challenge_method: "S256" };
 	ar = await req(mf, `${base}/o/authorize/?${form(q)}`, { headers: { cookie } });
 	eq(ar.status, 200, "authorize GET consent 200");
-	const csrf = (ar.cookies.find((c) => c.includes("csrftoken")) ?? "").split("=")[1] ?? "";
-	const postAllow = await req(mf, `${base}/o/authorize/`, { method: "POST", headers: { cookie: cookie + `; __Host-csrftoken=${csrf}`, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ ...q, csrfmiddlewaretoken: csrf, allow: "Authorize" }) });
+	const postAllow = await req(mf, `${base}/o/authorize/`, { method: "POST", headers: { cookie: cookie, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ ...q, allow: "Authorize" }) });
 	eq(postAllow.status, 302, "authorize POST redirects code");
 	const code = new URL(postAllow.headers.get("location")).searchParams.get("code");
 	ok(!!code, "authorization code issued");
@@ -202,15 +201,14 @@ try {
 	ok(refs.every((x) => x.status === 200), "parallel refresh both 200");
 	eq(refs[0].json.access_token, refs[1].json.access_token, "parallel refresh same access token");
 	eq(refs[0].json.refresh_token, tk.json.refresh_token, "auth-code refresh token stays same");
-	// device flow with session cookie and csrf
+	// device flow with a session cookie
 	let dev = await req(mf, `${base}/o/device-authorization/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ client_id: "vchat", scope: "tasks" }) });
 	eq(dev.status, 200, "device authorization 200");
 	ok(/^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/.test(dev.json.user_code), "user code format");
 	let page = await req(mf, `${base}/o/device/?user_code=${dev.json.user_code}`, { headers: { cookie } });
 	eq(page.status, 200, "device confirm page 200");
 	ok(page.text.includes("Verified app") && page.text.includes("vChat"), "device page shows app and verified badge");
-	const dcsrf = (page.cookies.find((c) => c.includes("csrftoken")) ?? "").split("=")[1] ?? "";
-	let appr = await req(mf, `${base}/o/device/`, { method: "POST", headers: { cookie: cookie + `; __Host-csrftoken=${dcsrf}`, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ csrfmiddlewaretoken: dcsrf, user_code: dev.json.user_code, action: "approve" }) });
+	let appr = await req(mf, `${base}/o/device/`, { method: "POST", headers: { cookie: cookie, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ user_code: dev.json.user_code, action: "approve" }) });
 	eq(appr.status, 200, "device approve 200");
 	const dt = await tokenReq({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", client_id: "vchat", device_code: dev.json.device_code });
 	eq(dt.status, 200, "device token issued");

@@ -43,10 +43,10 @@ fn confirm_decode(token: str, secret: str, now_epoch: i64) -> (bool, bool, str) 
 }
 
 /// The landing page. After the waitlist's form was refused, `email` is what was typed and `error` why.
-fn landing_html(csrf: str, email: str = "", error: str = "") -> str needs { cf.Vars } {
+fn landing_html(email: str = "", error: str = "") -> str needs { cf.Vars } {
     let journal = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
     while journal.ends_with("/") { journal = journal[0..journal.len() - 1].clone() }
-    landing_view(cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud", journal, csrf, email, error)
+    landing_view(cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud", journal, email, error)
 }
 
 pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso: str, now_epoch: i64, now_ms: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
@@ -69,10 +69,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
                 }
             }
         }
-        let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-        let html = landing_html(csrf)
+        let html = landing_html()
         let res = html_page(200, html, origin.clone(), true)
-        attach_csrf(mut res, origin.clone(), csrf, now_ms)
         return .Some(res)
     }
     if path == "/waitlist/" || path == "/waitlist" {
@@ -84,8 +82,7 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
             r.headers.set("allow", "GET, HEAD, POST")
             return .Some(r)
         }
-        let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
         let body = form_text(req.clone())
         let company = cf.form_param(body.clone(), "company") ?? ""
         if company.len() > 0 {
@@ -102,10 +99,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
         if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
             let err = str_arg(v, "error", "")
-            let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-            let html = landing_html(csrf, raw_email, err)
+            let html = landing_html(raw_email, err)
             let res = html_page(400, html, origin.clone(), true)
-            attach_csrf(mut res, origin.clone(), csrf, now_ms)
             return .Some(res)
         }
         let kind = str_arg(v.clone(), "kind", "new")
@@ -117,10 +112,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
             let json_email = json_quote(email.clone(), true)
             let .Some(tok) = django_dumps(json_email, secret, "waitlist-confirm".clone(), now_epoch) else {
                 let err = "We couldn't send the confirmation email. Try again in a minute.".clone()
-                let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-                let html = landing_html(csrf, raw_email, err)
+                let html = landing_html(raw_email, err)
                 let res = html_page(400, html, origin.clone(), true)
-                attach_csrf(mut res, origin.clone(), csrf, now_ms)
                 return .Some(res)
             }
             mut_token = tok
@@ -129,10 +122,8 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let mail_err = send_letter(email, subject, text)
         if mail_err.len() > 0 {
             let err = "We couldn't send the confirmation email. Try again in a minute.".clone()
-            let (csrf, csrf_new) = csrf_state(req.clone(), origin.clone())?
-            let html = landing_html(csrf, raw_email, err)
+            let html = landing_html(raw_email, err)
             let res = html_page(400, html, origin.clone(), true)
-            attach_csrf(mut res, origin.clone(), csrf, now_ms)
             return .Some(res)
         }
         let html = waitlist_view("sent", "", "")

@@ -12,13 +12,12 @@ fn has_method(allow: str, method: str) -> bool {
     false
 }
 
-/// CSRF, login and method guard for a Settings page. Returns an early answer, or the session's token.
+/// Same site, login and method guard for a Settings page. Returns an early answer, or the session's token.
 fn settings_guard(req: cf.Request, origin: str, path: str, method: str, allow_header: str, check_methods: str) -> (Option<cf.Response>, str) needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let m = std.text.ascii_upper_str(method.clone())
     let unsafe_m = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
     if unsafe_m {
-        let (ok, nc, nr) = csrf_check(req.clone(), origin.clone())?
-        if !ok { return (.Some(csrf_forbidden(origin.clone(), nc, nr)?), "") }
+        if !from_this_site(req, origin) { return (.Some(refused_page(origin.clone())?), "") }
     }
     let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
     if token.len() == 0 {
@@ -53,10 +52,9 @@ fn settings_page_args(token: str, page: str, now_iso: str, workspace_header: str
 }
 
 /// What the object answered with, and its moments in words. `tz` is the person's time zone.
-fn settings_of(answer: std.json.Value, csrf: str, tz: str, now_iso: str, now_ms: i64) -> Settings needs { cf.Intl } fails { cf.BindingError } {
+fn settings_of(answer: std.json.Value, tz: str, now_iso: str, now_ms: i64) -> Settings needs { cf.Intl } fails { cf.BindingError } {
     let of: Settings = read_as(answer)?
     let today = today_from_ms(tz, now_ms)?
-    of.csrf = csrf.clone()
     of.devices = connected_in_words(of.devices, tz, today, now_iso)
     of.oauth_apps = connected_in_words(of.oauth_apps, tz, today, now_iso)
     of.agents = connected_in_words(of.agents, tz, today, now_iso)
@@ -88,7 +86,7 @@ fn serve_settings_page(ctx: PageCtx, now_iso: str, tab: str) -> cf.Response need
     }
     let shell: Shell = read_as(json_at(v, "shell"))?
     let person: Person = read_as(json_at(v, "user"))?
-    let of = settings_of(json_at(v, "settings"), ctx.csrf, person.timezone, now_iso, ctx.now_ms)?
+    let of = settings_of(json_at(v, "settings"), person.timezone, now_iso, ctx.now_ms)?
     let title = match tab { "board" => "Workspace", "api" => "API & Agents", "calendar" => "Integrations", _ => "General" }
     let html = app_page(ctx, "$title — vTodo", shell, person, "page-settings") { v =>
         settings_view(tab, shell.is_site_admin, mut v) { v =>
@@ -101,7 +99,6 @@ fn serve_settings_page(ctx: PageCtx, now_iso: str, tab: str) -> cf.Response need
         }
     }
     let res = html_page(200, html, ctx.origin, true)
-    attach_csrf(mut res, ctx.origin, ctx.csrf, ctx.now_ms)
     if value_bool(json_at(parse_json(out.clone()) ?? std.json.Value.Null, "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
     }
@@ -234,13 +231,12 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
                         let shell: Shell = read_as(json_at(pv2, "shell"))?
                         let person: Person = read_as(json_at(pv2, "user"))?
                         let ctx = page_ctx(req, origin, path, method)?
-                        let of = settings_of(json_at(pv2, "settings"), ctx.csrf, person.timezone, now_iso, now_ms)?
+                        let of = settings_of(json_at(pv2, "settings"), person.timezone, now_iso, now_ms)?
                         let preview: ImportPreview = read_as(rv)?
                         let html = app_page(ctx, "Import preview — vTodo", shell, person, "page-settings") { v =>
                             settings_view("board", shell.is_site_admin, mut v) { v => import_view(preview, mut_filename, mut_text, of, mut v) }
                         }
                         let res = html_page(200, html, origin.clone(), true)
-                        attach_csrf(mut res, origin, ctx.csrf, now_ms)
                         if value_bool(json_at(pv2.clone(), "session_changed")) ?? false {
                             res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms))
                         }
@@ -317,7 +313,6 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
     let (allow, wanted) = if change.reads { ("GET, HEAD, OPTIONS", "GET") } else { ("POST, OPTIONS", "POST") }
     let (early, token) = settings_guard(req, origin, path, method, allow, wanted)?
     if early is .Some(answer) { return .Some(answer) }
-    let (csrf, _) = csrf_state(req, origin)?
     let form = if change.reads { "" } else { form_text(req) }
     let args: Vec<(str, str)> = [("token", json_str(token)), ("now_iso", json_str(now_iso)), ("pk", json_num(change.id))]
     for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form, name) ?? ""))) }
@@ -330,7 +325,7 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
     if value_bool(json_at(v, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
     if value_bool(json_at(v, "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin, true)) }
     if value_bool(json_at(v, "invalid")) ?? false { return .Some(html_page(422, "", origin, true)) }
-    let of = settings_of(v, csrf, str_arg(v, "tz", "UTC"), now_iso, now_ms)?
+    let of = settings_of(v, str_arg(v, "tz", "UTC"), now_iso, now_ms)?
     let html = web.render_html { v =>
         match change.shows {
             .Token => if of.api_token.len() > 0 { token_row(of.api_token, mut v) },
@@ -343,7 +338,6 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
         }
     }
     let res = html_page(200, html, origin, true)
-    if html.contains("csrfmiddlewaretoken") { attach_csrf(mut res, origin, csrf, now_ms) }
     .Some(res)
 }
 

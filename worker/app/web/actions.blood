@@ -1567,7 +1567,6 @@ fn form_params(body: str) -> str {
     let keys: Vec<str> = []
     let vals: Vec<Vec<str>> = []
     for p in pairs {
-        if p.key == "csrfmiddlewaretoken" { continue }
         let mut_idx: i64 = -1
         for i in 0..keys.len() { if keys[i] == p.key { mut_idx = i.to_i64() } }
         if mut_idx < 0 {
@@ -1610,9 +1609,6 @@ fn action_sync_header(q: str) -> str {
 fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, html: str, token: str) {
     if value_bool(json_at(act.clone(), "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
-    }
-    if html.contains("name=\"csrfmiddlewaretoken\"") {
-        res.headers.add("set-cookie", csrf_cookie_header(ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms))
     }
 }
 
@@ -1715,7 +1711,6 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
     else { html = action_html(ctx, kind, act, json_at(data, "snapshot"), str_arg(act, "view", view))? }
     let form_status = if kind == "panel_create" { i64_arg(act, "http_status", 200).to_u16() } else { 200 }
     let res = html_page(form_status, html, origin, true)
-    if is_filter_action(kind) && ctx.csrf_new { attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms) }
     // The search box on the page shows what is searched for now.
     if kind == "filter_sync" || kind == "saved_filter_load" { hx_trigger_after_swap(mut res, action_sync_header(str_arg(act, "sync_q", ""))) }
     let trigger = str_arg(act, "trigger", "")
@@ -1880,8 +1875,7 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
     }
     if path == "/login/logout/" {
         if actual_method == "POST" {
-            let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-            if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+            if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
             let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
             if token.len() > 0 {
                 let _ = Data.call("logout", json_obj([("token", json_str(token.clone()))]))?
@@ -1941,10 +1935,9 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
         else if segs.len() == 2 && segs[1] == "move-workspace" { action = "list_move_workspace".clone() }
     }
     if action.len() == 0 { return .None }
-    // CSRF middleware runs before the view (and before the login check).
+    // Before the login check.
     if actual_method != "GET" && actual_method != "HEAD" && actual_method != "OPTIONS" && actual_method != "TRACE" {
-        let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
     }
     // View selection for shared board/list/task actions.
     let hx_path = path_of_url(req.header("hx-current-url") ?? "")

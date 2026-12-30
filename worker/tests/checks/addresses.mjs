@@ -1,4 +1,4 @@
-// Both addresses of the app and what each answers: redirects from the old one, metadata, headers, static files with Range, compression, CSRF.
+// Both addresses of the app and what each answers: redirects from the old one, metadata, headers, static files with Range, compression, and which site a form was sent from.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -70,7 +70,7 @@ try {
 	}
 	// Mutations at old host never host-redirect.
 	const post = await request(mf, `${OLD}/waitlist/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "email=x%40example.com" });
-	eq(post.res.status, 403, "old POST waitlist answers locally (CSRF refused, no host redirect)");
+	eq(post.res.status, 403, "old POST waitlist answers locally (not sent by a page of vTodo, no host redirect)");
 	// Removed legacy routes are 404 at both hosts; old main /mcp 404.
 	for (const p of ["/accounts/login/", "/accounts/google/login/", "/accounts/google/login/callback/", "/accounts/social/connections/", "/accounts/oidc/foo/login/", "/accounts", "/admin/", "/admin/login/"]) {
 		for (const host of [NEW, OLD]) eq((await request(mf, `${host}${p}`)).res.status, 404, `removed ${host}${p}`);
@@ -200,18 +200,21 @@ try {
 	ok(Buffer.from(suffix.bytes).equals(video.subarray(video.length - 10)), "video suffix bytes");
 	eq((await request(mf, `${NEW}/static/landing/blocked.mp4`, { headers: { range: "bytes=999999999-" } })).res.status, 416, "video range 416");
 	eq((await request(mf, `${MCP}/static/app.css`)).res.status, 404, "old mcp no static");
-	// CSRF: host-scoped tokens and Origin.
-	const tok = "A".repeat(32);
-	const csrfOldOk = await request(mf, `${OLD}/_test/csrf`, { method: "POST", headers: { origin: OLD, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
-	eq(csrfOldOk.res.status, 200, "csrf old own origin ok");
-	const csrfNewOk = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
-	eq(csrfNewOk.res.status, 200, "csrf new own origin ok");
-	const csrfCross = await request(mf, `${OLD}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
-	eq(csrfCross.res.status, 403, "csrf cross-host origin rejected");
-	const csrfNoToken = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { origin: NEW, cookie: "__Host-csrftoken=" + "B".repeat(32), "x-csrftoken": tok } });
-	eq(csrfNoToken.res.status, 403, "csrf token mismatch rejected");
-	const csrfNoOrigin = await request(mf, `${NEW}/_test/csrf`, { method: "POST", headers: { cookie: `__Host-csrftoken=${tok}`, "x-csrftoken": tok } });
-	eq(csrfNoOrigin.res.status, 403, "csrf missing origin rejected");
+	// A change has to come from a page of the same address. Only the browser sets these headers.
+	for (const [at, headers, status] of [
+		[OLD, { origin: OLD }, 200],
+		[NEW, { origin: NEW }, 200],
+		[NEW, { origin: NEW, "sec-fetch-site": "same-origin" }, 200],
+		[NEW, { "sec-fetch-site": "same-origin" }, 200],
+		[OLD, { origin: NEW }, 403],
+		[NEW, { origin: "https://evil.example", "sec-fetch-site": "cross-site" }, 403],
+		[NEW, { origin: NEW, "sec-fetch-site": "same-site" }, 403],
+		[NEW, { origin: "null" }, 403],
+		[NEW, {}, 403],
+	]) {
+		const { res } = await request(mf, `${at}/_test/own-form`, { method: "POST", headers });
+		eq(res.status, status, `a form sent to ${at} with ${JSON.stringify(headers)}`);
+	}
 	// Login shell only at new host (old GET redirected above).
 	const login = await request(mf, `${NEW}/login/`);
 	eq(login.res.status, 200, "new login 200");
