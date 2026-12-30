@@ -1,4 +1,4 @@
-/// Answers of the web pages: escaping, CSRF, headers, redirects and error pages.
+/// Answers of the web pages: escaping, headers, redirects and error pages.
 namespace vtodo
 
 /// For a query or a form: a space is +, and a slash is encoded too.
@@ -18,7 +18,8 @@ pub fn content_security_policy() -> str needs { cf.Vars } {
     let upload = cf.Vars.get("VUPLOAD_UPLOAD_ORIGIN") ?? "https://crowdersoup-vupload.sfo3.digitaloceanspaces.com"
     let sentry = cf.Vars.get("SENTRY_BROWSER_DSN") ?? ""
     let connect = if sentry.len() > 0 { "connect-src 'self' ${upload} https://errors.crowder.cloud" } else { "connect-src 'self' ${upload}" }
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    // 'wasm-unsafe-eval' lets the islands (packages/islands) run, which are WebAssembly. It doesn't allow eval().
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; ${connect}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 }
 
 pub fn set_vary(mut res: cf.Response, cookie: bool, compress: bool, big: bool) {
@@ -71,27 +72,15 @@ pub fn message_page(status: u16, title: str, heading: str, text: str = "", link:
     cf.Response.html(status, message_view(title, heading, text, link, link_text))
 }
 
-pub fn csrf_forbidden(origin: str, no_cookie: bool, no_referer: bool) -> cf.Response needs { cf.Vars } fails { cf.BindingError } {
-    html_page(403, csrf_view(no_cookie, no_referer), origin, true)
+/// Whether a request that changes something was sent by a page of this site. The browser says so in headers that no page
+/// can set (Origin and Sec-Fetch-Site).
+pub fn from_this_site(req: cf.Request, origin: str) -> bool {
+    if req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS" || req.method == "TRACE" { return true }
+    web.check_csrf(req.header("origin") ?? "", req.header("sec-fetch-site") ?? "", origin)
 }
 
-pub fn csrf_state(req: cf.Request, origin: str) -> (str, bool) needs { cf.Crypto } fails { cf.BindingError } {
-    let name = vsuite.csrf_cookie_name(origin.clone())
-    let existing = req.cookie(name) ?? ""
-    if existing.len() >= 32 && existing.len() <= 128 { return (existing, false) }
-    let fresh = vsuite.new_csrf_token()?
-    (fresh, true)
-}
-
-pub fn csrf_cookie_header(origin: str, token: str, now_ms: i64) -> str {
-    let base = vsuite.csrf_cookie(origin.clone(), token.clone())
-    let expires = http_date(now_ms / 1000 + 31449600)
-    "${base}; expires=${expires}"
-}
-
-pub fn attach_csrf(mut res: cf.Response, origin: str, token: str, now_ms: i64) {
-    res.headers.add("set-cookie", csrf_cookie_header(origin, token, now_ms))
-}
+/// The answer to one that wasn't.
+pub fn refused_page(origin: str) -> cf.Response needs { cf.Vars } fails { cf.BindingError } { html_page(403, refused_view(), origin, true) }
 
 pub fn session_cookie_header(origin: str, token: str, now_ms: i64) -> str {
     let name = vsuite.session_cookie_name(origin.clone())
@@ -100,41 +89,3 @@ pub fn session_cookie_header(origin: str, token: str, now_ms: i64) -> str {
     "${name}=${token}; expires=${expires}; HttpOnly; Max-Age=1209600; Path=/; SameSite=Lax${secure}"
 }
 
-fn csrf_form_token(req: cf.Request) -> str {
-    let body = req.text()
-    let t = cf.form_param(body.clone(), "csrfmiddlewaretoken") ?? ""
-    if t.len() > 0 { return t }
-    let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
-    if !ct.contains("multipart/form-data") { return "" }
-    let marker = "name=\"csrfmiddlewaretoken\""
-    let at = body.clone().find(marker.clone()) ?? body.len()
-    if at >= body.len() { return "" }
-    let after = body[at..].clone()
-    let sep = after.find("\r\n\r\n") ?? after.len()
-    if sep >= after.len() { return "" }
-    let val = after[sep + 4..].clone()
-    let end = val.find("\r\n") ?? val.len()
-    val[0..end].clone()
-}
-
-/// Django CSRF validation for browser forms. Returns (ok, no_cookie, no_referer).
-pub fn csrf_check(req: cf.Request, origin: str) -> (bool, bool, bool) needs { cf.Crypto } fails { cf.BindingError } {
-    if req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS" || req.method == "TRACE" { return (true, false, false) }
-    let from = req.header("origin") ?? ""
-    if from.len() > 0 {
-        let want = if origin.starts_with("https://") || origin.starts_with("http://") { origin.clone() } else { origin.clone() }
-        if from != want { return (false, false, false) }
-    } else if origin.starts_with("https://") {
-        let referer = req.header("referer") ?? ""
-        if referer.len() == 0 { return (false, false, true) }
-        if !referer.starts_with("${origin}/") { return (false, false, false) }
-    }
-    let cookie_token = req.cookie(vsuite.csrf_cookie_name(origin.clone())) ?? ""
-    if cookie_token.len() == 0 { return (false, true, false) }
-    if cookie_token.len() < 32 || cookie_token.len() > 128 { return (false, false, false) }
-    let given: str = if req.header("x-csrftoken") is .Some(v) { v } else { csrf_form_token(req.clone()) }
-    if given.len() == 0 || given.len() > 256 { return (false, false, false) }
-    let ok = false
-    try { ok = vsuite.same_bytes(std.bytes.of_str(cookie_token), std.bytes.of_str(given))? } catch { cf.BindingError { .. } => { ok = false } }
-    (ok, false, false)
-}

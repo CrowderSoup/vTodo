@@ -1,5 +1,5 @@
 /// The addresses of projects, workspaces, members and task files. The Worker checks
-/// CSRF, asks the object once (again with the same request id when an answer got lost) and
+/// where a change was sent from, asks the object once (again with the same request id when an answer got lost) and
 /// draws what comes back.
 namespace vtodo
 
@@ -123,11 +123,10 @@ fn page_action_answer(ctx: PageCtx, route: ProjectRoute, v: std.json.Value) -> c
         html_page(200, if kind == "files" { files_answer(ctx, doc, str_arg(a, "error", ""))? } else { comments_answer(ctx, doc)? }, ctx.origin.clone(), true)
     } else if kind == "page" {
         let html = app_page(ctx, "New workspace — vTodo", read_as(json_at(a, "shell"))?, read_as(json_at(a, "user"))?) { v =>
-            new_workspace_view(str_arg(a, "name", ""), str_arg(a, "error", ""), ctx.csrf, mut v)
+            new_workspace_view(str_arg(a, "name", ""), str_arg(a, "error", ""), mut v)
         }
         let r = html_page(200, html, ctx.origin.clone(), true)
         // The page holds the token, so Django renews its cookie too.
-        attach_csrf(mut r, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms)
         r
     } else if status == 403 { html_page(403, forbidden_page(), ctx.origin.clone(), true) }
     else { html_page(404, not_found_page(), ctx.origin.clone(), true) }
@@ -140,7 +139,7 @@ pub fn projects_route(req: cf.Request, origin: str, path: str, method: str) -> O
     let verb = std.text.ascii_lower_str(req.method.clone())
     let real: str = if verb == "head" { "HEAD" } else if verb == "options" { "OPTIONS" } else { method.clone() }
     if !path.ends_with("/") {
-        // Django's APPEND_SLASH: whatever the method, before CSRF and signing in.
+        // Django's APPEND_SLASH: whatever the method, before anything else.
         if find_project_route("${path}/", real) is .None { return .None }
         let query = cf.Request.query_string(req.clone())
         let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
@@ -153,8 +152,7 @@ pub fn projects_route(req: cf.Request, origin: str, path: str, method: str) -> O
     }
     let .Some(route) = find_project_route(path.clone(), real.clone()) else { return .None }
     if real != "GET" && real != "HEAD" && real != "OPTIONS" && real != "TRACE" {
-        let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
     }
     let ctx = page_ctx(req, origin, path, real)?
     if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }

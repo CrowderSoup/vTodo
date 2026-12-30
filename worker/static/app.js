@@ -94,11 +94,6 @@
     return true;
   }
 
-  function getCsrfToken() {
-    var match = document.cookie.match(/csrftoken=([^;]+)/);
-    return match ? match[1] : "";
-  }
-
   function restoreNode(parent, node, next) {
     if (!parent || !node) {
       return;
@@ -114,7 +109,6 @@
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-CSRFToken": getCsrfToken(),
       },
       body: JSON.stringify(payload),
     }).then(function (response) {
@@ -202,394 +196,6 @@
     });
   }
 
-  function getTagInputElements(container) {
-    return {
-      container: container,
-      chips: container.querySelector("[data-tag-chips]"),
-      field: container.querySelector("[data-tag-field]"),
-      suggestions: container.querySelector("[data-tag-suggestions]"),
-      hiddenInput: document.getElementById(container.dataset.fieldId),
-    };
-  }
-
-  function tagInputCurrentTags(els) {
-    return Array.from(els.chips.querySelectorAll("[data-tag]")).map(function (chip) {
-      return chip.dataset.tag;
-    });
-  }
-
-  function tagInputSyncHidden(els) {
-    els.hiddenInput.value = tagInputCurrentTags(els).join(", ");
-  }
-
-  function tagInputAddChip(els, rawValue) {
-    var value = rawValue.trim();
-    if (!value) {
-      return;
-    }
-    var existing = tagInputCurrentTags(els).map(function (t) { return t.toLowerCase(); });
-    if (existing.indexOf(value.toLowerCase()) !== -1) {
-      return;
-    }
-
-    var chip = document.createElement("span");
-    chip.className = "tag-chip";
-    chip.dataset.tag = value;
-
-    var label = document.createElement("span");
-    label.className = "tag-chip-label";
-    label.textContent = value;
-
-    var remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "tag-chip-remove";
-    remove.setAttribute("data-tag-remove", "");
-    remove.setAttribute("aria-label", "Remove tag " + value);
-    remove.textContent = "×";
-
-    chip.appendChild(label);
-    chip.appendChild(remove);
-    els.chips.appendChild(chip);
-    tagInputSyncHidden(els);
-  }
-
-  function tagInputRemoveLastChip(els) {
-    var chips = els.chips.querySelectorAll("[data-tag]");
-    if (!chips.length) {
-      return;
-    }
-    chips[chips.length - 1].remove();
-    tagInputSyncHidden(els);
-  }
-
-  function tagInputKnownTags(els) {
-    return JSON.parse(els.container.dataset.knownTags);
-  }
-
-  function tagInputHideSuggestions(els) {
-    els.suggestions.hidden = true;
-    els.suggestions.innerHTML = "";
-  }
-
-  function tagInputShowSuggestions(els) {
-    var query = els.field.value.trim().toLowerCase();
-    var current = tagInputCurrentTags(els).map(function (t) { return t.toLowerCase(); });
-    var matches = tagInputKnownTags(els).filter(function (tag) {
-      var lower = tag.toLowerCase();
-      return current.indexOf(lower) === -1 && (!query || lower.indexOf(query) !== -1);
-    }).slice(0, 8);
-
-    if (!matches.length) {
-      tagInputHideSuggestions(els);
-      return;
-    }
-
-    els.suggestions.innerHTML = "";
-    matches.forEach(function (tag) {
-      var item = document.createElement("li");
-      var button = document.createElement("button");
-      button.type = "button";
-      button.className = "tag-input-suggestion";
-      button.textContent = tag;
-      // mousedown (not click) so preventDefault stops the field from
-      // blurring first -- otherwise the suggestion list would already be
-      // hidden by the blur handler before the click fires.
-      button.addEventListener("mousedown", function (event) {
-        event.preventDefault();
-        tagInputAddChip(els, tag);
-        els.field.value = "";
-        tagInputHideSuggestions(els);
-        els.field.focus();
-      });
-      item.appendChild(button);
-      els.suggestions.appendChild(item);
-    });
-    els.suggestions.hidden = false;
-  }
-
-  function initTagInput(container) {
-    if (container.dataset.tagInputInitialized) {
-      return;
-    }
-    container.dataset.tagInputInitialized = "true";
-
-    var els = getTagInputElements(container);
-    if (!els.hiddenInput || !els.field || !els.chips) {
-      return;
-    }
-
-    els.hiddenInput.value.split(",").map(function (t) { return t.trim(); }).filter(Boolean).forEach(function (tag) {
-      tagInputAddChip(els, tag);
-    });
-
-    els.field.addEventListener("input", function () {
-      tagInputShowSuggestions(els);
-    });
-
-    els.field.addEventListener("focus", function () {
-      tagInputShowSuggestions(els);
-    });
-
-    els.field.addEventListener("blur", function () {
-      tagInputHideSuggestions(els);
-    });
-
-    els.field.addEventListener("keydown", function (event) {
-      if (event.key === "Enter" || event.key === ",") {
-        event.preventDefault();
-        tagInputAddChip(els, els.field.value);
-        els.field.value = "";
-        tagInputHideSuggestions(els);
-        return;
-      }
-      if (event.key === "Backspace" && !els.field.value) {
-        tagInputRemoveLastChip(els);
-        return;
-      }
-      if (event.key === "Escape") {
-        tagInputHideSuggestions(els);
-      }
-    });
-
-    els.chips.addEventListener("click", function (event) {
-      var removeButton = event.target.closest("[data-tag-remove]");
-      if (!removeButton) {
-        return;
-      }
-      removeButton.closest("[data-tag]").remove();
-      tagInputSyncHidden(els);
-    });
-  }
-
-  function initTagInputs(root) {
-    (root || document).querySelectorAll("[data-tag-input]").forEach(function (container) {
-      initTagInput(container);
-    });
-  }
-
-  // Assignee picker: a single-select combobox over the people and agents who
-  // can be assigned in the workspace (rendered as JSON next to the field).
-  function initAssigneePicker(container) {
-    if (container.dataset.assigneePickerInitialized) {
-      return;
-    }
-    container.dataset.assigneePickerInitialized = "true";
-
-    var fieldId = container.dataset.fieldId;
-    var hidden = document.getElementById(fieldId);
-    var search = container.querySelector("[data-assignee-search]");
-    var chipSlot = container.querySelector("[data-assignee-chip]");
-    var list = container.querySelector("[data-assignee-options]");
-    if (!hidden || !search || !chipSlot || !list) {
-      return;
-    }
-
-    var options = JSON.parse(container.dataset.options);
-    var matches = [];
-    var activeIndex = -1;
-
-    function label(option) {
-      return option.name + (option.me ? " (you)" : "");
-    }
-
-    function selected() {
-      var id = parseInt(hidden.value, 10);
-      return options.find(function (option) { return option.id === id; }) || null;
-    }
-
-    function renderChip() {
-      chipSlot.innerHTML = "";
-      var option = selected();
-      if (!option) {
-        if (hidden.value) {
-          // Someone who can no longer be assigned here. Keep the value until
-          // it is changed, but say so rather than showing nothing.
-          var stale = document.createElement("span");
-          stale.className = "field-help";
-          stale.textContent = "Someone who has left this workspace";
-          chipSlot.appendChild(stale);
-        }
-        search.placeholder = "Search people and agents…";
-        return;
-      }
-      var chip = document.createElement("span");
-      chip.className = "tag-chip";
-
-      var text = document.createElement("span");
-      text.className = "tag-chip-label";
-      text.textContent = label(option);
-      chip.appendChild(text);
-
-      if (option.agent) {
-        var badge = document.createElement("span");
-        badge.className = "assignee-agent-badge";
-        badge.textContent = "agent";
-        chip.appendChild(badge);
-      }
-
-      var remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "tag-chip-remove";
-      remove.setAttribute("aria-label", "Unassign " + option.name);
-      remove.textContent = "×";
-      remove.addEventListener("click", function () {
-        choose(null);
-        search.focus();
-      });
-      chip.appendChild(remove);
-      chipSlot.appendChild(chip);
-      search.placeholder = "Change…";
-    }
-
-    function close() {
-      list.hidden = true;
-      list.innerHTML = "";
-      search.setAttribute("aria-expanded", "false");
-      search.removeAttribute("aria-activedescendant");
-      activeIndex = -1;
-    }
-
-    function choose(option) {
-      hidden.value = option ? String(option.id) : "";
-      search.value = "";
-      close();
-      renderChip();
-    }
-
-    function highlight(index) {
-      var items = list.querySelectorAll("[role=option]");
-      if (!items.length) {
-        return;
-      }
-      activeIndex = (index + items.length) % items.length;
-      items.forEach(function (item, i) {
-        var on = i === activeIndex;
-        item.classList.toggle("is-active", on);
-        item.setAttribute("aria-selected", on ? "true" : "false");
-        if (on) {
-          search.setAttribute("aria-activedescendant", item.id);
-          item.scrollIntoView({ block: "nearest" });
-        }
-      });
-    }
-
-    function open() {
-      var query = search.value.trim().toLowerCase();
-      var current = selected();
-      matches = options.filter(function (option) {
-        if (current && option.id === current.id) {
-          return false;
-        }
-        return !query || option.name.toLowerCase().indexOf(query) !== -1;
-      });
-
-      list.innerHTML = "";
-      activeIndex = -1;
-      if (!matches.length) {
-        var empty = document.createElement("li");
-        empty.className = "tag-input-suggestion assignee-picker-empty";
-        empty.textContent = query ? "No one matches “" + search.value.trim() + "”" : "No one else can be assigned here";
-        list.appendChild(empty);
-      }
-      matches.forEach(function (option, i) {
-        var item = document.createElement("li");
-        item.id = fieldId + "-option-" + option.id;
-        item.className = "tag-input-suggestion assignee-picker-option";
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", "false");
-
-        var name = document.createElement("span");
-        name.textContent = label(option);
-        item.appendChild(name);
-        if (option.agent) {
-          var badge = document.createElement("span");
-          badge.className = "assignee-agent-badge";
-          badge.textContent = "agent";
-          item.appendChild(badge);
-        }
-
-        // mousedown so the field doesn't blur (and close the list) first.
-        item.addEventListener("mousedown", function (event) {
-          event.preventDefault();
-          choose(option);
-        });
-        item.addEventListener("mousemove", function () {
-          if (activeIndex !== i) {
-            highlight(i);
-          }
-        });
-        list.appendChild(item);
-      });
-      list.hidden = false;
-      search.setAttribute("aria-expanded", "true");
-      if (query && matches.length) {
-        highlight(0);
-      }
-    }
-
-    search.addEventListener("focus", open);
-    search.addEventListener("input", open);
-    search.addEventListener("blur", close);
-    search.addEventListener("keydown", function (event) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        if (list.hidden) {
-          open();
-        }
-        highlight(activeIndex + (event.key === "ArrowDown" ? 1 : -1));
-        return;
-      }
-      if (event.key === "Enter") {
-        // Never submit the form from the search box.
-        event.preventDefault();
-        if (activeIndex >= 0 && matches[activeIndex]) {
-          choose(matches[activeIndex]);
-        }
-        return;
-      }
-      if (event.key === "Escape" && !list.hidden) {
-        event.stopPropagation();
-        close();
-        return;
-      }
-      if (event.key === "Backspace" && !search.value && hidden.value) {
-        choose(null);
-        open();
-      }
-    });
-
-    renderChip();
-  }
-
-  function initAssigneePickers(root) {
-    (root || document).querySelectorAll("[data-assignee-picker]").forEach(initAssigneePicker);
-  }
-
-  function flushTagInputFields(event) {
-    document.querySelectorAll("[data-tag-input]").forEach(function (container) {
-      var els = getTagInputElements(container);
-      if (!els.hiddenInput || !els.field) {
-        return;
-      }
-      // Whatever's still typed but not yet committed to a chip counts too --
-      // the old plain comma-separated input never lost a trailing, un-punctuated
-      // tag either, so Enter/comma shouldn't be required just to not lose it.
-      if (els.field.value.trim()) {
-        tagInputAddChip(els, els.field.value);
-        els.field.value = "";
-      }
-
-      var requestElement = event && (event.detail.elt || event.target);
-      if (!requestElement || !requestElement.closest) {
-        return;
-      }
-      var form = requestElement.matches("form") ? requestElement : requestElement.closest("form");
-      if (form && form.contains(els.hiddenInput)) {
-        event.detail.parameters[els.hiddenInput.name] = els.hiddenInput.value;
-      }
-    });
-  }
-
   function syncEditorValue(event, editor, textareaId, fieldName) {
     if (!editor) {
       return;
@@ -616,44 +222,14 @@
     }
   }
 
-  // The theme switch in the user menu: Auto (follow the device), Light, Dark.
-  function themeChoice() {
-    try {
-      return localStorage.getItem("vtodo-theme") || "system";
-    } catch (e) {
-      return "system";
-    }
-  }
-
-  function syncThemeSwitch() {
-    var choice = themeChoice();
-    document.querySelectorAll("[data-theme-choice]").forEach(function (button) {
-      button.setAttribute("aria-pressed", button.dataset.themeChoice === choice ? "true" : "false");
-    });
-  }
-
-  function closeOpenDisclosures(exception) {
-    document.querySelectorAll(".calendar-day-popover.open, .filter-bar-popover.open, .user-menu-popover.open").forEach(function (menu) {
-      if (menu !== exception && !(exception && menu.contains(exception))) {
-        menu.classList.remove("open");
-        var host = menu.closest(".frame-account-menu");
-        if (host) {
-          host.classList.remove("frame-popover-open");
-        }
-        var opener = menu.previousElementSibling;
-        if (opener && opener.hasAttribute("data-disclosure-toggle")) {
-          opener.setAttribute("aria-expanded", "false");
-        }
-      }
-    });
-  }
-
   function openTaskPanel() {
     var panel = document.getElementById("task-panel");
     var overlay = document.getElementById("task-panel-overlay");
     if (!panel || !overlay) {
       return;
     }
+    // A task opened from the calendar's "+2 more": that list lies above the panel.
+    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
     panel.classList.add("open");
     overlay.classList.add("open");
     document.body.classList.add("panel-open");
@@ -669,20 +245,6 @@
     overlay.classList.remove("open");
     document.body.classList.remove("panel-open");
     destroyEditors();
-  }
-
-  function vtodoSetTheme(choice) {
-    try {
-      if (choice === "light" || choice === "dark") {
-        localStorage.setItem("vtodo-theme", choice);
-      } else {
-        localStorage.removeItem("vtodo-theme");
-      }
-    } catch (e) {}
-    if (window.vtodoApplyTheme) {
-      window.vtodoApplyTheme();
-    }
-    syncThemeSwitch();
   }
 
   // ?task=12 opens that task's panel: how a link from another page (a task
@@ -898,10 +460,8 @@
   // after each sidebar click (hx-boost swaps the whole body, so anything
   // bound to an element inside it is bound again).
   function initPage() {
-    syncThemeSwitch();
     openTaskFromUrl();
     initProjectGroups();
-    initAssigneePickers(document);
 
     var confirmElements = getConfirmModalElements();
     if (confirmElements.cancelButton) {
@@ -1047,46 +607,10 @@
       setSidebarOpen(false);
     }
 
-    var copyBtn = event.target.closest("[data-copy]");
-    if (copyBtn && navigator.clipboard) {
-      var copyVal = copyBtn.getAttribute("data-copy") || "";
-      var copyLabel = copyBtn.querySelector("[data-copy-label]") || copyBtn;
-      var prevLabel = copyLabel.textContent;
-      navigator.clipboard.writeText(copyVal).then(function () {
-        copyLabel.textContent = "Copied";
-        window.setTimeout(function () {
-          copyLabel.textContent = prevLabel;
-        }, 1600);
-      }).catch(function () {});
-      return;
-    }
-
-    var disclosureToggle = event.target.closest("[data-disclosure-toggle]");
-    if (disclosureToggle) {
-      event.preventDefault();
-      var disclosure = disclosureToggle.nextElementSibling;
-      if (disclosure) {
-        var isOpen = disclosure.classList.contains("open");
-        closeOpenDisclosures(isOpen ? null : disclosure);
-        var nextOpen = !isOpen;
-        disclosure.classList.toggle("open", nextOpen);
-        disclosureToggle.setAttribute("aria-expanded", String(nextOpen));
-        var accountHost = disclosureToggle.closest(".frame-account-menu");
-        if (accountHost) {
-          accountHost.classList.toggle("frame-popover-open", nextOpen);
-        }
-        if (nextOpen && disclosure.matches("[data-filter-menu]")) {
-          resetFilterMenu(disclosure, true);
-        }
-      }
-      return;
-    }
-
     var modalOpenTrigger = event.target.closest("[data-open-modal]");
     if (modalOpenTrigger) {
       var modal = document.getElementById(modalOpenTrigger.getAttribute("data-open-modal"));
       if (modal && typeof modal.showModal === "function") {
-        closeOpenDisclosures(null);
         modal.showModal();
         var nameInput = modal.querySelector('input[type="text"]');
         if (nameInput) {
@@ -1111,13 +635,6 @@
       event.target.close();
       return;
     }
-
-    if (
-      !event.target.closest(".filter-bar-trigger-container") &&
-      !event.target.closest(".user-menu")
-    ) {
-      closeOpenDisclosures(null);
-    }
   });
 
   document.addEventListener("keydown", function (event) {
@@ -1125,9 +642,24 @@
       if (isConfirmModalOpen()) {
         return;
       }
-      closeTaskPanel();
-      closeOpenDisclosures(null);
+      // The first one closes only the list of suggestions, which its island does.
+      if (!document.querySelector(".tag-input-field:focus ~ .tag-input-suggestions:not([hidden])")) {
+        closeTaskPanel();
+      }
       setSidebarOpen(false);
+    }
+  }, true);
+
+  // blood-web starts the islands that a page comes with. These start the ones that htmx brings, and stop the ones it took away.
+  document.addEventListener("htmx:load", function (event) {
+    window.__bwIslands = (window.__bwIslands || []).filter(function (island) {
+      if (!island.root.isConnected) {
+        island.unmount();
+      }
+      return island.root.isConnected;
+    });
+    if (window.__bwBoot) {
+      event.detail.elt.querySelectorAll("[data-bw-island]").forEach(function (root) { window.__bwBoot(root); });
     }
   });
 
@@ -1253,7 +785,7 @@
   // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
   document.addEventListener("click", function (event) {
-    var target = event.target.closest("[data-close-panel], [data-new-task], [data-theme-choice], [data-confirm]");
+    var target = event.target.closest("[data-close-panel], [data-new-task], [data-confirm]");
     if (!target) {
       return;
     }
@@ -1266,8 +798,6 @@
       closeTaskPanel();
     } else if (target.hasAttribute("data-new-task")) {
       openNewTaskPanel(target.getAttribute("data-due-date"));
-    } else if (target.hasAttribute("data-theme-choice")) {
-      vtodoSetTheme(target.getAttribute("data-theme-choice"));
     }
   }, true);
 
@@ -1295,11 +825,6 @@
   });
 
   document.addEventListener("htmx:configRequest", function (event) {
-    var csrfToken = getCsrfToken();
-    if (csrfToken) {
-      event.detail.headers["X-CSRFToken"] = csrfToken;
-    }
-
     var panel = document.getElementById("task-panel-content");
     if (panel && event.detail.elt && panel.contains(event.detail.elt)) {
       Object.assign(event.detail.headers, panelWorkspaceHeaders());
@@ -1307,37 +832,15 @@
 
     syncEditorValue(event, notesEditor, "task-notes-editor", "notes");
     syncEditorValue(event, commentEditor, "task-comment-editor", "body");
-    flushTagInputFields(event);
-  });
-
-  // Clear filters and saved-view loads change the search; keep the form's copy in step.
-  document.addEventListener("boardSearchSync", function (event) {
-    var input = document.getElementById("board-filter-q");
-    if (input) {
-      input.value = event.detail.q;
-    }
   });
 
   document.addEventListener("htmx:afterSettle", function (event) {
-    initTagInputs(event.target);
-    initAssigneePickers(event.target);
-
     if (event.target.id === "task-panel-content") {
       var panel = document.getElementById("task-panel");
       if (panel && panel.classList.contains("open")) {
         initTaskEditors();
       }
     }
-  });
-
-  document.addEventListener("click", function (event) {
-    if (event.target.closest(".tag-input")) {
-      return;
-    }
-    document.querySelectorAll(".tag-input-suggestions:not([hidden])").forEach(function (list) {
-      list.hidden = true;
-      list.innerHTML = "";
-    });
   });
 
   document.addEventListener("htmx:afterRequest", function (event) {
@@ -1487,7 +990,6 @@
       return;
     }
     root.classList.add("is-selecting");
-    closeOpenDisclosures(null);
     var box = row && row.querySelector(".task-row-select");
     if (box) {
       box.checked = true;
@@ -1641,279 +1143,29 @@
     }
   });
 
-  // --- the toolbar: Filter menu, chips and shortcuts (app/views/task_tools.blood) -----
-  // The Filter menu is a box over panes: the root lists fields, and each
-  // field's pane lists checkboxes. Typing in the box shows every field and
-  // value that matches, and offers to search titles for the text.
-  function filterMenu() {
-    return document.querySelector("#board-filter [data-filter-menu]");
-  }
-
-  function filterMenuText(el) {
-    return (el.getAttribute("data-menu-text") || el.textContent || "").toLowerCase();
-  }
-
-  // Show `pane` ("" is the root) narrowed to `query`.
-  function showFilterPane(menu, pane, query) {
-    query = (query || "").trim();
-    var needle = query.toLowerCase();
-    menu.setAttribute("data-pane", pane);
-    var searching = needle !== "";
-    menu.classList.toggle("is-searching", searching);
-    var anyMatch = false;
-    menu.querySelectorAll("[data-menu-pane]").forEach(function (el) {
-      var name = el.getAttribute("data-menu-pane");
-      if (!searching) {
-        el.hidden = name !== pane;
-        el.querySelectorAll("[data-menu-open], [data-menu-option]").forEach(function (item) {
-          item.hidden = false;
-        });
-        return;
-      }
-      var shown = 0;
-      el.querySelectorAll("[data-menu-open], [data-menu-option]").forEach(function (item) {
-        var match = filterMenuText(item).indexOf(needle) !== -1;
-        item.hidden = !match;
-        if (match) {
-          shown += 1;
-        }
-      });
-      // The root always shows, for its "Search titles for …" line.
-      el.hidden = name !== "" && shown === 0;
-      anyMatch = anyMatch || shown > 0;
-    });
-    var hit = menu.querySelector("[data-filter-search]");
-    if (hit) {
-      hit.hidden = !searching;
-      menu.querySelector("[data-filter-search-text]").textContent = query;
-    }
-    menu.querySelectorAll("[data-menu-heading], [data-menu-browse]").forEach(function (el) {
-      el.hidden = searching;
-    });
-    var nothing = menu.querySelector("[data-menu-nothing]");
-    if (nothing) {
-      nothing.hidden = !searching || anyMatch;
-    }
-  }
-
-  function resetFilterMenu(menu, focus, pane) {
-    var box = menu.querySelector("[data-filter-menu-q]");
-    box.value = "";
-    showFilterPane(menu, pane || "", "");
-    if (focus) {
-      var first = pane ? menu.querySelector('[data-menu-pane="' + pane + '"] input, [data-menu-pane="' + pane + '"] [data-menu-option]') : null;
-      (first || box).focus({ preventScroll: true });
-    }
-  }
-
-  // Open the Filter menu, at a field's pane if given ("search" puts the
-  // current search in the box).
-  function openFilterMenu(pane) {
-    var menu = filterMenu();
-    if (!menu) {
-      return;
-    }
-    closeOpenDisclosures(menu);
-    menu.classList.add("open");
-    menu.previousElementSibling.setAttribute("aria-expanded", "true");
-    if (pane === "search") {
-      var q = document.getElementById("board-filter-q");
-      resetFilterMenu(menu, true);
-      var box = menu.querySelector("[data-filter-menu-q]");
-      box.value = q ? q.value : "";
-      box.select();
-      showFilterPane(menu, "", box.value);
-      return;
-    }
-    resetFilterMenu(menu, true, pane);
-  }
-
-  function searchTitles(text) {
-    var form = document.getElementById("board-filter-form");
-    var q = document.getElementById("board-filter-q");
-    if (!form || !q || !window.htmx) {
-      return;
-    }
-    q.value = text.trim();
-    window.htmx.trigger(form, "change");
-  }
-
-  document.addEventListener("input", function (event) {
-    if (event.target.matches && event.target.matches("[data-filter-menu-q]")) {
-      var menu = event.target.closest("[data-filter-menu]");
-      showFilterPane(menu, "", event.target.value);
-    }
-  });
-
+  // A key clicks the button or link that names it in aria-keyshortcuts: F or / opens Filter, V goes from the List to
+  // the Board and back. Not while typing, or while something lies above the page.
   document.addEventListener("keydown", function (event) {
-    var box = event.target.matches && event.target.matches("[data-filter-menu-q]") ? event.target : null;
-    if (box && event.key === "Enter") {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.target.isContentEditable ||
+        event.target.matches("input, textarea, select") || document.body.classList.contains("panel-open") ||
+        document.querySelector("dialog[open], :popover-open")) {
+      return;
+    }
+    var shortcut = document.querySelector('[aria-keyshortcuts~="' + CSS.escape(event.key.toUpperCase()) + '"]');
+    if (shortcut) {
       event.preventDefault();
-      if (box.value.trim()) {
-        searchTitles(box.value);
-        box.value = "";
-      }
-      return;
+      shortcut.click();
     }
-    if (box && event.key === "ArrowDown") {
-      var menu = box.closest("[data-filter-menu]");
-      var next = Array.prototype.find.call(
-        menu.querySelectorAll("[data-menu-open], [data-menu-option], [data-filter-search]"),
-        function (item) { return item.offsetParent !== null; }
-      );
-      if (next) {
-        event.preventDefault();
-        (next.querySelector("input") || next).focus();
-      }
-      return;
-    }
-    // In a field's pane, Escape or Backspace goes back to the fields.
-    var inMenu = event.target.closest && event.target.closest("[data-filter-menu]");
-    if (inMenu && inMenu.getAttribute("data-pane") && !box &&
-        (event.key === "Escape" || event.key === "Backspace")) {
-      event.preventDefault();
-      event.stopPropagation();
-      resetFilterMenu(inMenu, true);
-      return;
-    }
-    // F or / opens Filter, V switches List and Board. Not while typing.
-    if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) {
-      return;
-    }
-    var t = event.target;
-    if (t.isContentEditable || (t.matches && t.matches("input, textarea, select")) ||
-        document.body.classList.contains("panel-open") || document.querySelector("dialog[open]")) {
-      return;
-    }
-    if (!document.getElementById("board-filter")) {
-      return;
-    }
-    if (event.key === "f" || event.key === "F" || event.key === "/") {
-      event.preventDefault();
-      openFilterMenu("");
-    } else if (event.key === "v" || event.key === "V") {
-      var other = document.querySelector("#board-filter .view-tabs a:not(.is-active)");
-      if (other) {
-        event.preventDefault();
-        window.location.href = other.href;
-      }
-    }
-  }, true);
-
-  document.addEventListener("click", function (event) {
-    if (!event.target.closest) {
-      return;
-    }
-    var open = event.target.closest("[data-menu-open]");
-    if (open) {
-      resetFilterMenu(open.closest("[data-filter-menu]"), true, open.getAttribute("data-menu-open"));
-      return;
-    }
-    var back = event.target.closest("[data-menu-back]");
-    if (back) {
-      resetFilterMenu(back.closest("[data-filter-menu]"), true);
-      return;
-    }
-    var hit = event.target.closest("[data-filter-search]");
-    if (hit) {
-      var box = hit.closest("[data-filter-menu]").querySelector("[data-filter-menu-q]");
-      searchTitles(box.value);
-      box.value = "";
-      return;
-    }
-    var chipOpen = event.target.closest("[data-filter-open]");
-    if (chipOpen) {
-      event.preventDefault();
-      event.stopPropagation();
-      openFilterMenu(chipOpen.getAttribute("data-filter-open"));
-    }
-  }, true);
-
-  // × on a chip drops that filter: all of a field's values, or one tag.
-  document.addEventListener("click", function (event) {
-    var chip = event.target.closest && event.target.closest("[data-filter-drop]");
-    if (!chip || !window.htmx) {
-      return;
-    }
-    var field = chip.getAttribute("data-filter-drop");
-    var form = document.getElementById("board-filter-form");
-    if (field === "show_done") {
-      var done = document.querySelector('input[type="checkbox"][name="show_done"]');
-      if (done) {
-        done.checked = true;
-        window.htmx.trigger(done, "change");
-      }
-      return;
-    }
-    if (!form) {
-      return;
-    }
-    if (field === "q") {
-      document.getElementById("board-filter-q").value = "";
-    } else {
-      var value = chip.getAttribute("data-value");
-      form.querySelectorAll('input[name="' + field + '"]').forEach(function (input) {
-        if (value === null || input.value === value) {
-          input.checked = false;
-        }
-      });
-    }
-    window.htmx.trigger(form, "change");
   });
 
-  // The toolbar is redrawn after each change it makes: keep its open menu
-  // open, at the same pane, with the same text and focus.
-  document.addEventListener("htmx:oobBeforeSwap", function (event) {
-    if (event.detail.target.id !== "board-filter") {
-      return;
-    }
-    var open = event.detail.target.querySelector(".filter-bar-popover.open[data-popover]");
-    if (!open) {
-      return;
-    }
-    var keep = { name: open.getAttribute("data-popover") };
-    if (open.matches("[data-filter-menu]")) {
-      var box = open.querySelector("[data-filter-menu-q]");
-      keep.pane = open.getAttribute("data-pane") || "";
-      keep.query = box.value;
-      var focused = document.activeElement;
-      if (focused === box) {
-        keep.focus = "box";
-      } else if (focused && open.contains(focused) && focused.name) {
-        keep.focus = { name: focused.name, value: focused.value };
-      }
-    }
-    event.detail.keepPopover = keep;
-  });
-  document.addEventListener("htmx:oobAfterSwap", function (event) {
-    var keep = event.detail.keepPopover;
-    if (!keep) {
-      return;
-    }
-    delete event.detail.keepPopover;
-    var again = document.querySelector('#board-filter [data-popover="' + keep.name + '"]');
-    if (!again) {
-      return;
-    }
-    again.classList.add("open");
-    if (again.previousElementSibling) {
-      again.previousElementSibling.setAttribute("aria-expanded", "true");
-    }
-    if (keep.pane === undefined) {
-      return;
-    }
-    var box = again.querySelector("[data-filter-menu-q]");
-    box.value = keep.query || "";
-    showFilterPane(again, keep.pane, box.value);
-    if (keep.focus === "box") {
-      box.focus({ preventScroll: true });
-    } else if (keep.focus) {
-      var same = Array.prototype.find.call(
-        again.querySelectorAll('input[name="' + keep.focus.name + '"]'),
-        function (input) { return input.value === keep.focus.value; }
-      );
-      if (same) {
-        same.focus({ preventScroll: true });
+  // A chip opens the Filter menu at its field, by clicking that field in the menu.
+  document.addEventListener("click", function (event) {
+    var chip = event.target.closest("[data-filter-open]");
+    if (chip) {
+      document.getElementById("filter-button").click();
+      var field = document.getElementById(chip.getAttribute("data-filter-open"));
+      if (field) {
+        field.click();
       }
     }
   });
@@ -1941,5 +1193,4 @@
   window.openNewTaskPanel = openNewTaskPanel;
   window.vtodoPanelWorkspaceHeaders = panelWorkspaceHeaders;
   window.closeTaskPanel = closeTaskPanel;
-  window.vtodoSetTheme = vtodoSetTheme;
 })();

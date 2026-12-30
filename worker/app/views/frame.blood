@@ -67,7 +67,10 @@ pub fn app_page(ctx: PageCtx, title: str, shell: Shell, person: Person, class: s
         scripts.push(deferred_script("telemetry.js").attr("data-dsn", dsn).attr("data-release", cf.Vars.get("SENTRY_RELEASE") ?? "")
             .attr("data-environment", cf.Vars.get("SENTRY_ENVIRONMENT") ?? "production"))
     }
-    for name in ["vendor/htmx-2.0.4.min.js", "app.js", "attachments.js"] { scripts.push(deferred_script(name)) }
+    for name in ["vendor/htmx-2.0.4.min.js", "vendor/blood-web/blood-tap.min.js", "app.js", "attachments.js"] { scripts.push(deferred_script(name)) }
+    // The islands (packages/islands), which are ready by the time that a panel needs them.
+    scripts.push(web.Head.Tag.script(static_url("vendor/blood-web/blood-boot.min.js"), true))
+    scripts.push(web.Head.Tag.link("prefetch", static_url("islands.wasm")).attr("as", "fetch"))
     page(title, move scripts) { v =>
         icon_set(mut v)
         v.div(class: "app-shell") { v =>
@@ -140,7 +143,7 @@ fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
                 }
             }
             if shell.active_workspace.is_some() {
-                for space in shell.project_nav { workspace_group(ctx.csrf, space, mut v) }
+                for space in shell.project_nav { workspace_group(space, mut v) }
                 v.nav(class: "sidebar-group", label: "Workspaces") { v =>
                     v.link("/workspaces/new/", class: "nav-link nav-link--quiet") { v =>
                         icon("people", "i sm", mut v)
@@ -225,15 +228,16 @@ fn confirm_modal(mut v: web.View<()>) {
 
 /// From vTodo to vJournal.
 fn app_switcher(journal_url: str, mut v: web.View<()>) {
-    v.div(class: "user-menu app-switcher") { v =>
+    v.div(class: "app-switcher") { v =>
         v.attr("hx-boost", "false")
         v.el("button", class: "round-btn app-switcher-toggle", label: "Switch app", title: "Switch app") { v =>
             v.attr("type", "button")
-            v.attr("data-disclosure-toggle", "")
-            v.attr("aria-haspopup", "true")
+            v.attr("popovertarget", "app-menu")
+            v.attr("aria-haspopup", "menu")
             icon("switch", "i sm", mut v)
         }
-        v.div(class: "user-menu-popover", role: "menu", label: "Apps") { v =>
+        v.div(id: "app-menu", class: "menu-popover app-menu", role: "menu", label: "Apps") { v =>
+            v.attr("popover", "")
             v.link("/", class: "user-menu-link is-active", role: "menuitem") { v =>
                 v.attr("aria-current", "true")
                 v.span(class: "menu-text") { v => v.text("vTodo") }
@@ -250,7 +254,7 @@ fn app_switcher(journal_url: str, mut v: web.View<()>) {
 }
 
 /// A workspace with its Inbox and its projects.
-fn workspace_group(csrf: str, space: NavSpace, mut v: web.View<()>) {
+fn workspace_group(space: NavSpace, mut v: web.View<()>) {
     v.el("details", class: "sidebar-group project-group") { v =>
         v.attr("data-project-group", "${space.ws_id}")
         v.attr("open", "")
@@ -278,18 +282,17 @@ fn workspace_group(csrf: str, space: NavSpace, mut v: web.View<()>) {
                     if project.open_count != 0 { v.span(class: "nav-count") { v => v.text("${project.open_count}") } }
                 }
             }
-            if space.can_write { new_project(csrf, space, mut v) }
+            if space.can_write { new_project(space, mut v) }
         }
     }
 }
 
 fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.View<()>) {
-    v.div(class: "sidebar-foot user-menu frame-account-menu") { v =>
-        v.el("button", class: "frame-account-trigger user-menu-toggle", label: "Account menu", title: "Account menu") { v =>
+    v.div(class: "sidebar-foot frame-account-menu") { v =>
+        v.el("button", class: "frame-account-trigger", label: "Account menu", title: "Account menu") { v =>
             v.attr("type", "button")
-            v.attr("data-disclosure-toggle", "")
+            v.attr("popovertarget", "account-menu")
             v.attr("aria-haspopup", "menu")
-            v.attr("aria-expanded", "false")
             if person.avatar_url.len() > 0 {
                 v.el("img", class: "frame-account-avatar") { v => v.attr("src", person.avatar_url); v.attr("alt", "") }
             } else {
@@ -298,7 +301,8 @@ fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.Vi
             v.span(class: "frame-account-name") { v => v.text(person.name()) }
             icon("more-h", "i sm", mut v)
         }
-        v.div(class: "frame-popover user-menu-popover", role: "menu", label: "Account") { v =>
+        v.div(id: "account-menu", class: "frame-popover menu-popover", role: "menu", label: "Account") { v =>
+            v.attr("popover", "")
             v.div(class: "frame-popover-head") { v =>
                 v.div(class: "frame-popover-name") { v => v.text(person.name()) }
                 v.div(class: "frame-popover-sub") { v => v.text(person.username) }
@@ -321,7 +325,6 @@ fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.Vi
                 v.attr("method", "post")
                 v.attr("action", "/login/logout/")
                 v.attr("hx-boost", "false")
-                csrf_input(ctx.csrf, mut v)
                 v.el("button", class: "frame-popover-item frame-popover-danger", role: "menuitem") { v =>
                     v.attr("type", "submit")
                     icon("logout", "i sm", mut v)
@@ -332,13 +335,13 @@ fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.Vi
     }
 }
 
-/// static/app.js marks the one that is on.
+/// Auto follows the device. static/theme.js applies the choice and marks the one that is on.
 pub fn theme_switch(class: str, mut v: web.View<()>) {
     v.div(class: class, role: "group", label: "Theme") { v =>
         for theme in [("system", "monitor", "Auto"), ("light", "sun", "Light"), ("dark", "moon", "Dark")] {
             v.el("button") { v =>
                 v.attr("type", "button")
-                v.attr("data-theme-choice", theme.0)
+                v.tap(.DocAttr { name: "data-theme-choice", value: theme.0.clone(), remember: true })
                 v.attr("aria-pressed", "false")
                 icon(theme.1, "i sm", mut v)
                 v.span { v => v.text(theme.2) }
@@ -347,7 +350,7 @@ pub fn theme_switch(class: str, mut v: web.View<()>) {
     }
 }
 
-fn new_project(csrf: str, space: NavSpace, mut v: web.View<()>) {
+fn new_project(space: NavSpace, mut v: web.View<()>) {
     v.el("details", class: "new-project") { v =>
         v.el("summary", class: "nav-link nav-link--quiet") { v =>
             icon("plus", "i sm", mut v)
@@ -356,7 +359,6 @@ fn new_project(csrf: str, space: NavSpace, mut v: web.View<()>) {
         v.el("form", class: "new-project-form") { v =>
             v.attr("method", "post")
             v.attr("action", "/projects/new/")
-            csrf_input(csrf, mut v)
             hidden_input("workspace", "${space.ws_id}", mut v)
             v.el("input") { v =>
                 v.attr("aria-label", "Project name in ${space.name}")

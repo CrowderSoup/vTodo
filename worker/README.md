@@ -23,7 +23,9 @@ reached through a service binding.
   fetch, crypto. Built on blood-web
 - `packages/cf_host/` — the JavaScript side of that: `cloudflare.js`, and blood-web's
   `blood-worker.js` with host functions added
-- `packages/worker/` — what the module exports: requests, object operations
+- `packages/islands/` — the parts of a page that react while someone uses them. See below
+- `packages/worker/` — what the Worker's module exports: requests, object operations
+- `packages/browser/` — the browser's module, `islands.wasm`: the islands
 - `packages/vsuite/` — sign-in, sessions, addresses, mail and sorting
 - `worker.js` — the entry point around the Blood module: gzip, headers, live updates, the object's class
 - `migrations/` — the database, as numbered SQL files. Each runs once, when the object starts
@@ -65,6 +67,15 @@ pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
 - `id`, `class`, `title` and `label` can be arguments when the text is fixed or a variable. Text that is put together,
   like `"task-${id}"`, goes in the body: `v.attr("id", "task-${id}")`.
 - blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/app.js` listens for.
+
+What reacts to every key or click, like the tag input, is an island: a blood-web `App` in `packages/islands/`, with its
+state, its messages and its tests in one file. A view draws it with `v.mount`, so it is in the page from the start, and
+in the browser `islands.wasm` takes over. To add one, also name it in `packages/browser/browser.blood`.
+
+- Menus are the browser's popovers (`popover`, `popovertarget`), and copying text is `v.tap(.Copy { .. })`. They need
+  no island.
+- An island's inputs are part of the form around it, which htmx sends.
+- Don't let htmx swap something inside an island: swap all of it, or something beside it.
 
 ## Operations on the object
 

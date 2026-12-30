@@ -314,15 +314,17 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         if action == "filter" {
             let cfgs = filter_to_config(mut_f.clone())
             // posted values
-            let tags_p = param_list(params.clone(), "tags")
+            // × on a chip: the filter to leave out.
+            let drop = param_get(params.clone(), "drop")
+            let tags_p = if drop == "tags" { [] } else { param_list(params.clone(), "tags") }
             let ex_p = param_list(params.clone(), "exclude_tags")
-            let due_p = param_list(params.clone(), "due")
+            let due_p = if drop == "due" { [] } else { param_list(params.clone(), "due") }
             let mut_fields_parts: Vec<str> = []
             match params.clone() {
                 .Object { keys, values } => {
                     for i in 0..keys.len() {
                         let k = keys[i].clone()
-                        if k.starts_with("field_f") && is_digits(k[7..k.len()].clone()) {
+                        if k != drop && k.starts_with("field_f") && is_digits(k[7..k.len()].clone()) {
                             let vals = param_list(params.clone(), k.clone())
                             let arr: Vec<str> = []
                             for v in vals { arr.push(json_str(v.clone())) }
@@ -332,13 +334,13 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
                 },
                 _ => {},
             }
-            let qv = param_get(params.clone(), "q")
+            let qv = if drop == "q" { "" } else { param_get(params.clone(), "q") }
             let sd = param_list(params.clone(), "show_done")
-            let show_done_val = if sd.len() == 0 { true } else { sd[sd.len() - 1] != "0" }
+            let show_done_val = if sd.len() == 0 || drop == "show_done" { true } else { sd[sd.len() - 1] != "0" }
             let tags_j: Vec<str> = []
             for x in tags_p.clone() { tags_j.push(json_str(x.clone())) }
             let ex_j: Vec<str> = []
-            for x in ex_p.clone() { ex_j.push(json_str(x.clone())) }
+            for x in ex_p.clone() { if drop != "exclude_tags:$x" { ex_j.push(json_str(x.clone())) } }
             let due_j: Vec<str> = []
             for x in due_p.clone() { due_j.push(json_str(x.clone())) }
             let posted_cfg = json_obj([
@@ -357,10 +359,6 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             mut_f.show_done = posted_f.show_done
             mut_f.fields = posted_f.fields.clone()
             let _ = cfgs
-            let has_q = param_has(params.clone(), "q")
-            if !has_q {
-                mut_resp = action_ok(200, json_obj([("kind", json_str(action.clone())), ("sync_q", json_str(mut_f.q.clone()))]), "null".clone());
-            }
         } else if action == "filter_add_tag" || action == "filter_exclude_tag" {
             let tag = vsuite.trim(param_get(params.clone(), "tag"))
             if tag.len() > 0 {
@@ -429,8 +427,8 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         }
         let rview = if action == "group_toggle" { "list".clone() } else { view.clone() }
         let sn = page_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), bws)?;
-        let kind = if action == "filter" && param_has(params.clone(), "q") { "filter_plain".clone() } else if action == "filter" { "filter_sync".clone() } else { action.clone() }
-        mut_resp = action_ok(200, json_obj([("kind", json_str(kind)), ("sync_q", json_str(mut_f.q.clone())), ("view", json_str(rview)), ("session_changed", json_bool(mut_sess != sess_raw))]), sn);
+        let in_menu = action == "layout" || (param_has(params.clone(), "from_menu") && !param_has(params.clone(), "drop"))
+        mut_resp = action_ok(200, json_obj([("kind", json_str(action.clone())), ("in_menu", json_bool(in_menu)), ("view", json_str(rview)), ("session_changed", json_bool(mut_sess != sess_raw))]), sn);
     } else if action == "saved_filter_save" || action == "saved_filter_load" || action == "saved_filter_delete" {
         let board: i64 = parse_int(param_get(params.clone(), "board_id"), 0)
         let pk: i64 = parse_int(param_get(params.clone(), "pk"), 0)
@@ -442,7 +440,6 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         let (mut_ws, found) = board_of_workspace(o, board)?
         if !found || !raw_member(o, uid, mut_ws)? { return action_error(404, "No such saved view.") }
         if (action == "saved_filter_save" || action == "saved_filter_delete") && !role_can_admin(membership_role(o, uid, mut_ws)?) { return action_error(403, "You can't change this workspace.") }
-        let sync_q = ""
         if action == "saved_filter_save" {
             let name = vsuite.trim(param_get(params.clone(), "name"))
             if name.len() > 0 {
@@ -467,7 +464,6 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
             let loaded = filter_from_text(rows[0].text("filter_config"))
             loaded.project = cur.project.clone()
             loaded.hidden_props = cur.hidden_props.clone()
-            sync_q = loaded.q.clone()
             mut_sess = save_filter_to_session(mut_sess_doc.clone(), board, loaded)
             mut_sess_doc = parse_json(mut_sess.clone()) ?? mut_sess_doc
             if mut_sess != sess_raw {
@@ -477,7 +473,7 @@ pub fn web_action(o: cf.Durable, args_json: str) -> str needs { cf.Sockets, cf.S
         let rview = if view == "list" { "list".clone() } else { "board".clone() }
         let sn = page_snapshot(o, token.clone(), rview.clone(), query.clone(), now_iso.clone(), ws_header.clone(), today.clone(), admin.clone(), mut_ws)?;
         let kind = if action == "saved_filter_load" { "saved_filter_load".clone() } else { action.clone() }
-        mut_resp = action_ok(200, json_obj([("kind", json_str(kind)), ("sync_q", json_str(sync_q.clone())), ("view", json_str(rview)), ("session_changed", json_bool(mut_sess != sess_raw))]), sn);
+        mut_resp = action_ok(200, json_obj([("kind", json_str(kind)), ("view", json_str(rview)), ("session_changed", json_bool(mut_sess != sess_raw))]), sn);
     } else if action == "lane_hide" {
         let lane_key = param_get(params.clone(), "lane_key")
         let (lkind, lpk, _lval) = parse_lane_key(lane_key.clone())
@@ -1567,7 +1563,6 @@ fn form_params(body: str) -> str {
     let keys: Vec<str> = []
     let vals: Vec<Vec<str>> = []
     for p in pairs {
-        if p.key == "csrfmiddlewaretoken" { continue }
         let mut_idx: i64 = -1
         for i in 0..keys.len() { if keys[i] == p.key { mut_idx = i.to_i64() } }
         if mut_idx < 0 {
@@ -1603,16 +1598,9 @@ fn path_segs(path: str) -> Vec<str> {
 
 fn json_error_answer(out: str) -> std.json.Value { parse_json(out.clone()) ?? std.json.Value.Null }
 
-fn action_sync_header(q: str) -> str {
-    "{\"boardSearchSync\": {\"q\": ${json_quote(q, true)}}}"
-}
-
 fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, html: str, token: str) {
     if value_bool(json_at(act.clone(), "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
-    }
-    if html.contains("name=\"csrfmiddlewaretoken\"") {
-        res.headers.add("set-cookie", csrf_cookie_header(ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms))
     }
 }
 
@@ -1715,9 +1703,6 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
     else { html = action_html(ctx, kind, act, json_at(data, "snapshot"), str_arg(act, "view", view))? }
     let form_status = if kind == "panel_create" { i64_arg(act, "http_status", 200).to_u16() } else { 200 }
     let res = html_page(form_status, html, origin, true)
-    if is_filter_action(kind) && ctx.csrf_new { attach_csrf(mut res, ctx.origin.clone(), ctx.csrf.clone(), ctx.now_ms) }
-    // The search box on the page shows what is searched for now.
-    if kind == "filter_sync" || kind == "saved_filter_load" { hx_trigger_after_swap(mut res, action_sync_header(str_arg(act, "sync_q", ""))) }
     let trigger = str_arg(act, "trigger", "")
     if trigger.len() > 0 { hx_trigger(mut res, trigger) }
     action_finish_cookies(ctx, mut res, act, html, token)
@@ -1725,8 +1710,8 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method
 }
 
 /// What changes which tasks are shown, or how. The Board or the List is drawn again.
-const FILTER_ACTIONS: [str; 11] = [
-    "filter_sync", "filter_plain", "filter_add_tag", "filter_exclude_tag", "layout", "group_toggle", "lane_hide", "archive_done",
+const FILTER_ACTIONS: [str; 10] = [
+    "filter", "filter_add_tag", "filter_exclude_tag", "layout", "group_toggle", "lane_hide", "archive_done",
     "saved_filter_save", "saved_filter_load", "saved_filter_delete",
 ]
 
@@ -1742,10 +1727,11 @@ fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Valu
     let mode = str_arg(act, "mode", "")
     if is_filter_action(kind) {
         let v = build_view(ctx, snap, view, ctx.now_ms)?
-        return if view == "list" { list_filtered(v) } else { board_filtered(v) }
+        let in_menu = bool_of(act, "in_menu")
+        return if view == "list" { list_filtered(v, in_menu) } else { board_filtered(v, in_menu) }
     }
     match kind {
-        "bulk" | "list_move_workspace" => list_filtered(build_view(ctx, snap, "list", ctx.now_ms)?),
+        "bulk" | "list_move_workspace" => list_filtered(build_view(ctx, snap, "list", ctx.now_ms)?, false),
         "task_create" | "task_update" | "view_detail" => lone_card(doc),
         "view_edit" => card_form(ctx, doc)?,
         "view_panel" => task_panel(ctx, doc)?,
@@ -1880,8 +1866,7 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
     }
     if path == "/login/logout/" {
         if actual_method == "POST" {
-            let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-            if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+            if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
             let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
             if token.len() > 0 {
                 let _ = Data.call("logout", json_obj([("token", json_str(token.clone()))]))?
@@ -1941,10 +1926,9 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
         else if segs.len() == 2 && segs[1] == "move-workspace" { action = "list_move_workspace".clone() }
     }
     if action.len() == 0 { return .None }
-    // CSRF middleware runs before the view (and before the login check).
+    // Before the login check.
     if actual_method != "GET" && actual_method != "HEAD" && actual_method != "OPTIONS" && actual_method != "TRACE" {
-        let (ok, no_cookie, no_referer) = csrf_check(req.clone(), origin.clone())?
-        if !ok { return .Some(csrf_forbidden(origin.clone(), no_cookie, no_referer)?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
     }
     // View selection for shared board/list/task actions.
     let hx_path = path_of_url(req.header("hx-current-url") ?? "")

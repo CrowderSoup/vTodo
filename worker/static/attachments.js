@@ -12,13 +12,6 @@
 
   var MAX_BYTES = 25 * 1024 * 1024;
 
-  function csrfToken() {
-    var input = document.querySelector("input[name=csrfmiddlewaretoken]");
-    if (input) return input.value;
-    var match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
-    return match ? decodeURIComponent(match[1]) : "";
-  }
-
   function fail(message) {
     var err = new Error(message);
     err.userMessage = message;
@@ -39,7 +32,7 @@
     return fetch(startUrl, {
       method: "POST",
       credentials: "same-origin",
-      headers: Object.assign({ "Content-Type": "application/json", "X-CSRFToken": csrfToken() }, panelHeaders()),
+      headers: Object.assign({ "Content-Type": "application/json" }, panelHeaders()),
       body: JSON.stringify({ filename: file.name, content_type: file.type, size: file.size }),
     })
       .then(function (resp) {
@@ -135,7 +128,7 @@
           return fetch(finishUrl, {
             method: "POST",
             credentials: "same-origin",
-            headers: Object.assign({ "X-CSRFToken": csrfToken(), "HX-Request": "true" }, panelHeaders()),
+            headers: Object.assign({ "HX-Request": "true" }, panelHeaders()),
             body: form,
           }).then(function (resp) {
             return resp.text().then(function (html) {

@@ -104,7 +104,7 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await go(page, "/board/");
 	const before = await ids(page.locator(".task-card"));
 	await page.keyboard.press("f");
-	await page.waitForSelector("[data-filter-menu].open");
+	await page.waitForSelector("#filter-menu:popover-open");
 	await page.keyboard.type("week");
 	await page.keyboard.press("Enter");
 	await settle(page);
@@ -115,9 +115,125 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await page.waitForURL(/\/list\//);
 	await settle(page);
 	await page.keyboard.press("/");
-	await page.waitForSelector("[data-filter-menu].open");
+	await page.waitForSelector("#filter-menu:popover-open");
 	await page.keyboard.press("ArrowDown");
-	expect(await page.evaluate(() => document.activeElement.matches("[data-menu-open], [data-menu-option], [data-filter-search]"))).toBe(true);
+	await expect(page.locator("#filter-menu .menu-item:focus")).toHaveCount(1);
+});
+
+test("the Filter menu stays open while boxes are checked, and the chips change and drop the filters", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	const menu = page.locator("#filter-menu"), count = page.locator("#filter-button .filter-count-badge"), chips = page.locator("#filter-chips .filter-chip");
+	const box = menu.getByRole("textbox"), rows = page.locator(".task-row[data-task-id]");
+	const all = await ids(rows);
+	await page.keyboard.press("f");
+	await expect(box).toBeFocused();
+	await menu.locator("#filter-by-tags").click();
+	const tags = menu.getByRole("group", { name: "Tags" });
+	await expect(tags.getByRole("checkbox").first()).toBeFocused();
+	await tags.getByRole("checkbox").first().check();
+	await settle(page);
+	await expect(menu).toBeVisible();
+	await expect(tags.getByRole("checkbox").first()).toBeFocused();
+	await expect(count).toHaveText("1");
+	await expect(chips).toHaveCount(1);
+	const tagged = await ids(rows);
+	expect(tagged.length).toBeLessThan(all.length);
+	// Escape goes back to the fields first, and then closes the menu.
+	await page.keyboard.press("Escape");
+	await expect(box).toBeFocused();
+	await expect(menu.locator("#filter-by-tags .menu-count")).toHaveText("1");
+	await box.fill("plan");
+	await page.keyboard.press("Enter");
+	await settle(page);
+	await expect(count).toHaveText("2");
+	await expect(chips).toHaveCount(2);
+	await page.keyboard.press("Escape");
+	await expect(menu).toBeHidden();
+	// A chip opens the menu at its filter.
+	await chips.filter({ hasText: "Title" }).getByRole("button", { name: "Title" }).click();
+	await expect(box).toHaveValue("plan");
+	await page.keyboard.press("Escape");
+	await chips.filter({ hasText: "Tags" }).getByRole("button", { name: "Tags", exact: true }).click();
+	await expect(tags.getByRole("checkbox").first()).toBeChecked();
+	await page.mouse.click(900, 700);
+	await page.getByRole("button", { name: /^Clear search/ }).click();
+	await settle(page);
+	expect(await ids(rows)).toEqual(tagged);
+	// The way tasks are shown changes with its menu open too.
+	await page.getByRole("button", { name: "Display" }).click();
+	await page.getByRole("switch", { name: "Show done tasks" }).uncheck();
+	await settle(page);
+	await page.locator("#display-menu .list-sort-dir").click();
+	await settle(page);
+	await expect(page.locator("#display-menu .list-sort-dir")).toHaveText("↓");
+	await page.keyboard.press("Escape");
+	await page.getByRole("button", { name: "Show done tasks" }).click();
+	await settle(page);
+	await page.getByRole("button", { name: "Stop filtering by Tags" }).click();
+	await settle(page);
+	await expect(chips).toHaveCount(0);
+	await expect(count).toHaveCount(0);
+	await page.reload();
+	await settle(page);
+	expect((await ids(rows)).sort()).toEqual(all.sort());
+});
+
+test("tags and who does it are picked by typing, with the keyboard and with the mouse", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/board/");
+	await editTask(page, 111);
+	const form = page.locator(`${PANEL} #task-panel-form`);
+	const tags = form.locator("#task-panel-tags"), tag = form.locator("#task-panel-tags-field");
+	const chips = form.locator(".tag-input:not(.assignee-picker) .tag-chip-label");
+	const list = form.locator(".tag-input:not(.assignee-picker) .tag-input-suggestions");
+	const before = await chips.allTextContents();
+	await tag.pressSequentially("one,");
+	await tag.pressSequentially("ONE");
+	await page.keyboard.press("Enter");
+	await expect(chips).toHaveText([...before, "one"]);
+	await tag.press("Backspace");
+	await expect(chips).toHaveText(before);
+	await tag.press("a");
+	await tag.press("Backspace");
+	const suggested = list.locator("button").first(), name = await suggested.textContent();
+	await suggested.click();
+	await expect(chips).toHaveText([...before, name]);
+	await expect(tag).toBeFocused();
+	await expect(list).toBeHidden();
+	// The first Escape closes the list, and the form stays.
+	await tag.press("a");
+	await tag.press("Backspace");
+	await expect(list).toBeVisible();
+	await tag.press("Escape");
+	await expect(list).toBeHidden();
+	await expect(form).toBeVisible();
+	await tag.pressSequentially("still typed");
+	await expect(tags).toHaveValue([...before, name, "still typed"].join(", "));
+
+	const picker = form.locator(".assignee-picker"), who = form.locator("#task-panel-assignee-field"), assignee = form.locator("#task-panel-assignee");
+	await who.click();
+	const second = await picker.getByRole("option").nth(1).locator("span").first().textContent();
+	await page.keyboard.press("ArrowDown");
+	await page.keyboard.press("ArrowDown");
+	await expect(picker.getByRole("option", { selected: true })).toContainText(second);
+	await page.keyboard.press("Enter");
+	await expect(picker.locator(".tag-chip-label")).toHaveText(second);
+	await expect(picker.getByRole("option")).toHaveCount(0);
+	await who.fill("nobody has this name");
+	await expect(picker.locator(".assignee-picker-empty")).toHaveText("No one matches “nobody has this name”");
+	await who.fill("");
+	await picker.getByRole("option").first().click();
+	const chosen = await assignee.inputValue();
+	expect(chosen).not.toBe("");
+	await save(page);
+	await go(page, "/board/");
+	await editTask(page, 111);
+	expect((await chips.allTextContents()).sort()).toEqual([...before, name, "still typed"].sort());
+	await expect(assignee).toHaveValue(chosen);
+	await picker.getByRole("button", { name: /^Unassign/ }).click();
+	await expect(assignee).toHaveValue("");
+	await expect(who).toBeFocused();
 });
 
 test("two people save the same task: each save changes only what that person changed", async ({ as }) => {
@@ -137,7 +253,7 @@ test("two people save the same task: each save changes only what that person cha
 
 test("two people save the same task: every kind of input, and a save that was refused first", async ({ as }) => {
 	const one = await as("owner"), two = await as("member");
-	const form = (page) => page.locator(PANEL).locator("#task-panel-form").evaluate((f) => Object.fromEntries([...new FormData(f)].filter(([name]) => !["csrfmiddlewaretoken", "was"].includes(name))));
+	const form = (page) => page.locator(PANEL).locator("#task-panel-form").evaluate((f) => Object.fromEntries([...new FormData(f)].filter(([name]) => name !== "was")));
 	for (const page of [one, two]) { await go(page, "/board/"); await editTask(page, 111); }
 	// The member's first try is refused: a person without a reason.
 	await saveWithoutReason(two);
@@ -146,7 +262,7 @@ test("two people save the same task: every kind of input, and a save that was re
 	await one.locator(`${PANEL} [name="due_date"]`).fill("2026-12-24");
 	await one.locator(`${PANEL} [name="recurrence_days"]`).fill("9");
 	await one.locator(`${PANEL} [name="recurrence_from"]`).selectOption("due_date");
-	await one.locator(`${PANEL} [data-tag-field]`).first().fill("fromowner");
+	await one.locator(`${PANEL} .tag-input-field`).first().fill("fromowner");
 	await one.locator(`${PANEL} [name="field_f11"]`).selectOption("opt-l");
 	await one.locator(`${PANEL} [name="field_f13"]`).fill("42");
 	await one.locator(`${PANEL} [name="field_f14"][type="checkbox"]`).click();
@@ -272,6 +388,58 @@ test("the sidebar changes the page without loading it anew", async ({ as }) => {
 	await expect(page.locator(PANEL)).toContainText("Own overdue no time");
 });
 
+test("a menu closes with Escape and with a click beside it, and one opens at a time", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	const open = page.locator(":popover-open");
+	for (const close of [() => page.keyboard.press("Escape"), () => page.mouse.click(700, 700)]) {
+		await page.getByRole("button", { name: "Account menu" }).click();
+		await expect(open).toHaveAttribute("id", "account-menu");
+		await page.getByRole("button", { name: "Display" }).click();
+		await expect(open).toHaveAttribute("id", "display-menu");
+		await close();
+		await expect(open).toHaveCount(0);
+	}
+});
+
+test("a task opens from the rest of a full day", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/calendar/?year=2026&month=11");
+	const more = page.locator(".calendar-day-more").first();
+	const cell = await page.locator(".calendar-day-cell").filter({ has: more }).first().boundingBox();
+	await more.click();
+	const list = page.locator(":popover-open");
+	const at = await list.boundingBox();
+	expect(at.x).toBeGreaterThanOrEqual(cell.x);
+	expect(at.x + at.width).toBeLessThanOrEqual(cell.x + cell.width);
+	expect(Math.abs(at.y - (cell.y + cell.height))).toBeLessThan(10);
+	await list.locator(".task-title-btn").first().click();
+	await page.waitForSelector(`${PANEL} .task-panel-header`);
+	await expect(list).toHaveCount(0);
+});
+
+test("the theme that someone picks stays, and Auto follows the device", async ({ as }) => {
+	const page = await as("owner");
+	const html = page.locator("html"), choice = (name) => page.locator("#account-menu").getByRole("button", { name });
+	// Picked in an earlier version of the app.
+	await page.addInitScript(() => { if (!localStorage.length) localStorage.setItem("vtodo-theme", "dark"); });
+	await go(page, "/list/");
+	await expect(html).toHaveAttribute("data-theme", "dark");
+	await page.getByRole("button", { name: "Account menu" }).click();
+	await expect(choice("Dark")).toHaveAttribute("aria-pressed", "true");
+	await choice("Light").click();
+	await page.locator(".sidebar").getByRole("link", { name: "My work" }).click({ force: true });
+	await settle(page);
+	await expect(html).toHaveAttribute("data-theme", "light");
+	await page.reload();
+	await expect(html).toHaveAttribute("data-theme", "light");
+	await page.getByRole("button", { name: "Account menu" }).click();
+	await expect(choice("Light")).toHaveAttribute("aria-pressed", "true");
+	await choice("Auto").click();
+	await page.emulateMedia({ colorScheme: "dark" });
+	await expect(html).toHaveAttribute("data-theme", "dark");
+});
+
 test("the API's documentation is drawn, and tries out a request", async ({ as }) => {
 	const page = await as("owner");
 	// Swagger UI opens a request only once some time has passed, so here the clock runs.
@@ -301,15 +469,4 @@ test("nobody sees what isn't theirs", async ({ as }) => {
 		}
 	}
 	expect(Object.fromEntries(Object.entries(seen).map(([word, who]) => [word, [...who].sort()]))).toEqual(Object.fromEntries(Object.entries(secrets).map(([word, who]) => [word, [...who].sort()])));
-});
-
-test("on a first visit, the forms of every page have the token that is in the cookie", async ({ as }) => {
-	const paths = ["/board/", "/list/", "/my-work/", "/calendar/", "/settings/", "/settings/board/", "/settings/api/", "/settings/calendar/", "/workspaces/new/", "/admin-panel/", "/o/device/"];
-	for (const [who, path] of [...paths.map((p) => ["owner", p]), ["", "/"]]) {
-		const page = await as(who);
-		await go(page, path);
-		const cookie = (await page.context().cookies()).find((c) => c.name === "csrftoken")?.value;
-		const tokens = new Set((await page.content()).match(/(?<=name="csrfmiddlewaretoken" value=")[^"]*/g));
-		expect([...tokens], path).toEqual([cookie]);
-	}
 });

@@ -165,7 +165,7 @@ function serveStatic(request, url, env) {
 function wantsGzip(request, response) {
 	if (request.method === "HEAD") return false;
 	const type = (response.headers.get("content-type") ?? "").toLowerCase();
-	const compressible = /^(text\/|application\/(json|javascript|xml|manifest)|image\/svg)/.test(type) && !type.startsWith("text/event-stream");
+	const compressible = /^(text\/|application\/(json|javascript|xml|manifest|wasm)|image\/svg)/.test(type) && !type.startsWith("text/event-stream");
 	if (!compressible || response.headers.has("content-encoding") || !(request.headers.get("accept-encoding") ?? "").includes("gzip")) return false;
 	if (response.status !== 200 || typeof CompressionStream === "undefined") return false;
 	return true;

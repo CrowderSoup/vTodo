@@ -8,13 +8,13 @@ import { start } from "../local.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
-const csrf = "c".repeat(32), origin = "https://todo.crowder.cloud", T = "'2026-01-01T00:00:00Z'";
+const origin = "https://todo.crowder.cloud", T = "'2026-01-01T00:00:00Z'";
 const ctx = await start({ autoOpen: true, env: { TEST_MODE: "1", SECRET_KEY: "speed-pages-secret-key-0123456789abcdef" } });
 let checks = 0;
 const slow = [], broken = [];
-const cookie = `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`;
+const cookie = `__Host-sessionid=sess1`;
 async function ask(method, path, fields) {
-  const headers = { cookie, origin, "x-csrftoken": csrf, "x-vtodo-now": String(NOW), "x-bench": "1" };
+  const headers = { cookie, origin, "x-vtodo-now": String(NOW), "x-bench": "1" };
   let body;
   if (method === "POST") { const json = typeof fields === "string"; headers["content-type"] = json ? "application/json" : "application/x-www-form-urlencoded"; body = json ? fields : new URLSearchParams(fields ?? {}).toString(); }
   const r = await ctx.mf.dispatchFetch(`${origin}/${path}`, { method, headers, body, redirect: "manual" });

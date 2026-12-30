@@ -365,20 +365,18 @@ try {
   ok(byId(11)[3] === 1 && byId(11)[6].includes("500"), "API failure records last_sync_error and stays active", byId(11));
   ok(byId(12)[6] === "" && byId(12)[5] !== null, "healthy connection still synced", byId(12));
 
-  // ---- disconnect: CSRF, best-effort remote delete/revoke, local cleanup ----
+  // ---- disconnect: only from a page of vTodo, best-effort remote delete/revoke, local cleanup ----
   r = await ctx.call("GET", "settings/calendar/", undefined, cookie1);
   const cookies = r.headers.getSetCookie?.() ?? [r.headers.get("set-cookie") ?? ""];
-  const csrf = /__Host-csrftoken=([^;]+)/.exec(cookies.join(";"))?.[1] ?? "";
-  ok(csrf.length === 64, "settings page issues csrf cookie");
-  const discCookie = `${COOKIE("sess1")}; __Host-csrftoken=${csrf}`;
+  const discCookie = COOKIE("sess1");
   r = await ctx.call("POST", "integrations/google-calendar/disconnect/", undefined, { cookie: discCookie });
-  ok(r.status === 403, "disconnect rejects missing CSRF origin/header");
+  ok(r.status === 403, "disconnect rejects a request that no page of vTodo sent");
   r = await ctx.call("POST", "integrations/google-calendar/disconnect/", undefined, {});
-  ok(r.status === 403, "disconnect rejects anonymous missing CSRF");
+  ok(r.status === 403, "disconnect rejects an anonymous one");
   r = await ctx.call("GET", "integrations/google-calendar/disconnect/", undefined, { cookie: discCookie });
   ok(r.status === 405, "disconnect GET is 405");
   resetCalls();
-  r = await ctx.call("POST", "integrations/google-calendar/disconnect/", undefined, { cookie: discCookie, "x-csrftoken": csrf, origin: "https://todo.crowder.cloud" });
+  r = await ctx.call("POST", "integrations/google-calendar/disconnect/", undefined, { cookie: discCookie, origin: "https://todo.crowder.cloud" });
   ok(r.status === 302 && r.headers.get("location") === "/settings/calendar/", "disconnect redirects settings", `${r.status} ${r.headers.get("location")}`);
   ok(callsTo("/api/calendars/cal-abc").some((c) => c.method === "DELETE"), "disconnect deletes remote calendar", state.calls.map((c) => c.method + " " + c.url));
   ok(callsTo("/oauth/revoke").some((c) => c.method === "POST" && c.body.includes("rt-123")), "disconnect revokes refresh token", state.calls.map((c) => c.method + " " + c.url));

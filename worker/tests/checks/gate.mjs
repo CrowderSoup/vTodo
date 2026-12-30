@@ -213,10 +213,9 @@ try {
     }));
 
   // Web form race (settings calendar disconnect form)
-  const csrf = "a".repeat(64);
   const webHeaders = {
-    cookie: `__Host-sessionid=sess1; __Host-csrftoken=${csrf}`,
-    origin: "https://todo.crowder.cloud", "x-csrftoken": csrf, "x-vtodo-now": String(NOW),
+    cookie: `__Host-sessionid=sess1`,
+    origin: "https://todo.crowder.cloud", "x-vtodo-now": String(NOW),
   };
   await race("web form disconnect", "gcal_disconnect_cleanup", () =>
     raw("integrations/google-calendar/disconnect/", { method: "POST", headers: webHeaders }));
@@ -311,7 +310,7 @@ try {
     await keep({ active_workspace_id: 14 });
     const chosen = "chosen-by-a-client";
     const sent = (who, fields) => ({ method: "POST", body: new URLSearchParams({ ...fields, _request_id: chosen, request_id: chosen }).toString(),
-      headers: { ...webHeaders, cookie: `__Host-sessionid=${who}; __Host-csrftoken=${csrf}`, "content-type": "application/x-www-form-urlencoded",
+      headers: { ...webHeaders, cookie: `__Host-sessionid=${who}`, "content-type": "application/x-www-form-urlencoded",
         "idempotency-key": chosen, "x-test-request-id": chosen, "x-vtodo-request-id": chosen, "x-vtodo-client-key": chosen, "x-request-id": chosen } });
     for (const [name, p, fields, table] of [
       ["page_action", "workspaces/new/", { name: "Chosen" }, "workspaces_workspace"],
@@ -337,7 +336,7 @@ try {
       `UPDATE django_session SET session_data = '{"user_id":77,"active_workspace_id":14}' WHERE session_key = '${sha("sess77")}'`,
     ], seedVersion++);
     const same = (who, fields, now = NOW) => ({ method: "POST", body: new URLSearchParams(fields).toString(),
-      headers: { ...webHeaders, ...LOADER, cookie: `__Host-sessionid=${who}; __Host-csrftoken=${csrf}`, "content-type": "application/x-www-form-urlencoded", "x-test-request-id": "same-id", "x-vtodo-now": String(now) } });
+      headers: { ...webHeaders, ...LOADER, cookie: `__Host-sessionid=${who}`, "content-type": "application/x-www-form-urlencoded", "x-test-request-id": "same-id", "x-vtodo-now": String(now) } });
     const count = async (t) => (await snapshot())[t].length;
     const step = async (what, p, table, plus, init, status) => {
       const n0 = await count(table), r = await raw(p, init), n1 = await count(table);

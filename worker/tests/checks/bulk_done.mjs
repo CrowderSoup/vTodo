@@ -22,10 +22,9 @@ try {
   ];
   let r = await ctx.call("POST", "_load/test/migration", { migrations: JSON.stringify([{ version: 99720, name: "bulk_done_seed", statements: stmts }]) }, { "x-vtodo-now": "1800000000" });
   ok(r.status === 200 && r.json.ok, "seed workspace with a finished done status", r.text);
-  const csrf = "a".repeat(64);
   const h = {
-    cookie: `__Host-sessionid=sessL3; __Host-csrftoken=${csrf}`,
-    origin: "https://todo.crowder.cloud", "x-csrftoken": csrf, "x-vtodo-now": "1800000000",
+    cookie: `__Host-sessionid=sessL3`,
+    origin: "https://todo.crowder.cloud", "x-vtodo-now": "1800000000",
     "content-type": "application/x-www-form-urlencoded",
   };
   const body = new URLSearchParams({ board_id: "20", action: "complete", task_ids: "500" }).toString();
