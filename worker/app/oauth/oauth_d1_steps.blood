@@ -1,0 +1,218 @@
+/// OAuth metadata and how OAuth addresses are picked before or after the same-site check.
+namespace vtodo
+
+fn oauth_request_host(url: str) -> str {
+    let from: u64 = url.find("://") ?? 0
+    let end: u64 = url.find_from("/", from + 3) ?? url.len()
+    let h: str = if from > 0 && from + 3 < end { url[from + 3..end].clone() } else { "" }
+    let lower_h = std.text.ascii_lower_str(h)
+    let colon = lower_h.len()
+    for i in 0..lower_h.len() { if lower_h.byte(i) == 58 { colon = i } }
+    if colon > 0 && colon < lower_h.len() {
+        let digits: bool = true
+        for i in colon + 1..lower_h.len() {
+            let c = lower_h.byte(i)
+            if c < 48 || c > 57 { digits = false }
+        }
+        if digits { return lower_h[0..colon].clone() }
+    }
+    lower_h
+}
+
+fn oauth_mcp_cors(res: cf.Response) -> cf.Response {
+    let out = res.clone()
+    out.headers.set("access-control-allow-origin", "*")
+    out.headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+    out.headers.set("access-control-allow-headers", "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+    out.headers.set("access-control-expose-headers", "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version")
+    out
+}
+
+fn oauth_mcp_preflight() -> cf.Response {
+    let h = cf.Headers.new()
+    h.set("content-length", "0")
+    let res = cf.Response { status: 200, headers: h, body: std.bytes.Bytes.new() }
+    oauth_mcp_cors(res)
+}
+
+fn oauth_is_mcp_meta(path: str) -> bool {
+    path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn oauth_meta_json(body: str) -> cf.Response {
+    let res = cf.Response.text(200, body)
+    res.headers.set("content-type", "application/json")
+    res
+}
+
+fn oauth_plain_text(status: u16, body: str) -> cf.Response {
+    let res = cf.Response.text(status, body.clone())
+    res.headers.set("content-type", "text/plain; charset=utf-8")
+    res
+}
+
+fn oauth_meta_auth(origin: str) -> str {
+    let issuer = "${origin}/o"
+    let auth_methods = json_list([json_str("client_secret_post"), json_str("client_secret_basic")])
+    json_obj([
+        ("issuer", json_str(issuer)),
+        ("response_types_supported", json_list([json_str("code")])),
+        ("grant_types_supported", json_list([json_str("authorization_code"), json_str("client_credentials"), json_str("refresh_token"), json_str("urn:ietf:params:oauth:grant-type:device_code")])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("client_id_metadata_document_supported", "false"),
+        ("authorization_response_iss_parameter_supported", "true"),
+        ("authorization_endpoint", json_str("${origin}/o/authorize/")),
+        ("token_endpoint", json_str("${origin}/o/token/")),
+        ("revocation_endpoint", json_str("${origin}/o/revoke_token/")),
+        ("introspection_endpoint", json_str("${origin}/o/introspect/")),
+        ("registration_endpoint", json_str("${origin}/o/register/")),
+        ("code_challenge_methods_supported", json_list([json_str("S256")])),
+        ("token_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("revocation_endpoint_auth_methods_supported", auth_methods.clone()),
+        ("introspection_endpoint_auth_methods_supported", auth_methods),
+    ])
+}
+
+fn oauth_meta_resource(path: str, origin: str, host: str) -> str needs { cf.Vars } {
+    let prefix_o = "/o/.well-known/oauth-protected-resource"
+    let o: bool = path == prefix_o || path.starts_with("${prefix_o}/")
+    let resource: str = if o {
+        let suffix = path[prefix_o.len()..path.len()].clone()
+        "${origin}/o${suffix}"
+    } else {
+        let old_mcp_host = oauth_request_host(old_mcp())
+        let old_res = "${old_mcp()}/mcp"
+        if host == old_mcp_host || origin == old_main() { old_res } else { "${origin}/mcp" }
+    }
+    let issuer = "${origin}/o"
+    json_obj([
+        ("resource", json_str(resource)),
+        ("authorization_servers", json_list([json_str(issuer)])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("bearer_methods_supported", json_list([json_str("header")])),
+    ])
+}
+
+fn oauth_assetlinks_json() -> str needs { cf.Vars } {
+    let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+    let fps: Vec<str> = []
+    for p in raw.split(",") {
+        let t = upper_ascii(p.trim())
+        if t.len() > 0 { fps.push(json_str(t)) }
+    }
+    json_list([json_obj([
+        ("relation", json_list([json_str("delegate_permission/common.handle_all_urls")])),
+        ("target", json_obj([
+            ("namespace", json_str("android_app")),
+            ("package_name", json_str("com.crowdersoup.vtodo")),
+            ("sha256_cert_fingerprints", json_list(fps)),
+        ])),
+    ])])
+}
+
+fn oauth_metadata_steps(ctx: PageCtx, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } {
+    if path == "/.well-known/assetlinks.json" {
+        if method != "GET" && method != "HEAD" {
+            let r = oauth_plain_text(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            return .Some(r)
+        }
+        let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+        if raw.trim().len() == 0 {
+            return .Some(oauth_plain_text(404, "App Links aren't set up on this server."))
+        }
+        let r = oauth_meta_json(oauth_assetlinks_json())
+        r.headers.set("cache-control", "public, max-age=3600")
+        return .Some(r)
+    }
+    let auth_meta = path == "/.well-known/oauth-authorization-server" || path == "/o/.well-known/oauth-authorization-server" || path.starts_with("/.well-known/oauth-authorization-server/") || path.starts_with("/o/.well-known/oauth-authorization-server/")
+    if auth_meta {
+        if method != "GET" && method != "HEAD" {
+            let r = oauth_plain_text(405, "Method Not Allowed\n")
+            r.headers.set("allow", "GET")
+            return .Some(r)
+        }
+        let r = oauth_meta_json(oauth_meta_auth(ctx.origin.clone()))
+        r.headers.set("access-control-allow-origin", "*")
+        return .Some(r)
+    }
+    let pr = path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/") || path == "/o/.well-known/oauth-protected-resource" || path.starts_with("/o/.well-known/oauth-protected-resource/")
+    if pr {
+        if (method == "OPTIONS" || method == "HEAD" || method == "GET") && oauth_is_mcp_meta(path) && method == "OPTIONS" {
+            return .Some(oauth_mcp_preflight())
+        }
+        if method != "GET" && method != "HEAD" {
+            let r = oauth_plain_text(405, "Method Not Allowed")
+            r.headers.set("allow", if oauth_is_mcp_meta(path) { "HEAD, OPTIONS, GET" } else { "OPTIONS, GET, HEAD" })
+            if oauth_is_mcp_meta(path) { return .Some(oauth_mcp_cors(r)) }
+            return .Some(r)
+        }
+        let host = oauth_request_host(ctx.req.url.clone())
+        let r = oauth_meta_json(oauth_meta_resource(path, ctx.origin.clone(), host))
+        r.headers.set("access-control-allow-origin", "*")
+        if oauth_is_mcp_meta(path) {
+            r.headers.set("cache-control", "public, max-age=3600")
+            return .Some(oauth_mcp_cors(r))
+        }
+        return .Some(r)
+    }
+    Option.None
+}
+
+/// OAuth and metadata addresses that answer before the same-site check.
+pub fn oauth_early_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    match oauth_metadata_steps(ctx.clone(), path.clone(), method.clone()) {
+        .Some(r) => return .Some(r),
+        .None => {},
+    }
+    if path == "/o/register/" || path == "/o/register" || path.starts_with("/o/register/") {
+        return .Some(oauth_register_route(ctx, mut trip, path, method)?)
+    }
+    if path == "/o/token/" || path == "/o/token" {
+        return .Some(oauth_token_route(ctx, mut trip, method)?)
+    }
+    if path == "/o/revoke_token/" || path == "/o/revoke" {
+        return .Some(oauth_revoke_route(ctx, mut trip, method)?)
+    }
+    if path == "/o/introspect/" || path == "/o/introspect" {
+        return .Some(oauth_introspect_route(ctx, mut trip, method)?)
+    }
+    if path == "/o/device-authorization/" || path == "/o/device-authorization" {
+        return .Some(oauth_device_authorization_route(ctx, mut trip, method)?)
+    }
+    if path == "/o/authorize/" || path == "/o/authorize" {
+        if method == "POST" { return Option.None }
+        return .Some(oauth_authorize_route(ctx, mut trip, method)?)
+    }
+    if path == "/o/device/" || path == "/o/device" {
+        if method == "POST" { return Option.None }
+        return .Some(oauth_device_page_route(ctx, mut trip, method)?)
+    }
+    if path.starts_with("/o/device-confirm/") || path.starts_with("/o/device-grant-status/") {
+        return .Some(oauth_404())
+    }
+    if path == "/o/.well-known/openid-configuration" || path == "/o/.well-known/openid-configuration/" || path == "/o/.well-known/jwks.json" || path == "/o/userinfo/" || path == "/o/logout/" {
+        return .Some(oauth_404())
+    }
+    if path == "/o/authorized_tokens/" || (path.starts_with("/o/authorized_tokens/") && path.ends_with("/delete/")) {
+        if method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE" || method == "TRACE" {
+            return Option.None
+        }
+        return .Some(oauth_authorized_tokens_route(ctx, mut trip, path, method)?)
+    }
+    Option.None
+}
+
+/// OAuth page addresses that answer after the same-site check.
+pub fn oauth_late_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if (path == "/o/authorize/" || path == "/o/authorize") && method == "POST" {
+        return .Some(oauth_authorize_route(ctx, mut trip, method)?)
+    }
+    if (path == "/o/device/" || path == "/o/device") && method == "POST" {
+        return .Some(oauth_device_page_route(ctx, mut trip, method)?)
+    }
+    if (path == "/o/authorized_tokens/" || (path.starts_with("/o/authorized_tokens/") && path.ends_with("/delete/"))) && method != "GET" && method != "HEAD" && method != "OPTIONS" {
+        return .Some(oauth_authorized_tokens_route(ctx, mut trip, path, method)?)
+    }
+    Option.None
+}

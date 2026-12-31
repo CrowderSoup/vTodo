@@ -1,0 +1,295 @@
+/// OAuth client authentication and dynamic client registration on D1.
+namespace vtodo
+
+enum OAuthClientAuth {
+    Allowed(OauthAppRow)
+    NeedsRehash(OauthAppRow)
+    Invalid
+    Mismatch
+}
+
+struct OAuthUpdatePlan {
+    pub grant_types: Vec<str> = []
+    pub grant_dot: str = ""
+    pub client_type: str = ""
+    pub auth_method: str = ""
+    pub redirects: str = ""
+    pub name: str = ""
+}
+
+fn oauth_metadata_text(value: std.json.Value, fallback: str) -> str {
+    value_str(value) ?? fallback
+}
+
+fn oauth_metadata_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list_items(v) {
+        match value_str(item) {
+            .Some(s) => out.push(s),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn oauth_dcr_bad_method(m: str) -> bool {
+    !(m == "none" || m == "client_secret_basic" || m == "client_secret_post")
+}
+
+fn oauth_secret_hash(secret: str, salt: str) -> str {
+    let raw = pbkdf2_sha256(secret, salt, 1, 32)
+    let out = "client_secret_pbkdf2_sha256$"
+    out.push("1$")
+    out.push(salt)
+    out.push("$")
+    out.push(std.enc.base64_str(raw, .Standard))
+    out
+}
+
+fn oauth_secret_ok(stored: str, hashed: bool, given: str) -> bool {
+    if !hashed { return secret_equal(stored, given) }
+    if stored.starts_with("client_secret_pbkdf2_sha256$") {
+        let parts = stored.split("$")
+        if parts.len() != 4 { return false }
+        let iter: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => return false }
+        let raw = pbkdf2_sha256(given, parts[2].clone(), iter, 32)
+        let enc = "client_secret_pbkdf2_sha256$"
+        enc.push(parts[1].clone())
+        enc.push("$")
+        enc.push(parts[2].clone())
+        enc.push("$")
+        enc.push(std.enc.base64_str(raw, .Standard))
+        return secret_equal(enc, stored)
+    }
+    if stored.starts_with("pbkdf2_sha256$") { return django_pbkdf2_verify(given, stored) }
+    secret_equal(stored, given)
+}
+
+fn oauth_check_secret(app: OauthAppRow, csec: str, basic_used: bool) -> bool {
+    let conf = app.client_type == CLIENT_CONFIDENTIAL
+    if conf && csec.len() == 0 { return false }
+    if !conf && csec.len() == 0 && !basic_used { return true }
+    oauth_secret_ok(app.client_secret, app.hash_client_secret, csec)
+}
+
+fn oauth_client_auth(app: Option<OauthAppRow>, client_id: str, client_secret: str, basic_used: bool, body_client_id: str, check_basic: bool) -> OAuthClientAuth {
+    if client_id.len() == 0 { return .Invalid }
+    let .Some(found) = app.clone() else { return .Invalid }
+    if !oauth_check_secret(found, client_secret, basic_used) { return .Invalid }
+    if check_basic && basic_used && body_client_id.len() > 0 && body_client_id != found.client_id { return .Mismatch }
+    if found.client_type == CLIENT_CONFIDENTIAL && client_secret.len() > 0 && found.client_secret.starts_with("pbkdf2_sha256$") {
+        return .NeedsRehash(found)
+    }
+    .Allowed(found)
+}
+
+fn oauth_rehash_write(app: OauthAppRow, given: str, mut trip: cf.Trip, now: str) -> sql.Query {
+    let salt = random_hex_of(mut trip, 8)
+    let fresh = oauth_secret_hash(given, salt)
+    write_update_oauth_app_secret(app.id, app.client_secret.clone(), fresh, now)
+}
+
+fn oauth_client_error_response(refusal: OAuthClientAuth, no_store: bool) -> cf.Response {
+    match refusal {
+        .Allowed(_) => oauth_result_error(400, "invalid_request", "", no_store),
+        .NeedsRehash(_) => oauth_result_error(400, "invalid_request", "", no_store),
+        .Invalid => oauth_result_error(401, "invalid_client", "", no_store),
+        .Mismatch => oauth_result_error(400, "server_error", "Discrepency found between client identifier", no_store),
+    }
+}
+
+fn oauth_dcr_error(e: OAuthError) -> cf.Response {
+    let res = oauth_result_error(e.status, e.code.clone(), e.desc.clone(), false)
+    if e.status == 401 && e.code == "invalid_token" {
+        res.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"${e.desc}\"")
+    }
+    res
+}
+
+fn oauth_dcr_success(cid: str, name: str, redirects: Vec<str>, grant_types: Vec<str>, auth_method: str, reg_token: str, secret: Option<str>, origin: str, status: u16) -> cf.Response {
+    let pairs: Vec<(str, str)> = [
+        ("client_id", json_str(cid)),
+        ("redirect_uris", json_list([json_str(x) for x in redirects])),
+        ("grant_types", json_list([json_str(x) for x in grant_types])),
+        ("token_endpoint_auth_method", json_str(auth_method)),
+        ("registration_access_token", json_str(reg_token)),
+        ("registration_client_uri", json_str("${origin}/o/register/${cid}/")),
+    ]
+    if name.len() > 0 { pairs.push(("client_name", json_str(name))) }
+    match secret {
+        .Some(s) => if s.len() > 0 { pairs.push(("client_secret", json_str(s))) },
+        .None => {},
+    }
+    oauth_json(status, json_obj(pairs), false)
+}
+
+fn oauth_dcr_register_response(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let .Some(body) = parse_json(ctx.req.text()) else {
+        return oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)
+    }
+    if !(body is .Object { .. }) {
+        return oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)
+    }
+    let grant_types = oauth_metadata_list(json_at(body.clone(), "grant_types"))
+    if grant_types.len() == 0 { grant_types.push(GRANT_TYPE_AUTHORIZATION_CODE.clone()) }
+    let has_device = false
+    for g in grant_types { if g == DEVICE_GRANT { has_device = true } }
+    if has_device {
+        return oauth_result_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.", false)
+    }
+    let auth_method = oauth_metadata_text(json_at(body.clone(), "token_endpoint_auth_method"), "client_secret_basic")
+    if oauth_dcr_bad_method(auth_method) {
+        return oauth_result_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${auth_method}'. Supported values: none, client_secret_basic, client_secret_post", false)
+    }
+    let redirects = oauth_metadata_list(json_at(body.clone(), "redirect_uris"))
+    if has_text(grant_types.clone(), GRANT_TYPE_AUTHORIZATION_CODE.clone()) && redirects.len() == 0 {
+        return oauth_result_error(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'", false)
+    }
+    let public = auth_method == "none"
+    let client_type = if public { CLIENT_PUBLIC } else { CLIENT_CONFIDENTIAL }
+    let client_id = random_hex_of(mut trip, 16)
+    let now = request_time(ctx.req)
+    let secret_raw = if public { "" } else { random_hex_of(mut trip, 32) }
+    let salt = random_hex_of(mut trip, 8)
+    let stored_secret = if public { "" } else { oauth_secret_hash(secret_raw.clone(), salt) }
+    let redirect_text = std.text.join(redirects.clone(), " ")
+    let post_logout = oauth_metadata_list(json_at(body.clone(), "post_logout_redirect_uris"))
+    let allowed = oauth_metadata_list(json_at(body.clone(), "allowed_origins"))
+    let name = oauth_metadata_text(json_at(body, "client_name"), "")
+    let app = OauthAppRow {
+        id: 0, redirect_uris: redirect_text, client_type: client_type.clone(),
+        authorization_grant_type: APP_GRANT_AUTHORIZATION_CODE.clone(), client_secret: stored_secret, name: name.clone(),
+        user_id: Option.None, skip_authorization: false, created: now.clone(), updated: now.clone(), algorithm: "",
+        post_logout_redirect_uris: std.text.join(post_logout, " "), hash_client_secret: !public,
+        allowed_origins: std.text.join(allowed, " "), registration_source: "dcr", cimd_expires_at: Option.None,
+        client_id: client_id.clone(),
+    }
+    let reg_token = random_hex_of(mut trip, 32)
+    let token_row = AccessTokenRow {
+        id: 0, token: reg_token.clone(), expires: "9999-12-31T23:59:59Z", scope: REGISTRATION_SCOPE.clone(),
+        application_id: Option.None, user_id: Option.None, created: now.clone(), updated: now.clone(),
+        source_refresh_token_id: Option.None, id_token_id: Option.None, token_checksum: token_sha256_hex(reg_token.clone()),
+        resource: "[]",
+    }
+    let writes: Vec<sql.Query> = [write_oauth_app(app), write_access_token(token_row, client_id.clone())]
+    let _ = trip.write([], writes, [])?
+    let secret_out: Option<str> = if public { Option.None } else { .Some(secret_raw) }
+    oauth_dcr_success(client_id, name, redirects, grant_types, auth_method, reg_token, secret_out, ctx.origin, 201)
+}
+
+fn oauth_dcr_plan(body: std.json.Value, app: OauthAppRow, read_only: bool) -> Result<OAuthUpdatePlan, OAuthError> {
+    let grant_types: Vec<str> = if read_only {
+        if app.authorization_grant_type == APP_GRANT_AUTHORIZATION_CODE {
+            [GRANT_TYPE_AUTHORIZATION_CODE, GRANT_TYPE_REFRESH_TOKEN]
+        } else {
+            [app.authorization_grant_type.clone()]
+        }
+    } else {
+        let gt = oauth_metadata_list(json_at(body.clone(), "grant_types"))
+        if gt.len() == 0 { [GRANT_TYPE_AUTHORIZATION_CODE] } else { gt }
+    }
+    if !read_only && has_text(grant_types.clone(), DEVICE_GRANT.clone()) {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant."))
+    }
+    let auth_method = if !read_only {
+        oauth_metadata_text(json_at(body.clone(), "token_endpoint_auth_method"), "client_secret_basic")
+    } else if app.client_type == CLIENT_PUBLIC { "none" } else { "client_secret_basic" }
+    if !read_only && oauth_dcr_bad_method(auth_method) {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${auth_method}'. Supported values: none, client_secret_basic, client_secret_post"))
+    }
+    let redirects = if read_only {
+        app.redirect_uris.clone()
+    } else {
+        std.text.join(oauth_metadata_list(json_at(body.clone(), "redirect_uris")), " ")
+    }
+    if has_text(grant_types.clone(), GRANT_TYPE_AUTHORIZATION_CODE.clone()) && redirects.len() == 0 {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'"))
+    }
+    let name = if read_only { app.name.clone() } else { oauth_metadata_text(json_at(body, "client_name"), "") }
+    let grant_dot = if has_text(grant_types.clone(), GRANT_TYPE_AUTHORIZATION_CODE.clone()) { APP_GRANT_AUTHORIZATION_CODE } else { grant_types[0].clone() }
+    let client_type = if auth_method == "none" { CLIENT_PUBLIC } else { CLIENT_CONFIDENTIAL }
+    .Ok(OAuthUpdatePlan { grant_types: grant_types, grant_dot: grant_dot, client_type: client_type, auth_method: auth_method, redirects: redirects, name: name })
+}
+
+fn oauth_dcr_update_checked(ctx: PageCtx, mut trip: cf.Trip, cid: str, reg_token: str, checksum: str, body_opt: Option<std.json.Value>, read_only: bool) -> cf.Response fails { cf.Stop } {
+    let queries: Vec<sql.Query> = [
+        ask_oauth_registration_token(checksum.clone(), reg_token.clone()),
+        ask_oauth_app(cid.clone()),
+    ]
+    let a = trip.ask(queries)?
+    let token_row = a.first<OAuthRegistrationTokenRow>()?
+    let app_opt = a.first<OauthAppRow>()?
+    if reg_token.len() == 0 {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Registration access token required"))
+    }
+    let .Some(token) = token_row else {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Invalid registration access token"))
+    }
+    if token.scope != REGISTRATION_SCOPE || token.expires_epoch <= ctx.now_ms / 1000 {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Registration access token is expired or invalid"))
+    }
+    let .Some(app) = app_opt else {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+    }
+    if token.application_id != .Some(app.id) {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+    }
+    if app.registration_source != "dcr" {
+        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token was not issued by the registration endpoint"))
+    }
+    let body = body_opt ?? std.json.Value.Null
+    let plan = match oauth_dcr_plan(body, app.clone(), read_only) {
+        .Ok(p) => p,
+        .Err(e) => return oauth_dcr_error(e),
+    }
+    let now = request_time(ctx.req)
+    let new_token = if read_only { reg_token.clone() } else { random_hex_of(mut trip, 32) }
+    if !read_only {
+        let writes: Vec<sql.Query> = [
+            write_update_oauth_app(app.id, plan.name.clone(), plan.redirects.clone(), plan.grant_dot.clone(), plan.client_type.clone(), now.clone()),
+            write_delete_registration_tokens(app.id),
+            write_access_token(AccessTokenRow {
+                id: 0, token: new_token.clone(), expires: "9999-12-31T23:59:59Z", scope: REGISTRATION_SCOPE.clone(),
+                application_id: Option.None, user_id: Option.None, created: now.clone(), updated: now.clone(),
+                source_refresh_token_id: Option.None, id_token_id: Option.None, token_checksum: token_sha256_hex(new_token.clone()),
+                resource: "[]",
+            }, cid.clone()),
+        ]
+        let sure: Vec<sql.Query> = [sure_oauth_registration_token(token.id, checksum)]
+        let _ = trip.write(sure, writes, [])?
+    }
+    let redirect_list: Vec<str> = []
+    for r in plan.redirects.split(" ") {
+        let x = vsuite.trim(r)
+        if x.len() > 0 { redirect_list.push(x) }
+    }
+    let auth_out = if plan.auth_method == "client_secret_post" { "client_secret_basic" } else { plan.auth_method }
+    oauth_dcr_success(cid, plan.name, redirect_list, plan.grant_types, auth_out, new_token, Option.None, ctx.origin, 200)
+}
+
+/// /o/register/ and /o/register/<client id>/ on D1.
+pub fn oauth_register_route(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> cf.Response fails { cf.Stop } {
+    if path == "/o/register/" || path == "/o/register" {
+        if method != "POST" { return oauth_405("POST, OPTIONS") }
+        return oauth_dcr_register_response(ctx, mut trip)?
+    }
+    let rest = path["/o/register/".len()..path.len()].clone()
+    let cid = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
+    let reg_token = bearer_token(ctx.req.clone())
+    if method == "GET" {
+        return oauth_dcr_update_checked(ctx, mut trip, cid, reg_token.clone(), token_sha256_hex(reg_token), Option.None, true)?
+    }
+    if method == "PUT" {
+        // Authenticate the registration token before looking at the body.
+        let pre = oauth_dcr_update_checked(ctx.clone(), mut trip, cid.clone(), reg_token.clone(), token_sha256_hex(reg_token.clone()), Option.None, true)?
+        if pre.status != 200 { return pre }
+        let .Some(body) = parse_json(ctx.req.text()) else {
+            return oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)
+        }
+        if !(body is .Object { .. }) {
+            return oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)
+        }
+        return oauth_dcr_update_checked(ctx, mut trip, cid, reg_token.clone(), token_sha256_hex(reg_token), .Some(body), false)?
+    }
+    oauth_405("GET, PUT, DELETE, HEAD, OPTIONS")
+}
