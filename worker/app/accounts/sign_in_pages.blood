@@ -1,4 +1,4 @@
-/// Web sign-in and sign-out, and the Android Antigen endpoint.
+/// Signing in to the website and out of it, with Antigen.
 namespace vtodo
 
 struct AccountAsk {
@@ -19,12 +19,6 @@ struct VerifiedToken {
 struct LoginProfile {
     pub claims: vsuite.Claims = vsuite.Claims {}
     pub picture: str = ""
-}
-
-struct AntigenBody {
-    pub token: str = ""
-    pub nonce: str = ""
-    pub device_name: str = ""
 }
 
 struct OidcConfig {
@@ -346,14 +340,15 @@ fn token_error_is_keys(code: str) -> bool {
             || code.starts_with("unsupported_"))
 }
 
-fn verify_token(
+/// What an ID token says, once it's sure that `issuer` signed it for `client` and that it hasn't ended.
+fn signed_claims(
     mut trip: cf.Trip,
     id_token: str,
-    server: vsuite.OidcServer,
+    keys_url: str,
+    issuer: str,
     client: str,
-    nonce: str,
     trouble: (bool, str) -> cf.Response,
-) -> VerifiedToken fails { cf.Stop } {
+) -> std.json.Value fails { cf.Stop } {
     if id_token.len() > 20000 || id_token.split(".").len() != 3 {
         fail cf.Stop.Answer { response: trouble(false, "invalid_token") }
     }
@@ -361,8 +356,8 @@ fn verify_token(
     // names an unknown key id, so the address itself is enough.
     let options = web.worker.JwtVerifyOptions {
         token: id_token.clone(),
-        jwks_url: server.jwks.clone(),
-        issuer: server.issuer.clone(),
+        jwks_url: keys_url.clone(),
+        issuer: issuer.clone(),
         audience: client.clone(),
         skew_s: 60u32,
         max_lifetime_s: 0u32,
@@ -375,16 +370,26 @@ fn verify_token(
             fail cf.Stop.Answer { response: trouble(keys, code) }
         },
         .TextResult(.Ok(text)) => {
-            let .Some(claims) = parse_json(text) else {
-                fail cf.Stop.Answer { response: trouble(false, "invalid_json") }
-            }
-            let .Some(sub) = vsuite.check_id_token_claims(claims, client, nonce) else {
-                fail cf.Stop.Answer { response: trouble(false, "invalid_claims") }
-            }
-            VerifiedToken { sub, claims }
+            parse_json(text) ?? fail cf.Stop.Answer { response: trouble(false, "invalid_json") }
         },
         _ => fail cf.Stop.Answer { response: trouble(false, "invalid_result") },
     }
+}
+
+/// The same for Antigen's token, which has to answer the sign-in that `nonce` belongs to.
+fn verify_token(
+    mut trip: cf.Trip,
+    id_token: str,
+    server: vsuite.OidcServer,
+    client: str,
+    nonce: str,
+    trouble: (bool, str) -> cf.Response,
+) -> VerifiedToken fails { cf.Stop } {
+    let claims = signed_claims(mut trip, id_token, server.jwks, server.issuer, client, trouble)?
+    let .Some(sub) = vsuite.check_id_token_claims(claims, client, nonce) else {
+        fail cf.Stop.Answer { response: trouble(false, "invalid_claims") }
+    }
+    VerifiedToken { sub, claims }
 }
 
 fn start_login(ctx: PageCtx, mut trip: cf.Trip, next_raw: str, redirect_only: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
@@ -542,95 +547,6 @@ fn logout_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars }
     res
 }
 
-fn antigen_detail(status: u16, detail: str) -> cf.Response {
-    json_response(status, json_obj([("detail", json_str(detail))]))
-}
-
-fn antigen_get(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
-    let issuer = antigen_issuer()
-    let client = cf.Vars.get("ANTIGEN_CLIENT_ID") ?? ""
-    if issuer.len() == 0 || client.len() == 0 {
-        return antigen_detail(503, "Antigen sign-in is not configured on this server.")
-    }
-    json_response(200, json_obj([("issuer", json_str(issuer)), ("client_id", json_str(client))]))
-}
-
-fn antigen_account_refusal(kind: str) -> cf.Response {
-    if kind == "needs_invite" { return antigen_detail(403, "vtodo isn't open for signups right now.") }
-    if kind == "email_unverified" { return antigen_detail(403, "Your account's email isn't verified.") }
-    if kind == "locked" || kind == "account_disabled" {
-        return antigen_detail(403, "This account is disabled.")
-    }
-    if kind == "email_linked_other" || kind == "email_ambiguous" {
-        return antigen_detail(403, refusal_message(kind))
-    }
-    antigen_detail(400, "Antigen sign-in failed.")
-}
-
-fn antigen_claims(issuer: str, sub: str, payload: std.json.Value) -> vsuite.Claims {
-    let ready = match vsuite.value_at(payload, "email_verified") {
-        .Some(.Bool { value }) => value,
-        .Some(.Str { value }) => vsuite.lower(value) == "true",
-        _ => false,
-    }
-    vsuite.Claims {
-        issuer: issuer.clone(),
-        sub: sub.clone(),
-        username: vsuite.text_at(payload, "preferred_username") ?? "",
-        name: vsuite.text_at(payload, "name") ?? "",
-        given_name: vsuite.text_at(payload, "given_name") ?? "",
-        family_name: vsuite.text_at(payload, "family_name") ?? "",
-        email_raw: vsuite.text_at(payload, "email") ?? "",
-        email_verified: ready,
-    }
-}
-
-fn antigen_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let issuer = antigen_issuer()
-    let client = cf.Vars.get("ANTIGEN_CLIENT_ID") ?? ""
-    if issuer.len() == 0 || client.len() == 0 {
-        return antigen_detail(503, "Antigen sign-in is not configured on this server.")
-    }
-    let .Some(body) = parse_json(ctx.req.text()) else {
-        return antigen_detail(401, "Antigen didn't accept that sign-in. Try again.")
-    }
-    let raw = vsuite.trim(str_arg(body, "id_token", ""))
-    if raw.len() == 0 { return antigen_detail(401, "Antigen didn't accept that sign-in. Try again.") }
-    let .Some(server) = discover_server(mut trip, issuer)? else {
-        return antigen_detail(503, "Couldn't reach Antigen to check that sign-in.")
-    }
-    let nonce = vsuite.trim(str_arg(body, "nonce", ""))
-    let verified = verify_token(mut trip, raw, server, client, nonce, |keys: bool, code: str| {
-        let detail = if keys { "Couldn't reach Antigen to check that sign-in." } else { "Antigen didn't accept that sign-in. Try again." }
-        let res = antigen_detail(if keys { 503 } else { 401 }, detail)
-        res.log = code.clone()
-        res
-    })?
-    let payload = verified.claims
-    let claims = antigen_claims(issuer.clone(), verified.sub.clone(), payload)
-    let ask = AccountAsk {
-        issuer: issuer,
-        sub: verified.sub,
-        claims: claims,
-        picture: vsuite.text_at(payload, "picture") ?? "",
-        now: request_time(ctx.req),
-        state_check: "",
-        origin: "",
-    }
-    let plan = account_plan(ask, mut trip, |_origin: str, _status: i64, kind: str| antigen_account_refusal(kind))?
-    let token = "vtd_${random_hex_of(mut trip, 32)}"
-    let device_name = trim_bytes(vsuite.trim(str_arg(body, "device_name", "")), 100)
-    plan.writes.push(write_device_token(plan.person, device_name, sha256_hex(token), request_time(ctx.req)))
-    let _ = trip.write(plan.sure, plan.writes, [])?
-    json_response(200, json_obj([("token", json_str(token))]))
-}
-
-fn antigen_other(ctx: PageCtx) -> cf.Response {
-    let r = antigen_detail(405, "Method \"${ctx.method}\" not allowed.")
-    r.headers.set("allow", "GET, POST")
-    r
-}
-
 pub fn sign_in_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
     let path = ctx.path
     .Some(match (path, method) {
@@ -640,9 +556,6 @@ pub fn sign_in_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.
         ("/login/callback", _) | ("/login/callback/", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
         ("/login/logout/", "POST") => logout_page(ctx, mut trip)?,
         ("/login/logout/", _) => other_method(ctx, "POST, OPTIONS"),
-        ("/api/v1/auth/antigen/", "GET") => antigen_get(ctx),
-        ("/api/v1/auth/antigen/", "POST") => antigen_post(ctx, mut trip)?,
-        ("/api/v1/auth/antigen/", _) => antigen_other(ctx),
         _ => return .None,
     })
 }
