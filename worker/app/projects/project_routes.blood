@@ -1,166 +1,118 @@
-/// The addresses of projects, workspaces, members and task files. The Worker checks
-/// where a change was sent from, asks the object once (again with the same request id when an answer got lost) and
-/// draws what comes back.
+/// Project pages and actions.
 namespace vtodo
 
-struct ProjectRoute {
-    pub action: str = ""
-    pub allow: str = "POST, OPTIONS"
-    pub pk: i64 = 0
-    pub pk2: i64 = 0
+@derive(sql.Row)
+struct IdRow { pub id: i64 }
+
+fn board_for_project(pk: i64) -> sql.Query {
+    let b = BoardRow.c()
+    sql"SELECT ${b.id} AS id FROM ${BoardRow.table()} WHERE ${b.workspace_id} = (SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $pk) ORDER BY ${b.id} LIMIT 1"
 }
 
-fn path_id(seg: str) -> i64 { if !is_ascii_digits(seg) { -1 } else { python_int(seg) ?? -1 } }
+fn space_of_project(v: Visit, project: ProjectRow, ctx: PageCtx) -> Space needs { cf.Vars } fails { cf.Stop } {
+    let .Some(space) = v.space(project.workspace_id) else { fail missing(ctx) }
+    space
+}
 
-fn find_project_route(path: str, method: str) -> Option<ProjectRoute> {
-    if !path.ends_with("/") { return .None }
-    let segs = path_segs(path)
-    let n = segs.len()
-    let reads = "GET, HEAD, OPTIONS"
-    if n < 2 { return .None }
-    let pk = path_id(segs[1].clone())
-    if segs[0] == "projects" {
-        if n == 2 && segs[1] == "new" { return .Some(ProjectRoute { action: "project_create" }) }
-        if pk < 0 { return .None }
-        if n == 2 { return .Some(ProjectRoute { action: "project_open", allow: reads, pk: pk }) }
-        if n == 3 && (segs[2] == "edit" || segs[2] == "archive" || segs[2] == "delete") { return .Some(ProjectRoute { action: "project_${segs[2]}", pk: pk }) }
-        return .None
+/// GET /projects/:id/.
+pub fn open_project_page(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_project(pk), board_for_project(pk)])?
+    let .Some(project) = a.first<ProjectRow>()? else { fail missing(ctx) }
+    let space = space_of_project(v, project, ctx)?
+    if Role.parse(space.role) is .None { fail missing(ctx) }
+    let board_row = a.first<IdRow>()?
+    let board: Option<i64> = .None
+    if board_row is .Some(row) { board = .Some(row.id) }
+    open_scope(ctx, mut trip, mut v, project.workspace_id, "${pk}", board)?
+}
+
+/// POST /projects/new/.
+pub fn add_project_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let form = form_text(ctx.req)
+    let ws_opt = python_digits(cf.form_param(form, "workspace") ?? "")
+    let ws_id = ws_opt ?? 0
+    let ws_query = sql"SELECT $ws_id"
+    let (v, a) = visit(ctx, mut trip, [ask_projects(ws_query)])?
+    let .Some(ws) = ws_opt else { fail missing(ctx) }
+    let .Some(space) = v.space(ws) else { fail missing(ctx) }
+    if !space.can_write() { fail forbidden(ctx) }
+    let projects = a.rows<ProjectRow>()?
+    let raw_name = python_collapse(cf.form_param(form, "name") ?? "")
+    let name = clean_name(raw_name)
+    let message = project_name_problem(projects, name, 0)
+    let back = if ctx.referer.len() > 0 { ctx.referer } else { "/home/" }
+    if message.len() > 0 { fail v.problem(mut trip, back, message)? }
+    let raw_color = python_strip(cf.form_param(form, "color") ?? "")
+    let chosen = fold_case(vsuite.trim(raw_color))
+    let color = if chosen.len() == 0 { next_color(projects) }
+        else if !color_known(chosen) { fail v.problem(mut trip, back, color_message())? }
+        else { chosen }
+    let now = request_time(ctx.req)
+    let writes: Vec<sql.Query> = [insert_project_query(ws, name, color, v.visitor.id, now)]
+    let all = writes.clone()
+    all.append_move(v.keep_session())
+    let after = change_spaces([space], [], mut trip, all, [last_project_query()])?
+    let id = (after.first<LastIdRow>()? ?? LastIdRow { id: 0 }).id
+    v.redirect("/projects/${id}/")
+}
+
+/// POST /projects/:id/edit/.
+pub fn edit_project_page(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_project(pk), ask_projects_of(pk)])?
+    let .Some(project) = a.first<ProjectRow>()? else { fail missing(ctx) }
+    let space = space_of_project(v, project, ctx)?
+    if !space.can_write() { fail forbidden(ctx) }
+    let projects = a.rows<ProjectRow>()?
+    let form = form_text(ctx.req)
+    let name_opt = cf.form_param(form, "name")
+    let color_opt = cf.form_param(form, "color")
+    let name = project.name.clone()
+    let color = project.color.clone()
+    if name_opt is .Some(raw) {
+        let cleaned = clean_name(python_collapse(raw))
+        let message = project_name_problem(projects, cleaned, pk)
+        if message.len() > 0 { fail v.problem(mut trip, "/projects/${pk}/", message)? }
+        name = cleaned
     }
-    if segs[0] == "workspaces" {
-        if n == 2 && segs[1] == "switch" { return .Some(ProjectRoute { action: "ws_switch" }) }
-        if n == 2 && segs[1] == "fold" { return .Some(ProjectRoute { action: "ws_fold" }) }
-        if n == 2 && segs[1] == "new" { return .Some(ProjectRoute { action: if method == "POST" { "ws_new" } else { "ws_new_form" }, allow: "GET, POST, HEAD, OPTIONS" }) }
-        if n == 2 && pk >= 0 { return .Some(ProjectRoute { action: "ws_open", allow: reads, pk: pk }) }
-        if n == 3 && pk >= 0 && segs[2] == "inbox" { return .Some(ProjectRoute { action: "ws_inbox", allow: reads, pk: pk }) }
-        if n >= 3 && segs[1] == "members" {
-            if n == 3 && segs[2] == "add" { return .Some(ProjectRoute { action: "member_add" }) }
-            let mid = path_id(segs[2].clone())
-            if n == 4 && mid >= 0 && (segs[3] == "role" || segs[3] == "remove") { return .Some(ProjectRoute { action: "member_${segs[3]}", pk: mid }) }
+    if color_opt is .Some(raw) {
+        let chosen = fold_case(vsuite.trim(raw))
+        if chosen.len() > 0 {
+            if !color_known(chosen) { fail v.problem(mut trip, "/projects/${pk}/", color_message())? }
+            color = chosen
         }
-        return .None
     }
-    if segs[0] == "tasks" && n >= 4 && pk >= 0 && segs[2] == "attachments" {
-        if n == 4 && (segs[3] == "start" || segs[3] == "finish") { return .Some(ProjectRoute { action: "att_${segs[3]}", pk: pk }) }
-        let aid = path_id(segs[3].clone())
-        if n == 4 && aid >= 0 { return .Some(ProjectRoute { action: "att_get", allow: reads, pk: pk, pk2: aid }) }
-        if n == 5 && aid >= 0 && segs[4] == "delete" { return .Some(ProjectRoute { action: "att_delete", pk: pk, pk2: aid }) }
-    }
-    .None
+    let writes: Vec<sql.Query> = [update_project_query(pk, name, color, project.is_archived)]
+    v.go(mut trip, "/projects/${pk}/", [space], [], writes)?
 }
 
-/// Faults for tests: "before:N" fails the first N calls, "after:N" loses N answers.
-/// Only with the test loader token on a test server.
-fn test_fault(req: cf.Request) -> (str, i64) needs { cf.Vars } {
-    let raw = req.header("x-test-fault") ?? ""
-    if raw.len() == 0 || !loader_testing() { return ("", 0) }
-    let want = loader_token()
-    if want.len() == 0 || (req.header("x-loader-token") ?? "") != want { return ("", 0) }
-    let colon: u64 = raw.find(":") ?? raw.len()
-    if colon >= raw.len() { return ("", 0) }
-    (raw[0..colon].clone(), parse_int(raw[colon + 1..raw.len()].clone(), 0))
-}
-
-/// One call of the object. The same request id goes along every time, so a change whose
-/// answer got lost is not made twice. None: nothing came back.
-fn page_action_call(ctx: PageCtx, route: ProjectRoute, action: str, params: str, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let args = json_obj([
-        ("action", json_str(action)), ("method", json_str(ctx.method)), ("allow", json_str(route.allow)),
-        ("pk", json_num(route.pk)), ("pk2", json_num(route.pk2)), ("params", params.clone()), ("extra", extra.clone()),
-        ("token", json_str(ctx.session_token)), ("query", json_str(ctx.query)), ("workspace_header", json_str(ctx.workspace_header)),
-        ("now", json_str(request_time(ctx.req))), ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-        ("attachments_enabled", json_bool(uploads_enabled())), ("request_id", json_str(new_request_id()?)),
-    ])
-    let (fault, times) = test_fault(ctx.req)
-    for i in 0..3 {
-        let attempt: i64 = i.to_i64()
-        if fault == "before" && attempt < times { continue }
-        let got = try { Data.call("page_action", args.clone())? } catch { cf.BindingError { binding, reason } => {
-            // Closed for a move: dispatch gives the one closed answer.
-            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
-            ""
-        } }
-        if fault == "after" && attempt < times { continue }
-        if got.len() == 0 { continue }
-        let v = parse_json(got) ?? std.json.Value.Null
-        return .Some(v)
+/// POST /projects/:id/archive/.
+pub fn archive_project_page(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_project(pk), ask_projects_of(pk)])?
+    let .Some(project) = a.first<ProjectRow>()? else { fail missing(ctx) }
+    let space = space_of_project(v, project, ctx)?
+    if !space.can_write() { fail forbidden(ctx) }
+    let projects = a.rows<ProjectRow>()?
+    let form = form_text(ctx.req)
+    let archived_text = cf.form_param(form, "archived")
+    let archive = !(archived_text is .Some(v) && v == "0")
+    if !archive && name_duplicate(projects, project.name, pk) {
+        fail v.problem(mut trip, "/settings/board/", duplicate_message(project.name, true))?
     }
-    .None
+    if archive { v.say("Archived ${project.name}. Restore it from Settings → Workspace.") }
+    else { v.say("Restored ${project.name}.") }
+    let writes: Vec<sql.Query> = [update_project_query(pk, project.name, project.color, archive)]
+    let to = if archive { "/workspaces/${project.workspace_id}/" } else { "/projects/${pk}/" }
+    v.go(mut trip, to, [space], [], writes)?
 }
 
-/// Django renews the session cookie whenever the session was saved.
-fn answer_cookies(ctx: PageCtx, v: std.json.Value, mut res: cf.Response) {
-    if value_bool(json_at(v, "session_changed")) ?? false { res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms)) }
-}
-
-fn json_page(ctx: PageCtx, status: u16, v: std.json.Value) -> cf.Response needs { cf.Vars } {
-    text_page(status, python_json(v), "application/json", ctx.origin, true, true, "")
-}
-
-fn page_json_error(ctx: PageCtx, status: i64, message: str) -> cf.Response needs { cf.Vars } {
-    json_page(ctx, status.to_u16(), parse_json(json_obj([("error", json_str(message))])) ?? std.json.Value.Null)
-}
-
-fn page_action_answer(ctx: PageCtx, route: ProjectRoute, v: std.json.Value) -> cf.Response needs { cf.Vars } fails { cf.BindingError } {
-    if !answer_is_ok(v) { return page_login_redirect(ctx) }
-    let a = json_at(v, "answer")
-    let kind = str_arg(a, "kind", "")
-    let status = i64_arg(a, "status", 200)
-    let res: cf.Response = if kind == "redirect" { page_redirect(iri_to_uri(str_arg(a, "location", "/home/")), ctx.origin) }
-    else if kind == "allow" {
-        let r = html_page(status.to_u16(), "", ctx.origin, true)
-        r.headers.set("allow", str_arg(a, "allow", ""))
-        r
-    } else if kind == "files" || kind == "comments" {
-        let doc = json_at(a, "context")
-        let task = panel_task(doc)?
-        if kind == "files" { task.file_problem = str_of(a, "error") }
-        panel_answer(islands.panel.Answer { content: .Task(task) }, ctx.origin)
-    } else if kind == "page" {
-        let html = app_page(ctx, "New workspace — vTodo", read_as(json_at(a, "shell"))?, read_as(json_at(a, "user"))?) { v =>
-            new_workspace_view(str_arg(a, "name", ""), str_arg(a, "error", ""), mut v)
-        }
-        let r = html_page(200, html, ctx.origin, true)
-        // The page holds the token, so Django renews its cookie too.
-        r
-    } else if status == 403 { html_page(403, forbidden_page(), ctx.origin, true) }
-    else { html_page(404, not_found_page(), ctx.origin, true) }
-    answer_cookies(ctx, v, mut res)
-    res
-}
-
-/// Every address of this package, or None for all others.
-pub fn projects_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
-    let verb = std.text.ascii_lower_str(req.method)
-    let real: str = if verb == "head" { "HEAD" } else if verb == "options" { "OPTIONS" } else { method.clone() }
-    if !path.ends_with("/") {
-        // Django's APPEND_SLASH: whatever the method, before anything else.
-        if find_project_route("${path}/", real) is .None { return .None }
-        let query = cf.Request.query_string(req)
-        let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
-        res.headers.set("location", if query.len() > 0 { "${path}/?${query}" } else { "${path}/" })
-        res.headers.set("content-type", "text/html; charset=utf-8")
-        res.headers.set("content-length", "0")
-        set_vary(mut res, true, false, false)
-        security_headers(mut res, origin, false)
-        return .Some(res)
-    }
-    let .Some(route) = find_project_route(path, real) else { return .None }
-    if real != "GET" && real != "HEAD" && real != "OPTIONS" && real != "TRACE" {
-        if !from_this_site(req, origin) { return .Some(refused_page(origin)) }
-    }
-    let ctx = page_ctx(req, origin, path, real)
-    if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
-    let params = "{}"
-    if real == "POST" && route.action != "att_start" {
-        let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
-        if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") { params = form_params(form_text(req)) }
-    }
-    if route.action.starts_with("att_") { return .Some(attachment_answer(ctx, route, params)?) }
-    let extra = json_obj([("referer", json_str(ctx.referer))])
-    let .Some(v) = page_action_call(ctx, route, route.action, params, extra)? else { return .Some(busy_page(ctx)) }
-    if route.action == "ws_fold" && answer_is_ok(v) {
-        // The folded workspace's own files go now; a failure stays queued for the timer.
-        let _ = try { process_outbox()? } catch { _ => 0 }
-    }
-    .Some(page_action_answer(ctx, route, v)?)
+/// POST /projects/:id/delete/.
+pub fn delete_project_page(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_project(pk), project_task_revisions(pk)])?
+    let .Some(project) = a.first<ProjectRow>()? else { fail missing(ctx) }
+    let space = space_of_project(v, project, ctx)?
+    if !space.can_write() { fail forbidden(ctx) }
+    let tasks = a.rows<TaskAt>()?
+    v.say("Deleted ${project.name}. Its tasks are in the Inbox.")
+    let writes: Vec<sql.Query> = [unassign_tasks_query(pk), delete_project_query(pk)]
+    v.go(mut trip, "/workspaces/${project.workspace_id}/inbox/", [space], tasks, writes)?
 }

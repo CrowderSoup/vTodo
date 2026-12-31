@@ -1,0 +1,89 @@
+/// The agents of an account: adding, renaming, tokens and deleting.
+namespace vtodo
+
+@derive(sql.Row)
+struct AgentRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub date_joined: str
+    pub last_used_at: Option<str>
+}
+
+fn ask_person(uid: i64) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $uid"
+}
+
+fn belongs_to(person: Option<PersonRow>, parent_id: i64) -> bool {
+    let .Some(p) = person else { return false }
+    if p.kind != "agent" { return false }
+    p.parent_id == .Some(parent_id)
+}
+
+/// POST /settings/agents/create/: make an agent and show its token once.
+pub fn create_agent(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(cf.form_param(form, "name") ?? "")
+    if v.visitor.kind == "agent" { fail v.problem(mut trip, "/settings/api/", "An agent can't have agents of its own.")? }
+    if name.len() == 0 { fail v.problem(mut trip, "/settings/api/", "Give the agent a name.")? }
+    if std.text.char_count(name) > 255 { fail v.problem(mut trip, "/settings/api/", "That name is too long.")? }
+    let now_iso = request_time(ctx.req)
+    let username = std.enc.hex_str(trip.random())[0..16].clone()
+    let token = "vtd_${std.enc.hex_str(trip.random())}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let uid = v.visitor.id
+    let p = PersonRow.c()
+    let d = DeviceKeyRow.c()
+    let timezone = v.visitor.timezone
+    let user_query = sql"INSERT INTO ${PersonRow.table()} (${p.password}, ${p.last_login}, ${p.is_superuser}, ${p.username}, ${p.display_name}, ${p.avatar_url}, ${p.is_active}, ${p.is_staff}, ${p.date_joined}, ${p.timezone}, ${p.kind}, ${p.parent_id}) VALUES ('!', NULL, 0, $username, $name, '', 1, 0, $now_iso, $timezone, 'agent', $uid)"
+    let device_query = sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ('Agent token', $key_hash, $now_iso, NULL, (SELECT MAX(id) FROM ${PersonRow.table()}))"
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(name))]))
+    v.go(mut trip, "/settings/api/", [], [], [user_query, device_query])?
+}
+
+/// POST /settings/agents/:id/rename/.
+pub fn rename_agent(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_person(pk)])?
+    let person = a.first<PersonRow>()?
+    if !belongs_to(person, v.visitor.id) { fail missing(ctx) }
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(cf.form_param(form, "name") ?? "")
+    if name.len() == 0 { fail v.problem(mut trip, "/settings/api/", "Give the agent a name.")? }
+    if std.text.char_count(name) > 255 { fail v.problem(mut trip, "/settings/api/", "That name is too long.")? }
+    let p = PersonRow.c()
+    let writes: Vec<sql.Query> = [sql"UPDATE ${PersonRow.table()} SET ${p.display_name} = $name WHERE ${p.id} = $pk"]
+    v.go(mut trip, "/settings/api/", [], [], writes)?
+}
+
+/// POST /settings/agents/:id/token/: replace an agent's token and show it once.
+pub fn new_agent_token(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_person(pk)])?
+    let found = a.first<PersonRow>()?
+    if !belongs_to(found, v.visitor.id) { fail missing(ctx) }
+    let .Some(person) = found else { fail missing(ctx) }
+    let agent_name = if person.display_name.len() > 0 { person.display_name } else { person.username }
+    let now_iso = request_time(ctx.req)
+    let token = "vtd_${std.enc.hex_str(trip.random())}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let d = DeviceKeyRow.c()
+    let writes: Vec<sql.Query> = [
+        sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = $pk",
+        sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ('Agent token', $key_hash, $now_iso, NULL, $pk)",
+    ]
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(agent_name))]))
+    v.go(mut trip, "/settings/api/", [], [], writes)?
+}
+
+/// POST /settings/agents/:id/delete/.
+pub fn delete_agent(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_person(pk)])?
+    let person = a.first<PersonRow>()?
+    let writes: Vec<sql.Query> = []
+    if belongs_to(person, v.visitor.id) {
+        let p = PersonRow.c()
+        writes.push(sql"DELETE FROM ${PersonRow.table()} WHERE ${p.id} = $pk")
+    }
+    v.go(mut trip, "/settings/api/", [], [], writes)?
+}

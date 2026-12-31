@@ -1,4 +1,4 @@
-/// Moving tasks to another project or workspace, and folding a workspace into a project.
+/// Moving tasks to another project or workspace.
 namespace vtodo
 
 test "moving a task to another workspace carries its fields, files and history and drops cross links" {
@@ -176,69 +176,5 @@ test "moving a task to another workspace carries its fields, files and history a
         assert code == "task_not_found"
         let code = try { let _ = move_tasks_to(o, TaskMoveRequest { actor_id: 1, task_ids: [900, 900], target_workspace_id: 20 })?; "" } catch { TaskRefused { code, .. } => code, _ => ? }
         assert code == "task_not_found"
-    }
-}
-
-test "folding a shared workspace makes a project and moves its tasks into it" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
-        tasks_test_world()?
-        let o = cf.Durable {}
-        tasks_test_space(40, "Garden", "shared", 0)?
-        tasks_test_join(40, 1, "owner")?
-        tasks_test_project(70, 40, "Beds", false)?
-        tasks_test_project(60, 30, "Garden", false)?
-        add_row("tasks_task", [
-            ("id", "950"), ("title", "'Plant'"), ("workspace_id", "40"), ("user_id", "1"),
-            ("ical_uid", "'uid-950'"), ("tags", "'[\"home\"]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
-            ("status", "'todo'"), ("project_id", "70"),
-            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
-        ])?
-        add_row("tasks_task", [
-            ("id", "951"), ("title", "'Water'"), ("workspace_id", "40"), ("user_id", "1"),
-            ("ical_uid", "'uid-951'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
-            ("status", "'todo'"), ("order", "1"),
-            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
-        ])?
-        // Refusals first.
-        let out = fold_workspace(o, json_obj([("actor_id", json_num(1)), ("source_workspace_id", json_num(40)), ("target_workspace_id", json_num(40))]))?
-        assert out.contains("same_workspace")
-        let out = fold_workspace(o, json_obj([("actor_id", json_num(1)), ("source_workspace_id", json_num(10)), ("target_workspace_id", json_num(30))]))?
-        assert out.contains("personal_cannot_fold")
-        let out = fold_workspace(o, json_obj([("actor_id", json_num(3)), ("source_workspace_id", json_num(40)), ("target_workspace_id", json_num(30))]))?
-        assert out.contains("owner_required")
-        tasks_test_join(40, 2, "member")?
-        let out = fold_workspace(o, json_obj([("actor_id", json_num(1)), ("source_workspace_id", json_num(40)), ("target_workspace_id", json_num(30))]))?
-        assert out.contains("members_remain")
-        let _ = sql"DELETE FROM workspaces_membership WHERE workspace_id = 40 AND user_id = 2".exec()?
-        tasks_test_space(50, "Elsewhere", "shared", 0)?
-        let out = fold_workspace(o, json_obj([("actor_id", json_num(1)), ("source_workspace_id", json_num(40)), ("target_workspace_id", json_num(50))]))?
-        assert out.contains("target_forbidden")
-        let out = fold_workspace(o, json_obj([
-            ("actor_id", json_num(1)), ("source_workspace_id", json_num(40)), ("target_workspace_id", json_num(30)),
-            ("source", json_str("web")), ("now", json_str("2027-01-15T08:00:00Z")),
-        ]))?
-        let v = parse_json(out) ?? std.json.Value.Null
-        assert value_bool(json_at(v, "ok")) ?? false
-        let new_id = i64_arg(v, "project_id", 0)
-        assert new_id > 0 && new_id != 60
-        assert str_arg(v, "project_name", "") == "Garden 2"
-        assert i64_arg(v, "workspace_id", 0) == 40
-        assert WorkspaceRow.find(40)? is .None
-        assert WorkspaceRow.find(50)? is .Some(_)
-        let .Some(planted) = TaskRow.find(950)? else { assert false; return }
-        let .Some(watered) = TaskRow.find(951)? else { assert false; return }
-        assert planted.workspace_id == 30 && planted.project_id == .Some(new_id)
-        assert watered.workspace_id == 30 && watered.project_id == .Some(new_id)
-        assert planted.order == 1 && watered.order == 2
-        assert planted.tags == "[\"home\",\"beds\"]"
-        assert watered.tags == "[]"
-        let .Some(new_project) = ProjectRow.find(new_id)? else { assert false; return }
-        assert new_project.name == "Garden 2" && new_project.workspace_id == 30
-        let plines = tasks_test_lines(950)?
-        let found_workspace = false
-        for l in plines {
-            if l.field == "workspace" && l.old_value == "Garden" && l.new_value == "Other" { found_workspace = true }
-        }
-        assert found_workspace
     }
 }
