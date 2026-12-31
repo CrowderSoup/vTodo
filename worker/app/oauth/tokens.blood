@@ -1,0 +1,727 @@
+/// The token endpoint: authorization code, refresh and device grants.
+namespace vtodo
+
+struct TokenAsk {
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub body_client_id: str = ""
+    pub basic_used: bool = false
+    pub grant_type: str = ""
+    pub code: str = ""
+    pub redirect_uri: str = ""
+    pub code_verifier: str = ""
+    pub refresh_token: str = ""
+    pub device_code: str = ""
+    pub resource: str = ""
+    pub code_present: bool = false
+    pub redirect_uri_present: bool = false
+    pub code_verifier_present: bool = false
+    pub refresh_token_present: bool = false
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+}
+
+struct TokenPair {
+    pub access: str = ""
+    pub refresh: str = ""
+    pub scope: str = ""
+    pub expires_in: i64 = 0
+}
+
+struct NewTokens {
+    pub rows: Vec<sql.Query> = []
+    pub access: str = ""
+    pub refresh: str = ""
+}
+
+struct PairSeed {
+    pub app_id: i64 = 0
+    pub user_id: i64 = 0
+    pub scope: str = ""
+    pub resource_json: str = ""
+    pub family: str = ""
+    pub source: Option<i64> = .None
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+}
+
+@derive(sql.Row)
+struct GrantLookup {
+    pub id: i64
+    pub application_id: i64
+    pub user_id: i64
+    pub redirect_uri: str
+    pub scope: str
+    pub code_challenge: str
+    pub code_challenge_method: str
+    pub resource: str
+    pub expires_epoch: i64
+    pub person_active: bool
+}
+
+@derive(sql.Row)
+struct RefreshLookup {
+    pub id: i64
+    pub token: str
+    pub access_token_id: Option<i64>
+    pub application_id: i64
+    pub user_id: i64
+    pub revoked: Option<str>
+    pub token_family: Option<str>
+    pub resource: str
+    pub person_active: bool
+    pub revoked_epoch: i64
+}
+
+@derive(sql.Row)
+struct PrevAccessRow {
+    pub token: str
+    pub scope: str
+    pub expires_epoch: i64
+}
+
+@derive(sql.Row)
+struct CurrentAccessRow {
+    pub id: i64
+    pub token: str
+    pub scope: str
+    pub expires_epoch: i64
+    pub updated_epoch: i64
+}
+
+@derive(sql.Row)
+struct TokenTextRow {
+    pub token: str
+}
+
+@derive(sql.Row)
+struct DeviceTokenRow {
+    pub id: i64
+    pub interval: i64
+    pub status: str
+    pub last_checked: str
+    pub user_id: Option<i64>
+    pub scope: str
+    pub expires_epoch: i64
+    pub last_checked_epoch: i64
+    pub person_active: bool
+}
+
+fn TokenAsk.client(a: TokenAsk) -> ClientAsk {
+    ClientAsk {
+        client_id: a.client_id.clone(),
+        client_secret: a.client_secret.clone(),
+        body_client_id: a.body_client_id.clone(),
+        basic_used: a.basic_used,
+        now: a.now.clone(),
+    }
+}
+
+fn token_ask(ctx: PageCtx) -> TokenAsk {
+    let form = ctx.req.text()
+    let (bid, bsec) = basic_credentials(ctx.req)
+    let raw_id = form_field(form, "client_id")
+    let basic = bid.len() > 0
+    TokenAsk {
+        client_id: if basic { bid } else { raw_id.clone() },
+        client_secret: if basic { bsec } else { form_field(form, "client_secret") },
+        body_client_id: raw_id,
+        basic_used: basic,
+        grant_type: form_field(form, "grant_type"),
+        code: form_field(form, "code"),
+        redirect_uri: form_field(form, "redirect_uri"),
+        code_verifier: form_field(form, "code_verifier"),
+        refresh_token: form_field(form, "refresh_token"),
+        device_code: form_field(form, "device_code"),
+        resource: form_field(form, "resource"),
+        code_present: param_values(form, "code").len() > 0,
+        redirect_uri_present: param_values(form, "redirect_uri").len() > 0,
+        code_verifier_present: param_values(form, "code_verifier").len() > 0,
+        refresh_token_present: param_values(form, "refresh_token").len() > 0,
+        now: request_time(ctx.req),
+        now_epoch: ctx.now_ms / 1000,
+    }
+}
+
+fn refuse(status: i64, err: str, desc: str = "") -> cf.Stop {
+    oauth_refuse(status, err, desc)
+}
+
+fn device_refuse(status: i64, err: str, desc: str = "") -> cf.Stop {
+    cf.Stop.Answer { response: oauth_error(status, err, desc, false) }
+}
+
+fn ask_grant(code: str) -> sql.Query {
+    let g = OauthGrantRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${g.id.of("g")} AS id, ${g.application_id.of("g")} AS application_id,
+            ${g.user_id.of("g")} AS user_id, ${g.redirect_uri.of("g")} AS redirect_uri,
+            ${g.scope.of("g")} AS scope, ${g.code_challenge.of("g")} AS code_challenge,
+            ${g.code_challenge_method.of("g")} AS code_challenge_method,
+            ${g.resource.of("g")} AS resource,
+            unixepoch(${g.expires.of("g")}) AS expires_epoch,
+            COALESCE(${u.is_active.of("u")}, 0) AS person_active
+        FROM ${OauthGrantRow.table()} g
+        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${g.user_id.of("g")}
+        WHERE ${g.code.of("g")} = $code
+        LIMIT 1"
+}
+
+fn sure_grant_exists(grant_id: i64) -> sql.Query {
+    let c = OauthGrantRow.c()
+    sql"SELECT 1 FROM ${OauthGrantRow.table()}
+        WHERE ${c.id} = $grant_id"
+}
+
+fn write_delete_grant(id: i64) -> sql.Query {
+    let c = OauthGrantRow.c()
+    sql"DELETE FROM ${OauthGrantRow.table()}
+        WHERE ${c.id} = $id"
+}
+
+fn write_delete_access_token(id: i64) -> sql.Query {
+    let c = AccessTokenRow.c()
+    sql"DELETE FROM ${AccessTokenRow.table()}
+        WHERE ${c.id} = $id"
+}
+
+fn target_refresh(checksum: str, raw: str) -> sql.Query {
+    let r = RefreshTokenRow.c()
+    sql"(SELECT ${r.id.of("t")} FROM ${RefreshTokenRow.table()} t
+        WHERE ${r.token_checksum.of("t")} = $checksum OR ${r.token.of("t")} = $raw
+        ORDER BY CASE WHEN ${r.revoked.of("t")} IS NULL THEN 0 ELSE 1 END,
+            ${r.revoked.of("t")} DESC, ${r.id.of("t")} DESC
+        LIMIT 1)"
+}
+
+fn ask_refresh(checksum: str, raw: str) -> sql.Query {
+    let r = RefreshTokenRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${r.id.of("r")} AS id, ${r.token.of("r")} AS token,
+            ${r.access_token_id.of("r")} AS access_token_id,
+            ${r.application_id.of("r")} AS application_id,
+            ${r.user_id.of("r")} AS user_id, ${r.revoked.of("r")} AS revoked,
+            ${r.token_family.of("r")} AS token_family, ${r.resource.of("r")} AS resource,
+            COALESCE(${u.is_active.of("u")}, 0) AS person_active,
+            CASE WHEN ${r.revoked.of("r")} IS NULL THEN 0
+                ELSE unixepoch(${r.revoked.of("r")}) END AS revoked_epoch
+        FROM ${RefreshTokenRow.table()} r
+        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${r.user_id.of("r")}
+        WHERE ${r.token_checksum.of("r")} = $checksum OR ${r.token.of("r")} = $raw
+        ORDER BY CASE WHEN ${r.revoked.of("r")} IS NULL THEN 0 ELSE 1 END,
+            ${r.revoked.of("r")} DESC, ${r.id.of("r")} DESC
+        LIMIT 1"
+}
+
+fn ask_prev_access(checksum: str, raw: str) -> sql.Query {
+    let c = AccessTokenRow.c()
+    let target = target_refresh(checksum, raw)
+    sql"SELECT ${c.token} AS token, ${c.scope} AS scope,
+            unixepoch(${c.expires}) AS expires_epoch
+        FROM ${AccessTokenRow.table()}
+        WHERE ${c.source_refresh_token_id} = ${target}
+        LIMIT 1"
+}
+
+fn ask_current_access(checksum: str, raw: str) -> sql.Query {
+    let c = AccessTokenRow.c()
+    let r = RefreshTokenRow.c()
+    let target = target_refresh(checksum, raw)
+    let aid = sql"(SELECT ${r.access_token_id} FROM ${RefreshTokenRow.table()}
+        WHERE ${r.id} = ${target})"
+    sql"SELECT ${c.id} AS id, ${c.token} AS token, ${c.scope} AS scope,
+            unixepoch(${c.expires}) AS expires_epoch,
+            unixepoch(${c.updated}) AS updated_epoch
+        FROM ${AccessTokenRow.table()}
+        WHERE ${c.id} = ${aid}
+        LIMIT 1"
+}
+
+fn ask_next_refresh(checksum: str, raw: str) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let a = AccessTokenRow.c()
+    let target = target_refresh(checksum, raw)
+    let prev = sql"(SELECT ${a.id} FROM ${AccessTokenRow.table()}
+        WHERE ${a.source_refresh_token_id} = ${target}
+        LIMIT 1)"
+    sql"SELECT ${c.token} AS token FROM ${RefreshTokenRow.table()}
+        WHERE ${c.access_token_id} = ${prev}
+        LIMIT 1"
+}
+
+fn write_refresh_token(token: RefreshTokenRow) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let a = AccessTokenRow.c()
+    let aid = sql"(SELECT MAX(${a.id}) FROM ${AccessTokenRow.table()})"
+    sql"INSERT INTO ${RefreshTokenRow.table()}
+            (${c.token}, ${c.access_token_id}, ${c.application_id}, ${c.user_id},
+            ${c.created}, ${c.updated}, ${c.revoked}, ${c.token_family},
+            ${c.token_checksum}, ${c.resource})
+        VALUES (${token.token}, ${aid}, ${token.application_id}, ${token.user_id},
+            ${token.created}, ${token.updated}, ${token.revoked}, ${token.token_family},
+            ${token.token_checksum}, ${token.resource})"
+}
+
+fn write_update_refresh_replacement(refresh_id: i64, now: str, resource: str) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let a = AccessTokenRow.c()
+    let aid = sql"(SELECT MAX(${a.id}) FROM ${AccessTokenRow.table()})"
+    sql"UPDATE ${RefreshTokenRow.table()} SET
+            ${c.access_token_id} = ${aid}, ${c.updated} = $now, ${c.resource} = $resource
+        WHERE ${c.id} = $refresh_id"
+}
+
+fn write_update_refresh_rotated(refresh_id: i64, now: str) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let no_access: Option<i64> = .None
+    sql"UPDATE ${RefreshTokenRow.table()} SET
+            ${c.access_token_id} = $no_access, ${c.revoked} = $now, ${c.updated} = $now
+        WHERE ${c.id} = $refresh_id"
+}
+
+fn sure_refresh_unrotated(refresh_id: i64, access_id: i64) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    sql"SELECT 1 FROM ${RefreshTokenRow.table()}
+        WHERE ${c.id} = $refresh_id AND ${c.revoked} IS NULL
+            AND ${c.access_token_id} = $access_id"
+}
+
+fn write_delete_family_access(family: str) -> sql.Query {
+    let a = AccessTokenRow.c()
+    let r = RefreshTokenRow.c()
+    sql"DELETE FROM ${AccessTokenRow.table()}
+        WHERE ${a.id} IN (
+            SELECT ${r.access_token_id.of("r")} FROM ${RefreshTokenRow.table()} r
+            WHERE ${r.token_family.of("r")} = $family
+                AND ${r.access_token_id.of("r")} IS NOT NULL
+        )
+        OR ${a.source_refresh_token_id} IN (
+            SELECT ${r.id.of("r")} FROM ${RefreshTokenRow.table()} r
+            WHERE ${r.token_family.of("r")} = $family
+        )"
+}
+
+fn write_revoke_family_refreshes(family: str, now: str) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let no_access: Option<i64> = .None
+    sql"UPDATE ${RefreshTokenRow.table()} SET
+            ${c.revoked} = $now, ${c.access_token_id} = $no_access
+        WHERE ${c.token_family} = $family AND ${c.revoked} IS NULL"
+}
+
+fn resource_words(raw: str) -> Vec<str> {
+    split_spaces(raw.replace("\t", " ").replace("\n", " "))
+}
+
+fn token_resources(requested: Vec<str>, granted: Vec<str>, escalation: str) -> Vec<str> fails { cf.Stop } {
+    let invalid = "it must be an absolute URI with a scheme and host."
+    for r in requested.clone() {
+        if !valid_resource(r) {
+            fail refuse(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: ${invalid}")
+        }
+    }
+    if requested.len() > 0 && granted.len() > 0 {
+        for r in requested.clone() {
+            if !granted.contains(r) {
+                fail refuse(400, "invalid_target", "The requested resource '${r}' is not allowed. ${escalation}")
+            }
+        }
+    }
+    if requested.len() == 0 && granted.len() > 0 {
+        for r in granted.clone() {
+            if !valid_resource(r) {
+                fail refuse(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: ${invalid}")
+            }
+        }
+    }
+    if requested.len() > 0 { requested.clone() } else { granted.clone() }
+}
+
+fn new_pair(seed: PairSeed, mut trip: cf.Trip) -> NewTokens {
+    let access = random_hex_of(mut trip, 32)
+    let refresh = random_hex_of(mut trip, 32)
+    let fam = if seed.family.len() == 0 { random_hex_of(mut trip, 16) } else { seed.family.clone() }
+    let access_row = AccessTokenRow {
+        id: 0,
+        token: access.clone(),
+        expires: time_text(seed.now_epoch + 3600),
+        scope: seed.scope.clone(),
+        application_id: .Some(seed.app_id),
+        user_id: .Some(seed.user_id),
+        created: seed.now.clone(),
+        updated: seed.now.clone(),
+        source_refresh_token_id: seed.source,
+        id_token_id: .None,
+        token_checksum: sha256_hex(access),
+        resource: seed.resource_json.clone(),
+    }
+    let refresh_row = RefreshTokenRow {
+        id: 0,
+        token: refresh.clone(),
+        access_token_id: .None,
+        application_id: seed.app_id,
+        user_id: seed.user_id,
+        created: seed.now.clone(),
+        updated: seed.now.clone(),
+        revoked: .None,
+        token_family: .Some(fam),
+        token_checksum: sha256_hex(refresh),
+        resource: seed.resource_json.clone(),
+    }
+    NewTokens {
+        rows: [write_access_token(access_row), write_refresh_token(refresh_row)],
+        access,
+        refresh,
+    }
+}
+
+fn check_code_challenge(ask: TokenAsk, grant: GrantLookup) fails { cf.Stop } {
+    if grant.code_challenge.len() == 0 {
+        if !ask.code_verifier_present {
+            fail refuse(400, "invalid_request", "Code verifier required.")
+        }
+        fail refuse(400, "invalid_grant", "Challenge not found")
+    }
+    if !ask.code_verifier_present { fail refuse(400, "invalid_request", "Code verifier required.") }
+    if grant.code_challenge_method.len() == 0 {
+        fail refuse(400, "invalid_grant", "Challenge method not found")
+    }
+    if grant.code_challenge_method == "S256" {
+        let calc = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(ask.code_verifier)), .UrlNoPad)
+        if !same_secret(calc, grant.code_challenge) { fail refuse(400, "invalid_grant") }
+    } else if grant.code_challenge_method == "plain" {
+        if !same_secret(ask.code_verifier, grant.code_challenge) { fail refuse(400, "invalid_grant") }
+    } else {
+        fail refuse(400, "invalid_grant")
+    }
+}
+
+fn code_redirect(app: OauthAppRow, ask: TokenAsk, grant: GrantLookup) -> str fails { cf.Stop } {
+    let req_redirect = if !ask.redirect_uri_present {
+        let regs = split_spaces(app.redirect_uris)
+        if regs.len() != 1 { fail refuse(400, "invalid_request", "Missing redirect URI.") }
+        regs[0].clone()
+    } else {
+        ask.redirect_uri
+    }
+    if req_redirect != grant.redirect_uri {
+        fail refuse(400, "invalid_request", "Mismatching redirect URI.")
+    }
+    req_redirect
+}
+
+fn token_code_grant(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair fails { cf.Stop } {
+    if !ask.code_present { fail refuse(400, "invalid_request", "Missing code parameter.") }
+    let a = trip.ask([ask_oauth_app(ask.client_id), ask_grant(ask.code)])?
+    let app_opt = a.first<OauthAppRow>()?
+    let grant_opt = a.first<GrantLookup>()?
+    let app = client_of(ask.client(), app_opt, mut trip, |s: i64, e: str, d: str| oauth_refuse(s, e, d))?
+    let .Some(grant) = grant_opt else { fail refuse(400, "invalid_grant") }
+    if grant.application_id != app.id || grant.expires_epoch <= ask.now_epoch || !grant.person_active {
+        fail refuse(400, "invalid_grant")
+    }
+    check_code_challenge(ask, grant)?
+    let redirect = code_redirect(app, ask, grant)?
+    let granted = resource_list(parse_json(grant.resource) ?? std.json.Value.Null)
+    let escalation = "Token request cannot escalate resource permissions beyond the original authorization grant"
+    let use_rs = token_resources(resource_words(ask.resource), granted, escalation)?
+    let resource_json = resources_json(use_rs)
+    let seed = PairSeed {
+        app_id: app.id,
+        user_id: grant.user_id,
+        scope: grant.scope.clone(),
+        resource_json,
+        family: "",
+        source: .None,
+        now: ask.now.clone(),
+        now_epoch: ask.now_epoch,
+    }
+    let pair = new_pair(seed, mut trip)
+    // The code goes away in the same batch as the tokens. A concurrent exchange sees the sure
+    // check fail, starts over, and finds no code; so a code can be spent only once.
+    let writes: Vec<sql.Query> = [write_delete_grant(grant.id)]
+    for q in pair.rows { writes.push(q.clone()) }
+    let _ = trip.write([sure_grant_exists(grant.id)], writes, [])?
+    TokenPair { access: pair.access, refresh: pair.refresh, scope: grant.scope.clone(), expires_in: 3600 }
+}
+
+/// A device retrying a rotation it lost the answer to gets the same pair inside this window.
+const REFRESH_GRACE_SECONDS: i64 = 120
+
+fn refresh_used(
+    ask: TokenAsk,
+    rt: RefreshLookup,
+    prev_opt: Option<PrevAccessRow>,
+    next_opt: Option<TokenTextRow>,
+    mut trip: cf.Trip,
+) -> TokenPair fails { cf.Stop } {
+    let grace_expired = rt.revoked_epoch <= ask.now_epoch - REFRESH_GRACE_SECONDS
+    // Inside the grace window a retry gets the pair the rotation made. After it, a used refresh
+    // token coming back means a copy escaped, so the whole token family is revoked.
+    if grace_expired || prev_opt is .None {
+        let family = rt.token_family ?? ""
+        if family.len() > 0 {
+            let _ = trip.write([], [write_delete_family_access(family), write_revoke_family_refreshes(family, ask.now)], [])?
+        }
+        fail refuse(400, "invalid_grant")
+    }
+    let .Some(prev) = prev_opt else { fail refuse(400, "invalid_grant") }
+    let next = match next_opt { .Some(row) => row.token.clone(), .None => ask.refresh_token.clone() }
+    let left = prev.expires_epoch - ask.now_epoch
+    TokenPair {
+        access: prev.token.clone(),
+        refresh: next,
+        scope: prev.scope.clone(),
+        expires_in: if left < 1 { 1 } else { left },
+    }
+}
+
+fn refresh_resources(ask: TokenAsk, rt: RefreshLookup) -> str fails { cf.Stop } {
+    let granted = resource_list(parse_json(rt.resource) ?? std.json.Value.Null)
+    let escalation = "Token refresh cannot request resources beyond the original refresh token scope"
+    let use_rs = token_resources(resource_words(ask.resource), granted, escalation)?
+    resources_json(use_rs)
+}
+
+fn refresh_unrotated(
+    ask: TokenAsk,
+    app: OauthAppRow,
+    rt: RefreshLookup,
+    cur: CurrentAccessRow,
+    resource_json: str,
+    mut trip: cf.Trip,
+) -> TokenPair fails { cf.Stop } {
+    let new_access = random_hex_of(mut trip, 32)
+    let access_row = AccessTokenRow {
+        id: 0,
+        token: new_access.clone(),
+        expires: time_text(ask.now_epoch + 3600),
+        scope: cur.scope.clone(),
+        application_id: .Some(app.id),
+        user_id: .Some(rt.user_id),
+        created: ask.now.clone(),
+        updated: ask.now.clone(),
+        source_refresh_token_id: .None,
+        id_token_id: .None,
+        token_checksum: sha256_hex(new_access),
+        resource: resource_json.clone(),
+    }
+    let writes: Vec<sql.Query> = [
+        write_delete_access_token(cur.id),
+        write_access_token(access_row),
+        write_update_refresh_replacement(rt.id, ask.now, resource_json),
+    ]
+    let _ = trip.write([sure_refresh_unrotated(rt.id, cur.id)], writes, [])?
+    TokenPair { access: new_access, refresh: rt.token.clone(), scope: cur.scope.clone(), expires_in: 3600 }
+}
+
+fn refresh_rotated(
+    ask: TokenAsk,
+    app: OauthAppRow,
+    rt: RefreshLookup,
+    cur: CurrentAccessRow,
+    resource_json: str,
+    mut trip: cf.Trip,
+) -> TokenPair fails { cf.Stop } {
+    let family = rt.token_family ?? ""
+    let seed = PairSeed {
+        app_id: app.id,
+        user_id: rt.user_id,
+        scope: cur.scope.clone(),
+        resource_json: resource_json.clone(),
+        family: family.clone(),
+        source: .Some(rt.id),
+        now: ask.now.clone(),
+        now_epoch: ask.now_epoch,
+    }
+    let pair = new_pair(seed, mut trip)
+    let writes: Vec<sql.Query> = [write_delete_access_token(cur.id), write_update_refresh_rotated(rt.id, ask.now)]
+    for q in pair.rows { writes.push(q.clone()) }
+    let _ = trip.write([sure_refresh_unrotated(rt.id, cur.id)], writes, [])?
+    TokenPair { access: pair.access, refresh: pair.refresh, scope: cur.scope.clone(), expires_in: 3600 }
+}
+
+fn token_refresh(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair fails { cf.Stop } {
+    if !ask.refresh_token_present {
+        fail refuse(400, "invalid_request", "Missing refresh token parameter.")
+    }
+    let checksum = sha256_hex(ask.refresh_token)
+    let a = trip.ask([
+        ask_oauth_app(ask.client_id),
+        ask_refresh(checksum.clone(), ask.refresh_token.clone()),
+        ask_prev_access(checksum.clone(), ask.refresh_token.clone()),
+        ask_current_access(checksum.clone(), ask.refresh_token.clone()),
+        ask_next_refresh(checksum, ask.refresh_token.clone()),
+    ])?
+    let app_opt = a.first<OauthAppRow>()?
+    let rt_opt = a.first<RefreshLookup>()?
+    let prev_opt = a.first<PrevAccessRow>()?
+    let cur_opt = a.first<CurrentAccessRow>()?
+    let next_opt = a.first<TokenTextRow>()?
+    let app = client_of(ask.client(), app_opt, mut trip, |s: i64, e: str, d: str| oauth_refuse(s, e, d))?
+    let .Some(rt) = rt_opt else { fail refuse(400, "invalid_grant") }
+    if rt.application_id != app.id || !rt.person_active { fail refuse(400, "invalid_grant") }
+    if (rt.revoked ?? "").len() > 0 {
+        return refresh_used(ask, rt, prev_opt, next_opt, mut trip)?
+    }
+    if rt.access_token_id is .None { fail refuse(400, "invalid_grant") }
+    let .Some(cur) = cur_opt else { fail refuse(400, "invalid_grant") }
+    if cur.expires_epoch + 2592000 <= ask.now_epoch { fail refuse(400, "invalid_grant") }
+    // Only device clients rotate: the Android app needs a fresh refresh token, while
+    // authorization-code clients keep theirs and replace only the access token.
+    let rotate = app.authorization_grant_type == DEVICE_GRANT
+    if !rotate && cur.expires_epoch > ask.now_epoch && cur.updated_epoch >= ask.now_epoch - 120 {
+        let left = cur.expires_epoch - ask.now_epoch
+        return TokenPair {
+            access: cur.token,
+            refresh: rt.token,
+            scope: cur.scope,
+            expires_in: if left < 1 { 1 } else { left },
+        }
+    }
+    let resource_json = refresh_resources(ask, rt)?
+    if !rotate { return refresh_unrotated(ask, app, rt, cur, resource_json, mut trip)? }
+    refresh_rotated(ask, app, rt, cur, resource_json, mut trip)?
+}
+
+fn ask_device_for_token(device_code: str, client_id: str) -> sql.Query {
+    let g = DeviceGrantRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${g.id.of("g")} AS id, ${g.interval.of("g")} AS interval,
+            ${g.status.of("g")} AS status, ${g.last_checked.of("g")} AS last_checked,
+            ${g.user_id.of("g")} AS user_id, ${g.scope.of("g")} AS scope,
+            unixepoch(${g.expires.of("g")}) AS expires_epoch,
+            unixepoch(${g.last_checked.of("g")}) AS last_checked_epoch,
+            COALESCE(${u.is_active.of("u")}, 0) AS person_active
+        FROM ${DeviceGrantRow.table()} g
+        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${g.user_id.of("g")}
+        WHERE ${g.device_code.of("g")} = $device_code AND ${g.client_id.of("g")} = $client_id
+        LIMIT 1"
+}
+
+fn write_device_status(id: i64, status: str) -> sql.Query {
+    let c = DeviceGrantRow.c()
+    sql"UPDATE ${DeviceGrantRow.table()} SET ${c.status} = $status
+        WHERE ${c.id} = $id"
+}
+
+fn write_device_last_checked(id: i64, now: str) -> sql.Query {
+    let c = DeviceGrantRow.c()
+    sql"UPDATE ${DeviceGrantRow.table()} SET ${c.last_checked} = $now
+        WHERE ${c.id} = $id"
+}
+
+fn sure_device_last_checked(grant_id: i64, last_checked: str) -> sql.Query {
+    let c = DeviceGrantRow.c()
+    sql"SELECT 1 FROM ${DeviceGrantRow.table()}
+        WHERE ${c.id} = $grant_id AND ${c.status} = 'authorization-pending'
+            AND ${c.last_checked} = $last_checked"
+}
+
+fn sure_device_authorized(grant_id: i64) -> sql.Query {
+    let c = DeviceGrantRow.c()
+    sql"SELECT 1 FROM ${DeviceGrantRow.table()}
+        WHERE ${c.id} = $grant_id AND ${c.status} = 'authorized'"
+}
+
+fn write_delete_device_grant(id: i64) -> sql.Query {
+    let c = DeviceGrantRow.c()
+    sql"DELETE FROM ${DeviceGrantRow.table()}
+        WHERE ${c.id} = $id"
+}
+
+fn device_app(client_id: str, app_opt: Option<OauthAppRow>) -> OauthAppRow needs { cf.Vars } fails { cf.Stop } {
+    let .Some(app) = app_opt else { fail device_refuse(401, "invalid_client") }
+    if !device_allowed(client_id, device_clients()) || app.authorization_grant_type != DEVICE_GRANT {
+        fail device_refuse(400, "unauthorized_client")
+    }
+    app.clone()
+}
+
+fn device_grant(ask: TokenAsk, grant_opt: Option<DeviceTokenRow>, mut trip: cf.Trip) -> DeviceTokenRow fails { cf.Stop } {
+    let .Some(grant) = grant_opt else { fail device_refuse(400, "invalid_grant") }
+    if grant.expires_epoch <= ask.now_epoch {
+        let _ = trip.write([], [write_device_status(grant.id, "expired")], [])?
+        fail device_refuse(400, "expired_token")
+    }
+    if grant.status == "authorization-pending" {
+        if ask.now_epoch - grant.last_checked_epoch < grant.interval {
+            fail device_refuse(400, "slow_down")
+        }
+        let _ = trip.write(
+            [sure_device_last_checked(grant.id, grant.last_checked)],
+            [write_device_last_checked(grant.id, ask.now)],
+            [],
+        )?
+        fail device_refuse(400, "authorization_pending")
+    }
+    if grant.status == "denied" { fail device_refuse(400, "access_denied") }
+    if grant.status != "authorized" || grant.user_id is .None || !grant.person_active {
+        fail device_refuse(400, "invalid_grant")
+    }
+    grant.clone()
+}
+
+fn token_device(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair needs { cf.Vars } fails { cf.Stop } {
+    let device_code = vsuite.trim(ask.device_code)
+    if device_code.len() == 0 { fail device_refuse(400, "invalid_request", "Missing device_code.") }
+    let client_id = vsuite.trim(ask.client_id)
+    if client_id.len() == 0 { fail device_refuse(401, "invalid_client", "Missing client_id.") }
+    let a = trip.ask([ask_oauth_app(client_id), ask_device_for_token(device_code, client_id)])?
+    let app_opt = a.first<OauthAppRow>()?
+    let grant_opt = a.first<DeviceTokenRow>()?
+    let app = device_app(client_id, app_opt)?
+    let grant = device_grant(ask, grant_opt, mut trip)?
+    let .Some(uid) = grant.user_id else { fail device_refuse(400, "invalid_grant") }
+    let rs = resource_words(ask.resource)
+    for r in rs.clone() {
+        if !valid_resource(r) { fail device_refuse(400, "invalid_target") }
+    }
+    let scope = if grant.scope.len() == 0 { "tasks" } else { grant.scope.clone() }
+    let seed = PairSeed {
+        app_id: app.id,
+        user_id: uid,
+        scope: scope.clone(),
+        resource_json: resources_json(rs),
+        family: "",
+        source: .None,
+        now: ask.now.clone(),
+        now_epoch: ask.now_epoch,
+    }
+    let pair = new_pair(seed, mut trip)
+    let writes: Vec<sql.Query> = pair.rows
+    writes.push(write_delete_device_grant(grant.id))
+    // The device code is deleted with the tokens, so a second exchange finds no grant.
+    let _ = trip.write([sure_device_authorized(grant.id)], writes, [])?
+    TokenPair { access: pair.access, refresh: pair.refresh, scope, expires_in: 3600 }
+}
+
+fn token_response(pair: TokenPair) -> cf.Response {
+    oauth_json(200, json_obj([
+        ("access_token", json_str(pair.access)),
+        ("expires_in", json_num(pair.expires_in)),
+        ("token_type", json_str("Bearer")),
+        ("scope", json_str(pair.scope)),
+        ("refresh_token", json_str(pair.refresh)),
+    ]), true)
+}
+
+fn token_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ask = token_ask(ctx)
+    if ask.grant_type == GRANT_TYPE_AUTHORIZATION_CODE {
+        return token_response(token_code_grant(ctx, ask, mut trip)?)
+    }
+    if ask.grant_type == GRANT_TYPE_REFRESH_TOKEN {
+        return token_response(token_refresh(ctx, ask, mut trip)?)
+    }
+    if ask.grant_type == GRANT_TYPE_PASSWORD || ask.grant_type == GRANT_TYPE_CLIENT_CREDENTIALS {
+        let a = trip.ask([ask_oauth_app(ask.client_id)])?
+        let app_opt = a.first<OauthAppRow>()?
+        let _ = client_of(ask.client(), app_opt, mut trip, |s: i64, e: str, d: str| oauth_refuse(s, e, d))?
+        fail refuse(400, "unauthorized_client")
+    }
+    if ask.grant_type == DEVICE_GRANT {
+        return token_response(token_device(ctx, ask, mut trip)?)
+    }
+    fail refuse(400, "unsupported_grant_type")
+}

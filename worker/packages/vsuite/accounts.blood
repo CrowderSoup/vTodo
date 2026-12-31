@@ -25,31 +25,28 @@ pub struct OidcServer {
     pub jwks: str = "",
 }
 
-priv fn json_res(req: cf.Request) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
-    let res = cf.Fetch.send(req)?
-    if res.status != 200 { fail Refused { why: "${req.url} answered ${res.status}" } }
-    let .Some(v) = parsed(res.text_body()) else { fail Refused { why: "${req.url} didn't answer in JSON" } }
-    v
+/// Where a sign-in server's OpenID configuration is read from.
+pub fn discovery_url(issuer: str) -> str {
+    let base: str = if issuer.ends_with("/") { issuer[0..issuer.len() - 1].clone() } else { issuer.clone() }
+    "${base}/.well-known/openid-configuration"
 }
 
-/// Reads `<issuer>/.well-known/openid-configuration` and checks it is this issuer and uses
-/// https (or http only when the issuer itself is local http, for the fake server in tests).
-pub fn discover(issuer: str) -> OidcServer needs { cf.Fetch } fails { Refused, cf.BindingError } {
-    let base: str = if issuer.ends_with("/") { issuer[0..issuer.len() - 1].clone() } else { issuer.clone() }
-    let v = json_res(cf.Request { url: "${base}/.well-known/openid-configuration" })?
-    if text_at(v, "issuer") != .Some(issuer.clone()) { fail Refused { why: "the sign-in server says it is another one" } }
+/// Reads a discovery document and checks it is this issuer and uses https (or http only when the
+/// issuer itself is local http, for the fake server in tests).
+pub fn oidc_server(issuer: str, doc: std.json.Value) -> Result<OidcServer, Refused> {
+    if text_at(doc, "issuer") != .Some(issuer.clone()) { return .Err(Refused { why: "the sign-in server says it is another one" }) }
     let s = OidcServer {
         issuer: issuer.clone(),
-        authorize: text_at(v, "authorization_endpoint") ?? "",
-        token: text_at(v, "token_endpoint") ?? "",
-        userinfo: text_at(v, "userinfo_endpoint") ?? "",
-        jwks: text_at(v, "jwks_uri") ?? "",
+        authorize: text_at(doc, "authorization_endpoint") ?? "",
+        token: text_at(doc, "token_endpoint") ?? "",
+        userinfo: text_at(doc, "userinfo_endpoint") ?? "",
+        jwks: text_at(doc, "jwks_uri") ?? "",
     }
     let start: str = if issuer.starts_with("https://") { "https://" } else { "http" }
     if !s.authorize.starts_with(start) || !s.token.starts_with(start) || !s.userinfo.starts_with(start) || !s.jwks.starts_with(start) {
-        fail Refused { why: "the sign-in server has an address that isn't https" }
+        return .Err(Refused { why: "the sign-in server has an address that isn't https" })
     }
-    s
+    .Ok(s)
 }
 
 pub struct Trip {
@@ -60,17 +57,15 @@ pub struct Trip {
     pub exp: i64 = 0,
 }
 
-/// What a new sign-in remembers in its sealed trip cookie.
-pub fn new_trip(back: str, now: i64) -> Trip needs { cf.Crypto } fails { cf.BindingError } {
-    Trip { state: new_secret()?, nonce: new_secret()?, verifier: new_secret()?, back: safe_next(back, "/"), exp: now + 600 }
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    b64(digest)
 }
 
-pub fn pkce_challenge(verifier: str) -> str needs { cf.Crypto } fails { cf.BindingError } { sha256_b64(std.bytes.of_str(verifier))? }
-
 /// The authorization redirect URL for `s`, with the trip's state, nonce and PKCE challenge.
-pub fn authorize_url(s: OidcServer, client_id: str, redirect_uri: str, t: Trip) -> str needs { cf.Crypto } fails { cf.BindingError } {
+pub fn authorize_url(s: OidcServer, client_id: str, redirect_uri: str, t: Trip) -> str {
     let mark: str = if s.authorize.contains("?") { "&" } else { "?" }
-    "${s.authorize}${mark}response_type=code&client_id=${cf.url_encode(client_id)}&redirect_uri=${cf.url_encode(redirect_uri)}&scope=openid%20profile%20email&state=${cf.url_encode(t.state)}&nonce=${cf.url_encode(t.nonce)}&code_challenge=${pkce_challenge(t.verifier)?}&code_challenge_method=S256"
+    "${s.authorize}${mark}response_type=code&client_id=${cf.url_encode(client_id)}&redirect_uri=${cf.url_encode(redirect_uri)}&scope=openid%20profile%20email&state=${cf.url_encode(t.state)}&nonce=${cf.url_encode(t.nonce)}&code_challenge=${pkce_challenge(t.verifier)}&code_challenge_method=S256"
 }
 
 priv fn trip_obj(t: Trip) -> std.json.Value {
@@ -83,78 +78,61 @@ priv fn trip_obj(t: Trip) -> std.json.Value {
     parsed(o.done()) ?? std.json.Value.Null
 }
 
-/// Seals a trip with the Worker's 32-byte key. `about` separates cookie purposes.
-pub fn seal_trip(key: [u8], about: str, t: Trip) -> str needs { cf.Crypto } fails { cf.BindingError } {
-    b64(cf.seal(key, std.bytes.of_str(about), std.bytes.of_str(std.json.encode<std.json.Value>(trip_obj(t))))?)
+/// Seals a trip with the Worker's 32-byte key and a 12-byte nonce. `about` separates cookie purposes.
+pub fn seal_trip(key: [u8], about: str, t: Trip, nonce: [u8]) -> Option<str> {
+    let plain = std.bytes.of_str(std.json.encode<std.json.Value>(trip_obj(t)))
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(about), plain, mut sealed)? } catch { _ => return .None }
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(nonce)
+    all.push_bytes(sealed.view_of())
+    .Some(b64(all.view_of()))
 }
 
 /// Opens a trip and checks `state` and expiry. Any failure is nothing.
-pub fn open_trip(key: [u8], about: str, sealed_text: str, state: str, now: i64) -> Option<Trip> needs { cf.Crypto } fails { cf.BindingError } {
+pub fn open_trip(key: [u8], about: str, sealed_text: str, state: str, now: i64) -> Option<Trip> {
     if sealed_text.len() == 0 || state.len() == 0 { return .None }
     let .Some(raw) = unb64(sealed_text) else { return .None }
-    let plain: Vec<u8> = cf.unseal(key, std.bytes.of_str(about), raw) catch { _ => return .None }
-    let text: str = std.text.from_utf8_lossy(plain)
+    if raw.len() < 28 { return .None }
+    let nonce = raw[0..12]
+    let data = raw[12..raw.len()]
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key, nonce, std.bytes.of_str(about), data, mut out)? } catch { _ => return .None }
+    let text: str = std.text.from_utf8_lossy(out.view_of())
     let .Some(v) = parsed(text) else { return .None }
     let st = text_at(v, "state") ?? ""
-    if st.len() == 0 || !same_bytes(std.bytes.of_str(st), std.bytes.of_str(state))? { return .None }
+    if st.len() == 0 || !std.crypto.ct_eq(std.bytes.of_str(st), std.bytes.of_str(state)) { return .None }
     let exp: i64 = int_at(v, "exp") ?? 0
     if exp <= now || exp > now + 3600 { return .None }
     let back = text_at(v, "back") ?? "/"
     .Some(Trip { state: st, nonce: text_at(v, "nonce") ?? "", verifier: text_at(v, "verifier") ?? "", back: safe_next(back, "/"), exp })
 }
 
-/// Checks an ID token as OpenID Connect Core 3.1.3.7 says, and returns its `sub`.
-pub fn check_id_token(jwt: str, keys: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> str needs { cf.Crypto } fails { Refused, cf.BindingError } {
-    let parts = jwt.split(".")
-    if parts.len() != 3 || jwt.len() > 20000 { fail Refused { why: "the ID token isn't one" } }
-    let head = parsed(std.text.from_utf8_lossy(unb64(parts[0]) ?? [])) ?? std.json.Value.Null
-    if text_at(head, "alg") != .Some("RS256") { fail Refused { why: "the ID token isn't signed with RS256" } }
-    let kid = text_at(head, "kid")
-    let found: Vec<str> = []
-    for k in list_at(keys, "keys") ?? [] {
-        if text_at(k, "kty") != .Some("RSA") || (text_at(k, "use") ?? "sig") != "sig" || (text_at(k, "alg") ?? "RS256") != "RS256" { continue }
-        if kid is .Some(id) { if text_at(k, "kid") != .Some(id.clone()) { continue } }
-        let o = Obj.new()
-        o.text("kty", "RSA")
-        o.text("n", text_at(k, "n") ?? "")
-        o.text("e", text_at(k, "e") ?? "")
-        found.push(o.done())
-    }
-    if found.len() != 1 { fail Refused { why: "the ID token is signed with a key the server doesn't list" } }
-    let .Some(sig) = unb64(parts[2]) else { fail Refused { why: "the ID token has no signature" } }
-    if !cf.verify_rs256(found[0], sig, std.bytes.of_str("${parts[0]}.${parts[1]}"))? { fail Refused { why: "the ID token's signature is wrong" } }
-    let v = parsed(std.text.from_utf8_lossy(unb64(parts[1]) ?? [])) ?? std.json.Value.Null
-    if text_at(v, "iss") != .Some(issuer.clone()) { fail Refused { why: "the ID token is from another server" } }
-    let ours = text_at(v, "aud") == .Some(client.clone())
-    if list_at(v, "aud") is .Some(list) {
-        for a in list { if a is .Str { value } { if value == client { ours = true } } }
-        if list.len() > 1 && text_at(v, "azp") != .Some(client.clone()) { ours = false }
-    }
-    if !ours || (text_at(v, "azp") ?? client) != client { fail Refused { why: "the ID token is for another app" } }
-    if (int_at(v, "exp") ?? 0) <= now - 60 { fail Refused { why: "the ID token is too old" } }
-    if (int_at(v, "iat") ?? 0) > now + 60 { fail Refused { why: "the ID token is from the future" } }
-    if nonce.len() == 0 || text_at(v, "nonce") != .Some(nonce.clone()) { fail Refused { why: "the ID token is for another sign-in" } }
+/// Checks the ID token claims the Worker's JWT check doesn't: azp, nonce and sub.
+pub fn check_id_token_claims(v: std.json.Value, client: str, nonce: str) -> Option<str> {
+    let multiple = match list_at(v, "aud") { .Some(list) => list.len() > 1, .None => false }
+    let azp = text_at(v, "azp")
+    if (multiple || azp is .Some(_)) && azp != .Some(client.clone()) { return .None }
+    if nonce.len() == 0 || text_at(v, "nonce") != .Some(nonce.clone()) { return .None }
     let sub = text_at(v, "sub") ?? ""
-    if sub.len() == 0 || sub.len() > 255 { fail Refused { why: "the ID token doesn't say who it is" } }
-    sub
+    if sub.len() == 0 || sub.len() > 255 { return .None }
+    .Some(sub)
 }
 
-/// Exchanges the authorization code for tokens at `s.token`.
-pub fn redeem_code(s: OidcServer, client_id: str, client_secret: str, code: str, redirect_uri: str, verifier: str) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
+/// The code exchange request at `s.token`.
+pub fn redeem_request(s: OidcServer, client_id: str, client_secret: str, code: str, redirect_uri: str, verifier: str) -> cf.Request {
     let headers = cf.Headers.new()
     headers.set("content-type", "application/x-www-form-urlencoded")
     headers.set("accept", "application/json")
     let form = "grant_type=authorization_code&code=${cf.url_encode(code)}&redirect_uri=${cf.url_encode(redirect_uri)}&client_id=${cf.url_encode(client_id)}&client_secret=${cf.url_encode(client_secret)}&code_verifier=${cf.url_encode(verifier)}"
-    json_res(cf.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) })?
+    cf.Request { method: "POST", url: s.token.clone(), headers, body: std.bytes.of_str(form) }
 }
 
-/// Reads `/userinfo` with the access token and checks it names the same `sub`.
-pub fn userinfo_for(s: OidcServer, token_json: std.json.Value, sub: str) -> std.json.Value needs { cf.Fetch } fails { Refused, cf.BindingError } {
+/// The `/userinfo` request with the access token.
+pub fn userinfo_request(s: OidcServer, token_json: std.json.Value) -> cf.Request {
     let headers = cf.Headers.new()
     headers.set("authorization", "Bearer ${text_at(token_json, "access_token") ?? ""}")
-    let v = json_res(cf.Request { url: s.userinfo.clone(), headers })?
-    if text_at(v, "sub") != .Some(sub.clone()) { fail Refused { why: "/userinfo is about someone else" } }
-    v
+    cf.Request { url: s.userinfo.clone(), headers }
 }
 
 /// What the sign-in server says about someone. An email counts only when verified.
@@ -193,13 +171,13 @@ pub struct AccountFact {
 /// email is unverified, the unverified email). `signup_open` allows making a new account for
 /// someone the move didn't map.
 pub struct LinkFacts {
-    pub issuer: str = ""
-    pub sub: str = ""
-    pub matched: Option<AccountFact> = .None
-    pub verified_email: str = ""
-    pub unverified_email: str = ""
-    pub owners: Vec<AccountFact> = []
-    pub signup_open: bool = false
+    pub issuer: str = "",
+    pub sub: str = "",
+    pub matched: Option<AccountFact> = .None,
+    pub verified_email: str = "",
+    pub unverified_email: str = "",
+    pub owners: Vec<AccountFact> = [],
+    pub signup_open: bool = false,
 }
 
 pub enum LinkDecision {

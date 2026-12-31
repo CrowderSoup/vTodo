@@ -14,9 +14,10 @@ struct UriParts {
 }
 
 fn uri_parts(uri: str) -> UriParts {
-    if uri.contains("#") { return UriParts { ok: false, userinfo: uri.contains("@") } }
+    let bad = UriParts { ok: false, userinfo: uri.contains("@") }
+    if uri.contains("#") { return bad }
     let sep = uri.find("://") ?? uri.len()
-    if sep >= uri.len() || sep == 0 { return UriParts { ok: false, userinfo: uri.contains("@") } }
+    if sep >= uri.len() || sep == 0 { return bad }
     let scheme = std.text.ascii_lower_str(uri[0..sep].clone())
     let rest = uri[sep + 3..uri.len()].clone()
     if rest.len() == 0 { return UriParts { ok: false } }
@@ -60,13 +61,13 @@ fn uri_parts(uri: str) -> UriParts {
     }
     UriParts {
         ok: host_raw.len() > 0,
-        scheme: scheme,
+        scheme,
         host: std.text.ascii_lower_str(host_raw),
         port: port_raw,
-        has_port: has_port,
-        path: path,
-        has_query: has_query,
-        query: query,
+        has_port,
+        path,
+        has_query,
+        query,
         userinfo: has_at,
     }
 }
@@ -84,21 +85,22 @@ fn port_equal(a_has: bool, a: str, b_has: bool, b: str) -> bool {
 fn redirect_allowed(redirect_uris: str, uri: str) -> bool {
     let want = uri_parts(uri)
     if !want.ok || want.userinfo || uri.contains("#") { return false }
-    for raw in redirect_uris.split(" ") {
-        let x = vsuite.trim(raw)
-        if x.len() == 0 || x.contains("#") { continue }
+    for x in split_spaces(redirect_uris) {
+        if x.contains("#") { continue }
         let cand = uri_parts(x)
-        if !cand.ok || cand.userinfo { continue }
-        if cand.scheme != want.scheme { continue }
-        if cand.host != want.host { continue }
+        let same_base = cand.ok
+            && !cand.userinfo
+            && cand.scheme == want.scheme
+            && cand.host == want.host
+        if !same_base { continue }
         // RFC 8252: http loopback IP redirects may use any port; everything else matches exactly.
         let loopback = cand.scheme == "http" && (cand.host == "127.0.0.1" || cand.host == "::1")
-        if !loopback {
-            if !port_equal(cand.has_port, cand.port, want.has_port, want.port) { continue }
+        if !loopback && !port_equal(cand.has_port, cand.port, want.has_port, want.port) {
+            continue
         }
-        if cand.path != want.path { continue }
-        if cand.has_query != want.has_query { continue }
-        if cand.query != want.query { continue }
+        if cand.path != want.path || cand.has_query != want.has_query || cand.query != want.query {
+            continue
+        }
         return true
     }
     false
@@ -109,106 +111,68 @@ fn scheme_ok(scheme: str) -> bool {
     let first = scheme.byte(0)
     if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
     for c in scheme.chars() {
-        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
-        if !ok { return false }
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let other = (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+        if !(letter || other) { return false }
     }
     true
 }
 
-fn is_absolute_uri(uri: str) -> bool {
-    if uri.contains(" ") || uri.contains("#") { return false }
+fn uri_parts_ok(uri: str) -> (str, str) {
     let pos = uri.find("://") ?? uri.len()
-    if pos >= uri.len() || pos == 0 { return false }
-    let scheme = uri[0..pos].clone()
-    if !scheme_ok(scheme) { return false }
+    if pos >= uri.len() || pos == 0 || !scheme_ok(uri[0..pos]) { return ("", "") }
     let rest = uri[pos + 3..uri.len()].clone()
-    if rest.len() == 0 { return false }
+    if rest.len() == 0 { return ("", "") }
     let slash = rest.find("/") ?? rest.len()
     let q = rest.find("?") ?? rest.len()
-    let host_end = if slash < q { slash } else { q }
-    host_end > 0
+    let auth_end = if slash < q { slash } else { q }
+    (uri[0..pos].clone(), rest[0..auth_end].clone())
+}
+
+fn is_absolute_uri(uri: str) -> bool {
+    if uri.contains(" ") || uri.contains("#") { return false }
+    let (scheme, auth) = uri_parts_ok(uri)
+    scheme.len() > 0 && auth.len() > 0
 }
 
 fn valid_resource(uri: str) -> bool {
     if uri.len() == 0 || uri.contains("#") { return false }
-    let pos = uri.find("://") ?? uri.len()
-    if pos >= uri.len() || pos == 0 { return false }
-    let scheme = uri[0..pos].clone()
-    if !scheme_ok(scheme) { return false }
-    let rest = uri[pos + 3..uri.len()].clone()
-    let slash = rest.find("/") ?? rest.len()
-    let q = rest.find("?") ?? rest.len()
-    let auth_end = if slash < q { slash } else { q }
-    if auth_end == 0 { return false }
-    let auth = rest[0..auth_end].clone()
-    if auth.contains("@") || auth.contains(" ") { return false }
-    let host_pick = auth.clone()
+    let (scheme, auth) = uri_parts_ok(uri)
+    if scheme.len() == 0 || auth.len() == 0 || auth.contains("@") || auth.contains(" ") {
+        return false
+    }
     if auth.starts_with("[") {
         let close = auth.find("]") ?? auth.len()
         if close >= auth.len() { return false }
-        host_pick = auth[0..close + 1].clone()
-    } else {
-        let colon = auth.find(":") ?? auth.len()
-        if colon < auth.len() {
-            let port = auth[colon + 1..auth.len()].clone()
-            if port.len() == 0 { return false }
-            let p = parse_ascii_i64(port) ?? 65536
-            if p > 65535 { return false }
-            host_pick = auth[0..colon].clone()
-        }
+        let after = auth[close + 1..auth.len()].clone()
+        if after.len() == 0 { return close > 1 }
+        if after.byte(0) != 58 { return false }
+        let p = parse_ascii_i64(after[1..after.len()].clone()) ?? 65536
+        return after.len() > 1 && p <= 65535
     }
-    host_pick.len() > 0
+    let colon = auth.find(":") ?? auth.len()
+    if colon >= auth.len() { return auth.len() > 0 }
+    if colon == 0 || colon + 1 >= auth.len() { return false }
+    (parse_ascii_i64(auth[colon + 1..auth.len()].clone()) ?? 65536) <= 65535
 }
 
 fn resource_list(v: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = []
     match v {
-        std.json.Value.Str { value } => {
-            for raw in value.replace("\t", " ").replace("\n", " ").split(" ") {
-                let x = vsuite.trim(raw)
-                if x.len() > 0 { out.push(x) }
-            }
-        },
+        std.json.Value.Str { value } => split_spaces(value.replace("\t", " ").replace("\n", " ")),
         std.json.Value.List { items } => {
+            let out: Vec<str> = []
             for i in 0..items.len() {
-                let item = items[i].clone()
-                if item is .Str { value } {
+                if items[i] is .Str { value } {
                     let x = vsuite.trim(value)
                     if x.len() > 0 { out.push(x) }
                 }
             }
+            out
         },
-        _ => {}
+        _ => [],
     }
-    out
 }
 
 fn resources_json(rs: Vec<str>) -> str {
-    let items: Vec<str> = []
-    for r in rs { items.push(json_str(r)) }
-    json_list(items)
-}
-
-/// The resources a token request gets: requested ones must be valid and allowed by the grant, or the grant's own.
-fn choose_resources(requested: Vec<str>, granted: Vec<str>, escalation: str) -> Result<Vec<str>, str> {
-    for r in requested {
-        if !valid_resource(r) {
-            return .Err("The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-        }
-    }
-    if requested.len() > 0 && granted.len() > 0 {
-        for r in requested {
-            if !granted.contains(r) {
-                return .Err("The requested resource '${r}' is not allowed. ${escalation}")
-            }
-        }
-    }
-    if requested.len() == 0 && granted.len() > 0 {
-        for r in granted {
-            if !valid_resource(r) {
-                return .Err("The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-            }
-        }
-    }
-    if requested.len() > 0 { .Ok(requested.clone()) } else { .Ok(granted.clone()) }
+    json_list([json_str(r) for r in rs])
 }
