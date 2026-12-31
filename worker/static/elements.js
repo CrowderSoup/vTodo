@@ -1,5 +1,5 @@
-// What the task panel (packages/islands/panel) can't do in Blood, as elements that it draws. They tell it what happened
-// as an input does: with a value and a `change` event.
+// Small generic browser code for the pages: what the task panel can't do in Blood, and the few page details that
+// HTML alone can't do (opening the panel, dialogs, remembered folds and change-to-submit controls).
 (function () {
   "use strict";
 
@@ -337,5 +337,35 @@
         search.focus({ preventScroll: true });
       }
     });
+  });
+
+  // Dialogs that a button opens (data-open-modal) or closes (data-close-modal), and one that closes when its
+  // backdrop is clicked (data-close-on-backdrop).
+  document.addEventListener("click", function (event) {
+    var openTrigger = event.target.closest && event.target.closest("[data-open-modal]");
+    if (openTrigger) {
+      var modal = document.getElementById(openTrigger.getAttribute("data-open-modal"));
+      if (modal && typeof modal.showModal === "function") {
+        modal.showModal();
+        var nameInput = modal.querySelector('input[type="text"]');
+        if (nameInput) {
+          window.requestAnimationFrame(function () {
+            nameInput.focus();
+          });
+        }
+      }
+      return;
+    }
+    var closeTrigger = event.target.closest && event.target.closest("[data-close-modal]");
+    if (closeTrigger) {
+      var closing = closeTrigger.closest("dialog");
+      if (closing) {
+        closing.close();
+      }
+      return;
+    }
+    if (event.target.tagName === "DIALOG" && event.target.hasAttribute("data-close-on-backdrop")) {
+      event.target.close();
+    }
   });
 })();
