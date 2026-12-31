@@ -1,0 +1,146 @@
+/// REST API: moving tasks to another workspace or project.
+namespace vtodo
+
+struct MoveId {
+    pub id: i64
+    pub display: str
+}
+
+/// One value of the move request's `ids` list; numbers without a fraction or boolean are ids.
+fn move_id_of(v: std.json.Value) -> Option<MoveId> {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
+            match parse_py_int(t.clone()) {
+                .Some(id) => .Some(MoveId { id, display: t }),
+                .None => .None,
+            }
+        },
+        .Bool { value } => .Some(MoveId { id: if value { 1 } else { 0 }, display: if value { "True" } else { "False" } }),
+        _ => .None,
+    }
+}
+
+fn move_ids_error() -> cf.Response {
+    api_json(400, json_obj([("ids", json_list([json_str("A list of task ids.")]))]))
+}
+
+fn move_target_error() -> cf.Response {
+    api_json(400, json_obj([("project", json_list([json_str("A project id, or null for the Inbox.")]))]))
+}
+
+struct MoveChoice {
+    project_id: i64
+    target_workspace_id: i64
+}
+
+fn move_choice(body: std.json.Value) -> Result<MoveChoice, cf.Response> {
+    let proj_val = json_at(body, "project")
+    if !(proj_val is .Null) {
+        match proj_val {
+            .Number { value } => {
+                let t = value.text.clone()
+                if t.contains(".") || t.contains("e") || t.contains("E") { return .Err(move_target_error()) }
+                let pid = parse_py_int(t) ?? -1
+                return .Ok(MoveChoice { project_id: if pid > 0 { pid } else { 0 }, target_workspace_id: 0 })
+            },
+            .Bool { .. } => return .Ok(MoveChoice { project_id: 0, target_workspace_id: 0 }),
+            _ => return .Err(move_target_error()),
+        }
+    }
+    let wsv = json_at(body, "workspace")
+    if wsv is .Null {
+        return .Err(api_json(400, json_obj([("workspace", json_list([json_str("Send a workspace, or a project.")]))])))
+    }
+    let parsed: Option<i64> = match wsv {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { .None } else { parse_py_int(t) }
+        },
+        .Str { value } => {
+            let s = vsuite.trim(value)
+            if s.len() > 0 { parse_py_int(s) } else { .None }
+        },
+        _ => .None,
+    }
+    match parsed {
+        .Some(target) => .Ok(MoveChoice { project_id: -1, target_workspace_id: target }),
+        .None => .Err(api_detail(400, "Pick a workspace to move to.")),
+    }
+}
+
+fn move_workspace_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+    let actor_id = i64_arg(auth, "id", 0)
+    let active_ws = match checked_write_workspace(actor_id, ws_hdr, "move")? {
+        .Ok(ws) => ws,
+        .Err(response) => return .Some(response),
+    }
+    let body = request_json(req.clone())
+    let .List { items: id_items } = json_at(body, "ids") else { return .Some(move_ids_error()) }
+    if id_items.len() == 0 { return .Some(move_ids_error()) }
+    let ids: Vec<MoveId> = []
+    let seen = std.Set.new<i64>()
+    for i in 0..id_items.len() {
+        let .Some(mid) = move_id_of(id_items[i].clone()) else { return .Some(move_ids_error()) }
+        if seen.insert(mid.id) { ids.push(mid) }
+    }
+    // Missing/not-visible tasks are refused before destination validation.
+    let missing: Vec<i64> = []
+    for k in 0..ids.len() {
+        let targs = json_obj([
+            ("task_id", json_num(ids[k].id)),
+            ("workspace_id", json_num(active_ws)),
+            ("viewer_id", json_num(actor_id)),
+            ("now", json_str(request_time(req.clone()))),
+        ])
+        let tout = Data.call("task_get", targs)?
+        let (tok, _) = is_ok_result(tout)
+        if !tok { missing.push(k.to_i64()) }
+    }
+    if missing.len() > 0 {
+        missing.sort_by { (a: i64, b: i64) -> std.Ordering => {
+            let ia = ids[a.to_u64()].id
+            let ib = ids[b.to_u64()].id
+            if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+        } }
+        let names = [ids[k.to_u64()].display.clone() for k in missing]
+        return .Some(api_detail(404, "No such task in this workspace: ${std.text.join(names, ", ")}."))
+    }
+    let choice = match move_choice(body) {
+        .Ok(choice) => choice,
+        .Err(response) => return .Some(response),
+    }
+    let ids_json = json_list([json_num(ids[i].id) for i in 0..ids.len()])
+    let pairs: Vec<(str, str)> = [
+        ("task_ids", ids_json),
+        ("actor_id", json_num(actor_id)),
+        ("source", json_str(source_of(req.clone(), auth))),
+        ("now", json_str(request_time(req.clone()))),
+        ("source_workspace_id", json_num(active_ws)),
+    ]
+    if choice.project_id >= 0 { pairs.push(("project_id", json_num(choice.project_id))) }
+    if choice.project_id < 0 { pairs.push(("target_workspace_id", json_num(choice.target_workspace_id))) }
+    let out = Data.call("move_tasks", json_obj(with_receipt(req.clone(), pairs)))?;
+    let (ok, v) = is_ok_result(out)
+    if !ok { return .Some(map_domain_error(v, "move")) }
+    let moved = json_at(v, "moved")
+    let actual_ws = i64_arg(v, "workspace_id", choice.target_workspace_id)
+    let actual_proj = i64_arg(v, "project_id", 0)
+    .Some(api_json(200, json_obj([
+        ("moved", json_encode_value(moved, false)),
+        ("workspace", json_num(actual_ws)),
+        ("project", if actual_proj > 0 { json_num(actual_proj) } else { json_null() }),
+    ])))
+}
+
+test "a moved task id accepts integers and booleans, never floats or text" {
+    assert move_id_of(parse_json("12") ?? std.json.Value.Null) is .Some(x) && x.id == 12 && x.display == "12"
+    assert move_id_of(parse_json("true") ?? std.json.Value.Null) is .Some(x) && x.id == 1 && x.display == "True"
+    assert move_id_of(parse_json("false") ?? std.json.Value.Null) is .Some(x) && x.id == 0
+    assert move_id_of(parse_json("1.5") ?? std.json.Value.Null) is .None
+    assert move_id_of(parse_json("1e2") ?? std.json.Value.Null) is .None
+    assert move_id_of(parse_json("\"12\"") ?? std.json.Value.Null) is .None
+    assert move_id_of(parse_json("null") ?? std.json.Value.Null) is .None
+}

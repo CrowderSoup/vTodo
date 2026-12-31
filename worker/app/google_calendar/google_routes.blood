@@ -47,7 +47,7 @@ fn same_text_constant(a: str, b: str) -> bool needs { cf.Crypto } fails { cf.Bin
 fn form_body(pairs: Vec<(str, str)>) -> str {
     let parts: Vec<str> = []
     for pair in pairs {
-        parts.push("${cf.url_encode(pair.0.clone())}=${cf.url_encode(pair.1.clone())}")
+        parts.push("${cf.url_encode(pair.0)}=${cf.url_encode(pair.1)}")
     }
     std.text.join(parts, "&")
 }
@@ -55,7 +55,7 @@ fn form_body(pairs: Vec<(str, str)>) -> str {
 fn google_http(method: str, url: str, headers: Vec<(str, str)>, body: Option<str>) -> GoogleAnswer needs { cf.Fetch } {
     let h = cf.Headers.new()
     for pair in headers { h.set(pair.0.clone(), pair.1.clone()) }
-    let bytes: Vec<u8> = if body is .Some(b) { std.bytes.of_str(b.clone()) } else { [] }
+    let bytes: Vec<u8> = if body is .Some(b) { std.bytes.of_str(b) } else { [] }
     let req = cf.Request { method: method.clone(), url: url.clone(), headers: h, body: bytes }
     let got = try { cf.Fetch.send(req)? } catch {
         cf.BindingError { reason } => { return GoogleAnswer { status: 0, body: "", err: reason } },
@@ -65,22 +65,22 @@ fn google_http(method: str, url: str, headers: Vec<(str, str)>, body: Option<str
 
 fn google_auth_url() -> str needs { cf.Vars } {
     let v = cf.Vars.get("GOOGLE_AUTH_URL") ?? ""
-    if v.len() == 0 { "https://accounts.google.com/o/oauth2/v2/auth".clone() } else { v }
+    if v.len() == 0 { "https://accounts.google.com/o/oauth2/v2/auth" } else { v }
 }
 
 fn google_token_url() -> str needs { cf.Vars } {
     let v = cf.Vars.get("GOOGLE_TOKEN_URL") ?? ""
-    if v.len() == 0 { "https://oauth2.googleapis.com/token".clone() } else { v }
+    if v.len() == 0 { "https://oauth2.googleapis.com/token" } else { v }
 }
 
 fn google_revoke_url() -> str needs { cf.Vars } {
     let v = cf.Vars.get("GOOGLE_REVOKE_URL") ?? ""
-    if v.len() == 0 { "https://oauth2.googleapis.com/revoke".clone() } else { v }
+    if v.len() == 0 { "https://oauth2.googleapis.com/revoke" } else { v }
 }
 
 fn google_api_base() -> str needs { cf.Vars } {
     let v = cf.Vars.get("GOOGLE_CALENDAR_API_BASE") ?? ""
-    if v.len() == 0 { return "https://www.googleapis.com/calendar/v3".clone() }
+    if v.len() == 0 { return "https://www.googleapis.com/calendar/v3" }
     let out = v.clone()
     while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
     out
@@ -92,7 +92,7 @@ fn google_refresh(refresh_token: str) -> GoogleToken needs { cf.Fetch, cf.Vars }
         ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
         ("client_secret", cf.Vars.get("GOOGLE_CLIENT_SECRET") ?? ""),
         ("refresh_token", refresh_token.clone()),
-        ("grant_type", "refresh_token".clone()),
+        ("grant_type", "refresh_token"),
     ])
     let res = google_http("POST", google_token_url(), [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")], .Some(form))
     if res.err.len() > 0 {
@@ -113,16 +113,15 @@ fn google_refresh(refresh_token: str) -> GoogleToken needs { cf.Fetch, cf.Vars }
 fn google_cal(refresh_token: str, method: str, path: str, json_body: Option<str>) -> GoogleCalendar needs { cf.Fetch, cf.Vars } fails { cf.BindingError } {
     let tok = google_refresh(refresh_token)?
     if !tok.ok { return GoogleCalendar { ok: false, auth_fail: tok.auth_fail, status: 0, body: "", err: tok.err } }
-    let headers: Vec<(str, str)> = [("authorization", "Bearer ${tok.access}"), ("accept", "application/json".clone())]
-    let mut_method = method.clone()
-    let mut_headers = headers.clone()
-    if json_body is .Some(_) { mut_headers.push(("content-type", "application/json".clone())) }
-    let res = google_http(mut_method.clone(), "${google_api_base()}${path}", mut_headers, json_body)
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${tok.access}"), ("accept", "application/json")]
+    let call_headers = headers.clone()
+    if json_body is .Some(_) { call_headers.push(("content-type", "application/json")) }
+    let res = google_http(method, "${google_api_base()}${path}", call_headers, json_body)
     if res.err.len() > 0 {
-        return GoogleCalendar { ok: false, auth_fail: false, status: 0, body: "", err: "Couldn't reach Google Calendar: ${mut_method} ${path}: ${res.err}" }
+        return GoogleCalendar { ok: false, auth_fail: false, status: 0, body: "", err: "Couldn't reach Google Calendar: ${method} ${path}: ${res.err}" }
     }
     if res.status >= 400 {
-        return GoogleCalendar { ok: false, auth_fail: false, status: res.status, body: res.body, err: "${mut_method} ${path} -> ${res.status}: ${cut_text(res.body, 500)}" }
+        return GoogleCalendar { ok: false, auth_fail: false, status: res.status, body: res.body, err: "${method} ${path} -> ${res.status}: ${cut_text(res.body, 500)}" }
     }
     GoogleCalendar { ok: true, auth_fail: false, status: res.status, body: res.body, err: "" }
 }
@@ -161,26 +160,26 @@ fn gcal_redirect_settings(origin: str) -> cf.Response needs { cf.Vars } {
 
 pub fn gcal_connect(req: cf.Request, origin: str, method: str, now_iso: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" {
-        let res = html_page(405, "".clone(), origin.clone(), false)
+        let res = html_page(405, "", origin.clone(), false)
         res.headers.set("allow", "GET, HEAD")
         return res
     }
-    let token = session_cookie_token(req.clone(), origin.clone())
-    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/".clone()) }
+    let token = session_cookie_token(req, origin)
+    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/") }
     let state = vsuite.new_secret()?
-    let args = json_obj([("token", json_str(token)), ("now", json_str(now_iso)), ("state", json_str(state.clone()))])
+    let args = json_obj([("token", json_str(token)), ("now", json_str(now_iso)), ("state", json_str(state))])
     let out = Data.call("gcal_set_state", args)?
-    let .Some(v) = parse_json(out) else { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/".clone()) }
-    if !(value_bool(json_at(v, "auth")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/".clone()) }
+    let .Some(v) = parse_json(out) else { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/") }
+    if !(value_bool(json_at(v, "auth")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/connect/") }
     let callback = "${origin}/integrations/google-calendar/callback/"
     let scope = "https://www.googleapis.com/auth/calendar"
     let query = form_body([
         ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
         ("redirect_uri", callback),
-        ("response_type", "code".clone()),
+        ("response_type", "code"),
         ("scope", scope.clone()),
-        ("access_type", "offline".clone()),
-        ("prompt", "consent".clone()),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
         ("state", state),
     ])
     let auth_url = google_auth_url()
@@ -190,22 +189,22 @@ pub fn gcal_connect(req: cf.Request, origin: str, method: str, now_iso: str) -> 
 
 pub fn gcal_callback(req: cf.Request, origin: str, method: str, now_iso: str, now_epoch: i64) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" {
-        let res = html_page(405, "".clone(), origin.clone(), false)
+        let res = html_page(405, "", origin.clone(), false)
         res.headers.set("allow", "GET, HEAD")
         return res
     }
-    let token = session_cookie_token(req.clone(), origin.clone())
-    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/".clone()) }
-    let pop_args = json_obj([("token", json_str(token.clone())), ("now", json_str(now_iso.clone()))])
+    let token = session_cookie_token(req, origin)
+    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/") }
+    let pop_args = json_obj([("token", json_str(token)), ("now", json_str(now_iso))])
     let popped = Data.call("gcal_pop_state", pop_args)?
-    let .Some(pv) = parse_json(popped) else { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/".clone()) }
-    if !(value_bool(json_at(pv.clone(), "auth")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/".clone()) }
-    let uid = i64_arg(pv.clone(), "uid", 0)
+    let .Some(pv) = parse_json(popped) else { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/") }
+    if !(value_bool(json_at(pv, "auth")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/callback/") }
+    let uid = i64_arg(pv, "uid", 0)
     let expected = str_arg(pv, "state", "")
     let state = req.query("state") ?? ""
     let code = req.query("code") ?? ""
     if code.len() == 0 || state.len() == 0 || expected.len() == 0 || !same_text_constant(state, expected)? {
-        gcal_msg(token, now_iso, "Google Calendar connection failed. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Google Calendar connection failed. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let callback = "${origin}/integrations/google-calendar/callback/"
@@ -214,60 +213,60 @@ pub fn gcal_callback(req: cf.Request, origin: str, method: str, now_iso: str, no
         ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
         ("client_secret", cf.Vars.get("GOOGLE_CLIENT_SECRET") ?? ""),
         ("redirect_uri", callback),
-        ("grant_type", "authorization_code".clone()),
+        ("grant_type", "authorization_code"),
     ])
     let res = google_http("POST", google_token_url(), [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")], .Some(form))
     if res.err.len() > 0 || res.status != 200 {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let .Some(tokv) = parse_json(res.body) else {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let refresh = str_arg(tokv, "refresh_token", "")
     if refresh.len() == 0 {
-        gcal_msg(token.clone(), now_iso, "Google didn't return a refresh token. Remove vtodo's access under myaccount.google.com/permissions and try connecting again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Google didn't return a refresh token. Remove vtodo's access under myaccount.google.com/permissions and try connecting again.", "error")?
         return gcal_redirect_settings(origin)
     }
-    let .Some(enc) = encrypt_refresh(refresh.clone(), now_epoch)? else {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+    let .Some(enc) = encrypt_refresh(refresh, now_epoch)? else {
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
-    let conn_args = json_obj([("user_id", json_num(uid)), ("refresh_token_encrypted", json_str(enc)), ("now", json_str(now_iso.clone()))])
+    let conn_args = json_obj([("user_id", json_num(uid)), ("refresh_token_encrypted", json_str(enc)), ("now", json_str(now_iso))])
     let _ = Data.call("gcal_connected", conn_args)?
     let cal = google_cal(refresh, "POST", "/calendars", .Some(json_obj([("summary", json_str("vTodo"))])))?
     if !cal.ok {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let .Some(calv) = parse_json(cal.body) else {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let cal_id = str_arg(calv, "id", "")
     if cal_id.len() == 0 {
-        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.".clone(), "error".clone())?
+        gcal_msg(token, now_iso, "Couldn't connect to Google Calendar. Please try again.", "error")?
         return gcal_redirect_settings(origin)
     }
     let cc_args = json_obj([("user_id", json_num(uid)), ("calendar_id", json_str(cal_id))])
     let _ = Data.call("gcal_calendar_created", cc_args)?
-    gcal_msg(token, now_iso, "Connected Google Calendar.".clone(), "success".clone())?
+    gcal_msg(token, now_iso, "Connected Google Calendar.", "success")?
     gcal_redirect_settings(origin)
 }
 
 pub fn gcal_disconnect(req: cf.Request, origin: str, method: str, now_iso: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
-    // Django's order: the form token, who it is, and only then the method.
+    // Check the form token, then who it is, and only then the method.
     if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         if !from_this_site(req, origin) { return refused_page(origin)? }
     }
-    let token = session_cookie_token(req.clone(), origin.clone())
-    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/".clone()) }
-    let auth_raw = call_api_auth(req.clone(), origin.clone(), "/settings/calendar/".clone(), "")?
-    let .Some(av) = parse_json(auth_raw) else { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/".clone()) }
-    if !(value_bool(json_at(av.clone(), "ok")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/".clone()) }
+    let token = session_cookie_token(req, origin)
+    if token.len() == 0 { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/") }
+    let auth_raw = call_api_auth(req, origin, "/settings/calendar/", "")?
+    let .Some(av) = parse_json(auth_raw) else { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/") }
+    if !(value_bool(json_at(av, "ok")) ?? false) { return gcal_login_redirect(origin, "/integrations/google-calendar/disconnect/") }
     if method != "POST" {
-        let res = html_page(if method == "OPTIONS" { 200 } else { 405 }, "".clone(), origin.clone(), false)
+        let res = html_page(if method == "OPTIONS" { 200 } else { 405 }, "", origin.clone(), false)
         res.headers.set("allow", "POST, OPTIONS")
         return res
     }
@@ -278,11 +277,11 @@ pub fn gcal_disconnect(req: cf.Request, origin: str, method: str, now_iso: str) 
     let conn = json_at(cgv, "connection")
     let had_connection = !(conn is .Null)
     if had_connection {
-        let enc = str_arg(conn.clone(), "refresh_token_encrypted", "")
+        let enc = str_arg(conn, "refresh_token_encrypted", "")
         let cal_id = str_arg(conn, "calendar_id", "")
         if decrypt_refresh(enc)? is .Some(refresh) {
             if cal_id.len() > 0 {
-                let _ = google_cal(refresh.clone(), "DELETE", "/calendars/${cf.url_encode(cal_id)}", .None)?
+                let _ = google_cal(refresh, "DELETE", "/calendars/${cf.url_encode(cal_id)}", .None)?
             }
             let form = form_body([("token", refresh)])
             let _ = google_http("POST", google_revoke_url(), [("content-type", "application/x-www-form-urlencoded")], .Some(form))
@@ -290,7 +289,7 @@ pub fn gcal_disconnect(req: cf.Request, origin: str, method: str, now_iso: str) 
     }
     let cl_args = json_obj([("user_id", json_num(uid))])
     let _ = Data.call("gcal_disconnect_cleanup", cl_args)?
-    if had_connection { gcal_msg(token, now_iso, "Disconnected Google Calendar.".clone(), "success".clone())? }
+    if had_connection { gcal_msg(token, now_iso, "Disconnected Google Calendar.", "success")? }
     gcal_redirect_settings(origin)
 }
 

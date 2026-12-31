@@ -35,24 +35,26 @@ fn receipt_role(actor: i64, ws: i64) -> str needs { sql.Db } fails { sql.Error }
     if row.kind == "agent" && role == "owner" { "member" } else { role }
 }
 
-fn receipt_rights(args: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
-    let ids: Vec<i64> = []
-    for key in ["user_id", "actor_id", "viewer_id", "account_id", "acting_as", "act_as"] {
-        let id = i64_arg(args.clone(), key.clone(), 0)
-        if id > 0 && !ids.contains(id) { ids.push(id) }
+fn distinct_positive_ids(args: std.json.Value, keys: Vec<str>) -> Vec<i64> {
+    let seen = std.Set.new<i64>()
+    let out: Vec<i64> = []
+    for key in keys {
+        let id = i64_arg(args, key, 0)
+        if id > 0 && seen.insert(id) { out.push(id) }
     }
+    out
+}
+
+fn receipt_rights(args: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    let ids = distinct_positive_ids(args, ["user_id", "actor_id", "viewer_id", "account_id", "acting_as", "act_as"])
     let actor = {
-        let a = i64_arg(args.clone(), "actor_id", 0)
+        let a = i64_arg(args, "actor_id", 0)
         if a > 0 { a } else {
-            let u = i64_arg(args.clone(), "user_id", 0)
-            if u > 0 { u } else { i64_arg(args.clone(), "viewer_id", 0) }
+            let u = i64_arg(args, "user_id", 0)
+            if u > 0 { u } else { i64_arg(args, "viewer_id", 0) }
         }
     }
-    let ws_ids: Vec<i64> = []
-    for key in ["workspace_id", "source_workspace_id", "target_workspace_id", "active_workspace_id"] {
-        let ws = i64_arg(args.clone(), key.clone(), 0)
-        if ws > 0 && !ws_ids.contains(ws) { ws_ids.push(ws) }
-    }
+    let ws_ids = distinct_positive_ids(args, ["workspace_id", "source_workspace_id", "target_workspace_id", "active_workspace_id"])
     let parts: Vec<str> = []
     let p = PersonRow.c()
     for id in ids {
@@ -138,7 +140,7 @@ pub fn receipt_put(id: str, answer: str, now: str) needs { sql.Db } fails { sql.
 /// is known: it holds for that person, this operation and exactly this request (action, address
 /// values, form, session), so an id alone never gives an answer.
 pub fn web_receipt_key(op: str, person: i64, args_json: str) -> str {
-    let request_id = str_arg(parse_json(args_json.clone()) ?? std.json.Value.Null, "request_id", "")
+    let request_id = str_arg(parse_json(args_json) ?? std.json.Value.Null, "request_id", "")
     if request_id.len() == 0 || person <= 0 { return "" }
     "web:${op}:${sha256_hex("${person}|${args_json}")}"
 }
@@ -146,7 +148,7 @@ pub fn web_receipt_key(op: str, person: i64, args_json: str) -> str {
 /// The key of the receipt for this call, or "" when it was given no request id.
 pub fn receipt_key(op: str, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let args = parse_json(args_json) ?? std.json.Value.Null
-    let id = str_arg(args.clone(), "_request_id", "")
+    let id = str_arg(args, "_request_id", "")
     if id.len() == 0 { return "" }
     // A client may ask again much later. Rights withdrawn since the first answer change this
     // key, so the operation runs again and answers with its normal refusal instead of the
@@ -169,13 +171,13 @@ pub fn test_apply_migrations(o: cf.Durable, migrations_json: str) -> str needs {
     let .Some(doc) = json_parse_text(migrations_json) else { return json_err("bad_json") }
     let .List { items } = doc else { return json_err("bad_migrations") }
     let migs: Vec<Migration> = []
-    let item_vec: Vec<std.json.Value> = []
-    for i in 0..items.len() { item_vec.push(items[i].clone()) }
-    for item in item_vec {
-        let version = i64_arg(item.clone(), "version", 0)
-        let name = str_arg(item, "name", "test")
-        let stmts: Vec<str> = str_list(item, "statements")
-        migs.push(Migration { version: version, name: name, statements: stmts })
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        migs.push(Migration {
+            version: i64_arg(item.clone(), "version", 0),
+            name: str_arg(item.clone(), "name", "test"),
+            statements: str_list(item, "statements"),
+        })
     }
     let out = apply_migrations(o, migs)?
     json_ok([("last", json_str(out))])

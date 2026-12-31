@@ -37,13 +37,11 @@ pub fn account_of(user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.
     user_id
 }
 
+/// The stored name of a person's role in a workspace, for callers that keep the text.
 pub fn membership_role(user_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let acc = account_of(user_id)?
-    if acc <= 0 { return "" }
-    let row = workspaces_membership_role_row(acc, user_id, ws)?
-    match row {
-        .None => "",
-        .Some(r) => if r.kind == "agent" && r.role == "owner" { "member".clone() } else { r.role },
+    match role_in_workspace(user_id, ws)? {
+        .Some(role) => role.as_str().clone(),
+        .None => "".clone(),
     }
 }
 
@@ -101,8 +99,14 @@ pub fn counts_refresh(o: cf.Durable) -> str needs { sql.Db, cf.Storage } fails {
     json_ok([])
 }
 
-pub fn role_can_write(role: str) -> bool { role == "owner" || role == "member" }
-pub fn role_can_admin(role: str) -> bool { role == "owner" }
+/// The old text-role helpers, kept for the pages that still read role names.
+pub fn role_can_write(role: str) -> bool {
+    match Role.parse(role) { .Some(r) => r.can_write(), .None => false }
+}
+
+pub fn role_can_admin(role: str) -> bool {
+    match Role.parse(role) { .Some(r) => r.can_admin(), .None => false }
+}
 
 /// Every workspace the person (or their agent, as its parent's account) can act in.
 pub fn workspaces_of(user_id: i64) -> Vec<WorkspaceAccess> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
@@ -114,10 +118,13 @@ pub fn workspaces_of(user_id: i64) -> Vec<WorkspaceAccess> needs { sql.Db, cf.St
     let rows = sql"SELECT ${w.id.of("w")} AS ws_id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = $acc ORDER BY ${w.id.of("w")}".query_as<WorkspaceAccessRow>()?
     let out: Vec<WorkspaceAccess> = []
     for r in rows {
-        let role = if agent && r.role == "owner" { "member".clone() } else { r.role.clone() }
+        let parsed: Option<Role> = if agent && r.role == "owner" { .Some(Role.Member) } else { Role.parse(r.role.clone()) }
+        let role = match parsed { .Some(role) => role.as_str().clone(), .None => r.role.clone() }
+        let can_write = match parsed { .Some(role) => role.can_write(), .None => false }
+        let can_admin = match parsed { .Some(role) => role.can_admin(), .None => false }
         out.push(WorkspaceAccess {
-            ws_id: r.ws_id, name: r.name.clone(), kind: r.kind.clone(), role: role.clone(),
-            can_write: role_can_write(role.clone()), can_admin: role_can_admin(role),
+            ws_id: r.ws_id, name: r.name.clone(), kind: r.kind.clone(), role,
+            can_write, can_admin,
         })
     }
     out
@@ -134,10 +141,8 @@ fn active_workspace_of(s: WorkspaceAccess, changed: bool) -> ActiveWorkspace {
 pub fn resolve_active_workspace(user_id: i64, ws_header: str, stored_id: i64) -> ActiveWorkspace needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let spaces = workspaces_of(user_id)?
     if ws_header.len() > 0 {
-        let digits = true
-        for i in 0..ws_header.len() { let c = ws_header.byte(i); if c < 48 || c > 57 { digits = false } }
-        if !digits { return ActiveWorkspace {} }
-        let wanted = try { std.num.parse_i64(ws_header.clone())? } catch { _ => 0 }
+        if !is_ascii_digits(ws_header) { return ActiveWorkspace {} }
+        let wanted = parse_ascii_i64(ws_header) ?? 0
         for s in spaces { if s.ws_id == wanted { return active_workspace_of(s, false) } }
         return ActiveWorkspace {}
     }
@@ -153,30 +158,45 @@ fn can_be_assigned(ws: i64, user_id: i64) -> bool needs { sql.Db, cf.Storage } f
     if user_id <= 0 { return false }
     let .Some(p) = PersonRow.find(user_id)? else { return false }
     if !p.is_active { return false }
-    role_can_write(membership_role(user_id, ws)?)
+    match role_in_workspace(user_id, ws)? {
+        .Some(role) => role.can_write(),
+        .None => false,
+    }
 }
 
-/// The workspace and role someone acts in for a task write; refuses when they have none there.
-fn active_workspace_role(user_id: i64, ws_hint: i64) -> (i64, str) needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+/// The workspace and the role someone acts in there.
+pub struct ActiveAccess {
+    pub workspace_id: i64
+    pub role: Role
+}
+
+/// The workspace and role someone acts in; refuses when they have none there.
+pub fn active_workspace_role(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
     let active = if ws_hint > 0 { ws_hint } else { personal_ws(user_id)? }
     if active <= 0 { fail task_no("workspace_not_found") }
-    let role = membership_role(user_id, active)?
-    if role.len() == 0 { fail task_no("workspace_not_found") }
-    (active, role)
+    let .Some(role) = role_in_workspace(user_id, active)? else { fail task_no("workspace_not_found") }
+    ActiveAccess { workspace_id: active, role }
 }
 
-fn active_workspace_for_write(user_id: i64, ws_hint: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let (active, role) = active_workspace_role(user_id, ws_hint)?
-    if !role_can_write(role) { fail task_no("forbidden") }
-    active
+pub fn active_workspace_for_write(user_id: i64, ws_hint: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let access = active_workspace_role(user_id, ws_hint)?
+    if !access.role.can_write() { fail task_no("forbidden") }
+    access.workspace_id
+}
+
+/// The workspace and role someone needs to change its statuses; refuses otherwise.
+pub fn active_workspace_for_admin(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let access = active_workspace_role(user_id, ws_hint)?
+    if !access.role.can_admin() { fail task_no("forbidden") }
+    access
 }
 
 /// A task the actor may change, with the workspace the request is acting in checked first.
 fn task_for_write(task_id: i64, actor_id: i64, ws_hint: i64) -> TaskRow needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
     let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
-    let (active, role) = active_workspace_role(actor_id, ws_hint)?
-    if active != t.workspace_id { fail task_no("task_not_found") }
-    if !role_can_write(role) { fail task_no("forbidden") }
+    let access = active_workspace_role(actor_id, ws_hint)?
+    if access.workspace_id != t.workspace_id { fail task_no("task_not_found") }
+    if !access.role.can_write() { fail task_no("forbidden") }
     t
 }
 

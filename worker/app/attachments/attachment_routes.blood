@@ -1,421 +1,22 @@
-/// REST API: attachments.
+/// REST API: attachment uploads, downloads and their routes.
 namespace vtodo
 
-struct UploadPart {
-    pub name: str = ""
-    pub filename: str = ""
-    pub content_type: str = ""
-    pub is_file: bool = false
-    pub text: str = ""
-    pub data: Vec<u8> = []
-}
-
-fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
-    let n: u64 = needle.len()
-    if n == 0 || hay.len() < n { return .None }
-    let last: u64 = hay.len() - n
-    let mut_i: u64 = from
-    while mut_i <= last {
-        if hay[mut_i] == needle[0] {
-            let ok: bool = true
-            let mut_j: u64 = 1
-            while mut_j < n {
-                if hay[mut_i + mut_j] != needle[mut_j] { ok = false; break }
-                mut_j += 1
-            }
-            if ok { return .Some(mut_i) }
-        }
-        mut_i += 1
-    }
-    .None
-}
-
-fn find_text(s: str, needle: str) -> Option<u64> { (try s.find(needle)).ok() }
-
-fn part_attr(head: str, key: str) -> Option<str> {
-    let low = vsuite.lower(head.clone())
-    let mark = "${key}=\""
-    if find_text(low.clone(), mark.clone()) is .Some(at) {
-        let start = at + mark.len()
-        let rest = head[start..].clone()
-        if find_text(rest.clone(), "\"".clone()) is .Some(end) { return .Some(rest[0..end].clone()) }
-    }
-    // unquoted attribute
-    let mark2 = "${key}="
-    if find_text(low, mark2.clone()) is .Some(at) {
-        let start = at + mark2.len()
-        let rest = head[start..].clone()
-        let end = find_text(rest.clone(), ";".clone()) ?? find_text(rest.clone(), "\r\n".clone()) ?? rest.len()
-        return .Some(vsuite.trim(rest[0..end].clone()))
-    }
-    .None
-}
-
-fn has_part_attr(head: str, key: str) -> bool {
-    let low = vsuite.lower(head.clone())
-    let mark = "${key}="
-    find_text(low, mark) is .Some(_)
-}
-
-fn multipart_boundary(content_type: str) -> Option<str> {
-    for part in content_type.split(";") {
-        let p = part.trim()
-        if vsuite.lower(p.clone()).starts_with("boundary=") {
-            let v = p[9..].trim().clone()
-            if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { return .Some(v[1..v.len() - 1].clone()) }
-            return .Some(v)
-        }
-    }
-    .None
-}
-
-fn multipart_parts(body: Vec<u8>, content_type: str) -> Vec<UploadPart> {
-    let out: Vec<UploadPart> = []
-    let .Some(boundary) = multipart_boundary(content_type) else { return out }
-    let delim = std.bytes.of_str("--${boundary}")
-    let sep = std.bytes.of_str("\r\n\r\n")
-    let .Some(first) = find_bytes(body, delim.view_of(), 0) else { return out }
-    let mut_pos: u64 = first + delim.len()
-    while mut_pos < body.len() {
-        if mut_pos + 2 <= body.len() && body[mut_pos] == 45u8 && body[mut_pos + 1] == 45u8 { break }
-        if mut_pos + 2 <= body.len() && body[mut_pos] == 13u8 && body[mut_pos + 1] == 10u8 { mut_pos += 2 }
-        let .Some(hend) = find_bytes(body, sep.view_of(), mut_pos) else { break }
-        let head = std.text.from_utf8_lossy(body[mut_pos..hend])
-        let data_start: u64 = hend + 4
-        let marker = std.bytes.of_str("\r\n--${boundary}")
-        let .Some(rel) = find_bytes(body, marker.view_of(), data_start) else { break }
-        let data_end = rel
-        let data: Vec<u8> = if data_end > data_start { body[data_start..data_end].to_vec() } else { [] }
-        let mut_name = ""
-        let mut_filename = ""
-        let mut_is_file = false
-        let mut_ct = "text/plain".clone()
-        for line in head.split("\r\n") {
-            let colon: u64 = line.find(":") ?? line.len()
-            if colon >= line.len() { continue }
-            let k = vsuite.lower(line[0..colon].trim().clone())
-            let val = line[colon + 1..line.len()].trim()
-            if k == "content-disposition" {
-                if part_attr(val.clone(), "name".clone()) is .Some(n) { mut_name = n }
-                if part_attr(val.clone(), "filename".clone()) is .Some(f) { mut_filename = f; mut_is_file = true }
-                if has_part_attr(val, "filename".clone()) { mut_is_file = true }
-            } else if k == "content-type" {
-                mut_ct = val.clone()
-            }
-        }
-        if mut_name.len() > 0 {
-            let text = if mut_is_file { "" } else { std.text.from_utf8_lossy(data.view_of()) }
-            out.push(UploadPart { name: mut_name, filename: mut_filename, content_type: mut_ct, is_file: mut_is_file, text: text, data: data })
-        }
-        mut_pos = data_end + 2
-        if mut_pos + delim.len() <= body.len() && find_bytes(body, delim.view_of(), mut_pos) is .Some(at) && at == mut_pos {
-            mut_pos += delim.len()
-        } else {
-            break
-        }
-    }
-    out
-}
-
-struct UploadStart {
-    pub ok: bool = false
-    pub filename: str = ""
-    pub content_type: str = ""
-    pub size: i64 = 0
-    pub err_json: str = ""
-}
-
-struct UploadFinish {
-    pub ok: bool = false
-    pub file_id: str = ""
-    pub comment_id: i64 = 0
-    pub err_json: str = ""
-}
-
-fn field_error_response(field: str, msg: str) -> cf.Response {
-    api_json(400, json_obj([(field.clone(), json_list([json_str(msg.clone())]))]))
-}
-
-fn parse_json_error(raw: str) -> cf.Response {
-    let t = raw.trim()
-    let msg: str = if t.len() == 0 { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
-        else if t == "{" { "JSON parse error - Expecting property name enclosed in double quotes: line 1 column 2 (char 1)".clone() }
-        else { "JSON parse error - Expecting value: line 1 column 1 (char 0)".clone() }
-    api_detail(400, msg)
-}
-
-fn py_type(v: std.json.Value) -> str {
-    match v {
-        .Null => "NoneType".clone(), .Bool { .. } => "bool".clone(),
-        .Number { value } => if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { "float".clone() } else { "int".clone() },
-        .Str { .. } => "str".clone(), .List { .. } => "list".clone(), .Object { .. } => "dict".clone(),
-    }
-}
-
-fn drf_int(v: std.json.Value) -> Option<i64> {
-    match v {
-        .Bool { .. } => .None,
-        .Number { value } => {
-            let t = value.text.clone()
-            if t.contains(".") || t.contains("e") || t.contains("E") {
-                let f = (try std.num.parse_f64(t.clone())).ok()
-                if f is .Some(x) {
-                    if !x.is_finite() { return .None }
-                    if x == x.trunc() && x >= -9007199254740991.0 && x <= 9007199254740991.0 { return .Some(x.to_i64()) }
-                }
-                return .None
-            }
-            try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
-        },
-        .Str { value } => {
-            let t = vsuite.trim(value.clone())
-            if t.len() == 0 { return .None }
-            try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
-        },
-        _ => .None,
-    }
-}
-
-fn validate_start(body: std.json.Value) -> UploadStart {
-    let .Object { keys, values } = body else {
-        let msg: str = if body is .Null { "No data provided".clone() } else { "Invalid data. Expected a dictionary, but got ${py_type(body.clone())}." }
-        return UploadStart { ok: false, err_json: json_obj([("non_field_errors", json_list([json_str(msg)]))]) }
-    }
-    let has_filename = false
-    let fv = std.json.Value.Null
-    let has_ct = false
-    let cv = std.json.Value.Null
-    let has_size = false
-    let sv = std.json.Value.Null
-    for i in 0..keys.len() {
-        if keys[i] == "filename" { has_filename = true; fv = values[i].clone() }
-        else if keys[i] == "content_type" { has_ct = true; cv = values[i].clone() }
-        else if keys[i] == "size" { has_size = true; sv = values[i].clone() }
-    }
-    let errs: Vec<(str, str)> = []
-    let mut_filename = ""
-    let mut_ct = ""
-    let mut_size: i64 = 0
-    // filename CharField(max_length=255)
-    if !has_filename {
-        errs.push(("filename".clone(), "This field is required.".clone()))
-    } else {
-        match fv.clone() {
-            .Null => errs.push(("filename".clone(), "This field may not be null.".clone())),
-            .Str { value } => {
-                let t = vsuite.trim(value.clone())
-                if t.len() == 0 { errs.push(("filename".clone(), "This field may not be blank.".clone())) }
-                else if std.text.char_count(t.clone()) > 255 { errs.push(("filename".clone(), "Ensure this field has no more than 255 characters.".clone())) }
-                else { mut_filename = t }
-            },
-            .Number { value } => {
-                let t = vsuite.trim(value.text.clone())
-                if t.len() == 0 { errs.push(("filename".clone(), "This field may not be blank.".clone())) }
-                else if std.text.char_count(t.clone()) > 255 { errs.push(("filename".clone(), "Ensure this field has no more than 255 characters.".clone())) }
-                else { mut_filename = t }
-            },
-            .Bool { .. } => errs.push(("filename".clone(), "Not a valid string.".clone())),
-            _ => errs.push(("filename".clone(), "Not a valid string.".clone())),
-        }
-    }
-    // content_type CharField(max_length=127, required=False, allow_blank=True, default="")
-    if has_ct {
-        match cv.clone() {
-            .Null => errs.push(("content_type".clone(), "This field may not be null.".clone())),
-            .Str { value } => {
-                let t = vsuite.trim(value.clone())
-                if std.text.char_count(t.clone()) > 127 { errs.push(("content_type".clone(), "Ensure this field has no more than 127 characters.".clone())) }
-                else { mut_ct = t }
-            },
-            .Number { value } => {
-                let t = vsuite.trim(value.text.clone())
-                if std.text.char_count(t.clone()) > 127 { errs.push(("content_type".clone(), "Ensure this field has no more than 127 characters.".clone())) }
-                else { mut_ct = t }
-            },
-            .Bool { .. } => errs.push(("content_type".clone(), "Not a valid string.".clone())),
-            _ => errs.push(("content_type".clone(), "Not a valid string.".clone())),
-        }
-    }
-    // size IntegerField(min_value=0)
-    if !has_size {
-        errs.push(("size".clone(), "This field is required.".clone()))
-    } else {
-        match sv.clone() {
-            .Null => errs.push(("size".clone(), "This field may not be null.".clone())),
-            .Bool { .. } => errs.push(("size".clone(), "A valid integer is required.".clone())),
-            _ => match drf_int(sv.clone()) {
-                .Some(n) => {
-                    if n < 0 { errs.push(("size".clone(), "Ensure this value is greater than or equal to 0.".clone())) }
-                    else { mut_size = n }
-                },
-                .None => errs.push(("size".clone(), "A valid integer is required.".clone())),
-            },
-        }
-    }
-    if errs.len() > 0 {
-        let parts: Vec<(str, str)> = []
-        for i in 0..errs.len() { let e = errs[i].clone(); parts.push((e.0, json_list([json_str(e.1)]))) }
-        return UploadStart { ok: false, err_json: json_obj(parts) }
-    }
-    UploadStart { ok: true, filename: mut_filename, content_type: mut_ct, size: mut_size }
-}
-
-fn hex_12(n: i64) -> str {
-    let hex = ""
-    let digits = "0123456789abcdef"
-    let mut_v = n
-    if mut_v == 0 { hex = "0".clone() }
-    while mut_v > 0 {
-        let d = (mut_v % 16).to_u64()
-        hex = "${digits[d..d + 1].clone()}${hex}"
-        mut_v = mut_v / 16
-    }
-    let mut_out = hex.clone()
-    while mut_out.len() < 12 { mut_out = "0${mut_out}" }
-    mut_out
-}
-
-fn validate_finish(body: std.json.Value) -> UploadFinish {
-    let .Object { keys, values } = body else {
-        let msg: str = if body is .Null { "No data provided".clone() } else { "Invalid data. Expected a dictionary, but got ${py_type(body.clone())}." }
-        return UploadFinish { ok: false, err_json: json_obj([("non_field_errors", json_list([json_str(msg)]))]) }
-    }
-    let has_fid = false
-    let fv = std.json.Value.Null
-    let has_comment = false
-    let cv = std.json.Value.Null
-    for i in 0..keys.len() {
-        if keys[i] == "file_id" { has_fid = true; fv = values[i].clone() }
-        else if keys[i] == "comment" { has_comment = true; cv = values[i].clone() }
-    }
-    let errs: Vec<(str, str)> = []
-    let mut_fid = ""
-    let mut_comment: i64 = 0
-    if !has_fid {
-        errs.push(("file_id".clone(), "This field is required.".clone()))
-    } else {
-        match fv.clone() {
-            .Null => errs.push(("file_id".clone(), "This field may not be null.".clone())),
-            .Str { value } => match uuid_canon(value) {
-                .Some(c) => mut_fid = c,
-                .None => errs.push(("file_id".clone(), "Must be a valid UUID.".clone())),
-            },
-            .Bool { value } => {
-                let n: i64 = if value { 1 } else { 0 }
-                mut_fid = "00000000-0000-0000-0000-${hex_12(n)}".clone()
-            },
-            .Number { value } => {
-                let t = value.text.clone()
-                if t.contains(".") || t.contains("e") || t.contains("E") {
-                    errs.push(("file_id".clone(), "Must be a valid UUID.".clone()))
-                } else {
-                    match drf_int(fv.clone()) {
-                        .Some(n) => {
-                            if n < 0 { errs.push(("file_id".clone(), "Must be a valid UUID.".clone())) }
-                            else { mut_fid = "00000000-0000-0000-0000-${hex_12(n)}".clone() }
-                        },
-                        .None => errs.push(("file_id".clone(), "Must be a valid UUID.".clone())),
-                    }
-                }
-            },
-            _ => errs.push(("file_id".clone(), "Must be a valid UUID.".clone())),
-        }
-    }
-    if has_comment {
-        match cv.clone() {
-            .Null => {},
-            .Bool { .. } => errs.push(("comment".clone(), "A valid integer is required.".clone())),
-            .Str { value } => {
-                if value.len() == 0 { mut_comment = 0 }
-                else {
-                    match drf_int(.Str { value: value }) {
-                        .Some(n) => mut_comment = n,
-                        .None => errs.push(("comment".clone(), "A valid integer is required.".clone())),
-                    }
-                }
-            },
-            _ => match drf_int(cv.clone()) {
-                .Some(n) => mut_comment = n,
-                .None => errs.push(("comment".clone(), "A valid integer is required.".clone())),
-            },
-        }
-    }
-    if errs.len() > 0 {
-        let parts: Vec<(str, str)> = []
-        for i in 0..errs.len() { let e = errs[i].clone(); parts.push((e.0, json_list([json_str(e.1)]))) }
-        return UploadFinish { ok: false, err_json: json_obj(parts) }
-    }
-    UploadFinish { ok: true, file_id: mut_fid, comment_id: mut_comment }
-}
-
-fn uploads_enabled_or_error() -> Option<cf.Response> needs { cf.Vars } {
-    if !uploads_enabled() { return .Some(api_json(400, json_obj([("detail", json_str("Attachments aren't available on this server."))]))) }
-    .None
-}
-
-fn form_comment_validate(raw: std.json.Value) -> (bool, i64, cf.Response) {
-    match raw.clone() {
-        .Null => (true, 0, api_detail(400, "Validation failed.")),
-        .Str { value } => {
-            if value.len() == 0 { return (true, 0, api_detail(400, "Validation failed.")) }
-            match drf_int(.Str { value: value }) {
-                .Some(n) => (true, n, api_detail(400, "Validation failed.")),
-                .None => (false, 0, field_error_response("comment", "That comment isn't on this task.")),
-            }
-        },
-        .Number { .. } => match drf_int(raw) {
-            .Some(n) => (true, n, api_detail(400, "Validation failed.")),
-            .None => (false, 0, field_error_response("comment", "That comment isn't on this task.")),
-        },
-        _ => (false, 0, field_error_response("comment", "That comment isn't on this task.")),
-    }
-}
-
-fn request_body_or_error(req: cf.Request) -> Result<std.json.Value, cf.Response> {
-    let ct_raw = req.header("content-type") ?? ""
-    let ct = vsuite.lower(ct_raw.clone())
-    if ct.starts_with("application/json") {
-        let body_text = req.text()
-        match parse_json(body_text.clone()) {
-            .Some(v) => .Ok(v),
-            .None => .Err(parse_json_error(body_text)),
-        }
-    } else if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
-        let body = api_body(req).unwrap_or(std.json.Value.Null)
-        .Ok(body)
-    } else {
-        let mt = ct.split(";")[0].trim().clone()
-        .Err(api_json(415, json_obj([("detail", json_str("Unsupported media type \"${mt}\" in request."))])))
-    }
-}
-
-fn upload_create_json(owner: str, filename: str, content_type: str, size: i64) -> str {
-    json_obj([
-        ("owner", json_str(owner)), ("filename", json_str(filename)),
-        ("content_type", json_str(content_type)), ("size", json_num(size)),
-    ])
-}
-
 fn start_upload(owner: str, filename: str, content_type_raw: str, size: i64) -> (bool, cf.Response) needs { cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let ct = guess_type(filename.clone(), content_type_raw.clone())
-    let (msg, status) = check_declared_file(filename.clone(), ct.clone(), size)
+    let ct = guess_type(filename, content_type_raw)
+    let (msg, status) = check_declared_file(filename, ct, size)
     if msg.len() > 0 { return (false, api_detail(if status <= 0 { 400 } else { status.to_u16() }, msg)) }
     let body_json = upload_create_json(owner, filename, ct, size)
     match vupload_call("POST", "/v1/uploads", .Some(body_json)) {
         .Ok(res) => {
             let .Some(v) = parse_json(res.body.clone()) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
-            let file_obj = json_at(v.clone(), "file")
-            let fid = str_arg(file_obj.clone(), "id", "")
+            let fid = str_arg(json_at(v, "file"), "id", "")
             if fid.len() == 0 { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
-            let upload_url = str_arg(v.clone(), "upload_url", "")
-            let upload_method = str_arg(v.clone(), "upload_method", "")
-            let upload_headers = json_at(v.clone(), "upload_headers")
-            let expires_at = str_arg(v, "expires_at", "")
             let out = json_obj([
-                ("file_id", json_str(fid)), ("upload_url", json_str(upload_url)),
-                ("upload_method", json_str(upload_method)),
-                ("upload_headers", json_encode_value(upload_headers, false)),
-                ("expires_at", json_str(expires_at)),
+                ("file_id", json_str(fid)),
+                ("upload_url", json_str(str_arg(v, "upload_url", ""))),
+                ("upload_method", json_str(str_arg(v, "upload_method", ""))),
+                ("upload_headers", json_encode_value(json_at(v, "upload_headers"), false)),
+                ("expires_at", json_str(str_arg(v, "expires_at", ""))),
             ])
             (true, api_json(201, out))
         },
@@ -426,23 +27,25 @@ fn start_upload(owner: str, filename: str, content_type_raw: str, size: i64) -> 
     }
 }
 
+fn vupload_unavailable() -> cf.Response { api_detail(503, "Attachments aren't available right now. Try again in a moment.") }
+
 fn finish_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64, file_id: str, comment_id: i64, origin: str) -> (bool, cf.Response) needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
-    let source = source_of(req.clone(), auth.clone())
+    let user_id = i64_arg(auth, "id", 0)
+    let source = source_of(req.clone(), auth)
     let now = request_time(req.clone())
     let pre_args = json_obj([
         ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)),
-        ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id.clone())), ("origin", json_str(origin.clone())),
+        ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id)), ("origin", json_str(origin)),
     ])
     let pre = Data.call("finish_precheck", pre_args)?
     let (pok, pv) = is_ok_result(pre)
     if !pok {
-        let err = str_arg(pv.clone(), "error", "")
+        let err = str_arg(pv, "error", "")
         if err == "comment_not_on_task" { return (false, field_error_response("comment", "That comment isn't on this task.")) }
         if err == "upload_not_found" { return (false, api_detail(404, "That upload wasn't found.")) }
         return (false, map_domain_error(pv, "attachment"))
     }
-    let active_ws = i64_arg(pv.clone(), "workspace_id", 0)
+    let active_ws = i64_arg(pv, "workspace_id", 0)
     let existing = json_at(pv, "existing")
     if !(existing is .Null) {
         return (true, api_json(201, json_encode_value(existing, false)))
@@ -454,42 +57,40 @@ fn finish_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i6
             return (false, api_detail(status.to_u16(), msg))
         },
         .Ok(res) => {
-            let .Some(info) = parse_json(res.body.clone()) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
-            let info_owner = str_arg(info, "owner", "")
-            if info_owner != attachment_owner(active_ws) { return (false, api_detail(404, "That upload wasn't found.")) }
+            let .Some(info) = parse_json(res.body.clone()) else { return (false, vupload_unavailable()) }
+            if str_arg(info, "owner", "") != attachment_owner(active_ws) {
+                return (false, api_detail(404, "That upload wasn't found."))
+            }
         },
     }
-    let info = {
-        match vupload_call("POST", "/v1/files/${file_id}/complete", .None) {
-            .Err(e) => {
-                let (msg, status) = vupload_error_detail(e)
-                return (false, api_detail(status.to_u16(), msg))
-            },
-            .Ok(res) => {
-                let .Some(info) = parse_json(res.body.clone()) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
-                info
-            },
-        }
+    let info = match vupload_call("POST", "/v1/files/${file_id}/complete", .None) {
+        .Err(e) => {
+            let (msg, status) = vupload_error_detail(e)
+            return (false, api_detail(status.to_u16(), msg))
+        },
+        .Ok(res) => {
+            let .Some(info) = parse_json(res.body.clone()) else { return (false, vupload_unavailable()) }
+            info
+        },
     }
     let fin_args = json_obj(with_receipt(req.clone(), [
         ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)),
-        ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id.clone())),
-        ("original_name", json_str(str_arg(info.clone(), "filename", ""))),
-        ("content_type", json_str(str_arg(info.clone(), "content_type", ""))),
-        ("size", json_num(i64_arg(info.clone(), "size", 0))),
-        ("vupload_owner", json_str(str_arg(info.clone(), "owner", ""))),
+        ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id)),
+        ("original_name", json_str(str_arg(info, "filename", ""))),
+        ("content_type", json_str(str_arg(info, "content_type", ""))),
+        ("size", json_num(i64_arg(info, "size", 0))),
+        ("vupload_owner", json_str(str_arg(info, "owner", ""))),
         ("actor_id", json_num(user_id)), ("source", json_str(source)), ("now", json_str(now)),
         ("origin", json_str(origin)),
     ]))
     let out = Data.call("attachment_finish", fin_args)?
     let (ok, v) = is_ok_result(out)
     if !ok { return (false, map_domain_error(v, "attachment")) }
-    let att = json_at(v, "attachment")
-    (true, api_json(201, json_encode_value(att, false)))
+    (true, api_json(201, json_encode_value(json_at(v, "attachment"), false)))
 }
 
 fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64, filename: str, content_type_raw: str, data: Vec<u8>, comment_id: i64, origin: str) -> (bool, cf.Response) needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     let pre_args = json_obj([
         ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)),
         ("require_write", "true"),
@@ -499,12 +100,11 @@ fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64
     if !cok { return (false, map_domain_error(cv, "attachment")) }
     let active_ws = i64_arg(cv, "workspace_id", 0)
     if uploads_enabled_or_error() is .Some(err) { return (false, err) }
-    let ct = guess_type(filename.clone(), content_type_raw.clone())
+    let ct = guess_type(filename, content_type_raw)
     let size = data.len().to_i64()
-    let (msg, status) = check_declared_file(filename.clone(), ct.clone(), size)
+    let (msg, status) = check_declared_file(filename, ct, size)
     if msg.len() > 0 { return (false, api_detail(if status <= 0 { 400 } else { status.to_u16() }, msg)) }
-    // start_upload
-    let create_body = upload_create_json(attachment_owner(active_ws), filename.clone(), ct.clone(), size)
+    let create_body = upload_create_json(attachment_owner(active_ws), filename, ct, size)
     let created = match vupload_call("POST", "/v1/uploads", .Some(create_body)) {
         .Ok(r) => r,
         .Err(e) => {
@@ -512,11 +112,10 @@ fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64
             return (false, api_detail(st.to_u16(), m))
         },
     }
-    let .Some(v) = parse_json(created.body.clone()) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
-    let file_obj = json_at(v.clone(), "file")
-    let file_id = str_arg(file_obj, "id", "")
-    let upload_url = str_arg(v.clone(), "upload_url", "")
-    let upload_method = str_arg(v.clone(), "upload_method", "PUT")
+    let .Some(v) = parse_json(created.body.clone()) else { return (false, vupload_unavailable()) }
+    let file_id = str_arg(json_at(v, "file"), "id", "")
+    let upload_url = str_arg(v, "upload_url", "")
+    let upload_method = str_arg(v, "upload_method", "PUT")
     let upload_headers = json_at(v, "upload_headers")
     let h = cf.Headers.new()
     if upload_headers is .Object { keys, values } {
@@ -529,11 +128,50 @@ fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64
     finish_upload(req, auth, ws_hdr, task_id, file_id, comment_id, origin)?
 }
 
+/// Checks the write role and that the task is in the active workspace, then gives the active workspace.
+fn check_writer_task(user_id: i64, ws_hdr: i64, task_id: i64) -> Result<i64, cf.Response> needs { Data } fails { cf.BindingError } {
+    let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+    let (wok, wv) = is_ok_result(wr)
+    if !wok { return .Err(map_domain_error(wv, "attachment")) }
+    let chk = Data.call("attachment_task_check", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))]))?
+    let (cok, cv) = is_ok_result(chk)
+    if !cok { return .Err(map_domain_error(cv, "attachment")) }
+    .Ok(i64_arg(cv, "workspace_id", 0))
+}
+
+fn multipart_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
+    let user_id = i64_arg(auth, "id", 0)
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = std.text.ascii_lower_str(ct_raw)
+    if !ct.starts_with("multipart/form-data") {
+        if ct.starts_with("application/json") {
+            let body_text = req.text()
+            if parse_json(body_text) is .None { return .Some(parse_json_error(body_text)) }
+        }
+        return .Some(field_error_response("file", "Send the file as multipart field `file`."))
+    }
+    let parts = multipart_parts(req.body.clone(), ct_raw)
+    let file: Option<FormPart> = .None
+    let comment = std.json.Value.Null
+    for p in parts {
+        if p.is_file && p.name == "file" && file is .None { file = .Some(p.clone()) }
+        else if !p.is_file && p.name == "comment" { comment = .Str { value: p.text.clone() } }
+    }
+    let .Some(fpart) = file else { return .Some(field_error_response("file", "Send the file as multipart field `file`.")) }
+    let cid = match form_comment_id(comment) {
+        .Some(n) => n,
+        .None => return .Some(field_error_response("comment", "That comment isn't on this task.")),
+    }
+    let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload" }
+    let (_, res) = upload_bytes(req.clone(), auth, ws_hdr, task_id, fname, fpart.content_type, fpart.data, cid, origin)?
+    .Some(res)
+}
+
 /// Handles /api/v1/tasks/<pk>/attachments, /attachments/start, /attachments/finish and multipart upload.
 pub fn handle_task_attachments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, sub: str, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     if sub.len() == 0 && (method == "GET" || method == "HEAD") {
-        let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)), ("origin", json_str(origin.clone()))])
+        let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)), ("origin", json_str(origin))])
         let out = Data.call("attachments_list", args)?
         if out.starts_with("[") { return .Some(api_json(200, out)) }
         let (_, v) = is_ok_result(out)
@@ -541,105 +179,64 @@ pub fn handle_task_attachments(req: cf.Request, auth: std.json.Value, ws_hdr: i6
     }
     if sub.len() == 0 && method == "POST" {
         // permission write, then task visibility, then enabled check.
-        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
-        let (wok, wv) = is_ok_result(wr)
-        if !wok { return .Some(map_domain_error(wv, "attachment")) }
-        let chk = Data.call("attachment_task_check", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))]))?
-        let (cok, cv) = is_ok_result(chk)
-        if !cok { return .Some(map_domain_error(cv, "attachment")) }
+        let active_ws = match check_writer_task(user_id, ws_hdr, task_id)? {
+            .Ok(ws) => ws,
+            .Err(response) => return .Some(response),
+        }
+        let _ = active_ws
         if uploads_enabled_or_error() is .Some(err) { return .Some(err) }
-        let ct_raw = req.header("content-type") ?? ""
-        let ct = vsuite.lower(ct_raw.clone())
-        if !ct.starts_with("multipart/form-data") {
-            // request.FILES is empty; Django's request.data parse may accept json/form but no file.
-            if ct.starts_with("application/json") {
-                let body_text = req.text()
-                match parse_json(body_text.clone()) {
-                    .Some(_) => {},
-                    .None => return .Some(parse_json_error(body_text)),
-                }
-            }
-            return .Some(field_error_response("file", "Send the file as multipart field `file`."))
-        }
-        let parts = multipart_parts(req.body.clone(), ct_raw.clone())
-        let mut_file: Option<UploadPart> = .None
-        let mut_comment: std.json.Value = .Null
-        for p in parts {
-            if p.is_file && p.name == "file" && mut_file is .None {
-                mut_file = .Some(p.clone())
-            } else if !p.is_file && p.name == "comment" {
-                mut_comment = .Str { value: p.text.clone() }
-            }
-        }
-        let .Some(fpart) = mut_file else { return .Some(field_error_response("file", "Send the file as multipart field `file`.")) }
-        let (c_ok, cid, _) = form_comment_validate(mut_comment)
-        if !c_ok { return .Some(field_error_response("comment", "That comment isn't on this task.")) }
-        let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload".clone() }
-        let (ok, res) = upload_bytes(req.clone(), auth.clone(), ws_hdr, task_id, fname, fpart.content_type.clone(), fpart.data.clone(), cid, origin.clone())?
-        let _ = ok
-        return .Some(res)
+        return multipart_upload(req, auth, ws_hdr, task_id, origin)?
     }
     if sub == "start" {
         if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
-        let (wok, wv) = is_ok_result(wr)
-        if !wok { return .Some(map_domain_error(wv, "attachment")) }
-        let chk = Data.call("attachment_task_check", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))]))?
-        let (cok, cv) = is_ok_result(chk)
-        if !cok { return .Some(map_domain_error(cv, "attachment")) }
-        let active_ws = i64_arg(cv, "workspace_id", 0)
+        let active_ws = match check_writer_task(user_id, ws_hdr, task_id)? {
+            .Ok(ws) => ws,
+            .Err(response) => return .Some(response),
+        }
         if uploads_enabled_or_error() is .Some(err) { return .Some(err) }
-        let body = match request_body_or_error(req.clone()) { .Ok(v) => v, .Err(r) => return .Some(r) }
+        let body = match request_body_or_error(req) { .Ok(v) => v, .Err(r) => return .Some(r) }
         let val = validate_start(body)
         if !val.ok { return .Some(api_json(400, val.err_json)) }
-        let (ok, res) = start_upload(attachment_owner(active_ws), val.filename, val.content_type, val.size)?
-        let _ = ok
+        let (_, res) = start_upload(attachment_owner(active_ws), val.filename, val.content_type, val.size)?
         return .Some(res)
     }
     if sub == "finish" {
         if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
-        let (wok, wv) = is_ok_result(wr)
-        if !wok { return .Some(map_domain_error(wv, "attachment")) }
-        let chk = Data.call("attachment_task_check", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))]))?
-        let (cok, cv) = is_ok_result(chk)
-        if !cok { return .Some(map_domain_error(cv, "attachment")) }
-        let _ = cv
+        match check_writer_task(user_id, ws_hdr, task_id)? {
+            .Ok(_) => {},
+            .Err(response) => return .Some(response),
+        }
         if uploads_enabled_or_error() is .Some(err) { return .Some(err) }
         let body = match request_body_or_error(req.clone()) { .Ok(v) => v, .Err(r) => return .Some(r) }
         let val = validate_finish(body)
         if !val.ok { return .Some(api_json(400, val.err_json)) }
-        let (ok, res) = finish_upload(req.clone(), auth.clone(), ws_hdr, task_id, val.file_id, val.comment_id, origin.clone())?
-        let _ = ok
+        let (_, res) = finish_upload(req, auth, ws_hdr, task_id, val.file_id, val.comment_id, origin)?
         return .Some(res)
     }
     .Some(method_not_allowed(method.clone()))
 }
 
 fn attachment_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, att_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     if method == "GET" || method == "HEAD" {
         let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("attachment_id", json_num(att_id)), ("origin", json_str(origin))])
         let out = Data.call("attachment_get", args)?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "attachment")) }
-        let att = json_encode_value(json_at(v, "attachment"), false)
-        return .Some(api_json(200, att))
+        return .Some(api_json(200, json_encode_value(json_at(v, "attachment"), false)))
     }
     if method == "DELETE" {
         let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
         let (wok, wv) = is_ok_result(wr)
         if !wok { return .Some(map_domain_error(wv, "attachment")) }
-        let active_ws = i64_arg(wv, "workspace_id", 0)
-        let source = source_of(req.clone(), auth.clone())
+        let source = source_of(req.clone(), auth)
         let args = json_obj(with_receipt(req.clone(), [
             ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("attachment_id", json_num(att_id)),
-            ("source", json_str(source)), ("now", json_str(request_time(req.clone()))),
+            ("source", json_str(source)), ("now", json_str(request_time(req))),
         ]))
         let out = Data.call("attachment_delete", args)?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "attachment")) }
-        let _ = active_ws
         let _ = process_outbox()?
         return .Some(api_no_content())
     }
@@ -648,18 +245,18 @@ fn attachment_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, m
 
 fn download_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, att_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("attachment_id", json_num(att_id)), ("origin", json_str(origin))])
     let out = Data.call("attachment_get", args)?
     let (ok, v) = is_ok_result(out)
     if !ok { return .Some(map_domain_error(v, "attachment")) }
-    let fid = str_arg(v.clone(), "file_id", "")
+    let fid = str_arg(v, "file_id", "")
     let att = json_at(v, "attachment")
     let is_image = value_bool(json_at(att, "is_image")) ?? false
     if !uploads_enabled() { return .Some(api_detail(503, "Attachments aren't available right now.")) }
-    let q = query_pairs(cf.Request.query_string(req.clone()))
-    let inline_raw = query_get(q.clone(), "inline".clone()) ?? ""
-    let redirect_raw = query_get(q, "redirect".clone()) ?? ""
+    let q = query_pairs(cf.Request.query_string(req))
+    let inline_raw = query_get(q.clone(), "inline") ?? ""
+    let redirect_raw = query_get(q, "redirect") ?? ""
     let want_inline = inline_raw == "1" || inline_raw == "true"
     let url = match download_url(fid, want_inline && is_image) {
         .Ok(u) => u,
@@ -685,15 +282,14 @@ pub fn handle_attachment_vs(req: cf.Request, auth: std.json.Value, ws_hdr: i64, 
     if rest.len() == 0 { return .Some(api_detail(404, "Not found.")) }
     let slash = rest.find("/") ?? rest.len()
     let id_txt = rest[0..slash].clone()
-    let tail = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "".clone() }
-    let att_id = parse_int_seg(id_txt.clone())
+    let tail = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "" }
+    let att_id = parse_ascii_i64(id_txt) ?? -1
     if att_id < 0 { return .Some(api_detail(404, "Not found.")) }
-    let id_val: i64 = att_id
     if tail.len() == 0 {
-        return attachment_detail_route(req, auth, ws_hdr, method.clone(), id_val, origin)?
+        return attachment_detail_route(req, auth, ws_hdr, method, att_id, origin)?
     }
     if tail == "download" {
-        return download_route(req, auth, ws_hdr, method.clone(), id_val, origin)?
+        return download_route(req, auth, ws_hdr, method, att_id, origin)?
     }
     .Some(api_detail(404, "Not found."))
 }

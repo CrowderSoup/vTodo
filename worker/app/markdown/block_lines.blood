@@ -1,0 +1,403 @@
+/// Heading, horizontal rule, list, quote and reference block matching for Markdown.
+namespace vtodo
+
+pub struct MdHashHeader { pub found: bool, pub start: u64, pub end: u64, pub before: str, pub after: str, pub level: i64, pub header: str }
+
+pub fn md_hashheader_find(block: str) -> MdHashHeader {
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        // check line starts with 1..6 '#'
+        let run: u64 = 0
+        while line_start + run < n && block.byte(line_start + run) == 35 { run += 1 }
+        if run >= 1 {
+            let level: i64 = if run > 6 { 6 } else { run.to_i64() }
+            let pos = line_start + level.to_u64()
+            let line_end = block.find_from("\n", pos) ?? n
+            // validate escape tokens and find trailing unescaped # run boundary
+            let ok = true
+            let i = pos
+            while i < line_end {
+                if block.byte(i) == 92 {
+                    if i + 1 >= line_end { ok = false; break }
+                    let step = 1 + md_clen(block, i + 1)
+                    if i + step > line_end { ok = false; break }
+                    i += step
+                } else {
+                    i += md_clen(block, i)
+                }
+            }
+            if ok {
+                // trailing # run start
+                let rstart = line_end
+                while rstart > pos && block.byte(rstart - 1) == 35 { rstart -= 1 }
+                let hstart = rstart
+                if rstart < line_end {
+                    let bs: u64 = 0
+                    let b = rstart
+                    while b > pos && block.byte(b - 1) == 92 { bs += 1; b -= 1 }
+                    if bs % 2 == 1 { hstart = rstart + 1 }
+                }
+                let header_end = hstart
+                // escape validation of header prefix pos..header_end
+                let header = block[pos..header_end].clone()
+                let match_start: u64 = if line_start == 0 { 0 } else { line_start - 1 }
+                let match_end: u64 = if line_end < n { line_end + 1 } else { line_end }
+                let before = block[0..match_start].clone()
+                let after = if match_end <= n { block[match_end..n].clone() } else { "" }
+                return MdHashHeader { found: true, start: match_start, end: match_end, before, after, level, header: md_strip(header) }
+            }
+        }
+        if line_start >= n { break }
+        let next_nl = block.find_from("\n", line_start) ?? n
+        if next_nl >= n { break }
+        line_start = next_nl + 1
+    }
+    MdHashHeader { found: false, start: 0, end: 0, before: "", after: "", level: 0, header: "" }
+}
+
+pub struct MdHrFind { pub found: bool, pub start: u64, pub end: u64 }
+
+pub fn md_hr_find(block: str) -> MdHrFind {
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end = block.find_from("\n", line_start) ?? n
+        let line = block[line_start..line_end].clone()
+        let i: u64 = 0
+        while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+        if i < line.len() {
+            let marker = line.byte(i)
+            if marker == 45 || marker == 95 || marker == 42 {
+                let count: u64 = 0
+                let spaces: u64 = 0
+                let ok = true
+                let j = i
+                while j < line.len() {
+                    let b = line.byte(j)
+                    if b == marker { count += 1; spaces = 0 }
+                    else if b == 32 {
+                        spaces += 1
+                        // internal spaces >2 fail only if another marker follows
+                        if spaces > 2 {
+                            // check if any marker later
+                            let k = j + 1
+                            while k < line.len() && line.byte(k) == 32 { k += 1 }
+                            if k < line.len() { ok = false; break }
+                            // trailing spaces fine
+                            j = line.len()
+                            break
+                        }
+                    } else { ok = false; break }
+                    j += 1
+                }
+                if ok && count >= 3 {
+                    return MdHrFind { found: true, start: line_start, end: line_end }
+                }
+            }
+        }
+        if line_start >= n { break }
+        let next_nl = block.find_from("\n", line_start) ?? n
+        if next_nl >= n { break }
+        line_start = next_nl + 1
+    }
+    MdHrFind { found: false, start: 0, end: 0 }
+}
+
+fn md_digit_at(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    return b >= 48 && b <= 57
+}
+
+fn md_olist_test(block: str) -> bool {
+    let i: u64 = 0
+    while i < block.len() && i < 3 && block.byte(i) == 32 { i += 1 }
+    let st = i
+    while i < block.len() && md_digit_at(block.clone(), i) { i += 1 }
+    if i == st { return false }
+    if i >= block.len() || block.byte(i) != 46 { return false }
+    i += 1
+    let sp: u64 = 0
+    while i < block.len() && block.byte(i) == 32 { i += 1; sp += 1 }
+    sp >= 1
+}
+
+fn md_ulist_test(block: str) -> bool {
+    let i: u64 = 0
+    while i < block.len() && i < 3 && block.byte(i) == 32 { i += 1 }
+    if i >= block.len() { return false }
+    let b = block.byte(i)
+    if b != 42 && b != 43 && b != 45 { return false }
+    i += 1
+    let sp: u64 = 0
+    while i < block.len() && block.byte(i) == 32 { i += 1; sp += 1 }
+    sp >= 1
+}
+
+fn md_list_child_match(line: str) -> Option<(str, str)> {
+    // ^[ ]{0,3}((\d+\.)|[*+-])[ ]+(.*)
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+    if i >= line.len() { return .None }
+    let start_marker = i
+    let b = line.byte(i)
+    if b >= 48 && b <= 57 {
+        while i < line.len() && md_digit_at(line.clone(), i) { i += 1 }
+        if i >= line.len() || line.byte(i) != 46 { return .None }
+        i += 1
+    } else if b == 42 || b == 43 || b == 45 {
+        i += 1
+    } else { return .None }
+    let sp: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp += 1 }
+    if sp == 0 { return .None }
+    .Some((line[start_marker..i].clone(), line[i..line.len()].clone()))
+}
+
+fn md_list_indent_match(line: str) -> bool {
+    let i = 0u64
+    let sp: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp += 1 }
+    if sp < 4 || sp > 7 { return false }
+    if i >= line.len() { return false }
+    let b = line.byte(i)
+    if b >= 48 && b <= 57 {
+        while i < line.len() && md_digit_at(line.clone(), i) { i += 1 }
+        if i >= line.len() || line.byte(i) != 46 { return false }
+        i += 1
+    } else if b == 42 || b == 43 || b == 45 { i += 1 }
+    else { return false }
+    let sp2: u64 = 0
+    while i < line.len() && line.byte(i) == 32 { i += 1; sp2 += 1 }
+    sp2 >= 1
+}
+
+fn md_list_items(block: str) -> Vec<str> {
+    let lines = block.split("\n")
+    let items: Vec<str> = []
+    for line in lines {
+        let m = md_list_child_match(line)
+        if m is .Some(mm) {
+            items.push(mm.1.clone())
+        } else if md_list_indent_match(line) {
+            let last = items.len() - 1
+            if items[last].starts_with("    ") { items[last] = md_cat3(items[last], "\n", line.clone()) }
+            else { items.push(line.clone()) }
+        } else {
+            let last = items.len() - 1
+            items[last] = md_cat3(items[last], "\n", line.clone())
+        }
+    }
+    items
+}
+
+fn md_list_run(mut doc: MdDoc, parent: u64, blocks: Vec<str>, is_ol: bool) -> Vec<str> {
+    let block = blocks[0].clone()
+    let rest = md_drop_first(blocks)
+    let items = md_list_items(block)
+    let tag: str = if is_ol { "ol" } else { "ul" }
+    let sib = md_last_child(doc, parent)
+    let lst: u64 = 0
+    let items2 = items.clone()
+    if sib is .Some(s) && (doc.nodes[s].tag == "ol" || doc.nodes[s].tag == "ul") {
+        lst = s
+        let last = doc.nodes[lst].children[doc.nodes[lst].children.len() - 1]
+        if doc.nodes[last].text.len() > 0 {
+            let p = md_node_new(mut doc, "p")
+            doc.nodes[p].text = doc.nodes[last].text.clone()
+            doc.nodes[last].text = ""
+            md_insert_child(mut doc, last, 0, p)
+        }
+        if md_last_child(doc, last) is .Some(lch) {
+            if doc.nodes[lch].tail.len() > 0 {
+                let p = md_add_child(mut doc, last, "p")
+                doc.nodes[p].text = md_lstrip(doc.nodes[lch].tail)
+                doc.nodes[lch].tail = ""
+            }
+        }
+        let li = md_add_child(mut doc, lst, "li")
+        md_state_set(mut doc, "looselist")
+        let firstitem = items2[0].clone()
+        items2 = md_vstr_slice(items2.clone(), 1, items2.len())
+        md_parse_blocks(mut doc, li, [firstitem])
+        md_state_reset(mut doc)
+    } else if doc.nodes[parent].tag == "ol" || doc.nodes[parent].tag == "ul" {
+        lst = parent
+    } else {
+        lst = md_add_child(mut doc, parent, tag)
+    }
+    md_state_set(mut doc, "list")
+    for item in items2 {
+        if item.starts_with("    ") {
+            let last = doc.nodes[lst].children[doc.nodes[lst].children.len() - 1]
+            md_parse_blocks(mut doc, last, [item.clone()])
+        } else {
+            let li = md_add_child(mut doc, lst, "li")
+            md_parse_blocks(mut doc, li, [item.clone()])
+        }
+    }
+    md_state_reset(mut doc)
+    rest
+}
+
+pub struct MdQuoteMatch { pub found: bool, pub start: u64 }
+
+fn md_quote_match_line(line: str) -> Option<u64> {
+    // (^|\n)[ ]{0,3}>[ ]?(.*) without newline in line; returns end position of '>' plus optional space? We need group2 start
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line.byte(i) == 32 { i += 1 }
+    if i < line.len() && line.byte(i) == 62 {
+        i += 1
+        if i < line.len() && line.byte(i) == 32 { i += 1 }
+        .Some(i)
+    } else { .None }
+}
+
+pub fn md_quote_find(block: str) -> Option<MdQuoteMatch> {
+    // search (^|\n)[ ]{0,3}>...
+    let n = block.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end = block.find_from("\n", line_start) ?? n
+        let line = block[line_start..line_end].clone()
+        if md_quote_match_line(line) is .Some(_) {
+            // match start includes preceding newline if not line 0
+            let mstart = if line_start == 0 { 0 } else { line_start - 1 }
+            return .Some(MdQuoteMatch { found: true, start: mstart })
+        }
+        if line_start >= n { break }
+        let nl = block.find_from("\n", line_start) ?? n
+        if nl >= n { break }
+        line_start = nl + 1
+    }
+    .None
+}
+
+fn md_quote_clean(line: str) -> str {
+    if md_strip(line) == ">" { return "" }
+    if md_quote_match_line(line) is .Some(pos) { return line[pos..line.len()].clone() }
+    line.clone()
+}
+
+pub struct MdRefMatch { pub found: bool, pub start: u64, pub end: u64, pub label: str, pub link: str, pub title: str, pub has_title: bool }
+
+fn md_ref_try_title(block: str, pos_in: u64) -> Option<(bool, str)> {
+    let n = block.len()
+    let p = pos_in
+    if p < n && (block.byte(p) == 34 || block.byte(p) == 39) {
+        let q = block.byte(p)
+        let le = block.find_from("\n", p) ?? n
+        let e = le
+        let found = -1i64
+        while e > p + 1 {
+            e -= 1
+            if block.byte(e) == q {
+                let ok = true
+                let u = e + 1
+                while u < le {
+                    if block.byte(u) != 32 { ok = false; break }
+                    u += 1
+                }
+                if ok { found = e.to_i64(); break }
+            }
+        }
+        if found >= 0 {
+            let fe = found.to_u64()
+            return .Some((true, block[p + 1..fe].clone()))
+        }
+        return .None
+    }
+    if p < n && block.byte(p) == 40 {
+        let le = block.find_from("\n", p) ?? n
+        let e = le
+        let found = -1i64
+        while e > p + 1 {
+            e -= 1
+            if block.byte(e) == 41 {
+                let ok = true
+                let u = e + 1
+                while u < le {
+                    if block.byte(u) != 32 { ok = false; break }
+                    u += 1
+                }
+                if ok { found = e.to_i64(); break }
+            }
+        }
+        if found >= 0 {
+            let fe = found.to_u64()
+            return .Some((true, block[p + 1..fe].clone()))
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn md_reference_find(block: str) -> MdRefMatch {
+    let n = block.len()
+    let try_line: u64 = 0
+    while try_line <= n {
+        let i = try_line
+        let sp = 0u64
+        while i < n && sp < 3 && block.byte(i) == 32 { i += 1; sp += 1 }
+        if i < n && block.byte(i) == 91 {
+            let lstart = i + 1
+            let j = lstart
+            let ok_label = true
+            while j < n && block.byte(j) != 93 {
+                if block.byte(j) == 91 { ok_label = false; break }
+                j += 1
+            }
+            if ok_label && j < n && block.byte(j) == 93 && j + 1 < n && block.byte(j + 1) == 58 {
+                let label = block[lstart..j].clone()
+                let k = j + 2
+                while k < n && block.byte(k) == 32 { k += 1 }
+                if k < n && block.byte(k) == 10 {
+                    k += 1
+                    while k < n && block.byte(k) == 32 { k += 1 }
+                }
+                let link_start = k
+                let link_max = k
+                while link_max < n {
+                    let cp = md_cp(block, link_max)
+                    if md_is_py_ws(cp) { break }
+                    link_max = md_next(block, link_max)
+                }
+                if link_max > link_start {
+                    let link_end = link_max
+                    while link_end > link_start {
+                        let link = block[link_start..link_end].clone()
+                        let p = link_end
+                        while p < n && block.byte(p) == 32 { p += 1 }
+                        // try title on same line
+                        if md_ref_try_title(block, p) is .Some(tr) {
+                            let le = block.find_from("\n", p) ?? n
+                            return MdRefMatch { found: true, start: try_line, end: le, label, link, title: tr.1, has_title: true }
+                        }
+                        // try newline then spaces then title
+                        if p < n && block.byte(p) == 10 {
+                            let q = p + 1
+                            while q < n && block.byte(q) == 32 { q += 1 }
+                            if md_ref_try_title(block, q) is .Some(tr2) {
+                                let le2 = block.find_from("\n", q) ?? n
+                                return MdRefMatch { found: true, start: try_line, end: le2, label, link, title: tr2.1, has_title: true }
+                            }
+                        }
+                        // no title: only spaces then newline/end after link (and no optional newline consumed if next line nonblank)
+                        let u = link_end
+                        while u < n && block.byte(u) == 32 { u += 1 }
+                        if u >= n || block.byte(u) == 10 {
+                            return MdRefMatch { found: true, start: try_line, end: u, label, link, title: "", has_title: false }
+                        }
+                        link_end = md_prev(block, link_end)
+                    }
+                }
+            }
+        }
+        if try_line >= n { break }
+        let nl = block.find_from("\n", try_line) ?? n
+        if nl >= n { break }
+        try_line = nl + 1
+    }
+    MdRefMatch { found: false, start: 0, end: 0, label: "", link: "", title: "", has_title: false }
+}

@@ -1,0 +1,253 @@
+/// MCP tools for attachments and resources, and the tool dispatcher.
+namespace vtodo
+
+fn tool_list_attachments(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = arg_int(args, "task_id").unwrap_or(0)
+    mcp_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/attachments/", "", ws, act_as)?
+}
+
+fn attachment_link(req: cf.Request, token: str, id: i64, ws: i64, act_as: i64) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let data = match mcp_api_json(req, token, "GET", "/api/v1/attachments/${id}/download/?redirect=false", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match json_find(data, "url") { .Some(.Str { value }) => .Ok(value), _ => .Err(McpErr { status: 500, detail: "No url" }) }
+}
+
+fn fetch_bytes(url: str, max_bytes: i64) -> Result<Vec<u8>, McpErr> needs { cf.Fetch } fails { cf.BindingError } {
+    let h = cf.Headers.new()
+    h.set("accept-encoding", "identity")
+    let res = try { cf.Fetch.send(cf.Request { method: "GET", url: url.clone(), headers: h })? } catch { cf.BindingError { .. } => return .Err(McpErr { status: 503, detail: "Couldn't reach storage." }) }
+    let st = res.status.to_i64()
+    if st >= 400 {
+        let text = res.text_body()
+        let detail: str = match parse_json(text) {
+            .Some(v) => match json_find(v, "detail") {
+                .Some(d) => match d { .Str { value } => value, other => python_repr_long(other) },
+                .None => python_repr_long(v),
+            },
+            .None => text,
+        }
+        return .Err(McpErr { status: st, detail: detail })
+    }
+    let data = res.body.into_vec()
+    if data.len().to_i64() > max_bytes { return .Err(McpErr { status: 413, detail: "The file is over ${max_bytes} bytes." }) }
+    .Ok(data)
+}
+
+fn tool_get_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    let info = match mcp_api_json(req, token, "GET", "/api/v1/attachments/${id}/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pairs: Vec<(str, str)> = []
+    if info is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "download_url" { continue }
+            pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false)))
+        }
+    }
+    let ct = str_arg(info, "content_type", "")
+    let size = i64_arg(info, "size", 0)
+    let is_text = ct == "text/plain" || ct == "text/markdown" || ct == "text/csv"
+    if is_text && size <= 262144 {
+        let url = match attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
+        let data = match fetch_bytes(url, 262144)? { .Ok(d) => d, .Err(e) => return .Err(e) }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        pairs.push(("text", json_str(text)))
+    } else {
+        let url = match attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
+        pairs.push(("link", json_str(url)))
+    }
+    .Ok(python_pretty(json_pairs_to_obj(pairs)))
+}
+
+fn upload_headers_ctype(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "Content-Type" { if values[i] is .Str { value } { return value.clone() } }
+        }
+    }
+    ""
+}
+
+fn tool_create_attachment_upload(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = arg_int(args, "task_id").unwrap_or(0)
+    let filename = arg_str(args, "filename").unwrap_or("")
+    let size = arg_int(args, "size").unwrap_or(0)
+    let ct = arg_str(args, "content_type").unwrap_or("")
+    let body = json_obj([("filename", json_str(filename)), ("content_type", json_str(ct)), ("size", json_num(size))])
+    let up = match mcp_api_json(req, token, "POST", "/api/v1/tasks/${tid}/attachments/start/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let upload_id = str_arg(up, "file_id", "")
+    let upload_url = str_arg(up, "upload_url", "")
+    let headers_v = json_at(up, "upload_headers")
+    let ctype = upload_headers_ctype(headers_v.clone())
+    let expires = str_arg(up, "expires_at", "")
+    let curl = "curl -sS --fail -T <path-to-${filename}> -H 'Content-Type: ${ctype}' '${upload_url}'"
+    let next = "attach(task_id=${tid}, upload_id=\"${upload_id}\")"
+    let out = json_obj([
+        ("upload_id", json_str(upload_id)), ("upload_url", json_str(upload_url)),
+        ("upload_headers", json_encode_value(headers_v, false)), ("expires_at", json_str(expires)),
+        ("curl", json_str(curl)), ("next", json_str(next)),
+    ])
+    .Ok(python_pretty(out))
+}
+
+fn tool_attach(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = arg_int(args, "task_id").unwrap_or(0)
+    let upload_id = arg_str(args, "upload_id").unwrap_or("")
+    let pairs: Vec<(str, str)> = [("file_id", json_str(upload_id))]
+    if arg_int(args, "comment_id") is .Some(c) { pairs.push(("comment", json_num(c))) }
+    mcp_api_ok(req, token, "POST", "/api/v1/tasks/${tid}/attachments/finish/", json_pairs_to_obj(pairs), ws, act_as)?
+}
+
+fn b64_valid(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return true }
+    if n % 4 != 0 { return false }
+    let pad: u64 = 0
+    for i in 0..n {
+        let c = s.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47
+        if c == 61 {
+            if i < n - 2 { return false }
+            pad += 1
+        } else if pad > 0 { return false }
+        else if !ok { return false }
+    }
+    true
+}
+
+fn tool_add_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let tid = arg_int(args, "task_id").unwrap_or(0)
+    let filename = arg_str(args, "filename").unwrap_or("")
+    let b64 = arg_str(args, "content_base64").unwrap_or("")
+    let ct = arg_str(args, "content_type").unwrap_or("")
+    let comment_id = arg_int(args, "comment_id")
+    if std.text.char_count(b64) > (1048576 * 4) / 3 + 8 {
+        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.")
+    }
+    if !b64_valid(b64.clone()) {
+        return .Ok("Error 400: content_base64 isn't valid base64.")
+    }
+    let data = match try { std.enc.base64_decode_vec(b64.clone(), .Standard)? } catch { _ => return .Ok("Error 400: content_base64 isn't valid base64.") } { v => v }
+    if data.len().to_i64() > 1048576 {
+        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.")
+    }
+    let boundary = "----vtodoMcpBoundary7MA4YWxkTrZu0gW"
+    let body = std.bytes.Bytes.new()
+    if comment_id is .Some(c) {
+        body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n${c}\r\n")
+    }
+    let ctype = if ct.len() > 0 { ct } else { "application/octet-stream" }
+    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: ${ctype}\r\n\r\n")
+    body.push_bytes(data.clone())
+    body.push_str("\r\n--${boundary}--\r\n")
+    let resp = api_route_inside(req, token, "POST", "/api/v1/tasks/${tid}/attachments/", body.into_vec(), "multipart/form-data; boundary=${boundary}", ws, act_as)?
+    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
+    .Ok(python_pretty(resp.text))
+}
+
+fn tool_delete_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    let r = mcp_api(req, token, "DELETE", "/api/v1/attachments/${id}/", "", ws, act_as)?
+    if r.status >= 400 { return .Err(mcp_api_error(r)) }
+    .Ok("Attachment ${id} deleted.")
+}
+
+pub fn account_tz(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let uid = i64_arg(args, "user_id", 0)
+    let .Some(user) = PersonRow.find(uid)? else { return json_ok([("timezone", json_str("UTC"))]) }
+    if user.kind == "agent" {
+        if user.parent_id is .Some(pid) {
+            if PersonRow.find(pid)? is .Some(parent) {
+                return json_ok([("timezone", json_str(parent.timezone))])
+            }
+        }
+    }
+    json_ok([("timezone", json_str(user.timezone))])
+}
+
+fn today_for(req: cf.Request, actor_id: i64) -> str needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let out = Data.call("account_tz", json_obj([("user_id", json_num(actor_id))]))?
+    let v = parse_json(out) ?? std.json.Value.Null
+    let tz = str_arg(v, "timezone", "UTC")
+    if tz.len() == 0 || !zone_valid(tz.clone()) { tz = "UTC" }
+    let now_epoch = now_i64(req)
+    if now_epoch <= 0 { return "1970-01-01" }
+    match try { epoch_to_wall(tz, now_epoch)? } catch { _ => return "1970-01-01" } {
+        wall => if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01" },
+    }
+}
+
+pub fn resource_statuses(req: cf.Request, token: str) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    mcp_api_ok(req, token, "GET", "/api/v1/statuses/", "", 0, 0)?
+}
+
+fn resource_tasks(req: cf.Request, token: str, actor_id: i64, overdue: bool) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let today = today_for(req.clone(), actor_id)?;
+    let data = match mcp_api_json(req, token, "GET", "/api/v1/tasks/", "", 0, 0)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kept: Vec<str> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            let due = str_arg(it, "due_date", "")
+            if overdue {
+                let done = !(json_at(it, "completed_at") is .Null)
+                if due.len() > 0 && due < today && !done { kept.push(json_encode_value(it, false)) }
+            } else {
+                if due == today { kept.push(json_encode_value(it, false)) }
+            }
+        }
+    }
+    .Ok(python_pretty(json_list(kept)))
+}
+
+fn dispatch_tool_inner(req: cf.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if name == "list_workspaces" { return tool_list_workspaces(req, token)? }
+    if name == "list_tasks" { return tool_list_tasks(req, token, args)? }
+    if name == "get_task" { return tool_get_task(req, token, args)? }
+    if name == "create_task" { return tool_create_task(req, token, args)? }
+    if name == "update_task" { return tool_update_task(req, token, args)? }
+    if name == "delete_task" { return tool_delete_task(req, token, args)? }
+    if name == "move_task" { return tool_move_task(req, token, args)? }
+    if name == "move_to_workspace" { return tool_move_to_workspace(req, token, args)? }
+    if name == "list_projects" { return tool_list_projects(req, token, args)? }
+    if name == "create_project" { return tool_create_project(req, token, args)? }
+    if name == "update_project" { return tool_update_project(req, token, args)? }
+    if name == "delete_project" { return tool_delete_project(req, token, args)? }
+    if name == "reorder_tasks" { return tool_reorder_tasks(req, token, args)? }
+    if name == "export_tasks" { return tool_export_tasks(req, token, args)? }
+    if name == "import_tasks" { return tool_import_tasks(req, token, args)? }
+    if name == "list_agents" { return tool_list_agents(req, token)? }
+    if name == "list_fields" { return tool_list_fields(req, token, args)? }
+    if name == "list_assignees" { return tool_list_assignees(req, token, args)? }
+    if name == "claim_task" { return tool_claim_task(req, token, args)? }
+    if name == "release_task" { return tool_release_task(req, token, args)? }
+    if name == "claim_next_task" { return tool_claim_next_task(req, token, args)? }
+    if name == "list_comments" { return tool_list_comments(req, token, args)? }
+    if name == "add_comment" { return tool_add_comment(req, token, args)? }
+    if name == "delete_comment" { return tool_delete_comment(req, token, args)? }
+    if name == "list_attachments" { return tool_list_attachments(req, token, args)? }
+    if name == "get_attachment" { return tool_get_attachment(req, token, args)? }
+    if name == "create_attachment_upload" { return tool_create_attachment_upload(req, token, args)? }
+    if name == "attach" { return tool_attach(req, token, args)? }
+    if name == "add_attachment" { return tool_add_attachment(req, token, args)? }
+    if name == "delete_attachment" { return tool_delete_attachment(req, token, args)? }
+    if name == "list_activity" { return tool_list_activity(req, token, args)? }
+    if name == "list_statuses" { return tool_list_statuses(req, token, args)? }
+    if name == "update_status" { return tool_update_status(req, token, args)? }
+    if name == "resource_statuses" { return resource_statuses(req, token)? }
+    if name == "resource_tasks_today" { return resource_tasks(req, token, actor_id, false)? }
+    if name == "resource_tasks_overdue" { return resource_tasks(req, token, actor_id, true)? }
+    .Err(McpErr { status: 0, detail: "unknown tool" })
+}
+
+pub fn dispatch_tool(req: cf.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> McpToolOut needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    match dispatch_tool_inner(req, token, actor_id, name, args)? {
+        .Ok(s) => McpToolOut { ok: true, result: s, error: "" },
+        .Err(e) => McpToolOut { ok: true, result: mcp_err_text(e), error: "" },
+    }
+}
