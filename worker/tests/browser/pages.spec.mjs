@@ -80,8 +80,10 @@ test("Settings: the API token is drawn with the page, regenerates after a questi
 	const token = page.locator("#api-token-section .token-value");
 	await expect(token).not.toBeEmpty();
 	const before = await token.textContent();
-	await page.getByRole("button", { name: "Regenerate" }).click();
+	await page.getByRole("button", { name: "Regenerate" }).focus();
+	await page.keyboard.press("Enter");
 	await expect(openDialog(page)).toContainText("Regenerate your API token?");
+	await expect(openDialog(page).locator('button[type="submit"]')).toBeFocused();
 	await page.keyboard.press("Escape");
 	await expect(openDialog(page)).toHaveCount(0);
 	await expect(token).toHaveText(before);
@@ -106,6 +108,12 @@ test("Settings: the API token is drawn with the page, regenerates after a questi
 test("Settings: fields add, edit, move and delete; status colors save and reset; saved views delete", async ({ as }) => {
 	const page = await as("owner");
 	await go(page, "/settings/board/");
+	await page.locator("#new-field-name").fill("Priority");
+	await page.locator("#new-field-kind").selectOption("text");
+	await page.getByRole("button", { name: "Add field" }).click();
+	await settle(page);
+	await expect(page.locator("body")).toContainText("There's already a field called Priority.");
+	await expect(page).toHaveURL(/\/settings\/board\/$/);
 	await page.locator("#new-field-name").fill("Effort");
 	await page.locator("#new-field-kind").selectOption("text");
 	await page.getByRole("button", { name: "Add field" }).click();
@@ -180,7 +188,7 @@ test("Settings: authorized tokens are listed and one can be revoked after the qu
 	await go(page, "/o/authorized_tokens/");
 	await expect(page.locator("body")).toContainText("ZMARKOAUTH7722");
 	await page.getByText("revoke").first().click();
-	if (await openDialog(page).count()) await answerQuestion(page, "Confirm");
+	if (await openDialog(page).count()) await answerQuestion(page, "Delete");
 	else if (/\/delete\/$/.test(page.url())) {
 		await page.getByRole("button", { name: "Delete" }).click();
 		await settle(page);
@@ -233,4 +241,15 @@ test("My work: a change in the task panel reaches the groups", async ({ as }) =>
 	await page.reload();
 	await settle(page);
 	await expect(page.locator('details[data-my-work-group="upcoming"] [data-task-id="402"]')).toHaveCount(1);
+});
+
+test("Settings: changing a member's role submits on change and stays on Workspace", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/settings/board/");
+	const row = page.locator(".frame-settings-row").filter({ hasText: "Māra" });
+	const role = row.locator('select[name="role"]');
+	await role.selectOption("viewer");
+	await settle(page);
+	await expect(page).toHaveURL(/\/settings\/board\/$/);
+	await expect(page.locator(".frame-settings-row").filter({ hasText: "Māra" }).locator('select[name="role"]')).toHaveValue("viewer");
 });

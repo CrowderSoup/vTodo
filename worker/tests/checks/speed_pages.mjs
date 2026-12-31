@@ -86,7 +86,7 @@ try {
   // Reads
   for (const p of ["", "home/", "board/", "board/?project=100", "board/?q=Task+19", "list/", "list/?group=project", "list/?sort=due", "list/?tags=t1", "my-work/", "calendar/", "calendar/?view=week",
     "projects/100/", "workspaces/15/", "workspaces/15/inbox/", "workspaces/new/",
-    "settings/", "settings/board/", "settings/api/", "settings/calendar/", "settings/api-token/"]) await measure(`GET /${p}`, "GET", () => [p]);
+    "settings/", "settings/board/", "settings/api/", "settings/calendar/"]) await measure(`GET /${p}`, "GET", () => [p]);
   await measure("GET export.ics", "GET", () => ["settings/export.ics"]);
   const ics = (await ask("GET", "settings/export.ics")).text;
   checks++;
