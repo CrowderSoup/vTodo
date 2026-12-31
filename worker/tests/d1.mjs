@@ -17,7 +17,7 @@ let trips = 0;
 const counted = (env, meanwhile, times) => {
 	const limited = wrapD1Env(env);
 	const DB = new Proxy(limited.DB, { get(db, k) { if (k === "batch") return async (all) => { trips++; const rows = await db.batch(all); if (meanwhile && times-- > 0) await env.DB.prepare(meanwhile).run(); return rows; }; return db[k]; } });
-	const VUPLOAD = { fetch: (url, init) => fetch(url, init) };
+	const VUPLOAD = { fetch: (url, init) => fetch(env.VUPLOAD_AT ? url.replace("https://vupload.internal", env.VUPLOAD_AT) : url, init) };
 	return new Proxy(limited, { get: (t, k) => (k === "DB" ? DB : k === "VUPLOAD" ? VUPLOAD : t[k]) });
 };
 export default {
@@ -36,8 +36,11 @@ export default {
 
 export const statementsOf = (sql) => sql.split("\n").filter((l) => l && !l.startsWith("--")).map((l) => l.replace(/;$/, ""));
 
-/** With the tables, and in them what `rows` (statements) puts there. `outside` answers what the Worker asks others. */
-export async function startD1({ env = {}, rows = [], port, outside } = {}) {
+/**
+ * With the tables, and in them what `rows` (statements) puts there. `outside` answers what the Worker asks others, and
+ * `vupload` is where a stand-in for vUpload is.
+ */
+export async function startD1({ env = {}, rows = [], port, outside, vupload = "" } = {}) {
 	const esm = (contents) => ({ type: "esm", contents });
 	const mf = new Miniflare({
 		...(port === undefined ? {} : { host: "127.0.0.1", port }),
@@ -53,7 +56,7 @@ export async function startD1({ env = {}, rows = [], port, outside } = {}) {
 						"build/steps.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/steps.wasm")) },
 					},
 				},
-				env: { DB: { type: "d1", id: "vtodo" }, ASSETS: { type: "assets" }, EXPORTS: { type: "r2", name: "vtodo-files" }, ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { type: "text", value }])) },
+				env: { DB: { type: "d1", id: "vtodo" }, ASSETS: { type: "assets" }, EXPORTS: { type: "r2", name: "vtodo-files" }, ...Object.fromEntries(Object.entries({ ...env, VUPLOAD_AT: vupload }).map(([k, value]) => [k, { type: "text", value }])) },
 			},
 		}],
 	});

@@ -31,6 +31,7 @@ const app = createWorker(module, {
 		"RESEND_KEY",
 		"SECRET_KEY",
 		"SENTRY_BROWSER_DSN",
+		"SENTRY_RELEASE",
 		"TIME_ZONE",
 		"VJOURNAL_URL",
 		"VTODO_DEVICE_FLOW_CLIENT_IDS",

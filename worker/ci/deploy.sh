@@ -8,12 +8,13 @@ exec node - <<'JS'
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const settings = { ...JSON.parse(readFileSync("production.json", "utf8")), ...JSON.parse(process.env.PRODUCTION_EXTRA || "{}") };
-const missing = ["ADMIN_EMAILS", "HEARTBEAT_URL"].filter((k) => !settings[k]);
+const missing = ["ADMIN_EMAILS", "HEARTBEAT_URL", "VTODO_D1_ID"].filter((k) => !settings[k]);
 if (missing.length) { console.error("PRODUCTION_EXTRA lacks " + missing.join(", ")); process.exit(1); }
 const rev = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8" }).trim();
 const env = { ...process.env, ...settings, SENTRY_RELEASE: `vtodo@${rev}` };
 const run = (cmd, ...args) => execFileSync(cmd, args, { env, stdio: "inherit" });
 run("npm", "run", "-s", "build");
+run("npx", "--no-install", "cf", "d1", "migrations", "apply", settings.VTODO_D1_ID);
 run("npx", "--no-install", "cf", "deploy", "--tag", rev);
 (async () => {
 	for (const url of ["https://todo.crowder.cloud/up/", "https://vtodo.crowdersoup.com/up/"]) {

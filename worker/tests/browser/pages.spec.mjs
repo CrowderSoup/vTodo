@@ -273,7 +273,7 @@ test("static files are hashed and cached for long, and islands.wasm is cached be
 	for (const path of ["/list/", "/settings/", "/my-work/"]) await go(page, path);
 	expect(headers.size).toBeGreaterThan(0);
 	for (const [path, h] of headers) {
-		expect(h["cache-control"], path).toContain("max-age=315360000");
+		expect(h["cache-control"], path).toContain("max-age=31536000");
 		expect(path, path).toMatch(/\.[0-9a-f]{12}\.[a-z0-9]+$/);
 	}
 	expect(wasm.length).toBeGreaterThanOrEqual(2);
