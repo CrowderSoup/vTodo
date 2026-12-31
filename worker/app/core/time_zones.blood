@@ -1,27 +1,81 @@
-/// Time and time zones. The rules come from Intl in the Worker (cf.Intl); the object never asks
-/// for a time zone, it stores UTC instants and wall-clock text.
+/// Time zones: from a moment to what the clock on the wall says, and back. The rules are in time_zones_gen.blood.
 namespace vtodo
 
-pub fn zone_valid(zone: str) -> bool needs { cf.Intl } {
-    if !iana_zones().contains(zone.clone()) { return false }
-    let args = json_strings([zone.clone()])
-    try { cf.Intl.run("valid", args)? == "1" } catch { cf.BindingError { .. } => false }
+pub fn zone_valid(zone: str) -> bool { zone_line(zone) is .Some(_) }
+
+/// How far the clocks of `zone` are ahead of UTC at `epoch`, in seconds. An unknown zone is UTC.
+pub fn offset_seconds(zone: str, epoch: i64) -> i64 {
+    let .Some((rule, changes)) = zone_line(zone) else { return 0 }
+    let minute = std.i64.div_floor(epoch, 60)
+    if changes.len() > 0 {
+        let offset: Option<i64> = .None
+        let is_last = true
+        for change in changes.split(",") {
+            let numbers = whole_numbers(change, ":")
+            if numbers[0] > minute { is_last = false; break }
+            offset = .Some(numbers[1])
+        }
+        if !is_last && offset is .Some(found) { return found * 60 }
+    }
+    let parts = rule.split(" ")
+    let standard = whole_numbers(parts[0], " ")[0]
+    if parts.len() == 1 { return standard * 60 }
+    let summer = whole_numbers(parts[1], " ")[0]
+    let (year, _, _) = date_from_days(std.i64.div_floor(minute + standard, 1440))
+    let start = rule_minute(year, parts[2]) - standard
+    let end = rule_minute(year, parts[3]) - summer
+    // South of the equator, summer goes on over New Year.
+    let is_summer = if start < end { minute >= start && minute < end } else { minute >= start || minute < end }
+    (if is_summer { summer } else { standard }) * 60
 }
 
-pub fn wall_to_epoch(zone: str, y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 needs { cf.Intl } fails { cf.BindingError } {
-    let args = json_strings([zone.clone(), "$y", "$m", "$d", "$h", "$mi", "$s"])
-    let text = cf.Intl.run("epoch", args)?
-    try { std.num.parse_i64(text)? } catch { _ => -1 }
+/// When clocks change in `year` by `month.week.weekday.minute`, in minutes on the wall. Week 5 is the last one.
+fn rule_minute(year: i64, text: str) -> i64 {
+    let of = whole_numbers(text, ".")
+    let first = days_from_date(year, of[0], 1)
+    let day = first + (of[2] - (first + 4) % 7 + 7) % 7 + (of[1] - 1) * 7
+    if day >= first + days_in_month(year, of[0]) { day -= 7 }
+    day * 1440 + of[3]
 }
 
-/// ISO-like local wall time `YYYY-MM-DDTHH:MM:SS` in `zone` at UTC `epoch_seconds`.
-pub fn epoch_to_wall(zone: str, epoch: i64) -> str needs { cf.Intl } fails { cf.BindingError } {
-    let args = json_strings([zone.clone(), "$epoch"])
-    cf.Intl.run("wall", args)?
+fn whole_numbers(text: str, between: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in text.split(between) { out.push(try { std.num.parse_i64(part)? } catch { _ => 0 }) }
+    out
 }
 
-pub fn offset_seconds(zone: str, epoch: i64) -> i64 needs { cf.Intl } fails { cf.BindingError } {
-    let args = json_strings([zone.clone(), "$epoch"])
-    let text = cf.Intl.run("offset", args)?
-    try { std.num.parse_i64(text)? } catch { _ => 0 }
+/// The time on the wall in `zone`: `YYYY-MM-DDTHH:MM:SS`.
+pub fn epoch_to_wall(zone: str, epoch: i64) -> str {
+    let at = epoch + offset_seconds(zone, epoch)
+    let days = std.i64.div_floor(at, 86400)
+    let seconds = at - days * 86400
+    let (y, m, d) = date_from_days(days)
+    "${y}-${two_digits(m)}-${two_digits(d)}T${two_digits(seconds / 3600)}:${two_digits(seconds % 3600 / 60)}:${two_digits(seconds % 60)}"
+}
+
+/// The moment when the wall says this. Of two, when clocks go back, it is the first. A time that clocks skip is read with
+/// the offset from before the change, like Python does.
+pub fn wall_to_epoch(zone: str, y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
+    let wall = days_from_date(y, m, d) * 86400 + h * 3600 + mi * 60 + s
+    let before = offset_seconds(zone, wall - 129600)
+    let after = offset_seconds(zone, wall + 129600)
+    let first = wall - before
+    if before == after || offset_seconds(zone, first) == before { return first }
+    let second = wall - after
+    if offset_seconds(zone, second) == after { second } else { first }
+}
+
+test "clocks change by the rule of the zone, in both halves of the world" {
+    assert epoch_to_wall("America/Denver", 1794916800) == "2026-11-17T05:00:00"
+    assert epoch_to_wall("America/Denver", 1783684800) == "2026-07-10T06:00:00"
+    assert offset_seconds("Australia/Sydney", 1767225600) == 39600 && offset_seconds("Australia/Sydney", 1783684800) == 36000
+    assert offset_seconds("Asia/Kolkata", 0) == 19800
+    assert zone_valid("UTC") && !zone_valid("") && !zone_valid("Mars/Base") && !zone_valid("UTC|0")
+}
+
+test "a time that comes twice is the first one, and a skipped one is read as before the change" {
+    // November 1, 2026: 1:30 comes at 07:30 and at 08:30 UTC. March 8, 2026: 2:30 never comes.
+    assert wall_to_epoch("America/Denver", 2026, 11, 1, 1, 30, 0) == 1793518200
+    assert wall_to_epoch("America/Denver", 2026, 3, 8, 2, 30, 0) == 1772962200
+    assert wall_to_epoch("UTC", 2026, 1, 1, 0, 0, 0) == 1767225600
 }

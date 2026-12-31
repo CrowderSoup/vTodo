@@ -79,16 +79,16 @@ fn sign_in_refusal(reason: str) -> str {
     "Sign-in failed. Try again."
 }
 
-fn sign_in_failed(status: u16, why: str) -> cf.Response fails { cf.BindingError } {
+fn sign_in_failed(status: u16, why: str) -> cf.Response {
     message_page(status, "Sign in", "Sign-in failed", why, "/login/", "Back to sign in")
 }
 
-fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
     let issuer = antigen_issuer()
     let client = sign_in_setting("ANTIGEN_CLIENT_ID", "")
     let secret = sign_in_setting("ANTIGEN_CLIENT_SECRET", "")
-    if !secret_configured() { return sign_in_failed(503, "Sign-in is not configured on this server.")? }
-    if issuer.len() == 0 || client.len() == 0 { return sign_in_failed(503, "Antigen sign-in is not configured on this server.")? }
+    if !secret_configured() { return sign_in_failed(503, "Sign-in is not configured on this server.") }
+    if issuer.len() == 0 || client.len() == 0 { return sign_in_failed(503, "Antigen sign-in is not configured on this server.") }
     let err = req.query("error") ?? ""
     if err.len() > 0 {
         let res = vsuite.go("/login/?error=cancelled")
@@ -99,42 +99,42 @@ fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, c
     let code = req.query("code") ?? ""
     let sealed = req.cookie(trip_cookie_name(origin)) ?? ""
     let now = now_i64(req)
-    let .Some(key) = sign_in_key() else { return sign_in_failed(503, "Sign-in is not configured on this server.")? }
+    let .Some(key) = sign_in_key() else { return sign_in_failed(503, "Sign-in is not configured on this server.") }
     let trip_opt = try { vsuite.open_trip(key, "vtodo-login", sealed, state, now)? } catch { cf.BindingError { .. } => .None }
     let .Some(trip) = trip_opt else {
-        let res = sign_in_failed(400, "That sign-in link is no longer valid. Start again from the login page.")?
+        let res = sign_in_failed(400, "That sign-in link is no longer valid. Start again from the login page.")
         res.headers.add("set-cookie", clear_trip_cookie(origin))
         return res
     }
     if code.len() == 0 {
-        let res = sign_in_failed(400, "That sign-in link is not complete. Start again from the login page.")?
+        let res = sign_in_failed(400, "That sign-in link is not complete. Start again from the login page.")
         res.headers.add("set-cookie", clear_trip_cookie(origin))
         return res
     }
     let redirect_uri = "${origin}/login/callback"
     let server = try { vsuite.discover(issuer)? } catch {
-        vsuite.Refused { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again.")?,
-        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again.")?,
+        vsuite.Refused { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again."),
+        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again."),
     }
     let token = try { vsuite.redeem_code(server, client, secret, code, redirect_uri, trip.verifier)? } catch {
-        vsuite.Refused { why } => return sign_in_failed(400, why)?,
-        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again.")?,
+        vsuite.Refused { why } => return sign_in_failed(400, why),
+        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again."),
     }
-    let .Some(keys) = fetch_json(server.jwks) else { return sign_in_failed(503, "The sign-in server's keys could not be read. Try again.")? }
+    let .Some(keys) = fetch_json(server.jwks) else { return sign_in_failed(503, "The sign-in server's keys could not be read. Try again.") }
     let id_token = vsuite.text_at(token, "id_token") ?? ""
-    if id_token.len() == 0 { return sign_in_failed(400, "The sign-in server didn't return an ID token.")? }
+    if id_token.len() == 0 { return sign_in_failed(400, "The sign-in server didn't return an ID token.") }
     let sub = try { vsuite.check_id_token(id_token, keys, server.issuer, client, trip.nonce, now)? } catch {
-        vsuite.Refused { why } => return sign_in_failed(400, why)?,
-        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be checked. Try again.")?,
+        vsuite.Refused { why } => return sign_in_failed(400, why),
+        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be checked. Try again."),
     }
     let info = try { vsuite.userinfo_for(server, token, sub)? } catch {
-        vsuite.Refused { why } => return sign_in_failed(400, why)?,
-        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again.")?,
+        vsuite.Refused { why } => return sign_in_failed(400, why),
+        cf.BindingError { .. } => return sign_in_failed(503, "The sign-in server could not be reached. Try again."),
     }
     let claims = vsuite.claims_of(sub, info)
     let picture = vsuite.text_at(info, "picture") ?? ""
     let session_token = vsuite.new_secret()?
-    let exp_wall = epoch_to_wall("UTC", now + 31536000)?
+    let exp_wall = epoch_to_wall("UTC", now + 31536000)
     let expires_at = "${exp_wall}Z"
     let now_iso = request_time(req)
     let args = json_obj([
@@ -146,11 +146,11 @@ fn sign_in_callback(req: cf.Request, origin: str) -> cf.Response needs { Data, c
         ("session_token", json_str(session_token)), ("expires_at", json_str(expires_at)),
     ])
     let out = Data.call("sign_in_session", args)?
-    let .Some(ov) = parse_json(out) else { return sign_in_failed(500, "Could not finish signing in. Try again.")? }
+    let .Some(ov) = parse_json(out) else { return sign_in_failed(500, "Could not finish signing in. Try again.") }
     if !(value_bool(json_at(ov, "ok")) ?? false) {
         let reason = str_arg(ov, "reason", "")
         let msg = sign_in_refusal(reason)
-        let res = sign_in_failed(403, msg)?
+        let res = sign_in_failed(403, msg)
         res.headers.add("set-cookie", clear_trip_cookie(origin))
         return res
     }
@@ -215,7 +215,7 @@ fn android_sign_in(req: cf.Request, _origin: str, method: str) -> cf.Response ne
 }
 
 /// Answers the sign-in and sign-out addresses.
-pub fn sign_in_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+pub fn sign_in_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch } fails { cf.BindingError } {
     if path == "/login/" || path == "/login/start/" {
         if method != "GET" && method != "HEAD" {
             let r = message_page(405, "Method not allowed", "Method not allowed")

@@ -178,56 +178,6 @@ async function runCrypto(b) {
   return new Uint8Array(await CRYPTO[op](...parts));
 }
 
-// Intl time zone rules (crypto.blood). They come from the platform and don't wait.
-const INTL_DTF = new Map();
-function intlDtf(zone) {
-  let dtf = INTL_DTF.get(zone);
-  if (!dtf) {
-    dtf = new Intl.DateTimeFormat("en-US", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-    INTL_DTF.set(zone, dtf);
-  }
-  return dtf;
-}
-function intlParts(zone, ms) {
-  const parts = intlDtf(zone).formatToParts(new Date(ms));
-  const out = {};
-  for (const p of parts) if (p.type !== "literal") out[p.type] = p.value;
-  return out;
-}
-function intlOffsetSec(zone, ms) {
-  const p = intlParts(zone, ms);
-  const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute), Number(p.second));
-  const base = Math.floor(ms / 1000) * 1000;
-  return Math.round((asUtc - base) / 1000);
-}
-function intlWall(zone, sec) {
-  const p = intlParts(zone, Number(sec) * 1000);
-  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}`;
-}
-function intlEpoch(zone, y, mo, d, h, mi, s) {
-  const wall = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
-  const oldOff = intlOffsetSec(zone, wall - 36 * 3600 * 1000);
-  const newOff = intlOffsetSec(zone, wall + 36 * 3600 * 1000);
-  const fmt = (ts) => intlWall(zone, Math.floor(ts / 1000));
-  const target = `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}T${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  const a = wall - oldOff * 1000;
-  const b = wall - newOff * 1000;
-  const aok = fmt(a) === target;
-  const bok = fmt(b) === target;
-  if (oldOff === newOff) return Math.floor(a / 1000);
-  if (aok && bok) return Math.floor(Math.min(a, b) / 1000); // ambiguous: earlier instant (fold=0)
-  if (aok) return Math.floor(a / 1000);
-  if (bok) return Math.floor(b / 1000);
-  // nonexistent wall time: Python zoneinfo fold=0 uses the offset before the transition
-  return Math.floor((wall - oldOff * 1000) / 1000);
-}
-const INTL = {
-  valid: (zone) => { try { intlDtf(zone); return "1"; } catch { return "0"; } },
-  offset: (zone, sec) => String(intlOffsetSec(zone, Number(sec) * 1000)),
-  wall: (zone, sec) => intlWall(zone, sec),
-  epoch: (zone, y, mo, d, h, mi, s) => String(intlEpoch(zone, y, mo, d, h, mi, s)),
-};
-
 /**
  * What a module can call. `slot` is the instance and what it is working on: `env`, and in the object also
  * `storage`, `state`, `atomic` (one transaction, so nothing may wait), `undo` and `reply`.
@@ -272,11 +222,6 @@ function imports(slot) {
       },
       cf_fetch: waits(async (p, n) => hold(await send(view(p, n)))),
       cf_crypto: waits(async (p, n) => hold(await runCrypto(view(p, n)))),
-      cf_intl: now((op, on, args, an) => {
-        const name = text(op, on);
-        if (!Object.hasOwn(INTL, name)) throw new Error("no such Intl operation");
-        return hold(INTL[name](...JSON.parse(text(args, an))));
-      }),
       cf_r2_get: waits(async (bp, bn, kp, kn) => {
         const found = await bound(bp, bn, "head").get(text(kp, kn));
         return found ? hold(new Uint8Array(await found.arrayBuffer())) : -1;
