@@ -1,0 +1,224 @@
+/// The OAuth pages: form handling and who is allowed to authorize or confirm.
+namespace vtodo
+
+fn form_trim(raw: str, name: str) -> str {
+    match param_last(raw, name.clone()) {
+        .Some(v) => vsuite.trim(v),
+        .None => "",
+    }
+}
+
+fn form_present(raw: str, name: str) -> bool {
+    param_values(raw, name).len() > 0
+}
+
+fn query_auth_args(req: cf.Request, uid: i64, auto_approve: bool) -> str {
+    let qs = cf.Request.query_string(req)
+    let pairs: Vec<(str, str)> = []
+    match param_last(qs, "client_id") { .Some(v) => { pairs.push(("client_id", json_str(v))) }, .None => {} }
+    match param_last(qs, "redirect_uri") { .Some(v) => { pairs.push(("redirect_uri", json_str(v))) }, .None => {} }
+    match param_last(qs, "response_type") { .Some(v) => { pairs.push(("response_type", json_str(v))) }, .None => {} }
+    match param_last(qs, "scope") { .Some(v) => { pairs.push(("scope", json_str(v))) }, .None => {} }
+    match param_last(qs, "state") { .Some(v) => { pairs.push(("state", json_str(v))) }, .None => {} }
+    match param_last(qs, "code_challenge") { .Some(v) => { pairs.push(("code_challenge", json_str(v))) }, .None => {} }
+    match param_last(qs, "code_challenge_method") { .Some(v) => { pairs.push(("code_challenge_method", json_str(v))) }, .None => {} }
+    match param_last(qs, "nonce") { .Some(v) => { pairs.push(("nonce", json_str(v))) }, .None => {} }
+    let resources = param_values(qs, "resource")
+    pairs.push(("resource", json_string_array(resources)))
+    pairs.push(("auto", json_bool(auto_approve)))
+    pairs.push(("user_id", json_num(uid)))
+    pairs.push(("now", json_str(request_time(req.clone()))))
+    pairs.push(("now_epoch", json_num(now_i64(req))))
+    json_obj(pairs)
+}
+
+fn authorize_page(req: cf.Request, origin: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if method == "POST" && !from_this_site(req, origin) { return .Some(refused_page(origin)?) }
+    let person = oauth_session_person(req, origin)?
+    let uid = i64_arg(person, "id", 0)
+    if method == "GET" || method == "HEAD" {
+        let prompt_create = prompt_has(req.clone(), "create")
+        let auto_approve = (req.query("approval_prompt") ?? "") == "auto"
+        if uid <= 0 && prompt_create {
+            return .Some(oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false))
+        }
+        let args = query_auth_args(req.clone(), uid, auto_approve)
+        if uid <= 0 {
+            if prompt_has(req.clone(), "none") {
+                let out = Data.call("authorize_check", args)?
+                let v = json_or_null(out)
+                if value_bool(json_at(v, "ok")) ?? false {
+                    let red = str_arg(v, "redirect_uri", "")
+                    let st = str_arg(v, "state", "")
+                    return .Some(auth_error_response(red, "login_required", "", st, ""))
+                }
+                let fatal = value_bool(json_at(v, "fatal")) ?? false
+                let desc = str_arg(v, "error_description", "Invalid authorization request.")
+                let red = str_arg(v, "redirect_uri", "")
+                if !fatal && red.len() > 0 {
+                    let err = str_arg(v, "error", "invalid_request")
+                    let st = str_arg(v, "state", "")
+                    return .Some(auth_error_response(red, err, desc, st, ""))
+                }
+                return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
+            }
+            if prompt_has(req.clone(), "login") {
+                let qs = cf.Request.query_string(req)
+                let stripped = remove_param(qs, "prompt")
+                return .Some(oauth_login_redirect_with(req, .Some(stripped)))
+            }
+            return .Some(oauth_login_redirect(req))
+        }
+        let out = Data.call("authorize_check", args.clone())?
+        let v = json_or_null(out)
+        if !(value_bool(json_at(v, "ok")) ?? false) {
+            let fatal = value_bool(json_at(v, "fatal")) ?? false
+            let desc = str_arg(v, "error_description", "Invalid authorization request.")
+            let red = str_arg(v, "redirect_uri", "")
+            if !fatal && red.len() > 0 {
+                let err = str_arg(v, "error", "invalid_request")
+                let st = str_arg(v, "state", "")
+                return .Some(auth_error_response(red, err, desc, st, ""))
+            }
+            return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
+        }
+        if prompt_create {
+            return .Some(oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false))
+        }
+        let auto_grant = value_bool(json_at(v, "auto_grant")) ?? false
+        if auto_grant {
+            let gout = Data.call("create_grant", args.clone())?
+            let gv = json_or_null(gout)
+            if value_bool(json_at(gv, "ok")) ?? false {
+                let code = str_arg(gv, "code", "")
+                let red = str_arg(gv, "redirect_uri", "")
+                let st = str_arg(gv, "state", "")
+                return .Some(auth_success_response(red, code, st, "${origin}/o"))
+            }
+        }
+        let asked: Vec<(str, str)> = [("response_type", "code")]
+        for name in ["client_id", "redirect_uri", "scope", "state", "code_challenge", "code_challenge_method", "nonce", "resource"] { asked.push((name.clone(), str_of(v, name))) }
+        let app = str_of(v, "app_name")
+        return .Some(cf.Response.html(200, authorize_view(if app.len() > 0 { app } else { str_of(v, "client_id") }, shown_name(person), asked)))
+    }
+    if method == "POST" {
+        if uid <= 0 { return .Some(oauth_login_redirect(req)) }
+        let form_raw = req.text()
+        let fc = form_trim(form_raw, "client_id")
+        let fr = form_trim(form_raw, "redirect_uri")
+        let frt = form_trim(form_raw, "response_type")
+        let fs = form_trim(form_raw, "scope")
+        if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 {
+            return .Some(message_page(200, "Authorize", "Authorization error", "That request isn't complete. Start again from the app.")?)
+        }
+        let allow_present = form_present(form_raw, "allow")
+        let allow_val = match param_last(form_raw, "allow") { .Some(v) => v, .None => "" }
+        let allow_raw = if allow_present { allow_val } else { "" }
+        let allow = allow_present
+        if allow_present {
+            let low = vsuite.lower(allow_raw)
+            if low == "false" || allow_raw.len() == 0 { allow = false }
+        }
+        let fstate = form_trim(form_raw, "state")
+        if !allow {
+            return .Some(auth_error_response(fr, "access_denied", "", fstate, ""))
+        }
+        let pairs: Vec<(str, str)> = [
+            ("client_id", json_str(fc)),
+            ("redirect_uri", json_str(fr)),
+            ("response_type", json_str(frt)),
+            ("scope", json_str(fs)),
+            ("state", json_str(fstate)),
+        ]
+        let fchal = form_trim(form_raw, "code_challenge")
+        if fchal.len() > 0 { pairs.push(("code_challenge", json_str(fchal))) }
+        let fmethod = form_trim(form_raw, "code_challenge_method")
+        if fmethod.len() > 0 { pairs.push(("code_challenge_method", json_str(fmethod))) }
+        let fnonce = form_trim(form_raw, "nonce")
+        if fnonce.len() > 0 { pairs.push(("nonce", json_str(fnonce))) }
+        let fres = form_trim(form_raw, "resource")
+        if fres.len() > 0 {
+            pairs.push(("resource", json_str(fres)))
+            pairs.push(("pre_resource", json_bool(true)))
+        }
+        pairs.push(("user_id", json_num(uid)))
+        pairs.push(("now", json_str(request_time(req.clone()))))
+        pairs.push(("now_epoch", json_num(now_i64(req.clone()))))
+        let out = Data.call("create_grant", json_obj(pairs))?
+        let v = json_or_null(out)
+        if !(value_bool(json_at(v, "ok")) ?? false) {
+            let fatal = value_bool(json_at(v, "fatal")) ?? false
+            let desc = str_arg(v, "error_description", "")
+            if fatal {
+                return .Some(message_page(400, "Authorize", "Authorization error", desc)?)
+            }
+            let err = str_arg(v, "error", "invalid_request")
+            let st = str_arg(v, "state", "")
+            let red = str_arg(v, "redirect_uri", "")
+            let stage = str_arg(v, "stage", "validate")
+            let iss = if stage == "validate" { "${origin}/o" } else { "" }
+            if red.len() == 0 { return .Some(message_page(400, "Authorize", "Authorization error", desc)?) }
+            return .Some(auth_error_response(red, err, desc, st, iss))
+        }
+        let code = str_arg(v, "code", "")
+        let red = str_arg(v, "redirect_uri", "")
+        let st = str_arg(v, "state", "")
+        return .Some(auth_success_response(red, code, st, "${origin}/o"))
+    }
+    .Some(oauth_result_error(405, "invalid_request", "Method not allowed.", false))
+}
+
+fn device_answer(req: cf.Request, origin: str, status: u16, person: std.json.Value, out: str) -> cf.Response needs { cf.Crypto } fails { cf.BindingError } {
+    let at: DeviceStep = answer_as(out)?
+    cf.Response.html(status, device_view(at, shown_name(person)))
+}
+
+fn device_page(req: cf.Request, origin: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    if method == "POST" && !from_this_site(req, origin) { return refused_page(origin)? }
+    let person = oauth_session_person(req, origin)?
+    let uid = i64_arg(person, "id", 0)
+    if uid <= 0 { return oauth_login_redirect(req) }
+    let allowed = { let a = cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"; a }
+    if method == "GET" || method == "HEAD" {
+        let code = query_field(req.clone(), "user_code")
+        let args = json_obj([
+            ("user_code", json_str(code)), ("allowed_clients", json_str(allowed)),
+            ("now_epoch", json_num(now_i64(req.clone()))),
+        ])
+        let out = Data.call("device_check", args)?
+        let v = json_or_null(out)
+        return device_answer(req, origin, 200, person, out)?
+    }
+    if method == "POST" {
+        if !from_this_site(req, origin) { return refused_page(origin)? }
+        let form = req.text()
+        let user_code = form_field(form, "user_code")
+        let action = form_field(form, "action")
+        let ulim: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_USER_RATE_LIMIT") ?? "20")? } catch { _ => 20 }
+        let ilim: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_IP_RATE_LIMIT") ?? "30")? } catch { _ => 30 }
+        let vwin: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_RATE_WINDOW") ?? "900")? } catch { _ => 900 }
+        let args = json_obj([
+            ("user_code", json_str(user_code)), ("action", json_str(action)),
+            ("user_id", json_num(uid)), ("allowed_clients", json_str(allowed)),
+            ("now", json_str(request_time(req.clone()))), ("now_epoch", json_num(now_i64(req.clone()))),
+            ("ip", json_str(req.header("cf-connecting-ip") ?? "local")),
+            ("user_limit", json_num(ulim)), ("ip_limit", json_num(ilim)), ("verify_window", json_num(vwin)),
+        ])
+        let out = Data.call("device_decide", args)?
+        let v = json_or_null(out)
+        let status_i = i64_arg(v, "status", 200)
+        let step = str_arg(v, "step", "enter_code")
+        if step == "redirect" {
+            let loc = str_arg(v, "redirect", "/o/device/")
+            return vsuite.go(loc)
+        }
+        if status_i == 400 {
+            let r = cf.Response.text(400, "Invalid action.")
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return r
+        }
+        let st: u16 = if status_i <= 0 { 200 } else { status_i.to_u16() }
+        return device_answer(req, origin, st, person, out)?
+    }
+    message_page(405, "Method not allowed", "Method not allowed")?
+}
