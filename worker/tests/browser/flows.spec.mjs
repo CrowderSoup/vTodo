@@ -1,5 +1,6 @@
 // What people do in the app, in a real browser. Every change is looked at again after the page is loaded anew.
 import { CORNER, NOW, PANEL, confirm, editTask, expect, go, newTask, openTask, save, saveWithoutReason, settle, task, test, write } from "./app.mjs";
+import { askReschedule } from "../ask.mjs";
 
 const lane = (page, n) => page.locator(".task-list").nth(n);
 const laneOf = (page, id) => task(page, id).evaluate((card) => card.closest(".task-list").id);
@@ -372,15 +373,16 @@ test("the Calendar: dragging gives a task another day, or none", async ({ as }) 
 	const page = await as("owner");
 	await page.setViewportSize({ width: 1366, height: 3000 });
 	await go(page, "/calendar/?year=2026&month=11&everyone=1");
-	const asked = [];
+	const posted = [];
 	page.on("request", (r) => {
-		const body = r.postDataBuffer();
-		// Ask.Reschedule (variant 2) is what a drag posts to /calendar/.
-		if (r.method() === "POST" && new URL(r.url()).pathname === "/calendar/" && body && body.length >= 16 && body.readBigUInt64LE(8) === 2n) asked.push(r.url());
+		if (r.method() === "POST" && new URL(r.url()).pathname === "/calendar/") posted.push(r.postDataBuffer());
 	});
+	const matches = (want) => posted.filter((body) => body && body.equals(want)).length;
+	const view = { year: 2026, month: 11, scope: "", everyone: true };
 	const drag = async (what, where) => { await what.dragTo(where); await settle(page); };
 	await drag(task(page, 106), day(page, "2026-11-17"));
 	await expect(day(page, "2026-11-17").locator('[data-task-id="106"]')).toHaveCount(1);
+	expect(matches(askReschedule({ taskId: 106, dueDate: "2026-11-17", view }))).toBe(1);
 	const undated = page.locator("[data-lazy-group='undated']");
 	await undated.locator("summary").click();
 	await undated.locator(".task-row").first().waitFor();
@@ -392,11 +394,13 @@ test("the Calendar: dragging gives a task another day, or none", async ({ as }) 
 	const id = await row.getAttribute("data-task-id");
 	await drag(row, day(page, "2026-11-18"));
 	await expect(day(page, "2026-11-18").locator(`[data-task-id="${id}"]`)).toHaveCount(1);
+	expect(matches(askReschedule({ taskId: Number(id), dueDate: "2026-11-18", view }))).toBe(1);
 	await drag(task(page, 106), undated.locator("summary"));
 	await expect(page.locator('.calendar-grid-wrap [data-task-id="106"]')).toHaveCount(0);
-	expect(asked.length).toBe(3);
+	expect(matches(askReschedule({ taskId: 106, dueDate: "", view }))).toBe(1);
+	const before = posted.length;
 	await drag(day(page, "2026-11-18").locator(`.task-card[data-task-id="${id}"]`), day(page, "2026-11-18"));
-	expect(asked.length, "the day it is already on").toBe(3);
+	expect(posted.length, "the day it is already on").toBe(before);
 });
 
 test("the Calendar: change, add and delete a task, and look at another month", async ({ as }) => {
@@ -476,13 +480,13 @@ test("the Calendar: a drag that is refused goes back with a message", async ({ a
 	const page = await as("owner");
 	await page.setViewportSize({ width: 1366, height: 3000 });
 	await go(page, "/calendar/?year=2026&month=11");
-	const refusal = await page.evaluate(async () => {
-		const res = await fetch("/calendar/tasks/106/reschedule/", {
-			method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "due_date=not+a+date",
+	const refusal = await page.evaluate(async (bytes) => {
+		const res = await fetch("/calendar/", {
+			method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Uint8Array(bytes),
 		});
 		if (!res.ok) throw new Error(`refusal answer: ${res.status}`);
 		return Array.from(new Uint8Array(await res.arrayBuffer()));
-	});
+	}, Array.from(askReschedule({ taskId: 106, dueDate: "not a date", view: { year: 2026, month: 11, scope: "", everyone: false } })));
 	let release;
 	const held = new Promise((resolve) => { release = resolve; });
 	await page.route("**/calendar/", async (route) => {

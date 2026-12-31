@@ -151,48 +151,90 @@
     constructor() {
       super();
       this.card = null;
-      const on = (name, fn) => { (this.handlers = this.handlers || {})[name] = fn; };
-      on("dragstart", (event) => {
-        const card = event.target.closest?.("[draggable][data-task-id]");
-        if (!card) { return; }
-        this.card = card;
-        event.dataTransfer.setData("text/plain", card.dataset.taskId);
-        event.dataTransfer.effectAllowed = "move";
-        setTimeout(() => card.classList.add("dragging"), 0);
-      });
-      on("dragover", (event) => {
-        const zone = this.card && event.target.closest?.("[data-drop]");
-        if (!zone) { return; }
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        document.querySelectorAll("[data-drop].drag-over").forEach((other) => other.classList.toggle("drag-over", other === zone));
-        zone.classList.add("drag-over");
-      });
-      on("dragleave", (event) => {
-        const zone = event.target.closest?.("[data-drop]");
-        if (zone && !zone.contains(event.relatedTarget)) { zone.classList.remove("drag-over"); }
-      });
-      on("drop", (event) => {
-        const zone = this.card && event.target.closest?.("[data-drop]");
-        if (!zone) { return; }
-        event.preventDefault();
-        const task = this.card.dataset.taskId;
-        this.clear();
-        this.card = null;
-        if (task) {
-          this.value = JSON.stringify({ task, target: zone.getAttribute("data-drop") || "" });
-          this.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      });
-      on("dragend", () => { this.clear(); this.card = null; });
     }
-    connectedCallback() { for (const name in this.handlers) { document.addEventListener(name, this.handlers[name]); } }
-    disconnectedCallback() { for (const name in this.handlers) { document.removeEventListener(name, this.handlers[name]); } this.clear(); this.card = null; }
-    clear() { if (this.card) { this.card.classList.remove("dragging"); } document.querySelectorAll("[data-drop].drag-over").forEach((zone) => zone.classList.remove("drag-over")); }
+    connectedCallback() {
+      document.addEventListener("dragstart", this);
+      document.addEventListener("dragover", this);
+      document.addEventListener("dragleave", this);
+      document.addEventListener("drop", this);
+      document.addEventListener("dragend", this);
+    }
+    disconnectedCallback() {
+      document.removeEventListener("dragstart", this);
+      document.removeEventListener("dragover", this);
+      document.removeEventListener("dragleave", this);
+      document.removeEventListener("drop", this);
+      document.removeEventListener("dragend", this);
+      this.clear();
+      this.card = null;
+    }
+    handleEvent(event) {
+      switch (event.type) {
+        case "dragstart":
+          this.dragstart(event);
+          break;
+        case "dragover":
+          this.dragover(event);
+          break;
+        case "dragleave":
+          this.dragleave(event);
+          break;
+        case "drop":
+          this.drop(event);
+          break;
+        case "dragend":
+          this.dragend(event);
+          break;
+      }
+    }
+    dragstart(event) {
+      const card = event.target.closest?.("[draggable][data-task-id]");
+      if (!card) { return; }
+      this.card = card;
+      event.dataTransfer.setData("text/plain", card.dataset.taskId);
+      event.dataTransfer.effectAllowed = "move";
+      setTimeout(() => card.classList.add("dragging"), 0);
+    }
+    dragover(event) {
+      const zone = this.card && event.target.closest?.("[data-drop]");
+      if (!zone) { return; }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      document.querySelectorAll("[data-drop].drag-over").forEach((other) => {
+        if (other !== zone) { other.classList.remove("drag-over"); }
+      });
+      zone.classList.add("drag-over");
+    }
+    dragleave(event) {
+      const zone = event.target.closest?.("[data-drop]");
+      if (zone && !zone.contains(event.relatedTarget)) { zone.classList.remove("drag-over"); }
+    }
+    drop(event) {
+      const zone = this.card && event.target.closest?.("[data-drop]");
+      if (!zone) { return; }
+      event.preventDefault();
+      const task = this.card.dataset.taskId;
+      const target = zone.getAttribute("data-drop") || "";
+      this.clear();
+      this.card = null;
+      if (!task) { return; }
+      this.value = JSON.stringify({ task, target });
+      this.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    dragend() {
+      this.clear();
+      this.card = null;
+    }
+    clear() {
+      if (this.card) { this.card.classList.remove("dragging"); }
+      document.querySelectorAll("[data-drop].drag-over").forEach((zone) => {
+        zone.classList.remove("drag-over");
+      });
+    }
   });
 
-  // <page-changes count="1"> has the HTML of what else changed on the page as its value, and gives it to htmx each time
-  // that the count changes. A value that starts with "calendar:" is the Calendar island's month, in hex.
+  // <page-changes count="1"> has the HTML or value of what else changed on the page as its value, and gives it to htmx
+  // each time that the count changes. A page with [data-page-changes] takes the value there instead.
   customElements.define("page-changes", class extends HTMLElement {
     static observedAttributes = ["count"];
 
@@ -200,12 +242,10 @@
       if (before !== null) {
         // Once the island is done drawing, and so the value is there too.
         queueMicrotask(() => {
-          if (this.value.startsWith("calendar:")) {
-            var input = document.getElementById("calendar-update");
-            if (input) {
-              input.value = this.value.slice(9);
-              input.dispatchEvent(new Event("change", { bubbles: true }));
-            }
+          var target = document.querySelector("[data-page-changes]");
+          if (target) {
+            target.value = this.value;
+            target.dispatchEvent(new Event("change", { bubbles: true }));
           } else {
             window.htmx.swap(document.body, this.value, { swapStyle: "none" });
           }

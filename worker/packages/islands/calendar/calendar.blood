@@ -2,17 +2,23 @@
 namespace islands.calendar
 
 @derive(Eq, Show, Default, web.Wire)
-pub struct UndatedState {
-    pub loaded: bool = false,
-    pub loading: bool = false,
+pub struct UndatedList {
     pub tasks: Vec<Card> = [],
     pub more: bool = false,
+    /// How many pages are in `tasks`; 0 means the next first page replaces them.
+    pub pages: i64 = 0,
 }
 
 @derive(Eq, Show, Default, web.Wire)
 pub struct Undo {
     pub month: Month = Month {},
-    pub undated: UndatedState = UndatedState {},
+    pub undated: Option<UndatedList> = .None,
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+pub struct Load {
+    pub id: web.RequestId,
+    pub seq: u64 = 0,
 }
 
 @derive(Eq, Show, Default, web.Wire)
@@ -28,22 +34,19 @@ pub struct State {
     /// The view the address bar asks for.
     pub view: View = View {},
     pub month: Month = Month {},
-    pub undated: UndatedState = UndatedState {},
+    /// None until the first page; Some keeps the old rows while a new first page loads.
+    pub undated: Option<UndatedList> = .None,
     pub undated_open: bool = false,
-    /// How many pages of No due date are in `undated.tasks`.
-    pub undated_pages: i64 = 0,
     /// The one page load in flight, and the one for No due date.
-    pub load: Option<web.RequestId> = .None,
-    pub load_seq: u64 = 0,
+    pub load: Option<Load> = .None,
     pub undated_asking: Option<web.RequestId> = .None,
     /// Saves are never aborted; each answer is checked against the shown view and later saves.
     pub saves: Vec<Save> = [],
     pub seq: u64 = 0,
     pub applied: u64 = 0,
     pub stale: bool = false,
-    /// A drag is being saved; its previous state is in `undo`.
-    pub moving: bool = false,
-    pub undo: Option<Undo> = .None,
+    /// A drag is being saved; its previous state is in the Undo.
+    pub drag: Option<Undo> = .None,
     pub problem: str = "",
 }
 
@@ -82,16 +85,6 @@ fn ask_request(ask: Ask) -> web.Request {
     web.Request.post("/calendar/", .Bytes(web.encode(ask)))
 }
 
-fn State.scope_href(s: State, value: str) -> Option<str> {
-    if value.len() == 0 { return .Some(s.month.all_scope_href.clone()) }
-    for group in s.month.scope_groups {
-        for choice in group.options {
-            if choice.value == value { return .Some(choice.href.clone()) }
-        }
-    }
-    .None
-}
-
 fn State.has_newer_save(s: State, seq: u64) -> bool {
     for save in s.saves { if save.seq > seq { return true } }
     false
@@ -105,11 +98,12 @@ fn State.start_save(mut s: State, move ask: Ask, view: View, drag: bool, mut cmd
 }
 
 fn State.load_month(mut s: State, move view: View, mut cmds: web.Cmds<Msg>) {
-    if s.load is .Some(id) { cmds.abort(id) }
+    if s.load is .Some(old) { cmds.abort(old.id) }
     s.view = view.clone()
     s.seq += 1
-    s.load_seq = s.seq
-    s.load = .Some(cmds.fetch(ask_request(.Month(view))))
+    let seq = s.seq
+    let id = cmds.fetch(ask_request(.Month(view)))
+    s.load = .Some(Load { id, seq })
 }
 
 fn State.reload_shown(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -119,33 +113,33 @@ fn State.reload_shown(mut s: State, mut cmds: web.Cmds<Msg>) {
 
 fn State.request_undated(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.undated_asking is .Some(id) { cmds.abort(id) }
-    s.undated.loading = true
-    let ask = UndatedAsk { scope: s.month.scope.clone(), everyone: s.month.everyone, page: s.undated_pages + 1 }
+    let page = match s.undated { .Some(list) => list.pages + 1, .None => 1 }
+    let ask = UndatedAsk { scope: s.month.scope.clone(), everyone: s.month.everyone, page }
     s.undated_asking = .Some(cmds.fetch(ask_request(.Undated(ask))))
 }
 
 fn State.reset_undated(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.undated_asking is .Some(id) { cmds.abort(id) }
     s.undated_asking = .None
-    s.undated.loading = false
-    s.undated_pages = 0
+    if s.undated is .Some(list) {
+        s.undated = .Some(UndatedList { tasks: list.tasks.clone(), more: list.more, pages: 0 })
+    }
     if s.undated_open { s.request_undated(mut cmds) }
 }
+
+fn State.list_view(s: State) -> View { view_of(s.month.clone()) }
 
 fn State.apply_month(mut s: State, move month: Month, seq: u64, mut cmds: web.Cmds<Msg>) {
     s.month = month
     s.applied = seq
     s.stale = false
-    s.undo = .None
-    s.moving = false
+    s.drag = .None
     s.reset_undated(mut cmds)
 }
 
-fn State.restore(mut s: State) {
-    if std.mem.replace(mut s.undo, .None) is .Some(undo) {
-        s.month = undo.month
-        s.undated = undo.undated
-    }
+fn State.restore(mut s: State, move undo: Undo) {
+    s.month = undo.month
+    s.undated = undo.undated
 }
 
 fn State.take_month(mut s: State, seq: u64, view: View, move month: Month, mut cmds: web.Cmds<Msg>) {
@@ -185,12 +179,9 @@ fn State.take_load(mut s: State, seq: u64, move result: Result<web.Response, web
 
 fn State.save_failed(mut s: State, save: Save, message: str, mut cmds: web.Cmds<Msg>) {
     if save.drag {
-        if save.view == s.view {
-            s.restore()
-        } else {
-            s.undo = .None
+        if std.mem.replace(mut s.drag, .None) is .Some(undo) {
+            if save.view == s.view { s.restore(move undo) }
         }
-        s.moving = false
     }
     s.problem = message.clone()
     if s.stale { s.reload_shown(mut cmds) }
@@ -200,10 +191,7 @@ fn State.take_save(mut s: State, save: Save, move result: Result<web.Response, w
     match move result {
         .Ok(res) => match try { web.decode<Answer>(res.body)? } {
             .Ok(.Month(month)) => {
-                if save.drag {
-                    s.moving = false
-                    s.undo = .None
-                }
+                if save.drag { s.drag = .None }
                 s.take_month(save.seq, save.view.clone(), move month, mut cmds)
             },
             .Ok(.Refused(message)) => { s.save_failed(save, message.clone(), mut cmds) },
@@ -222,8 +210,10 @@ fn State.find_card(s: State, id: i64) -> Option<(Card, str)> {
             if card.id == id { return .Some((card.clone(), day.date.clone())) }
         }
     }
-    for card in s.undated.tasks {
-        if card.id == id { return .Some((card.clone(), "")) }
+    if s.undated is .Some(list) {
+        for card in list.tasks {
+            if card.id == id { return .Some((card.clone(), "")) }
+        }
     }
     .None
 }
@@ -244,15 +234,17 @@ fn State.move_card(mut s: State, card: Card, source: str, target: str) {
     for i in 0..s.month.days.len() {
         s.month.days[i].tasks.retain({ one => one.id != card.id })
     }
-    s.undated.tasks.retain({ one => one.id != card.id })
-    if target.len() == 0 {
-        if s.undated.loaded { s.undated.tasks.push(card.clone()) }
-    } else {
-        for i in 0..s.month.days.len() {
-            if s.month.days[i].date == target {
-                s.month.days[i].tasks.push(card.clone())
-                return
-            }
+    if s.undated is .Some(list) {
+        let rest = UndatedList { tasks: list.tasks.clone(), more: list.more, pages: list.pages }
+        rest.tasks.retain({ one => one.id != card.id })
+        if target.len() == 0 { rest.tasks.push(card.clone()) }
+        s.undated = .Some(rest)
+    }
+    if target.len() == 0 { return }
+    for i in 0..s.month.days.len() {
+        if s.month.days[i].date == target {
+            s.month.days[i].tasks.push(card.clone())
+            return
         }
     }
 }
@@ -267,16 +259,16 @@ fn refused_text(text: str) -> str {
 
 fn State.take_undated(mut s: State, move result: Result<web.Response, web.NetError>) {
     s.undated_asking = .None
-    s.undated.loading = false
     match move result {
         .Ok(res) => match try { web.decode<Answer>(res.body)? } {
             .Ok(.Undated(page)) => {
-                if s.undated_pages == 0 { s.undated.tasks = page.tasks.clone() } else {
-                    for i in 0..page.tasks.len() { s.undated.tasks.push(page.tasks[i].clone()) }
+                let old = match s.undated.clone() { .Some(list) => list, .None => UndatedList {} }
+                let tasks = if old.pages == 0 { page.tasks.clone() } else {
+                    let merged = old.tasks.clone()
+                    for i in 0..page.tasks.len() { merged.push(page.tasks[i].clone()) }
+                    merged
                 }
-                s.undated_pages += 1
-                s.undated.more = page.more
-                s.undated.loaded = true
+                s.undated = .Some(UndatedList { tasks, more: page.more, pages: old.pages + 1 })
             },
             .Ok(.Refused(message)) => { s.problem = message.clone() },
             .Ok(_) => {},
@@ -303,7 +295,7 @@ fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
 }
 
 fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
-    if s.moving { return }
+    if s.drag is .Some(_) { return }
     let drop = match try { std.json.decode<Dropped>(text)? } {
         .Ok(drop) => drop,
         .Err(_) => return,
@@ -313,19 +305,17 @@ fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
     let target = drop.target.clone()
     let .Some((card, source)) = s.find_card(id) else { return }
     if source == target || !card.can_write || !s.can_drop_to(target.clone()) { return }
-    s.undo = .Some(Undo { month: s.month.clone(), undated: s.undated.clone() })
+    s.drag = .Some(Undo { month: s.month.clone(), undated: s.undated.clone() })
     s.move_card(card, source, target.clone())
     s.problem = ""
-    s.moving = true
-    let view = view_of(s.month.clone())
+    let view = s.list_view()
     s.start_save(.Reschedule { task_id: id, due_date: target, view: view.clone() }, view, true, mut cmds)
 }
 
 fn State.complete(mut s: State, task_id: i64, mut cmds: web.Cmds<Msg>) {
-    if s.moving { return }
-    s.undo = .None
+    if s.drag is .Some(_) { return }
     s.problem = ""
-    let view = view_of(s.month.clone())
+    let view = s.list_view()
     s.start_save(.Complete { task_id, view: view.clone() }, view, false, mut cmds)
 }
 
@@ -333,19 +323,26 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
     match move msg {
         .Scope(value) => {
             if value != s.month.scope {
-                if s.scope_href(value.clone()) is .Some(href) { cmds.navigate(href) }
+                let view = View { year: s.month.year, month: s.month.month, scope: value.clone(), everyone: s.month.everyone }
+                cmds.navigate(web.Route.href(view))
             }
         },
         .Everyone(on) => {
-            if on != s.month.everyone { cmds.navigate(s.month.everyone_href.clone()) }
+            if on != s.month.everyone {
+                let view = View { year: s.month.year, month: s.month.month, scope: s.month.scope.clone(), everyone: on }
+                cmds.navigate(web.Route.href(view))
+            }
         },
         .Url(view) => { s.load_month(view, mut cmds) },
         .UndatedOpen => {
             s.undated_open = !s.undated_open
-            if s.undated_open && (!s.undated.loaded || s.undated_pages == 0) && !s.undated.loading { s.request_undated(mut cmds) }
+            let needs = match s.undated { .Some(list) => list.pages == 0, .None => true }
+            if s.undated_open && needs && s.undated_asking is .None { s.request_undated(mut cmds) }
         },
         .MoreUndated => {
-            if s.undated.more && !s.undated.loading { s.request_undated(mut cmds) }
+            if s.undated_asking is .None {
+                if s.undated is .Some(list) && list.more { s.request_undated(mut cmds) }
+            }
         },
         .Dropped(text) => { s.drop(text, mut cmds) },
         .Update(text) => { s.take_update(text, mut cmds) },
@@ -353,9 +350,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         .Answer(id, result) => {
             let raw = web.RequestId.raw(id)
             if s.undated_asking == .Some(id) { s.take_undated(move result); return }
-            if s.load == .Some(id) {
+            if s.load is .Some(load) && load.id == id {
+                let seq = load.seq
                 s.load = .None
-                s.take_load(s.load_seq, move result, mut cmds)
+                s.take_load(seq, move result, mut cmds)
                 return
             }
             let found: Option<Save> = .None

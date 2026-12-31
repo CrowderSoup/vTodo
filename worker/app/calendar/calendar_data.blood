@@ -9,6 +9,75 @@ pub struct CalendarState {
     pub everyone: bool = false
 }
 
+/// The month as the object sends it; @derive(std.Json) encodes it once.
+@derive(std.Json)
+pub struct Calendar {
+    pub year: i64 = 0,
+    pub month: i64 = 0,
+    pub scope: str = "",
+    /// Everyone's tasks, not only the person's own.
+    pub everyone: bool = false,
+    pub today: str = "",
+    /// By day.
+    pub tasks: Vec<CalendarTask> = [],
+    pub undated_count: i64 = 0,
+    /// The active workspace's.
+    pub statuses: Vec<CalendarStatus> = [],
+    pub scope_groups: Vec<ScopeGroup> = [],
+    pub can_drop: bool = false,
+    pub can_write_workspace: bool = false,
+}
+
+/// A workspace in the picker, with its Inbox and projects.
+@derive(std.Json)
+pub struct ScopeGroup {
+    pub label: str = "",
+    pub options: Vec<islands.calendar.Choice> = [],
+}
+
+/// A status color for the cards.
+@derive(std.Json, sql.Row)
+pub struct CalendarStatus {
+    pub slug: str,
+    pub color: str,
+}
+
+/// A task as the Calendar needs it.
+@derive(std.Json)
+pub struct CalendarTask {
+    pub id: i64 = 0,
+    pub title: str = "",
+    pub status: str = "",
+    pub due_date: str = "",
+    pub due_time: str = "",
+    pub tags: Vec<str> = [],
+    pub completed: bool = false,
+    pub project_id: i64 = 0,
+    pub project_name: str = "",
+    pub project_color: str = "",
+    pub workspace_id: i64 = 0,
+    pub workspace_name: str = "",
+    pub workspace_kind: str = "",
+    pub blocker_count: i64 = 0,
+    pub can_write: bool = false,
+}
+
+/// The page that has the task, with its panel open.
+pub fn CalendarTask.address(t: CalendarTask) -> str {
+    let place = if t.project_id > 0 { "/projects/${t.project_id}/" } else { "/workspaces/${t.workspace_id}/inbox/" }
+    "$place?task=${t.id}"
+}
+
+/// One page of No due date.
+@derive(std.Json)
+pub struct CalendarUndated {
+    pub tasks: Vec<CalendarTask> = [],
+    pub more: bool = false,
+    pub today: str = "",
+    pub scope: str = "",
+    pub everyone: bool = false,
+}
+
 /// The Calendar's month and filters. A change made on it names its page in `page_url` (first value,
 /// blanks dropped); the page itself has only its own query (last value).
 pub fn calendar_state(page_url: str, query: str, today: str) -> CalendarState {
@@ -53,6 +122,25 @@ pub fn calendar_state(page_url: str, query: str, today: str) -> CalendarState {
     // A scope whose workspace id is digits but not a number is ignored.
     if is_bad_scope(scope.clone()) { scope = "" }
     CalendarState { year: y, month: m, scope, everyone: everyone == "1" }
+}
+
+fn calendar_state_of_view(view: islands.calendar.View, today: str) -> CalendarState {
+    let (_, ty, tm, _) = parse_date(today)
+    let y = ty
+    let m = tm
+    if view.month >= 1 && view.month <= 12 {
+        if view.year >= 1 && view.year <= 9999 && !(view.year == 9999 && view.month == 12) && !(view.year == 1 && view.month == 1) {
+            y = view.year
+            m = view.month
+        }
+    }
+    let scope = view.scope.clone()
+    if is_bad_scope(scope.clone()) { scope = "" }
+    CalendarState { year: y, month: m, scope, everyone: view.everyone }
+}
+
+fn view_arg(args: std.json.Value) -> islands.calendar.View {
+    try { read_as<islands.calendar.View>(json_at(args, "view"))? } catch { _ => islands.calendar.View {} }
 }
 
 fn is_bad_scope(scope: str) -> bool {
@@ -101,18 +189,23 @@ fn calendar_query(uid: i64, mine: MyWorkScope, scope: str, everyone: bool) -> sq
     let s = TaskStatusRow.c()
     let ids = if ws > 0 { "[${json_num(ws)}]" } else { mine.ids.clone() }
     let parts: Vec<sql.Query> = []
-    parts.push(sql"${sql.Col.of(t.workspace_id, "t")} IN (SELECT value FROM json_each($ids))")
-    parts.push(sql"${sql.Col.of(t.is_archived, "t")} = 0")
-    parts.push(sql"${sql.Col.of(t.completed_at, "t")} IS NULL")
-    parts.push(sql"${sql.Col.of(s.id, "s")} IS NULL")
+    parts.push(sql"${t.workspace_id.of("t")} IN (SELECT value FROM json_each($ids))")
+    parts.push(sql"${t.is_archived.of("t")} = 0")
+    parts.push(sql"${t.completed_at.of("t")} IS NULL")
+    parts.push(sql"${s.id.of("s")} IS NULL")
     if project == 0 {
-        parts.push(sql"${sql.Col.of(t.project_id, "t")} IS NULL")
+        parts.push(sql"${t.project_id.of("t")} IS NULL")
     } else if project != -1 {
-        parts.push(sql"${sql.Col.of(t.project_id, "t")} = $project")
+        parts.push(sql"${t.project_id.of("t")} = $project")
     }
     if !everyone {
         let solo = mine.solo.clone()
-        let mine_cond = sql"(${sql.Col.of(t.assignee_id, "t")} = $uid OR (${sql.Col.of(t.assignee_id, "t")} IS NULL AND (${sql.Col.of(t.user_id, "t")} = $uid OR ${sql.Col.of(t.workspace_id, "t")} IN (SELECT value FROM json_each($solo)))))"
+        let mine_cond = sql"""
+            (${t.assignee_id.of("t")} = $uid
+             OR (${t.assignee_id.of("t")} IS NULL
+                 AND (${t.user_id.of("t")} = $uid
+                      OR ${t.workspace_id.of("t")} IN (SELECT value FROM json_each($solo)))))
+        """
         parts.push(mine_cond)
     }
     sql.and_all(parts)
@@ -137,12 +230,6 @@ struct CalendarTaskRow {
 }
 
 @derive(sql.Row)
-struct StatusRow {
-    slug: str,
-    color: str,
-}
-
-@derive(sql.Row)
 struct TaskWorkspaceRow {
     workspace_id: i64,
 }
@@ -151,14 +238,36 @@ fn blockers_expr() -> sql.Query {
     let d = TaskLinkRow.c()
     let b = TaskRow.c()
     let t = TaskRow.c()
-    sql"(SELECT COUNT(*) FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${sql.Col.of(b.id, "b")} = ${sql.Col.of(d.blocker_id, "d")} WHERE ${sql.Col.of(d.blocked_id, "d")} = ${sql.Col.of(t.id, "t")} AND ${sql.Col.of(b.is_archived, "b")} = 0 AND ${sql.Col.of(b.completed_at, "b")} IS NULL)"
+    sql"""
+        (SELECT COUNT(*)
+         FROM ${TaskLinkRow.table()} d
+         JOIN ${TaskRow.table()} b ON ${b.id.of("b")} = ${d.blocker_id.of("d")}
+         WHERE ${d.blocked_id.of("d")} = ${t.id.of("t")}
+           AND ${b.is_archived.of("b")} = 0
+           AND ${b.completed_at.of("b")} IS NULL)
+    """
 }
 
 fn task_columns() -> sql.Query {
     let t = TaskRow.c()
     let w = WorkspaceRow.c()
     let p = ProjectRow.c()
-    sql"${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.title, "t")} AS title, ${sql.Col.of(t.status, "t")} AS status, ${sql.Col.of(t.due_date, "t")} AS due_date, ${sql.Col.of(t.due_time, "t")} AS due_time, ${sql.Col.of(t.tags, "t")} AS tags, ${sql.Col.of(t.completed_at, "t")} AS completed_at, ${sql.Col.of(t.project_id, "t")} AS project_id, ${sql.Col.of(p.name, "p")} AS p_name, ${sql.Col.of(p.color, "p")} AS p_color, ${sql.Col.of(t.workspace_id, "t")} AS ws_id, ${sql.Col.of(w.name, "w")} AS ws_name, ${sql.Col.of(w.kind, "w")} AS ws_kind, ${blockers_expr()} AS blocker_count"
+    sql"""
+        SELECT ${t.id.of("t")} AS id,
+               ${t.title.of("t")} AS title,
+               ${t.status.of("t")} AS status,
+               ${t.due_date.of("t")} AS due_date,
+               ${t.due_time.of("t")} AS due_time,
+               ${t.tags.of("t")} AS tags,
+               ${t.completed_at.of("t")} AS completed_at,
+               ${t.project_id.of("t")} AS project_id,
+               ${p.name.of("p")} AS p_name,
+               ${p.color.of("p")} AS p_color,
+               ${t.workspace_id.of("t")} AS ws_id,
+               ${w.name.of("w")} AS ws_name,
+               ${w.kind.of("w")} AS ws_kind,
+               ${blockers_expr()} AS blocker_count
+    """
 }
 
 fn task_from() -> sql.Query {
@@ -166,33 +275,36 @@ fn task_from() -> sql.Query {
     let w = WorkspaceRow.c()
     let p = ProjectRow.c()
     let s = TaskStatusRow.c()
-    sql"FROM ${TaskRow.table()} t JOIN ${WorkspaceRow.table()} w ON ${sql.Col.of(w.id, "w")} = ${sql.Col.of(t.workspace_id, "t")} LEFT JOIN ${ProjectRow.table()} p ON ${sql.Col.of(p.id, "p")} = ${sql.Col.of(t.project_id, "t")} LEFT JOIN ${TaskStatusRow.table()} s ON ${sql.Col.of(s.workspace_id, "s")} = ${sql.Col.of(t.workspace_id, "t")} AND ${sql.Col.of(s.slug, "s")} = ${sql.Col.of(t.status, "t")} AND ${sql.Col.of(s.is_done, "s")} = 1"
+    sql"""
+        FROM ${TaskRow.table()} t
+        JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${t.workspace_id.of("t")}
+        LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")}
+        LEFT JOIN ${TaskStatusRow.table()} s
+          ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")}
+         AND ${s.slug.of("s")} = ${t.status.of("t")}
+         AND ${s.is_done.of("s")} = 1
+    """
 }
 
-fn calendar_task_json(r: CalendarTaskRow, writable: Vec<i64>) -> str {
-    let ws = r.ws_id
+fn calendar_task(r: CalendarTaskRow, writable: Vec<i64>) -> CalendarTask {
     let can = false
-    for id in writable { if id == ws { can = true } }
-    let due_date = match r.due_date.clone() { .Some(s) => s, .None => "".clone() }
-    let due_time = match r.due_time.clone() { .Some(s) => s, .None => "".clone() }
-    let tags = if r.tags.len() > 0 { r.tags.clone() } else { "[]".clone() }
-    let project_id = match r.project_id { .Some(id) => id, .None => 0 }
-    let project_name = match r.p_name.clone() { .Some(s) => s, .None => "".clone() }
-    let project_color = match r.p_color.clone() { .Some(s) => s, .None => "".clone() }
-    json_obj([
-        ("id", json_num(r.id)), ("title", json_str(r.title.clone())), ("status", json_str(r.status.clone())),
-        ("due_date", json_str(due_date)), ("due_time", json_str(due_time)), ("tags", if tags.len() > 0 { tags } else { "[]".clone() }),
-        ("completed", json_bool(r.completed_at.is_some())),
-        ("project_id", json_num(project_id)), ("project_name", json_str(project_name)), ("project_color", json_str(project_color)),
-        ("workspace_id", json_num(ws)), ("workspace_name", json_str(r.ws_name.clone())), ("workspace_kind", json_str(r.ws_kind.clone())),
-        ("blocker_count", json_num(r.blocker_count)), ("can_write", json_bool(can)),
-    ])
+    for id in writable { if id == r.ws_id { can = true } }
+    let tags: Vec<str> = match try { std.json.decode<Vec<str>>(r.tags.clone())? } {
+        .Ok(tags) => tags,
+        .Err(_) => [],
+    }
+    CalendarTask {
+        id: r.id, title: r.title.clone(), status: r.status.clone(),
+        due_date: r.due_date.clone() ?? "", due_time: r.due_time.clone() ?? "", tags,
+        completed: r.completed_at.is_some(),
+        project_id: r.project_id ?? 0, project_name: r.p_name.clone() ?? "", project_color: r.p_color.clone() ?? "",
+        workspace_id: r.ws_id, workspace_name: r.ws_name.clone(), workspace_kind: r.ws_kind.clone(),
+        blocker_count: r.blocker_count, can_write: can,
+    }
 }
-
-fn calendar_choice(value: str, label: str) -> str { json_obj([("value", json_str(value)), ("label", json_str(label))]) }
 
 /// The scope picker: every workspace (yours first, then by name), its Inbox and projects.
-fn calendar_scope_groups(o: cf.Durable, mine: MyWorkScope) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn calendar_scope_groups(o: cf.Durable, mine: MyWorkScope) -> Vec<ScopeGroup> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let spaces = mine.spaces.clone()
     let keys: Vec<Keyed> = []
     for i in 0..spaces.len() {
@@ -200,19 +312,21 @@ fn calendar_scope_groups(o: cf.Durable, mine: MyWorkScope) -> str needs { sql.Db
         keys.push(Keyed { idx: i.to_i64(), k1: first, k2: lower_unicode(spaces[i].name.clone()), id: spaces[i].ws_id })
     }
     let projects = my_work_projects(o, mine.ids.clone())?
-    let groups: Vec<str> = []
+    let groups: Vec<ScopeGroup> = []
     for ki in keyed_order(keys) {
         let s = spaces[ki.to_u64()].clone()
-        let options: Vec<str> = [
-            calendar_choice("ws:${s.ws_id}", "All of ${s.name}"),
-            calendar_choice("ws:${s.ws_id}:inbox", "${s.name} · Inbox"),
+        let options: Vec<islands.calendar.Choice> = [
+            islands.calendar.Choice { value: "ws:${s.ws_id}", label: "All of ${s.name}" },
+            islands.calendar.Choice { value: "ws:${s.ws_id}:inbox", label: "${s.name} · Inbox" },
         ]
         for p in projects.clone() {
-            if p.ws_id == s.ws_id { options.push(calendar_choice("ws:${s.ws_id}:p:${p.id}", "${s.name} · ${p.name}")) }
+            if p.ws_id == s.ws_id {
+                options.push(islands.calendar.Choice { value: "ws:${s.ws_id}:p:${p.id}", label: "${s.name} · ${p.name}" })
+            }
         }
-        groups.push(json_obj([("label", json_str(s.name.clone())), ("options", json_list(options))]))
+        groups.push(ScopeGroup { label: s.name.clone(), options })
     }
-    json_list(groups)
+    groups
 }
 
 /// The month grid: days since 1970-01-01 of its first and last day (Sunday-start weeks).
@@ -244,26 +358,36 @@ pub fn calendar_context(o: cf.Durable, uid: i64, active_ws: i64, can_write_ws: b
     let end_text = calendar_date_text(end)
     let t = TaskRow.c()
     let where_q = calendar_query(uid, mine.clone(), state.scope.clone(), state.everyone)
-    let task_query = sql"SELECT ${task_columns()} ${task_from()} WHERE ${where_q} AND ${sql.Col.of(t.due_date, "t")} BETWEEN $start_text AND $end_text ORDER BY ${sql.Col.of(t.due_date, "t")}, ${sql.Col.of(t.due_time, "t")} IS NOT NULL, ${sql.Col.of(t.due_time, "t")}, ${sql.Col.of(t.title, "t")}, ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.created_at, "t")}, ${sql.Col.of(t.id, "t")}"
+    let task_query = sql"""
+        ${task_columns()}
+        ${task_from()}
+        WHERE ${where_q}
+          AND ${t.due_date.of("t")} BETWEEN $start_text AND $end_text
+        ORDER BY ${t.due_date.of("t")}, ${t.due_time.of("t")} IS NOT NULL, ${t.due_time.of("t")},
+                 ${t.title.of("t")}, ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}
+    """
     let rows = task_query.query_as<CalendarTaskRow>()?
-    let tasks: Vec<str> = []
-    for r in rows { tasks.push(calendar_task_json(r, mine.writable.clone())) }
+    let tasks: Vec<CalendarTask> = []
+    for r in rows { tasks.push(calendar_task(r, mine.writable.clone())) }
     let count_q = calendar_query(uid, mine.clone(), state.scope.clone(), state.everyone)
-    let undated = sql"SELECT COUNT(*) ${task_from()} WHERE ${count_q} AND ${sql.Col.of(t.due_date, "t")} IS NULL".scalar<i64>()?
+    let undated = sql"SELECT COUNT(*) ${task_from()} WHERE ${count_q} AND ${t.due_date.of("t")} IS NULL".scalar<i64>()?
     let st = TaskStatusRow.c()
-    let status_rows = sql"SELECT ${sql.Col.of(st.slug, "s")} AS slug, ${sql.Col.of(st.color, "s")} AS color FROM ${TaskStatusRow.table()} s WHERE ${sql.Col.of(st.workspace_id, "s")} = $active_ws ORDER BY ${sql.Col.of(st.order, "s")}, ${sql.Col.of(st.id, "s")}".query_as<StatusRow>()?
-    let statuses: Vec<str> = []
-    for r in status_rows { statuses.push(json_obj([("slug", json_str(r.slug.clone())), ("color", json_str(r.color.clone()))])) }
-    json_obj([
-        ("year", json_num(state.year)), ("month", json_num(state.month)), ("scope", json_str(state.scope.clone())),
-        ("everyone", json_bool(state.everyone)), ("today", json_str(today)), ("tasks", json_list(tasks)),
-        ("undated_count", json_num(undated)), ("statuses", json_list(statuses)),
-        ("scope_groups", calendar_scope_groups(o, mine.clone())?), ("can_drop", json_bool(mine.writable.len() > 0)), ("can_write_workspace", json_bool(can_write_ws)),
-    ])
+    let status_rows = sql"""
+        SELECT ${st.slug.of("s")} AS slug, ${st.color.of("s")} AS color
+        FROM ${TaskStatusRow.table()} s
+        WHERE ${st.workspace_id.of("s")} = $active_ws
+        ORDER BY ${st.order.of("s")}, ${st.id.of("s")}
+    """.query_as<CalendarStatus>()?
+    let cal = Calendar {
+        year: state.year, month: state.month, today: today.clone(), scope: state.scope.clone(),
+        everyone: state.everyone, scope_groups: calendar_scope_groups(o, mine.clone())?, statuses: status_rows,
+        can_write_workspace: can_write_ws, can_drop: mine.writable.len() > 0, tasks, undated_count: undated,
+    }
+    std.json.encode<Calendar>(cal)
 }
 
 /// A page of No due date: by workspace name, then board order.
-fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64) -> (Vec<str>, bool) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64) -> (Vec<CalendarTask>, bool) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let mine = my_work_scope(o, uid)?
     let t = TaskRow.c()
     let where_q = calendar_query(uid, mine.clone(), scope, everyone)
@@ -272,10 +396,17 @@ fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64)
     let path_close = "\""
     let limit: i64 = 26
     let offset = (page - 1) * 25
-    let query = sql"SELECT ${task_columns()} ${task_from()} WHERE ${where_q} AND ${sql.Col.of(t.due_date, "t")} IS NULL ORDER BY json_extract($ranks, $path_open || ${sql.Col.of(t.workspace_id, "t")} || $path_close), ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.id, "t")} LIMIT $limit OFFSET $offset"
+    let query = sql"""
+        ${task_columns()}
+        ${task_from()}
+        WHERE ${where_q} AND ${t.due_date.of("t")} IS NULL
+        ORDER BY json_extract($ranks, $path_open || ${t.workspace_id.of("t")} || $path_close),
+                 ${t.order.of("t")}, ${t.id.of("t")}
+        LIMIT $limit OFFSET $offset
+    """
     let rows = query.query_as<CalendarTaskRow>()?
-    let out: Vec<str> = []
-    for i in 0..rows.len() { if i < 25 { out.push(calendar_task_json(rows[i].clone(), mine.writable.clone())) } }
+    let out: Vec<CalendarTask> = []
+    for i in 0..rows.len() { if i < 25 { out.push(calendar_task(rows[i].clone(), mine.writable.clone())) } }
     (out, rows.len() > 25)
 }
 
@@ -286,21 +417,21 @@ pub fn calendar_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     if !who.ok { return my_work_refusal(who.status) }
     let what = str_arg(args.clone(), "what", "")
     let data = if what == "undated" {
-        let query = str_arg(args.clone(), "query", "")
-        let scope = last_query_value(query.clone(), "scope") ?? ""
-        let everyone = (last_query_value(query.clone(), "everyone") ?? "") == "1"
+        let scope = str_arg(args.clone(), "scope", "")
+        let everyone = value_bool(json_at(args.clone(), "everyone")) ?? false
         if is_bad_scope(scope.clone()) { scope = "" }
         let raw_page = i64_arg(args.clone(), "page", 1)
         let page = if raw_page < 1 { 1 } else if raw_page > 100000000 { 100000000 } else { raw_page }
-        let (rows, more) = undated_tasks(o, who.uid, scope.clone(), everyone, page)?
-        json_obj([("tasks", json_list(rows)), ("more", json_bool(more)), ("today", json_str(who.today.clone())), ("scope", json_str(scope)), ("everyone", json_bool(everyone))])
+        let (tasks, more) = undated_tasks(o, who.uid, scope.clone(), everyone, page)?
+        let page_data = CalendarUndated { tasks, more, today: who.today.clone(), scope, everyone }
+        std.json.encode<CalendarUndated>(page_data)
     } else if what == "month" {
-        let state = calendar_state("", str_arg(args.clone(), "query", ""), who.today.clone())
+        let state = calendar_state_of_view(view_arg(args.clone()), who.today.clone())
         let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today.clone(), state)?
         json_obj([("calendar", cal)])
     } else {
         let frame = my_work_frame(o, mut who, str_arg(args.clone(), "admin_emails", ""))?
-        let state = calendar_state("", str_arg(args.clone(), "query", ""), who.today.clone())
+        let state = calendar_state_of_view(view_arg(args.clone()), who.today.clone())
         let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today.clone(), state)?
         json_obj([("frame", frame), ("calendar", cal)])
     }
@@ -353,9 +484,13 @@ pub fn date_text(raw: str) -> Option<str> {
     .Some(text)
 }
 
-fn task_workspace_id(o: cf.Durable, task_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+fn task_workspace_id(task_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let t = TaskRow.c()
-    match sql"SELECT ${sql.Col.of(t.workspace_id, "t")} AS workspace_id FROM ${TaskRow.table()} t WHERE ${sql.Col.of(t.id, "t")} = $task_id".query_opt<TaskWorkspaceRow>()? {
+    match sql"""
+        SELECT ${t.workspace_id.of("t")} AS workspace_id
+        FROM ${TaskRow.table()} t
+        WHERE ${t.id.of("t")} = $task_id
+    """.query_opt<TaskWorkspaceRow>()? {
         .Some(row) => .Some(row.workspace_id),
         .None => .None,
     }
@@ -374,7 +509,7 @@ pub fn calendar_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db,
     let task_id = i64_arg(args.clone(), "task_id", 0)
     if !who.ok { return my_work_refusal(who.status) }
     let .Some(due) = date_text(str_arg(args.clone(), "due_date", "")) else { return my_work_refusal(422) }
-    let .Some(ws) = task_workspace_id(o, task_id)? else { return my_work_refusal(404) }
+    let .Some(ws) = task_workspace_id(task_id)? else { return my_work_refusal(404) }
     let ask = TaskSchedule {
         task_id: task_id, actor_id: who.uid, due_date: due, workspace_id: ws,
         now: str_arg(args.clone(), "now_iso", ""),
@@ -388,7 +523,7 @@ pub fn calendar_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db,
         _ => ?,
     }
     keep_session(o, who.clone())?
-    let state = calendar_state(str_arg(args.clone(), "page_url", ""), str_arg(args.clone(), "query", ""), who.today.clone())
+    let state = calendar_state_of_view(view_arg(args.clone()), who.today.clone())
     let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today.clone(), state)?
     let answer = my_work_answer(who.clone(), json_obj([("calendar", cal)]))
     if receipt.len() > 0 { receipt_put(receipt, answer.clone(), str_arg(args, "now_iso", ""))? }

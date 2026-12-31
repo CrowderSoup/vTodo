@@ -18,14 +18,10 @@ fn sample_month() -> Month {
         year: 2026, month: 11, scope: "", everyone: false,
         kicker: "Your tasks, from every workspace, by due date.", month_label: "November 2026",
         can_write_workspace: true, can_drop: true,
-        prev_href: web.Route.href(View { year: 2026, month: 10 }),
-        today_href: web.Route.href(View { year: 2026, month: 11 }),
-        next_href: web.Route.href(View { year: 2026, month: 12 }),
-        everyone_href: web.Route.href(View { year: 2026, month: 11, everyone: true }),
-        all_scope_href: web.Route.href(View { year: 2026, month: 11 }),
+        today: View { year: 2026, month: 11, scope: "", everyone: false },
         weekdays: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
         scope_groups: [ScopeGroup { label: "Personal", options: [
-            Choice { value: "ws:10", label: "All of Personal", href: web.Route.href(View { year: 2026, month: 11, scope: "ws:10" }) },
+            Choice { value: "ws:10", label: "All of Personal" },
         ] }],
         days: [day("2026-11-17", "17", [card(106, "Task one")]), day("2026-11-18", "18", []), day("2026-11-19", "19", []), day("2026-11-20", "20", []), day("2026-11-21", "21", []), day("2026-11-22", "22", []), day("2026-11-23", "23", [])],
         undated_count: 2,
@@ -71,7 +67,7 @@ test "a month draws its grid, day, filters and No due date" {
     assert html.contains("data-panel=\"/board/tasks/106/panel/\"") && html.contains("data-panel-workspace=\"10\"")
     assert html.contains("data-native") && html.contains("data-lazy-group=\"undated\"")
     assert html.contains("All of Personal") && html.contains("name=\"scope\"") && html.contains("name=\"everyone\"")
-    assert html.contains("id=\"calendar-update\"") && html.contains("<drag-tasks")
+    assert html.contains("data-page-changes") && html.contains("<drag-tasks")
 }
 
 test "the address changes the month, filters and Back without a page load" {
@@ -103,13 +99,13 @@ test "the address changes the month, filters and Back without a page load" {
 test "No due date loads one page at a time" {
     let t = opened()?
     t.send(.UndatedOpen)
-    assert t.state().undated.loading && t.state().undated_open
+    assert t.state().undated_asking is .Some(_) && t.state().undated_open
     match last_ask(t) {
         .Undated(ask) => assert ask.page == 1 && ask.scope == "" && !ask.everyone,
         _ => assert false,
     }
     answer(mut t, Answer.Undated(UndatedPage { tasks: [card(200, "Loose one")], more: true }))
-    assert t.state().undated.loaded && t.state().undated.tasks.len() == 1
+    assert undated_pages_of(t) == 1 && undated_tasks_of(t).len() == 1
     assert t.render_html().contains("Loose one") && t.render_html().contains("Show more")
     t.send(.MoreUndated)
     match last_ask(t) {
@@ -117,7 +113,7 @@ test "No due date loads one page at a time" {
         _ => assert false,
     }
     answer(mut t, Answer.Undated(UndatedPage { tasks: [card(201, "Loose two")], more: false }))
-    assert t.state().undated.tasks.len() == 2 && !t.state().undated.more
+    assert undated_tasks_of(t).len() == 2 && !undated_more_of(t)
     assert !t.render_html().contains("Show more") && t.render_html().contains("Loose two")
     t.send(.UndatedOpen)
     assert !t.state().undated_open
@@ -132,7 +128,7 @@ test "a drag moves the card at once, and the server's month replaces it" {
         _ => assert false,
     }
     answer(mut t, Answer.Month(next_month()))
-    assert t.state().month.month == 12 && !t.state().moving && t.state().problem == ""
+    assert t.state().month.month == 12 && t.state().drag is .None && t.state().problem == ""
     t.send(.Dropped("{\"task\":\"999\",\"target\":\"\"}"))
     assert t.fetches().len() == 1
 }
@@ -144,7 +140,7 @@ test "a drag that is refused goes back with a message" {
     answer(mut t, Answer.Refused("You can't change that workspace."))
     assert t.state().month.days[0].tasks.len() == 1 && t.state().month.days[1].tasks.len() == 0
     assert t.state().problem == "You can't change that workspace." && t.render_html().contains("change that workspace")
-    assert !t.state().moving && t.state().undo is .None
+    assert t.state().drag is .None
     t.send(.Dropped("{\"task\":\"106\",\"target\":\"\"}"))
     assert t.state().month.undated_count == 3 && t.state().month.days[0].tasks.len() == 0
     refuse(mut t, 403, "That task can't have that date.")
@@ -230,6 +226,18 @@ fn labeled_month(label: str) -> Month {
     m
 }
 
+fn undated_tasks_of(t: web.TestApp<State, Msg>) -> Vec<Card> {
+    match t.state().undated.clone() { .Some(list) => list.tasks.clone(), .None => [] }
+}
+
+fn undated_pages_of(t: web.TestApp<State, Msg>) -> i64 {
+    match t.state().undated.clone() { .Some(list) => list.pages, .None => 0 }
+}
+
+fn undated_more_of(t: web.TestApp<State, Msg>) -> bool {
+    match t.state().undated.clone() { .Some(list) => list.more, .None => false }
+}
+
 test "two quick ticks are both sent, and an older month answer does not replace a newer one" {
     let t = opened()?
     t.send(.Complete(106))
@@ -261,7 +269,7 @@ test "a tick and a drag both finish, and the drag stays ahead until its answer" 
     let drag = pending_of_kind(t, 2u8)[0].0
     reply_id(mut t, drag, Answer.Month(moved_month()))
     assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
-    assert !t.state().moving
+    assert t.state().drag is .None
 }
 
 test "a drag keeps saving across a month change, and its old month never replaces the new one" {
@@ -295,7 +303,7 @@ test "a drag refused after a month change still says so, and does not go back to
     assert t.state().month.month == 12
     assert t.state().problem == "Refused after month change"
     assert t.render_html().contains("Refused after month change")
-    assert !t.state().moving
+    assert t.state().drag is .None
 
     let u = opened()?
     u.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
@@ -312,15 +320,15 @@ test "No due date keeps its rows while a save loads the new first page" {
     let t = opened()?
     t.send(.UndatedOpen)
     answer(mut t, Answer.Undated(UndatedPage { tasks: [card(200, "Loose one")], more: true }))
-    assert t.state().undated.tasks.len() == 1 && t.render_html().contains("Loose one")
+    assert undated_tasks_of(t).len() == 1 && t.render_html().contains("Loose one")
     t.send(.Complete(106))
     answer(mut t, Answer.Month(sample_month()))
     // The new first page is on its way: the old rows are still there, not Loading….
-    assert t.state().undated.tasks.len() == 1
+    assert undated_tasks_of(t).len() == 1
     let html = t.render_html()
     assert html.contains("Loose one") && !html.contains("Loading…")
     answer(mut t, Answer.Undated(UndatedPage { tasks: [card(201, "Fresh page")], more: false }))
-    assert t.state().undated.tasks.len() == 1 && t.render_html().contains("Fresh page")
+    assert undated_tasks_of(t).len() == 1 && t.render_html().contains("Fresh page")
     assert !t.render_html().contains("Loose one")
 }
 

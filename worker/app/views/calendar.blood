@@ -1,37 +1,11 @@
 /// The Calendar's page and the data its island draws.
 namespace vtodo
 
-/// What the object answers with (calendar_context).
-@derive(std.Json)
-pub struct Calendar {
-    pub year: i64 = 0
-    pub month: i64 = 0
-    pub today: str = ""
-    pub scope: str = ""
-    /// Everyone's tasks, not only the person's own.
-    pub everyone: bool = false
-    pub scope_groups: Vec<ScopeGroup> = []
-    /// The active workspace's.
-    pub statuses: Vec<ViewStatus> = []
-    pub can_write_workspace: bool = false
-    pub can_drop: bool = false
-    /// By day.
-    pub tasks: Vec<MyWorkTask> = []
-    pub undated_count: i64 = 0
-}
-
-/// A workspace in the picker, with its Inbox and projects.
-@derive(std.Json)
-pub struct ScopeGroup {
-    pub label: str = ""
-    pub options: Vec<islands.panel.Choice> = []
-}
-
 /// A day in the grid with its tasks.
 struct CalendarDay {
     date: str
     in_month: bool
-    tasks: Vec<MyWorkTask>
+    tasks: Vec<CalendarTask>
 }
 
 /// Whole weeks, from the one with the month's first day to the one with its last.
@@ -42,7 +16,7 @@ fn Calendar.days(cal: Calendar) -> Vec<CalendarDay> {
     for day in first..last + 1 {
         let date = calendar_date_text(day)
         // The tasks come by day, so each day has the next ones.
-        let tasks: Vec<MyWorkTask> = []
+        let tasks: Vec<CalendarTask> = []
         while next < cal.tasks.len() && cal.tasks[next].due_date == date { tasks.push(cal.tasks[next].clone()); next += 1 }
         out.push(CalendarDay { date, in_month: date_from_days(day).1 == cal.month, tasks: move tasks })
     }
@@ -51,19 +25,6 @@ fn Calendar.days(cal: Calendar) -> Vec<CalendarDay> {
 
 /// "December 2026"
 fn Calendar.month_text(cal: Calendar) -> str { "${MONTHS[(cal.month - 1).to_u64()]} ${cal.year}" }
-
-/// The filters as a query, for the links on the page.
-pub fn calendar_filters(scope: str, everyone: bool) -> str {
-    let parts: Vec<str> = []
-    if scope.len() > 0 { parts.push("scope=${query_encode(scope)}") }
-    if everyone { parts.push("everyone=1") }
-    std.text.join(parts, "&")
-}
-
-fn month_url(year: i64, month: i64, scope: str, everyone: bool) -> str {
-    let filters = calendar_filters(scope, everyone)
-    "/calendar/?year=$year&month=$month${if filters.len() > 0 { "&$filters" } else { "" }}"
-}
 
 /// The Calendar page: every part is drawn by its island.
 pub fn calendar_view(month: islands.calendar.Month, mut v: web.View<()>) {
@@ -77,27 +38,20 @@ pub fn calendar_view(month: islands.calendar.Month, mut v: web.View<()>) {
     }
 }
 
-/// What else changed on the Calendar for the task panel's answer: the encoded month after `calendar:`.
+/// What else changed on the Calendar for the task panel's answer: the encoded month, in hex.
 pub fn calendar_update(cal: Calendar) -> str {
     let month = calendar_month(cal)
-    "calendar:${std.enc.hex_str(web.encode(islands.calendar.Answer.Month(month)))}"
+    std.enc.hex_str(web.encode(islands.calendar.Answer.Month(month)))
 }
 
 /// The month as the island draws it, with its dates and names in words.
 pub fn calendar_month(cal: Calendar) -> islands.calendar.Month {
-    let prev_year: i64 = if cal.month == 1 { cal.year - 1 } else { cal.year }
-    let prev_month: i64 = if cal.month == 1 { 12 } else { cal.month - 1 }
-    let next_year: i64 = if cal.month == 12 { cal.year + 1 } else { cal.year }
-    let next_month: i64 = if cal.month == 12 { 1 } else { cal.month + 1 }
     let (_, this_year, this_month, _) = parse_date(cal.today.clone())
     let scope_groups: Vec<islands.calendar.ScopeGroup> = []
     for group in cal.scope_groups.clone() {
         let options: Vec<islands.calendar.Choice> = []
         for one in group.options.clone() {
-            options.push(islands.calendar.Choice {
-                value: one.value.clone(), label: one.label.clone(),
-                href: month_url(cal.year, cal.month, one.value.clone(), cal.everyone),
-            })
+            options.push(islands.calendar.Choice { value: one.value.clone(), label: one.label.clone() })
         }
         scope_groups.push(islands.calendar.ScopeGroup { label: group.label.clone(), options })
     }
@@ -122,27 +76,23 @@ pub fn calendar_month(cal: Calendar) -> islands.calendar.Month {
         kicker: "${if cal.everyone { "Everyone's" } else { "Your" }} tasks, from ${if cal.scope.len() > 0 { "one" } else { "every" }} workspace, by due date.",
         month_label: cal.month_text(),
         can_write_workspace: cal.can_write_workspace, can_drop: cal.can_drop,
-        prev_href: month_url(prev_year, prev_month, cal.scope.clone(), cal.everyone),
-        today_href: month_url(this_year, this_month, cal.scope.clone(), cal.everyone),
-        next_href: month_url(next_year, next_month, cal.scope.clone(), cal.everyone),
-        everyone_href: month_url(cal.year, cal.month, cal.scope.clone(), !cal.everyone),
-        all_scope_href: month_url(cal.year, cal.month, "", cal.everyone),
+        today: islands.calendar.View { year: this_year, month: this_month, scope: cal.scope.clone(), everyone: cal.everyone },
         weekdays, scope_groups, days, undated_count: cal.undated_count,
     }
 }
 
 /// A page of No due date.
-pub fn calendar_undated_page(rows: LazyRows) -> islands.calendar.UndatedPage {
+pub fn calendar_undated_page(rows: CalendarUndated) -> islands.calendar.UndatedPage {
     let tasks: Vec<islands.calendar.Card> = []
-    let statuses: Vec<ViewStatus> = []
+    let statuses: Vec<CalendarStatus> = []
     for task in rows.tasks { tasks.push(calendar_card_data(task.clone(), rows.today.clone(), statuses.clone())) }
     islands.calendar.UndatedPage { tasks, more: rows.more }
 }
 
-fn calendar_card_data(task: MyWorkTask, today: str, statuses: Vec<ViewStatus>) -> islands.calendar.Card {
+fn calendar_card_data(task: CalendarTask, today: str, statuses: Vec<CalendarStatus>) -> islands.calendar.Card {
     let color = "var(--accent)".clone()
     for status in statuses {
-        if status.slug == task.status { color = or_else(status.color.clone(), "var(--accent)") }
+        if status.slug == task.status { color = if status.color.len() > 0 { status.color.clone() } else { "var(--accent)".clone() } }
     }
     let due = task.due_date.len() > 0
     let is_today = due && task.due_date == today
