@@ -1,0 +1,129 @@
+/// The REST API's iCalendar export and import.
+namespace vtodo
+
+@derive(std.Json)
+struct IcalImportInput {
+    pub text: str = ""
+    pub dry_run: bool = false
+}
+
+fn need_ics() -> cf.Stop {
+    bad_value("ics", "Send the .ics text as `ics`, or upload it as `file`.")
+}
+
+fn form_input(parts: Vec<FormPart>) -> IcalImportInput fails { cf.Stop } {
+    let text = match form_last_field(parts, "ics") {
+        .Some(s) => if s.trim().len() > 0 { s } else { "" },
+        .None => "",
+    }
+    if text.len() == 0 { fail need_ics() }
+    let dry = match form_last_field(parts, "dry_run") {
+        .Some(s) => dry_run_str(s),
+        .None => false,
+    }
+    IcalImportInput { text, dry_run: dry }
+}
+
+fn multipart_input(req: cf.Request, ct_raw: str) -> IcalImportInput fails { cf.Stop } {
+    let boundary = content_type_param(ct_raw, "boundary")
+    if boundary.len() == 0 { fail bad_value("file", "That file isn't UTF-8 text.") }
+    let valid = try { let _ = std.text.from_utf8(req.body)?; true } catch { _ => false }
+    if !valid { fail bad_value("file", "The file isn't UTF-8 text.") }
+    let parts = multipart_parts(req.body, ct_raw)
+    match form_file(parts, "file") {
+        .Some(fpart) => {
+            if fpart.data.len().to_i64() > ICAL_MAX_BYTES { fail bad_value("file", "That file is too big.") }
+            let text = std.text.from_utf8_lossy(fpart.data.view_of())
+            let stripped = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text }
+            let dry = match form_last_field(parts, "dry_run") {
+                .Some(s) => dry_run_str(s),
+                .None => false,
+            }
+            IcalImportInput { text: stripped, dry_run: dry }
+        },
+        .None => form_input(parts)?,
+    }
+}
+
+fn json_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
+    let body = req.text()
+    let .Some(doc) = parse_json(body) else { fail refusal(400, json_parse_error_message(body)) }
+    if !(doc is .Object { .. }) { fail refusal(400, "JSON parse error - Expecting a JSON object.") }
+    let ics = match json_at(doc, "ics") {
+        .Str { value } => if value.trim().len() > 0 { value } else { "" },
+        _ => "",
+    }
+    if ics.len() == 0 { fail need_ics() }
+    IcalImportInput { text: ics, dry_run: dry_run_value(json_at(doc, "dry_run")) }
+}
+
+fn read_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = std.text.ascii_lower_str(ct_raw)
+    if ct.starts_with("multipart/form-data") { return multipart_input(req, ct_raw)? }
+    if ct.starts_with("application/json") { return json_input(req)? }
+    if ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
+        return form_input(urlencoded_parts(req.text()))?
+    }
+    let mt = ct.split(";")[0].trim()
+    fail refusal(415, "Unsupported media type \"${mt}\" in request.")
+}
+
+fn plan_json(p: ImportPlan) -> str {
+    let uid = if p.uid_present { json_str(p.uid) } else { "null" }
+    json_obj([
+        ("action", json_str(p.action)), ("title", json_str(p.title)), ("uid", uid),
+        ("changes", json_list([json_str(c) for c in p.changes])), ("reason", json_str(p.reason)),
+    ])
+}
+
+fn answer_json(work: ImportWork, dry_run: bool) -> str {
+    let warnings = [json_str(w) for w in work.warnings]
+    let tasks = [plan_json(p) for p in work.plans]
+    json_obj([
+        ("dry_run", json_bool(dry_run)), ("created", json_num(work.created)), ("updated", json_num(work.updated)),
+        ("skipped", json_num(work.skipped)), ("summary", json_str(work.summary())),
+        ("warnings", json_list(warnings)), ("tasks", json_list(tasks)),
+    ])
+}
+
+/// GET /api/v1/tasks/export/
+pub fn api_tasks_export(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_export_tasks_in(asked_workspace(ctx))])?
+    let space = c.space()?
+    let tasks = a.rows<IcalTask>()?
+    let (filename, body) = calendar_file(tasks, space.name, c.shown.timezone, ctx.now_ms)
+    let res = cf.Response.text(200, body)
+    res.headers.set("content-type", ICAL_CONTENT_TYPE)
+    res.headers.set("content-disposition", "attachment; filename=\"${filename}\"")
+    res
+}
+
+/// POST /api/v1/tasks/import/
+pub fn api_tasks_import(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    // Auth and the write check come before the file, as the API has always done.
+    let (c, _) = caller(ctx, mut trip, [])?
+    let space = c.space_to_change()?
+    let raw_zone = c.shown.timezone.clone()
+    let zone = if raw_zone.len() > 0 && zone_valid(raw_zone) { raw_zone } else { "UTC" }
+    let input = read_input(ctx.req)?
+    if std.bytes.of_str(input.text).len().to_i64() > ICAL_MAX_BYTES { fail refusal(400, "That file is too big. The limit is 2 MB.") }
+    let parsed = ical_parse_typed(input.text, zone)
+    if !parsed.ok { fail refusal(400, ICAL_NOT_FILE) }
+    let work = plan_import(space, c.shown.id, parsed, c.source(), input.dry_run, request_time(ctx.req), mut trip)?
+    let body = answer_json(work, input.dry_run)
+    let answer = c.json(200, body)
+    let receipt = c.receipt(answer)
+    if input.dry_run {
+        if receipt.len() > 0 { let _ = trip.write([], receipt, [])? }
+        return answer
+    }
+    let writes = work.writes
+    writes.append_move(receipt)
+    if work.changed.len() > 0 {
+        let _ = change_tasks(work.changed, mut trip, writes, [])?
+    } else if writes.len() > 0 {
+        let _ = trip.write([], writes, [])?
+    }
+    answer
+}
