@@ -1,4 +1,4 @@
-/// Queries for signup mode, site invites and the waitlist.
+/// Queries for signup mode and site invites.
 namespace vtodo
 
 /// Signup modes stored in site settings.
@@ -6,30 +6,16 @@ pub const SIGNUP_OPEN: str = "open"
 pub const SIGNUP_PRIVATE: str = "private"
 pub const SIGNUP_INVITE_ONLY: str = "invite_only"
 
-/// Waitlist row with whether an invite is waiting for it.
-@derive(sql.Row)
-struct SiteWaitlistRow {
-    pub email: str
-    pub joined_at: str
-    pub invite_pending: bool
-    pub invited_before: bool
-}
-
 fn site_signup_mode() -> str needs { sql.Db } fails { sql.Error } {
-    match SiteSettingsRow.find(1)? {
-        .Some(row) => row.signup_mode,
-        .None => SIGNUP_OPEN,
-    }
+    ask_site_signup_mode().scalar_opt<str>()? ?? SIGNUP_OPEN
 }
 
 fn ensure_site_settings() needs { sql.Db } fails { sql.Error } {
-    let c = SiteSettingsRow.c()
-    let _ = sql"INSERT OR IGNORE INTO ${SiteSettingsRow.table()} (${c.id}, ${c.signup_mode}) VALUES (1, 'open')".exec()?
+    let _ = ensure_site_settings_row().exec()?
 }
 
 fn set_site_signup_mode(mode: str) needs { sql.Db } fails { sql.Error } {
-    let c = SiteSettingsRow.c()
-    let _ = sql"UPDATE ${SiteSettingsRow.table()} SET ${c.signup_mode} = ${mode} WHERE ${c.id} = 1".exec()?
+    let _ = write_site_signup_mode(mode).exec()?
 }
 
 fn pending_invite_exists(email: str, now: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -55,49 +41,5 @@ fn mark_invite_accepted(id: i64, now: str) needs { sql.Db } fails { sql.Error } 
 }
 
 fn insert_site_invite(email: str, invited_by: i64, created_at: str, expires_at: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let c = SiteInviteRow.c()
-    let no_accept: Option<str> = .None
-    sql"INSERT INTO ${SiteInviteRow.table()} (${c.email}, ${c.invited_by_id}, ${c.created_at}, ${c.expires_at}, ${c.accepted_at})
-        VALUES (${email}, ${invited_by}, ${created_at}, ${expires_at}, ${no_accept})
-        RETURNING ${c.id}".scalar<i64>()?
-}
-
-fn delete_site_invite(id: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = SiteInviteRow.delete(id)?
-}
-
-fn pending_site_invites(now: str) -> Vec<SiteInviteRow> needs { sql.Db } fails { sql.Error } {
-    let c = SiteInviteRow.c()
-    sql"SELECT ${SiteInviteRow.cols()} FROM ${SiteInviteRow.table()}
-        WHERE ${c.accepted_at} IS NULL
-        AND CAST(COALESCE(strftime('%s', ${c.expires_at}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ${now}), '0') AS INTEGER)
-        ORDER BY ${c.created_at} DESC".query_as<SiteInviteRow>()?
-}
-
-fn waitlist_entry_exists(email: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let c = WaitlistEntryRow.c()
-    let found = sql"SELECT ${c.id} FROM ${WaitlistEntryRow.table()} WHERE ${c.email} = ${email} LIMIT 1".scalar_opt<i64>()?
-    found is .Some(_)
-}
-
-fn insert_waitlist_entry(email: str, joined_at: str) needs { sql.Db } fails { sql.Error } {
-    let c = WaitlistEntryRow.c()
-    let _ = sql"INSERT OR IGNORE INTO ${WaitlistEntryRow.table()} (${c.email}, ${c.joined_at}) VALUES (${email}, ${joined_at})".exec()?
-}
-
-fn waitlist_with_invite_state(now: str) -> Vec<SiteWaitlistRow> needs { sql.Db } fails { sql.Error } {
-    let w = WaitlistEntryRow.c()
-    let i = SiteInviteRow.c()
-    let e = EmailIdentityRow.c()
-    sql"SELECT ${w.email.of("w")} AS email, ${w.joined_at.of("w")} AS joined_at,
-            MAX(CASE WHEN ${i.id.of("i")} IS NOT NULL AND ${i.accepted_at.of("i")} IS NULL
-                AND CAST(COALESCE(strftime('%s', ${i.expires_at.of("i")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ${now}), '0') AS INTEGER)
-                THEN 1 ELSE 0 END) AS invite_pending,
-            MAX(CASE WHEN ${i.id.of("i")} IS NOT NULL THEN 1 ELSE 0 END) AS invited_before
-        FROM ${WaitlistEntryRow.table()} w
-        LEFT JOIN ${SiteInviteRow.table()} i ON lower(${i.email.of("i")}) = lower(${w.email.of("w")})
-        LEFT JOIN ${EmailIdentityRow.table()} e ON lower(${e.email.of("e")}) = lower(${w.email.of("w")})
-        WHERE ${e.id.of("e")} IS NULL
-        GROUP BY ${w.id.of("w")}, ${w.email.of("w")}, ${w.joined_at.of("w")}
-        ORDER BY ${w.joined_at.of("w")}, ${w.id.of("w")}".query_as<SiteWaitlistRow>()?
+    insert_site_invite_row(email, invited_by, created_at, expires_at).scalar<i64>()?
 }

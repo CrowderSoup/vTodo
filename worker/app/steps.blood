@@ -37,7 +37,14 @@ pub fn step_request(mut r: Running, move outcome: web.worker.Outcome) -> web.wor
 /// Runs it from its start, up to the first question that has no answer yet.
 priv fn Running.run(mut r: Running) -> web.worker.Step {
     let vars = r.vars.clone()
-    let answered = provide { cf.Vars.Given(vars) } { try { answer_steps(r.req, mut r.trip)? } }
+    let answered = provide { cf.Vars.Given(vars) } {
+        let out: Result<cf.Response, cf.Stop> = match try { answer_steps(r.req, mut r.trip)? } {
+            .Ok(response) => .Ok(hosts_after(r.req.clone(), move response)),
+            .Err(.Answer { response }) => .Err(cf.Stop.Answer { response: hosts_after(r.req.clone(), move response) }),
+            .Err(other) => .Err(other),
+        }
+        out
+    }
     match answered {
         .Ok(response) => response.step(),
         .Err(.Answer { response }) => response.step(),
@@ -62,15 +69,17 @@ priv fn unavailable(why: str) -> web.worker.Step {
 }
 
 priv fn answer_steps(req: cf.Request, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let origin = new_main()
-    let ctx = page_ctx(req, origin, req.path(), req.method)
-    if !from_this_site(req, origin) { return refused_page(origin) }
+    let path = req.path()
     let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
-    match (req.path(), method) {
+    if hosts_before(req.clone(), path.clone(), method.clone()) is .Some(res) { return res }
+    let origin = request_origin(req.clone())
+    let ctx = page_ctx(req, origin, path.clone(), req.method.clone())
+    if path == "/my-work/" && !from_this_site(req, origin) { return refused_page(origin) }
+    match (path, method) {
         ("/my-work/", "GET") => my_work_page(ctx, mut trip)?,
         ("/my-work/", "POST") => my_work_asked(ctx, mut trip)?,
         ("/my-work/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
-        _ => cf.Response.text(501, "Not on D1 yet\n"),
+        (_, other) => site_steps(ctx.clone(), other, mut trip)? ?? html_page(404, not_found_page(), ctx.origin, true),
     }
 }
 

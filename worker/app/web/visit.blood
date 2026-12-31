@@ -62,11 +62,32 @@ pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, c
     (Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts }, answers)
 }
 
+/// Whether the session is a signed-in person, as one small query.
+@derive(sql.Row)
+pub struct SignedInRow {
+    pub ok: i64
+}
+
+pub fn ask_signed_in(ctx: PageCtx) -> sql.Query {
+    let s = SessionRow.c()
+    let p = PersonRow.c()
+    let key = session_key_of(ctx)
+    let now = ctx.now_ms / 1000
+    let me = sql"CAST(CASE WHEN json_valid(${s.session_data.of("s")}) THEN json_extract(${s.session_data.of("s")}, '$.user_id') ELSE 0 END AS INTEGER)"
+    sql"SELECT 1 AS ok FROM ${SessionRow.table()} s JOIN ${PersonRow.table()} p ON ${p.id.of("p")} = ${me} WHERE ${s.session_key.of("s")} = $key AND CAST(strftime('%s', ${s.expire_date.of("s")}) AS INTEGER) > $now AND ${p.is_active.of("p")} = 1 LIMIT 1"
+}
+
+/// The signed-in person's answers, without the workspaces. None when not signed in.
+pub fn ask_session_visitor(ctx: PageCtx) -> sql.Query needs { cf.Vars } {
+    ask_visitor(ctx, person_of_session(session_key_of(ctx), ctx.now_ms / 1000))
+}
+
 priv fn session_key_of(ctx: PageCtx) -> str { sha256_hex(ctx.session_token) }
 
 priv fn person_of_session(key: str, now: i64) -> sql.Query {
     let s = SessionRow.c()
-    sql"(SELECT CAST(json_extract(${s.session_data}, '$.user_id') AS INTEGER) FROM ${SessionRow.table()} WHERE ${s.session_key} = $key AND CAST(strftime('%s', ${s.expire_date}) AS INTEGER) > $now)"
+    let uid = sql"CAST(CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.user_id') ELSE 0 END AS INTEGER)"
+    sql"(SELECT ${uid} FROM ${SessionRow.table()} WHERE ${s.session_key} = $key AND CAST(strftime('%s', ${s.expire_date}) AS INTEGER) > $now)"
 }
 
 /// `me` is the id of a person, as a query.

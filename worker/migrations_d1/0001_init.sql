@@ -94,5 +94,7 @@ CREATE INDEX "users_user_parent_id_f6411e6b" ON "users_user" ("parent_id");
 CREATE INDEX "workspaces_membership_user_id_96a9ee37" ON "workspaces_membership" ("user_id");
 CREATE INDEX "workspaces_membership_workspace_id_03c7ef39" ON "workspaces_membership" ("workspace_id");
 CREATE INDEX "workspaces_workspace_owner_id_d8b120c0" ON "workspaces_workspace" ("owner_id");
+-- Rate limits kept between requests: one row per key, with the end of its window and how often it was hit in it.
+CREATE TABLE "site_rate_limit" ("key" TEXT NOT NULL PRIMARY KEY, "resets_at" INTEGER NOT NULL, "count" INTEGER NOT NULL);
 -- Refuses a batch: it takes only a 1, and nothing stays in it (packages/cf/trip.blood).
 CREATE TABLE "vtodo_sure" ("ok" INTEGER NOT NULL, CONSTRAINT "vtodo_sure" CHECK ("ok" = 1));

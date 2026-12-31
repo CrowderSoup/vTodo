@@ -1,0 +1,67 @@
+/// The plain addresses of the site: the landing page, the way home, health and the Android app links.
+namespace vtodo
+
+/// The landing page. After the waitlist's form was refused, `email` is what was typed and `error` why.
+pub fn landing_html(email: str = "", error: str = "") -> str needs { cf.Vars } {
+    let journal = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
+    while journal.ends_with("/") { journal = journal[0..journal.len() - 1].clone() }
+    landing_view(cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud", journal, email, error)
+}
+
+pub fn site_landing_error(origin: str, email: str, message: str) -> cf.Response needs { cf.Vars } {
+    html_page(400, landing_html(email, message), origin, true)
+}
+
+fn landing_page(ctx: PageCtx, method: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" {
+        let r = html_page(405, "", ctx.origin, false)
+        r.headers.set("allow", "GET, HEAD")
+        return r
+    }
+    if ctx.session_token.len() > 0 {
+        let a = trip.ask([ask_signed_in(ctx.clone())])?
+        if a.first<SignedInRow>()? is .Some(_) { return page_redirect("/home/", ctx.origin) }
+    }
+    html_page(200, landing_html(), ctx.origin, true)
+}
+
+fn home_page(ctx: PageCtx, method: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" {
+        let r = html_page(405, "", ctx.origin, false)
+        r.headers.set("allow", "GET, HEAD")
+        return r
+    }
+    if ctx.session_token.len() > 0 {
+        let a = trip.ask([ask_signed_in(ctx.clone())])?
+        if a.first<SignedInRow>()? is .Some(_) { return page_redirect("/my-work/", ctx.origin) }
+    }
+    page_login_redirect(ctx)
+}
+
+fn assetlinks_response(method: str) -> cf.Response needs { cf.Vars } {
+    if method != "GET" {
+        let r = plain_text(405, "Method Not Allowed\n")
+        r.headers.set("allow", "GET")
+        return r
+    }
+    let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
+    if raw.trim().len() == 0 { return plain_text(404, "App Links aren't set up on this server.") }
+    let r = meta_json(assetlinks_json())
+    r.headers.set("cache-control", "public, max-age=3600")
+    r
+}
+
+/// What the site's own addresses answer, or None for an address another area has.
+pub fn site_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    let path = ctx.path.clone()
+    if path.starts_with("/admin-panel/") || path == "/admin-panel" {
+        return admin_steps(ctx, method, mut trip)?
+    }
+    if path == "/" { return .Some(landing_page(ctx, method, mut trip)?) }
+    if path == "/home/" { return .Some(home_page(ctx, method, mut trip)?) }
+    if path == "/up" || path == "/up/" { return .Some(up_response(path, ctx.origin)) }
+    if path == "/.well-known/assetlinks.json" { return .Some(assetlinks_response(method)) }
+    if path == "/waitlist/" || path == "/waitlist" { return .Some(waitlist_page(ctx, method, mut trip)?) }
+    if path.starts_with("/waitlist/confirm/") { return waitlist_confirm_route(ctx, path, method, mut trip)? }
+    .None
+}

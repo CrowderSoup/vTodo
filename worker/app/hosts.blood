@@ -1,0 +1,79 @@
+/// The host rules that every request passes before its address, and the headers every answer gets.
+namespace vtodo
+
+fn dev_host(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+/// The address to build links and cookies for. Only a known host is trusted; localhost is the new main address.
+pub fn request_origin(req: cf.Request) -> str needs { cf.Vars } {
+    if dev_host(request_host(req.url)) { return new_main() }
+    match vsuite.address_of(req.url, [app_addresses()]) {
+        .Some(a) => a.origin,
+        .None => new_main(),
+    }
+}
+
+fn mcp_meta_path(path: str) -> bool {
+    path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn not_on_d1() -> cf.Response { cf.Response.text(501, "Not on D1 yet\n") }
+
+/// What is answered before the addresses: unknown hosts, the old MCP host, removed routes, the old main host's pages
+/// sent on to the new one, and API addresses without their last slash. `method` has HEAD as GET.
+pub fn hosts_before(req: cf.Request, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } {
+    let url = req.url.clone()
+    let host = request_host(url)
+    let dev = dev_host(host)
+    if !dev && vsuite.address_of(url, [app_addresses()]) is .None {
+        let origin_h = if url.starts_with("https://") { "https://" } else { "" }
+        return .Some(html_page(404, not_found_page(), origin_h, true))
+    }
+    let old_mcp_host = request_host(old_mcp())
+    if host == old_mcp_host {
+        if path == "/up" || path == "/up/" { return .Some(plain_text(200, "OK")) }
+        if path == "/mcp" || path == "/mcp/" || mcp_meta_path(path) { return .Some(not_on_d1()) }
+        return .Some(plain_text(404, "Not Found\n"))
+    }
+    let origin = request_origin(req)
+    if path.starts_with("/accounts/") || path == "/accounts" || path == "/admin" || path.starts_with("/admin/") {
+        return .Some(html_page(404, not_found_page(), origin, true))
+    }
+    let old_main_host = request_host(old_main())
+    if host == old_main_host {
+        // The old main host never served MCP; it stays a plain 404 there.
+        if path == "/mcp" || path.starts_with("/mcp/") { return .Some(plain_text(404, "Not Found\n")) }
+        if vsuite.choice_for_request(url, method, address_policy(), false) == "send_on" {
+            return .Some(vsuite.redirect_response(new_main(), url, false))
+        }
+    }
+    if method == "GET" && path.starts_with("/api/") && !path.ends_with("/") {
+        let last_slash: u64 = 0
+        for i in 0..path.len() { if path.byte(i) == 47 { last_slash = i } }
+        let last_seg = if last_slash + 1 <= path.len() { path[last_slash + 1..path.len()].clone() } else { "" }
+        if !last_seg.contains(".") {
+            let qs = cf.Request.query_string(req)
+            let loc: str = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
+            let r = cf.Response.text(301, "")
+            r.headers.set("location", loc)
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// The security headers on every answer, and the frame header left out where a redirect says so.
+pub fn hosts_after(req: cf.Request, move res: cf.Response) -> cf.Response needs { cf.Vars } {
+    let origin_h = if req.url.starts_with("https://") { "https://" } else { "" }
+    security_headers(mut res, origin_h, true)
+    if res.headers.get("x-vtodo-skip-frame") is .Some(_) {
+        let nh = cf.Headers.new()
+        for i in 0..res.headers.len() {
+            let (k, val) = res.headers.at(i)
+            let kl = std.text.ascii_lower_str(k)
+            if kl != "x-vtodo-skip-frame" && kl != "x-frame-options" { nh.add(k, val) }
+        }
+        res.headers = nh
+    }
+    res
+}

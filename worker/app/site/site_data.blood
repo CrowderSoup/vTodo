@@ -1,0 +1,178 @@
+/// Queries and small rules for the landing page, the waitlist and the admin panel.
+namespace vtodo
+
+/// One hit counter for a key, with the end of its window.
+@derive(sql.Table)
+@sql.Table(name: "site_rate_limit")
+struct SiteRateLimitRow {
+    @sql.Table(pk: true) pub key: str
+    pub resets_at: i64
+    pub count: i64
+}
+
+@derive(sql.Row)
+pub struct SiteRateRow {
+    pub resets_at: i64
+    pub count: i64
+}
+
+@derive(sql.Row)
+pub struct SiteIdRow {
+    pub id: i64
+}
+
+@derive(sql.Row)
+pub struct SiteModeRow {
+    pub signup_mode: str
+}
+
+@derive(sql.Row)
+pub struct SiteWaitingRow {
+    pub email: str
+    pub joined_at: str
+    pub invite_pending: bool
+    pub invited_before: bool
+}
+
+pub fn ask_site_rate(key: str) -> sql.Query {
+    let c = SiteRateLimitRow.c()
+    sql"SELECT ${c.resets_at} AS resets_at, ${c.count} AS count FROM ${SiteRateLimitRow.table()} WHERE ${c.key} = $key"
+}
+
+/// The count a window has at `now`.
+pub fn site_rate_count(row: Option<SiteRateRow>, now: i64) -> i64 {
+    match row {
+        .Some(r) => if now < r.resets_at { r.count } else { 0 },
+        .None => 0,
+    }
+}
+
+/// The next hit of a window: keep its end and add one while it lasts, else start it again.
+pub fn site_rate_next(row: Option<SiteRateRow>, now: i64, window: i64) -> SiteRateRow {
+    match row {
+        .Some(r) => if now < r.resets_at {
+            SiteRateRow { resets_at: r.resets_at, count: r.count + 1 }
+        } else {
+            SiteRateRow { resets_at: now + window, count: 1 }
+        },
+        .None => SiteRateRow { resets_at: now + window, count: 1 },
+    }
+}
+
+pub fn site_rate_exists_sure(key: str, resets_at: i64, count: i64) -> sql.Query {
+    let c = SiteRateLimitRow.c()
+    sql"SELECT 1 FROM ${SiteRateLimitRow.table()} WHERE ${c.key} = $key AND ${c.resets_at} = $resets_at AND ${c.count} = $count"
+}
+
+pub fn site_rate_absent_sure(key: str) -> sql.Query {
+    let c = SiteRateLimitRow.c()
+    sql"SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM ${SiteRateLimitRow.table()} WHERE ${c.key} = $key)"
+}
+
+pub fn site_rate_update(key: str, resets_at: i64, count: i64) -> sql.Query {
+    let c = SiteRateLimitRow.c()
+    sql"UPDATE ${SiteRateLimitRow.table()} SET ${c.resets_at} = $resets_at, ${c.count} = $count WHERE ${c.key} = $key"
+}
+
+pub fn site_rate_insert(key: str, resets_at: i64, count: i64) -> sql.Query {
+    let c = SiteRateLimitRow.c()
+    sql"INSERT INTO ${SiteRateLimitRow.table()} (${c.key}, ${c.resets_at}, ${c.count}) VALUES ($key, $resets_at, $count)"
+}
+
+/// One more invite sent in the hour from `now`, counting what is there when it is written.
+pub fn site_rate_invite_committed(key: str, now: i64) -> Vec<sql.Query> {
+    let c = SiteRateLimitRow.c()
+    [
+        sql"UPDATE ${SiteRateLimitRow.table()} SET ${c.resets_at} = ${now + 3600}, ${c.count} = CASE WHEN ${c.resets_at} > $now THEN ${c.count} + 1 ELSE 1 END WHERE ${c.key} = $key",
+        sql"INSERT OR IGNORE INTO ${SiteRateLimitRow.table()} (${c.key}, ${c.resets_at}, ${c.count}) VALUES ($key, ${now + 3600}, 1)",
+    ]
+}
+
+pub fn ensure_site_settings_row() -> sql.Query {
+    let c = SiteSettingsRow.c()
+    sql"INSERT OR IGNORE INTO ${SiteSettingsRow.table()} (${c.id}, ${c.signup_mode}) VALUES (1, 'open')"
+}
+
+pub fn ask_site_signup_mode() -> sql.Query {
+    let c = SiteSettingsRow.c()
+    sql"SELECT ${c.signup_mode} AS signup_mode FROM ${SiteSettingsRow.table()} WHERE ${c.id} = 1"
+}
+
+pub fn write_site_signup_mode(mode: str) -> sql.Query {
+    let c = SiteSettingsRow.c()
+    sql"UPDATE ${SiteSettingsRow.table()} SET ${c.signup_mode} = $mode WHERE ${c.id} = 1"
+}
+
+pub fn ask_pending_site_invites(now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT ${SiteInviteRow.cols()} FROM ${SiteInviteRow.table()}
+        WHERE ${c.accepted_at} IS NULL
+        AND CAST(COALESCE(strftime('%s', ${c.expires_at}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)
+        ORDER BY ${c.created_at} DESC"
+}
+
+pub fn ask_site_waitlist(now: str) -> sql.Query {
+    let w = WaitlistEntryRow.c()
+    let i = SiteInviteRow.c()
+    let e = EmailIdentityRow.c()
+    sql"SELECT ${w.email.of("w")} AS email, ${w.joined_at.of("w")} AS joined_at,
+            MAX(CASE WHEN ${i.id.of("i")} IS NOT NULL AND ${i.accepted_at.of("i")} IS NULL
+                AND CAST(COALESCE(strftime('%s', ${i.expires_at.of("i")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)
+                THEN 1 ELSE 0 END) AS invite_pending,
+            MAX(CASE WHEN ${i.id.of("i")} IS NOT NULL THEN 1 ELSE 0 END) AS invited_before
+        FROM ${WaitlistEntryRow.table()} w
+        LEFT JOIN ${SiteInviteRow.table()} i ON lower(${i.email.of("i")}) = lower(${w.email.of("w")})
+        LEFT JOIN ${EmailIdentityRow.table()} e ON lower(${e.email.of("e")}) = lower(${w.email.of("w")})
+        WHERE ${e.id.of("e")} IS NULL
+        GROUP BY ${w.id.of("w")}, ${w.email.of("w")}, ${w.joined_at.of("w")}
+        ORDER BY ${w.joined_at.of("w")}, ${w.id.of("w")}"
+}
+
+pub fn ask_site_email_identity(email: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"SELECT ${c.id} AS id FROM ${EmailIdentityRow.table()} WHERE lower(${c.email}) = lower($email) LIMIT 1"
+}
+
+pub fn ask_site_waitlist_entry(email: str) -> sql.Query {
+    let c = WaitlistEntryRow.c()
+    sql"SELECT ${c.id} AS id FROM ${WaitlistEntryRow.table()} WHERE ${c.email} = $email LIMIT 1"
+}
+
+pub fn insert_site_waitlist_entry(email: str, joined_at: str) -> sql.Query {
+    let c = WaitlistEntryRow.c()
+    sql"INSERT OR IGNORE INTO ${WaitlistEntryRow.table()} (${c.email}, ${c.joined_at}) VALUES ($email, $joined_at)"
+}
+
+pub fn insert_site_invite_row(email: str, invited_by: i64, created_at: str, expires_at: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    let no_accept: Option<str> = .None
+    sql"INSERT INTO ${SiteInviteRow.table()} (${c.email}, ${c.invited_by_id}, ${c.created_at}, ${c.expires_at}, ${c.accepted_at})
+        VALUES ($email, $invited_by, $created_at, $expires_at, $no_accept) RETURNING ${c.id}"
+}
+
+/// Removes the invite just inserted in the same batch.
+pub fn delete_last_site_invite() -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"DELETE FROM ${SiteInviteRow.table()} WHERE ${c.id} = (SELECT MAX(${c.id}) FROM ${SiteInviteRow.table()})"
+}
+
+pub fn site_session_update(key: str, data: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"UPDATE ${SessionRow.table()} SET ${c.session_data} = $data WHERE ${c.session_key} = $key"
+}
+
+pub fn site_session_sure(key: str, data: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"SELECT 1 FROM ${SessionRow.table()} WHERE ${c.session_key} = $key AND ${c.session_data} = $data"
+}
+
+/// The session data with one message added to `_messages`, as the flash left it.
+pub fn session_with_flash(raw: str, message: str, level: i64, tags: str) -> str {
+    let .Some(sess) = parse_json(raw) else { return raw.clone() }
+    let items: Vec<str> = match json_find(sess, "_messages") {
+        .Some(.List { items: old }) => [json_encode_value(old[i].clone(), false) for i in 0..old.len()],
+        _ => [],
+    }
+    items.push(json_obj([("message", json_str(message)), ("level", json_num(level)), ("tags", json_str(tags))]))
+    json_put(raw, "_messages", json_list(items))
+}

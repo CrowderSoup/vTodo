@@ -1,0 +1,167 @@
+/// The waitlist form and its confirmation links.
+namespace vtodo
+
+fn client_ip(req: cf.Request) -> str {
+    let xff = req.header("x-forwarded-for") ?? ""
+    if xff.len() > 0 {
+        let parts = [vsuite.trim(h) for h in xff.split(",")]
+        let hops = [h.clone() for h in parts if h.len() > 0]
+        if hops.len() > 0 { return hops[hops.len() - 1].clone() }
+    }
+    let cf = req.header("cf-connecting-ip") ?? ""
+    if cf.len() > 0 { return vsuite.trim(cf) }
+    "127.0.0.1"
+}
+
+fn confirm_decode(token: str, secret: str, now_epoch: i64) -> (bool, bool, str) {
+    if token.len() == 0 || token.len() > 4096 { return (false, false, "") }
+    let parts = token.split(":")
+    if parts.len() < 3 { return (false, false, "") }
+    let value = std.text.join([parts[i].clone() for i in 0..(parts.len() - 2)], ":")
+    let ts_text = parts[parts.len() - 2].clone()
+    let sig = parts[parts.len() - 1].clone()
+    let want = signed_text("${value}:${ts_text}", secret, "waitlist-confirm")
+    let same = std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(sig))
+    if !same { return (false, false, "") }
+    let ts = b62_decode(ts_text)
+    if ts <= 0 { return (false, false, "") }
+    if now_epoch - ts > 172800 { return (true, false, "") }
+    let .Some(bytes) = from_base64url(value) else { return (false, false, "") }
+    let json_text = std.text.from_utf8_lossy(bytes)
+    let .Some(v) = json_parse_text(json_text) else { return (false, false, "") }
+    match v {
+        std.json.Value.Str { value: email } => {
+            if email.len() == 0 { return (false, false, "") }
+            (false, true, email)
+        },
+        _ => (false, false, ""),
+    }
+}
+
+/// Writes for one hit of a counter, with the check that the row was what was read.
+fn rate_writes(key: str, old: Option<SiteRateRow>, next: SiteRateRow) -> (Vec<sql.Query>, Vec<sql.Query>) {
+    let writes: Vec<sql.Query> = []
+    let sure: Vec<sql.Query> = []
+    match old {
+        .Some(r) => {
+            writes.push(site_rate_update(key, next.resets_at, next.count))
+            sure.push(site_rate_exists_sure(key, r.resets_at, r.count))
+        },
+        .None => writes.push(site_rate_insert(key, next.resets_at, next.count)),
+    }
+    (writes, sure)
+}
+
+pub fn waitlist_page(ctx: PageCtx, method: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method == "GET" { return page_redirect("/#waitlist", ctx.origin) }
+    if method != "POST" {
+        let r = html_page(405, "", ctx.origin, false)
+        r.headers.set("allow", "GET, HEAD, POST")
+        return r
+    }
+    if !from_this_site(ctx.req, ctx.origin) { return refused_page(ctx.origin) }
+    let body = form_text(ctx.req)
+    let company = cf.form_param(body, "company") ?? ""
+    if company.len() > 0 { return html_page(200, waitlist_view("sent", "", ""), ctx.origin, true) }
+    let raw_email = cf.form_param(body, "email") ?? ""
+    let email = vsuite.normalize_email(raw_email)
+    if email.len() == 0 || email.len() > 254 || !vsuite.is_email(email) {
+        return site_landing_error(ctx.origin, raw_email, "Enter a valid email address.")
+    }
+    let ip = client_ip(ctx.req)
+    let now_epoch = ctx.now_ms / 1000
+    let ip_key = "waitlist_ip:$ip"
+    let email_key = "waitlist_email:$email"
+    let a = trip.ask([
+        ask_site_rate(ip_key.clone()),
+        ask_site_rate(email_key.clone()),
+        ask_site_email_identity(email.clone()),
+        ask_site_waitlist_entry(email.clone()),
+    ])?
+    let ip_old = a.first<SiteRateRow>()?
+    let email_old = a.first<SiteRateRow>()?
+    let known = a.first<SiteIdRow>()? is .Some(_)
+    let listed = a.first<SiteIdRow>()? is .Some(_)
+    let ip_next = site_rate_next(ip_old.clone(), now_epoch, 3600)
+    if ip_next.count > 8 {
+        let (writes, sure) = rate_writes(ip_key, ip_old, ip_next)
+        trip.write(sure, writes, [])?
+        return site_landing_error(ctx.origin, raw_email, "Too many tries. Give it a while, then try again.")
+    }
+    let email_next = site_rate_next(email_old.clone(), now_epoch, 86400)
+    if email_next.count > 3 {
+        let (ip_writes, ip_sure) = rate_writes(ip_key, ip_old, ip_next)
+        let (email_writes, email_sure) = rate_writes(email_key, email_old, email_next)
+        let writes = ip_writes
+        writes.append_move(email_writes)
+        let sure = ip_sure
+        sure.append_move(email_sure)
+        trip.write(sure, writes, [])?
+        return site_landing_error(ctx.origin, raw_email, "Too many tries. Give it a while, then try again.")
+    }
+    let (ip_writes, ip_sure) = rate_writes(ip_key, ip_old, ip_next)
+    let (email_writes, email_sure) = rate_writes(email_key, email_old, email_next)
+    let writes = ip_writes
+    writes.append_move(email_writes)
+    let sure = ip_sure
+    sure.append_move(email_sure)
+    trip.write(sure, writes, [])?
+    let kind = if known { "account" } else if listed { "already" } else { "new" }
+    let secret = cf.Vars.get("SECRET_KEY") ?? ""
+    let public_url = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let token = if kind == "new" {
+        let json_email = json_quote(email.clone(), true)
+        match django_dumps(json_email, secret, "waitlist-confirm", now_epoch) {
+            .Some(t) => t,
+            .None => return site_landing_error(ctx.origin, raw_email, "We couldn't send the confirmation email. Try again in a minute."),
+        }
+    } else { "" }
+    let (subject, text) = waitlist_letter(kind, email.clone(), public_url, token)
+    let mail_err = send_letter(mut trip, email, subject, text)?
+    if mail_err.len() > 0 {
+        return site_landing_error(ctx.origin, raw_email, "We couldn't send the confirmation email. Try again in a minute.")
+    }
+    html_page(200, waitlist_view("sent", "", ""), ctx.origin, true)
+}
+
+pub fn waitlist_confirm_route(ctx: PageCtx, path: str, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if !path.ends_with("/") {
+        if method != "GET" { return .None }
+        let qs = cf.Request.query_string(ctx.req)
+        let loc = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
+        let r = cf.Response.text(301, "")
+        r.headers.set("location", loc)
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        r.headers.set("content-length", "0")
+        r.headers.set("vary", "Cookie")
+        r.headers.set("x-vtodo-skip-frame", "1")
+        return .Some(r)
+    }
+    if method != "GET" {
+        let r = html_page(405, "", ctx.origin, false)
+        r.headers.set("allow", "GET, HEAD")
+        return .Some(r)
+    }
+    if path.len() <= 18 { return .None }
+    let rest = path[18..path.len() - 1].clone()
+    if rest.len() == 0 || rest.contains("/") { return .None }
+    let secret = cf.Vars.get("SECRET_KEY") ?? ""
+    let now_epoch = ctx.now_ms / 1000
+    let (expired, ok, email) = confirm_decode(rest, secret, now_epoch)
+    if expired {
+        let html = waitlist_view("error", "", "That link has expired. Join the list again and we'll send a new one.")
+        return .Some(html_page(400, html, ctx.origin, true))
+    }
+    if !ok {
+        let html = waitlist_view("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")
+        return .Some(html_page(400, html, ctx.origin, true))
+    }
+    let stored = vsuite.normalize_email(email)
+    if stored.len() == 0 {
+        let html = waitlist_view("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")
+        return .Some(html_page(400, html, ctx.origin, true))
+    }
+    trip.write([], [insert_site_waitlist_entry(stored.clone(), request_time(ctx.req))], [])?
+    let html = waitlist_view("confirmed", stored, "")
+    .Some(html_page(200, html, ctx.origin, true))
+}
