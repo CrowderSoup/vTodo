@@ -1,0 +1,231 @@
+/// Creating, changing and deleting projects from the API.
+namespace vtodo
+
+fn api_clean_project_name(raw: str) -> str {
+    let out = ""
+    let gap = false
+    for c in raw.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if out.len() > 0 { gap = true }
+        } else {
+            if gap { out.push(" "); gap = false }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+fn api_is_project_color(color: str) -> bool {
+    for c in color_names() { if c == color { return true } }
+    false
+}
+
+fn api_project_color_counts(rows: Vec<ProjectRow>) -> Vec<(str, i64)> {
+    let colors = color_names()
+    let out: Vec<(str, i64)> = []
+    for c in colors {
+        let n: i64 = 0
+        for r in rows.clone() { if r.color == c { n += 1 } }
+        out.push((c.clone(), n))
+    }
+    out
+}
+
+fn api_next_project_color(rows: Vec<ProjectRow>) -> str {
+    let counts = api_project_color_counts(rows)
+    let best = counts[0].0.clone()
+    let best_count = counts[0].1
+    for i in 1..counts.len() {
+        if counts[i].1 < best_count { best_count = counts[i].1; best = counts[i].0.clone() }
+    }
+    best
+}
+
+fn api_project_name_taken(rows: Vec<ProjectRow>, name: str, exclude_id: i64) -> bool {
+    let want = fold_case(name)
+    for r in rows { if r.id != exclude_id && fold_case(r.name.clone()) == want { return true } }
+    false
+}
+
+/// A project's open task count from the grouped counts.
+fn api_open_count_of(counts: Vec<ApiProjectCountRow>, pid: i64) -> i64 {
+    for c in counts { if c.project_id is .Some(x) && x == pid { return c.n } }
+    0
+}
+
+pub fn api_projects_write(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let wsval = api_workspace_value(ctx)
+    let rkey = api_receipt_key(ctx, "project_create")
+    let questions: Vec<sql.Query> = [ask_active_projects(wsval), ask_next_id("tasks_project")]
+    if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    match v.role(ws) {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "catalog"))?,
+        .Some(role) => if !role.can_write() {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "forbidden" }, "catalog"))?
+        },
+    }
+    if method != "POST" { return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))? }
+    let body_opt = api_body(ctx.req.clone())
+    let .Some(body) = body_opt else {
+        return api_read_done(ctx, mut trip, v, api_detail_reply(400, "JSON parse error."))?
+    }
+    let val = validate_project(body, false)
+    if val.err_json.len() > 0 {
+        return api_read_done(ctx, mut trip, v, api_json_reply(400, val.err_json.clone()))?
+    }
+    let active_rows = a.rows<ProjectRow>()?
+    let next = a.first<NextIdRow>()?
+    let new_id = if next is .Some(x) { x.id } else { 1 }
+    let rights = api_receipt_rights(v, [ws])
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    let name = api_clean_project_name(val.name.clone())
+    if val.name.len() == 0 || name.len() == 0 {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "name_required" }, "catalog"))?
+    }
+    if std.text.char_count(name.clone()) > 100 {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "name_too_long" }, "catalog"))?
+    }
+    if api_project_name_taken(active_rows.clone(), name.clone(), 0) {
+        let res = api_json_reply(400, json_obj([("name", json_list([json_str("There's already a project called ${name}.")]))]))
+        return api_read_done(ctx, mut trip, v, res)?
+    }
+    let chosen = if val.has_color { fold_case(vsuite.trim(val.color.clone())) } else { "" }
+    let color = if chosen.len() == 0 { api_next_project_color(active_rows) } else { chosen }
+    if !api_is_project_color(color.clone()) {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "bad_color" }, "catalog"))?
+    }
+    let now = request_time(ctx.req)
+    let project = ProjectRow {
+        id: new_id, name: name.clone(), color: color.clone(), is_archived: false,
+        created_at: now.clone(), created_by_id: .Some(v.actor_id), workspace_id: ws,
+    }
+    let out = api_project_json(project.clone(), 0)
+    let res = api_json_reply(201, std.json.encode<ApiProject>(out))
+    let c = ProjectRow.c()
+    let creator: Option<i64> = .Some(v.actor_id)
+    let insert_q = sql"INSERT INTO ${ProjectRow.table()} (${c.id}, ${c.name}, ${c.color}, ${c.is_archived}, ${c.created_at}, ${c.created_by_id}, ${c.workspace_id}) VALUES (${new_id}, $name, $color, 0, $now, $creator, ${ws})"
+    let writes: Vec<sql.Query> = [insert_q]
+    if v.touch_device { writes.push(api_device_touch_query(ctx, v.device_id)) }
+    for q in api_receipt_writes(ctx, rkey, rights, res) { writes.push(q.clone()) }
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    api_finish_written(ctx, v, res)
+}
+
+pub fn api_project_write_detail(ctx: PageCtx, mut trip: cf.Trip, pid: i64, method: str, norm: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let op = if method == "DELETE" { "project_delete" } else { "project_update" }
+    let rkey = if method == "PATCH" || method == "DELETE" { api_receipt_key(ctx, op) } else { "" }
+    let wsval = api_workspace_value(ctx)
+    let questions: Vec<sql.Query> = [
+        ask_api_project_in(wsval.clone(), pid), ask_active_projects(wsval.clone()), ask_api_project_counts(wsval),
+    ]
+    if method == "DELETE" {
+        questions.push(ask_project_tasks(pid))
+        if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    }
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    match v.role(ws) {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "catalog"))?,
+        .Some(role) => if !role.can_write() {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "forbidden" }, "catalog"))?
+        },
+    }
+    if method != "PATCH" && method != "DELETE" {
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    let project_opt = a.first<ProjectRow>()?
+    let active_rows = a.rows<ProjectRow>()?
+    let counts = a.rows<ApiProjectCountRow>()?
+    let task_ats: Vec<TaskAt> = if method == "DELETE" { a.rows<TaskAt>()? } else { [] }
+    let .Some(project) = project_opt else {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "project_not_found" }, "catalog"))?
+    }
+    if method == "DELETE" {
+        let rights = api_receipt_rights(v, [ws])
+        if rkey.len() > 0 {
+            let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+            if replay is .Some(r) { return r }
+        }
+        let res = api_no_content_reply()
+        let writes: Vec<sql.Query> = []
+        let c = TaskRow.c()
+        let no_project: Option<i64> = .None
+        writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.project_id} = $no_project WHERE ${c.project_id} = ${pid}")
+        let c2 = ProjectRow.c()
+        writes.push(sql"DELETE FROM ${ProjectRow.table()} WHERE ${c2.id} = ${pid}")
+        if v.touch_device { writes.push(api_device_touch_query(ctx, v.device_id)) }
+        for q in api_receipt_writes(ctx, rkey, rights, res) { writes.push(q.clone()) }
+        let _ = change_tasks(task_ats, mut trip, writes, [])?
+        return api_finish_written(ctx, v, res)
+    }
+    // PATCH: validate the body before the old operation's receipt lookup.
+    let body_opt = api_body(ctx.req.clone())
+    let .Some(body) = body_opt else {
+        return api_read_done(ctx, mut trip, v, api_detail_reply(400, "JSON parse error."))?
+    }
+    let val = validate_project(body, true)
+    if val.err_json.len() > 0 {
+        return api_read_done(ctx, mut trip, v, api_json_reply(400, val.err_json.clone()))?
+    }
+    let rights = api_receipt_rights(v, [ws])
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    let name = project.name.clone()
+    let color = project.color.clone()
+    let archived = project.is_archived
+    if val.has_name {
+        let cleaned = api_clean_project_name(val.name.clone())
+        if cleaned.len() == 0 {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "name_required" }, "catalog"))?
+        }
+        if std.text.char_count(cleaned.clone()) > 100 {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "name_too_long" }, "catalog"))?
+        }
+        name = cleaned
+        if api_project_name_taken(active_rows.clone(), name.clone(), pid) {
+            let res = api_json_reply(400, json_obj([("detail", json_list([json_str("There's already a project called ${name}.")]))]))
+            return api_read_done(ctx, mut trip, v, res)?
+        }
+    }
+    if val.has_color {
+        let chosen = fold_case(vsuite.trim(val.color.clone()))
+        if chosen.len() > 0 {
+            if !api_is_project_color(chosen.clone()) {
+                return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "bad_color" }, "catalog"))?
+            }
+            color = chosen
+        }
+    }
+    if val.has_arch {
+        archived = val.arch
+        if !archived && api_project_name_taken(active_rows, name.clone(), pid) {
+            let res = api_json_reply(400, json_obj([("detail", json_list([json_str("There's already a project called ${name}. Rename one first.")]))]))
+            return api_read_done(ctx, mut trip, v, res)?
+        }
+    }
+    let updated = ProjectRow {
+        id: project.id, name: name.clone(), color: color.clone(), is_archived: archived,
+        created_at: project.created_at.clone(), created_by_id: project.created_by_id, workspace_id: project.workspace_id,
+    }
+    let open = api_open_count_of(counts, pid)
+    let out = api_project_json(updated.clone(), open)
+    let res = api_json_reply(200, std.json.encode<ApiProject>(out))
+    let c = ProjectRow.c()
+    let update_q = sql"UPDATE ${ProjectRow.table()} SET ${c.name} = $name, ${c.color} = $color, ${c.is_archived} = $archived WHERE ${c.id} = ${pid}"
+    let writes: Vec<sql.Query> = [update_q]
+    if v.touch_device { writes.push(api_device_touch_query(ctx, v.device_id)) }
+    for q in api_receipt_writes(ctx, rkey, rights, res) { writes.push(q.clone()) }
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    api_finish_written(ctx, v, res)
+}

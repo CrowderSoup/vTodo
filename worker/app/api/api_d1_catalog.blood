@@ -237,7 +237,10 @@ fn api_status_detail(ctx: PageCtx, mut trip: cf.Trip, norm: str, method: str) ->
     let slug = norm["/api/v1/statuses/".len()..norm.len()].clone()
     if slug.contains("/") || slug.len() == 0 { return api_after_gate_not_found(ctx, mut trip)? }
     let wsval = api_workspace_value(ctx)
-    let (v, a) = api_visit(ctx, mut trip, [ask_api_status_by_slug(wsval, slug.clone())])?
+    let rkey = if method == "PATCH" { api_receipt_key(ctx, "status_patch") } else { "" }
+    let questions: Vec<sql.Query> = [ask_api_status_by_slug(wsval, slug.clone())]
+    if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    let (v, a) = api_visit(ctx, mut trip, questions)?
     let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
     let (_, ws) = v.operation_workspace()
     if method == "GET" || method == "HEAD" {
@@ -258,13 +261,55 @@ fn api_status_detail(ctx: PageCtx, mut trip: cf.Trip, norm: str, method: str) ->
     }
     if method != "PATCH" { return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))? }
     let row = a.first<TaskStatusRow>()?
-    match row {
-        .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("status_not_found"), "catalog"))?,
-        .Some(r) => return api_status_patch(ctx, mut trip, v, r, slug)?,
+    let .Some(status_row) = row else {
+        return api_read_done(ctx, mut trip, v, api_refusal(task_no("status_not_found"), "catalog"))?
     }
+    let body_opt = api_body(ctx.req.clone())
+    let .Some(body_val) = body_opt else {
+        return api_read_done(ctx, mut trip, v, api_detail_reply(400, "JSON parse error."))?
+    }
+    let .Object { keys, values } = body_val else {
+        return api_read_done(ctx, mut trip, v, api_detail_reply(400, "Invalid data."))?
+    }
+    let has_color = false
+    let color_v = std.json.Value.Null
+    for i in 0..keys.len() { if keys[i] == "color" { has_color = true; color_v = values[i].clone() } }
+    let color_s = ""
+    if has_color {
+        match color_v.clone() {
+            .Null => return api_read_done(ctx, mut trip, v, api_json_reply(400, json_obj([("color", json_list([json_str("This field may not be null.")]))])))?,
+            .Str { value } => color_s = value,
+            .Number { value } => color_s = value.text,
+            .Bool { value } => color_s = if value { "True" } else { "False" },
+            _ => return api_read_done(ctx, mut trip, v, api_json_reply(400, json_obj([("color", json_list([json_str("Not a valid string.")]))])))?,
+        }
+    }
+    if has_color && !valid_color(color_s) {
+        return api_read_done(ctx, mut trip, v, api_json_reply(400, json_obj([("color", json_list([json_str("Enter a valid color: empty or #RRGGBB.")]))])))?
+    }
+    let rights = api_receipt_rights(v, [ws])
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    let new_color = if has_color { color_s.clone() } else { status_row.color.clone() }
+    let out = ViewStatus {
+        id: status_row.id, name: status_row.name.clone(), slug: status_row.slug.clone(),
+        order: status_row.order, color: new_color.clone(), is_done: status_row.is_done,
+    }
+    let res = api_json_reply(200, std.json.encode<ViewStatus>(out))
+    let writes: Vec<sql.Query> = []
+    if has_color {
+        let c = TaskStatusRow.c()
+        writes.push(sql"UPDATE ${TaskStatusRow.table()} SET ${c.color} = $new_color WHERE ${c.id} = ${status_row.id}")
+    }
+    if v.touch_device { writes.push(api_device_touch_query(ctx, v.device_id)) }
+    for q in api_receipt_writes(ctx, rkey, rights, res) { writes.push(q.clone()) }
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    api_finish_written(ctx, v, res)
 }
 
-fn api_project_json(r: ProjectRow, open_tasks: i64) -> ApiProject {
+pub fn api_project_json(r: ProjectRow, open_tasks: i64) -> ApiProject {
     ApiProject {
         id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived,
         open_tasks: open_tasks, created_at: utc_text(r.created_at),
