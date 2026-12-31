@@ -154,64 +154,52 @@ pub fn create_task(o: cf.Durable, ask: TaskNew) -> i64 needs { sql.Db, cf.Storag
     id
 }
 
+/// What the arguments of `task_create` ask for.
+fn new_task_from(args: std.json.Value) -> TaskNew fails { TaskRefused } {
+    if !has_arg(args, "title") { fail task_no("title_required") }
+    if json_at(args, "title") is .Null { fail task_no("title_null") }
+    let user_id = i64_arg(args, "user_id", 0)
+    let due_date = vsuite.trim(str_arg(args, "due_date", ""))
+    let due_time = vsuite.trim(str_arg(args, "due_time", ""))
+    TaskNew {
+        user_id, actor_id: i64_arg(args, "actor_id", user_id), workspace_id: i64_arg(args, "workspace_id", 0),
+        source: str_arg(args, "source", "web"), now: str_arg(args, "now", ""),
+        title: str_arg(args, "title", ""), notes: str_arg(args, "notes", ""), status: str_arg(args, "status", "todo"),
+        due_date: if due_date.len() > 0 { .Some(due_date) } else { .None },
+        due_time: if due_time.len() > 0 { .Some(due_time) } else { .None },
+        duration_minutes: whole_number(args, "duration_minutes", "bad_duration_type")?,
+        recurrence_days: whole_number(args, "recurrence_days", "bad_recurrence_days_type")?,
+        recurrence_from: if has_arg(args, "recurrence_from") { str_arg(args, "recurrence_from", "") } else { "completion" },
+        tags: raw_json_arg(args, "tags") ?? "[]", is_archived: value_bool(json_at(args, "is_archived")) ?? false,
+        project_id: i64_arg(args, "project_id", 0), assignee_id: i64_arg(args, "assignee_id", 0),
+        field_values: raw_json_arg(args, "custom_fields"), field_reasons: raw_json_arg(args, "field_reasons"),
+    }
+}
+
+/// The whole number that `key` has; none when it's empty or not there. Anything else is refused with `code`.
+fn whole_number(args: std.json.Value, key: str, code: str) -> Option<i64> fails { TaskRefused } {
+    let value = json_at(args, key)
+    if value is .Null { return .None }
+    if value is .Str { value: text } && vsuite.trim(text).len() == 0 { return .None }
+    let .Some(number) = value_i64(value) else { fail task_no(code) }
+    .Some(number)
+}
+
+/// What `key` has as JSON text, if it's there.
+fn raw_json_arg(args: std.json.Value, key: str) -> Option<str> {
+    if has_arg(args, key) { .Some(json_encode_value(json_at(args, key), false)) } else { .None }
+}
+
 /// The operation `task_create`.
 pub fn task_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let user_id = i64_arg(args, "user_id", 0)
-    let actor_id = i64_arg(args, "actor_id", user_id)
-    let source = str_arg(args, "source", "web")
-    let now = str_arg(args, "now", "")
-    let workspace_id = i64_arg(args, "workspace_id", 0)
-    try { let _ = active_workspace_for_write(user_id, workspace_id)? } catch {
+    let id = try {
+        let _ = active_workspace_for_write(user_id, i64_arg(args, "workspace_id", 0))?
+        create_task(o, new_task_from(args)?)?
+    } catch {
         TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
-    if !has_arg(args, "title") { return json_err("title_required") }
-    if json_at(args, "title") is .Null { return json_err("title_null") }
-    let title = str_arg(args, "title", "")
-    let notes = str_arg(args, "notes", "")
-    let status = str_arg(args, "status", "todo")
-    let due_date_raw = vsuite.trim(str_arg(args, "due_date", ""))
-    let due_time_raw = vsuite.trim(str_arg(args, "due_time", ""))
-    let duration: Option<i64> = if has_arg(args, "duration_minutes") {
-        let dv = json_at(args, "duration_minutes")
-        let empty_string = match dv.clone() { .Str { value } => vsuite.trim(value).len() == 0, _ => false }
-        if dv is .Null || empty_string { .None } else {
-            match value_i64(dv) {
-                .Some(d) => .Some(d),
-                .None => return task_refused_json(task_no("bad_duration_type")),
-            }
-        }
-    } else { .None }
-    let recurrence_days: Option<i64> = if has_arg(args, "recurrence_days") {
-        let rv = json_at(args, "recurrence_days")
-        let empty_string = match rv.clone() { .Str { value } => vsuite.trim(value).len() == 0, _ => false }
-        if rv is .Null || empty_string { .None } else {
-            match value_i64(rv) {
-                .Some(d) => .Some(d),
-                .None => return task_refused_json(task_no("bad_duration_type")),
-            }
-        }
-    } else { .None }
-    let recurrence_from = if has_arg(args, "recurrence_from") { str_arg(args, "recurrence_from", "") } else { "completion" }
-    let tags = if has_arg(args, "tags") { json_encode_value(json_at(args, "tags"), false) } else { "[]" }
-    let is_archived = value_bool(json_at(args, "is_archived")) ?? false
-    let project_id = i64_arg(args, "project_id", 0)
-    let assignee_id = i64_arg(args, "assignee_id", 0)
-    let field_values: Option<str> = if has_arg(args, "custom_fields") { .Some(json_encode_value(json_at(args, "custom_fields"), false)) } else { .None }
-    let field_reasons: Option<str> = if has_arg(args, "field_reasons") { .Some(json_encode_value(json_at(args, "field_reasons"), false)) } else { .None }
-    let ask = TaskNew {
-        user_id: user_id, actor_id: actor_id, title: title, workspace_id: workspace_id, source: source.clone(),
-        now: now.clone(), notes: notes, status: status,
-        due_date: if due_date_raw.len() > 0 { .Some(due_date_raw) } else { .None },
-        due_time: if due_time_raw.len() > 0 { .Some(due_time_raw) } else { .None },
-        duration_minutes: duration, recurrence_days: recurrence_days, recurrence_from: recurrence_from, tags: tags,
-        is_archived: is_archived, project_id: project_id, assignee_id: assignee_id,
-        field_values: field_values, field_reasons: field_reasons,
-    }
-    let id = try { create_task(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
-        _ => ?,
-    }
-    json_ok([("task", task_json_for(o, id, actor_id, now)?)])
+    json_ok([("task", task_json_for(o, id, i64_arg(args, "actor_id", user_id), str_arg(args, "now", ""))?)])
 }
