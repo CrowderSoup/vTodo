@@ -1,0 +1,329 @@
+/// The task panel and create forms: field inputs, contexts and comments posting.
+namespace vtodo
+
+fn obj_posted_count(obj_json: str) -> i64 {
+    let .Some(v) = parse_json(obj_json.clone()) else { return 0 }
+    match v { .Object { keys, values } => keys.len().to_i64(), _ => 0 }
+}
+
+fn obj_py_str_field(v: std.json.Value) -> str {
+    match v {
+        .Null => "".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { .. } => "[]".clone(),
+        .Object { .. } => "{}".clone(),
+    }
+}
+
+fn field_inputs_data(o: cf.Durable, ws: i64, fv_text: str, fr_text: str, posted_json: str) -> Vec<FieldInputJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let rows = page_fields(o, ws)?
+    let people = assignable_rows(o, ws)?
+    let fv_doc = parse_json(fv_text.clone()) ?? std.json.Value.Null
+    let fr_doc = parse_json(fr_text.clone()) ?? std.json.Value.Null
+    let posted_doc = parse_json(posted_json.clone()) ?? std.json.Value.Null
+    let items: Vec<FieldInputJson> = []
+    for r in rows {
+        let fid = r.id
+        let name = r.name.clone()
+        let kind = r.kind.clone()
+        let ask = r.ask_reason
+        let key = "f${fid}"
+        let cur = ""
+        match json_find(posted_doc.clone(), key.clone()) {
+            .Some(v) => cur = obj_py_str_field(v),
+            .None => match json_find(fv_doc.clone(), key.clone()) {
+                .Some(.Null) | .None => {},
+                .Some(v) => {
+                    if kind == "checkbox" { cur = "yes".clone() }
+                    else { cur = obj_py_str_field(v) }
+                },
+            },
+        }
+        let reason = ""
+        match json_find(fr_doc.clone(), key.clone()) {
+            .Some(.Str { value }) => reason = value,
+            .Some(.Number { value }) => reason = value.text,
+            _ => {},
+        }
+        let reason_value = ""
+        match json_find(posted_doc.clone(), "reason_${key}".clone()) {
+            .Some(.Str { value }) => reason_value = value,
+            .Some(.Number { value }) => reason_value = value.text,
+            _ => {},
+        }
+        let choices: Vec<FieldInputChoice> = []
+        if kind == "select" {
+            let opts = view_options(r.options.clone())
+            for opt in opts.clone() {
+                choices.push(FieldInputChoice { value: opt.id.clone(), label: opt.label.clone() })
+            }
+        } else if kind == "person" {
+            for pi in 0..people.len() {
+                let p = people[pi].clone()
+                let nm = obj_user_name2(p.display_name.clone(), p.username.clone())
+                let extra = if p.kind == "agent" { " (agent)" } else { "" }
+                choices.push(FieldInputChoice { value: "${p.id}", label: "${nm}${extra}" })
+            }
+        }
+        items.push(FieldInputJson {
+            id: fid, field_name: name, kind, ask_reason: ask, key: key.clone(),
+            input_name: "field_${key}", reason_name: "field_reason_${key}",
+            current: cur, reason, reason_value, choices,
+        })
+    }
+    items
+}
+
+pub fn obj_field_inputs_json(o: cf.Durable, ws: i64, fv_text: str, fr_text: str, posted_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<FieldInputJson>>(field_inputs_data(o, ws, fv_text, fr_text, posted_json)?)
+}
+
+pub fn obj_task_fv_fr(o: cf.Durable, task_id: i64, ws: i64) -> (str, str, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(t) = task_fv_fr_row(o, task_id, ws)? else { return ("{}".clone(), "{}".clone(), "null".clone()) }
+    let fv = match t.field_values.clone() { .Some(v) => v, .None => "{}".clone() }
+    let fr = match t.field_reasons.clone() { .Some(v) => v, .None => "{}".clone() }
+    let task_json = obj_task_json(o, task_id, ws, 0, "2026-11-01T07:45:00Z")?
+    (fv, fr, task_json)
+}
+
+pub fn obj_active_name(o: cf.Durable, active_ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    workspace_name(o, active_ws)? ?? ""
+}
+
+fn task_context_data(o: cf.Durable, uid: i64, task_id: i64, task_ws: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, att_enabled: bool) -> Option<TaskContext> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(row) = task_detail(o, task_id, task_ws, now_iso.clone())? else { return .None }
+    let task = task_json_from_row(row)
+    let st_rows = catalog_statuses(o, active_ws)?
+    let (done_slug, active_slug) = status_pair_from_rows(st_rows.clone())
+    let statuses: Vec<ViewStatus> = []
+    for r in st_rows { statuses.push(status_out(r)) }
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let parsed_inputs = field_inputs_data(o, task_ws, task.field_values.clone(), task.field_reasons.clone(), "{}".clone())?
+    let fields = fields_data(o, task_ws)?
+    let users: Vec<UserJson> = []
+    for r in all_people(o)? { users.push(UserJson { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: false }) }
+    let projects: Vec<ViewProject> = []
+    for r in task_projects_ordered(o, task_ws)? { projects.push(ViewProject { id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived }) }
+    let nav = project_nav_data(o, uid, active_ws)?
+    let assignees = assignees_data(o, uid, task_ws)?
+    let atts = attachments_data(o, task_id, 0)?
+    let comments = comments_data(o, task_id)?
+    let activity = activity_data(o, task_id, task_ws)?
+    let deps = dependencies_data(o, task_id, task_ws)?
+    .Some(TaskContext {
+        field_inputs: parsed_inputs, task, board_id, statuses, fields, users, projects,
+        known_tags: known_tags_data(o, task_ws)?, assignee_options: assignees, project_nav: nav,
+        done_slug, active_slug, today: today.clone(), tz: tz.clone(), project_scope: scope,
+        can_write_workspace: can_write, can_admin_workspace: can_admin, viewer_id: uid,
+        attachments: atts, attachments_enabled: att_enabled, comments, activity, deps, saved: .None,
+    })
+}
+
+pub fn obj_task_ctx(o: cf.Durable, uid: i64, task_id: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = now_epoch
+    let .Some(ctx) = task_context_data(o, uid, task_id, active_ws, active_ws, can_write, can_admin, sess, today, tz, now_iso, att_enabled)? else { return "null".clone() }
+    std.json.encode<TaskContext>(ctx)
+}
+
+pub fn obj_create_ctx(o: cf.Durable, uid: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, lane_param: str, form_values_json: str, posted_fields_json: str, form_error: str, on_my_work: bool, on_calendar: bool, today: str, tz: str, now_iso: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = now_iso
+    let st_rows = catalog_statuses(o, active_ws)?
+    let statuses: Vec<ViewStatus> = []
+    for r in st_rows.clone() { statuses.push(status_out(r)) }
+    let (done_slug, active_slug) = status_pair_from_rows(st_rows.clone())
+    let lane_key = "".clone()
+    let lane_name = "your board".clone()
+    let lane_status = "".clone()
+    let (lkind, lpk, _lv) = parse_lane_key(lane_param.clone())
+    if lkind == "status" {
+        for i in 0..st_rows.len() {
+            let r = st_rows[i].clone()
+            if r.id == lpk {
+                lane_key = "status:${r.id}".clone()
+                lane_name = r.name.clone()
+                lane_status = r.slug.clone()
+            }
+        }
+    }
+    if lane_status.len() == 0 {
+        let found_lane = false
+        for i in 0..st_rows.len() {
+            let r = st_rows[i].clone()
+            if r.slug == "todo" {
+                lane_key = "status:${r.id}".clone()
+                lane_name = r.name.clone()
+                lane_status = r.slug.clone()
+                found_lane = true
+                break
+            }
+        }
+        if !found_lane {
+            if st_rows.len() > 0 {
+                let r = st_rows[0].clone()
+                lane_key = "status:${r.id}".clone()
+                lane_name = r.name.clone()
+                lane_status = r.slug.clone()
+            } else {
+                lane_status = "todo".clone()
+            }
+        }
+    }
+    let lane_status_name = lane_status.clone()
+    for i in 0..st_rows.len() {
+        let r = st_rows[i].clone()
+        if r.slug == lane_status { lane_status_name = r.name.clone() }
+    }
+    let fv = parse_json(form_values_json.clone()) ?? std.json.Value.Null
+    let title_value = str_arg(fv.clone(), "title", "")
+    let notes_value = str_arg(fv.clone(), "notes", "")
+    let due_value = str_arg(fv.clone(), "due_date", "")
+    let tags_value = str_arg(fv.clone(), "tags", "")
+    let rec_days_value = str_arg(fv.clone(), "recurrence_days", "")
+    let rec_from_value = { let x = str_arg(fv.clone(), "recurrence_from", ""); if x.len() == 0 { "completion".clone() } else { x } }
+    let assignee_value = str_arg(fv.clone(), "assignee", "")
+    let (board_id, scope) = obj_active_scope(o, sess, active_ws)?
+    let chosen_project = str_arg(fv.clone(), "project", "")
+    if !has_arg(fv.clone(), "project") {
+        let project_pick = ""
+        if is_digits(scope.clone()) {
+            let pid = try { std.num.parse_i64(scope.clone())? } catch { _ => -1 }
+            if pid >= 0 && project_is_active(o, active_ws, pid)? { project_pick = scope.clone() }
+        }
+        chosen_project = project_pick
+    }
+    let prows = sort_projects_lower_name(projects_of_workspace(o, active_ws, false)?)
+    let proj_opts: Vec<NamedIdJson> = []
+    for r in prows { proj_opts.push(NamedIdJson { id: r.id, name: r.name.clone() }) }
+    let inputs = field_inputs_data(o, active_ws, "{}".clone(), "{}".clone(), posted_fields_json.clone())?
+    let assignees = assignees_data(o, uid, active_ws)?
+    let users: Vec<UserJson> = []
+    for r in all_people(o)? { users.push(UserJson { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: false }) }
+    std.json.encode<CreateContext>(CreateContext {
+        board_id, statuses, fields: fields_data(o, active_ws)?, users,
+        done_slug, active_slug, today: today.clone(), tz: tz.clone(),
+        selected_lane_param: lane_key.clone(), selected_lane_name: lane_name.clone(),
+        selected_status: lane_status.clone(), selected_status_name: lane_status_name.clone(),
+        title_value: title_value.clone(), notes_value: notes_value.clone(), due_date_value: due_value.clone(),
+        tags_value: tags_value.clone(), known_tags: known_tags_data(o, active_ws)?,
+        assignee_options: assignees, assignee_value: assignee_value.clone(),
+        project_options: proj_opts, project_value: chosen_project.clone(),
+        recurrence_days_value: rec_days_value.clone(), recurrence_from_value: rec_from_value.clone(),
+        form_error: form_error.clone(), field_inputs: inputs, on_my_work, on_calendar,
+        active_workspace_name: obj_active_name(o, active_ws)?, can_write_workspace: can_write,
+        can_admin_workspace: can_admin, viewer_id: uid, project_scope: scope, fresh: true,
+    })
+}
+
+pub fn obj_posted_fields(o: cf.Durable, ws: i64, p: std.json.Value) -> (str, str, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let ids = task_field_ids(o, ws)?
+    let vals = std.json.object()
+    let reasons = std.json.object()
+    let posted = std.json.object()
+    for fid in ids {
+        let key = "f${fid}"
+        let name = "field_${key}"
+        if !param_has(p.clone(), name.clone()) { continue }
+        let raw = vsuite.trim(param_get(p.clone(), name.clone()))
+        vals.push(key.clone(), std.json.Value.Str { value: raw.clone() })
+        posted.push(key.clone(), std.json.Value.Str { value: raw.clone() })
+        let rname = "field_reason_${key}"
+        if param_has(p.clone(), rname.clone()) {
+            let reason = vsuite.trim(param_get(p.clone(), rname.clone()))
+            if reason.len() > 0 {
+                reasons.push(key.clone(), std.json.Value.Str { value: reason.clone() })
+                posted.push("reason_${key}", std.json.Value.Str { value: reason.clone() })
+            }
+        }
+    }
+    (std.json.Value.encode(vals.finish()), std.json.Value.encode(reasons.finish()), std.json.Value.encode(posted.finish()))
+}
+
+pub fn obj_tags_equal(a_json: str, b_json: str) -> bool {
+    let .Some(a) = parse_json(a_json.clone()) else { return false }
+    let .Some(b) = parse_json(b_json.clone()) else { return false }
+    let .List { items: ai } = a else { return false }
+    let .List { items: bi } = b else { return false }
+    if ai.len() != bi.len() { return false }
+    for i in 0..ai.len() {
+        let .Str { value: av } = ai[i].clone() else { return false }
+        let .Str { value: bv } = bi[i].clone() else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+pub fn obj_fix_ical_uid(o: cf.Durable, tid: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(raw_uid) = task_ical_uid(o, tid)? else { return false }
+    if raw_uid.len() != 36 { return false }
+    let fixed = "${raw_uid[0..14]}4${raw_uid[15..19]}8${raw_uid[20..36]}"
+    set_task_ical_uid(o, tid, fixed)?
+    true
+}
+
+pub fn obj_task_ctx_any(o: cf.Durable, uid: i64, task_id: i64, task_ws: i64, active_ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = now_epoch
+    let .Some(ctx) = task_context_data(o, uid, task_id, task_ws, active_ws, can_write, can_admin, sess, today, tz, now_iso, att_enabled)? else { return "null".clone() }
+    std.json.encode<TaskContext>(ctx)
+}
+
+fn apply_task_patch(task: TaskJson, patch: std.json.Value) -> TaskJson {
+    let out = task.clone()
+    match patch {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let val = values[i].clone()
+                if key == "title" {
+                    match val { .Str { value } => out.title = value, _ => {} }
+                } else if key == "notes" {
+                    match val { .Str { value } => out.notes = value, _ => {} }
+                } else if key == "due_date" {
+                    match val { .Null => out.due_date = .None, .Str { value } => out.due_date = .Some(value), _ => {} }
+                } else if key == "tags" {
+                    match val { .Str { value } => out.tags = value, _ => {} }
+                } else if key == "recurrence_days" {
+                    match val {
+                        .Null => out.recurrence_days = .None,
+                        .Number { value } => match task_parse_i64_opt(value.text.clone()) { .Some(n) => out.recurrence_days = .Some(n), .None => {} },
+                        _ => {},
+                    }
+                } else if key == "recurrence_from" {
+                    match val { .Str { value } => out.recurrence_from = value, _ => {} }
+                } else if key == "assignee_id" {
+                    match val {
+                        .Null => out.assignee_id = .None,
+                        .Number { value } => match task_parse_i64_opt(value.text.clone()) { .Some(n) => out.assignee_id = .Some(n), .None => {} },
+                        _ => {},
+                    }
+                } else if key == "project_id" {
+                    match val {
+                        .Null => out.project_id = .None,
+                        .Number { value } => match task_parse_i64_opt(value.text.clone()) { .Some(n) => out.project_id = .Some(n), .None => {} },
+                        _ => {},
+                    }
+                } else if key == "status" {
+                    match val { .Str { value } => out.status = value, _ => {} }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn obj_panel_edit_error_ctx(o: cf.Durable, uid: i64, task_id: i64, ws: i64, can_write: bool, can_admin: bool, sess: std.json.Value, today: str, tz: str, now_iso: str, now_epoch: i64, att_enabled: bool, patch_json: str, posted_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = now_epoch
+    let .Some(base) = task_context_data(o, uid, task_id, ws, ws, can_write, can_admin, sess, today, tz, now_iso, att_enabled)? else { return "null".clone() }
+    let pdoc = parse_json(patch_json.clone()) ?? std.json.Value.Null
+    let patched_task = apply_task_patch(base.task.clone(), pdoc)
+    let (fv, fr, _task_json) = obj_task_fv_fr(o, task_id, ws)?
+    let inputs = field_inputs_data(o, ws, fv, fr, posted_json)?
+    let saved = SavedContext { task: base.task.clone(), field_inputs: base.field_inputs.clone() }
+    let edited_ctx = base
+    edited_ctx.task = patched_task
+    edited_ctx.field_inputs = inputs
+    edited_ctx.saved = .Some(saved)
+    std.json.encode<TaskContext>(edited_ctx)
+}

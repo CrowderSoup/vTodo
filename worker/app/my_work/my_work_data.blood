@@ -19,7 +19,111 @@ pub struct MyWorkVisitor {
     pub sess_changed: bool = false
 }
 
-/// Session, account, time zone and active workspace, as Django's middlewares leave them.
+@derive(std.Json)
+pub struct MyWorkRowJson {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub status: str = ""
+    pub due_date: str = ""
+    pub due_time: str = ""
+    @std.Json(raw: true)
+    pub tags: str = "[]"
+    pub completed: bool = false
+    pub project_id: i64 = 0
+    pub project_name: str = ""
+    pub project_color: str = ""
+    pub workspace_id: i64 = 0
+    pub workspace_name: str = ""
+    pub workspace_kind: str = ""
+    pub blocker_count: i64 = 0
+    pub can_write: bool = false
+}
+
+@derive(std.Json)
+pub struct MyWorkGroupJson {
+    pub key: str = ""
+    pub label: str = ""
+    @std.Json(omit_empty: true)
+    pub count: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub tasks: Vec<MyWorkRowJson> = []
+}
+
+@derive(std.Json)
+pub struct MyWorkOut {
+    pub groups: Vec<MyWorkGroupJson> = []
+    pub today: str = ""
+    pub overdue_count: i64 = 0
+    pub today_count: i64 = 0
+}
+
+@derive(std.Json)
+pub struct MyWorkLaterData {
+    pub tasks: Vec<MyWorkRowJson> = []
+    pub more: bool = false
+    pub today: str = ""
+}
+
+@derive(std.Json)
+pub struct MyWorkPageData {
+    pub frame: MyWorkFrameOut = MyWorkFrameOut {}
+    pub mywork: MyWorkOut = MyWorkOut {}
+}
+
+@derive(std.Json)
+pub struct MyWorkCompleteData {
+    pub mywork: MyWorkOut = MyWorkOut {}
+    pub title: str = ""
+}
+
+@derive(std.Json)
+pub struct MyWorkEmptyData {}
+
+@derive(std.Json)
+pub struct MyWorkPageAnswer {
+    pub ok: bool = true
+    pub session_changed: bool = false,
+    pub data: MyWorkPageData = MyWorkPageData {}
+}
+
+@derive(std.Json)
+pub struct MyWorkLaterAnswer {
+    pub ok: bool = true
+    pub session_changed: bool = false,
+    pub data: MyWorkLaterData = MyWorkLaterData {}
+}
+
+@derive(std.Json)
+pub struct MyWorkCheckAnswer {
+    pub ok: bool = true
+    pub session_changed: bool = false,
+    pub data: MyWorkEmptyData = MyWorkEmptyData {}
+}
+
+@derive(std.Json)
+pub struct MyWorkCompleteAnswer {
+    pub ok: bool = true
+    pub session_changed: bool = false,
+    pub data: MyWorkCompleteData = MyWorkCompleteData {}
+}
+
+@derive(std.Json)
+pub struct MyWorkRawAnswer {
+    pub ok: bool = true
+    pub session_changed: bool = false,
+    @std.Json(raw: true)
+    pub data: str = "{}"
+}
+
+@derive(std.Json)
+pub struct MyWorkRefusalOut {
+    pub ok: bool = false
+    pub status: i64 = 500
+}
+
+/// Session, account, time zone and active workspace for a request.
 /// status 401: not signed in. status 404: an X-Workspace-Id that isn't one of theirs.
 /// Writes nothing: keep_session does, after the caller's own checks.
 pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor needs { sql.Db, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
@@ -27,15 +131,13 @@ pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor nee
     if token.len() == 0 { return MyWorkVisitor {} }
     let now_iso = str_arg(args.clone(), "now_iso", "")
     let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    let rows = o.sql("SELECT session_data FROM django_session WHERE session_key = ? AND CAST(COALESCE(strftime('%s', expire_date), '0') AS INTEGER) > CAST(strftime('%s', ?) AS INTEGER)", [text_value(key.clone()), text_value(now_iso)])?
-    if rows.len() == 0 { return MyWorkVisitor {} }
-    let sess = rows[0].text("session_data")
+    let .Some(sess) = my_work_session(o, key.clone(), now_iso)? else { return MyWorkVisitor {} }
     let .Some(doc) = parse_json(sess.clone()) else { return MyWorkVisitor {} }
     let uid = i64_arg(doc.clone(), "user_id", 0)
     if uid <= 0 { return MyWorkVisitor {} }
-    let urows = o.sql("SELECT is_active, timezone FROM users_user WHERE id = ?", [int_value(uid)])?
-    if urows.len() == 0 || urows[0].int("is_active") == 0 { return MyWorkVisitor {} }
-    let zone = urows[0].text("timezone")
+    let .Some(urow) = my_work_user(o, uid)? else { return MyWorkVisitor {} }
+    if !urow.is_active { return MyWorkVisitor {} }
+    let zone = urow.timezone.clone()
     let tz = if zone.len() > 0 && zone_valid(zone.clone()) { zone } else { "UTC".clone() }
     let now_sec = i64_arg(args.clone(), "now_sec", 0)
     let wall = try { epoch_to_wall(tz.clone(), now_sec)? } catch { cf.BindingError { .. } => now_iso.clone() }
@@ -58,9 +160,7 @@ pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor nee
 }
 
 pub fn keep_session(o: cf.Durable, who: MyWorkVisitor) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if who.sess_changed {
-        o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [text_value(who.sess.clone()), text_value(who.key.clone())])?
-    }
+    if who.sess_changed { update_session_data(o, who.key.clone(), who.sess.clone())? }
 }
 
 /// The key Postgres' en_US collation orders Lower(name) by: vendored shared vsuite.en_us_key.
@@ -82,15 +182,15 @@ pub fn name_order(a: str, a_id: i64, b: str, b_id: i64) -> std.Ordering {
 /// {id: rank} for ordering rows by their workspace's name; equal names share a rank.
 pub fn name_ranks(mut names: Vec<MyWorkName>) -> str {
     names.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key.clone(), 0, b.key.clone(), 0) }
-    let out: Vec<(str, str)> = []
+    let out = std.json.object()
     let rank: i64 = 0
     let last = ""
     for i in 0..names.len() {
         if i > 0 && names[i].key != last { rank += 1 }
         last = names[i].key.clone()
-        out.push(("${names[i].id}", json_num(rank)))
+        out.push("${names[i].id}", std.json.Value.from_i64(rank))
     }
-    json_obj(out)
+    std.json.Value.encode(out.finish())
 }
 
 pub struct MyWorkScope {
@@ -104,19 +204,19 @@ pub struct MyWorkScope {
 /// The workspaces they are in, which they can write, and which have only one member (mine_q).
 pub fn my_work_scope(o: cf.Durable, uid: i64) -> MyWorkScope needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let spaces = workspaces_of(o, uid)?
-    let ids: Vec<str> = []
+    let ids: Vec<i64> = []
     let writable: Vec<i64> = []
     let names: Vec<MyWorkName> = []
     for i in 0..spaces.len() {
-        ids.push(json_num(spaces[i].ws_id))
-        if spaces[i].can_write { writable.push(spaces[i].ws_id) }
-        names.push(MyWorkName { id: spaces[i].ws_id, key: collate_key(spaces[i].name.clone()) })
+        let s = spaces[i].clone()
+        ids.push(s.ws_id)
+        if s.can_write { writable.push(s.ws_id) }
+        names.push(MyWorkName { id: s.ws_id, key: collate_key(s.name.clone()) })
     }
-    let id_list = json_list(ids)
-    let rows = o.sql("SELECT workspace_id FROM workspaces_membership WHERE workspace_id IN (SELECT value FROM json_each(?)) GROUP BY workspace_id HAVING COUNT(*) = 1", [text_value(id_list.clone())])?
-    let solo: Vec<str> = []
-    for r in rows { solo.push(json_num(r.int("workspace_id"))) }
-    MyWorkScope { ids: id_list, writable, solo: json_list(solo), ranks: name_ranks(mut names), spaces }
+    let id_list = std.json.encode<Vec<i64>>(ids.clone())
+    let solo_ids = solo_workspace_ids(o, ids.clone())?
+    let solo = std.json.encode<Vec<i64>>(solo_ids)
+    MyWorkScope { ids: id_list, writable, solo, ranks: name_ranks(mut names), spaces }
 }
 
 /// mine_q as SQL with three parameters: uid, uid, the one-person workspaces.
@@ -132,176 +232,128 @@ pub fn my_work_select() -> str {
     "SELECT t.id AS id, t.title AS title, t.status AS status, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.completed_at AS completed_at, t.project_id AS project_id, p.name AS p_name, p.color AS p_color, t.workspace_id AS ws_id, w.name AS ws_name, w.kind AS ws_kind, (SELECT COUNT(*) FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE d.blocked_id = t.id AND b.is_archived = 0 AND b.completed_at IS NULL) AS blocker_count FROM tasks_task t JOIN workspaces_workspace w ON w.id = t.workspace_id LEFT JOIN tasks_project p ON p.id = t.project_id"
 }
 
-pub fn my_work_row(r: cf.Row, writable: Vec<i64>) -> str {
-    let ws = r.int("ws_id")
-    let can = false
-    for id in writable.clone() { if id == ws { can = true } }
-    let tags = r.text("tags")
-    json_obj([
-        ("id", json_num(r.int("id"))), ("title", json_str(r.text("title"))), ("status", json_str(r.text("status"))),
-        ("due_date", json_str(if r.is_null("due_date") { "".clone() } else { r.text("due_date") })),
-        ("due_time", json_str(if r.is_null("due_time") { "".clone() } else { r.text("due_time") })),
-        ("tags", if tags.len() > 0 { tags } else { "[]".clone() }),
-        ("completed", json_bool(!r.is_null("completed_at"))),
-        ("project_id", json_num(if r.is_null("project_id") { 0 } else { r.int("project_id") })),
-        ("project_name", json_str(if r.is_null("p_name") { "".clone() } else { r.text("p_name") })),
-        ("project_color", json_str(if r.is_null("p_color") { "".clone() } else { r.text("p_color") })),
-        ("workspace_id", json_num(ws)), ("workspace_name", json_str(r.text("ws_name"))),
-        ("workspace_kind", json_str(r.text("ws_kind"))),
-        ("blocker_count", json_num(r.int("blocker_count"))), ("can_write", json_bool(can)),
-    ])
+fn writable_has(writable: Vec<i64>, ws: i64) -> bool {
+    for id in writable { if id == ws { return true } }
+    false
 }
 
-/// my_work_context: what is due within a week or in progress, and Later only counted.
-pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn my_work_row_fields(id: i64, title: str, status: str, due_date: str, due_time: str, tags: str, completed: bool, project_id: i64, project_name: str, project_color: str, ws: i64, ws_name: str, ws_kind: str, blocker_count: i64, writable: Vec<i64>) -> MyWorkRowJson {
+    MyWorkRowJson {
+        id, title: title.clone(), status: status.clone(), due_date: due_date.clone(), due_time: due_time.clone(),
+        tags: if tags.len() > 0 { tags.clone() } else { "[]".clone() },
+        completed, project_id, project_name: project_name.clone(), project_color: project_color.clone(),
+        workspace_id: ws, workspace_name: ws_name.clone(), workspace_kind: ws_kind.clone(),
+        blocker_count, can_write: writable_has(writable, ws),
+    }
+}
+
+fn my_work_row_from_db(r: MyWorkDbRow, writable: Vec<i64>) -> MyWorkRowJson {
+    my_work_row_fields(
+        r.id, r.title.clone(), r.status.clone(),
+        match r.due_date.clone() { .Some(d) => d, .None => "" },
+        match r.due_time.clone() { .Some(d) => d, .None => "" },
+        r.tags.clone(), r.completed_at is .Some(_), r.project_id ?? 0,
+        match r.p_name.clone() { .Some(s) => s, .None => "" },
+        match r.p_color.clone() { .Some(s) => s, .None => "" },
+        r.ws_id, r.ws_name.clone(), r.ws_kind.clone(), r.blocker_count, writable,
+    )
+}
+
+fn my_work_row_from_group(r: MyWorkGroupRow, writable: Vec<i64>) -> MyWorkRowJson {
+    my_work_row_fields(
+        r.id, r.title.clone(), r.status.clone(),
+        match r.due_date.clone() { .Some(d) => d, .None => "" },
+        match r.due_time.clone() { .Some(d) => d, .None => "" },
+        r.tags.clone(), r.completed_at is .Some(_), r.project_id ?? 0,
+        match r.p_name.clone() { .Some(s) => s, .None => "" },
+        match r.p_color.clone() { .Some(s) => s, .None => "" },
+        r.ws_id, r.ws_name.clone(), r.ws_kind.clone(), r.blocker_count, writable,
+    )
+}
+
+fn my_work_row_from_cf(r: cf.Row, writable: Vec<i64>) -> MyWorkRowJson {
+    my_work_row_fields(
+        r.int("id"), r.text("title"), r.text("status"), r.text("due_date"), r.text("due_time"),
+        r.text("tags"), !r.is_null("completed_at"), r.int("project_id"),
+        r.text("p_name"), r.text("p_color"), r.int("ws_id"), r.text("ws_name"), r.text("ws_kind"),
+        r.int("blocker_count"), writable,
+    )
+}
+
+pub fn my_work_row(r: cf.Row, writable: Vec<i64>) -> str {
+    std.json.encode<MyWorkRowJson>(my_work_row_from_cf(r, writable))
+}
+
+fn my_work_groups_out(o: cf.Durable, uid: i64, today: str) -> MyWorkOut needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let mine = my_work_scope(o, uid)?
     let soon = date_add_days(today.clone(), 7)
-    let base = "t.workspace_id IN (SELECT value FROM json_each(?)) AND t.is_archived = 0 AND t.completed_at IS NULL AND ${my_work_sql()}"
-    let later = "((t.due_date IS NULL OR t.due_date > ?) AND t.status <> 'in_progress')"
-    // Group 0 overdue, 1 today, 2 in progress without a date soon, 3 the next week.
-    let grp = "(CASE WHEN t.due_date < ? THEN 0 WHEN t.due_date = ? THEN 1 WHEN t.due_date <= ? THEN 3 ELSE 2 END)"
-    let params: Vec<cf.Value> = [text_value(today.clone()), text_value(today.clone()), text_value(soon.clone())]
-    for p in my_work_params(uid, mine.clone()) { params.push(p.clone()) }
-    params.push(text_value(soon.clone()))
-    let rows = o.sql("SELECT *, ${grp.replace("t.due_date", "x.due_date")} AS grp FROM (${my_work_select().replace("FROM tasks_task t JOIN", ", t.\"order\" AS ord, t.created_at AS created FROM tasks_task t JOIN")} WHERE ${base} AND NOT ${later}) x ORDER BY grp, x.due_date IS NULL, x.due_date, CASE WHEN grp <> 2 THEN x.due_time IS NULL END, CASE WHEN grp <> 2 THEN x.due_time END, x.ord, x.created, x.id", params)?
-    let cparams = my_work_params(uid, mine.clone())
-    cparams.push(text_value(soon))
-    let crows = o.sql("SELECT COUNT(*) AS n FROM tasks_task t WHERE ${base} AND ${later}", cparams)?
-    let later_count = crows[0].int("n")
+    let rows = my_work_group_rows(o, uid, mine.clone(), today.clone(), soon.clone())?
+    let later_count = my_work_later_count(o, uid, mine.clone(), soon)?
     let keys = ["overdue", "today", "doing", "upcoming"]
     let labels = ["Overdue", "Today", "In progress", "Next 7 days"]
-    let groups: Vec<str> = []
-    let current: Vec<str> = []
+    let groups: Vec<MyWorkGroupJson> = []
+    let current: Vec<MyWorkRowJson> = []
     let at: i64 = -1
     let counts: Vec<i64> = [0, 0, 0, 0]
     for r in rows {
-        let g = r.int("grp")
+        let g = r.grp
         if g != at && current.len() > 0 {
-            groups.push(json_obj([("key", json_str(keys[at.to_u64()].clone())), ("label", json_str(labels[at.to_u64()].clone())), ("tasks", json_list(current))]))
+            groups.push(MyWorkGroupJson {
+                key: keys[at.to_u64()].clone(), label: labels[at.to_u64()].clone(),
+                count: .None, url: .None, tasks: current.clone(),
+            })
             current = []
         }
         at = g
         counts[g.to_u64()] += 1
-        current.push(my_work_row(r, mine.writable.clone()))
+        current.push(my_work_row_from_group(r, mine.writable.clone()))
     }
     if current.len() > 0 {
-        groups.push(json_obj([("key", json_str(keys[at.to_u64()].clone())), ("label", json_str(labels[at.to_u64()].clone())), ("tasks", json_list(current))]))
+        groups.push(MyWorkGroupJson {
+            key: keys[at.to_u64()].clone(), label: labels[at.to_u64()].clone(),
+            count: .None, url: .None, tasks: current.clone(),
+        })
     }
     if later_count > 0 {
-        groups.push(json_obj([("key", json_str("later")), ("label", json_str("Later")), ("count", json_num(later_count)), ("url", json_str("/my-work/later/"))]))
+        groups.push(MyWorkGroupJson {
+            key: "later".clone(), label: "Later".clone(),
+            count: .Some(later_count), url: .Some("/my-work/later/".clone()), tasks: [],
+        })
     }
-    json_obj([
-        ("groups", json_list(groups)), ("today", json_str(today)),
-        ("overdue_count", json_num(counts[0])), ("today_count", json_num(counts[1])),
-    ])
+    MyWorkOut { groups, today: today.clone(), overdue_count: counts[0], today_count: counts[1] }
+}
+
+/// my_work_context: what is due within a week or in progress, and Later only counted.
+pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<MyWorkOut>(my_work_groups_out(o, uid, today)?)
+}
+
+fn my_work_later_page(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<MyWorkRowJson>, bool) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let mine = my_work_scope(o, uid)?
+    let soon = date_add_days(today, 7)
+    let rows = my_work_later_rows(o, uid, mine.clone(), soon, page)?
+    let out: Vec<MyWorkRowJson> = []
+    for i in 0..rows.len() {
+        if i < 25 { out.push(my_work_row_from_db(rows[i].clone(), mine.writable.clone())) }
+    }
+    (out, rows.len() > 25)
 }
 
 /// later_page: one page of Later, dated first, soonest first, then by workspace.
 pub fn my_work_later(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<str>, bool) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let mine = my_work_scope(o, uid)?
-    let soon = date_add_days(today, 7)
-    let params = my_work_params(uid, mine.clone())
-    params.push(text_value(soon))
-    params.push(text_value(mine.ranks.clone()))
-    params.push(int_value((page - 1) * 25))
-    let rows = o.sql("${my_work_select()} WHERE t.workspace_id IN (SELECT value FROM json_each(?)) AND t.is_archived = 0 AND t.completed_at IS NULL AND ${my_work_sql()} AND (t.due_date IS NULL OR t.due_date > ?) AND t.status <> 'in_progress' ORDER BY t.due_date IS NULL, t.due_date, json_extract(?, '$.\"' || t.workspace_id || '\"'), t.\"order\", t.id LIMIT 26 OFFSET ?", params)?
+    let (rows, more) = my_work_later_page(o, uid, today, page)?
     let out: Vec<str> = []
-    for i in 0..rows.len() { if i < 25 { out.push(my_work_row(rows[i].clone(), mine.writable.clone())) } }
-    (out, rows.len() > 25)
-}
-
-/// What the frame (app/views/frame.blood) shows on a page that is no workspace's own: the person, every
-/// workspace with its Inbox and projects, the active workspace's rights and the messages,
-/// which drawing the page uses up.
-pub fn my_work_frame(o: cf.Durable, mut who: MyWorkVisitor, admin_emails: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let urows = o.sql("SELECT username, display_name, avatar_url FROM users_user WHERE id = ?", [int_value(who.uid)])?
-    let u = urows[0].clone()
-    let spaces: Vec<ViewWorkspace> = []
-    let shared = workspaces_of(o, who.uid)?
-    for i in 0..shared.len() {
-        let s = shared[i].clone()
-        spaces.push(ViewWorkspace { ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write })
-    }
-    let sorted = sort_spaces(spaces)
-    let ids: Vec<str> = []
-    for s in sorted.clone() { ids.push(json_num(s.ws_id)) }
-    let id_list = json_list(ids)
-    let projects = my_work_projects(o, id_list.clone())?
-    let counts = o.sql("SELECT t.workspace_id AS ws_id, COALESCE(t.project_id, 0) AS project_id, COUNT(*) AS n FROM tasks_task t WHERE t.workspace_id IN (SELECT value FROM json_each(?)) AND t.is_archived = 0 AND t.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM tasks_taskstatus s WHERE s.workspace_id = t.workspace_id AND s.slug = t.status AND s.is_done = 1) GROUP BY t.workspace_id, COALESCE(t.project_id, 0)", [text_value(id_list)])?
-    let by_project = std.Map.new<str, i64>()
-    for r in counts { by_project.insert("${r.int("ws_id")}:${r.int("project_id")}", r.int("n")) }
-    let nav: Vec<str> = []
-    for s in sorted {
-        let items: Vec<str> = []
-        for p in projects.clone() {
-            if p.ws_id != s.ws_id { continue }
-            let n = by_project.lookup("${s.ws_id}:${p.id}") ?? 0
-            items.push(json_obj([("id", json_num(p.id)), ("name", json_str(p.name.clone())), ("color", json_str(p.color.clone())), ("open_count", json_num(n)), ("is_current", "false".clone())]))
-        }
-        let inbox = by_project.lookup("${s.ws_id}:0") ?? 0
-        nav.push(json_obj([
-            ("ws_id", json_num(s.ws_id)), ("name", json_str(s.name.clone())), ("kind", json_str(s.kind.clone())),
-            ("can_write", json_bool(s.can_write)), ("projects", json_list(items)), ("inbox_count", json_num(inbox)),
-            ("all_current", "false".clone()), ("inbox_current", "false".clone()),
-        ]))
-    }
-    let messages: Vec<str> = []
-    let doc = parse_json(who.sess.clone()) ?? std.json.Value.Null
-    if has_arg(doc.clone(), "_messages") {
-        for item in list_items(json_at(doc, "_messages")) { messages.push(json_str(str_arg(item, "message", ""))) }
-        who.sess = json_without(who.sess.clone(), "_messages")
-        who.sess_changed = true
-    }
-    let admins: Vec<str> = []
-    for part in admin_emails.split(",") {
-        let t = std.text.ascii_lower_str(vsuite.trim(part.clone()))
-        if t.len() > 0 { admins.push(t.clone()) }
-    }
-    let admin = false
-    if admins.len() > 0 {
-        let erows = o.sql("SELECT email FROM emailauth_emailidentity WHERE user_id = ? AND verified = 1", [int_value(who.uid)])?
-        for r in erows {
-            let e = std.text.ascii_lower_str(r.text("email"))
-            for a in admins.clone() { if a == e { admin = true } }
-        }
-    }
-    json_obj([
-        ("user", json_obj([
-            ("id", json_num(who.uid)), ("username", json_str(u.text("username"))),
-            ("display_name", json_str(u.text("display_name"))), ("avatar_url", json_str(u.text("avatar_url"))),
-        ])),
-        ("shell", json_obj([
-            ("project_nav", json_list(nav)),
-            ("active_workspace", json_obj([("id", json_num(who.ws)), ("name", json_str(who.ws_name.clone())), ("kind", json_str(who.ws_kind.clone()))])),
-            ("saved_filters", "[]".clone()),
-            ("can_write_workspace", json_bool(who.can_write)), ("can_admin_workspace", json_bool(who.can_admin)),
-            ("is_site_admin", json_bool(admin)), ("messages", json_list(messages)),
-        ])),
-    ])
-}
-
-pub struct MyWorkProject {
-    pub id: i64 = 0
-    pub ws_id: i64 = 0
-    pub name: str = ""
-    pub color: str = ""
-    pub key: str = ""
-}
-
-/// Projects that aren't archived in these workspaces, by name (Project.Meta: Lower("name")).
-pub fn my_work_projects(o: cf.Durable, ids: str) -> Vec<MyWorkProject> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = o.sql("SELECT id, workspace_id, name, color FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (SELECT value FROM json_each(?)) ORDER BY id", [text_value(ids)])?
-    let out: Vec<MyWorkProject> = []
-    for r in rows { out.push(MyWorkProject { id: r.int("id"), ws_id: r.int("workspace_id"), name: r.text("name"), color: r.text("color"), key: collate_key(r.text("name")) }) }
-    out.sort_by { (a: MyWorkProject, b: MyWorkProject) -> std.Ordering => name_order(a.key.clone(), a.id, b.key.clone(), b.id) }
-    out
+    for r in rows { out.push(std.json.encode<MyWorkRowJson>(r)) }
+    (out, more)
 }
 
 fn my_work_answer(who: MyWorkVisitor, data: str) -> str {
-    json_obj([("ok", "true"), ("session_changed", json_bool(who.sess_changed)), ("data", data.clone())])
+    std.json.encode<MyWorkRawAnswer>(MyWorkRawAnswer { session_changed: who.sess_changed, data: data.clone() })
 }
 
-fn my_work_refusal(status: i64) -> str { json_obj([("ok", "false"), ("status", json_num(status))]) }
+fn my_work_refusal(status: i64) -> str {
+    std.json.encode<MyWorkRefusalOut>(MyWorkRefusalOut { status })
+}
 
 /// My work and a page of Later.
 pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
@@ -311,18 +363,28 @@ pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sto
     let what = str_arg(args.clone(), "what", "")
     // Method/login gate check: signed in and active workspace known, without drawing or
     // using up the session's messages.
-    if what == "check" { return my_work_answer(who, "{}") }
-    let data = if what == "later" {
-        let page = i64_arg(args.clone(), "page", 1)
-        let (rows, more) = my_work_later(o, who.uid, who.today.clone(), page)?
-        json_obj([("tasks", json_list(rows)), ("more", json_bool(more)), ("today", json_str(who.today.clone()))])
-    } else {
-        let frame = my_work_frame(o, mut who, str_arg(args.clone(), "admin_emails", ""))?
-        let mw = my_work_groups(o, who.uid, who.today.clone())?
-        json_obj([("frame", frame), ("mywork", mw)])
+    if what == "check" {
+        return std.json.encode<MyWorkCheckAnswer>(MyWorkCheckAnswer { session_changed: who.sess_changed })
     }
-    keep_session(o, who.clone())?
-    my_work_answer(who, data)
+    if what == "later" {
+        let page = i64_arg(args.clone(), "page", 1)
+        let (rows, more) = my_work_later_page(o, who.uid, who.today.clone(), page)?
+        keep_session(o, who.clone())?
+        let ans = MyWorkLaterAnswer {
+            session_changed: who.sess_changed,
+            data: MyWorkLaterData { tasks: rows, more, today: who.today.clone() },
+        }
+        return std.json.encode<MyWorkLaterAnswer>(ans)
+    }
+    let frame_who = who
+    let frame = my_work_frame_out(o, mut frame_who, str_arg(args.clone(), "admin_emails", ""))?
+    let mw = my_work_groups_out(o, frame_who.uid, frame_who.today.clone())?
+    keep_session(o, frame_who.clone())?
+    let ans = MyWorkPageAnswer {
+        session_changed: frame_who.sess_changed,
+        data: MyWorkPageData { frame, mywork: mw },
+    }
+    std.json.encode<MyWorkPageAnswer>(ans)
 }
 
 /// MyWorkCompleteView: tick a task off, whichever workspace it is in. Everything is checked
@@ -331,16 +393,16 @@ pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     let args = parse_json(args_json) ?? std.json.Value.Null
     let who = my_work_visitor(o, args.clone())?
     if !who.ok && who.status == 401 { return my_work_refusal(401) }
-    let receipt = web_receipt_key("my_work_complete", session_user_id(o, args.clone())?, args_json.clone())
+    let signer = session_user_id(o, args.clone())?
+    let receipt = web_receipt_key("my_work_complete", signer, args_json.clone())
     if receipt.len() > 0 {
         if receipt_get(o, receipt.clone())? is .Some(prior) { return prior }
     }
     let task_id = i64_arg(args.clone(), "task_id", 0)
-    let rows = o.sql("SELECT workspace_id, title, user_id FROM tasks_task WHERE id = ?", [int_value(task_id)])?
-    if rows.len() == 0 { return my_work_refusal(404) }
-    let ws = rows[0].int("workspace_id")
-    let title = rows[0].text("title")
-    let mine = my_work_scope(o, session_user_id(o, args.clone())?)?
+    let .Some(task) = complete_task_row(o, task_id)? else { return my_work_refusal(404) }
+    let ws = task.workspace_id
+    let title = task.title
+    let mine = my_work_scope(o, signer)?
     let member = false
     let writes = false
     for i in 0..mine.spaces.len() {
@@ -348,12 +410,11 @@ pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     }
     if !member { return my_work_refusal(404) }
     if !writes { return my_work_refusal(403) }
-    // A crafted X-Workspace-Id is refused before anything is changed (Django changes the task
-    // first and then answers 404: BUGS.md).
+    // A crafted X-Workspace-Id is refused before anything is changed.
     if !who.ok { return my_work_refusal(who.status) }
     let now = str_arg(args.clone(), "now_iso", "")
-    // A workspace without a "done" status: Django fails with 500.
-    if o.sql("SELECT 1 AS one FROM tasks_taskstatus WHERE workspace_id = ? AND slug = 'done'", [int_value(ws)])?.len() == 0 { return my_work_refusal(500) }
+    // A workspace without a "done" status is refused.
+    if !workspace_has_done_status(o, ws)? { return my_work_refusal(500) }
     let before = highest_id(o, "tasks_task")?
     let out = task_move(o, json_obj([
         ("task_id", json_num(task_id)), ("actor_id", json_num(who.uid)), ("workspace_id", json_num(ws)),
@@ -368,24 +429,21 @@ pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     let after = highest_id(o, "tasks_task")?
     if after > before { let _ = obj_fix_ical_uid(o, after)? }
     keep_session(o, who.clone())?
-    let mw = my_work_groups(o, who.uid, who.today.clone())?
-    let answer = my_work_answer(who.clone(), json_obj([("mywork", mw), ("title", json_str(title))]))
+    let mw = my_work_groups_out(o, who.uid, who.today.clone())?
+    let answer = std.json.encode<MyWorkCompleteAnswer>(MyWorkCompleteAnswer {
+        session_changed: who.sess_changed,
+        data: MyWorkCompleteData { mywork: mw, title: title.clone() },
+    })
     if receipt.len() > 0 { receipt_put(o, receipt, answer.clone(), str_arg(args, "now_iso", ""))? }
     answer
-}
-
-pub fn highest_id(o: cf.Durable, table: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = o.sql("SELECT COALESCE(MAX(id), 0) AS m FROM ${table}", [])?
-    rows[0].int("m")
 }
 
 /// The signed-in account even when the workspace header was refused.
 pub fn session_user_id(o: cf.Durable, args: std.json.Value) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let token = str_arg(args, "token", "")
     let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    let rows = o.sql("SELECT session_data FROM django_session WHERE session_key = ?", [text_value(key)])?
-    if rows.len() == 0 { return 0 }
-    i64_arg(parse_json(rows[0].text("session_data")) ?? std.json.Value.Null, "user_id", 0)
+    let .Some(sess) = session_data_by_key(o, key)? else { return 0 }
+    i64_arg(parse_json(sess) ?? std.json.Value.Null, "user_id", 0)
 }
 
 test "names sort like Postgres en_US" {
