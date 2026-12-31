@@ -30,7 +30,7 @@ struct WorkspaceAccessRow {
 }
 
 /// The account a person acts as: an active agent acts as its parent.
-pub fn account_of(user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn account_of(user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let .Some(p) = PersonRow.find(user_id)? else { return 0 }
     if !p.is_active { return 0 }
     if p.kind == "agent" { return p.parent_id ?? 0 }
@@ -38,14 +38,14 @@ pub fn account_of(user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.
 }
 
 /// The stored name of a person's role in a workspace, for callers that keep the text.
-pub fn membership_role(user_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn membership_role(user_id: i64, ws: i64) -> str needs { sql.Db } fails { sql.Error } {
     match role_in_workspace(user_id, ws)? {
         .Some(role) => role.as_str().clone(),
         .None => "",
     }
 }
 
-pub fn personal_ws(user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn personal_ws(user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let acc = account_of(user_id)?
     if acc <= 0 { return 0 }
     let c = WorkspaceRow.c()
@@ -69,7 +69,7 @@ fn ws_count_read(o: cf.Durable, ws: i64) -> i64 needs { sql.Db, cf.Storage } fai
     n
 }
 
-fn ws_count_set(o: cf.Durable, ws: i64, n: i64) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn ws_count_set(o: cf.Durable, ws: i64, n: i64) needs { cf.Storage } fails { cf.BindingError } {
     let v = if n < 0 { 0 } else { n }
     o.put(ws_count_key(ws), "${v}")?
 }
@@ -109,7 +109,7 @@ pub fn role_can_admin(role: str) -> bool {
 }
 
 /// Every workspace the person (or their agent, as its parent's account) can act in.
-pub fn workspaces_of(user_id: i64) -> Vec<WorkspaceAccess> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn workspaces_of(user_id: i64) -> Vec<WorkspaceAccess> needs { sql.Db } fails { sql.Error } {
     let acc = account_of(user_id)?
     if acc <= 0 { return [] }
     let agent = acc != user_id
@@ -138,7 +138,7 @@ fn active_workspace_of(s: WorkspaceAccess, changed: bool) -> ActiveWorkspace {
 }
 
 /// The workspace a request acts in: an explicit header, then the stored one, then the person's own.
-pub fn resolve_active_workspace(user_id: i64, ws_header: str, stored_id: i64) -> ActiveWorkspace needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn resolve_active_workspace(user_id: i64, ws_header: str, stored_id: i64) -> ActiveWorkspace needs { sql.Db } fails { sql.Error } {
     let spaces = workspaces_of(user_id)?
     if ws_header.len() > 0 {
         if !is_ascii_digits(ws_header) { return ActiveWorkspace {} }
@@ -154,7 +154,7 @@ pub fn resolve_active_workspace(user_id: i64, ws_header: str, stored_id: i64) ->
     ActiveWorkspace {}
 }
 
-fn can_be_assigned(ws: i64, user_id: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn can_be_assigned(ws: i64, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if user_id <= 0 { return false }
     let .Some(p) = PersonRow.find(user_id)? else { return false }
     if !p.is_active { return false }
@@ -171,28 +171,28 @@ pub struct ActiveAccess {
 }
 
 /// The workspace and role someone acts in; refuses when they have none there.
-pub fn active_workspace_role(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+pub fn active_workspace_role(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db } fails { TaskRefused, sql.Error } {
     let active = if ws_hint > 0 { ws_hint } else { personal_ws(user_id)? }
     if active <= 0 { fail task_no("workspace_not_found") }
     let .Some(role) = role_in_workspace(user_id, active)? else { fail task_no("workspace_not_found") }
     ActiveAccess { workspace_id: active, role }
 }
 
-pub fn active_workspace_for_write(user_id: i64, ws_hint: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+pub fn active_workspace_for_write(user_id: i64, ws_hint: i64) -> i64 needs { sql.Db } fails { TaskRefused, sql.Error } {
     let access = active_workspace_role(user_id, ws_hint)?
     if !access.role.can_write() { fail task_no("forbidden") }
     access.workspace_id
 }
 
 /// The workspace and role someone needs to change its statuses; refuses otherwise.
-pub fn active_workspace_for_admin(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+pub fn active_workspace_for_admin(user_id: i64, ws_hint: i64) -> ActiveAccess needs { sql.Db } fails { TaskRefused, sql.Error } {
     let access = active_workspace_role(user_id, ws_hint)?
     if !access.role.can_admin() { fail task_no("forbidden") }
     access
 }
 
 /// A task the actor may change, with the workspace the request is acting in checked first.
-fn task_for_write(task_id: i64, actor_id: i64, ws_hint: i64) -> TaskRow needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+fn task_for_write(task_id: i64, actor_id: i64, ws_hint: i64) -> TaskRow needs { sql.Db } fails { TaskRefused, sql.Error } {
     let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
     let access = active_workspace_role(actor_id, ws_hint)?
     if access.workspace_id != t.workspace_id { fail task_no("task_not_found") }
@@ -201,7 +201,7 @@ fn task_for_write(task_id: i64, actor_id: i64, ws_hint: i64) -> TaskRow needs { 
 }
 
 /// The operation `check_can_write`.
-pub fn check_can_write(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn check_can_write(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let user_id = i64_arg(args, "user_id", 0)
     if user_id <= 0 { return json_err("workspace_not_found") }
