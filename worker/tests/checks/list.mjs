@@ -1,4 +1,4 @@
-// The List and Board on D1: pages and their session changes, every island Ask this area owns, saved views and their
+// The List and Board: pages and their session changes, every island Ask this area owns, saved views and their
 // sidebar load form, refusals, and a saved-view save raced by somebody else.
 import assert from "node:assert/strict";
 import fs from "node:fs";

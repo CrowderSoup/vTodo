@@ -1,4 +1,4 @@
-// The task panel on D1: every flow, the refusals that protect people, and races that start over or write nothing.
+// The task panel: every flow, the refusals that protect people, and races that start over or write nothing.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";

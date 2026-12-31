@@ -28,16 +28,8 @@ struct DevicePageData {
     pub person: str = ""
 }
 
-fn device_clients() -> str needs { cf.Vars } {
-    cf.Vars.get("VTODO_DEVICE_FLOW_CLIENT_IDS") ?? "vchat"
-}
-
-fn device_allowed(client_id: str, raw: str) -> bool {
-    let apps = split_spaces(raw.replace(",", " "))
-    if client_id.len() == 0 { return false }
-    if apps.len() == 0 { return client_id == "vchat" }
-    apps.contains(client_id)
-}
+/// The apps that may sign in with a code. They are our own.
+fn device_allowed(client_id: str) -> bool { client_id == "vchat" }
 
 fn write_ensure_vchat_app(now: str) -> sql.Query {
     let c = OauthAppRow.c()
@@ -104,11 +96,11 @@ fn new_user_code(mut trip: cf.Trip) -> str {
     out
 }
 
-fn device_info_ok(grant: DevicePageRow, allowed: str, now_epoch: i64) -> bool {
+fn device_info_ok(grant: DevicePageRow, now_epoch: i64) -> bool {
     if grant.expires_epoch <= now_epoch
         || grant.status != "authorization-pending"
         || grant.app_name is .None
-        || !device_allowed(grant.client_id, allowed)
+        || !device_allowed(grant.client_id)
     {
         return false
     }
@@ -120,12 +112,12 @@ fn device_desc(scope: str) -> str {
     if scope.contains("tasks") { "Read and change your tasks, projects, and workspaces" } else { scope.clone() }
 }
 
-fn device_step_for_code(raw: str, grant_opt: Option<DevicePageRow>, allowed: str, now_epoch: i64) -> DeviceStep {
+fn device_step_for_code(raw: str, grant_opt: Option<DevicePageRow>, now_epoch: i64) -> DeviceStep {
     if raw.len() == 0 { return DeviceStep { step: "enter_code", user_code: "" } }
     let .Some(grant) = grant_opt else {
         return DeviceStep { step: "enter_code", user_code: raw.clone(), error: INVALID_USER_CODE }
     }
-    if !device_info_ok(grant, allowed, now_epoch) {
+    if !device_info_ok(grant, now_epoch) {
         return DeviceStep { step: "enter_code", user_code: raw.clone(), error: INVALID_USER_CODE }
     }
     DeviceStep {
@@ -175,7 +167,7 @@ fn device_authorization(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { 
     let .Some(app) = app_opt else {
         return oauth_result_error(400, "invalid_request", "Invalid client_id parameter value.", true)
     }
-    if !device_allowed(client_id, device_clients()) || app.authorization_grant_type != DEVICE_GRANT {
+    if !device_allowed(client_id) || app.authorization_grant_type != DEVICE_GRANT {
         return oauth_result_error(400, "unauthorized_client", "Client is not authorized for the device authorization grant.", true)
     }
     let .Some(scope) = device_scope(form_field(form, "scope")) else {
@@ -238,13 +230,12 @@ fn device_page(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response need
     let form = if post { ctx.req.text() } else { "" }
     let raw = vsuite.trim(if post { form_field(form, "user_code") } else { ctx.req.query("user_code") ?? "" })
     let action = if post { vsuite.lower(vsuite.trim(form_field(form, "action"))) } else { "" }
-    let allowed = device_clients()
     let now_epoch = ctx.now_ms / 1000
     let .Some(data) = device_page_data(ctx, mut trip, post, raw, now_epoch)? else {
         return oauth_login_redirect(ctx.req)
     }
     if !post {
-        let step = device_step_for_code(raw, data.grant, allowed, now_epoch)
+        let step = device_step_for_code(raw, data.grant, now_epoch)
         return cf.Response.html(200, device_view(step, data.person))
     }
     if data.user_count > DEVICE_VERIFY_LIMIT || data.ip_count > DEVICE_VERIFY_IP_LIMIT {
@@ -266,7 +257,7 @@ fn device_page(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response need
         let step = DeviceStep { step: "enter_code", user_code: raw, error: INVALID_USER_CODE }
         return cf.Response.html(200, device_view(step, data.person))
     }
-    if !device_info_ok(grant, allowed, now_epoch) {
+    if !device_info_ok(grant, now_epoch) {
         let step = DeviceStep { step: "enter_code", user_code: raw, error: INVALID_USER_CODE }
         return cf.Response.html(200, device_view(step, data.person))
     }

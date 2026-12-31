@@ -1,4 +1,4 @@
-// iCalendar import on D1: files as large as the app promises, dry runs, a repeated file and two imports at once.
+// iCalendar import: files as large as the app promises, dry runs, a repeated file and two imports at once.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { start } from "../local.mjs";

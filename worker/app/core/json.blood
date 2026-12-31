@@ -71,3 +71,97 @@ pub fn json_strings(items: Vec<str>) -> str {
     let parts = [json_quote(item, false) for item in items]
     "[${std.text.join(parts, ",")}]"
 }
+
+/// Sets one key of a JSON object, and keeps the others.
+pub fn json_put(text: str, key: str, value_json: str) -> str {
+    let .Some(doc) = parse_json(text) else { return "{}" }
+    match doc {
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    out.push("${json_quote(keys[i].clone(), false)}:${value_json}")
+                    found = true
+                } else {
+                    out.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}")
+                }
+            }
+            if !found { out.push("${json_quote(key, false)}:${value_json}") }
+            "{${std.text.join(out, ",")}}"
+        },
+        _ => "{}",
+    }
+}
+
+/// Takes one key out of a JSON object, and keeps the others.
+pub fn json_without(text: str, key: str) -> str {
+    let .Some(.Object { keys, values }) = parse_json(text) else { return text.clone() }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] != key { out.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}") }
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Whether two JSON values are equal, ignoring the order of object keys.
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                let af = try { std.num.parse_f64(av.text)? } catch { _ => return av.text == bv.text }
+                let bf = try { std.num.parse_f64(bv.text)? } catch { _ => return av.text == bv.text }
+                af == bf
+            },
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !json_same(ai[i].clone(), bi[i].clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let found = false
+                    for j in 0..bk.len() {
+                        if ak[i] == bk[j] {
+                            if !json_same(av[i].clone(), bv[j].clone()) { return false }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+pub fn str_of(v: std.json.Value, key: str) -> str {
+    match json_find(v, key) {
+        .Some(.Str { value }) => value,
+        .Some(.Number { value }) => value.text,
+        _ => "",
+    }
+}
+
+pub fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match json_find(v, key) {
+        .Some(.List { items }) => { for i in 0..items.len() { out.push(items[i].clone()) } },
+        _ => {},
+    }
+    out
+}

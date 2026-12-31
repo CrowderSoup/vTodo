@@ -1,4 +1,4 @@
-// OAuth on D1: each flow once from start to end, and every refusal that keeps one person's or
+// OAuth: each flow once from start to end, and every refusal that keeps one person's or
 // one app's things from another.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -21,7 +21,6 @@ const { mf, db } = await start({
 	env: {
 		SECRET_KEY: "oauth-check-secret",
 		VTODO_PUBLIC_URL: ORIGIN,
-		VTODO_DEVICE_FLOW_CLIENT_IDS: "vchat,other-device",
 	},
 	rows: fixture,
 });

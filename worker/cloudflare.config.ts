@@ -11,6 +11,9 @@ export default defineConfig({
 		entrypoint: "./worker.js",
 		workersDev: false,
 		previewUrls: false,
+		// A page asks the database more than once, so it is made next to it and not next to the reader. Los Angeles is where
+		// Cloudflare puts a database that is made from here; VTODO_PLACEMENT is for one that is elsewhere.
+		placement: { region: process.env.VTODO_PLACEMENT || "gcp:us-west2" },
 		// Every error the Worker logs or throws, grouped under Issues in Cloudflare's dashboard.
 		// Without query strings: sign-in codes and signed links are in them.
 		observability: { logs: { enabled: true }, issues: { enabled: true }, redactQueryString: true },

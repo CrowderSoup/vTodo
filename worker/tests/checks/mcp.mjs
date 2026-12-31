@@ -1,4 +1,4 @@
-// The MCP server on D1: every tool once, every refusal that protects somebody, repeated calls and two people at once.
+// The MCP server: every tool once, every refusal that protects somebody, repeated calls and two people at once.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";

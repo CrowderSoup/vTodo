@@ -1,5 +1,5 @@
 // vTodo is written in Blood, and blood-web's Worker runs it. This only connects the two to Cloudflare, which serves
-// /static/ itself (wrangler.config.ts).
+// /static/ itself (cloudflare.config.ts).
 import { DurableObject } from "cloudflare:workers";
 import module from "./build/worker.wasm";
 import { createWorker } from "./host/blood-worker.js";
@@ -35,7 +35,6 @@ const app = createWorker(module, {
 		"SENTRY_RELEASE",
 		"TIME_ZONE",
 		"VJOURNAL_URL",
-		"VTODO_DEVICE_FLOW_CLIENT_IDS",
 		"VTODO_OLD_MCP_ORIGIN",
 		"VTODO_OLD_ORIGIN",
 		"VTODO_PUBLIC_URL",

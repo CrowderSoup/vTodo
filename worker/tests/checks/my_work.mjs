@@ -1,4 +1,4 @@
-// My work on D1: ticking a task off while somebody else changes the same task.
+// My work: ticking a task off while somebody else changes the same task.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { start, statementsOf } from "../local.mjs";

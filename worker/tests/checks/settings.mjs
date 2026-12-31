@@ -1,4 +1,4 @@
-// Settings, workspaces and projects on D1: two people changing what a change was decided from.
+// Settings, workspaces and projects: two people changing what a change was decided from.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { start, statementsOf } from "../local.mjs";

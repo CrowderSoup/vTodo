@@ -1,4 +1,4 @@
-// The REST API on D1: what protects somebody, what a repeated request does, and each flow once.
+// The REST API: what protects somebody, what a repeated request does, and each flow once.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { start, statementsOf } from "../local.mjs";

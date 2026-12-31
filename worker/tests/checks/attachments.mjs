@@ -1,4 +1,4 @@
-// Attachments on D1: direct uploads, multipart uploads, idempotent finishes, deletion through the clock and disabled uploads.
+// Attachments: direct uploads, multipart uploads, idempotent finishes, deletion through the clock and disabled uploads.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";

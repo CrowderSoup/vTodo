@@ -1,4 +1,4 @@
-// Calendar on D1: somebody else changes the task between reading and writing a reschedule.
+// Calendar: somebody else changes the task between reading and writing a reschedule.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { start, statementsOf } from "../local.mjs";

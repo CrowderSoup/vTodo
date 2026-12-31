@@ -1,4 +1,4 @@
-// Google Calendar's pages on D1: the connection state is used once, by the person who started it, and disconnect cleans up.
+// Google Calendar's pages: the connection state is used once, by the person who started it, and disconnect cleans up.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";

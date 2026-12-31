@@ -1,4 +1,4 @@
-// Sign-in and OAuth on D1 when two requests use the same one-time thing at once, or somebody
+// Sign-in and OAuth when two requests use the same one-time thing at once, or somebody
 // else changes it between the read and the write. Every kind of code and rotating refresh token.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -103,7 +103,6 @@ const { mf, db } = await start({
 		ANTIGEN_CLIENT_ID: "vtodo",
 		ANTIGEN_PHONE_CLIENT_ID: "vtodo-android",
 		ANTIGEN_CLIENT_SECRET: "s3cret&=",
-		VTODO_DEVICE_FLOW_CLIENT_IDS: "vchat",
 	},
 	rows: fixture,
 });

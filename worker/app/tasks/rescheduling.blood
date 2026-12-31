@@ -26,91 +26,25 @@ pub fn reschedule_in(mut a: cf.Answers) -> Option<Reschedule> fails { cf.Stop } 
     if task is .Some(task) && at is .Some(at) { .Some(Reschedule { task, at }) } else { .None }
 }
 
-/// What rescheduling writes, or why the date or time is refused.
-pub fn Reschedule.writes(r: Reschedule, due_date: str, due_time: Option<str>, by: Rescheduler) -> Result<Vec<sql.Query>, str> {
+/// What a new due date writes. The time stays, and goes with the date when that is cleared.
+pub fn Reschedule.writes(r: Reschedule, due_date: str, by: Rescheduler) -> Vec<sql.Query> {
     let t = r.task
-    let old_due = (t.due_date ?? "").clone()
     let old_time = (t.due_time ?? "").clone()
-    let raw = vsuite.trim(due_date)
-    if raw.len() > 0 && !is_iso_date(raw) { return .Err("bad_due_date") }
-    let time = old_time.clone()
-    if raw.len() == 0 { time = "" }
-    match due_time {
-        .None => {},
-        .Some(given) => {
-            let s = vsuite.trim(given)
-            if s.len() == 0 { time = "" } else {
-                let .Some(norm) = clean_time(s) else { return .Err("bad_due_time") }
-                if !is_time(norm) { return .Err("bad_due_time") }
-                time = norm
-            }
-        },
-    }
-    let new_due: Option<str> = if raw.len() > 0 { .Some(raw.clone()) } else { .None }
+    let time = if due_date.len() > 0 { old_time.clone() } else { "" }
+    let new_due: Option<str> = if due_date.len() > 0 { .Some(due_date.clone()) } else { .None }
     let new_time: Option<str> = if time.len() > 0 { .Some(time.clone()) } else { .None }
     let c = TaskRow.c()
     let out: Vec<sql.Query> = [
         sql"UPDATE ${TaskRow.table()} SET ${c.due_date} = $new_due, ${c.due_time} = $new_time, ${c.updated_at} = ${by.now} WHERE ${c.id} = ${t.id}",
     ]
-    let owner = t.user_id ?? 0
-    if old_due != raw {
+    for (field, old, new) in [("due_date", (t.due_date ?? "").clone(), due_date.clone()), ("due_time", old_time, time)] {
+        if old == new { continue }
         out.push(add_activity(ActivityNote {
-            task_id: t.id, task_owner: owner, workspace_id: t.workspace_id, actor_id: by.person,
-            source: "web", action: "updated", field: "due_date", old: old_due, new: raw.clone(), now: by.now.clone(),
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person,
+            source: "web", action: "updated", field: field.clone(), old: old.clone(), new: new.clone(), now: by.now.clone(),
         }.row()))
     }
-    if old_time != time {
-        out.push(add_activity(ActivityNote {
-            task_id: t.id, task_owner: owner, workspace_id: t.workspace_id, actor_id: by.person,
-            source: "web", action: "updated", field: "due_time", old: old_time, new: time.clone(), now: by.now.clone(),
-        }.row()))
-    }
-    .Ok(out)
-}
-
-/// The due_date of a drag as YYYY-MM-DD, YYYYMMDD, a week date, or empty to clear the date.
-pub fn date_text(raw: str) -> Option<str> {
-    let s = raw.trim()
-    if s.len() == 0 { return .Some("") }
-    // YYYY-MM-DD, YYYYMMDD, YYYY-Www-D, YYYYWwwD, YYYY-Www, YYYYWww
-    for b in std.bytes.of_str(s) { if b >= 128 { return .None } }
-    let n = s.len()
-    if n < 7 { return .None }
-    let .Some(year) = digits_at(s, 0, 4) else { return .None }
-    if year < 1 { return .None }
-    let dashed = s.byte(4) == '-'
-    let at: u64 = if dashed { 5 } else { 4 }
-    if s.byte(at) == 'W' {
-        let .Some(week) = digits_at(s, at + 1, 2) else { return .None }
-        let weekday: i64 = 1
-        let rest = at + 3
-        if n != rest {
-            if dashed && s.byte(rest) != '-' { return .None }
-            let digit_at = if dashed { rest + 1 } else { rest }
-            if n != digit_at + 1 { return .None }
-            let .Some(d) = digits_at(s, digit_at, 1) else { return .None }
-            weekday = d
-        }
-        if weekday < 1 || weekday > 7 || week < 1 || week > 53 { return .None }
-        // ISO week 1 holds January 4th; weeks start on Monday.
-        let jan4 = days_from_date(year, 1, 4)
-        let monday = jan4 - ((((jan4 + 3) % 7) + 7) % 7)
-        let jan1 = days_from_date(year, 1, 1)
-        let jan1_wd = ((((jan1 + 3) % 7) + 7) % 7)
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        if week == 53 && !(jan1_wd == 3 || (jan1_wd == 2 && leap)) { return .None }
-        let days = monday + (week - 1) * 7 + weekday - 1
-        if days < days_from_date(1, 1, 1) || days > days_from_date(9999, 12, 31) { return .None }
-        return .Some(calendar_date_text(days))
-    }
-    if n != (if dashed { 10 } else { 8 }) { return .None }
-    let .Some(month) = digits_at(s, at, 2) else { return .None }
-    if dashed && s.byte(at + 2) != '-' { return .None }
-    let .Some(day) = digits_at(s.clone(), if dashed { at + 3 } else { at + 2 }, 2) else { return .None }
-    let text = "${s[0..4]}-${if month < 10 { "0$month" } else { "$month" }}-${if day < 10 { "0$day" } else { "$day" }}"
-    let (ok, _, _, _) = parse_date(text)
-    if !ok { return .None }
-    .Some(text)
+    out
 }
 
 /// Asks the tasks of `ws` named by `ids_json`, in board order.
