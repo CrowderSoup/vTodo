@@ -1,0 +1,91 @@
+/// /my-work/: the page, and what its island asks.
+namespace vtodo
+
+@derive(sql.Row)
+priv struct Count { n: i64 }
+
+/// Everything of theirs, in all their workspaces: what is due within a week or in progress, and how much comes later.
+priv fn Visit.ask_my_work(v: Visit) -> Vec<sql.Query> {
+    let soon = date_add_days(v.today, 7)
+    [ask_my_work_groups(v.visitor.id, v.my_work_scope(), v.today, soon), ask_later_count(v.visitor.id, v.my_work_scope(), soon)]
+}
+
+priv fn Visit.my_work_in(v: Visit, mut a: cf.Answers) -> MyWork fails { cf.Stop } {
+    let rows = a.rows<MyWorkRow>()?
+    let later = if a.first<Count>()? is .Some(c) { c.n } else { 0 }
+    my_work_of(rows, later, v.my_work_scope().writable, v.today)
+}
+
+priv fn Visit.my_work_scope(v: Visit) -> MyWorkScope {
+    let ids: Vec<i64> = []
+    let solo: Vec<i64> = []
+    let writable: Vec<i64> = []
+    let names: Vec<MyWorkName> = []
+    for s in v.spaces {
+        ids.push(s.id)
+        if s.is_solo { solo.push(s.id) }
+        if s.can_write() { writable.push(s.id) }
+        names.push(MyWorkName { id: s.id, key: collate_key(s.name) })
+    }
+    MyWorkScope { ids: std.json.encode<Vec<i64>>(ids), solo: std.json.encode<Vec<i64>>(solo), writable, ranks: name_ranks(mut names) }
+}
+
+/// GET /my-work/
+pub fn my_work_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    v.shows_messages = true
+    let a = trip.write([], v.keep_session(), v.ask_my_work())?
+    let shell = v.shell()
+    let init = my_work_init(v.my_work_in(mut a)?, shell.can_write_workspace)
+    let html = app_page(ctx, "My work — vTodo", shell, v.person(), "page-my-work") { v => my_work_view(init, mut v) }
+    let res = html_page(200, html, ctx.origin, true)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// POST /my-work/, from the island.
+pub fn my_work_asked(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ask = try { web.decode<islands.my_work.Ask>(ctx.req.body.clone())? } catch { _ => return plain_response(ctx, 400, "Bad request") }
+    match ask {
+        .Refresh => {
+            let (v, _) = visit(ctx, mut trip, [])?
+            let a = trip.write([], v.keep_session(), v.ask_my_work())?
+            v.my_work_answer(.Work(my_work_work(v.my_work_in(mut a)?)))
+        }
+        .Later(later) => later_page(ctx, mut trip, std.num.clamp(later.page, 1, 100_000_000))?,
+        .Complete { task_id } => complete_task(ctx, mut trip, task_id)?,
+    }
+}
+
+priv fn Visit.my_work_answer(v: Visit, answer: islands.my_work.Answer) -> cf.Response needs { cf.Vars } {
+    let res = island_bytes_answer(v.ctx, false, web.encode(answer), v.ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+priv fn Visit.my_work_refused(v: Visit, status: i64) -> cf.Response needs { cf.Vars } { v.my_work_answer(.Refused(refusal_text(status))) }
+
+/// 25 tasks of Later: dated first, soonest first, then by workspace.
+priv fn later_page(ctx: PageCtx, mut trip: cf.Trip, page: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let scope = v.my_work_scope()
+    let a = trip.write([], v.keep_session(), [ask_later(v.visitor.id, scope, date_add_days(v.today, 7), page)])?
+    // One more was asked for, to know whether there are more.
+    let rows = a.rows<MyWorkRow>()?
+    let tasks: Vec<MyWorkTask> = []
+    for r in rows { if tasks.len() < 25 { tasks.push(my_work_task(r, scope.writable)) } }
+    v.my_work_answer(.Later(my_work_later_page(MyWorkLaterData { tasks, more: rows.len() > 25, today: v.today.clone() })))
+}
+
+/// Ticks a task off, whichever of their workspaces it is in.
+priv fn complete_task(ctx: PageCtx, mut trip: cf.Trip, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, ask_move(id, "done"))?
+    let move_ = move_in(mut a)? ?? return v.my_work_refused(404)
+    let space = v.space(move_.task.workspace_id) ?? return v.my_work_refused(404)
+    if !space.can_write() { return v.my_work_refused(403) }
+    let by = Mover { person: v.visitor.id, now: request_time(ctx.req), today: v.today.clone() }
+    let writes = move_.writes("done", by, mut trip) ?? return v.my_work_refused(500)
+    writes.append_move(v.keep_session())
+    let after = change_tasks([move_.at], mut trip, writes, v.ask_my_work())?
+    v.my_work_answer(.Done { work: my_work_work(v.my_work_in(mut after)?), title: move_.task.title.clone() })
+}

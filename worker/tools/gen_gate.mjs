@@ -22,12 +22,12 @@ if (new Set(ops.map((o) => o.name)).size !== ops.length) throw new Error("object
 // Every atomic operation that writes gets a receipt from the Worker's call wrapper (worker.js):
 // the answer is stored with the writes, and a lost answer is asked for again with the same id.
 // These keep their own receipt, written by the operation itself:
-const OWN_RECEIPT = ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "tasks_ask"];
+const OWN_RECEIPT = ["web_action", "page_action", "calendar_reschedule", "tasks_ask"];
 // And these need none, because doing them again changes nothing or they only keep what a page used up:
 const NO_RECEIPT = {
   api_auth: "who is asking; only notes when a token was last used",
   logout: "deleting the same session twice is the same",
-  web_page: "a page: keeps the session", my_work_page: "a page: keeps the session", calendar_page: "a page: keeps the session",
+  web_page: "a page: keeps the session", calendar_page: "a page: keeps the session",
   settings_page: "a page: keeps the session", site_page: "a page: keeps the session",
   jobs_state: "reads the timer's state", jobs_plan: "plans from the clock", jobs_arm: "sets the same alarm",
   job_claim: "a lost claim expires by its lease", job_finish: "the same end twice is the same", job_purge: "deletes what is old",

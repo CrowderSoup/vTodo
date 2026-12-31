@@ -1,0 +1,177 @@
+/// Who is asking, and in which workspaces they are. Every page of the app needs it, so it comes with the first trip to the
+/// database, together with what the page itself can ask by its address.
+namespace vtodo
+
+/// A workspace that someone is in, and what they may do there.
+@derive(sql.Row)
+pub struct Space {
+    pub id: i64
+    pub name: str
+    pub kind: str
+    pub role: str
+    pub is_own: bool
+    /// With only one member, every unassigned task is theirs.
+    pub is_solo: bool
+}
+
+pub fn Space.can_write(s: Space) -> bool { if Role.parse(s.role) is .Some(role) { role.can_write() } else { false } }
+
+@derive(sql.Row)
+pub struct Visitor {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub avatar_url: str
+    pub timezone: str
+    pub is_site_admin: bool
+    pub session_data: str
+}
+
+pub struct Visit {
+    pub ctx: PageCtx
+    pub visitor: Visitor
+    pub spaces: Vec<Space>
+    /// The one that new tasks go to.
+    pub active: Space
+    /// The day it is where they are.
+    pub today: str
+    /// The page shows the session's messages, which are gone after that.
+    pub shows_messages: bool = false
+    priv projects: Vec<SidebarProjectRow>
+    priv counts: Vec<SidebarCountRow>
+}
+
+/// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
+pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+    let to_sign_in = page_login_redirect(ctx)
+    if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: to_sign_in } }
+    let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
+    let spaces = workspaces_of_account(sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()} WHERE id = ${me.clone()} AND is_active = 1)")
+    let mine = sql"SELECT id FROM (${spaces.clone()})"
+    let questions: Vec<sql.Query> = [ask_visitor(ctx, me), sql"${spaces} ORDER BY id", ask_sidebar_projects(mine.clone()), ask_sidebar_counts(mine)]
+    for q in more { questions.push(q.clone()) }
+    let answers = trip.ask(questions)?
+    let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
+    let of = answers.rows<Space>()?
+    let projects = answers.rows<SidebarProjectRow>()?
+    let counts = answers.rows<SidebarCountRow>()?
+    let active = active_space(of, vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
+    let active = active ?? fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) }
+    let zone = if zone_valid(visitor.timezone) { visitor.timezone.clone() } else { "UTC" }
+    let today = epoch_to_wall(zone, ctx.now_ms / 1000)[0..10].clone()
+    (Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts }, answers)
+}
+
+priv fn session_key_of(ctx: PageCtx) -> str { sha256_hex(ctx.session_token) }
+
+priv fn person_of_session(key: str, now: i64) -> sql.Query {
+    let s = SessionRow.c()
+    sql"(SELECT CAST(json_extract(${s.session_data}, '$.user_id') AS INTEGER) FROM ${SessionRow.table()} WHERE ${s.session_key} = $key AND CAST(strftime('%s', ${s.expire_date}) AS INTEGER) > $now)"
+}
+
+/// `me` is the id of a person, as a query.
+priv fn ask_visitor(ctx: PageCtx, me: sql.Query) -> sql.Query needs { cf.Vars } {
+    let p = PersonRow.c()
+    let s = SessionRow.c()
+    let e = EmailIdentityRow.c()
+    let key = session_key_of(ctx)
+    let admins: Vec<str> = []
+    for email in (cf.Vars.get("ADMIN_EMAILS") ?? "").split(",") { admins.push(std.text.ascii_lower_str(email.trim())) }
+    let admin_list = std.json.encode<Vec<str>>(admins)
+    let is_admin = sql"EXISTS (SELECT 1 FROM ${EmailIdentityRow.table()} e WHERE ${e.user_id.of("e")} = ${p.id.of("p")} AND ${e.verified.of("e")} = 1 AND LOWER(${e.email.of("e")}) IN (SELECT value FROM json_each($admin_list)))"
+    let data = sql"(SELECT ${s.session_data} FROM ${SessionRow.table()} WHERE ${s.session_key} = $key)"
+    sql"SELECT ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.avatar_url.of("p")} AS avatar_url, ${p.timezone.of("p")} AS timezone, ${is_admin} AS is_site_admin, ${data} AS session_data FROM ${PersonRow.table()} p WHERE ${p.id.of("p")} = ${me} AND ${p.is_active.of("p")} = 1"
+}
+
+/// The workspaces of `account`, a query for the person that a person or an agent acts as.
+priv fn workspaces_of_account(account: sql.Query) -> sql.Query {
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let solo = sql"(SELECT COUNT(*) FROM ${MembershipRow.table()} o WHERE ${m.workspace_id.of("o")} = ${w.id.of("w")}) = 1"
+    let own = sql"(${w.kind.of("w")} = 'personal' AND COALESCE(${w.owner_id.of("w")} = ${m.user_id.of("m")}, 0))"
+    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role, ${own} AS is_own, ${solo} AS is_solo FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = ${account}"
+}
+
+/// The workspace a request is about: the one it names, then the session's, then the person's own.
+priv fn active_space(spaces: Vec<Space>, named: str, stored: i64) -> Option<Space> {
+    if named.len() > 0 {
+        for s in spaces { if named == "${s.id}" { return .Some(s.clone()) } }
+        return .None
+    }
+    let own: Option<Space> = .None
+    for s in spaces {
+        if s.id == stored { return .Some(s.clone()) }
+        if s.is_own { own = .Some(s.clone()) }
+    }
+    own
+}
+
+priv fn stored_space(session_data: str) -> i64 {
+    let doc = parse_json(session_data) ?? std.json.Value.Null
+    parse_int(str_arg(doc, "active_workspace_id", ""), i64_arg(doc, "active_workspace_id", 0))
+}
+
+pub fn Visit.space(v: Visit, id: i64) -> Option<Space> {
+    for s in v.spaces { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+/// The session as it is after this, when that is different.
+priv fn Visit.session_after(v: Visit) -> Option<str> {
+    let data = v.visitor.session_data.clone()
+    if v.ctx.workspace_header.len() == 0 && stored_space(data) != v.active.id { data = json_put(data, "active_workspace_id", json_num(v.active.id)) }
+    if v.shows_messages && has_arg(parse_json(data) ?? std.json.Value.Null, "_messages") { data = json_without(data, "_messages") }
+    if data == v.visitor.session_data { .None } else { .Some(data) }
+}
+
+/// What to write of the session.
+pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
+    let .Some(data) = v.session_after() else { return [] }
+    let s = SessionRow.c()
+    let key = session_key_of(v.ctx)
+    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = $data WHERE ${s.session_key} = $key"]
+}
+
+/// The browser keeps a session that changed for another two weeks.
+pub fn Visit.renew_cookie(v: Visit, mut res: cf.Response) {
+    if v.session_after() is .Some(_) { res.headers.add("set-cookie", session_cookie_header(v.ctx.origin, v.ctx.session_token, v.ctx.now_ms)) }
+}
+
+pub fn Visit.person(v: Visit) -> Person {
+    Person { username: v.visitor.username.clone(), display_name: v.visitor.display_name.clone(), avatar_url: v.visitor.avatar_url.clone(), timezone: v.visitor.timezone.clone() }
+}
+
+/// What goes around a page that is no workspace's own.
+pub fn Visit.shell(v: Visit) -> Shell {
+    let messages: Vec<str> = []
+    let session = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+    for item in list_items(json_at(session, "_messages")) { messages.push(str_arg(item, "message", "")) }
+    Shell {
+        active_workspace: .Some(NavWorkspace { name: v.active.name.clone() }), project_nav: v.sidebar(),
+        can_write_workspace: v.active.can_write(), is_site_admin: v.visitor.is_site_admin, messages,
+    }
+}
+
+/// Their own workspace first, and the others by name. Projects go by name, like Postgres sorted them.
+priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
+    let spaces: Vec<ViewWorkspace> = []
+    for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
+    let projects: Vec<MyWorkProject> = []
+    for p in v.projects { projects.push(MyWorkProject { id: p.id, ws_id: p.workspace_id, name: p.name.clone(), color: p.color.clone(), key: collate_key(p.name) }) }
+    projects.sort_by { (a: MyWorkProject, b: MyWorkProject) -> std.Ordering => name_order(a.key, a.id, b.key, b.id) }
+    let out: Vec<NavSpace> = []
+    for s in sort_spaces(spaces) {
+        let items: Vec<NavProject> = []
+        for p in projects {
+            if p.ws_id == s.ws_id { items.push(NavProject { id: p.id, name: p.name.clone(), color: p.color.clone(), open_count: v.open_in(s.ws_id, .Some(p.id)) }) }
+        }
+        out.push(NavSpace { ws_id: s.ws_id, name: s.name.clone(), can_write: s.can_write, projects: items, inbox_count: v.open_in(s.ws_id, .None) })
+    }
+    out
+}
+
+/// The open tasks of a project, or of the Inbox.
+priv fn Visit.open_in(v: Visit, space: i64, project: Option<i64>) -> i64 {
+    for c in v.counts { if c.ws_id == space && c.project_id == project { return c.n } }
+    0
+}

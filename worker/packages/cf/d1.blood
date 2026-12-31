@@ -1,0 +1,82 @@
+/// D1 with typed queries. A `sql.Query` is only data, so asking and reading the answer need no database.
+namespace cf
+
+priv fn batch_of(queries: Vec<sql.Query>) -> web.worker.Call fails { sql.Error } {
+    let stmts: Vec<web.worker.D1Stmt> = []
+    for q in queries {
+        let (text, values) = q.build(.Sqlite)?
+        let params: Vec<web.worker.D1Value> = []
+        for v in values { params.push(d1_value(v)?) }
+        stmts.push(web.worker.D1Stmt { sql: text, params })
+    }
+    .D1Batch { binding: "DB", stmts }
+}
+
+priv fn d1_value(v: sql.Val) -> web.worker.D1Value fails { sql.Error } {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Int(if b { 1 } else { 0 }),
+        .Int(n) => .Int(n),
+        .Real(x) => .Float(x),
+        .Text(s) => .Text(s.clone()),
+        .Bytes(b) => .Blob(b.clone()),
+        .Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+/// The answers of a batch, in the order of its queries.
+pub struct Answers {
+    priv results: Vec<web.worker.D1Result>
+    at: u64 = 0
+}
+
+/// The rows of the next query.
+pub fn Answers.rows<T: sql.Row>(mut a: Answers) -> Vec<T> fails { Stop } {
+    if a.at >= a.results.len() { fail Stop.Broken { why: "more answers were read than questions asked" } }
+    let text = a.results[a.at].rows_json.clone()
+    a.at += 1
+    try { rows_in<T>(text)? } catch { e => fail Stop.Broken { why: "answer ${a.at}: $e" } }
+}
+
+/// The first row of the next query, if it has one.
+pub fn Answers.first<T: sql.Row>(mut a: Answers) -> Option<T> fails { Stop } {
+    let rows = a.rows<T>()?
+    try { .Some(rows.remove(0)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// D1 gives rows as JSON objects. In each, a column has the same place. JSON doesn't tell 2.0 from 2, so an `f64` column
+/// can't be read; vTodo has none.
+priv fn rows_in<T: sql.Row>(text: str) -> Vec<T> fails { sql.Error } {
+    let parsed = std.json.Value.parse(text) catch { _ => fail sql.Error.Internal }
+    let .List { items } = parsed else { fail sql.Error.Internal }
+    let out: Vec<T> = []
+    let map: Vec<u32> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { fail sql.Error.Internal }
+        if map.len() == 0 {
+            for want in T.columns() {
+                let place: Option<u32> = .None
+                for k in 0..keys.len() { if keys[k] == want { place = .Some(k.to_u32()) } }
+                map.push(place ?? fail sql.Error.Usage)
+            }
+        }
+        let vals: Vec<sql.Val> = []
+        for j in 0..values.len() { vals.push(value_in(values[j])?) }
+        out.push(T.from_indexed(sql.Record { vals }, map)?)
+    }
+    out
+}
+
+priv fn value_in(v: std.json.Value) -> sql.Val fails { sql.Error } {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Str { value } => .Text(value.clone()),
+        .Number { value } => {
+            let whole: Option<i64> = try { std.num.parse_i64(value.text)? }
+            if whole is .Some(n) { return .Int(n) }
+            try { .Real(std.num.parse_f64(value.text)?) } catch { _ => fail sql.Error.Internal }
+        },
+        _ => fail sql.Error.Internal,
+    }
+}

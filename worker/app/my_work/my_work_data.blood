@@ -202,7 +202,10 @@ fn my_work_groups_out(o: cf.Durable, uid: i64, today: str) -> MyWork needs { sql
     let mine = my_work_scope(o, uid)?
     let soon = date_add_days(today, 7)
     let rows = my_work_group_rows(uid, mine, today, soon)?
-    let later_count = my_work_later_count(uid, mine, soon)?
+    my_work_of(rows, my_work_later_count(uid, mine, soon)?, mine.writable, today)
+}
+
+fn my_work_of(rows: Vec<MyWorkRow>, later_count: i64, writable: Vec<i64>, today: str) -> MyWork {
     // Group 0 overdue, 1 today, 2 in progress without a date soon, 3 the next week.
     let keys = ["overdue", "today", "doing", "upcoming"]
     let labels = ["Overdue", "Today", "In progress", "Next 7 days"]
@@ -220,7 +223,7 @@ fn my_work_groups_out(o: cf.Durable, uid: i64, today: str) -> MyWork needs { sql
         }
         at = g
         counts[g.to_u64()] += 1
-        current.push(my_work_task(r, mine.writable.clone()))
+        current.push(my_work_task(r, writable.clone()))
     }
     if current.len() > 0 {
         groups.push(MyWorkGroup {
@@ -259,96 +262,6 @@ fn my_work_answer(who: MyWorkVisitor, data: str) -> str {
 
 fn my_work_refusal(status: i64) -> str {
     std.json.encode<MyWorkRefusalOut>(MyWorkRefusalOut { status })
-}
-
-/// My work and a page of Later.
-pub fn my_work_page(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let args = parse_json(args_json) ?? std.json.Value.Null
-    let who = my_work_visitor(o, args)?
-    if !who.ok { return my_work_refusal(who.status) }
-    let what = str_arg(args, "what", "")
-    // Method/login gate check: signed in and active workspace known, without drawing or
-    // using up the session's messages.
-    if what == "check" {
-        return std.json.encode<MyWorkCheckAnswer>(MyWorkCheckAnswer { session_changed: who.sess_changed })
-    }
-    if what == "later" {
-        let page = i64_arg(args, "page", 1)
-        let (rows, more) = my_work_later_page_data(o, who.uid, who.today, page)?
-        keep_session(who)?
-        let ans = MyWorkLaterAnswer {
-            session_changed: who.sess_changed,
-            data: MyWorkLaterData { tasks: rows, more, today: who.today.clone() },
-        }
-        return std.json.encode<MyWorkLaterAnswer>(ans)
-    }
-    if what == "groups" {
-        let mw = my_work_groups_out(o, who.uid, who.today)?
-        keep_session(who)?
-        let ans = MyWorkGroupsAnswer { session_changed: who.sess_changed, data: mw }
-        return std.json.encode<MyWorkGroupsAnswer>(ans)
-    }
-    let frame_who = who
-    let frame = my_work_frame_out(o, mut frame_who, str_arg(args, "admin_emails", ""))?
-    let mw = my_work_groups_out(o, frame_who.uid, frame_who.today)?
-    keep_session(frame_who)?
-    let ans = MyWorkPageAnswer {
-        session_changed: frame_who.sess_changed,
-        data: MyWorkPageData { frame, mywork: mw },
-    }
-    std.json.encode<MyWorkPageAnswer>(ans)
-}
-
-/// MyWorkCompleteView: tick a task off, whichever workspace it is in. Everything is checked
-/// before the first write. Runs as one atomic operation.
-pub fn my_work_complete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let args = parse_json(args_json) ?? std.json.Value.Null
-    let who = my_work_visitor(o, args)?
-    if !who.ok && who.status == 401 { return my_work_refusal(401) }
-    let signer = session_user_id(args)?
-    let receipt = web_receipt_key("my_work_complete", signer, args_json)
-    if receipt.len() > 0 {
-        if receipt_get(receipt)? is .Some(prior) { return prior }
-    }
-    let task_id = i64_arg(args, "task_id", 0)
-    let .Some(task) = complete_task_row(task_id)? else { return my_work_refusal(404) }
-    let ws = task.workspace_id
-    let title = task.title
-    let mine = my_work_scope(o, signer)?
-    let member = false
-    let writes = false
-    for i in 0..mine.spaces.len() {
-        if mine.spaces[i].ws_id == ws { member = true; writes = mine.spaces[i].can_write }
-    }
-    if !member { return my_work_refusal(404) }
-    if !writes { return my_work_refusal(403) }
-    // A crafted X-Workspace-Id is refused before anything is changed: the task must not move first
-    // and then answer 404.
-    if !who.ok { return my_work_refusal(who.status) }
-    let now = str_arg(args, "now_iso", "")
-    // A workspace without a "done" status fails with 500.
-    if !workspace_has_done_status(ws)? { return my_work_refusal(500) }
-    let before = highest_id("tasks_task")?
-    let out = task_move(o, json_obj([
-        ("task_id", json_num(task_id)), ("actor_id", json_num(who.uid)), ("workspace_id", json_num(ws)),
-        ("status", json_str("done")), ("source", json_str("web")), ("now", json_str(now)),
-        ("now_epoch", json_num(i64_arg(args, "now_sec", 0))), ("local_date", json_str(who.today)),
-    ]))?
-    let v = parse_json(out) ?? std.json.Value.Null
-    if !(value_bool(json_at(v, "ok")) ?? false) {
-        o.rollback()?
-        return my_work_refusal(500)
-    }
-    let after = highest_id("tasks_task")?
-    if after > before { let _ = obj_fix_ical_uid(after)? }
-    keep_session(who)?
-    let mw = my_work_groups_out(o, who.uid, who.today)?
-    let answer = std.json.encode<MyWorkCompleteAnswer>(MyWorkCompleteAnswer {
-        session_changed: who.sess_changed,
-        data: MyWorkCompleteData { mywork: mw, title: title.clone() },
-    })
-    if receipt.len() > 0 { receipt_put(receipt, answer, str_arg(args, "now_iso", ""))? }
-    answer
 }
 
 /// The signed-in account even when the workspace header was refused.

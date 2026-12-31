@@ -21,3 +21,4 @@ compile("vtodo_browser", "islands.wasm", "--opt", "z", "--lto", "full");
 // Packs islands.wasm too, and tells the Blood code the names of the files, so it goes before the Worker's module.
 run("static");
 compile("vtodo_worker", "app.wasm");
+compile("vtodo_steps", "steps.wasm", "--opt", "z", "--lto", "full");

@@ -96,11 +96,9 @@ pub fn my_work_call(ctx: PageCtx, op: str, extra: str) -> Option<std.json.Value>
 }
 
 fn my_work_operation(op: str, args: str) -> str needs { Data } fails { cf.BindingError } {
-    if op == "complete" { return Data.call("my_work_complete", args)? }
     if op == "calendar" { return Data.call("calendar_page", args)? }
     if op == "reschedule" { return Data.call("calendar_reschedule", args)? }
-    if op == "check" { return Data.call("my_work_page", json_put(args, "what", json_str("check")))? }
-    Data.call("my_work_page", args)?
+    Data.call("calendar_page", args)?
 }
 
 /// What to answer when the object refused.
@@ -126,105 +124,3 @@ pub fn my_work_full_page(ctx: PageCtx, html: str, v: std.json.Value) -> cf.Respo
     res
 }
 
-enum WorkFetched {
-    Data(std.json.Value)
-    Stop(cf.Response)
-}
-
-fn my_work_island_answer(ctx: PageCtx, changed: bool, answer: islands.my_work.Answer, origin: str) -> cf.Response needs { cf.Vars } {
-    island_bytes_answer(ctx, changed, web.encode(answer), origin)
-}
-
-fn my_work_island_refused(ctx: PageCtx, v: std.json.Value, origin: str) -> cf.Response needs { cf.Vars } {
-    let status = i64_arg(v, "status", 500)
-    if status == 401 { return page_login_redirect(ctx) }
-    my_work_island_answer(ctx, session_changed(v), islands.my_work.Answer.Refused(refusal_words(v)), origin)
-}
-
-fn my_work_fetch(ctx: PageCtx, op: str, extra: str, origin: str) -> WorkFetched needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let out = my_work_call(ctx, op, extra)?
-    if out is .None { return .Stop(busy_page(ctx)) }
-    let v = out ?? std.json.Value.Null
-    if !(value_bool(json_at(v, "ok")) ?? false) { return .Stop(my_work_island_refused(ctx, v, origin)) }
-    .Data(v)
-}
-
-fn my_work_ask(ctx: PageCtx, req: cf.Request, origin: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let ask = match try { web.decode<islands.my_work.Ask>(req.body.clone())? } {
-        .Ok(ask) => ask,
-        .Err(_) => {
-            let bad = cf.Response.text(400, "Bad request")
-            bad.headers.set("content-type", "text/plain; charset=utf-8")
-            return bad
-        },
-    }
-    match ask {
-        .Later(later) => {
-            let page: i64 = if later.page < 1 { 1 } else if later.page > 100000000 { 100000000 } else { later.page }
-            let extra = json_obj([("what", json_str("later")), ("page", json_num(page))])
-            let v = match my_work_fetch(ctx, "mywork", extra, origin)? {
-                .Stop(res) => return res,
-                .Data(v) => v,
-            }
-            let rows: MyWorkLaterData = read_as(json_at(v, "data"))?
-            my_work_island_answer(ctx, session_changed(v), islands.my_work.Answer.Later(my_work_later_page(rows)), origin)
-        },
-        .Complete { task_id } => {
-            let extra = json_obj([("task_id", json_num(task_id))])
-            let v = match my_work_fetch(ctx, "complete", extra, origin)? {
-                .Stop(res) => return res,
-                .Data(v) => v,
-            }
-            let data: MyWorkCompleteData = read_as(json_at(v, "data"))?
-            my_work_island_answer(ctx, session_changed(v), islands.my_work.Answer.Done { work: my_work_work(data.mywork), title: data.title }, origin)
-        },
-        .Refresh => {
-            let v = match my_work_fetch(ctx, "mywork", json_obj([("what", json_str("groups"))]), origin)? {
-                .Stop(res) => return res,
-                .Data(v) => v,
-            }
-            let work: MyWork = read_as(json_at(v, "data"))?
-            my_work_island_answer(ctx, session_changed(v), islands.my_work.Answer.Work(my_work_work(work)), origin)
-        },
-    }
-}
-
-pub fn my_work_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    if path == "/home/" {
-        let is_get = method == "GET" || method == "HEAD"
-        if !is_get {
-            let r = html_page(405, "", origin, false)
-            r.headers.set("allow", "GET, HEAD")
-            return .Some(r)
-        }
-        let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
-        if token.len() > 0 {
-            let who = Data.call("session_user", json_obj([("token", json_str(token)), ("now", json_str(request_time(req)))]))?
-            if value_bool(json_at(parse_json(who) ?? std.json.Value.Null, "ok")) ?? false {
-                return .Some(page_redirect("/my-work/", origin))
-            }
-        }
-        let ctx = page_ctx(req, origin, path, method)
-        return .Some(page_login_redirect(ctx))
-    }
-    if path != "/my-work/" { return .None }
-    let actual = if std.text.ascii_lower_str(req.method) == "head" { "HEAD" } else { method }
-    let ctx = page_ctx(req, origin, path, actual)
-    if actual == "POST" {
-        if my_work_gate(ctx, false)? is .Some(res) { return .Some(res) }
-        return .Some(my_work_ask(ctx, req, origin)?)
-    }
-    if my_work_gate(ctx, true)? is .Some(res) { return .Some(res) }
-
-    let out = my_work_call(ctx, "mywork", json_obj([("what", json_str("page"))]))?
-    if out is .None { return .Some(busy_page(ctx)) }
-    let v = out ?? std.json.Value.Null
-    if !(value_bool(json_at(v, "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
-    let data = json_at(v, "data")
-    let work: MyWork = read_as(json_at(data, "mywork"))?
-    let shell: Shell = read_as(json_at(json_at(data, "frame"), "shell"))?
-    let person: Person = read_as(json_at(json_at(data, "frame"), "user"))?
-    let init = my_work_init(work, shell.can_write_workspace)
-    let html = app_page(ctx.clone(), "My work — vTodo", shell, person, "page-my-work") { v => my_work_view(init, mut v) }
-    .Some(my_work_full_page(ctx, html, v))
-}

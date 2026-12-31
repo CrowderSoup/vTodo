@@ -1,0 +1,59 @@
+// Starts the Worker on this machine with its own D1 database, for the checks.
+import fs from "node:fs";
+import path from "node:path";
+import { Miniflare } from "miniflare";
+import { offline } from "./local.mjs";
+
+const root = path.dirname(import.meta.dirname);
+const read = (f) => fs.readFileSync(path.join(root, f), "utf8");
+
+// D1 with Cloudflare's limits, which Miniflare doesn't have, and the time that a check asks for. With x-meanwhile, somebody
+// else runs that statement after the request's first trip, or after as many as x-meanwhile-times says.
+const entry = `import app from "./worker_d1.js";
+import { wrapD1Env } from "./d1_limits.js";
+const clock = Date.now;
+let trips = 0;
+const counted = (env, meanwhile, times) => {
+	const limited = wrapD1Env(env);
+	const DB = new Proxy(limited.DB, { get(db, k) { if (k === "batch") return async (all) => { trips++; const rows = await db.batch(all); if (meanwhile && times-- > 0) await env.DB.prepare(meanwhile).run(); return rows; }; return db[k]; } });
+	return new Proxy(limited, { get: (t, k) => (k === "DB" ? DB : t[k]) });
+};
+export default {
+	async fetch(request, env, ctx) {
+		const now = request.headers.get("x-vtodo-now");
+		Date.now = now ? () => Number(now) * 1000 : clock;
+		trips = 0;
+		const answer = await app.fetch(request, counted(env, request.headers.get("x-meanwhile"), Number(request.headers.get("x-meanwhile-times") ?? 1)), ctx);
+		const out = new Response(answer.body, answer);
+		out.headers.set("x-trips", String(trips));
+		return out;
+	},
+};`;
+
+export const statementsOf = (sql) => sql.split("\n").filter((l) => l && !l.startsWith("--")).map((l) => l.replace(/;$/, ""));
+
+/** With the tables, and in them what `rows` (statements) puts there. */
+export async function startD1({ env = {}, rows = [], port } = {}) {
+	const esm = (contents) => ({ type: "esm", contents });
+	const mf = new Miniflare({
+		...(port === undefined ? {} : { host: "127.0.0.1", port }),
+		workers: [{
+			dev: offline,
+			config: {
+				name: "vtodo", compatibilityDate: "2026-12-22",
+				manifest: {
+					mainModule: "entry.js",
+					modules: {
+						"entry.js": esm(entry), "worker_d1.js": esm(read("worker_d1.js")), "host/blood-worker.js": esm(read("host/blood-worker.js")), "d1_limits.js": esm(read("tests/d1_limits.mjs")),
+						"build/steps.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/steps.wasm")) },
+					},
+				},
+				env: { DB: { type: "d1", id: "vtodo" }, ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { type: "text", value }])) },
+			},
+		}],
+	});
+	const db = await mf.getD1Database("DB");
+	const all = [...statementsOf(read("migrations_d1/0001_init.sql")), ...rows];
+	for (let i = 0; i < all.length; i += 100) await db.batch(all.slice(i, i + 100).map((s) => db.prepare(s)));
+	return { mf, db };
+}

@@ -1,0 +1,22 @@
+/// Changing tasks that somebody else may be changing too.
+namespace vtodo
+
+/// A task as it was read. Every change raises its revision.
+@derive(sql.Row)
+pub struct TaskAt {
+    pub id: i64
+    pub revision: i64
+}
+
+pub fn ask_task_at(id: i64) -> sql.Query { sql"SELECT id, revision FROM ${TaskRow.table()} WHERE id = $id" }
+
+/// Writes `writes`, which change `tasks`, unless one of those has changed since it was read or is gone: then the request
+/// starts over. Every change of a task goes through here. Gives the answers to `then`.
+pub fn change_tasks(tasks: Vec<TaskAt>, mut trip: cf.Trip, move writes: Vec<sql.Query>, then: Vec<sql.Query>) -> cf.Answers fails { cf.Stop } {
+    let t = TaskRow.table()
+    let read = "[${std.text.join(["[${x.id},${x.revision}]" for x in tasks], ",")}]"
+    let count = tasks.len().to_i64()
+    let same = sql"SELECT COUNT(*) = $count FROM json_each($read) r JOIN $t t ON t.id = json_extract(r.value, '$[0]') AND t.revision = json_extract(r.value, '$[1]')"
+    writes.push(sql"UPDATE $t SET revision = revision + 1 WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each($read))")
+    trip.write([same], writes, then)?
+}

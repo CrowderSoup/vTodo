@@ -69,3 +69,64 @@ test "rows: every kind of value, and texts in the right place" {
     let short = b.view_of()
     assert (try { decode_rows(short[0..short.len() - 1])?.len() } catch { _ => 99 }) == 99
 }
+
+@derive(Eq, Show, sql.Row)
+struct TestTask {
+    id: i64
+    title: str
+    is_done: bool
+    due: Option<str>
+    order: i64
+}
+
+fn test_result(rows: str, error: str) -> web.worker.Outcome {
+    .D1Batch([web.worker.D1Result { ok: error.len() == 0, changes: 0, last_row_id: 0, rows_json: rows.clone(), error: error.clone() }])
+}
+
+fn test_answers(rows: str) -> Answers fails { Stop } {
+    let t = Trip.new((1, 2))
+    t.hear(test_result(rows, ""))
+    t.ask([sql"SELECT 1"])?
+}
+
+test "a typed query goes out with its values apart, and its rows come back typed" {
+    let id: i64 = 7
+    let title = "it's"
+    let .D1Batch { stmts, .. } = batch_of([sql"SELECT id FROM t WHERE id = $id AND title = $title"])? else { assert false; return }
+    assert stmts[0].sql == "SELECT id FROM t WHERE id = ? AND title = ?" && stmts[0].params == [.Int(7), .Text("it's")]
+    // The columns come in the database's order, and booleans as 0 and 1.
+    let a = test_answers("[{\"order\":2,\"due\":null,\"is_done\":1,\"id\":7,\"title\":\"it's\"},{\"order\":5,\"due\":\"2026-12-31\",\"is_done\":0,\"id\":8,\"title\":\"b\"}]")?
+    assert a.rows<TestTask>()? == [
+        TestTask { id: 7, title: "it's", is_done: true, due: .None, order: 2 },
+        TestTask { id: 8, title: "b", is_done: false, due: .Some("2026-12-31"), order: 5 },
+    ]
+    let none = test_answers("[]")?
+    assert none.first<TestTask>()? is .None
+    let less = test_answers("[{\"id\":7}]")?
+    assert try { less.rows<TestTask>()? } is .Err(.Broken { .. })
+}
+
+/// Asks, and then writes what it was told.
+fn test_request(mut t: Trip) -> i64 fails { Stop } {
+    let a = t.ask([sql"SELECT id, title, is_done, due, \"order\" FROM t"])?
+    let id = (a.first<TestTask>()? ?? fail Stop.Broken { why: "none" }).id
+    let _ = t.write([sql"SELECT revision = 3 FROM w"], [sql"DELETE FROM t WHERE id = $id"], [])?
+    id
+}
+
+test "a request stops at each question and goes on with the answer" {
+    let t = Trip.new((1, 2))
+    let first = try { test_request(mut t)? }
+    assert first is .Err(.Ask { .. })
+    t.hear(test_result("[{\"id\":7,\"title\":\"a\",\"is_done\":0,\"due\":null,\"order\":1}]", ""))
+    let .Err(.Ask { what: .D1Batch { stmts, .. } }) = try { test_request(mut t)? } else { assert false; return }
+    assert stmts.len() == 3 && stmts[0].sql == "INSERT INTO vtodo_sure (ok) SELECT COALESCE((SELECT revision = 3 FROM w), 0)" && stmts[2].params == [.Int(7)]
+    let changed = t.clone()
+    changed.hear(test_result("[]", "D1_ERROR: CHECK constraint failed: vtodo_sure: SQLITE_CONSTRAINT"))
+    assert try { test_request(mut changed)? } is .Err(.Changed)
+    let broken = t.clone()
+    broken.hear(test_result("[]", "no such table: t"))
+    assert try { test_request(mut broken)? } is .Err(.Broken { .. })
+    t.hear(test_result("[]", ""))
+    assert try { test_request(mut t)? } is .Ok(7)
+}
