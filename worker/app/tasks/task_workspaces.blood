@@ -106,7 +106,7 @@ fn assignee_fits(person: i64, target_ws: i64, mut cache: Map<i64, bool>) -> bool
         .Some(fits) => return fits,
         .None => {},
     }
-    let fits = membership_role(person, target_ws)? != ""
+    let fits = role_in_workspace(person, target_ws)? is .Some(_)
     cache.insert(person, fits)
     fits
 }
@@ -115,12 +115,10 @@ fn assignee_fits(person: i64, target_ws: i64, mut cache: Map<i64, bool>) -> bool
 fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
     let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
     let old_ws = t.workspace_id
-    let old_role = membership_role(actor_id, old_ws)?
-    let target_role = membership_role(actor_id, target_ws)?
-    if old_role == "" { fail task_no("workspace_not_found") }
-    if !role_can_write(old_role) { fail task_no("forbidden") }
-    if target_role == "" { fail task_no("workspace_not_found") }
-    if !role_can_write(target_role) { fail task_no("forbidden") }
+    let .Some(old_role) = role_in_workspace(actor_id, old_ws)? else { fail task_no("workspace_not_found") }
+    let .Some(target_role) = role_in_workspace(actor_id, target_ws)? else { fail task_no("workspace_not_found") }
+    if !old_role.can_write() { fail task_no("forbidden") }
+    if !target_role.can_write() { fail task_no("forbidden") }
     if old_ws == target_ws {
         let old_p = t.project_id ?? 0
         if old_p == project_id { return }
@@ -132,7 +130,10 @@ fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_
         let owner = t.user_id ?? 0
         let opn = if old_p > 0 { project_name_of(old_p)? } else { "".clone() }
         let npn = if project_id > 0 { project_name_of(project_id)? } else { "".clone() }
-        add_activity(task_id, task_id, owner, target_ws, actor_id, source, "updated", "project", opn, npn, now.clone())?
+        record_activity(ActivityNote {
+            task_id, task_owner: owner, workspace_id: target_ws, actor_id,
+            source: source.clone(), action: "updated", field: "project", old: opn, new: npn, now: now.clone(),
+        })?
         let _ = live_emit(o, target_ws, "task", "moved", task_id, now)?
         return
     }
@@ -149,7 +150,7 @@ fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_
     let next_order = max_order_in(target_ws)? + 1
     let old_assignee = t.assignee_id ?? 0
     let new_assignee = old_assignee
-    if old_assignee > 0 && membership_role(old_assignee, target_ws)? == "" { new_assignee = 0 }
+    if old_assignee > 0 && role_in_workspace(old_assignee, target_ws)? is .None { new_assignee = 0 }
     let old_count = ws_count_read(o, old_ws)?
     let target_count = ws_count_read(o, target_ws)?
     move_task_workspace_row(task_id, target_ws, project_id, next_order, nfv, nfr, new_assignee, now.clone())?
@@ -158,15 +159,24 @@ fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_
     ws_count_set(o, old_ws, old_count - 1)?
     ws_count_set(o, target_ws, target_count + 1)?
     let owner = t.user_id ?? 0
-    add_activity(task_id, task_id, owner, target_ws, actor_id, source.clone(), "updated", "workspace", old_name, new_name, now.clone())?
+    record_activity(ActivityNote {
+        task_id, task_owner: owner, workspace_id: target_ws, actor_id,
+        source: source.clone(), action: "updated", field: "workspace", old: old_name, new: new_name, now: now.clone(),
+    })?
     if old_project != project_id {
         let opn = if old_project > 0 { project_name_of(old_project)? } else { "".clone() }
         let npn = if project_id > 0 { project_name_of(project_id)? } else { "".clone() }
-        add_activity(task_id, task_id, owner, target_ws, actor_id, source.clone(), "updated", "project", opn, npn, now.clone())?
+        record_activity(ActivityNote {
+            task_id, task_owner: owner, workspace_id: target_ws, actor_id,
+            source: source.clone(), action: "updated", field: "project", old: opn, new: npn, now: now.clone(),
+        })?
     }
     if new_assignee != old_assignee {
         let oname = person_display_name(old_assignee)?
-        add_activity(task_id, task_id, owner, target_ws, actor_id, source, "updated", "assignee", oname, "", now.clone())?
+        record_activity(ActivityNote {
+            task_id, task_owner: owner, workspace_id: target_ws, actor_id,
+            source: source.clone(), action: "updated", field: "assignee", old: oname, now: now.clone(),
+        })?
     }
     let _ = live_emit(o, target_ws, "task", "moved", task_id, now)?
 }
@@ -182,8 +192,14 @@ fn drop_cross_dependencies(pks: Vec<i64>, actor_id: i64, source: str, now: str) 
         let _ = TaskLinkRow.delete(dep.id)?
         let blabel = "#${dep.b} ${dep.bt}"
         let dlabel = "#${dep.d} ${dep.dt}"
-        add_activity(dep.d, dep.d, dep.du ?? 0, dep.dw, actor_id, source.clone(), "unlinked", "blocked_by", blabel, "", now.clone())?
-        add_activity(dep.b, dep.b, dep.bu ?? 0, dep.bw, actor_id, source, "unlinked", "blocks", dlabel, "", now)?
+        record_activity(ActivityNote {
+            task_id: dep.d, task_owner: dep.du ?? 0, workspace_id: dep.dw, actor_id,
+            source: source.clone(), action: "unlinked", field: "blocked_by", old: blabel, now: now.clone(),
+        })?
+        record_activity(ActivityNote {
+            task_id: dep.b, task_owner: dep.bu ?? 0, workspace_id: dep.bw, actor_id,
+            source: source.clone(), action: "unlinked", field: "blocks", old: dlabel, now: now.clone(),
+        })?
     }
 }
 
@@ -198,27 +214,25 @@ fn resolve_move_target(ask: TaskMoveRequest) -> MoveTarget needs { sql.Db, cf.St
         ask.target_workspace_id
     }
     if target <= 0 { fail task_no("no_workspace") }
-    let role = membership_role(ask.actor_id, target)?
-    if role.len() == 0 { fail task_no("no_workspace") }
-    if !role_can_write(role) { fail task_no("cannot_add") }
+    let .Some(role) = role_in_workspace(ask.actor_id, target)? else { fail task_no("no_workspace") }
+    if !role.can_write() { fail task_no("cannot_add") }
     MoveTarget { workspace_id: target, project_id: project }
 }
 
 fn check_move_sources(rows: Vec<TaskMoveSource>, ask: TaskMoveRequest) needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let seen_ws = Map.new<i64, str>()
+    let seen_ws = Map.new<i64, Role>()
     for r in rows {
         let tws = r.workspace_id
         if ask.source_workspace_id > 0 && tws != ask.source_workspace_id { fail task_no("task_not_found") }
         match seen_ws.lookup(tws) {
-            .Some(role) => {
-                if role.len() == 0 { fail task_no("workspace_not_found") }
-                if !role_can_write(role) { fail task_no("forbidden") }
-            },
+            .Some(role) => if !role.can_write() { fail task_no("forbidden") },
             .None => {
-                let role = membership_role(ask.actor_id, tws)?
-                seen_ws.insert(tws, role.clone())
-                if role.len() == 0 { fail task_no("workspace_not_found") }
-                if !role_can_write(role) { fail task_no("forbidden") }
+                let role = match role_in_workspace(ask.actor_id, tws)? {
+                    .Some(role) => role,
+                    .None => fail task_no("workspace_not_found"),
+                }
+                seen_ws.insert(tws, role)
+                if !role.can_write() { fail task_no("forbidden") }
             },
         }
     }
