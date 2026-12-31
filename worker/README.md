@@ -49,10 +49,10 @@ The HTML is Blood: a view is a function that draws on a `web.View`, blood-web's.
 other folder draws.
 
 ```blood
-pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
+pub fn devices_view(devices: Vec<Device>, mut v: web.View<()>) {
     v.section(class: "page-shell page-shell--narrow") { v =>
-        v.h1(class: "page-heading") { v => v.text("My work") }
-        for group in work.groups { ... }
+        v.h1(class: "page-heading") { v => v.text("Devices") }
+        for device in devices { ... }
     }
 }
 ```
@@ -68,13 +68,16 @@ pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
   like `"task-${id}"`, goes in the body: `v.attr("id", "task-${id}")`.
 - blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/elements.js` listens for.
 
-What reacts to every key or click, like the tag input, is an island: a blood-web `App` in `packages/islands/`, with its
-state, its messages and its tests together. The largest is the task panel (`packages/islands/panel/`), with the tag input
-and the assignee picker in it. A view draws it with `v.mount`, so it is in the page from the start, and
+What reacts to every key or click is an island: a blood-web `App` in `packages/islands/`, with its state, its messages and
+its tests together. There is one for each area: the List and Board (`tasks/`), the Calendar, My work, and the task panel
+(`panel/`) with the tag input and the assignee picker in it. A view draws it with `v.mount`, so it is in the page from the start, and
 in the browser `islands.wasm` takes over. To add one, also name it in `packages/browser/browser.blood`.
 
 - Menus are the browser's popovers (`popover`, `popovertarget`), and copying text is `v.tap(.Copy { .. })`. They need
   no island.
+- The List, the Board, the Calendar and My work send one enum, `Ask`, to their own address and get one, `Answer`, back
+  (`content.blood` of each), so the browser and the server can't disagree about it. `packages/islands/asks.blood` keeps
+  their loads and saves in order: a late answer never replaces what is newer, and a save is never aborted.
 - The panel asks the server itself, and every answer is one struct, `Answer` (`panel/content.blood`), sent with
   `web.encode`. The server puts dates, sizes and Markdown in words and HTML; the browser only draws them.
 - An element with `data-panel="/board/tasks/12/panel/"` opens that in the panel.
@@ -88,6 +91,12 @@ lists every operation, in four tables: also while vTodo is closed or only while 
 transaction or allowed to wait. To add one, write the function and put it in a table. The build
 stops when one that writes isn't a transaction, or has no receipt (which makes a repeated call safe)
 and no reason why not in `tools/gen_gate.mjs`.
+
+## The database
+
+Queries are written with Blood's `sql` package: tables and columns come from the structs in `app/data/` or beside the
+query, so a wrong name doesn't compile, and every value is bound. They are in files of their own (`*_data`, `*_queries`),
+apart from the rules that use them. An operation is one transaction already.
 
 ## Checks
 
