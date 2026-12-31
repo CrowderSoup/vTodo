@@ -79,16 +79,15 @@ struct AttachmentNewId {
 
 struct AttachmentAccess {
     active: i64,
-    role: str,
+    role: Role,
 }
 
 fn attachment_access(o: cf.Durable, user: i64, ws_hdr: i64, require_write: bool) -> Result<AttachmentAccess, str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(user)? }
     if active <= 0 { return .Err("workspace_not_found") }
-    let role = membership_role(user, active)?
-    if role.len() == 0 { return .Err("workspace_not_found") }
-    if require_write && !role_can_write(role) { return .Err("forbidden") }
-    .Ok(AttachmentAccess { active: active, role: role })
+    let .Some(role) = role_in_workspace(user, active)? else { return .Err("workspace_not_found") }
+    if require_write && !role.can_write() { return .Err("forbidden") }
+    .Ok(AttachmentAccess { active, role })
 }
 
 struct AttachmentFileCheck {
@@ -97,7 +96,7 @@ struct AttachmentFileCheck {
 }
 
 fn attachment_file_check(task_id: i64, file_id: str) -> AttachmentFileCheck needs { sql.Db } fails { sql.Error } {
-    match attachment_by_file(file_id.clone())? {
+    match attachment_by_file(file_id)? {
         .Some(ex) => {
             if ex.task_id != task_id {
                 return AttachmentFileCheck { existing: .None, refusal: .Some("upload_not_found") }
@@ -135,7 +134,10 @@ fn attachment_save(o: cf.Durable, item: NewAttachment) -> i64 needs { sql.Db, cf
     let comment_arg: Option<i64> = if comment_id > 0 { .Some(comment_id) } else { .None }
     let uploader_arg: Option<i64> = if actor > 0 { .Some(actor) } else { .None }
     let aid = sql"INSERT INTO ${AttachmentRow.table()} (${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES (${file_id}, ${original_name}, ${content_type}, ${size}, ${now}, ${comment_arg}, ${task_id}, ${uploader_arg}, ${workspace_id}, ${vupload_owner}) RETURNING ${c.id}".returning_one<AttachmentNewId>()?.id
-    add_activity(task_id, task_id, owner_id, workspace_id, actor, source, "attached", "", "", original_name, now.clone())?
+    record_activity(ActivityNote {
+        task_id, task_owner: owner_id, workspace_id, actor_id: actor,
+        source: source.clone(), action: "attached", new: original_name.clone(), now: now.clone(),
+    })?
     let _ = live_emit(o, workspace_id, "attachment", "created", aid, now)?
     aid
 }
@@ -164,7 +166,7 @@ fn attachment_json(row: AttachmentWithUser, origin: str) -> str {
         ("filename", json_str(row.original_name)),
         ("content_type", json_str(row.content_type)),
         ("size", json_num(row.size)),
-        ("is_image", json_bool(is_image(row.content_type.clone()))),
+        ("is_image", json_bool(is_image(row.content_type))),
         ("uploaded_by", if uploader_id > 0 { json_num(uploader_id) } else { json_null() }),
         ("uploaded_by_name", upname_json),
         ("created_at", json_str(utc_text(row.created_at))),
@@ -246,9 +248,7 @@ pub fn attachments_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     let active = access.active
     if attachment_task_row(task_id, active)? is .None { return json_err("task_not_found") }
     let rows = attachments_for_task(task_id)?
-    let items: Vec<str> = []
-    for r in rows { items.push(attachment_json(r.clone(), origin.clone())) }
-    json_list(items)
+    json_list([attachment_json(rows[i].clone(), origin.clone()) for i in 0..rows.len()])
 }
 
 pub fn attachment_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
@@ -321,8 +321,12 @@ pub fn attachment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
     let .Some(row) = attachment_by_id(att_id)? else { return json_err("attachment_not_found") }
     let .Some(task) = attachment_task_row(row.task_id, active)? else { return json_err("attachment_not_found") }
     let uploader = row.uploaded_by_id ?? 0
-    if !role_can_admin(access.role) && uploader != user { return json_err("attachment_forbidden") }
-    add_activity(row.task_id, row.task_id, task.user_id ?? 0, active, user, source, "attachment_deleted", "", row.original_name, "", now.clone())?
+    if !access.role.can_admin() && uploader != user { return json_err("attachment_forbidden") }
+    record_activity(ActivityNote {
+        task_id: row.task_id, task_owner: task.user_id ?? 0, workspace_id: active, actor_id: user,
+        source: source.clone(), action: "attachment_deleted", new: row.original_name.clone(), now: now.clone(),
+    })?
+
     queue_file_deletion(row.file_id, now.clone())?
     let _ = AttachmentRow.delete(att_id)?
     let _ = live_emit(o, active, "attachment", "deleted", att_id, now)?
@@ -334,9 +338,7 @@ pub fn comment_attachments(_o: cf.Durable, args_json: str) -> str needs { sql.Db
     let comment_id = i64_arg(args.clone(), "comment_id", 0)
     let origin = str_arg(args.clone(), "origin", "")
     let rows = attachments_for_comment(comment_id)?
-    let items: Vec<str> = []
-    for r in rows { items.push(attachment_json(r.clone(), origin.clone())) }
-    json_list(items)
+    json_list([attachment_json(rows[i].clone(), origin.clone()) for i in 0..rows.len()])
 }
 
 pub fn comment_drop_empty(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
@@ -359,15 +361,15 @@ pub fn pending_deletions(_o: cf.Durable, args_json: str) -> str needs { sql.Db }
     }
     let c = PendingDeletionRow.c()
     let rows = sql"SELECT ${PendingDeletionRow.cols()} FROM ${PendingDeletionRow.table()} ORDER BY ${c.id} LIMIT $lim".query_as<PendingDeletionRow>()?
-    let items: Vec<str> = []
-    for r in rows {
-        items.push(json_obj([
-            ("id", json_num(r.id)), ("kind", json_str(r.kind.clone())),
-            ("target", json_str(r.target.clone())), ("attempts", json_num(r.attempts)),
-            ("last_error", json_str(r.last_error.clone())),
-        ]))
-    }
-    json_list(items)
+    json_list([pending_deletion_json(rows[i].clone()) for i in 0..rows.len()])
+}
+
+fn pending_deletion_json(r: PendingDeletionRow) -> str {
+    json_obj([
+        ("id", json_num(r.id)), ("kind", json_str(r.kind)),
+        ("target", json_str(r.target)), ("attempts", json_num(r.attempts)),
+        ("last_error", json_str(r.last_error)),
+    ])
 }
 
 pub fn pending_deletion_count(_o: cf.Durable, _args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
