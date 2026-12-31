@@ -1,7 +1,7 @@
-/// Changing tasks that somebody else may be changing too.
+/// Changing what somebody else may be changing too.
 namespace vtodo
 
-/// A task as it was read. Every change raises its revision.
+/// A task (or a workspace) as it was read. Every change raises its revision.
 @derive(sql.Row)
 pub struct TaskAt {
     pub id: i64
@@ -13,10 +13,21 @@ pub fn ask_task_at(id: i64) -> sql.Query { sql"SELECT id, revision FROM ${TaskRo
 /// Writes `writes`, which change `tasks`, unless one of those has changed since it was read or is gone: then the request
 /// starts over. Every change of a task goes through here. Gives the answers to `then`.
 pub fn change_tasks(tasks: Vec<TaskAt>, mut trip: cf.Trip, move writes: Vec<sql.Query>, then: Vec<sql.Query>) -> cf.Answers fails { cf.Stop } {
-    let t = TaskRow.table()
-    let read = "[${std.text.join(["[${x.id},${x.revision}]" for x in tasks], ",")}]"
-    let count = tasks.len().to_i64()
-    let same = sql"SELECT COUNT(*) = $count FROM json_each($read) r JOIN $t t ON t.id = json_extract(r.value, '$[0]') AND t.revision = json_extract(r.value, '$[1]')"
-    writes.push(sql"UPDATE $t SET revision = revision + 1 WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each($read))")
-    trip.write([same], writes, then)?
+    change_spaces([], tasks, mut trip, writes, then)?
+}
+
+/// The same for changes of the members, projects or fields of `spaces`. What was decided from any of them still holds then.
+pub fn change_spaces(spaces: Vec<Space>, tasks: Vec<TaskAt>, mut trip: cf.Trip, move writes: Vec<sql.Query>, then: Vec<sql.Query>) -> cf.Answers fails { cf.Stop } {
+    let sure: Vec<sql.Query> = []
+    if spaces.len() > 0 { one_change(WorkspaceRow.table(), [TaskAt { id: s.id, revision: s.revision } for s in spaces], mut sure, mut writes) }
+    if tasks.len() > 0 { one_change(TaskRow.table(), tasks, mut sure, mut writes) }
+    trip.write(sure, writes, then)?
+}
+
+/// Checks the revisions that were read, and raises them.
+priv fn one_change(table: sql.Query, rows: Vec<TaskAt>, mut sure: Vec<sql.Query>, mut writes: Vec<sql.Query>) {
+    let read = "[${std.text.join(["[${x.id},${x.revision}]" for x in rows], ",")}]"
+    let count = rows.len().to_i64()
+    sure.push(sql"SELECT COUNT(*) = $count FROM json_each($read) r JOIN $table t ON t.id = json_extract(r.value, '$[0]') AND t.revision = json_extract(r.value, '$[1]')")
+    writes.push(sql"UPDATE $table SET revision = revision + 1 WHERE id IN (SELECT json_extract(value, '$[0]') FROM json_each($read))")
 }
