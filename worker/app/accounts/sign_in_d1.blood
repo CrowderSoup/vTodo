@@ -1,0 +1,489 @@
+/// Web sign-in and sign-out on D1: the pages, the Antigen redirect, the callback and logout.
+namespace vtodo
+
+enum OidcReply {
+    Found(std.json.Value)
+    Refused(str)
+    Down
+}
+
+enum TokenCheck {
+    Good(str)
+    Bad(str)
+    KeysUnavailable
+}
+
+fn signin_setting(name: str, fallback: str) -> str needs { cf.Vars } { cf.Vars.get(name) ?? fallback }
+
+fn signin_secret_configured() -> bool needs { cf.Vars } {
+    let k = cf.Vars.get("SECRET_KEY") ?? ""
+    k.len() > 0 && k != "django-insecure-change-me-in-production" && k != "change-me"
+}
+
+fn signin_key() -> Option<Vec<u8>> needs { cf.Vars } {
+    if !signin_secret_configured() { return .None }
+    let b = std.crypto.sha256(std.bytes.of_str(cf.Vars.get("SECRET_KEY") ?? ""))
+    let out: Vec<u8> = []
+    for byte in b { out.push(byte) }
+    .Some(out)
+}
+
+fn signin_trip_cookie_name(origin: str) -> str { vsuite.host_cookie(origin, "vtodo_oidc") }
+
+fn signin_clear_trip_cookie(origin: str) -> str {
+    vsuite.cookie(signin_trip_cookie_name(origin), "", "/", 0, vsuite.is_secure(origin))
+}
+
+fn signin_page(status: u16, url: str, problem: str = "") -> cf.Response {
+    cf.Response.html(status, sign_in_view(url, problem))
+}
+
+fn signin_failed(status: u16, why: str) -> cf.Response {
+    message_page(status, "Sign in", "Sign-in failed", why, "/login/", "Back to sign in")
+}
+
+fn signin_fetch_json(mut trip: cf.Trip, req: cf.Request) -> OidcReply fails { cf.Stop } {
+    let url = req.url.clone()
+    let res = match trip.fetch(req)? {
+        .Ok(r) => r,
+        .Err(_) => return .Down,
+    }
+    if res.status != 200 { return .Refused("${url} answered ${res.status}") }
+    match parse_json(res.text_body()) {
+        .Some(v) => .Found(v),
+        .None => .Refused("${url} didn't answer in JSON"),
+    }
+}
+
+fn signin_discover(mut trip: cf.Trip, issuer: str) -> Option<vsuite.OidcServer> fails { cf.Stop } {
+    let req = cf.Request { url: vsuite.discovery_url(issuer) }
+    match signin_fetch_json(mut trip, req)? {
+        .Found(doc) => match vsuite.oidc_server(issuer, doc) {
+            .Ok(server) => .Some(server),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn signin_jwt_error(code: str) -> TokenCheck {
+    if code.starts_with("jwks_") || code == "invalid_jwks_url" || code == "jwks_cooldown" || code.contains("fetch") {
+        return .KeysUnavailable
+    }
+    if code == "invalid_alg" { return .Bad("the ID token isn't signed with RS256") }
+    if code == "missing_kid" || code == "unknown_kid" || code == "invalid_jwk" {
+        return .Bad("the ID token is signed with a key the server doesn't list")
+    }
+    if code == "invalid_signature" { return .Bad("the ID token's signature is wrong") }
+    if code == "invalid_issuer" { return .Bad("the ID token is from another server") }
+    if code == "invalid_audience" { return .Bad("the ID token is for another app") }
+    if code == "missing_exp" || code == "token_expired" { return .Bad("the ID token is too old") }
+    if code == "missing_iat" || code == "invalid_iat" { return .Bad("the ID token is from the future") }
+    if code == "invalid_nbf" || code == "token_not_yet_valid" || code == "token_lifetime_exceeded" {
+        return .Bad("the ID token is from the future")
+    }
+    .Bad("the ID token isn't one")
+}
+
+/// Checks the ID token with the Worker's JWT check, then the rules the Worker doesn't check.
+fn signin_check_id_token(mut trip: cf.Trip, id_token: str, server: vsuite.OidcServer, client: str, nonce: str, now: i64) -> TokenCheck fails { cf.Stop } {
+    if id_token.len() > 20000 || id_token.split(".").len() != 3 { return .Bad("the ID token isn't one") }
+    let options = web.worker.JwtVerifyOptions {
+        token: id_token.clone(), jwks_url: server.jwks.clone(), issuer: server.issuer.clone(), audience: client.clone(),
+        skew_s: 60u32, max_lifetime_s: 0u32, jwks_ttl_ms: 3_600_000u32, jwks_cooldown_ms: 60_000u32,
+    }
+    match trip.perform(.JwtVerifyRs256(options))? {
+        .TextResult(.Err(code)) => signin_jwt_error(code),
+        .TextResult(.Ok(text)) => {
+            let .Some(claims) = parse_json(text) else { return .Bad("the ID token isn't one") }
+            match vsuite.check_id_token_claims(claims, server.issuer, client, nonce, now) {
+                .Ok(sub) => .Good(sub),
+                .Err(refused) => .Bad(refused.why.clone()),
+            }
+        },
+        _ => .Bad("the ID token isn't one"),
+    }
+}
+
+fn signin_cut_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    s[0..cut].clone()
+}
+
+fn signin_clean_email(raw: str) -> str {
+    let t = vsuite.trim(raw)
+    if vsuite.is_email(t) { vsuite.normalize_email(t) } else { "" }
+}
+
+fn signin_profile_name(name: str, given: str, family: str, username: str) -> str {
+    let chosen = vsuite.trim(name)
+    let pick = if chosen.len() > 0 { chosen } else {
+        let joined = vsuite.trim("${vsuite.trim(given)} ${vsuite.trim(family)}")
+        if joined.len() > 0 { joined } else { vsuite.trim(username) }
+    }
+    vsuite.collapse_ws(pick)
+}
+
+fn signin_start(ctx: PageCtx, mut trip: cf.Trip, next_raw: str, redirect_only: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let issuer = antigen_issuer()
+    let client = signin_setting("ANTIGEN_CLIENT_ID", "")
+    if !signin_secret_configured() { return signin_page(503, "", "Sign-in is not configured on this server.") }
+    if issuer.len() == 0 || client.len() == 0 {
+        if redirect_only { return signin_page(503, "", "Antigen sign-in is not configured on this server.") }
+        return signin_page(200, "", "Antigen sign-in is not configured on this server.")
+    }
+    let now = ctx.now_ms / 1000
+    let .Some(server) = signin_discover(mut trip, issuer)? else {
+        return signin_page(503, "", "The sign-in server could not be reached. Try again.")
+    }
+    let back = vsuite.safe_next(next_raw, "/home/")
+    let login_trip = vsuite.Trip {
+        state: random_secret_of(mut trip), nonce: random_secret_of(mut trip), verifier: random_secret_of(mut trip),
+        back: vsuite.safe_next(back, "/"), exp: now + 600,
+    }
+    let redirect_uri = "${ctx.origin}/login/callback"
+    let url = vsuite.authorize_url(server, client, redirect_uri, login_trip)
+    let .Some(key) = signin_key() else { return signin_page(503, "", "Sign-in is not configured on this server.") }
+    let nonce_all = trip.random()
+    let nonce12 = nonce_all[0..12]
+    let .Some(sealed) = vsuite.seal_trip(key, "vtodo-login", login_trip, nonce12) else {
+        fail cf.Stop.Broken { why: "could not seal the sign-in cookie" }
+    }
+    let trip_cookie = vsuite.cookie(signin_trip_cookie_name(ctx.origin), sealed, "/", 600, vsuite.is_secure(ctx.origin))
+    if redirect_only {
+        let res = vsuite.go(url)
+        res.headers.add("set-cookie", trip_cookie)
+        return res
+    }
+    let res = signin_page(200, url)
+    res.headers.add("set-cookie", trip_cookie)
+    res
+}
+
+/// GET /login/ and GET /login/start/, or the wrong method on them.
+fn signin_login_page(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" && method != "HEAD" {
+        let r = message_page(405, "Method not allowed", "Method not allowed")
+        r.headers.set("allow", "GET")
+        return r
+    }
+    let session = ctx.session_token.clone()
+    if session.len() > 0 {
+        let key = token_sha256_hex(session)
+        let now = request_time(ctx.req)
+        let a = trip.ask([ask_signin_session_user(key, now)])?
+        if a.first<SignInSessionRow>()? is .Some(_) {
+            let next_raw = ctx.req.query("next") ?? ""
+            return vsuite.go(vsuite.safe_next(next_raw, "/home/"))
+        }
+    }
+    let redirect_only = path == "/login/start/" || (ctx.req.query("start") ?? "") == "1"
+    signin_start(ctx, mut trip, ctx.req.query("next") ?? "", redirect_only)?
+}
+
+/// /login/logout/: the form posts here, and other methods answer as the Board's action did.
+fn signin_logout(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method == "POST" {
+        if ctx.session_token.len() > 0 {
+            let key = token_sha256_hex(ctx.session_token)
+            let _ = trip.write([], [write_logout_session(key)], [])?
+        }
+        let res = page_redirect("/login/", ctx.origin)
+        if ctx.session_token.len() > 0 {
+            let cname = vsuite.session_cookie_name(ctx.origin)
+            let secure = if ctx.origin.starts_with("https://") { "; Secure" } else { "" }
+            res.headers.add("set-cookie", "${cname}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; SameSite=Lax${secure}")
+        }
+        return res
+    }
+    if method == "OPTIONS" {
+        let res = html_page(200, "", ctx.origin, true)
+        res.headers.set("allow", "POST, OPTIONS")
+        return res
+    }
+    let res = html_page(405, "", ctx.origin, true)
+    res.headers.set("allow", "POST, OPTIONS")
+    res
+}
+
+fn signin_success(ctx: PageCtx, session_token: str, back: str) -> cf.Response {
+    let res = vsuite.go(back)
+    res.headers.add("set-cookie", vsuite.session_cookie(ctx.origin, session_token))
+    res.headers.add("set-cookie", signin_clear_trip_cookie(ctx.origin))
+    res
+}
+
+/// Clears the sign-in cookie on a refusal, like the old callback did.
+fn signin_refused_with_cookie(ctx: PageCtx, status: u16, why: str) -> cf.Response {
+    let res = signin_failed(status, why)
+    res.headers.add("set-cookie", signin_clear_trip_cookie(ctx.origin))
+    res
+}
+
+fn signin_owner_profile(account: i64, matched: Option<SignInMatchRow>, owners: Vec<SignInOwnerRow>) -> (str, str) {
+    if matched is .Some(m) {
+        if m.user_id == account { return (m.display_name.clone(), m.avatar_url.clone()) }
+    }
+    for o in owners {
+        if o.id == account { return (o.display_name.clone(), o.avatar_url.clone()) }
+    }
+    ("", "")
+}
+
+fn signin_profile_writes(account: i64, name: str, picture: str, display_name: str, avatar_url: str) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = []
+    if display_name.len() == 0 && name.len() > 0 { out.push(write_display_name(account, signin_cut_bytes(name, 255))) }
+    if picture.len() > 0 && avatar_url != picture { out.push(write_avatar_url(account, signin_cut_bytes(picture, 2000))) }
+    out
+}
+
+fn signin_field_options(ids: Vec<str>, labels: Vec<str>, colors: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for i in 0..ids.len() {
+        items.push(json_obj([("id", json_str(ids[i].clone())), ("label", json_str(labels[i].clone())), ("color", json_str(colors[i].clone()))]))
+    }
+    json_list(items)
+}
+
+fn signin_signup_open(mode: str, email: str, invite: Option<SignInInviteRow>) -> bool {
+    if mode == "open" { return true }
+    if mode == "private" { return false }
+    if email.len() == 0 { return false }
+    invite is .Some(_)
+}
+
+enum SignInResult {
+    Account(i64, bool)
+    Refused(str)
+}
+
+fn signin_finish(ctx: PageCtx, mut trip: cf.Trip, issuer: str, sub: str, claims: vsuite.Claims, picture: str, session_token: str, expires_at: str, now_iso: str, now_epoch: i64, login_trip: vsuite.Trip, state: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let email = signin_clean_email(claims.email_raw.clone())
+    let verified = claims.email_verified && email.len() > 0
+    let verified_email = if verified { email.clone() } else { "" }
+    let unverified_email = email.clone()
+    let want = if verified_email.len() > 0 { verified_email.clone() } else { unverified_email.clone() }
+    let name = signin_profile_name(claims.name.clone(), claims.given_name.clone(), claims.family_name.clone(), claims.username.clone())
+    let picture = vsuite.trim(picture)
+    let state_key = token_sha256_hex(state)
+    let state_expires = iso_from_epoch(login_trip.exp)
+    let session_key = token_sha256_hex(session_token)
+    let candidates: Vec<str> = []
+    for _ in 0..8 { candidates.push(random_hex_of(mut trip, 8)) }
+    let candidate_names = std.json.encode<Vec<str>>(candidates.clone())
+
+    let queries: Vec<sql.Query> = [ask_signin_state_used(state_key.clone()), ask_signin_mode(), ask_signin_match(issuer.clone(), sub.clone())]
+    if want.len() > 0 {
+        queries.push(ask_signin_owners(issuer.clone(), want.clone()))
+        queries.push(ask_signin_invite(want.clone(), now_iso.clone()))
+    }
+    queries.push(ask_signin_taken_names(candidate_names))
+    let a = trip.ask(queries)?
+    if a.first<SignInStateRow>()? is .Some(_) {
+        return signin_refused_with_cookie(ctx, 400, "That sign-in link is no longer valid. Start again from the login page.")
+    }
+    let mode = match a.first<SignInModeRow>()? { .Some(m) => m.signup_mode, .None => SIGNUP_OPEN }
+    let matched = a.first<SignInMatchRow>()?
+    let owners: Vec<SignInOwnerRow> = if want.len() > 0 { a.rows<SignInOwnerRow>()? } else { [] }
+    let invite: Option<SignInInviteRow> = if want.len() > 0 { a.first<SignInInviteRow>()? } else { Option.None }
+    let taken_names = a.rows<SignInUsernameRow>()?
+    let signup_open = signin_signup_open(mode.clone(), verified_email.clone(), invite.clone())
+
+    let matched_fact: Option<vsuite.AccountFact> = match matched.clone() {
+        .Some(m) => .Some(vsuite.AccountFact { id: m.user_id, off: !m.is_active }),
+        .None => .None,
+    }
+    let owner_facts: Vec<vsuite.AccountFact> = []
+    for o in owners.clone() {
+        if o.linked_sub.len() > 0 {
+            owner_facts.push(vsuite.AccountFact { id: o.id, off: !o.is_active, issuer: issuer.clone(), sub: o.linked_sub.clone() })
+        } else {
+            owner_facts.push(vsuite.AccountFact { id: o.id, off: !o.is_active })
+        }
+    }
+    let facts = vsuite.LinkFacts {
+        issuer: issuer.clone(), sub: sub.clone(), matched: matched_fact, verified_email: verified_email.clone(),
+        unverified_email: unverified_email.clone(), owners: owner_facts, signup_open,
+    }
+    let decision = vsuite.decide(facts)
+    let state_sure = sure_signin_state_unused(state_key.clone())
+    let state_write = write_signin_state(state_key.clone(), state_expires.clone())
+    let result = match decision {
+        vsuite.LinkDecision.Use { account } => {
+            let (display_name, avatar_url) = signin_owner_profile(account, matched.clone(), owners.clone())
+            let writes: Vec<sql.Query> = []
+            let profile = signin_profile_writes(account, name.clone(), picture.clone(), display_name, avatar_url)
+            for q in profile { writes.push(q.clone()) }
+            writes.push(write_signin_delete_expired_sessions(now_iso.clone()))
+            writes.push(write_session_for_uid(session_key.clone(), account, expires_at.clone()))
+            writes.push(state_write.clone())
+            let _ = trip.write([state_sure.clone()], writes, [])?
+            SignInResult.Account(account, false)
+        },
+        vsuite.LinkDecision.Link { account } => {
+            let (display_name, avatar_url) = signin_owner_profile(account, matched.clone(), owners.clone())
+            let writes: Vec<sql.Query> = [write_signin_link(issuer.clone(), sub.clone(), account, now_iso.clone()), write_mark_email_identity_verified(verified_email.clone(), account)]
+            let profile = signin_profile_writes(account, name.clone(), picture.clone(), display_name, avatar_url)
+            for q in profile { writes.push(q.clone()) }
+            writes.push(write_signin_delete_expired_sessions(now_iso.clone()))
+            writes.push(write_session_for_uid(session_key.clone(), account, expires_at.clone()))
+            writes.push(state_write.clone())
+            let _ = trip.write([state_sure.clone()], writes, [])?
+            SignInResult.Account(account, false)
+        },
+        vsuite.LinkDecision.Create => {
+            let chosen: Option<str> = .None
+            for c in candidates {
+                let taken = false
+                for t in taken_names {
+                    if t.username == c { taken = true }
+                }
+                if !taken { chosen = .Some(c.clone()); break }
+            }
+            let username = match chosen {
+                .Some(c) => c,
+                .None => {
+                    return signin_refused_with_cookie(ctx, 403, sign_in_refusal(""))
+                },
+            }
+            let consume_invite: Option<SignInInviteRow> = if mode == SIGNUP_OPEN {
+                .None
+            } else if mode == SIGNUP_PRIVATE || verified_email.len() == 0 {
+                return signin_refused_with_cookie(ctx, 403, sign_in_refusal("needs_invite"))
+            } else {
+                match invite {
+                    .Some(inv) => .Some(inv),
+                    .None => return signin_refused_with_cookie(ctx, 403, sign_in_refusal("needs_invite")),
+                }
+            }
+            let display = if name.len() > 0 { signin_cut_bytes(name.clone(), 255) } else { username.clone() }
+            let avatar = signin_cut_bytes(picture.clone(), 2000)
+            let writes: Vec<sql.Query> = [write_new_person(username.clone(), display, avatar, now_iso.clone()), write_new_workspace(username.clone(), now_iso.clone()), write_new_membership(username.clone(), now_iso.clone()), write_new_board("My Board", now_iso.clone(), username.clone())]
+            writes.push(write_new_status("Backlog", "backlog", 0, false, username.clone()))
+            writes.push(write_new_status("To Do", "todo", 1, false, username.clone()))
+            writes.push(write_new_status("In Progress", "in_progress", 2, false, username.clone()))
+            writes.push(write_new_status("Done", "done", 3, true, username.clone()))
+            let ids: Vec<str> = []
+            for _ in 0..6 { ids.push(random_hex_of(mut trip, 4)) }
+            let priority = signin_field_options([ids[0].clone(), ids[1].clone(), ids[2].clone()], ["Critical", "Normal", "Low"], ["rose", "sky", "slate"])
+            let size = signin_field_options([ids[3].clone(), ids[4].clone(), ids[5].clone()], ["S", "M", "L"], ["sage", "teal", "plum"])
+            writes.push(write_new_field("Priority", "select", priority, false, 0, now_iso.clone()))
+            writes.push(write_new_field("Size", "select", size, false, 1, now_iso.clone()))
+            writes.push(write_new_field("Waiting on", "person", "[]", true, 2, now_iso.clone()))
+            if verified_email.len() > 0 { writes.push(write_new_email_identity(verified_email.clone(), username.clone(), now_iso.clone())) }
+            writes.push(write_signin_link_new_user(issuer.clone(), sub.clone(), username.clone(), now_iso.clone()))
+            writes.push(write_signin_delete_expired_sessions(now_iso.clone()))
+            writes.push(write_session_for_new_user(session_key.clone(), username.clone(), expires_at.clone()))
+            writes.push(state_write.clone())
+            let sure: Vec<sql.Query> = [state_sure.clone()]
+            match consume_invite {
+                .Some(found) => {
+                    sure.push(sure_invite_unaccepted(found.id))
+                    writes.push(write_accept_invite(found.id, now_iso.clone()))
+                },
+                .None => {},
+            }
+            let _ = trip.write(sure, writes, [])?
+            SignInResult.Account(0, true)
+        },
+        vsuite.LinkDecision.Refuse { kind } => SignInResult.Refused(kind),
+    }
+    match result {
+        .Account(_, _) => signin_success(ctx, session_token, login_trip.back),
+        .Refused(kind) => signin_refused_with_cookie(ctx, 403, sign_in_refusal(kind)),
+    }
+}
+
+fn sure_invite_unaccepted(invite_id: i64) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT 1 FROM ${SiteInviteRow.table()} WHERE ${c.id} = $invite_id AND ${c.accepted_at} IS NULL"
+}
+
+/// GET /login/callback (or /login/callback/), back from the sign-in server.
+fn signin_callback(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let issuer = antigen_issuer()
+    let client = signin_setting("ANTIGEN_CLIENT_ID", "")
+    let secret = signin_setting("ANTIGEN_CLIENT_SECRET", "")
+    if !signin_secret_configured() { return signin_failed(503, "Sign-in is not configured on this server.") }
+    if issuer.len() == 0 || client.len() == 0 { return signin_failed(503, "Antigen sign-in is not configured on this server.") }
+    let err = ctx.req.query("error") ?? ""
+    if err.len() > 0 {
+        let res = vsuite.go("/login/?error=cancelled")
+        res.headers.add("set-cookie", signin_clear_trip_cookie(ctx.origin))
+        return res
+    }
+    let state = ctx.req.query("state") ?? ""
+    let code = ctx.req.query("code") ?? ""
+    let sealed = ctx.req.cookie(signin_trip_cookie_name(ctx.origin)) ?? ""
+    let now = ctx.now_ms / 1000
+    let .Some(key) = signin_key() else { return signin_failed(503, "Sign-in is not configured on this server.") }
+    let trip_opt = vsuite.open_trip(key, "vtodo-login", sealed, state, now)
+    let .Some(login_trip) = trip_opt else {
+        return signin_refused_with_cookie(ctx, 400, "That sign-in link is no longer valid. Start again from the login page.")
+    }
+    if code.len() == 0 {
+        return signin_refused_with_cookie(ctx, 400, "That sign-in link is not complete. Start again from the login page.")
+    }
+    let redirect_uri = "${ctx.origin}/login/callback"
+    let .Some(server) = signin_discover(mut trip, issuer.clone())? else {
+        return signin_failed(503, "The sign-in server could not be reached. Try again.")
+    }
+    let redeem = vsuite.redeem_request(server, client.clone(), secret, code, redirect_uri, login_trip.verifier.clone())
+    let token = match signin_fetch_json(mut trip, redeem)? {
+        .Found(v) => v,
+        .Refused(why) => return signin_failed(400, why),
+        .Down => return signin_failed(503, "The sign-in server could not be reached. Try again."),
+    }
+    let jwks_req = cf.Request { url: server.jwks.clone() }
+    match signin_fetch_json(mut trip, jwks_req)? {
+        .Found(_) => {},
+        _ => return signin_failed(503, "The sign-in server's keys could not be read. Try again."),
+    }
+    let id_token = vsuite.text_at(token.clone(), "id_token") ?? ""
+    if id_token.len() == 0 { return signin_failed(400, "The sign-in server didn't return an ID token.") }
+    let sub = match signin_check_id_token(mut trip, id_token, server.clone(), client.clone(), login_trip.nonce.clone(), now)? {
+        .Good(s) => s,
+        .Bad(why) => return signin_failed(400, why),
+        .KeysUnavailable => return signin_failed(503, "The sign-in server's keys could not be read. Try again."),
+    }
+    let info_req = vsuite.userinfo_request(server.clone(), token)
+    let info = match signin_fetch_json(mut trip, info_req)? {
+        .Found(v) => v,
+        .Refused(why) => return signin_failed(400, why),
+        .Down => return signin_failed(503, "The sign-in server could not be reached. Try again."),
+    }
+    if vsuite.text_at(info.clone(), "sub") != .Some(sub.clone()) { return signin_failed(400, "/userinfo is about someone else") }
+    let claims = vsuite.claims_of(sub, info.clone())
+    let picture = vsuite.text_at(info, "picture") ?? ""
+    let session_token = random_secret_of(mut trip)
+    let expires_at = "${epoch_to_wall("UTC", now + 31536000)}Z"
+    let now_iso = request_time(ctx.req)
+    signin_finish(ctx, mut trip, issuer, sub, claims, picture, session_token, expires_at, now_iso, now, login_trip, state)?
+}
+
+/// Sign-in addresses that answer before the same-site check: reads, wrong methods, and logout's wrong methods.
+pub fn signin_early_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if path == "/login/" || path == "/login/start/" {
+        return .Some(signin_login_page(ctx, mut trip, path, method)?)
+    }
+    if path == "/login/callback" || path == "/login/callback/" {
+        if method != "GET" && method != "HEAD" {
+            let r = message_page(405, "Method not allowed", "Method not allowed")
+            r.headers.set("allow", "GET")
+            return .Some(r)
+        }
+        return .Some(signin_callback(ctx, mut trip)?)
+    }
+    if path == "/login/logout/" {
+        if method != "POST" { return .Some(signin_logout(ctx, mut trip, method)?) }
+        return .None
+    }
+    .None
+}
+
+/// POST /login/logout/, after the same-site check.
+pub fn signin_late_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if path == "/login/logout/" && method == "POST" { return .Some(signin_logout(ctx, mut trip, method)?) }
+    .None
+}

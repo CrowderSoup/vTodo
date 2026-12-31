@@ -1,0 +1,222 @@
+/// Sign-in queries and writes on D1: sessions, the sign-in decision, and starting a new account.
+namespace vtodo
+
+/// Sign-in state that was used already, so it can only be used once.
+@derive(sql.Table)
+@sql.Table(name: "auth_signin_states")
+pub struct SignInStateRow {
+    @sql.Table(pk: true)
+    pub state_key: str
+    pub expires_at: str
+}
+
+@derive(sql.Row)
+pub struct SignInSessionRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+}
+
+@derive(sql.Row)
+pub struct SignInMatchRow {
+    pub user_id: i64
+    pub is_active: bool
+    pub display_name: str
+    pub avatar_url: str
+}
+
+@derive(sql.Row)
+pub struct SignInOwnerRow {
+    pub id: i64
+    pub is_active: bool
+    pub display_name: str
+    pub avatar_url: str
+    pub linked_sub: str
+}
+
+@derive(sql.Row)
+pub struct SignInModeRow {
+    pub signup_mode: str
+}
+
+@derive(sql.Row)
+pub struct SignInInviteRow {
+    pub id: i64
+}
+
+@derive(sql.Row)
+pub struct SignInUsernameRow {
+    pub username: str
+}
+
+/// The active person a session token belongs to.
+pub fn ask_signin_session_user(key: str, now: str) -> sql.Query {
+    let s = SessionRow.c()
+    let u = PersonRow.c()
+    let uid = sql"CASE WHEN json_valid(${s.session_data}) THEN CAST(json_extract(${s.session_data}, '$.user_id') AS INTEGER) ELSE 0 END"
+    sql"SELECT ${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name
+        FROM ${SessionRow.table()} s JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${uid}
+        WHERE ${s.session_key.of("s")} = $key AND ${u.id.of("u")} > 0 AND ${u.is_active.of("u")} = 1
+        AND CAST(strftime('%s', ${s.expire_date.of("s")}) AS INTEGER) > CAST(strftime('%s', $now) AS INTEGER) LIMIT 1"
+}
+
+pub fn ask_signin_mode() -> sql.Query {
+    let c = SiteSettingsRow.c()
+    sql"SELECT ${c.signup_mode} AS signup_mode FROM ${SiteSettingsRow.table()} WHERE ${c.id} = 1"
+}
+
+pub fn ask_signin_match(issuer: str, sub: str) -> sql.Query {
+    let l = AccountLinkRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${l.user_id.of("l")} AS user_id, ${u.is_active.of("u")} AS is_active, ${u.display_name.of("u")} AS display_name, ${u.avatar_url.of("u")} AS avatar_url
+        FROM ${AccountLinkRow.table()} l JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${l.user_id.of("l")}
+        WHERE ${l.issuer.of("l")} = $issuer AND ${l.sub.of("l")} = $sub LIMIT 1"
+}
+
+pub fn ask_signin_owners(issuer: str, email: str) -> sql.Query {
+    let p = PersonRow.c()
+    let i = EmailIdentityRow.c()
+    let a = EmailAddressRow.c()
+    let l = AccountLinkRow.c()
+    let owners = sql"SELECT ${i.user_id} FROM ${EmailIdentityRow.table()} WHERE lower(${i.email}) = lower($email) UNION SELECT ${a.user_id} FROM ${EmailAddressRow.table()} WHERE lower(${a.email}) = lower($email)"
+    let linked = sql"CASE WHEN EXISTS (SELECT 1 FROM ${AccountLinkRow.table()} l WHERE ${l.issuer.of("l")} = $issuer AND ${l.user_id.of("l")} = ${p.id.of("p")}) THEN COALESCE((SELECT ${l.sub.of("l")} FROM ${AccountLinkRow.table()} l WHERE ${l.issuer.of("l")} = $issuer AND ${l.user_id.of("l")} = ${p.id.of("p")} LIMIT 1), '') ELSE '' END"
+    sql"SELECT ${p.id.of("p")} AS id, ${p.is_active.of("p")} AS is_active, ${p.display_name.of("p")} AS display_name, ${p.avatar_url.of("p")} AS avatar_url, ${linked} AS linked_sub
+        FROM ${PersonRow.table()} p WHERE ${p.id.of("p")} IN (${owners}) ORDER BY ${p.id.of("p")}"
+}
+
+/// The latest invite for `email` that is still waiting.
+pub fn ask_signin_invite(email: str, now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT ${c.id} AS id FROM ${SiteInviteRow.table()}
+        WHERE lower(${c.email}) = lower($email) AND ${c.accepted_at} IS NULL
+        AND CAST(COALESCE(strftime('%s', ${c.expires_at}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)
+        ORDER BY ${c.created_at} DESC, ${c.id} DESC LIMIT 1"
+}
+
+pub fn ask_signin_taken_names(names_json: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${c.username} AS username FROM ${PersonRow.table()} WHERE ${c.username} IN (SELECT value FROM json_each($names_json))"
+}
+
+pub fn ask_signin_state_used(state_key: str) -> sql.Query {
+    let c = SignInStateRow.c()
+    sql"SELECT ${c.state_key} AS state_key, ${c.expires_at} AS expires_at FROM ${SignInStateRow.table()} WHERE ${c.state_key} = $state_key LIMIT 1"
+}
+
+pub fn sure_signin_state_unused(state_key: str) -> sql.Query {
+    let c = SignInStateRow.c()
+    sql"SELECT NOT EXISTS (SELECT 1 FROM ${SignInStateRow.table()} WHERE ${c.state_key} = $state_key)"
+}
+
+pub fn write_signin_state(state_key: str, expires_at: str) -> sql.Query {
+    let c = SignInStateRow.c()
+    sql"INSERT INTO ${SignInStateRow.table()} (${c.state_key}, ${c.expires_at}) VALUES ($state_key, $expires_at)"
+}
+
+pub fn write_signin_delete_expired_sessions(now: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"DELETE FROM ${SessionRow.table()} WHERE ${c.expire_date} <= $now"
+}
+
+pub fn write_logout_session(key: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"DELETE FROM ${SessionRow.table()} WHERE ${c.session_key} = $key"
+}
+
+pub fn write_session_for_uid(session_key: str, uid: i64, expire_date: str) -> sql.Query {
+    let c = SessionRow.c()
+    let data = json_obj([("user_id", json_num(uid))])
+    sql"INSERT OR REPLACE INTO ${SessionRow.table()} (${c.session_key}, ${c.session_data}, ${c.expire_date}) VALUES ($session_key, $data, $expire_date)"
+}
+
+pub fn write_session_for_new_user(session_key: str, username: str, expire_date: str) -> sql.Query {
+    let c = SessionRow.c()
+    let p = PersonRow.c()
+    sql"INSERT OR REPLACE INTO ${SessionRow.table()} (${c.session_key}, ${c.session_data}, ${c.expire_date})
+        VALUES ($session_key, (SELECT json_object('user_id', ${p.id}) FROM ${PersonRow.table()} WHERE ${p.username} = $username), $expire_date)"
+}
+
+pub fn write_signin_link(issuer: str, sub: str, uid: i64, now: str) -> sql.Query {
+    let l = AccountLinkRow.c()
+    sql"INSERT INTO ${AccountLinkRow.table()} (${l.issuer}, ${l.sub}, ${l.user_id}, ${l.created_at}) VALUES ($issuer, $sub, $uid, $now)"
+}
+
+pub fn write_signin_link_new_user(issuer: str, sub: str, username: str, now: str) -> sql.Query {
+    let l = AccountLinkRow.c()
+    let p = PersonRow.c()
+    sql"INSERT INTO ${AccountLinkRow.table()} (${l.issuer}, ${l.sub}, ${l.user_id}, ${l.created_at})
+        VALUES ($issuer, $sub, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username), $now)"
+}
+
+pub fn write_mark_email_identity_verified(email: str, uid: i64) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"UPDATE ${EmailIdentityRow.table()} SET ${c.verified} = 1 WHERE lower(${c.email}) = lower($email) AND ${c.user_id} = $uid"
+}
+
+pub fn write_accept_invite(invite_id: i64, now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"UPDATE ${SiteInviteRow.table()} SET ${c.accepted_at} = $now WHERE ${c.id} = $invite_id"
+}
+
+pub fn write_display_name(uid: i64, name: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"UPDATE ${PersonRow.table()} SET ${c.display_name} = $name WHERE ${c.id} = $uid AND ${c.display_name} = ''"
+}
+
+pub fn write_avatar_url(uid: i64, url: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"UPDATE ${PersonRow.table()} SET ${c.avatar_url} = $url WHERE ${c.id} = $uid"
+}
+
+pub fn write_new_person(username: str, display_name: str, avatar_url: str, now: str) -> sql.Query {
+    let c = PersonRow.c()
+    let no_last: Option<str> = .None
+    let no_parent: Option<i64> = .None
+    sql"INSERT INTO ${PersonRow.table()} (${c.password}, ${c.last_login}, ${c.is_superuser}, ${c.username}, ${c.display_name}, ${c.avatar_url}, ${c.is_active}, ${c.is_staff}, ${c.date_joined}, ${c.timezone}, ${c.kind}, ${c.parent_id})
+        VALUES (${"!"}, $no_last, ${false}, $username, $display_name, $avatar_url, ${true}, ${false}, $now, ${"UTC"}, ${"human"}, $no_parent)"
+}
+
+pub fn write_new_workspace(username: str, now: str) -> sql.Query {
+    let w = WorkspaceRow.c()
+    let p = PersonRow.c()
+    sql"INSERT INTO ${WorkspaceRow.table()} (${w.name}, ${w.kind}, ${w.created_at}, ${w.owner_id})
+        VALUES (${"Personal"}, ${"personal"}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))"
+}
+
+pub fn write_new_membership(username: str, now: str) -> sql.Query {
+    let m = MembershipRow.c()
+    let p = PersonRow.c()
+    let w = WorkspaceRow.c()
+    sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id})
+        VALUES (${"owner"}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username), (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}))"
+}
+
+pub fn write_new_board(name: str, created_at: str, username: str) -> sql.Query {
+    let c = BoardRow.c()
+    let p = PersonRow.c()
+    let w = WorkspaceRow.c()
+    sql"INSERT INTO ${BoardRow.table()} (${c.name}, ${c.created_at}, ${c.workspace_id}, ${c.user_id})
+        VALUES ($name, $created_at, (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))"
+}
+
+pub fn write_new_status(name: str, slug: str, order: i64, is_done: bool, username: str) -> sql.Query {
+    let c = TaskStatusRow.c()
+    let p = PersonRow.c()
+    let w = WorkspaceRow.c()
+    sql"INSERT INTO ${TaskStatusRow.table()} (${c.name}, ${c.slug}, ${c.order}, ${c.color}, ${c.is_done}, ${c.workspace_id}, ${c.user_id})
+        VALUES ($name, $slug, $order, ${""}, $is_done, (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))"
+}
+
+pub fn write_new_field(name: str, kind: str, options: str, ask_reason: bool, order: i64, now: str) -> sql.Query {
+    let c = TaskFieldRow.c()
+    let w = WorkspaceRow.c()
+    sql"INSERT INTO ${TaskFieldRow.table()} (${c.workspace_id}, ${c.name}, ${c.kind}, ${c.options}, ${c.ask_reason}, ${c.order}, ${c.created_at})
+        VALUES ((SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), $name, $kind, $options, $ask_reason, $order, $now)"
+}
+
+pub fn write_new_email_identity(email: str, username: str, now: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    let p = PersonRow.c()
+    sql"INSERT INTO ${EmailIdentityRow.table()} (${c.email}, ${c.verified}, ${c.created_at}, ${c.user_id})
+        VALUES ($email, ${true}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))"
+}

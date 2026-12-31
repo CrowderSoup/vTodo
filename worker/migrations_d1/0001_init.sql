@@ -94,5 +94,10 @@ CREATE INDEX "users_user_parent_id_f6411e6b" ON "users_user" ("parent_id");
 CREATE INDEX "workspaces_membership_user_id_96a9ee37" ON "workspaces_membership" ("user_id");
 CREATE INDEX "workspaces_membership_workspace_id_03c7ef39" ON "workspaces_membership" ("workspace_id");
 CREATE INDEX "workspaces_workspace_owner_id_d8b120c0" ON "workspaces_workspace" ("owner_id");
+-- Codes, states and attempts that were kept in the object's key-value storage, with an expiry.
+CREATE TABLE "auth_signin_states" ("state_key" TEXT NOT NULL PRIMARY KEY, "expires_at" TEXT NOT NULL);
+CREATE INDEX "auth_signin_states_expires_at" ON "auth_signin_states" ("expires_at");
+CREATE TABLE "oauth_rate_limit" ("key" TEXT NOT NULL PRIMARY KEY, "count" INTEGER NOT NULL CHECK ("count" >= 0), "expires_at" INTEGER NOT NULL);
+CREATE INDEX "oauth_rate_limit_expires_at" ON "oauth_rate_limit" ("expires_at");
 -- Refuses a batch: it takes only a 1, and nothing stays in it (packages/cf/trip.blood).
 CREATE TABLE "vtodo_sure" ("ok" INTEGER NOT NULL, CONSTRAINT "vtodo_sure" CHECK ("ok" = 1));
