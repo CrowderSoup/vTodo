@@ -247,17 +247,25 @@ fn dcr_result(out: str, origin: str, include_secret: bool, status: u16) -> cf.Re
     oauth_json(status, json_obj(resp_pairs), false)
 }
 
+/// The client's metadata pairs, without keys that belong to us or to receipts.
+fn dcr_metadata_pairs(body: std.json.Value) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let .Object { keys, values } = body else { return pairs }
+    let reserved: Vec<str> = ["path_client_id", "registration_access_token", "read_only", "delete_application", "now"]
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key.starts_with("_") || reserved.contains(key.clone()) { continue }
+        pairs.push((key, json_encode_value(values[i].clone(), false)))
+    }
+    pairs
+}
+
 fn dcr_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
     if path == "/o/register/" || path == "/o/register" {
         if method != "POST" { return .Some(oauth_405("POST, OPTIONS")) }
         let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
-        let .Object { keys, values } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
-        let pairs: Vec<(str, str)> = []
-        for i in 0..keys.len() {
-            let key = keys[i].clone()
-            if key.starts_with("_") || key == "now" { continue }
-            pairs.push((key, json_encode_value(values[i].clone(), false)))
-        }
+        let .Object { .. } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
+        let pairs = dcr_metadata_pairs(body)
         pairs.push(("now", json_str(request_time(req.clone()))))
         let out = Data.call("dcr_register", json_obj(pairs))?
         return .Some(dcr_result(out, origin.clone(), true, 201))
@@ -279,17 +287,11 @@ fn dcr_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.
             let pv = json_or_null(preout.clone());
             if !(value_bool(json_at(pv, "ok")) ?? false) { return .Some(dcr_result(preout, origin.clone(), false, 200)) }
             let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
-            let .Object { keys, values } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
-            let all: Vec<(str, str)> = [
+            let .Object { .. } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
+            let pairs: Vec<(str, str)> = [
                 ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
             ]
-            let pairs: Vec<(str, str)> = []
-            for p in all { pairs.push(p.clone()) }
-            for i in 0..keys.len() {
-                let key = keys[i].clone()
-                if key.starts_with("_") || key == "now" { continue }
-                pairs.push((key, json_encode_value(values[i].clone(), false)))
-            }
+            for p in dcr_metadata_pairs(body) { pairs.push(p.clone()) }
             let out = Data.call("dcr_update", json_obj(pairs))?;
             return .Some(dcr_result(out, origin.clone(), false, 200));
         }

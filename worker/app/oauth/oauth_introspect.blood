@@ -1,0 +1,56 @@
+/// OAuth token introspection (RFC 7662).
+namespace vtodo
+
+@derive(std.Json)
+struct IntrospectIn {
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub token: str = ""
+    pub token_present: bool = true
+    pub now: str = ""
+}
+
+fn introspect_inactive() -> str {
+    json_obj([("ok", "true"), ("status", json_num(200)), ("body", json_obj([("active", "false")]))])
+}
+
+/// Answers whether an access token is active and what it covers.
+pub fn oauth_introspect(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_obj([("ok", "false")]) }
+    let ask = args_as<IntrospectIn>(args_json)?
+    if ask.client_id.len() == 0 { return json_obj([("ok", "false")]) }
+    let .Some(app) = oauth_app(ask.client_id)? else { return json_obj([("ok", "false")]) }
+    if app.client_type == CLIENT_CONFIDENTIAL && ask.client_secret.len() == 0 { return json_obj([("ok", "false")]) }
+    if app.client_secret.len() > 0 || ask.client_secret.len() > 0 {
+        if !secret_ok(app.client_secret, app.hash_client_secret, ask.client_secret) { return json_obj([("ok", "false")]) }
+    }
+    if !ask.token_present {
+        let body = json_obj([("error", json_str("invalid_request")), ("error_description", json_str("Token parameter is missing."))])
+        return json_obj([("ok", "true"), ("status", json_num(400)), ("body", body)])
+    }
+    let .Some(found) = introspect_access_token(sha256_hex(ask.token), ask.token)? else {
+        return introspect_inactive()
+    }
+    let exp = epoch_at(found.expires)?
+    if exp <= epoch_at(ask.now)? { return introspect_inactive() }
+    if found.user_id is .Some(owner_id) {
+        if !(person_is_active(owner_id)? ?? false) { return introspect_inactive() }
+    }
+    let pairs: Vec<(str, str)> = [
+        ("active", "true"),
+        ("scope", json_str(found.scope)),
+        ("exp", json_num(exp)),
+    ]
+    if found.client_id is .Some(client_id) { pairs.push(("client_id", json_str(client_id))) }
+    if found.username is .Some(username) { pairs.push(("username", json_str(username))) }
+    if found.resource is .Some(resource) {
+        let rv = parse_json(resource) ?? std.json.Value.Null
+        let aud = false
+        match rv {
+            .List { items } => { if items.len() > 0 { aud = true } },
+            _ => {},
+        }
+        if aud { pairs.push(("aud", json_encode_value(rv, false))) }
+    }
+    json_obj([("ok", "true"), ("status", json_num(200)), ("body", json_obj(pairs))])
+}

@@ -1,15 +1,18 @@
 /// API auth, me, agents, sign-out and the installed Android Google endpoint.
 namespace vtodo
 
+/// Reads the request test clock, or zero.
 pub fn now_i64(req: cf.Request) -> i64 {
     let raw = req.header("x-vtodo-now") ?? ""
     try { std.num.parse_i64(raw)? } catch { _ => 0 }
 }
 
+/// Reads the request test time, or the epoch.
 pub fn request_time(req: cf.Request) -> str {
     req.header("x-vtodo-now-iso") ?? "1970-01-01T00:00:00Z"
 }
 
+/// Makes a JSON response with its status.
 pub fn json_response(status: u16, body: str) -> cf.Response {
     let r = cf.Response.text(status, body)
     r.headers.set("content-type", "application/json")
@@ -20,6 +23,7 @@ fn json_detail(status: u16, detail: str) -> cf.Response {
     json_response(status, json_obj([("detail", json_str(detail))]))
 }
 
+/// Reads the token from a Token or Bearer authorization header.
 pub fn bearer_token(req: cf.Request) -> str {
     let h = req.header("authorization") ?? ""
     let t = vsuite.trim(h)
@@ -29,9 +33,10 @@ pub fn bearer_token(req: cf.Request) -> str {
     ""
 }
 
+/// Authenticates a request through the object for the API.
 pub fn call_api_auth(req: cf.Request, origin: str, path: str, extra: str) -> str needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let token = bearer_token(req)
-    let session = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+    let session = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
     if token.len() == 0 && session.len() > 0 {
         let m = req.method
         let unsafe = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
@@ -60,7 +65,7 @@ fn api_auth_ok(res_json: str) -> bool {
 
 fn auth_error_code(res_json: str) -> str {
     let .Some(v) = parse_json(res_json) else { return "invalid_token" }
-    if value_bool(json_at(v.clone(), "ok")) ?? false { return "" }
+    if value_bool(json_at(v, "ok")) ?? false { return "" }
     str_arg(v, "error", "")
 }
 
@@ -79,16 +84,16 @@ fn auth_method_not_allowed(method: str) -> cf.Response {
 }
 
 fn auth_allowed_methods(path: str) -> str {
-    let (fp, _fmt) = api_format_path(path.clone())
+    let (fp, _fmt) = api_format_path(path)
     let path = fp
-    if path == "/api/v1/me/" || path == "/api/v1/mcp/whoami/" || path == "/api/v1/agents/" { return "GET, HEAD, OPTIONS".clone() }
-    if path == "/api/v1/auth/sign-out/" { return "POST, OPTIONS".clone() }
-    if path == "/api/v1/auth/google/" { return "GET, POST, HEAD, OPTIONS".clone() }
-    "".clone()
+    if path == "/api/v1/me/" || path == "/api/v1/mcp/whoami/" || path == "/api/v1/agents/" { return "GET, HEAD, OPTIONS" }
+    if path == "/api/v1/auth/sign-out/" { return "POST, OPTIONS" }
+    if path == "/api/v1/auth/google/" { return "GET, POST, HEAD, OPTIONS" }
+    ""
 }
 
 fn auth_fail_default(req: cf.Request, auth_json: str) -> cf.Response {
-    let code = auth_error_code(auth_json.clone())
+    let code = auth_error_code(auth_json)
     if code == "other_site" { return json_detail(403, "A browser's request has to come from a page of vTodo.") }
     if code == "bad_act_as" { return json_detail(400, "X-Vtodo-Act-As must be an agent's id.") }
     if code == "agent_act_as_forbidden" { return json_detail(403, "An agent can't act as another agent.") }
@@ -109,23 +114,22 @@ fn auth_fail_default(req: cf.Request, auth_json: str) -> cf.Response {
 }
 
 fn whoami_unauth(req: cf.Request, auth_json: str) -> cf.Response {
-    let code = auth_error_code(auth_json.clone())
+    let code = auth_error_code(auth_json)
     let h = vsuite.lower(req.header("authorization") ?? "")
-    let mut_www = "Bearer realm=\"api\"".clone()
+    let www = "Bearer realm=\"api\""
     if code == "expired_token" {
-        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\"".clone()
+        www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\""
     } else if code == "invalid_resource" {
-        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\"".clone()
+        www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\""
     } else if code == "invalid_token" && h.starts_with("bearer ") {
-        mut_www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\"".clone()
+        www = "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\""
     }
     let r = json_detail(401, "Authentication credentials were not provided.")
-    r.headers.set("www-authenticate", mut_www)
+    r.headers.set("www-authenticate", www)
     r
 }
 
-/// Checks a signed RS256 ID token against a JWKS document (Google or Antigen).
-/// Returns the verified payload, or nothing. `nonce` is checked when non-empty.
+/// Checks a signed RS256 ID token against a JWKS document and returns its payload, or nothing.
 pub fn verify_jwt(jwt: str, keys_doc: std.json.Value, issuer: str, client: str, nonce: str, now: i64) -> Option<std.json.Value> needs { cf.Crypto } {
     let parts = jwt.split(".")
     if parts.len() != 3 || jwt.len() > 40000 { return .None }
@@ -134,119 +138,120 @@ pub fn verify_jwt(jwt: str, keys_doc: std.json.Value, issuer: str, client: str, 
     let .Some(sb) = vsuite.unb64(parts[2].clone()) else { return .None }
     let .Some(head) = vsuite.parsed(std.text.from_utf8_lossy(hb)) else { return .None }
     let .Some(payload) = vsuite.parsed(std.text.from_utf8_lossy(pb)) else { return .None }
-    if vsuite.text_at(head.clone(), "alg") != .Some("RS256") { return .None }
-    let kid = vsuite.text_at(head.clone(), "kid") ?? ""
+    if vsuite.text_at(head, "alg") != .Some("RS256") { return .None }
+    let kid = vsuite.text_at(head, "kid") ?? ""
     let found: Vec<str> = []
-    for k in vsuite.list_at(keys_doc.clone(), "keys") ?? [] {
-        if vsuite.text_at(k.clone(), "kty") != .Some("RSA") || (vsuite.text_at(k.clone(), "use") ?? "sig") != "sig" || (vsuite.text_at(k.clone(), "alg") ?? "RS256") != "RS256" { continue }
-        let kkid = vsuite.text_at(k.clone(), "kid") ?? ""
+    for k in vsuite.list_at(keys_doc, "keys") ?? [] {
+        if vsuite.text_at(k, "kty") != .Some("RSA") || (vsuite.text_at(k, "use") ?? "sig") != "sig" || (vsuite.text_at(k, "alg") ?? "RS256") != "RS256" { continue }
+        let kkid = vsuite.text_at(k, "kid") ?? ""
         if kid.len() > 0 && kkid != kid { continue }
         let o = vsuite.Obj.new()
         o.text("kty", "RSA")
-        o.text("n", vsuite.text_at(k.clone(), "n") ?? "")
-        o.text("e", vsuite.text_at(k.clone(), "e") ?? "")
+        o.text("n", vsuite.text_at(k, "n") ?? "")
+        o.text("e", vsuite.text_at(k, "e") ?? "")
         found.push(o.done())
     }
     if found.len() != 1 { return .None }
     let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
     let ok = try { cf.verify_rs256(found[0].clone(), sb, signed)? } catch { _ => false }
     if !ok { return .None }
-    if vsuite.text_at(payload.clone(), "iss") != .Some(issuer.clone()) { return .None }
-    let aud_ok: bool = vsuite.text_at(payload.clone(), "aud") == .Some(client.clone())
-    let mut_aud = aud_ok
-    if vsuite.list_at(payload.clone(), "aud") is .Some(list) {
-        for a in list { if a is .Str { value } { if value == client { mut_aud = true } } }
-        if list.len() > 1 && vsuite.text_at(payload.clone(), "azp") != .Some(client.clone()) { mut_aud = false }
+    if vsuite.text_at(payload, "iss") != .Some(issuer.clone()) { return .None }
+    let aud_ok: bool = vsuite.text_at(payload, "aud") == .Some(client.clone())
+    let aud_allowed = aud_ok
+    if vsuite.list_at(payload, "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { aud_allowed = true } } }
+        if list.len() > 1 && vsuite.text_at(payload, "azp") != .Some(client.clone()) { aud_allowed = false }
     }
-    if !mut_aud || (vsuite.text_at(payload.clone(), "azp") ?? client) != client { return .None }
-    if (vsuite.int_at(payload.clone(), "exp") ?? 0) <= now - 60 { return .None }
-    if (vsuite.int_at(payload.clone(), "iat") ?? 0) > now + 60 { return .None }
-    if nonce.len() > 0 && vsuite.text_at(payload.clone(), "nonce") != .Some(nonce.clone()) { return .None }
-    if (vsuite.text_at(payload.clone(), "sub") ?? "").len() == 0 { return .None }
+    if !aud_allowed || (vsuite.text_at(payload, "azp") ?? client) != client { return .None }
+    if (vsuite.int_at(payload, "exp") ?? 0) <= now - 60 { return .None }
+    if (vsuite.int_at(payload, "iat") ?? 0) > now + 60 { return .None }
+    if nonce.len() > 0 && vsuite.text_at(payload, "nonce") != .Some(nonce.clone()) { return .None }
+    if (vsuite.text_at(payload, "sub") ?? "").len() == 0 { return .None }
     .Some(payload)
 }
 
 fn id_claims_json(issuer: str, sub: str, payload: std.json.Value) -> str {
-    let email = vsuite.text_at(payload.clone(), "email") ?? ""
-    let ready = match vsuite.value_at(payload.clone(), "email_verified") {
+    let email = vsuite.text_at(payload, "email") ?? ""
+    let ready = match vsuite.value_at(payload, "email_verified") {
         .Some(.Bool { value }) => value,
-        .Some(.Str { value }) => vsuite.lower(value.clone()) == "true",
+        .Some(.Str { value }) => vsuite.lower(value) == "true",
         _ => false,
     }
-    let picture = vsuite.text_at(payload.clone(), "picture") ?? ""
+    let picture = vsuite.text_at(payload, "picture") ?? ""
     json_obj([
         ("issuer", json_str(issuer)), ("sub", json_str(sub)),
         ("email", json_str(email)), ("email_verified", json_bool(ready)),
-        ("name", json_str(vsuite.text_at(payload.clone(), "name") ?? "")),
-        ("given_name", json_str(vsuite.text_at(payload.clone(), "given_name") ?? "")),
-        ("family_name", json_str(vsuite.text_at(payload.clone(), "family_name") ?? "")),
-        ("preferred_username", json_str(vsuite.text_at(payload.clone(), "preferred_username") ?? "")),
+        ("name", json_str(vsuite.text_at(payload, "name") ?? "")),
+        ("given_name", json_str(vsuite.text_at(payload, "given_name") ?? "")),
+        ("family_name", json_str(vsuite.text_at(payload, "family_name") ?? "")),
+        ("preferred_username", json_str(vsuite.text_at(payload, "preferred_username") ?? "")),
         ("picture", json_str(picture)),
     ])
 }
 
 fn has_tasks_scope(auth_json: str) -> bool {
-    let .Some(v) = parse_json(auth_json.clone()) else { return false }
-    if str_arg(v.clone(), "auth_type", "") != "oauth" { return true }
+    let .Some(v) = parse_json(auth_json) else { return false }
+    if str_arg(v, "auth_type", "") != AUTH_OAUTH { return true }
     let scope = str_arg(v, "scope", "")
     for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
     false
 }
 
+/// Answers the API's auth, me, agents and Google sign-in addresses.
 pub fn auth_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (eff_path, eff_fmt) = api_format_path(path.clone())
-    let path = if eff_fmt.len() > 0 { eff_path } else { path.clone() }
+    let (eff_path, eff_fmt) = api_format_path(path)
+    let path = if eff_fmt.len() > 0 { eff_path } else { path }
     if path == "/api/v1/me/" {
-        let auth = call_api_auth(req.clone(), origin.clone(), path.clone(), "")?
-        if !api_auth_ok(auth.clone()) { return .Some(auth_fail_default(req.clone(), auth)) }
-        if !has_tasks_scope(auth.clone()) { return .Some(api_forbidden()) }
-        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method.clone())) }
+        let auth = call_api_auth(req, origin, path, "")?
+        if !api_auth_ok(auth) { return .Some(auth_fail_default(req, auth)) }
+        if !has_tasks_scope(auth) { return .Some(api_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method)) }
         let .Some(v) = parse_json(auth) else { return .Some(auth_unauth()) }
         let r = json_response(200, json_obj([
-            ("id", json_num(i64_arg(v.clone(), "id", 0))),
-            ("username", json_str(str_arg(v.clone(), "username", ""))),
+            ("id", json_num(i64_arg(v, "id", 0))),
+            ("username", json_str(str_arg(v, "username", ""))),
             ("display_name", json_str(str_arg(v, "display_name", ""))),
         ]))
         return .Some(r)
     }
     if path == "/api/v1/auth/sign-out/" {
-        let auth = call_api_auth(req.clone(), origin.clone(), path.clone(), "")?
-        if !api_auth_ok(auth.clone()) { return .Some(auth_fail_default(req.clone(), auth)) }
-        if !has_tasks_scope(auth.clone()) { return .Some(api_forbidden()) }
-        if method != "POST" { return .Some(auth_method_not_allowed(method.clone())) }
+        let auth = call_api_auth(req, origin, path, "")?
+        if !api_auth_ok(auth) { return .Some(auth_fail_default(req, auth)) }
+        if !has_tasks_scope(auth) { return .Some(api_forbidden()) }
+        if method != "POST" { return .Some(auth_method_not_allowed(method)) }
         let .Some(v) = parse_json(auth) else { return .Some(auth_unauth()) }
-        if str_arg(v.clone(), "auth_type", "") == "device" {
+        if str_arg(v, "auth_type", "") == AUTH_DEVICE {
             let did = i64_arg(v, "device_token_id", 0)
-            let args = json_obj(with_receipt(req.clone(), [("device_token_id", json_num(did))]))
+            let args = json_obj(with_receipt(req, [("device_token_id", json_num(did))]))
             let _ = Data.call("sign_out", args)?
         }
         let r = cf.Response { status: 204, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
         return .Some(r)
     }
     if path == "/api/v1/mcp/whoami/" {
-        let auth = call_api_auth(req.clone(), origin.clone(), path.clone(), "")?
-        if !api_auth_ok(auth.clone()) { return .Some(whoami_unauth(req.clone(), auth)) }
-        let .Some(v) = parse_json(auth.clone()) else { return .Some(whoami_unauth(req.clone(), auth)) }
-        if str_arg(v.clone(), "auth_type", "") != "oauth" { return .Some(whoami_unauth(req.clone(), auth)) }
-        if str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" {
+        let auth = call_api_auth(req, origin, path, "")?
+        if !api_auth_ok(auth) { return .Some(whoami_unauth(req, auth)) }
+        let .Some(v) = parse_json(auth) else { return .Some(whoami_unauth(req, auth)) }
+        if str_arg(v, "auth_type", "") != AUTH_OAUTH { return .Some(whoami_unauth(req, auth)) }
+        if str_arg(v, "grant_type", "") == DEVICE_GRANT {
             return .Some(api_forbidden())
         }
-        let scope = str_arg(v.clone(), "scope", "")
-        let mut_has: bool = false
-        for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { mut_has = true } }
-        if !mut_has { return .Some(api_forbidden()) }
-        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method.clone())) }
+        let scope = str_arg(v, "scope", "")
+        let has_scope: bool = false
+        for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { has_scope = true } }
+        if !has_scope { return .Some(api_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method)) }
         let r = json_response(200, json_obj([
-            ("user_id", json_num(i64_arg(v.clone(), "user_id", 0))),
+            ("user_id", json_num(i64_arg(v, "user_id", 0))),
             ("username", json_str(str_arg(v, "username", ""))),
         ]))
         return .Some(r)
     }
     if path == "/api/v1/agents/" {
-        let auth = call_api_auth(req.clone(), origin.clone(), path.clone(), "")?
-        if !api_auth_ok(auth.clone()) { return .Some(auth_fail_default(req.clone(), auth)) }
-        if !has_tasks_scope(auth.clone()) { return .Some(api_forbidden()) }
-        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method.clone())) }
+        let auth = call_api_auth(req, origin, path, "")?
+        if !api_auth_ok(auth) { return .Some(auth_fail_default(req, auth)) }
+        if !has_tasks_scope(auth) { return .Some(api_forbidden()) }
+        if method != "GET" && method != "HEAD" { return .Some(auth_method_not_allowed(method)) }
         let .Some(v) = parse_json(auth) else { return .Some(auth_unauth()) }
         let args = json_obj([("account_id", json_num(i64_arg(v, "account_id", 0)))])
         let body = Data.call("list_agents", args)?
@@ -258,59 +263,59 @@ pub fn auth_route(req: cf.Request, origin: str, path: str, method: str) -> Optio
             if client_id.len() == 0 { return .Some(json_detail(503, "Google sign-in is not configured on this server.")) }
             return .Some(json_response(200, json_obj([("client_id", json_str(client_id))])))
         }
-        if method != "POST" { return .Some(auth_method_not_allowed(method.clone())) }
+        if method != "POST" { return .Some(auth_method_not_allowed(method)) }
         if client_id.len() == 0 { return .Some(json_detail(503, "Google sign-in is not configured on this server.")) }
         // DRF reads the body first: bad JSON is a 400, no body is simply no token.
         let text = req.text()
-        let body = match parse_json(text.clone()) {
+        let body = match parse_json(text) {
             .Some(v) => v,
             .None => {
                 if text.len() > 0 { return .Some(parse_json_error(text)) }
                 std.json.Value.Null
             }
         }
-        let raw = vsuite.trim(str_arg(body.clone(), "id_token", ""))
+        let raw = vsuite.trim(str_arg(body, "id_token", ""))
         if raw.len() == 0 { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
-        let now = now_i64(req.clone())
+        let now = now_i64(req)
         let cert_res = try { cf.Fetch.send(cf.Request { url: "https://www.googleapis.com/oauth2/v3/certs" })? } catch { cf.BindingError { .. } => return .Some(json_detail(503, "Couldn't reach Google to check that sign-in.")) }
         if cert_res.status != 200 { return .Some(json_detail(503, "Couldn't reach Google to check that sign-in.")) }
         let .Some(keys) = parse_json(cert_res.text_body()) else { return .Some(json_detail(503, "Couldn't reach Google to check that sign-in.")) }
         // Google's issuer variants and no nonce requirement for Android ID tokens.
-        let raw_parts = raw.clone().split(".")
+        let raw_parts = raw.split(".")
         if raw_parts.len() != 3 { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
         let .Some(part1) = vsuite.unb64(raw_parts[1].clone()) else { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
         let .Some(pre) = parse_json(std.text.from_utf8_lossy(part1)) else { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
-        let iss = str_arg(pre.clone(), "iss", "")
+        let iss = str_arg(pre, "iss", "")
         if iss != "accounts.google.com" && iss != "https://accounts.google.com" { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
-        let .Some(payload) = verify_jwt(raw.clone(), keys, iss, client_id, "", now) else { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
-        let sub = str_arg(payload.clone(), "sub", "")
-        let verified = match vsuite.value_at(payload.clone(), "email_verified") {
+        let .Some(payload) = verify_jwt(raw, keys, iss, client_id, "", now) else { return .Some(json_detail(401, "Google didn't accept that sign-in. Try again.")) }
+        let sub = str_arg(payload, "sub", "")
+        let verified = match vsuite.value_at(payload, "email_verified") {
             .Some(.Bool { value }) => value,
             .Some(.Str { value }) => value == "true",
             _ => false,
         }
         if !verified { return .Some(json_detail(403, "Your account's email isn't verified.")) }
-        let email = str_arg(payload.clone(), "email", "")
+        let email = str_arg(payload, "email", "")
         let device_name = str_arg(body, "device_name", "")
-        let args = json_obj(with_receipt(req.clone(), [
+        let args = json_obj(with_receipt(req, [
             ("email", json_str(email)), ("email_verified", json_bool(verified)),
-            ("name", json_str(str_arg(payload.clone(), "name", ""))),
-            ("given_name", json_str(str_arg(payload.clone(), "given_name", ""))),
-            ("family_name", json_str(str_arg(payload.clone(), "family_name", ""))),
-            ("preferred_username", json_str(str_arg(payload.clone(), "preferred_username", ""))),
-            ("picture", json_str(str_arg(payload.clone(), "picture", ""))),
-            ("device_name", json_str(device_name)), ("now", json_str(request_time(req.clone()))),
+            ("name", json_str(str_arg(payload, "name", ""))),
+            ("given_name", json_str(str_arg(payload, "given_name", ""))),
+            ("family_name", json_str(str_arg(payload, "family_name", ""))),
+            ("preferred_username", json_str(str_arg(payload, "preferred_username", ""))),
+            ("picture", json_str(str_arg(payload, "picture", ""))),
+            ("device_name", json_str(device_name)), ("now", json_str(request_time(req))),
         ]))
         let out = Data.call("google_sign_in", args)?
-        let .Some(ov) = parse_json(out.clone()) else { return .Some(json_detail(500, "Server error.")) }
-        if !(value_bool(json_at(ov.clone(), "ok")) ?? false) {
+        let .Some(ov) = parse_json(out) else { return .Some(json_detail(500, "Server error.")) }
+        if !(value_bool(json_at(ov, "ok")) ?? false) {
             let err = str_arg(ov, "error", "")
             if err == "signup_closed" { return .Some(json_detail(403, "vtodo isn't open for signups right now.")) }
             if err == "email_unverified" { return .Some(json_detail(403, "Your account's email isn't verified.")) }
             if err == "account_disabled" { return .Some(json_detail(403, "This account is disabled.")) }
             return .Some(json_detail(400, "Google sign-in failed."))
         }
-        let token = str_arg(ov.clone(), "token", "")
+        let token = str_arg(ov, "token", "")
         let _ = sub
         return .Some(json_response(200, json_obj([("token", json_str(token))])))
     }

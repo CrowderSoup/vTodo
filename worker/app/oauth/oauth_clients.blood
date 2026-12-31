@@ -1,0 +1,276 @@
+/// OAuth clients: checking their secret, and registering and updating public clients.
+namespace vtodo
+
+@derive(std.Json)
+struct RegisterIn {
+    pub client_name: std.json.Value = .Null
+    pub grant_types: std.json.Value = .Null
+    pub redirect_uris: std.json.Value = .Null
+    pub post_logout_redirect_uris: std.json.Value = .Null
+    pub allowed_origins: std.json.Value = .Null
+    pub token_endpoint_auth_method: std.json.Value = .Null
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct DcrUpdateIn {
+    pub path_client_id: str = ""
+    pub registration_access_token: str = ""
+    pub now: str = ""
+    pub read_only: std.json.Value = .Null
+    pub client_name: std.json.Value = .Null
+    pub grant_types: std.json.Value = .Null
+    pub redirect_uris: std.json.Value = .Null
+    pub token_endpoint_auth_method: std.json.Value = .Null
+    pub delete_application: std.json.Value = .Null
+}
+
+/// Outside clients write this JSON: a number is read as its text, and a missing, null or non-text value is the default.
+fn client_metadata_text(value: std.json.Value, fallback: str) -> str {
+    value_str(value) ?? fallback
+}
+
+enum ClientRefusal {
+    Invalid
+    Mismatch
+}
+
+fn client_refusal_json(refusal: ClientRefusal) -> str {
+    match refusal {
+        .Invalid => oauth_error(401, "invalid_client", ""),
+        .Mismatch => oauth_error(400, "server_error", "Discrepency found between client identifier"),
+    }
+}
+
+/// Checks a client's id and secret, that a basic-auth client didn't also name another id, and upgrades an old secret hash.
+fn check_client(client_id: str, client_secret: str, basic_used: bool, body_client_id: str, check_basic: bool, now: str) -> Result<OauthAppRow, ClientRefusal> needs { sql.Db } fails { sql.Error } {
+    if client_id.len() == 0 { return .Err(.Invalid) }
+    let .Some(app) = oauth_app(client_id)? else { return .Err(.Invalid) }
+    if !check_secret(app, client_secret, basic_used) { return .Err(.Invalid) }
+    if check_basic && basic_mismatch(basic_used, body_client_id, app.client_id) { return .Err(.Mismatch) }
+    if app.client_type == CLIENT_CONFIDENTIAL && client_secret.len() > 0 {
+        rehash_if_old(app.id, app.client_secret, client_secret, now)?
+    }
+    .Ok(app)
+}
+
+fn secret_hash(secret: str, salt: str) -> str {
+    let raw = pbkdf2_sha256(secret, salt, 1, 32)
+    let out = "client_secret_pbkdf2_sha256$"
+    out.push("1$")
+    out.push(salt)
+    out.push("$")
+    out.push(std.enc.base64_str(raw, .Standard))
+    out
+}
+
+fn secret_ok(stored: str, hashed: bool, given: str) -> bool {
+    if !hashed { return same_secret(stored, given) }
+    if stored.starts_with("client_secret_pbkdf2_sha256$") {
+        let parts = stored.split("$")
+        if parts.len() != 4 { return false }
+        let iter: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => return false }
+        let raw = pbkdf2_sha256(given, parts[2].clone(), iter, 32)
+        let enc = "client_secret_pbkdf2_sha256$"
+        enc.push(parts[1].clone())
+        enc.push("$")
+        enc.push(parts[2].clone())
+        enc.push("$")
+        enc.push(std.enc.base64_str(raw, .Standard))
+        return same_secret(enc, stored)
+    }
+    if stored.starts_with("pbkdf2_sha256$") { return django_pbkdf2_verify(given, stored) }
+    same_secret(stored, given)
+}
+
+fn check_secret(app: OauthAppRow, csec: str, basic_used: bool) -> bool {
+    let conf = app.client_type == CLIENT_CONFIDENTIAL
+    if conf && csec.len() == 0 { return false }
+    if !conf && csec.len() == 0 && !basic_used { return true }
+    secret_ok(app.client_secret, app.hash_client_secret, csec)
+}
+
+fn rehash_if_old(app_id: i64, stored: str, given: str, now: str) needs { sql.Db } fails { sql.Error } {
+    if stored.starts_with("pbkdf2_sha256$") {
+        let salt = random_hex(8)?
+        let fresh = secret_hash(given, salt)
+        update_oauth_app_secret(app_id, stored, fresh, now)?
+    }
+}
+
+fn basic_mismatch(basic_used: bool, body_client_id: str, client_id: str) -> bool {
+    if !basic_used { return false }
+    body_client_id.len() > 0 && body_client_id != client_id
+}
+
+/// Registers an outside client and returns its credentials and registration token.
+pub fn dcr_register(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return oauth_error(400, "invalid_client_metadata", "Metadata must be JSON.") }
+    let ask = args_as<RegisterIn>(args_json)?
+    let grant_types = json_string_list(ask.grant_types)
+    if grant_types.len() == 0 { grant_types.push(GRANT_TYPE_AUTHORIZATION_CODE.clone()) }
+    let has_device = false
+    for g in grant_types { if g == DEVICE_GRANT { has_device = true } }
+    if has_device { return oauth_error(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant.") }
+    let auth_method = client_metadata_text(ask.token_endpoint_auth_method, "client_secret_basic")
+    if dcr_bad_auth_method(auth_method) {
+        return oauth_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${auth_method}'. Supported values: none, client_secret_basic, client_secret_post")
+    }
+    let redirects = json_string_list(ask.redirect_uris)
+    if grant_types.contains(GRANT_TYPE_AUTHORIZATION_CODE) && redirects.len() == 0 {
+        return oauth_error(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'")
+    }
+    let public = auth_method == "none"
+    let client_type = if public { CLIENT_PUBLIC } else { CLIENT_CONFIDENTIAL }
+    let client_id = random_hex(16)?
+    let now = ask.now
+    let secret_raw = if public { "" } else { random_hex(32)? }
+    let salt = random_hex(8)?
+    let stored_secret = if public { "" } else { secret_hash(secret_raw, salt) }
+    let redirect_text = std.text.join(redirects, " ")
+    let post_logout = json_string_list(ask.post_logout_redirect_uris)
+    let post_logout_text = std.text.join(post_logout, " ")
+    let allowed = json_string_list(ask.allowed_origins)
+    let allowed_text = std.text.join(allowed, " ")
+    let name = client_metadata_text(ask.client_name, "")
+    let app_id = insert_oauth_app(OauthAppRow {
+        id: 0, redirect_uris: redirect_text, client_type: client_type, authorization_grant_type: APP_GRANT_AUTHORIZATION_CODE.clone(),
+        client_secret: stored_secret, name: name.clone(), user_id: .None, skip_authorization: false,
+        created: now.clone(), updated: now.clone(), algorithm: "", post_logout_redirect_uris: post_logout_text,
+        hash_client_secret: !public, allowed_origins: allowed_text, registration_source: "dcr",
+        cimd_expires_at: .None, client_id: client_id.clone(),
+    })?
+    let reg_token = random_hex(32)?
+    let _ = insert_access_token(AccessTokenRow {
+        id: 0, token: reg_token.clone(), expires: "9999-12-31T23:59:59Z",
+        scope: REGISTRATION_SCOPE.clone(), application_id: .Some(app_id), user_id: .None,
+        created: now.clone(), updated: now, source_refresh_token_id: .None, id_token_id: .None,
+        token_checksum: sha256_hex(reg_token.clone()), resource: "[]",
+    })?
+    json_ok([
+        ("client_id", json_str(client_id)), ("client_secret", json_str(secret_raw)),
+        ("registration_access_token", json_str(reg_token)), ("client_name", json_str(name)),
+        ("redirect_uris", str_arr_json(redirects)),
+        ("grant_types", str_arr_json(grant_types)),
+        ("token_endpoint_auth_method", json_str(auth_method)),
+        ("application_id", json_num(app_id)),
+    ])
+}
+
+struct DcrUpdatePlan {
+    pub grant_types: Vec<str> = []
+    pub grant_dot: str = ""
+    pub client_type: str = ""
+    pub auth_method: str = ""
+    pub redirects: str = ""
+    pub name: str = ""
+}
+
+/// The app a registration access token may update, after checking the token and the app.
+fn registration_app_for_update(ask: DcrUpdateIn) -> Result<OauthAppRow, OAuthError> needs { sql.Db } fails { sql.Error } {
+    if ask.registration_access_token.len() == 0 {
+        return .Err(oauth_refused(401, "invalid_token", "Registration access token required"))
+    }
+    let .Some(token_row) = registration_token_for(sha256_hex(ask.registration_access_token), ask.registration_access_token)? else {
+        return .Err(oauth_refused(401, "invalid_token", "Invalid registration access token"))
+    }
+    if token_row.scope != REGISTRATION_SCOPE || epoch_at(token_row.expires)? <= epoch_at(ask.now)? {
+        return .Err(oauth_refused(401, "invalid_token", "Registration access token is expired or invalid"))
+    }
+    let .Some(app) = oauth_app(ask.path_client_id)? else {
+        return .Err(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+    }
+    if token_row.application_id != .Some(app.id) {
+        return .Err(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+    }
+    if app.registration_source != "dcr" {
+        return .Err(oauth_refused(401, "invalid_token", "Token was not issued by the registration endpoint"))
+    }
+    .Ok(app)
+}
+
+/// What an update would make the client look like, or why it is refused.
+fn make_dcr_update_plan(ask: DcrUpdateIn, app: OauthAppRow, read_only: bool) -> Result<DcrUpdatePlan, OAuthError> {
+    let grant_types: Vec<str> = if read_only {
+        if app.authorization_grant_type == APP_GRANT_AUTHORIZATION_CODE {
+            [GRANT_TYPE_AUTHORIZATION_CODE, GRANT_TYPE_REFRESH_TOKEN]
+        } else {
+            [app.authorization_grant_type.clone()]
+        }
+    } else {
+        let gt = json_string_list(ask.grant_types)
+        if gt.len() == 0 { [GRANT_TYPE_AUTHORIZATION_CODE] } else { gt }
+    }
+    if !read_only && grant_types.contains(DEVICE_GRANT) {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "Dynamic client registration does not allow the device_code grant."))
+    }
+    let auth_method = if !read_only {
+        client_metadata_text(ask.token_endpoint_auth_method, "client_secret_basic")
+    } else {
+        if app.client_type == CLIENT_PUBLIC { "none" } else { "client_secret_basic" }
+    }
+    if !read_only && dcr_bad_auth_method(auth_method) {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method: '${auth_method}'. Supported values: none, client_secret_basic, client_secret_post"))
+    }
+    let redirects = if read_only {
+        app.redirect_uris
+    } else {
+        std.text.join(json_string_list(ask.redirect_uris), " ")
+    }
+    if grant_types.contains(GRANT_TYPE_AUTHORIZATION_CODE) && redirects.len() == 0 {
+        return .Err(oauth_refused(400, "invalid_client_metadata", "redirect_uris is required for grant type 'authorization_code'"))
+    }
+    let name = if read_only { app.name } else { client_metadata_text(ask.client_name, "") }
+    let grant_dot = if grant_types.contains(GRANT_TYPE_AUTHORIZATION_CODE) { APP_GRANT_AUTHORIZATION_CODE } else { grant_types[0].clone() }
+    let client_type = if auth_method == "none" { CLIENT_PUBLIC } else { CLIENT_CONFIDENTIAL }
+    .Ok(DcrUpdatePlan {
+        grant_types: grant_types, grant_dot: grant_dot, client_type: client_type,
+        auth_method: auth_method, redirects: redirects, name: name,
+    })
+}
+
+fn rotate_registration_token(app_id: i64, now: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rotated = random_hex(32)?
+    delete_registration_tokens(app_id)?
+    let _ = insert_access_token(AccessTokenRow {
+        id: 0, token: rotated.clone(), expires: "9999-12-31T23:59:59Z",
+        scope: REGISTRATION_SCOPE.clone(), application_id: .Some(app_id), user_id: .None,
+        created: now.clone(), updated: now.clone(), source_refresh_token_id: .None, id_token_id: .None,
+        token_checksum: sha256_hex(rotated.clone()), resource: "[]",
+    })?
+    rotated
+}
+
+/// Reads, updates and rotates an outside client's registration, or reads it only.
+pub fn dcr_update(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return oauth_error(400, "invalid_client_metadata", "Bad parameters.") }
+    let ask = args_as<DcrUpdateIn>(args_json)?
+    let read_only = value_bool(ask.read_only) ?? false
+    let app = match registration_app_for_update(ask)? {
+        .Ok(found) => found,
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
+    let plan = match make_dcr_update_plan(ask, app, read_only) {
+        .Ok(found) => found,
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
+    let new_token = ask.registration_access_token
+    if !read_only {
+        update_dcr_application(app.id, plan.name, plan.redirects, plan.grant_dot, plan.client_type, ask.now)?
+        new_token = rotate_registration_token(app.id, ask.now)?
+    }
+    let redirect_list: Vec<str> = []
+    for r in plan.redirects.split(" ") {
+        let x = vsuite.trim(r)
+        if x.len() > 0 { redirect_list.push(x) }
+    }
+    let auth_out = if plan.auth_method == "client_secret_post" { "client_secret_basic" } else { plan.auth_method }
+    json_ok([
+        ("client_id", json_str(ask.path_client_id)), ("client_name", json_str(plan.name)),
+        ("redirect_uris", str_arr_json(redirect_list)),
+        ("grant_types", str_arr_json(plan.grant_types)),
+        ("token_endpoint_auth_method", json_str(auth_out)),
+        ("registration_access_token", json_str(new_token)),
+        ("delete", if value_bool(ask.delete_application) ?? false { "true" } else { "false" }),
+    ])
+}

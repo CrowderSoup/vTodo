@@ -1,0 +1,236 @@
+namespace vtodo
+
+fn site_test_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+fn site_test_ok(text: str) -> bool {
+    value_bool(json_at(site_test_json(text), "ok")) ?? false
+}
+
+fn site_test_field(text: str, key: str) -> str {
+    str_arg(site_test_json(text), key, "")
+}
+
+fn site_test_sign_in(o: cf.Durable, sub: str, email: str, name: str, token: str, now: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let out = sign_in_session(o, json_obj([
+        ("issuer", json_str("https://id.example")), ("sub", json_str(sub)), ("email", json_str(email)),
+        ("email_verified", json_bool(true)), ("name", json_str(name)), ("now", json_str(now)),
+        ("session_token", json_str(token)), ("expires_at", json_str("2030-01-01T00:00:00Z")),
+    ]))?
+    i64_arg(site_test_json(out), "account", 0)
+}
+
+fn site_test_find(items: Vec<std.json.Value>, key: str, value: str) -> Option<std.json.Value> {
+    for item in items {
+        if str_arg(item, key, "") == value { return .Some(item.clone()) }
+    }
+    .None
+}
+
+fn site_test_mark_inactive(id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let _ = sql"UPDATE ${PersonRow.table()} SET ${c.is_active} = ${false} WHERE ${c.id} = ${id}".exec()?
+}
+
+test "only a verified admin email sees the site admin page" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        make_tables()?
+        sql.exec_script("PRAGMA foreign_keys = OFF")?
+        let o = cf.Durable {}
+        let now = "2026-01-01T00:00:00Z"
+        ensure_site_settings()?
+        let uid = site_test_sign_in(o, "admin-sub", "admin@example.com", "Admin", "admin-tok", now)?
+        assert uid > 0
+        let visitor = site_visitor(o, "admin-tok", now, " ADMIN@example.com, other@example.com ")?
+        assert visitor.logged && visitor.admin && visitor.uid == uid
+        assert visitor.key == sha256_hex("admin-tok") && visitor.username.len() > 0
+        let check = site_admin_check(o, json_obj([("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com"))]))?
+        assert site_test_ok(check) && (value_bool(json_at(site_test_json(check), "auth")) ?? false)
+        let not_admin = site_admin_check(o, json_obj([("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("other@example.com"))]))?
+        assert !site_test_ok(not_admin) && (value_bool(json_at(site_test_json(not_admin), "forbidden")) ?? false)
+        // A missing, expired or inactive session is nobody; a wrong email is not an admin.
+        assert !site_visitor(o, "", now, "admin@example.com")?.logged
+        assert !site_visitor(o, "admin-tok", "2031-01-01T00:00:00Z", "admin@example.com")?.logged
+        let e = EmailIdentityRow.c()
+        let _ = sql"UPDATE ${EmailIdentityRow.table()} SET ${e.verified} = ${false} WHERE ${e.user_id} = ${uid}".exec()?
+        let unverified = site_visitor(o, "admin-tok", now, "admin@example.com")?
+        assert unverified.logged && !unverified.admin
+        let _ = sql"UPDATE ${EmailIdentityRow.table()} SET ${e.verified} = ${true} WHERE ${e.user_id} = ${uid}".exec()?
+        site_test_mark_inactive(uid)?
+        assert !site_visitor(o, "admin-tok", now, "admin@example.com")?.logged
+    }
+}
+
+test "the waitlist accepts a new address once and limits repeats" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        make_tables()?
+        sql.exec_script("PRAGMA foreign_keys = OFF")?
+        let o = cf.Durable {}
+        let now = "2026-01-01T00:00:00Z"
+        ensure_site_settings()?
+        let _ = site_test_sign_in(o, "account-sub", "account@example.com", "Account", "account-tok", now)?
+        let invalid = waitlist_prepare(o, json_obj([("email", json_str("not-an-email")), ("ip", json_str("10.0.0.1")), ("now_epoch", json_num(1000))]))?
+        assert site_test_field(invalid, "code") == "invalid" && !site_test_ok(invalid)
+        let fresh = waitlist_prepare(o, json_obj([("email", json_str("New@Example.com")), ("ip", json_str("10.0.0.1")), ("now_epoch", json_num(1000))]))?
+        assert site_test_ok(fresh) && site_test_field(fresh, "kind") == "new" && site_test_field(fresh, "email") == "new@example.com"
+        assert !waitlist_entry_exists("new@example.com")?
+        let confirmed = waitlist_confirm(o, json_obj([("email", json_str("new@example.com")), ("now_iso", json_str(now))]))?
+        assert site_test_ok(confirmed) && site_test_field(confirmed, "email") == "new@example.com"
+        assert waitlist_entry_exists("new@example.com")?
+        let _ = waitlist_confirm(o, json_obj([("email", json_str("new@example.com")), ("now_iso", json_str(now))]))?
+        let again = waitlist_prepare(o, json_obj([("email", json_str("new@example.com")), ("ip", json_str("10.0.0.2")), ("now_epoch", json_num(1000))]))?
+        assert site_test_ok(again) && site_test_field(again, "kind") == "already"
+        let account = waitlist_prepare(o, json_obj([("email", json_str("account@example.com")), ("ip", json_str("10.0.0.3")), ("now_epoch", json_num(1000))]))?
+        assert site_test_ok(account) && site_test_field(account, "kind") == "account"
+        // Three tries per address a day, then a polite refusal.
+        let same = "rate@example.com"
+        for i in 0..3 {
+            let out = waitlist_prepare(o, json_obj([("email", json_str(same)), ("ip", json_str("10.0.1.1")), ("now_epoch", json_num(1000))]))?
+            assert site_test_ok(out)
+        }
+        let limited = waitlist_prepare(o, json_obj([("email", json_str(same)), ("ip", json_str("10.0.1.1")), ("now_epoch", json_num(1000))]))?
+        assert !site_test_ok(limited) && site_test_field(limited, "code") == "rate" && site_test_field(limited, "error") == "Too many tries. Give it a while, then try again."
+        // Eight tries per address from one source, then refused even for new addresses.
+        for i in 0..8 {
+            let email = "ip-$i@example.com"
+            let out = waitlist_prepare(o, json_obj([("email", json_str(email)), ("ip", json_str("10.0.2.1")), ("now_epoch", json_num(1000))]))?
+            assert site_test_ok(out)
+        }
+        let ip_limited = waitlist_prepare(o, json_obj([("email", json_str("ip-over@example.com")), ("ip", json_str("10.0.2.1")), ("now_epoch", json_num(1000))]))?
+        assert !site_test_ok(ip_limited) && site_test_field(ip_limited, "code") == "rate"
+    }
+}
+
+test "site invites, flashes and the admin page keep pending and waitlisted people apart" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        make_tables()?
+        sql.exec_script("PRAGMA foreign_keys = OFF")?
+        let o = cf.Durable {}
+        let now = "2026-01-01T00:00:00Z"
+        ensure_site_settings()?
+        let admin_uid = site_test_sign_in(o, "admin-sub", "admin@example.com", "Admin", "admin-tok", now)?
+        let user_uid = site_test_sign_in(o, "user-sub", "user@example.com", "User", "user-tok", now)?
+        assert admin_uid > 0 && user_uid > 0
+        // Flashes add to the session's list and keep earlier messages.
+        let auth = site_visitor(o, "admin-tok", now, "admin@example.com")?
+        session_flash(o, auth, "first", 25, "success")?
+        let mid = session_by_key(sha256_hex("admin-tok"))?
+        assert mid is .Some(_)
+        let .Some(mid_row) = mid else { assert false; return }
+        let .Some(mid_json) = parse_json(mid_row.session_data) else { assert false; return }
+        let mid_msgs = list_items(json_at(mid_json, "_messages"))
+        assert mid_msgs.len() == 1 && str_arg(mid_msgs[0].clone(), "message", "") == "first"
+        let bad_mode = set_signup_mode(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com")), ("mode", json_str("closed")),
+        ]))?
+        assert site_test_ok(bad_mode) && !(value_bool(json_at(site_test_json(bad_mode), "saved")) ?? true)
+        let after_bad = session_by_key(sha256_hex("admin-tok"))?
+        assert after_bad is .Some(_)
+        let .Some(after_row) = after_bad else { assert false; return }
+        let .Some(after_json) = parse_json(after_row.session_data) else { assert false; return }
+        let msgs = list_items(json_at(after_json, "_messages"))
+        assert msgs.len() == 2
+        assert str_arg(msgs[0].clone(), "message", "") == "first" && str_arg(msgs[1].clone(), "message", "") == "Not a valid signup mode."
+        let private_mode = set_signup_mode(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com")), ("mode", json_str("private")),
+        ]))?
+        assert site_test_ok(private_mode) && (value_bool(json_at(site_test_json(private_mode), "saved")) ?? false)
+        assert site_signup_mode()? == "private"
+        let forbidden_mode = set_signup_mode(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("user@example.com")), ("mode", json_str("open")),
+        ]))?
+        assert !site_test_ok(forbidden_mode) && (value_bool(json_at(site_test_json(forbidden_mode), "forbidden")) ?? false)
+        let unauth_mode = set_signup_mode(o, json_obj([
+            ("token", json_str("")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com")), ("mode", json_str("open")),
+        ]))?
+        assert !(value_bool(json_at(site_test_json(unauth_mode), "auth")) ?? true)
+        // Invites are prepared, sent once and can be rolled back.
+        let empty_email = invite_prepare(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("now_epoch", json_num(1000)),
+            ("admin_emails", json_str("admin@example.com")), ("email", json_str("")), ("expires_iso", json_str("2030-01-01T00:00:00Z")),
+        ]))?
+        assert site_test_ok(empty_email) && !(value_bool(json_at(site_test_json(empty_email), "sent")) ?? true)
+        let prepared = invite_prepare(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("now_epoch", json_num(1000)),
+            ("admin_emails", json_str("admin@example.com")), ("email", json_str("Guest@Example.com")), ("expires_iso", json_str("2030-01-01T00:00:00Z")),
+        ]))?
+        assert site_test_ok(prepared) && (value_bool(json_at(site_test_json(prepared), "sent")) ?? false)
+        let invite_id = i64_arg(site_test_json(prepared), "invite_id", 0)
+        assert invite_id > 0 && site_test_field(prepared, "email") == "guest@example.com" && site_test_field(prepared, "inviter") == "Admin"
+        assert pending_invite_exists("guest@example.com", now)?
+        for _ in 0..5 {
+            let committed = invite_commit(o, json_obj([
+                ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("now_epoch", json_num(1000)),
+                ("admin_emails", json_str("admin@example.com")), ("email", json_str("guest@example.com")),
+            ]))?
+            assert site_test_ok(committed)
+        }
+        assert o.get("${RATE_PREFIX}invite:guest@example.com")? is .Some(rate) && rate == "4600:5"
+        let too_many = invite_prepare(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("now_epoch", json_num(1000)),
+            ("admin_emails", json_str("admin@example.com")), ("email", json_str("guest@example.com")), ("expires_iso", json_str("2030-01-01T00:00:00Z")),
+        ]))?
+        assert site_test_ok(too_many) && !(value_bool(json_at(site_test_json(too_many), "sent")) ?? true)
+        let drop = invite_prepare(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("now_epoch", json_num(1000)),
+            ("admin_emails", json_str("admin@example.com")), ("email", json_str("drop@example.com")), ("expires_iso", json_str("2030-01-01T00:00:00Z")),
+        ]))?
+        let drop_id = i64_arg(site_test_json(drop), "invite_id", 0)
+        assert drop_id > 0 && pending_invite_exists("drop@example.com", now)?
+        let rolled = invite_rollback(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com")),
+            ("invite_id", json_num(drop_id)),
+        ]))?
+        assert site_test_ok(rolled) && (value_bool(json_at(site_test_json(rolled), "deleted")) ?? false)
+        assert !pending_invite_exists("drop@example.com", now)?
+        let no_id = invite_rollback(o, json_obj([
+            ("token", json_str("admin-tok")), ("now_iso", json_str(now)), ("admin_emails", json_str("admin@example.com")),
+            ("invite_id", json_num(0)),
+        ]))?
+        assert site_test_ok(no_id) && !(value_bool(json_at(site_test_json(no_id), "deleted")) ?? true)
+        // The admin page lists only unexpired pending invites and waitlisted people without accounts.
+        let _ = insert_site_invite("waiting@example.com", admin_uid, "2026-01-02T00:00:00Z", "2030-01-01T00:00:00Z")?
+        let _ = insert_site_invite("expired@example.com", admin_uid, "2026-01-03T00:00:00Z", "2020-01-01T00:00:00Z")?
+        let accepted_id = insert_site_invite("accepted@example.com", admin_uid, "2026-01-04T00:00:00Z", "2030-01-01T00:00:00Z")?
+        mark_invite_accepted(accepted_id, now)?
+        let pending_rows = pending_site_invites(now)?
+        assert pending_rows.len() >= 2
+        assert pending_rows[0].email != "expired@example.com"
+        insert_waitlist_entry("listed@example.com", "2026-01-01T00:00:00Z")?
+        insert_waitlist_entry("waiting@example.com", "2026-01-02T00:00:00Z")?
+        insert_waitlist_entry("expired@example.com", "2026-01-03T00:00:00Z")?
+        insert_waitlist_entry("accepted@example.com", "2026-01-04T00:00:00Z")?
+        insert_waitlist_entry("admin@example.com", "2026-01-05T00:00:00Z")?
+        let page = site_page(o, json_obj([
+            ("token", json_str("admin-tok")), ("page", json_str("admin")), ("now_iso", json_str(now)),
+            ("admin_emails", json_str("admin@example.com")), ("workspace_header", json_str("")),
+        ]))?
+        assert site_test_ok(page) && (value_bool(json_at(site_test_json(page), "auth")) ?? false)
+        let pv = site_test_json(page)
+        let admin = json_at(pv, "admin")
+        assert str_arg(admin, "signup_mode", "") == "private"
+        let pending = list_items(json_at(admin, "pending_invites"))
+        assert site_test_find(pending, "email", "waiting@example.com") is .Some(_)
+        assert site_test_find(pending, "email", "expired@example.com") is .None
+        assert site_test_find(pending, "email", "accepted@example.com") is .None
+        let waitlist = list_items(json_at(admin, "waitlist"))
+        assert site_test_find(waitlist, "email", "admin@example.com") is .None
+        let .Some(listed) = site_test_find(waitlist, "email", "listed@example.com") else { assert false; return }
+        assert (value_bool(json_at(listed, "invite_pending")) ?? true) == false && (value_bool(json_at(listed, "invited_before")) ?? true) == false
+        let .Some(waiting) = site_test_find(waitlist, "email", "waiting@example.com") else { assert false; return }
+        assert (value_bool(json_at(waiting, "invite_pending")) ?? false) && (value_bool(json_at(waiting, "invited_before")) ?? false)
+        let .Some(expired) = site_test_find(waitlist, "email", "expired@example.com") else { assert false; return }
+        assert (value_bool(json_at(expired, "invite_pending")) ?? true) == false && (value_bool(json_at(expired, "invited_before")) ?? false)
+        let unauth_page = site_page(o, json_obj([
+            ("token", json_str("")), ("page", json_str("admin")), ("now_iso", json_str(now)),
+            ("admin_emails", json_str("admin@example.com")), ("workspace_header", json_str("")),
+        ]))?
+        assert (value_bool(json_at(site_test_json(unauth_page), "auth")) ?? true) == false && !site_test_ok(unauth_page)
+        let forbidden_page = site_page(o, json_obj([
+            ("token", json_str("user-tok")), ("page", json_str("admin")), ("now_iso", json_str(now)),
+            ("admin_emails", json_str("admin@example.com")), ("workspace_header", json_str("")),
+        ]))?
+        assert (value_bool(json_at(site_test_json(forbidden_page), "auth")) ?? false) && (value_bool(json_at(site_test_json(forbidden_page), "forbidden")) ?? false)
+    }
+}

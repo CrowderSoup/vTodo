@@ -1,0 +1,244 @@
+/// Queries for people, account links, email identities, sessions and device tokens.
+namespace vtodo
+
+/// The account a sign-in link points at, and whether it may still sign in.
+@derive(sql.Row)
+struct AccountLinkMatch {
+    pub user_id: i64
+    pub is_active: bool
+}
+
+/// The device token a request carries, with its owner's state.
+@derive(sql.Row)
+struct DeviceAuthMatch {
+    pub device_id: i64
+    pub user_id: i64
+    pub last_used_at: Option<str>
+    pub is_active: bool
+}
+
+/// The owner of an API token, and whether that person is active.
+@derive(sql.Row)
+struct TokenAuthMatch {
+    pub user_id: i64
+    pub is_active: bool
+}
+
+/// What an OAuth access token belongs to, for requests that carry one.
+@derive(sql.Row)
+struct OAuthAuthMatch {
+    pub user_id: Option<i64>
+    pub is_active: Option<bool>
+    pub expires: str
+    pub scope: str
+    pub resource: Option<str>
+    pub grant_type: Option<str>
+    pub application_id: Option<i64>
+}
+
+/// `nbytes` random bytes as lowercase hex.
+pub fn random_hex(nbytes: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT lower(hex(randomblob(${nbytes}))) AS r".scalar<str>()?
+}
+
+/// Whether `limit_at` is at or before `now`, compared as SQLite times.
+pub fn time_lapsed(limit_at: str, now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT CAST(COALESCE(strftime('%s', ${limit_at}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ${now}), '0') AS INTEGER) AS lapsed".scalar<bool>()?
+}
+
+fn person_by_id(id: i64) -> Option<PersonRow> needs { sql.Db } fails { sql.Error } {
+    PersonRow.find(id)?
+}
+
+fn set_display_name(id: i64, name: str) needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let _ = sql"UPDATE ${PersonRow.table()} SET ${c.display_name} = ${name} WHERE ${c.id} = ${id}".exec()?
+}
+
+fn set_avatar_url(id: i64, url: str) needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let _ = sql"UPDATE ${PersonRow.table()} SET ${c.avatar_url} = ${url} WHERE ${c.id} = ${id}".exec()?
+}
+
+fn person_is_active(id: i64) -> Option<bool> needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    sql"SELECT ${c.is_active} FROM ${PersonRow.table()} WHERE ${c.id} = ${id}".scalar_opt<bool>()?
+}
+
+fn link_match(issuer: str, sub: str) -> Option<AccountLinkMatch> needs { sql.Db } fails { sql.Error } {
+    let l = AccountLinkRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${l.user_id.of("l")} AS user_id, ${u.is_active.of("u")} AS is_active
+        FROM ${AccountLinkRow.table()} l JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${l.user_id.of("l")}
+        WHERE ${l.issuer.of("l")} = ${issuer} AND ${l.sub.of("l")} = ${sub}"
+        .query_opt<AccountLinkMatch>()?
+}
+
+fn link_sub_for(issuer: str, user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let c = AccountLinkRow.c()
+    sql"SELECT ${c.sub} FROM ${AccountLinkRow.table()} WHERE ${c.issuer} = ${issuer} AND ${c.user_id} = ${user_id}".scalar_opt<str>()?
+}
+
+fn account_link_taken(issuer: str, sub: str, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = AccountLinkRow.c()
+    let found = sql"SELECT ${c.id} FROM ${AccountLinkRow.table()} WHERE ${c.issuer} = ${issuer} AND (${c.sub} = ${sub} OR ${c.user_id} = ${user_id}) LIMIT 1".scalar_opt<i64>()?
+    found is .Some(_)
+}
+
+fn insert_account_link(issuer: str, sub: str, user_id: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = AccountLinkRow.c()
+    let _ = sql"INSERT INTO ${AccountLinkRow.table()} (${c.issuer}, ${c.sub}, ${c.user_id}, ${c.created_at}) VALUES (${issuer}, ${sub}, ${user_id}, ${now})".exec()?
+}
+
+fn email_identity_for(email: str) -> Option<EmailIdentityRow> needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    sql"SELECT ${EmailIdentityRow.cols()} FROM ${EmailIdentityRow.table()} WHERE lower(${c.email}) = lower(${email}) LIMIT 1".query_opt<EmailIdentityRow>()?
+}
+
+fn mark_email_identity_verified(email: str) needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    let _ = sql"UPDATE ${EmailIdentityRow.table()} SET ${c.verified} = 1 WHERE lower(${c.email}) = lower(${email})".exec()?
+}
+
+fn mark_email_identity_verified_for_user(email: str, user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    let _ = sql"UPDATE ${EmailIdentityRow.table()} SET ${c.verified} = 1 WHERE lower(${c.email}) = lower(${email}) AND ${c.user_id} = ${user_id}".exec()?
+}
+
+fn insert_email_identity(email: str, verified: bool, created_at: str, user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    let _ = sql"INSERT INTO ${EmailIdentityRow.table()} (${c.email}, ${c.verified}, ${c.created_at}, ${c.user_id}) VALUES (${email}, ${verified}, ${created_at}, ${user_id})".exec()?
+}
+
+fn email_owner_ids(email: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let i = EmailIdentityRow.c()
+    let a = EmailAddressRow.c()
+    let ids: Vec<i64> = []
+    for found in [
+        sql.column<i64>(sql"SELECT DISTINCT ${i.user_id} FROM ${EmailIdentityRow.table()} WHERE lower(${i.email}) = lower(${email})")?,
+        sql.column<i64>(sql"SELECT DISTINCT ${a.user_id} FROM ${EmailAddressRow.table()} WHERE lower(${a.email}) = lower(${email})")?,
+    ] {
+        for id in found {
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+fn verified_emails_for(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    sql.column<str>(sql"SELECT ${c.email} FROM ${EmailIdentityRow.table()} WHERE ${c.user_id} = ${user_id} AND ${c.verified} = 1")?
+}
+
+fn username_taken(username: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let found = sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.username} = ${username} LIMIT 1".scalar_opt<i64>()?
+    found is .Some(_)
+}
+
+fn insert_human_person(username: str, display_name: str, avatar_url: str, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let no_last_login: Option<str> = .None
+    let no_parent: Option<i64> = .None
+    sql"INSERT INTO ${PersonRow.table()} (${c.password}, ${c.last_login}, ${c.is_superuser}, ${c.username}, ${c.display_name}, ${c.avatar_url}, ${c.is_active}, ${c.is_staff}, ${c.date_joined}, ${c.timezone}, ${c.kind}, ${c.parent_id})
+        VALUES (${"!"}, ${no_last_login}, ${false}, ${username}, ${display_name}, ${avatar_url}, ${true}, ${false}, ${now}, ${"UTC"}, ${"human"}, ${no_parent})
+        RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn insert_agent_person(parent_id: i64, username: str, display_name: str, timezone: str, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let no_last_login: Option<str> = .None
+    let parent: Option<i64> = .Some(parent_id)
+    sql"INSERT INTO ${PersonRow.table()} (${c.password}, ${c.last_login}, ${c.is_superuser}, ${c.username}, ${c.display_name}, ${c.avatar_url}, ${c.is_active}, ${c.is_staff}, ${c.date_joined}, ${c.timezone}, ${c.kind}, ${c.parent_id})
+        VALUES (${"!"}, ${no_last_login}, ${false}, ${username}, ${display_name}, ${""}, ${true}, ${false}, ${now}, ${timezone}, ${"agent"}, ${parent})
+        RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn insert_personal_workspace(owner_id: i64, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = WorkspaceRow.c()
+    sql"INSERT INTO ${WorkspaceRow.table()} (${c.name}, ${c.kind}, ${c.created_at}, ${c.owner_id}) VALUES (${"Personal"}, ${"personal"}, ${now}, ${owner_id}) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn insert_bootstrap_membership(workspace_id: i64, user_id: i64, role: str, joined_at: str) needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let _ = sql"INSERT INTO ${MembershipRow.table()} (${c.role}, ${c.joined_at}, ${c.user_id}, ${c.workspace_id}) VALUES (${role}, ${joined_at}, ${user_id}, ${workspace_id})".exec()?
+}
+
+fn insert_device_token(name: str, key_hash: str, created_at: str, user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = DeviceKeyRow.c()
+    let no_used: Option<str> = .None
+    sql"INSERT INTO ${DeviceKeyRow.table()} (${c.name}, ${c.key_hash}, ${c.created_at}, ${c.last_used_at}, ${c.user_id}) VALUES (${name}, ${key_hash}, ${created_at}, ${no_used}, ${user_id}) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn delete_device_key(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = DeviceKeyRow.delete(id)?
+}
+
+fn delete_device_tokens_for(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = DeviceKeyRow.c()
+    let _ = sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${c.user_id} = ${user_id}".exec()?
+}
+
+fn update_device_last_used(id: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = DeviceKeyRow.c()
+    let _ = sql"UPDATE ${DeviceKeyRow.table()} SET ${c.last_used_at} = ${now} WHERE ${c.id} = ${id}".exec()?
+}
+
+fn device_auth_by_hash(key_hash: str) -> Option<DeviceAuthMatch> needs { sql.Db } fails { sql.Error } {
+    let d = DeviceKeyRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${d.id.of("d")} AS device_id, ${d.user_id.of("d")} AS user_id, ${d.last_used_at.of("d")} AS last_used_at, ${u.is_active.of("u")} AS is_active
+        FROM ${DeviceKeyRow.table()} d JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${d.user_id.of("d")}
+        WHERE ${d.key_hash.of("d")} = ${key_hash}".query_opt<DeviceAuthMatch>()?
+}
+
+fn api_token_auth(key: str) -> Option<TokenAuthMatch> needs { sql.Db } fails { sql.Error } {
+    let t = ApiKeyRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${t.user_id.of("t")} AS user_id, ${u.is_active.of("u")} AS is_active
+        FROM ${ApiKeyRow.table()} t JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${t.user_id.of("t")}
+        WHERE ${t.key.of("t")} = ${key}".query_opt<TokenAuthMatch>()?
+}
+
+fn oauth_auth_by_token(token: str) -> Option<OAuthAuthMatch> needs { sql.Db } fails { sql.Error } {
+    let a = AccessTokenRow.c()
+    let app = OauthAppRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${a.user_id.of("a")} AS user_id, ${u.is_active.of("u")} AS is_active, ${a.expires.of("a")} AS expires, ${a.scope.of("a")} AS scope, ${a.resource.of("a")} AS resource, ${app.authorization_grant_type.of("app")} AS grant_type, ${app.id.of("app")} AS application_id
+        FROM ${AccessTokenRow.table()} a LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.user_id.of("a")} LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${a.application_id.of("a")}
+        WHERE ${a.token.of("a")} = ${token} LIMIT 1".query_opt<OAuthAuthMatch>()?
+}
+
+fn delete_expired_sessions(now: str) needs { sql.Db } fails { sql.Error } {
+    let c = SessionRow.c()
+    let _ = sql"DELETE FROM ${SessionRow.table()} WHERE ${c.expire_date} <= ${now}".exec()?
+}
+
+fn save_session(session_key: str, session_data: str, expire_date: str) needs { sql.Db } fails { sql.Error } {
+    let c = SessionRow.c()
+    let _ = sql"INSERT OR REPLACE INTO ${SessionRow.table()} (${c.session_key}, ${c.session_data}, ${c.expire_date}) VALUES (${session_key}, ${session_data}, ${expire_date})".exec()?
+}
+
+fn session_by_key(session_key: str) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    SessionRow.find(session_key)?
+}
+
+fn delete_session_by_key(session_key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = SessionRow.delete(session_key)?
+}
+
+fn update_session_data(session_key: str, session_data: str) needs { sql.Db } fails { sql.Error } {
+    let c = SessionRow.c()
+    let _ = sql"UPDATE ${SessionRow.table()} SET ${c.session_data} = ${session_data} WHERE ${c.session_key} = ${session_key}".exec()?
+}
+
+fn agents_for(account_id: i64) -> Vec<PersonRow> needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.parent_id} = ${account_id} AND ${c.kind} = 'agent'".query_as<PersonRow>()?
+}
+
+fn owned_agent_exists(parent_id: i64, agent_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let found = sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.id} = ${agent_id} AND ${c.parent_id} = ${parent_id} AND ${c.kind} = 'agent'".scalar_opt<i64>()?
+    found is .Some(_)
+}

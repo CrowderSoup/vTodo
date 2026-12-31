@@ -1,0 +1,277 @@
+/// Sign-in rules and the sign-in operations that use them.
+namespace vtodo
+
+/// What any sign-in operation may bring about the person signing in.
+@derive(std.Json)
+struct SignInIn {
+    pub issuer: str = ""
+    pub sub: str = ""
+    pub email: str = ""
+    pub email_verified: bool = false
+    pub name: str = ""
+    pub given_name: str = ""
+    pub family_name: str = ""
+    pub preferred_username: str = ""
+    pub picture: str = ""
+    pub now: str = ""
+    pub session_token: str = ""
+    pub expires_at: str = ""
+    pub device_name: str = ""
+}
+
+@derive(std.Json)
+struct SessionUseIn {
+    pub token: str = ""
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct LogoutIn {
+    pub token: str = ""
+}
+
+fn cut_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    s[0..cut].clone()
+}
+
+fn clean_email(raw: str) -> str {
+    let t = vsuite.trim(raw)
+    if vsuite.is_email(t) { vsuite.normalize_email(t) } else { "" }
+}
+
+fn profile_name(ask: SignInIn) -> str {
+    let name = vsuite.trim(ask.name)
+    if name.len() == 0 {
+        let given = vsuite.trim(ask.given_name)
+        let family = vsuite.trim(ask.family_name)
+        let joined = "${given} ${family}".trim()
+        if joined.len() > 0 { name = joined } else { name = vsuite.trim(ask.preferred_username) }
+    }
+    vsuite.collapse_ws(name)
+}
+
+fn sync_profile(user_id: i64, name: str, picture: str) needs { sql.Db } fails { sql.Error } {
+    if name.len() == 0 && picture.len() == 0 { return }
+    let .Some(u) = person_by_id(user_id)? else { return }
+    if u.display_name.len() == 0 && name.len() > 0 {
+        set_display_name(user_id, cut_bytes(name, 255))?
+    }
+    if picture.len() > 0 && u.avatar_url != picture {
+        set_avatar_url(user_id, cut_bytes(picture, 2000))?
+    }
+}
+
+fn signup_open(email: str, now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let mode = site_signup_mode()?
+    if mode == SIGNUP_OPEN { return true }
+    if mode == SIGNUP_PRIVATE { return false }
+    if email.len() == 0 { return false }
+    pending_invite_exists(email, now)?
+}
+
+fn consume_slot(email: str, now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let mode = site_signup_mode()?
+    if mode == SIGNUP_OPEN { return true }
+    if mode == SIGNUP_PRIVATE { return false }
+    if email.len() == 0 { return false }
+    let .Some(invite) = latest_pending_invite(email, now)? else { return false }
+    mark_invite_accepted(invite.id, now)?
+    true
+}
+
+fn email_owners(email: str) -> Vec<vsuite.AccountFact> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<vsuite.AccountFact> = []
+    if email.len() == 0 { return out }
+    for id in email_owner_ids(email)? {
+        let .Some(u) = person_by_id(id)? else { continue }
+        out.push(vsuite.AccountFact { id, off: !u.is_active })
+    }
+    out
+}
+
+fn sign_in_facts(issuer: str, sub: str, verified_email: str, unverified_email: str, signup_open: bool) -> vsuite.LinkFacts needs { sql.Db } fails { sql.Error } {
+    let matched: Option<vsuite.AccountFact> = .None
+    let found = link_match(issuer, sub)?
+    if found is .Some(link) {
+        matched = .Some(vsuite.AccountFact { id: link.user_id, off: !link.is_active })
+    }
+    let want: str = if verified_email.len() > 0 { verified_email } else { unverified_email }
+    let owners = email_owners(want)?
+    let owners_out: Vec<vsuite.AccountFact> = []
+    for x in owners {
+        let linked_sub = link_sub_for(issuer, x.id)? ?? ""
+        if linked_sub.len() > 0 {
+            // Only a link at this issuer counts as already linked.
+            owners_out.push(vsuite.AccountFact { id: x.id, off: x.off, issuer: issuer.clone(), sub: linked_sub })
+        } else {
+            owners_out.push(x.clone())
+        }
+    }
+    vsuite.LinkFacts {
+        issuer: issuer.clone(), sub: sub.clone(), matched, verified_email: verified_email.clone(),
+        unverified_email: unverified_email.clone(), owners: owners_out, signup_open,
+    }
+}
+
+fn claim_link(issuer: str, sub: str, account: i64, now: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if account_link_taken(issuer, sub, account)? { return false }
+    insert_account_link(issuer, sub, account, now)?
+    true
+}
+
+fn create_user_bootstrap(o: cf.Durable, name: str, picture: str, now: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let username = ""
+    for _ in 0..8 {
+        let cand = random_hex(8)?
+        if !username_taken(cand)? { username = cand; break }
+    }
+    if username.len() == 0 { return 0 }
+    let disp = if name.len() > 0 { cut_bytes(name, 255) } else { username }
+    let uid = insert_human_person(username, disp, cut_bytes(picture, 2000), now)?
+    let ws = insert_personal_workspace(uid, now)?
+    insert_bootstrap_membership(ws, uid, "owner", now)?
+    let _ = provision_children(o, ws, uid, "My Board", now)?
+    uid
+}
+
+struct SignInOutcome {
+    pub account: i64 = 0
+    pub created: bool = false
+    pub reason: str = ""
+}
+
+/// The one atomic sign-in core, composing common's pure decision. Returns account/created/reason.
+fn sign_in_core(o: cf.Durable, ask: SignInIn) -> SignInOutcome needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let email = clean_email(ask.email)
+    let verified = ask.email_verified && email.len() > 0
+    let verified_email = if verified { email.clone() } else { "" }
+    let unverified_email = email.clone()
+    let name = profile_name(ask)
+    let picture = vsuite.trim(ask.picture)
+    let now = ask.now
+    let issuer = ask.issuer
+    let sub = ask.sub
+    let outcome = SignInOutcome {}
+    for _ in 0..4 {
+        let open = signup_open(verified_email, now)?
+        let facts = sign_in_facts(issuer, sub, verified_email, unverified_email, open)?
+        if verified_email.len() == 0 && facts.matched is .None {
+            outcome.reason = "email_unverified"
+            break
+        }
+        match vsuite.decide(facts) {
+            .Use { account: a } => { outcome.account = a; break },
+            .Link { account: a } => {
+                if claim_link(issuer, sub, a, now)? {
+                    outcome.account = a
+                    mark_email_identity_verified_for_user(verified_email, a)?
+                    break
+                }
+            },
+            .Create => {
+                if !consume_slot(verified_email, now)? { outcome.reason = "needs_invite"; break }
+                let uid = create_user_bootstrap(o, name, picture, now)?
+                if uid > 0 {
+                    if verified_email.len() > 0 {
+                        insert_email_identity(verified_email, true, now, uid)?
+                    }
+                    insert_account_link(issuer, sub, uid, now)?
+                    outcome.account = uid
+                    outcome.created = true
+                    break
+                }
+            },
+            .Refuse { kind } => { outcome.reason = kind; break },
+        }
+    }
+    if outcome.account > 0 {
+        sync_profile(outcome.account, name, picture)?
+    }
+    outcome
+}
+
+/// Signs in through Antigen, creating or linking a person and starting a session.
+pub fn sign_in_session(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SignInIn>(args_json)?
+    if ask.issuer.len() == 0 || ask.sub.len() == 0 { return json_err("missing_identity") }
+    let outcome = sign_in_core(o, ask)?
+    if outcome.account <= 0 { return json_obj([("ok", "false"), ("error", json_str(outcome.reason)), ("reason", json_str(outcome.reason))]) }
+    if ask.session_token.len() == 0 { return json_ok([("account", json_num(outcome.account)), ("created", json_bool(outcome.created)), ("reason", json_str(""))]) }
+    let key = sha256_hex(ask.session_token)
+    let data = json_obj([("user_id", json_num(outcome.account))])
+    delete_expired_sessions(ask.now)?
+    save_session(key, data, ask.expires_at)?
+    json_ok([("account", json_num(outcome.account)), ("created", json_bool(outcome.created)), ("reason", json_str(""))])
+}
+
+/// Reads the active person from a session token.
+pub fn session_user(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SessionUseIn>(args_json)?
+    if ask.token.len() == 0 { return json_err("no_session") }
+    let key = sha256_hex(ask.token)
+    let .Some(session) = session_by_key(key)? else { return json_err("no_session") }
+    if time_lapsed(session.expire_date, ask.now)? { return json_err("expired") }
+    let .Some(data) = parse_json(session.session_data) else { return json_err("bad_session") }
+    let uid = i64_arg(data, "user_id", 0)
+    if uid <= 0 { return json_err("no_user") }
+    let .Some(u) = person_by_id(uid)? else { return json_err("no_user") }
+    if !u.is_active { return json_err("inactive") }
+    user_brief(u)
+}
+
+/// Ends a session by forgetting its token.
+pub fn logout(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<LogoutIn>(args_json)?
+    if ask.token.len() > 0 {
+        delete_session_by_key(sha256_hex(ask.token))?
+    }
+    json_ok([("removed", "true")])
+}
+
+/// Signs in with a verified Google email and issues a device token.
+pub fn google_sign_in(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SignInIn>(args_json)?
+    let email = clean_email(ask.email)
+    let name = profile_name(ask)
+    let picture = vsuite.trim(ask.picture)
+    if !ask.email_verified || email.len() == 0 { return json_err("email_unverified") }
+    let uid: i64 = 0
+    match email_identity_for(email)? {
+        .Some(identity) => {
+            uid = identity.user_id
+            if !identity.verified { mark_email_identity_verified(email)? }
+        },
+        .None => {
+            if !consume_slot(email, ask.now)? { return json_err("signup_closed") }
+            uid = create_user_bootstrap(o, name, picture, ask.now)?
+            if uid <= 0 { return json_err("create_failed") }
+            insert_email_identity(email, true, ask.now, uid)?
+        },
+    }
+    let .Some(u) = person_by_id(uid)? else { return json_err("user_missing") }
+    if !u.is_active { return json_err("account_disabled") }
+    sync_profile(uid, name, picture)?
+    let (did, raw) = issue_device_token(uid, ask.device_name, ask.now)?
+    json_ok([("token", json_str(raw)), ("user_id", json_num(uid)), ("device_token_id", json_num(did))])
+}
+
+/// Signs in with an Antigen identity and issues a device token for the app.
+pub fn antigen_device(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SignInIn>(args_json)?
+    if ask.issuer.len() == 0 || ask.sub.len() == 0 { return json_err("missing_identity") }
+    let outcome = sign_in_core(o, ask)?
+    if outcome.account <= 0 {
+        return json_obj([("ok", "false"), ("error", json_str(outcome.reason)), ("reason", json_str(outcome.reason))])
+    }
+    let .Some(u) = person_by_id(outcome.account)? else { return json_err("user_missing") }
+    if !u.is_active { return json_err("account_disabled") }
+    let (did, raw) = issue_device_token(outcome.account, ask.device_name, ask.now)?
+    json_ok([("token", json_str(raw)), ("user_id", json_num(outcome.account)), ("device_token_id", json_num(did)), ("created", json_bool(outcome.created))])
+}

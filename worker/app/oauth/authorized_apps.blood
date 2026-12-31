@@ -1,33 +1,38 @@
 /// /o/authorized_tokens/: a person's own OAuth access tokens, and revoking one.
 namespace vtodo
 
-/// One operation for the page, the question and the answer, all about the person's own tokens.
-/// Revoking takes the refresh token with it, or the app would just get a new one.
-pub fn authorized_tokens(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let uid = i64_arg(args.clone(), "user_id", 0)
-    let action = str_arg(args.clone(), "action", "list")
-    if uid <= 0 { return json_err("not_found") }
-    if action == "list" {
-        let rows = o.sql("SELECT t.id AS id, t.scope AS scope, t.application_id AS application_id, COALESCE(a.name, '') AS name, COALESCE(a.client_id, '') AS client_id FROM oauth2_provider_accesstoken t LEFT JOIN oauth2_provider_application a ON a.id = t.application_id WHERE t.user_id = ? ORDER BY t.id", [int_value(uid)])?
+@derive(std.Json)
+struct AuthorizedTokensIn {
+    pub user_id: i64 = 0
+    pub action: str = "list"
+    pub token_id: i64 = 0
+    pub now: str = ""
+}
+
+/// Lists or revokes a person's own OAuth tokens; revoking takes the refresh token, or the app would get a new one.
+pub fn authorized_tokens(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<AuthorizedTokensIn>(args_json)?
+    if ask.user_id <= 0 { return json_err("not_found") }
+    if ask.action == "list" {
         let out: Vec<str> = []
-        for r in rows {
-            let app = if r.is_null("application_id") { "None" } else if r.text("name").len() > 0 { r.text("name") } else { r.text("client_id") }
-            out.push(json_obj([("id", json_num(r.int("id"))), ("app", json_str(app)), ("scope", json_str(r.text("scope")))]))
+        for token in authorized_tokens_for(ask.user_id)? {
+            let app = if token.application_id is .None { "None" } else if token.name.len() > 0 { token.name } else { token.client_id }
+            out.push(json_obj([("id", json_num(token.id)), ("app", json_str(app)), ("scope", json_str(token.scope))]))
         }
         return json_ok([("tokens", json_list(out))])
     }
-    let rows = o.sql("SELECT id FROM oauth2_provider_accesstoken WHERE id = ? AND user_id = ?", [int_value(i64_arg(args.clone(), "token_id", 0)), int_value(uid)])?
-    if rows.len() == 0 { return json_err("not_found") }
-    if action == "revoke" { revoke_access_rows(o, rows, str_arg(args, "now", ""))? }
+    if !authorized_token_exists(ask.token_id, ask.user_id)? { return json_err("not_found") }
+    if ask.action == "revoke" { revoke_access_rows([ask.token_id], ask.now)? }
     json_ok([])
 }
 
+/// Answers the OAuth authorized tokens page and its revoke requests.
 pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         if !from_this_site(req, origin) { return refused_page(origin)? }
     }
-    let uid = oauth_session_user(req.clone(), origin.clone())?
+    let uid = oauth_session_user(req, origin)?
     if uid <= 0 { return oauth_login_redirect(req) }
     let rest = path["/o/authorized_tokens/".len()..path.len()].clone()
     let allow = if rest.len() == 0 { "GET, HEAD, OPTIONS" } else { "GET, POST, PUT, HEAD, OPTIONS" }
@@ -44,10 +49,10 @@ pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: st
     }
     let id = if rest.ends_with("/delete/") { parse_int(rest[0..rest.len() - 8].clone(), 0) } else { 0 }
     let revoke = method == "POST" || method == "PUT"
-    let args = with_receipt(req.clone(), [("user_id", json_num(uid)), ("token_id", json_num(id)), ("action", json_str(if revoke { "revoke" } else { "ask" })), ("now", json_str(request_time(req.clone())))])
+    let args = with_receipt(req, [("user_id", json_num(uid)), ("token_id", json_num(id)), ("action", json_str(if revoke { "revoke" } else { "ask" })), ("now", json_str(request_time(req)))])
     let v = json_or_null(Data.call("authorized_tokens", json_obj(args))?)
     if !(value_bool(json_at(v, "ok")) ?? false) { return html_page(404, not_found_page(), origin, false) }
     if revoke { return page_redirect("/o/authorized_tokens/", origin) }
-    let res = html_page(200, token_delete_view(id), origin.clone(), false)
+    let res = html_page(200, token_delete_view(id), origin, false)
     res
 }
