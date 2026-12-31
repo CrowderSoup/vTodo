@@ -253,4 +253,15 @@
       }
     }
   });
+
+  // An island changes a checkbox's `checked` attribute when it changes what is picked. Keep the box itself
+  // in step, even after someone has clicked it and the browser no longer follows the attribute.
+  new MutationObserver((changes) => {
+    changes.forEach((change) => {
+      var box = change.target;
+      if (box.type !== "checkbox") { return; }
+      var want = box.hasAttribute("checked");
+      if (box.checked !== want) { box.checked = want; }
+    });
+  }).observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ["checked"] });
 })();

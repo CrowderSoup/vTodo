@@ -102,8 +102,12 @@ fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) 
 }
 
 pub fn action_task_move(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let input = read_task_move(req.form)
+    action_task_move_typed(o, who, input)?
+}
+
+pub fn action_task_move_typed(o: cf.Durable, who: ActionWho, input: TaskMoveInput) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let task_id = input.task_id
     let .Some(task) = action_task_in_active(task_id, who.ws)? else {
         fail Refused { status: 404, message: "No Task matches the given query." }
@@ -140,8 +144,11 @@ pub fn action_task_move(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Ac
 }
 
 pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    action_task_delete_id(o, who, req.form.task_id())?
+}
+
+pub fn action_task_delete_id(o: cf.Durable, who: ActionWho, task_id: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
-    let task_id = req.form.task_id()
     if action_task_in_active(task_id, who.ws)? is .None {
         fail Refused { status: 404, message: "No Task matches the given query." }
     }
@@ -228,8 +235,7 @@ pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) 
     task_workspace_reply(o, who, task_id, dest)?
 }
 
-pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let board_id = req.form.int("board_id", 0)
+pub fn action_archive_done(o: cf.Durable, who: ActionWho, board_id: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let .Some(bws) = action_board_workspace(board_id)? else {
         fail Refused { status: 404, message: "No such board." }
     }
@@ -252,7 +258,24 @@ pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     })
 }
 
-pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+pub fn action_reorder(o: cf.Durable, who: ActionWho, order_ids: Vec<i64>) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    // Reorders have never recorded a time, so the operation still gets an empty now.
+    try {
+        apply_task_order(o, TaskOrder { user_id: who.uid, workspace_id: who.ws, now: "", order: order_ids.clone() })? 
+    } catch {
+        TaskRefused { code, .. } => {
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            fail Refused { status: 400, message: "" }
+        },
+        _ => ?,
+    }
+    let snapshot = who.page(o, "board", who.ws)?
+    ActionAnswer.Done(ActionReply { status: 200, body: .Reorder, snapshot: snapshot })
+}
+
+/// The old Board's reorder route, while it still posts a JSON body.
+pub fn legacy_action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let .Some(doc) = parse_json(req.raw_body) else { fail Refused { status: 400, message: "" } }
     let .Object { .. } = doc else { fail Refused { status: 400, message: "" } }
@@ -279,15 +302,5 @@ pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Acti
             }
         }
     }
-    // Reorders have never recorded a time, so the operation still gets an empty now.
-    try {
-        apply_task_order(o, TaskOrder { user_id: who.uid, workspace_id: who.ws, now: "", order: ids })?
-    } catch {
-        TaskRefused { code, .. } => {
-            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-            fail Refused { status: 400, message: "" }
-        },
-        _ => ?,
-    }
-    ActionAnswer.Done(ActionReply { status: 204, body: .Reorder, snapshot: JsonText {} })
+    action_reorder(o, who, ids)?
 }

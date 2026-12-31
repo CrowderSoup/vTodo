@@ -1,0 +1,112 @@
+/// The answers the List and Board island asks for.
+namespace vtodo
+
+fn tasks_call(ctx: PageCtx, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
+    let request_id = new_request_id()?
+    let request_id = if loader_testing() && loader_token().len() > 0 && (ctx.req.header("x-loader-token") ?? "") == loader_token() {
+        let given = ctx.req.header("x-test-request-id") ?? ""
+        if given.len() > 0 { given } else { request_id }
+    } else { request_id }
+    let args = json_put(json_put(json_put(json_put(json_put(json_put(extra,
+        "token", json_str(ctx.session_token.clone())),
+        "now_iso", json_str(request_time(ctx.req.clone()))),
+        "now_sec", json_num(ctx.now_ms / 1000)),
+        "workspace_header", json_str(ctx.workspace_header.clone())),
+        "admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
+        "request_id", json_str(request_id))
+    for _ in 0..3 {
+        let got = try { Data.call("tasks_ask", args.clone())? } catch { cf.BindingError { binding, reason } => {
+            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
+            ""
+        } }
+        if got.len() > 0 { return parse_json(got) }
+    }
+    .None
+}
+
+fn tasks_refused_words(status: i64, message: str) -> str {
+    if status == 403 {
+        if message.len() > 0 { return message.clone() }
+        return "You can't change this workspace.".clone()
+    }
+    if status == 404 {
+        if message.len() > 0 { return message.clone() }
+        return "That task or page isn't there any more.".clone()
+    }
+    if status == 422 {
+        if message.len() > 0 { return message.clone() }
+        return "That task can't have that date.".clone()
+    }
+    if message.len() > 0 && !message.contains("_") { return message.clone() }
+    "That didn't work. Try again.".clone()
+}
+
+fn tasks_answer(ctx: PageCtx, changed: bool, answer: islands.tasks.Answer, origin: str) -> cf.Response needs { cf.Vars } {
+    let bytes = web.encode(answer)
+    let length = "${bytes.len()}"
+    let res = cf.Response { status: 200, headers: cf.Headers.new(), body: std.bytes.Bytes.from_vec(bytes), log: "" }
+    res.headers.set("content-type", "application/octet-stream")
+    res.headers.set("content-length", length)
+    res.headers.set("cache-control", "no-store")
+    if changed { res.headers.add("set-cookie", session_cookie_header(origin.clone(), ctx.session_token.clone(), ctx.now_ms)) }
+    set_vary(mut res, true, false, false)
+    security_headers(mut res, origin, true)
+    res
+}
+
+fn tasks_trigger_toast(trigger: str) -> str {
+    let doc = parse_json(trigger) ?? std.json.Value.Null
+    str_arg(doc, "vtodoToast", "That didn't work. Try again.")
+}
+
+/// One POST of `Ask` to /list/ or /board/, answered with a whole new `Page`.
+pub fn tasks_ask_route(ctx: PageCtx, req: cf.Request, origin: str, view: islands.tasks.ViewKind) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let ask = match try { web.decode<islands.tasks.Ask>(req.body.clone())? } {
+        .Ok(ask) => ask,
+        .Err(_) => {
+            let bad = cf.Response.text(400, "Bad request")
+            bad.headers.set("content-type", "text/plain; charset=utf-8")
+            return .Some(bad)
+        },
+    }
+    let ask_hex = std.enc.hex_str(web.encode(ask.clone()))
+    let extra = json_obj([
+        ("ask", json_str(ask_hex)),
+        ("page_url", json_str(ctx.page_url.clone())),
+        ("attachments_enabled", json_bool(false)),
+    ])
+    let out = tasks_call(ctx.clone(), extra)?
+    if out is .None { return .Some(busy_page(ctx)) }
+    let v = out ?? std.json.Value.Null
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        let status = i64_arg(v.clone(), "status", 500)
+        if status == 401 { return .Some(page_login_redirect(ctx)) }
+        let message = str_arg(v, "error", "")
+        let words = tasks_refused_words(status, message)
+        return .Some(tasks_answer(ctx, false, islands.tasks.Answer.Refused(words), origin))
+    }
+    let act = json_at(v.clone(), "action")
+    let kind = str_arg(act.clone(), "kind", "")
+    if kind == "bulk" && !(bool_of(act.clone(), "done")) {
+        let toast = str_of(act, "toast")
+        return .Some(tasks_answer(ctx, false, islands.tasks.Answer.Refused(toast), origin))
+    }
+    if kind == "__empty_with_trigger" {
+        let toast = tasks_trigger_toast(str_of(act, "trigger"))
+        return .Some(tasks_answer(ctx, false, islands.tasks.Answer.Refused(toast), origin))
+    }
+    if kind == "__plain_error" {
+        let words = str_of(act, "body")
+        let words = if words.len() > 0 { words } else { "That didn't work. Try again.".clone() }
+        return .Some(tasks_answer(ctx, false, islands.tasks.Answer.Refused(words), origin))
+    }
+    let snapshot = json_at(v.clone(), "snapshot")
+    if snapshot is .Null {
+        return .Some(tasks_answer(ctx, false, islands.tasks.Answer.Refused("Reload the page to go on.".clone()), origin))
+    }
+    let page = build_tasks_page(ctx.clone(), snapshot, view, ctx.now_ms)?
+    let toast = str_of(act.clone(), "toast")
+    if toast.len() > 0 { page.toast = toast }
+    let changed = bool_of(act, "session_changed")
+    .Some(tasks_answer(ctx, changed, islands.tasks.Answer.Page(page), origin))
+}

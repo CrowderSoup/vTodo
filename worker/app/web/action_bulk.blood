@@ -1,18 +1,6 @@
 /// Bulk changes on the List: move, due date, status, complete, and moving to another workspace.
 namespace vtodo
 
-enum BulkKind { Move, Due, Status, Complete }
-
-fn parse_bulk_kind(name: str) -> Option<BulkKind> {
-    match name {
-        "move" => .Some(.Move),
-        "due" => .Some(.Due),
-        "status" => .Some(.Status),
-        "complete" => .Some(.Complete),
-        _ => .None,
-    }
-}
-
 struct BulkResult {
     pub toast: str = ""
     pub done: bool = true
@@ -123,37 +111,33 @@ fn bulk_finish(o: cf.Durable, who: ActionWho, board_ws: i64, kind: str, result: 
     })
 }
 
-pub fn action_bulk(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let input = read_bulk(req.form)
+pub fn action_bulk(o: cf.Durable, who: ActionWho, input: BulkInput) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let board_ws = bulk_board(o, who, input.board_id)?
-    let .Some(kind) = parse_bulk_kind(input.bulk_action) else {
-        return plain_error_answer(422, "Pick something to do with them.")
-    }
     let ids: Vec<i64> = if input.task_ids.len() > 0 && board_ws == who.ws {
-        action_tasks_in_order(who.ws, input.task_ids)?
+        action_tasks_in_order(who.ws, input.task_ids.clone())?
     } else {
         []
     }
     if ids.len() == 0 {
         return bulk_finish(o, who, board_ws, "bulk", BulkResult { toast: "None of those tasks are here any more.", done: false }, true)?
     }
-    let result = match kind {
-        .Move => bulk_move(o, who, board_ws, ids, input.destination)?,
-        .Due => bulk_due(o, who, ids, input.due, input.due_date)?,
-        .Status => bulk_status(o, who, ids, false, input.status)?,
-        .Complete => bulk_status(o, who, ids, true, input.status)?,
+    let result = match input.action {
+        .Move => bulk_move(o, who.clone(), board_ws, ids, input.destination.clone())?,
+        .Due => bulk_due(o, who.clone(), ids, input.due.clone(), input.due_date.clone())?,
+        .Status => bulk_status(o, who.clone(), ids, false, input.status.clone())?,
+        .Complete => bulk_status(o, who.clone(), ids, true, input.status.clone())?,
     }
     bulk_finish(o, who, board_ws, "bulk", result, true)?
 }
 
-pub fn action_list_move_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let input = read_bulk(req.form)
+/// The old List's route, while it still posts a form.
+pub fn legacy_list_move_workspace(o: cf.Durable, who: ActionWho, input: BulkInput) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let board_ws = bulk_board(o, who, input.board_id)?
     let ids: Vec<i64> = if input.task_ids.len() > 0 {
-        action_tasks_in_order(who.ws, input.task_ids)?
+        action_tasks_in_order(who.ws, input.task_ids.clone())?
     } else {
         []
     }
-    let result = bulk_move(o, who, board_ws, ids, input.destination)?
+    let result = bulk_move(o, who.clone(), board_ws, ids, input.destination.clone())?
     bulk_finish(o, who, board_ws, "list_move_workspace", result, false)?
 }
