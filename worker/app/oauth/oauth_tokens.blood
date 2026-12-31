@@ -24,10 +24,13 @@ struct TokenIn {
 }
 
 struct TokenPair {
-    pub access_id: i64 = 0
-    pub refresh_id: i64 = 0
     pub access: str = ""
     pub refresh: str = ""
+}
+
+struct RefreshAccess {
+    pub access: AccessTokenRow
+    pub expires_epoch: i64 = 0
 }
 
 fn token_pair_json(access: str, refresh: str, scope: str, expires_in: i64) -> str {
@@ -48,131 +51,157 @@ fn issue_token_pair(app_id: i64, user_id: i64, scope: str, resource_json: str, f
         user_id: .Some(user_id), created: now.clone(), updated: now.clone(), source_refresh_token_id: source,
         id_token_id: .None, token_checksum: sha256_hex(access.clone()), resource: resource_json.clone(),
     })?
-    let rid = insert_refresh_token(RefreshTokenRow {
+    let _ = insert_refresh_token(RefreshTokenRow {
         id: 0, token: refresh.clone(), access_token_id: .Some(aid), application_id: app_id, user_id: user_id,
         created: now.clone(), updated: now.clone(), revoked: .None, token_family: .Some(fam),
         token_checksum: sha256_hex(refresh.clone()), resource: resource_json.clone(),
     })?
-    TokenPair { access_id: aid, refresh_id: rid, access: access, refresh: refresh }
+    TokenPair { access: access, refresh: refresh }
 }
 
-fn token_authorization_code(ask: TokenIn, now: str, now_epoch: i64) -> str needs { sql.Db } fails { sql.Error } {
-    if !ask.code_present { return oauth_error(400, "invalid_request", "Missing code parameter.") }
-    let .Some(app) = oauth_app(ask.client_id.clone())? else { return oauth_error(401, "invalid_client", "") }
-    if !check_secret(app.clone(), ask.client_secret.clone(), ask.basic_used) {
-        return oauth_error(401, "invalid_client", "")
-    }
-    if basic_mismatch(ask.basic_used, ask.body_client_id.clone(), app.client_id.clone()) {
-        return oauth_error(400, "server_error", "Discrepency found between client identifier")
-    }
-    if app.client_type == "confidential" && ask.client_secret.len() > 0 {
-        rehash_if_old(app.id, app.client_secret.clone(), ask.client_secret.clone(), now.clone())?
-    }
-    let code = ask.code.clone()
-    let redirect_uri = ask.redirect_uri.clone()
-    let verifier = ask.code_verifier.clone()
-    let .Some(grant) = grant_for_code(code.clone(), app.id)? else { return oauth_error(400, "invalid_grant", "") }
-    if epoch_at(grant.expires.clone())? <= now_epoch { return oauth_error(400, "invalid_grant", "") }
+fn live_code_grant(code: str, app_id: i64, now_epoch: i64) -> Result<OauthGrantRow, OAuthError> needs { sql.Db } fails { sql.Error } {
+    let .Some(grant) = grant_for_code(code, app_id)? else { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    if epoch_at(grant.expires.clone())? <= now_epoch { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    .Ok(grant)
+}
+
+fn verify_code_verifier(grant: OauthGrantRow, ask: TokenIn) -> Result<(), OAuthError> {
     let challenge = grant.code_challenge.clone()
     if challenge.len() == 0 {
-        if !ask.code_verifier_present { return oauth_error(400, "invalid_request", "Code verifier required.") }
-        return oauth_error(400, "invalid_grant", "Challenge not found")
+        if !ask.code_verifier_present { return .Err(oauth_refused(400, "invalid_request", "Code verifier required.")) }
+        return .Err(oauth_refused(400, "invalid_grant", "Challenge not found"))
     }
-    if !ask.code_verifier_present { return oauth_error(400, "invalid_request", "Code verifier required.") }
+    if !ask.code_verifier_present { return .Err(oauth_refused(400, "invalid_request", "Code verifier required.")) }
     let method = grant.code_challenge_method.clone()
-    if method.len() == 0 { return oauth_error(400, "invalid_grant", "Challenge method not found") }
+    if method.len() == 0 { return .Err(oauth_refused(400, "invalid_grant", "Challenge method not found")) }
     if method == "S256" {
-        let digest = std.crypto.sha256(std.bytes.of_str(verifier.clone()))
+        let digest = std.crypto.sha256(std.bytes.of_str(ask.code_verifier.clone()))
         let calc = std.enc.base64_str(digest, .UrlNoPad)
-        if !same_secret(calc, challenge.clone()) { return oauth_error(400, "invalid_grant", "") }
+        if !same_secret(calc, challenge.clone()) { return .Err(oauth_refused(400, "invalid_grant", "")) }
     } else if method == "plain" {
-        if !same_secret(verifier.clone(), challenge.clone()) { return oauth_error(400, "invalid_grant", "") }
+        if !same_secret(ask.code_verifier.clone(), challenge.clone()) { return .Err(oauth_refused(400, "invalid_grant", "")) }
     } else {
-        return oauth_error(400, "invalid_grant", "")
+        return .Err(oauth_refused(400, "invalid_grant", ""))
     }
+    .Ok(())
+}
+
+fn check_code_redirect(grant: OauthGrantRow, app: OauthAppRow, ask: TokenIn) -> Result<(), OAuthError> {
     let req_redirect = if !ask.redirect_uri_present {
         let regs: Vec<str> = []
         for raw in app.redirect_uris.split(" ") {
             let x = vsuite.trim(raw)
             if x.len() > 0 { regs.push(x) }
         }
-        if regs.len() != 1 { return oauth_error(400, "invalid_request", "Missing redirect URI.") }
+        if regs.len() != 1 { return .Err(oauth_refused(400, "invalid_request", "Missing redirect URI.")) }
         regs[0].clone()
     } else {
-        redirect_uri.clone()
+        ask.redirect_uri.clone()
     }
     if req_redirect != grant.redirect_uri {
-        return oauth_error(400, "invalid_request", "Mismatching redirect URI.")
+        return .Err(oauth_refused(400, "invalid_request", "Mismatching redirect URI."))
     }
-    let grant_rs = resource_list(parse_json(grant.resource.clone()) ?? std.json.Value.Null)
-    let req_rs = resource_list(ask.resource.clone())
-    for r in req_rs.clone() {
-        if !valid_resource(r.clone()) {
-            return oauth_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-        }
+    .Ok(())
+}
+
+fn token_resources(requested: Vec<str>, granted_json: str, escalation: str) -> Result<Vec<str>, OAuthError> {
+    let granted = resource_list(parse_json(granted_json) ?? std.json.Value.Null)
+    match choose_resources(requested, granted, escalation) {
+        .Ok(rs) => .Ok(rs),
+        .Err(desc) => .Err(oauth_refused(400, "invalid_target", desc)),
     }
-    if req_rs.len() > 0 && grant_rs.len() > 0 {
-        for r in req_rs.clone() {
-            let found = false
-            for a in grant_rs.clone() { if a == r { found = true } }
-            if !found {
-                return oauth_error(400, "invalid_target", "The requested resource '${r}' is not allowed. Token request cannot escalate resource permissions beyond the original authorization grant")
-            }
-        }
+}
+
+fn token_authorization_code(ask: TokenIn, now: str, now_epoch: i64) -> str needs { sql.Db } fails { sql.Error } {
+    if !ask.code_present { return oauth_error(400, "invalid_request", "Missing code parameter.") }
+    let app = match check_client(ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, ask.body_client_id.clone(), true, now.clone())? {
+        .Ok(found) => found,
+        .Err(refusal) => return client_refusal_json(refusal),
     }
-    if req_rs.len() == 0 && grant_rs.len() > 0 {
-        for r in grant_rs.clone() {
-            if !valid_resource(r.clone()) {
-                return oauth_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-            }
-        }
+    let grant = match live_code_grant(ask.code.clone(), app.id, now_epoch)? {
+        .Ok(found) => found,
+        .Err(refusal) => return oauth_refusal_json(refusal),
     }
-    let use_rs = if req_rs.len() > 0 { req_rs } else { grant_rs }
+    match verify_code_verifier(grant.clone(), ask.clone()) {
+        .Ok(_) => {},
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
+    match check_code_redirect(grant.clone(), app.clone(), ask.clone()) {
+        .Ok(_) => {},
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
+    let requested = resource_list(ask.resource.clone())
+    let use_rs = match token_resources(requested, grant.resource.clone(), "Token request cannot escalate resource permissions beyond the original authorization grant") {
+        .Ok(rs) => rs,
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
     delete_grant(grant.id)?
-    let pair = issue_token_pair(app.id, grant.user_id, grant.scope.clone(), resources_json(use_rs), "".clone(), 0, now, now_epoch)?
+    let pair = issue_token_pair(app.id, grant.user_id, grant.scope.clone(), resources_json(use_rs), "", 0, now, now_epoch)?
     token_pair_json(pair.access, pair.refresh, grant.scope, 3600)
+}
+
+fn live_refresh_token(raw: str, app_id: i64) -> Result<RefreshTokenRow, OAuthError> needs { sql.Db } fails { sql.Error } {
+    let checksum = sha256_hex(raw.clone())
+    let .Some(rt) = refresh_token_by_value(checksum, raw)? else { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    if rt.application_id != app_id { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    .Ok(rt)
+}
+
+fn refresh_after_revocation(rt: RefreshTokenRow, raw: str, now: str, now_epoch: i64) -> Result<str, OAuthError> needs { sql.Db } fails { sql.Error } {
+    let revoked_at = rt.revoked.clone() ?? ""
+    let rev_epoch = epoch_at(revoked_at)?
+    let grace_expired = rev_epoch <= now_epoch - 120
+    let previous = access_token_by_source_refresh(rt.id)?
+    let .Some(previous) = previous else {
+        revoke_family(rt.token_family.clone() ?? "", now)?
+        return .Err(oauth_refused(400, "invalid_grant", ""))
+    }
+    if grace_expired {
+        revoke_family(rt.token_family.clone() ?? "", now)?
+        return .Err(oauth_refused(400, "invalid_grant", ""))
+    }
+    let next_refresh = refresh_token_for_access(previous.id)?
+    let refreshtok = next_refresh ?? raw.clone()
+    let exp_epoch = epoch_at(previous.expires.clone())?
+    let left: i64 = exp_epoch - now_epoch
+    let exp_in: i64 = if left < 1 { 1 } else { left }
+    .Ok(token_pair_json(previous.token, refreshtok, previous.scope, exp_in))
+}
+
+fn current_refresh_access(rt: RefreshTokenRow, now_epoch: i64) -> Result<RefreshAccess, OAuthError> needs { sql.Db } fails { sql.Error } {
+    let aid = rt.access_token_id ?? 0
+    if aid <= 0 { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    let .Some(access) = access_token_by_id(aid)? else { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    let acc_exp = epoch_at(access.expires.clone())?
+    if acc_exp + 2592000 <= now_epoch { return .Err(oauth_refused(400, "invalid_grant", "")) }
+    .Ok(RefreshAccess { access: access, expires_epoch: acc_exp })
 }
 
 fn token_refresh(ask: TokenIn, now: str, now_epoch: i64) -> str needs { sql.Db } fails { sql.Error } {
     if !ask.refresh_token_present { return oauth_error(400, "invalid_request", "Missing refresh token parameter.") }
-    let .Some(app) = oauth_app(ask.client_id.clone())? else { return oauth_error(401, "invalid_client", "") }
-    if !check_secret(app.clone(), ask.client_secret.clone(), ask.basic_used) {
-        return oauth_error(401, "invalid_client", "")
+    let app = match check_client(ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, ask.body_client_id.clone(), true, now.clone())? {
+        .Ok(found) => found,
+        .Err(refusal) => return client_refusal_json(refusal),
     }
-    if basic_mismatch(ask.basic_used, ask.body_client_id.clone(), app.client_id.clone()) {
-        return oauth_error(400, "server_error", "Discrepency found between client identifier")
+    let rt = match live_refresh_token(ask.refresh_token.clone(), app.id)? {
+        .Ok(found) => found,
+        .Err(refusal) => return oauth_refusal_json(refusal),
     }
-    if app.client_type == "confidential" && ask.client_secret.len() > 0 {
-        rehash_if_old(app.id, app.client_secret.clone(), ask.client_secret.clone(), now.clone())?
-    }
-    let raw = ask.refresh_token.clone()
-    let checksum = sha256_hex(raw.clone())
-    let .Some(rt) = refresh_token_by_value(checksum, raw.clone())? else { return oauth_error(400, "invalid_grant", "") }
-    if rt.application_id != app.id { return oauth_error(400, "invalid_grant", "") }
     let user_id = rt.user_id
     if !(person_is_active(user_id)? ?? false) { return oauth_error(400, "invalid_grant", "") }
-    let revoked_at = rt.revoked.clone() ?? "".clone()
+    let revoked_at = rt.revoked.clone() ?? ""
     if revoked_at.len() > 0 {
-        let rev_epoch = epoch_at(revoked_at)?
-        let grace_expired = rev_epoch <= now_epoch - 120
-        let superseded = access_token_exists_for_source(rt.id)?
-        if grace_expired || !superseded {
-            revoke_family(rt.token_family.clone() ?? "".clone(), now.clone())?
-            return oauth_error(400, "invalid_grant", "")
+        return match refresh_after_revocation(rt, ask.refresh_token.clone(), now, now_epoch)? {
+            .Ok(body) => body,
+            .Err(refusal) => oauth_refusal_json(refusal),
         }
-        let .Some(previous) = access_token_by_source_refresh(rt.id)? else { return oauth_error(400, "invalid_grant", "") }
-        let next_refresh = refresh_token_for_access(previous.id)?
-        let refreshtok = next_refresh ?? raw.clone()
-        let exp_epoch = epoch_at(previous.expires.clone())?
-        let left: i64 = exp_epoch - now_epoch
-        let exp_in: i64 = if left < 1 { 1 } else { left }
-        return token_pair_json(previous.token, refreshtok, previous.scope, exp_in)
     }
-    let aid = rt.access_token_id ?? 0
-    if aid <= 0 { return oauth_error(400, "invalid_grant", "") }
-    let .Some(access) = access_token_by_id(aid)? else { return oauth_error(400, "invalid_grant", "") }
-    let acc_exp = epoch_at(access.expires.clone())?
-    if acc_exp + 2592000 <= now_epoch { return oauth_error(400, "invalid_grant", "") }
+    let current = match current_refresh_access(rt.clone(), now_epoch)? {
+        .Ok(found) => found,
+        .Err(refusal) => return oauth_refusal_json(refusal),
+    }
+    let access = current.access
+    let acc_exp = current.expires_epoch
     let rotate = app.authorization_grant_type == DEVICE_GRANT
     if !rotate {
         let acc_updated = epoch_at(access.updated.clone())?
@@ -182,41 +211,17 @@ fn token_refresh(ask: TokenIn, now: str, now_epoch: i64) -> str needs { sql.Db }
             return token_pair_json(access.token, rt.token, access.scope, exp_in)
         }
     }
-    let rt_resource = resource_list(parse_json(rt.resource.clone()) ?? std.json.Value.Null)
-    let req_rs = resource_list(ask.resource.clone())
-    for r in req_rs.clone() {
-        if !valid_resource(r.clone()) {
-            return oauth_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-        }
+    let requested = resource_list(ask.resource.clone())
+    let use_rs = match token_resources(requested, rt.resource.clone(), "Token refresh cannot request resources beyond the original refresh token scope") {
+        .Ok(rs) => rs,
+        .Err(refusal) => return oauth_refusal_json(refusal),
     }
-    if req_rs.len() > 0 && rt_resource.len() > 0 {
-        let same = req_rs.len() == rt_resource.len()
-        if same {
-            for i in 0..req_rs.len() { if req_rs[i] != rt_resource[i] { same = false } }
-        }
-        if !same {
-            for r in req_rs.clone() {
-                let found = false
-                for a in rt_resource.clone() { if a == r { found = true } }
-                if !found {
-                    return oauth_error(400, "invalid_target", "The requested resource '${r}' is not allowed. Token refresh cannot request resources beyond the original refresh token scope")
-                }
-            }
-        }
-    }
-    if req_rs.len() == 0 && rt_resource.len() > 0 {
-        for r in rt_resource.clone() {
-            if !valid_resource(r.clone()) {
-                return oauth_error(400, "invalid_target", "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host.")
-            }
-        }
-    }
-    let use_rs = if req_rs.len() > 0 { req_rs } else { rt_resource }
-    let resource_json = resources_json(use_rs.clone())
+    let resource_json = resources_json(use_rs)
     if !rotate {
         let new_access = random_hex(32)?
         let expires = time_from_epoch(now_epoch + 3600)?
         delete_access_token(access.id)?
+        // source_refresh_token_id stays null for the non-rotating grant (OneToOne slot free).
         let naid = insert_access_token(AccessTokenRow {
             id: 0, token: new_access.clone(), expires: expires, scope: access.scope.clone(),
             application_id: .Some(app.id), user_id: .Some(user_id), created: now.clone(), updated: now.clone(),
@@ -226,33 +231,28 @@ fn token_refresh(ask: TokenIn, now: str, now_epoch: i64) -> str needs { sql.Db }
         update_refresh_token_replacement(rt.id, naid, now.clone(), resource_json)?
         return token_pair_json(new_access, rt.token, access.scope, 3600)
     }
+    // Rotating public native (device-grant) clients.
     delete_access_token(access.id)?
-    let family = rt.token_family.clone() ?? "".clone()
+    let family = rt.token_family.clone() ?? ""
     let fam = if family.len() == 0 { random_hex(16)? } else { family }
     update_refresh_token_rotated(rt.id, now.clone())?
     let pair = issue_token_pair(app.id, user_id, access.scope.clone(), resource_json, fam, rt.id, now.clone(), now_epoch)?
     token_pair_json(pair.access, pair.refresh, access.scope, 3600)
 }
 
-pub fn oauth_token(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+/// Issues access and refresh tokens for an authorization code or refresh token request.
+pub fn oauth_token(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(_) = parse_json(args_json) else { return oauth_error(400, "invalid_request", "Bad parameters.") }
     let ask = args_as<TokenIn>(args_json)?
     let grant_type = ask.grant_type.clone()
     let now = ask.now.clone()
     let now_epoch = ask.now_epoch
-    if grant_type == "authorization_code" { return token_authorization_code(ask, now, now_epoch)? }
-    if grant_type == "refresh_token" { return token_refresh(ask, now, now_epoch)? }
-    if grant_type == "password" || grant_type == "client_credentials" {
-        let .Some(app) = oauth_app(ask.client_id.clone())? else { return oauth_error(401, "invalid_client", "") }
-        if !check_secret(app.clone(), ask.client_secret.clone(), ask.basic_used) {
-            return oauth_error(401, "invalid_client", "")
-        }
-        if basic_mismatch(ask.basic_used, ask.body_client_id.clone(), app.client_id.clone()) {
-            return oauth_error(400, "server_error", "Discrepency found between client identifier")
-        }
-        if app.client_type == "confidential" && ask.client_secret.len() > 0 {
-            rehash_if_old(app.id, app.client_secret.clone(), ask.client_secret.clone(), now.clone())?
+    if grant_type == GRANT_TYPE_AUTHORIZATION_CODE { return token_authorization_code(ask, now, now_epoch)? }
+    if grant_type == GRANT_TYPE_REFRESH_TOKEN { return token_refresh(ask, now, now_epoch)? }
+    if grant_type == GRANT_TYPE_PASSWORD || grant_type == GRANT_TYPE_CLIENT_CREDENTIALS {
+        match check_client(ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, ask.body_client_id.clone(), true, now.clone())? {
+            .Ok(_) => {},
+            .Err(refusal) => return client_refusal_json(refusal),
         }
         return oauth_error(400, "unauthorized_client", "")
     }

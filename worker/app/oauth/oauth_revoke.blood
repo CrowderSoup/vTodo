@@ -18,18 +18,16 @@ fn revoke_family(family: str, now: str) needs { sql.Db } fails { sql.Error } {
 }
 
 fn revoke_refresh_rows(rows: Vec<RefreshRevoke>, now: str) needs { sql.Db } fails { sql.Error } {
-    for i in 0..rows.len() {
-        let r = rows[i].clone()
-        let already = match r.revoked { .Some(value) => value.len() > 0, .None => false }
+    for r in rows {
+        let already = match r.revoked.clone() { .Some(value) => value.len() > 0, .None => false }
         if already { continue }
         if r.access_token_id is .Some(access_id) { delete_access_token(access_id)? }
-        revoke_refresh_token(r.id, now.clone())?
+        revoke_one_refresh_token(r.id, now.clone())?
     }
 }
 
 fn revoke_access_rows(ids: Vec<i64>, now: str) needs { sql.Db } fails { sql.Error } {
-    for i in 0..ids.len() {
-        let aid = ids[i]
+    for aid in ids {
         if bound_refresh_id(aid)? is .Some(refresh_id) {
             delete_access_token(aid)?
             revoke_refresh_token_from_access(refresh_id, now.clone())?
@@ -39,21 +37,19 @@ fn revoke_access_rows(ids: Vec<i64>, now: str) needs { sql.Db } fails { sql.Erro
     }
 }
 
-pub fn oauth_revoke(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+/// Revokes an access or refresh token for its client.
+pub fn oauth_revoke(_o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
     let ask = args_as<RevokeIn>(args_json)?
     let token = ask.token.clone()
-    if ask.client_id.len() == 0 { return oauth_error(401, "invalid_client", "") }
-    let .Some(app) = oauth_app(ask.client_id.clone())? else { return oauth_error(401, "invalid_client", "") }
-    if !check_secret(app.clone(), ask.client_secret.clone(), ask.basic_used) { return oauth_error(401, "invalid_client", "") }
-    if app.client_type == "confidential" && ask.client_secret.len() > 0 {
-        rehash_if_old(app.id, app.client_secret.clone(), ask.client_secret.clone(), ask.now.clone())?
+    let app = match check_client(ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, "", false, ask.now.clone())? {
+        .Ok(found) => found,
+        .Err(refusal) => return client_refusal_json(refusal),
     }
     let app_id = app.id
     let checksum = sha256_hex(token.clone())
-    let hint = if ask.token_type_hint == "access_token" || ask.token_type_hint == "refresh_token" { ask.token_type_hint.clone() } else { "".clone() }
-    if hint == "refresh_token" {
+    let hint = if ask.token_type_hint == TOKEN_KIND_ACCESS || ask.token_type_hint == TOKEN_KIND_REFRESH { ask.token_type_hint.clone() } else { "" }
+    if hint == TOKEN_KIND_REFRESH {
         let rows = refresh_tokens_for_revoke(app_id, checksum.clone(), token.clone())?
         if rows.len() > 0 {
             revoke_refresh_rows(rows, ask.now.clone())?

@@ -179,6 +179,18 @@ try {
 	ok(!JSON.stringify(receipts).includes("9999-12-31"), "DCR PUT body _receipt_now is not used");
 	apps = await dumpTable("oauth2_provider_application");
 	ok(!JSON.stringify(apps).includes("1999-01-01"), "DCR PUT body now is not used");
+	// Outside clients may send null text fields and unknown metadata; our own PUT arguments always win.
+	const nullDcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: null, redirect_uris: ["https://client.example/null"], grant_types: ["authorization_code"], token_endpoint_auth_method: null, client_uri: "https://client.example", logo_uri: "https://client.example/logo.png" }) });
+	eq(nullDcr.status, 201, "DCR accepts null text fields and unknown metadata");
+	eq(nullDcr.json?.token_endpoint_auth_method, "client_secret_basic", "null token_endpoint_auth_method takes the default");
+	ok(!!nullDcr.json?.client_secret && !("client_name" in (nullDcr.json ?? {})), "null client_name is empty");
+	const nullPut = await req(mf, `${base}/o/register/${nullDcr.json.client_id}/`, { method: "PUT", headers: { authorization: `Bearer ${nullDcr.json.registration_access_token}`, "content-type": "application/json" }, body: JSON.stringify({ client_name: null, redirect_uris: ["https://client.example/null2"], grant_types: ["authorization_code"], token_endpoint_auth_method: null, client_uri: "https://client.example", logo_uri: "https://client.example/logo.png", path_client_id: "hijack", registration_access_token: "hijack", read_only: true, delete_application: true }) });
+	eq(nullPut.status, 200, "DCR PUT accepts null text fields and ignores our argument names");
+	eq(nullPut.json?.client_id, nullDcr.json.client_id, "DCR PUT keeps our client id");
+	ok(!!nullPut.json?.registration_access_token && nullPut.json.registration_access_token !== "hijack" && nullPut.json.registration_access_token !== nullDcr.json.registration_access_token, "DCR PUT rotates our registration token");
+	eq(nullPut.json?.delete, false, "DCR PUT ignores a client-supplied delete_application");
+	eq(JSON.stringify(nullPut.json?.redirect_uris), JSON.stringify(["https://client.example/null2"]), "DCR PUT still updates metadata beside nulls");
+	eq(nullPut.json?.token_endpoint_auth_method, "client_secret_basic", "DCR PUT null auth method takes the default");
 	const verifier = "verifier-" + "x".repeat(50);
 	const challenge = b64u(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
 	const cookie = "__Host-sessionid=sess-a";

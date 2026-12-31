@@ -194,3 +194,123 @@ test "client registration can be read and updated only with its own token" {
         assert oauth_test_ok(conf_read.clone()) && oauth_test_str(conf_read, "token_endpoint_auth_method") == "client_secret_basic"
     }
 }
+
+test "client registration reads text fields leniently from outside clients" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        let o = cf.Durable {}
+        let _ = oauth_test_setup()?
+        let now = "2026-01-01T00:00:00Z"
+        let redirect = "https://client.example/cb"
+        // Missing, null and non-text values take the default; a number is its text.
+        let null_register = dcr_register(o, json_obj([
+            ("client_name", json_null()), ("token_endpoint_auth_method", json_null()),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("client_uri", json_str("https://client.example")), ("logo_uri", json_str("https://client.example/logo.png")),
+            ("now", json_str(now)),
+        ]))?
+        assert oauth_test_ok(null_register.clone()) && oauth_test_str(null_register.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_str(null_register.clone(), "client_name") == "" && oauth_test_str(null_register.clone(), "client_secret").len() > 20
+        let null_app = oauth_app(oauth_test_str(null_register, "client_id"))?
+        assert null_app is .Some(_)
+        let .Some(null_row) = null_app else { assert false; return }
+        assert null_row.name == "" && null_row.client_type == "confidential"
+        let number_register = dcr_register(o, json_obj([
+            ("client_name", json_num(42)), ("token_endpoint_auth_method", json_str("none")),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("now", json_str(now)),
+        ]))?
+        assert oauth_test_ok(number_register.clone()) && oauth_test_str(number_register.clone(), "client_name") == "42"
+        let number_app = oauth_app(oauth_test_str(number_register, "client_id"))?
+        assert number_app is .Some(_)
+        let .Some(number_row) = number_app else { assert false; return }
+        assert number_row.name == "42" && number_row.client_type == "public"
+        let list_register = dcr_register(o, json_obj([
+            ("client_name", json_list([json_str("x")])), ("token_endpoint_auth_method", json_str("none")),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("now", json_str(now)),
+        ]))?
+        assert oauth_test_ok(list_register.clone()) && oauth_test_str(list_register.clone(), "client_name") == ""
+        let num_method = dcr_register(o, json_obj([
+            ("client_name", json_str("Number method")), ("token_endpoint_auth_method", json_num(123)),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("now", json_str(now)),
+        ]))?
+        assert !oauth_test_ok(num_method.clone()) && oauth_test_str(num_method.clone(), "error") == "invalid_client_metadata"
+        assert oauth_test_str(num_method, "error_description").contains("'123'")
+        let list_method = dcr_register(o, json_obj([
+            ("client_name", json_str("List method")), ("token_endpoint_auth_method", json_list([json_str("none")])),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("now", json_str(now)),
+        ]))?
+        assert oauth_test_ok(list_method.clone()) && oauth_test_str(list_method.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        let list_method_app = oauth_app(oauth_test_str(list_method, "client_id"))?
+        assert list_method_app is .Some(_)
+        let .Some(list_method_row) = list_method_app else { assert false; return }
+        assert list_method_row.client_type == "confidential"
+        // The same leniency on update, for client_name and token_endpoint_auth_method.
+        let created = oauth_test_register(o, "Upd".clone(), "none".clone(), now.clone())?
+        let cid = oauth_test_str(created.clone(), "client_id")
+        let reg1 = oauth_test_str(created, "registration_access_token")
+        let null_update = dcr_update(o, json_obj([
+            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg1.clone())), ("now", json_str(now)),
+            ("client_name", json_null()), ("token_endpoint_auth_method", json_null()),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("client_uri", json_str("https://client.example")), ("logo_uri", json_str("https://client.example/logo.png")),
+        ]))?
+        assert oauth_test_ok(null_update.clone()) && oauth_test_str(null_update.clone(), "client_name") == ""
+        assert oauth_test_str(null_update.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        let reg2 = oauth_test_str(null_update.clone(), "registration_access_token")
+        let null_updated = oauth_app(cid.clone())?
+        assert null_updated is .Some(_)
+        let .Some(null_updated_row) = null_updated else { assert false; return }
+        assert null_updated_row.name == "" && null_updated_row.client_type == "confidential"
+        let number_update = dcr_update(o, json_obj([
+            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg2)), ("now", json_str(now)),
+            ("client_name", json_num(42)), ("token_endpoint_auth_method", json_str("none")),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+        ]))?
+        assert oauth_test_ok(number_update.clone()) && oauth_test_str(number_update.clone(), "client_name") == "42"
+        let reg3 = oauth_test_str(number_update.clone(), "registration_access_token")
+        let number_updated = oauth_app(cid.clone())?
+        assert number_updated is .Some(_)
+        let .Some(number_updated_row) = number_updated else { assert false; return }
+        assert number_updated_row.name == "42" && number_updated_row.client_type == "public"
+        let list_update = dcr_update(o, json_obj([
+            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg3)), ("now", json_str(now)),
+            ("client_name", json_list([json_str("x")])), ("token_endpoint_auth_method", json_str("none")),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+        ]))?
+        assert oauth_test_ok(list_update.clone()) && oauth_test_str(list_update.clone(), "client_name") == ""
+        let reg4 = oauth_test_str(list_update.clone(), "registration_access_token")
+        let num_update_method = dcr_update(o, json_obj([
+            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg4.clone())), ("now", json_str(now)),
+            ("client_name", json_str("Bad")), ("token_endpoint_auth_method", json_num(123)),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+        ]))?
+        assert !oauth_test_ok(num_update_method.clone()) && oauth_test_str(num_update_method.clone(), "error") == "invalid_client_metadata"
+        assert oauth_test_str(num_update_method, "error_description").contains("'123'")
+        let list_update_method = dcr_update(o, json_obj([
+            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg4)), ("now", json_str(now)),
+            ("client_name", json_str("List method")), ("token_endpoint_auth_method", json_list([json_str("none")])),
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+        ]))?
+        assert oauth_test_ok(list_update_method.clone()) && oauth_test_str(list_update_method.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        let list_updated = oauth_app(cid)?
+        assert list_updated is .Some(_)
+        let .Some(list_updated_row) = list_updated else { assert false; return }
+        assert list_updated_row.client_type == "confidential"
+        // Metadata pairs leave out our own arguments and keep unknown client metadata.
+        let .Some(body) = parse_json(json_obj([
+            ("path_client_id", json_str("hijack")), ("registration_access_token", json_str("hijack")),
+            ("read_only", json_bool(true)), ("delete_application", json_bool(true)), ("now", json_str("1999-01-01T00:00:00Z")),
+            ("_request_id", json_str("hijack")), ("client_uri", json_str("https://client.example")),
+            ("logo_uri", json_str("https://client.example/logo.png")), ("client_name", json_null()),
+        ])) else { assert false; return }
+        let kept = parse_json(json_obj(dcr_metadata_pairs(body))) ?? std.json.Value.Null
+        assert json_find(kept.clone(), "path_client_id") is .None && json_find(kept.clone(), "registration_access_token") is .None
+        assert json_find(kept.clone(), "read_only") is .None && json_find(kept.clone(), "delete_application") is .None
+        assert json_find(kept.clone(), "now") is .None && json_find(kept.clone(), "_request_id") is .None
+        assert json_find(kept.clone(), "client_uri") is .Some(_) && json_find(kept.clone(), "logo_uri") is .Some(_)
+        assert json_find(kept, "client_name") is .Some(.Null)
+    }
+}

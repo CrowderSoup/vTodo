@@ -138,8 +138,9 @@ test "introspection and the authorized apps list show only one person's active t
         assert oauth_test_ok(mcp_ok)
         // A broken stored resource or an expired token is refused.
         let broken = issue_token_pair(app_id, uid, "tasks".clone(), "[]".clone(), "".clone(), 0, now.clone(), t0)?
+        let broken_id = oauth_test_access_id(broken.access.clone())?
         let ac = AccessTokenRow.c()
-        let _ = sql"UPDATE ${AccessTokenRow.table()} SET ${ac.resource} = ${"{}"} WHERE ${ac.id} = ${broken.access_id}".exec()?
+        let _ = sql"UPDATE ${AccessTokenRow.table()} SET ${ac.resource} = ${"{}"} WHERE ${ac.id} = ${broken_id}".exec()?
         let broken_api = api_auth(o, oauth_test_api_args(broken.access.clone(), now.clone(), "/api/v1/tasks/".clone(), "https://api.example/v1".clone(), "https://api.example/v1".clone()))?
         assert oauth_test_str(broken_api, "error") == "invalid_resource"
         let expired_pair = issue_token_pair(app_id, uid, "tasks".clone(), "[]".clone(), "".clone(), 0, now.clone(), t0 - 7200)?
@@ -195,6 +196,8 @@ test "introspection and the authorized apps list show only one person's active t
             allowed_origins: "".clone(), registration_source: "manual".clone(), cimd_expires_at: .None, client_id: "noname-client".clone(),
         })?
         let unnamed_pair = issue_token_pair(named, uid, "tasks".clone(), "[]".clone(), "".clone(), 0, now.clone(), t0)?
+        let pair_id = oauth_test_access_id(pair.access.clone())?
+        let unnamed_id = oauth_test_access_id(unnamed_pair.access.clone())?
         let listed = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("action", json_str("list"))]))?
         assert oauth_test_ok(listed.clone())
         let items = list_items(json_at(oauth_test_json(listed), "tokens"))
@@ -203,7 +206,7 @@ test "introspection and the authorized apps list show only one person's active t
         let found_unnamed = false
         for i in 0..items.len() {
             let item = items[i].clone()
-            if i64_arg(item.clone(), "id", 0) == pair.access_id {
+            if i64_arg(item.clone(), "id", 0) == pair_id {
                 found_main = true
                 assert str_arg(item.clone(), "app", "") == "Introspect" && str_arg(item, "scope", "") == "tasks"
             }
@@ -211,20 +214,20 @@ test "introspection and the authorized apps list show only one person's active t
                 found_orphan = true
                 assert str_arg(item, "app", "") == "None"
             }
-            if i64_arg(item.clone(), "id", 0) == unnamed_pair.access_id {
+            if i64_arg(item.clone(), "id", 0) == unnamed_id {
                 found_unnamed = true
                 assert str_arg(item, "app", "") == "noname-client"
             }
         }
         assert found_main && found_orphan && found_unnamed
         // Asking about and revoking someone else's token is not found; revoking one's own removes it.
-        let wrong_owner = authorized_tokens(o, json_obj([("user_id", json_num(uid + 50)), ("token_id", json_num(pair.access_id)), ("action", json_str("ask"))]))?
+        let wrong_owner = authorized_tokens(o, json_obj([("user_id", json_num(uid + 50)), ("token_id", json_num(pair_id)), ("action", json_str("ask"))]))?
         assert oauth_test_str(wrong_owner, "error") == "not_found"
-        let ask = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("token_id", json_num(pair.access_id)), ("action", json_str("ask"))]))?
-        assert oauth_test_ok(ask.clone()) && access_token_by_id(pair.access_id)? is .Some(_)
-        let revoke = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("token_id", json_num(pair.access_id)), ("action", json_str("revoke")), ("now", json_str(now))]))?
+        let ask = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("token_id", json_num(pair_id)), ("action", json_str("ask"))]))?
+        assert oauth_test_ok(ask.clone()) && access_token_by_id(pair_id)? is .Some(_)
+        let revoke = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("token_id", json_num(pair_id)), ("action", json_str("revoke")), ("now", json_str(now))]))?
         assert oauth_test_ok(revoke)
-        assert access_token_by_id(pair.access_id)? is .None
+        assert access_token_by_id(pair_id)? is .None
         let gone = api_auth(o, oauth_test_api_args(pair.access.clone(), now.clone(), "/api/v1/tasks/".clone(), "https://api.example/v1".clone(), "https://api.example/v1".clone()))?
         assert oauth_test_str(gone, "error") == "invalid_token"
         let revoke_orphan = authorized_tokens(o, json_obj([("user_id", json_num(uid)), ("token_id", json_num(orphan)), ("action", json_str("revoke")), ("now", json_str(now))]))?
