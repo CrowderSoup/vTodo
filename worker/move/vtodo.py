@@ -6,9 +6,9 @@ WORKER = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(WORKER, "../../vSuite-blood/common/backup"))
 import restore as common
 
-# Django's own tables, which exports from before D1 still have. Nothing reads them. Used sign-in links count for ten minutes.
+# Django's own tables, which exports from before D1 still have. Nothing reads them.
 GONE = {
-    "auth_signin_states", "account_emailconfirmation", "auth_group", "auth_group_permissions", "auth_permission", "django_content_type", "django_migrations",
+    "account_emailconfirmation", "auth_group", "auth_group_permissions", "auth_permission", "django_content_type", "django_migrations",
     "django_site", "oauth2_provider_idtoken", "socialaccount_socialapp", "socialaccount_socialapp_sites", "socialaccount_socialtoken",
     "users_user_groups", "users_user_user_permissions",
 }
