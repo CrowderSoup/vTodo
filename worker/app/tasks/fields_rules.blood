@@ -1,0 +1,264 @@
+/// A workspace's own fields: validation, choices, presets and their writes, shared by pages and the API.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct FieldTaskValue {
+    pub id: i64
+    pub revision: i64
+    pub field_values: str
+    pub field_reasons: str
+}
+
+/// A task whose stored field texts this change rewrites.
+pub struct FieldTaskUpdate {
+    pub id: i64
+    pub revision: i64
+    pub field_values: str
+    pub field_reasons: str
+}
+
+/// A field to add, with the choices it starts with.
+pub struct NewField {
+    pub name: str
+    pub kind: str
+    pub labels: Vec<str>
+    pub colors: Vec<str>
+    pub ask_reason: bool
+}
+
+pub fn ask_fields(ws: sql.Query) -> sql.Query {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${TaskFieldRow.cols()} FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = (${ws}) ORDER BY ${c.order}, ${c.id}"
+}
+
+/// Every task in `ws`, with what field changes decide from.
+pub fn ask_field_tasks(ws: sql.Query) -> sql.Query {
+    let c = TaskRow.c()
+    sql"SELECT ${c.id} AS id, revision AS revision, ${c.field_values} AS field_values, ${c.field_reasons} AS field_reasons FROM ${TaskRow.table()} WHERE ${c.workspace_id} = (${ws}) ORDER BY ${c.id}"
+}
+
+pub fn field_views(rows: Vec<TaskFieldRow>) -> Vec<ViewField> {
+    let out: Vec<ViewField> = []
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let opts: Vec<ViewOption> = []
+        for o in parse_options(r.options) { opts.push(ViewOption { id: o.id.clone(), label: o.label.clone(), color: o.color.clone() }) }
+        out.push(ViewField { id: r.id, name: r.name, kind: r.kind, options: opts, ask_reason: r.ask_reason, order: r.order })
+    }
+    out
+}
+
+pub fn options_text(options: Vec<FieldOption>) -> str {
+    let parts: Vec<str> = []
+    for o in options {
+        parts.push(json_obj([("id", json_str(o.id)), ("label", json_str(o.label)), ("color", json_str(o.color))]))
+    }
+    json_list(parts)
+}
+
+/// The option labels a posted string or list names, cleaned the way the field form does.
+pub fn labels_from(raw: std.json.Value) -> Vec<str> {
+    let raw_parts: Vec<str> = []
+    match raw {
+        .Str { value } => {
+            let one = value.replace("\n", ",").replace("\r", ",")
+            for p in one.split(",") { raw_parts.push(p.trim()) }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                match value_str(items[i].clone()) { .Some(s) => raw_parts.push(s), .None => {} }
+            }
+        },
+        _ => {},
+    }
+    let out: Vec<str> = []
+    for part in raw_parts {
+        let cut = head_chars(part.trim(), 60)
+        if cut.len() == 0 { continue }
+        let dup = false
+        for j in 0..out.len() { if fold_case(out[j]) == fold_case(cut) { dup = true } }
+        if !dup { out.push(cut) }
+    }
+    out
+}
+
+pub fn field_kind_known(kind: str) -> bool {
+    kind == "select" || kind == "person" || kind == "number" || kind == "text" || kind == "date" || kind == "checkbox"
+}
+
+/// "" when the name is fine, otherwise what to show.
+pub fn field_name_problem(raw_name: str) -> str {
+    let name = raw_name.trim()
+    if name.len() == 0 { return "Give the field a name." }
+    if std.text.char_count(name) > 60 { return "Keep the name under 60 characters." }
+    ""
+}
+
+pub fn field_name_taken(fields: Vec<TaskFieldRow>, raw_name: str, except_id: i64) -> bool {
+    let want = fold_case(raw_name.trim())
+    for f in fields {
+        if f.id != except_id && fold_case(f.name) == want { return true }
+    }
+    false
+}
+
+pub fn duplicate_name_message(raw_name: str) -> str {
+    "There's already a field called ${raw_name.trim()}."
+}
+
+fn option_id(mut trip: cf.Trip) -> str {
+    let hex = std.enc.hex_str(trip.random())
+    hex[0..8].clone()
+}
+
+/// Choices for a new field; `colors` names each one, or the palette starts over.
+pub fn make_options(labels: Vec<str>, colors: Vec<str>, mut trip: cf.Trip) -> Vec<FieldOption> {
+    let palette = color_names()
+    let out: Vec<FieldOption> = []
+    for i in 0..labels.len() {
+        let color = if i < colors.len() { colors[i].clone() } else { palette[i % palette.len()].clone() }
+        out.push(FieldOption { id: option_id(mut trip), label: labels[i].clone(), color: color })
+    }
+    out
+}
+
+/// Keeps old options by label and by place, the way an edited choice field does.
+pub fn merged_options(current: Vec<FieldOption>, labels: Vec<str>, mut trip: cf.Trip) -> Vec<FieldOption> {
+    let colors = color_names()
+    let used: Vec<str> = []
+    let out: Vec<FieldOption> = []
+    for index in 0..labels.len() {
+        let label = labels[index].clone()
+        let found: Option<FieldOption> = .None
+        for j in 0..current.len() {
+            if fold_case(current[j].label) == fold_case(label) { found = .Some(current[j].clone()) }
+        }
+        if found is .None && index < current.len() {
+            let cand = current[index].clone()
+            if !used.contains(cand.id) { found = .Some(cand) }
+        }
+        match found {
+            .Some(opt) => {
+                used.push(opt.id.clone())
+                out.push(FieldOption { id: opt.id, label: label, color: if opt.color.len() > 0 { opt.color } else { colors[0].clone() } })
+            },
+            .None => {
+                let id = option_id(mut trip)
+                let color = colors[out.len() % colors.len()].clone()
+                used.push(id.clone())
+                out.push(FieldOption { id: id, label: label, color: color })
+            },
+        }
+    }
+    out
+}
+
+pub fn removed_option_ids(old: Vec<FieldOption>, merged: Vec<FieldOption>) -> Vec<str> {
+    let merged_ids = [o.id.clone() for o in merged]
+    [o.id.clone() for o in old if !merged_ids.contains(o.id)]
+}
+
+/// Tasks whose value for the field is one of `removed`, with their new texts.
+pub fn clear_removed(tasks: Vec<FieldTaskValue>, field_id: i64, removed: Vec<str>) -> Vec<FieldTaskUpdate> {
+    let out: Vec<FieldTaskUpdate> = []
+    let key = "f${field_id}"
+    for row in tasks {
+        let .Some(value) = json_obj_get(row.field_values, key) else { continue }
+        let .Some(chosen) = value_str(value) else { continue }
+        if !removed.contains(chosen) { continue }
+        let (nfv, _) = json_obj_remove(row.field_values, key)
+        let (nfr, _) = json_obj_remove(row.field_reasons, key)
+        out.push(FieldTaskUpdate { id: row.id, revision: row.revision, field_values: nfv, field_reasons: nfr })
+    }
+    out
+}
+
+/// Tasks that have any value for the field, with it taken off.
+pub fn clear_all(tasks: Vec<FieldTaskValue>, field_id: i64) -> Vec<FieldTaskUpdate> {
+    let out: Vec<FieldTaskUpdate> = []
+    let key = "f${field_id}"
+    for row in tasks {
+        let (nfv, hit) = json_obj_remove(row.field_values, key)
+        if !hit { continue }
+        let (nfr, _) = json_obj_remove(row.field_reasons, key)
+        out.push(FieldTaskUpdate { id: row.id, revision: row.revision, field_values: nfv, field_reasons: nfr })
+    }
+    out
+}
+
+/// The fields each preset adds.
+pub fn preset_fields(key: str) -> Option<Vec<NewField>> {
+    match key {
+        "planning" => .Some([
+            NewField { name: "Priority", kind: "select", labels: ["Critical", "Normal", "Low"].to_vec(), colors: ["rose", "sky", "slate"].to_vec(), ask_reason: false },
+            NewField { name: "Size", kind: "select", labels: ["S", "M", "L"].to_vec(), colors: ["sage", "teal", "plum"].to_vec(), ask_reason: false },
+            NewField { name: "Waiting on", kind: "person", labels: [], colors: [], ask_reason: true },
+            NewField { name: "Type", kind: "select", labels: ["Feature", "Bug", "Chore", "Decision", "Plan", "Research"].to_vec(), colors: ["teal", "rose", "slate", "marigold", "sky", "plum"].to_vec(), ask_reason: false },
+            NewField { name: "Firm deadline", kind: "checkbox", labels: [], colors: [], ask_reason: false },
+        ]),
+        "household" => .Some([
+            NewField { name: "Where", kind: "select", labels: ["Home", "Errand", "Online", "Phone"].to_vec(), colors: ["sage", "marigold", "sky", "plum"].to_vec(), ask_reason: false },
+            NewField { name: "Waiting on", kind: "person", labels: [], colors: [], ask_reason: true },
+        ]),
+        "reading" => .Some([
+            NewField { name: "Author", kind: "text", labels: [], colors: [], ask_reason: false },
+            NewField { name: "Format", kind: "select", labels: ["Print", "Ebook", "Audiobook"].to_vec(), colors: ["copper", "sky", "plum"].to_vec(), ask_reason: false },
+            NewField { name: "Rating", kind: "number", labels: [], colors: [], ask_reason: false },
+        ]),
+        _ => .None,
+    }
+}
+
+/// What a preset would add to a workspace that already has `existing`.
+pub fn preset_additions(existing: Vec<TaskFieldRow>, key: str) -> Option<Vec<NewField>> {
+    let .Some(fields) = preset_fields(key) else { return .None }
+    let names = [fold_case(e.name) for e in existing]
+    let out: Vec<NewField> = []
+    for f in fields { if !names.contains(fold_case(f.name)) { out.push(f.clone()) } }
+    .Some(out)
+}
+
+/// Adds fields, each with its choices and order, in one statement.
+pub fn insert_fields_query(ws: sql.Query, first_order: i64, now: str, fields: Vec<NewField>, mut trip: cf.Trip) -> sql.Query {
+    let c = TaskFieldRow.c()
+    let rows: Vec<str> = []
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let options = if f.kind == "select" { options_text(make_options(f.labels, f.colors, mut trip)) } else { "[]" }
+        rows.push(json_obj([
+            ("name", json_str(f.name)), ("kind", json_str(f.kind)), ("options", json_str(options)),
+            ("ask", json_bool(f.ask_reason)), ("order", json_num(first_order + i.to_i64())),
+        ]))
+    }
+    let doc = json_list(rows)
+    sql"INSERT INTO ${TaskFieldRow.table()} (${c.workspace_id}, ${c.name}, ${c.kind}, ${c.options}, ${c.ask_reason}, ${c.order}, ${c.created_at}) SELECT (${ws}), json_extract(value, '$.name'), json_extract(value, '$.kind'), json_extract(value, '$.options'), json_extract(value, '$.ask'), json_extract(value, '$.order'), $now FROM json_each($doc) ORDER BY CAST(key AS INTEGER)"
+}
+
+pub fn update_field_query(field_id: i64, name: str, options_json: str, ask_reason: bool) -> sql.Query {
+    let c = TaskFieldRow.c()
+    sql"UPDATE ${TaskFieldRow.table()} SET ${c.name} = $name, ${c.options} = $options_json, ${c.ask_reason} = $ask_reason WHERE ${c.id} = $field_id"
+}
+
+pub fn delete_field_query(field_id: i64) -> sql.Query {
+    let c = TaskFieldRow.c()
+    sql"DELETE FROM ${TaskFieldRow.table()} WHERE ${c.id} = $field_id"
+}
+
+/// Sets a new order on each field, as [id, order] pairs in one statement.
+pub fn order_fields_query(pairs: Vec<(i64, i64)>) -> sql.Query {
+    let c = TaskFieldRow.c()
+    let rows = ["[${json_num(id)},${json_num(order)}]" for (id, order) in pairs]
+    let doc = json_list(rows)
+    sql"UPDATE ${TaskFieldRow.table()} AS target SET ${c.order} = CAST(json_extract(j.value, '$[1]') AS INTEGER) FROM json_each($doc) j WHERE ${c.id.of("target")} = CAST(json_extract(j.value, '$[0]') AS INTEGER)"
+}
+
+/// Rewrites the field texts of every task in `updates` in one statement.
+pub fn update_task_fields_query(updates: Vec<FieldTaskUpdate>) -> sql.Query {
+    let t = TaskRow.c()
+    let rows: Vec<str> = []
+    for u in updates {
+        rows.push(json_obj([("id", json_num(u.id)), ("fv", json_str(u.field_values)), ("fr", json_str(u.field_reasons))]))
+    }
+    let doc = json_list(rows)
+    sql"UPDATE ${TaskRow.table()} AS target SET ${t.field_values} = json_extract(j.value, '$.fv'), ${t.field_reasons} = json_extract(j.value, '$.fr') FROM json_each($doc) j WHERE ${t.id.of("target")} = CAST(json_extract(j.value, '$.id') AS INTEGER)"
+}

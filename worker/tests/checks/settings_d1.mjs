@@ -12,6 +12,12 @@ const post = (path, body = {}, who = "owner", headers = {}) => mf.dispatchFetch(
 	method: "POST", body: new URLSearchParams(body).toString(), redirect: "manual",
 	headers: { cookie: `__Host-sessionid=browser-${who}`, origin: ORIGIN, "x-vtodo-now": String(NOW), "content-type": "application/x-www-form-urlencoded", ...headers },
 });
+// A change to a workspace's members, projects or fields bumps its revision, as change_spaces does in the app.
+for (const [table, event, col] of [
+	["workspaces_membership", "INSERT", "NEW"], ["workspaces_membership", "UPDATE", "NEW"], ["workspaces_membership", "DELETE", "OLD"],
+	["tasks_project", "INSERT", "NEW"], ["tasks_project", "UPDATE", "NEW"], ["tasks_project", "DELETE", "OLD"],
+	["tasks_taskfield", "INSERT", "NEW"], ["tasks_taskfield", "UPDATE", "NEW"], ["tasks_taskfield", "DELETE", "OLD"],
+]) await db.prepare(`CREATE TRIGGER bump_${table}_${event.toLowerCase()} AFTER ${event} ON ${table} BEGIN UPDATE workspaces_workspace SET revision = revision + 1 WHERE id = ${col}.workspace_id; END`).run();
 try {
 	// Two owners: one demotes the other while the other is demoted. The workspace keeps one owner.
 	let promoted = await post("/workspaces/members/9/role/", { role: "owner" }, "member", { "x-workspace-id": "15" });
@@ -94,4 +100,17 @@ try {
 	assert.equal(fieldAfter.name, "Renamed Size");
 	assert.deepEqual(JSON.parse(fieldAfter.options).map((o) => o.label), ["S", "M"]);
 	console.log("PASS a field edited while another person renames it keeps the new name");
+
+	// A task added while a workspace is folding keeps the workspace and the task.
+	await db.prepare("INSERT INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (910,'Fold Race','shared','2026-01-01T00:00:00Z',NULL)").run();
+	await db.prepare("INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (910,'owner','2026-01-01T00:00:00Z',1,910)").run();
+	const folded = await post("/workspaces/fold/", { target: "10" }, "owner", {
+		"x-workspace-id": "910",
+		"x-meanwhile": "INSERT INTO tasks_task (id,title,notes,status,\"order\",due_date,tags,created_at,updated_at,completed_at,user_id,is_archived,recurrence_days,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,assignee_id,claim_expires_at,claimed_by_id,ical_uid,project_id,field_reasons,field_values) VALUES (9500,'Added meanwhile','','todo',0,NULL,'[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,1,0,NULL,'completion','',NULL,NULL,910,NULL,NULL,NULL,'fold-race-9500',NULL,'{}','{}')",
+	});
+	assert.equal(folded.status, 302);
+	assert.ok(folded.headers.get("location").startsWith("/projects/"));
+	assert.equal((await one("SELECT COUNT(*) AS n FROM workspaces_workspace WHERE id = 910")).n, 1);
+	assert.deepEqual(await one("SELECT workspace_id FROM tasks_task WHERE id = 9500"), { workspace_id: 910 });
+	console.log("PASS a task added while folding keeps its workspace and the task");
 } finally { await mf.dispose(); }

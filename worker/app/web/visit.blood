@@ -44,6 +44,8 @@ pub struct Visit {
     pub shows_messages: bool = false
     /// The session as it is after this, but for its messages.
     priv session: str
+    /// The request made a workspace, and the next page should be in it.
+    priv opened_workspace: bool = false
     priv projects: Vec<SidebarProjectRow>
     priv counts: Vec<SidebarCountRow>
 }
@@ -61,7 +63,7 @@ pub fn visit_enter(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> Ent
     let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
     let spaces = workspaces_of_account(sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()} WHERE id = ${me.clone()} AND is_active = 1)")
     let mine = sql"SELECT id FROM (${spaces.clone()})"
-    let questions: Vec<sql.Query> = [ask_visitor(ctx, me), sql"${spaces} ORDER BY id", ask_sidebar_projects(mine.clone()), ask_sidebar_counts(mine)]
+    let questions: Vec<sql.Query> = [ask_visitor(ctx, me), sql"${spaces} ORDER BY id", ask_sidebar_projects(mine), ask_sidebar_counts(mine)]
     for q in more { questions.push(q.clone()) }
     let answers = trip.ask(questions)?
     let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
@@ -86,6 +88,9 @@ pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, c
         .NoWorkspace => fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) },
     }
 }
+
+/// The id of the person of this request's session, as a query.
+pub fn session_person(ctx: PageCtx) -> sql.Query { person_of_session(session_key_of(ctx), ctx.now_ms / 1000) }
 
 /// The id of who is signed in, for pages that need no more. Without anybody there is no row.
 pub fn ask_signed_in(ctx: PageCtx) -> sql.Query {
@@ -170,6 +175,9 @@ pub fn Visit.switch_to(mut v: Visit, id: i64) { v.put_session("active_workspace_
 
 pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) { v.session = json_put(v.session, key, value_json) }
 
+/// Makes the workspace that this request is making the active one, for the next page.
+pub fn Visit.switch_to_new_workspace(mut v: Visit) { v.opened_workspace = true }
+
 /// Takes a value out of the session.
 pub fn Visit.take_session(mut v: Visit, key: str) -> Option<std.json.Value> {
     let found = json_find(parse_json(v.session) ?? std.json.Value.Null, key)
@@ -183,18 +191,56 @@ priv fn Visit.session_after(v: Visit) -> str {
     if v.shows_messages && has_messages { json_without(v.session, "_messages") } else { v.session.clone() }
 }
 
-pub fn Visit.session_changed(v: Visit) -> bool { v.session_after() != v.visitor.session_data }
+pub fn Visit.session_changed(v: Visit) -> bool { v.opened_workspace || v.session_after() != v.visitor.session_data }
 
 /// What to write of the session. One that changed is good for another year, like a new one, here and in the browser (`renew_cookie`).
 pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
     if !v.session_changed() { return [] }
     let s = SessionRow.c()
+    let w = WorkspaceRow.c()
     let until = time_text(v.ctx.now_ms / 1000 + vsuite.SESSION_SECONDS)
-    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = ${v.session_after()}, ${s.expire_date} = $until WHERE ${s.session_key} = ${session_key_of(v.ctx)}"]
+    let key = session_key_of(v.ctx)
+    if v.opened_workspace {
+        let base = v.session_after()
+        return [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = json_set($base, '$.active_workspace_id', (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()})), ${s.expire_date} = $until WHERE ${s.session_key} = $key"]
+    }
+    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = ${v.session_after()}, ${s.expire_date} = $until WHERE ${s.session_key} = $key"]
 }
 
 pub fn Visit.renew_cookie(v: Visit, mut res: cf.Response) {
     if v.session_changed() { res.headers.add("set-cookie", vsuite.session_cookie(v.ctx.origin, v.ctx.session_token)) }
+}
+
+/// Goes to `to` after a change, with the changed session and its renewed cookie.
+pub fn Visit.go(mut v: Visit, mut trip: cf.Trip, to: str, spaces: Vec<Space>, tasks: Vec<TaskAt>, writes: Vec<sql.Query>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let all = writes.clone()
+    all.append_move(v.keep_session())
+    if all.len() > 0 || spaces.len() > 0 || tasks.len() > 0 {
+        let _ = change_spaces(spaces, tasks, mut trip, all, [])?
+    }
+    v.redirect(to)
+}
+
+/// Saves a changed session and renews its cookie on `res`.
+pub fn Visit.finish(v: Visit, mut trip: cf.Trip, move res: cf.Response) -> cf.Response fails { cf.Stop } {
+    let writes = v.keep_session()
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    v.renew_cookie(mut res)
+    res
+}
+
+/// Goes to `to`, with the session's cookie renewed if it changed.
+pub fn Visit.redirect(v: Visit, to: str) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect(iri_to_uri(to), v.ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// Stops the request with `message` shown on the next page, at `to`.
+pub fn Visit.problem(mut v: Visit, mut trip: cf.Trip, to: str, message: str) -> cf.Stop needs { cf.Vars } fails { cf.Stop } {
+    v.say_error(message)
+    let res = v.go(mut trip, to, [], [], [])?
+    .Answer { response: res }
 }
 
 pub fn Visit.person(v: Visit) -> Person {

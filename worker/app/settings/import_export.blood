@@ -14,26 +14,26 @@ struct ImportFile {
 /// First the file comes from its input, and is only previewed. The preview's form sends it again with `confirm`.
 fn import_tasks(ctx: PageCtx) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
     // A viewer is refused before the file is read.
-    let person = settings_call(ctx, "settings_session_check", [])?
+    let person = object_call(ctx, "settings_session_check", [])?
     let form = form_text(ctx.req)
     let confirmed = (cf.form_param(form, "confirm") ?? "") == "1"
     let file = if confirmed {
         ImportFile { name: cf.form_param(form, "filename") ?? "", text: cf.form_param(form, "ics") ?? "" }
     } else { chosen_file(ctx.req) }
-    if file.problem.len() > 0 { return settings_problem(ctx, "/settings/board/", file.problem)? }
+    if file.problem.len() > 0 { return import_problem(ctx, "/settings/board/", file.problem)? }
     let read = ical_parse(file.text, str_arg(person, "tz", "UTC"))
     let parsed = parse_json(read) ?? std.json.Value.Null
-    if !says(parsed, "ok") { return settings_problem(ctx, "/settings/board/", NOT_ICAL)? }
+    if !object_says(parsed, "ok") { return import_problem(ctx, "/settings/board/", NOT_ICAL)? }
 
-    let done = settings_call(ctx, "web_import", [
+    let done = object_call(ctx, "web_import", [
         ("dry_run", json_bool(!confirmed)), ("filename", json_str(file.name)),
         ("items_json", json_str(json_encode_value(json_at(parsed, "items"), false))),
         ("warnings_json", json_str(json_encode_value(json_at(parsed, "warnings"), false))),
     ])?
-    if !says(done, "ok") { return settings_problem(ctx, "/settings/board/", NOT_ICAL)? }
-    if confirmed { return settings_go(ctx, "/settings/board/") }
+    if !object_says(done, "ok") { return import_problem(ctx, "/settings/board/", NOT_ICAL)? }
+    if confirmed { return import_go(ctx, "/settings/board/") }
     let preview: ImportPreview = read_as(parse_json(str_arg(done, "result", "{}")) ?? std.json.Value.Null)?
-    settings_page_of(ctx, "settings_import", "board", "Import preview") { of, _, v => import_view(preview, file.name, file.text, of, mut v) }?
+    import_page(ctx, "settings_import", "board", "Import preview") { of, _, v => import_view(preview, file.name, file.text, of, mut v) }?
 }
 
 fn chosen_file(req: cf.Request) -> ImportFile {
@@ -45,10 +45,10 @@ fn chosen_file(req: cf.Request) -> ImportFile {
 }
 
 fn export_tasks(ctx: PageCtx) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
-    let v = settings_call(ctx, "web_export", [])?
-    if !says(v, "ok") { return html_page(404, not_found_page(), ctx.origin, true) }
+    let v = object_call(ctx, "web_export", [])?
+    if !object_says(v, "ok") { return html_page(404, not_found_page(), ctx.origin, true) }
     let zone = or_else(str_arg(v, "timezone", ""), "UTC")
-    let today = today_from_ms(zone, ctx.now_ms)
+    let today = day_of(zone, ctx.now_ms)
     let of = json_at(v, "result")
     let name = or_else(slugify(str_of(of, "workspace_name")), "tasks")
     let res = text_page(200, ical_render(list_items(json_at(of, "tasks")), zone, today), "text/calendar; charset=utf-8", ctx.origin, true, true, "")
@@ -61,25 +61,25 @@ fn export_tasks(ctx: PageCtx) -> cf.Response needs { Data, cf.Vars } fails { Ans
 /// The request already has its answer: a refusal, a redirect or an error page.
 struct Answered { pub answer: cf.Response }
 
-pub fn settings_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars } fails { cf.BindingError } {
+pub fn import_export_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars } fails { cf.BindingError } {
     let ctx = page_ctx(req, origin, path, std.text.ascii_upper_str(method))
-    try { settings_answer(ctx)? } catch { Answered { answer } => .Some(answer), _ => ? }
+    try { import_answer(ctx)? } catch { Answered { answer } => .Some(answer), _ => ? }
 }
 
-fn settings_answer(ctx: PageCtx) -> Option<cf.Response> needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
+fn import_answer(ctx: PageCtx) -> Option<cf.Response> needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
     let answer = match ctx.path {
         "/settings/import/" => {
-            settings_guard(ctx, ["GET", "POST"])?
+            import_guard(ctx, ["GET", "POST"])?
             if ctx.method == "POST" { import_tasks(ctx)? } else { page_redirect("/settings/board/", ctx.origin) }
         },
-        "/settings/export.ics" => { settings_guard(ctx, ["GET"])?; export_tasks(ctx)? },
+        "/settings/export.ics" => { import_guard(ctx, ["GET"])?; export_tasks(ctx)? },
         _ => return .None,
     }
     .Some(answer)
 }
 
 /// Lets a request through that is sent from this site, signed in and one of `methods`.
-fn settings_guard(ctx: PageCtx, methods: Vec<str>) needs { cf.Vars } fails { Answered } {
+fn import_guard(ctx: PageCtx, methods: Vec<str>) needs { cf.Vars } fails { Answered } {
     let method = ctx.method
     let safe = method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
     if !safe && !from_this_site(ctx.req, ctx.origin) { fail Answered { answer: refused_page(ctx.origin) } }
@@ -91,47 +91,47 @@ fn settings_guard(ctx: PageCtx, methods: Vec<str>) needs { cf.Vars } fails { Ans
 }
 
 /// What the object answered, for a person who is signed in and may do this.
-fn settings_call(ctx: PageCtx, operation: str, args: Vec<(str, str)>) -> std.json.Value needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
+fn object_call(ctx: PageCtx, operation: str, args: Vec<(str, str)>) -> std.json.Value needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
     let all = args.clone()
     all.push(("token", json_str(ctx.session_token)))
     all.push(("now_iso", json_str(request_time(ctx.req))))
     let .Some(v) = parse_json(Data.call(operation, json_obj(all))?) else {
         fail Answered { answer: html_page(500, error_page(), ctx.origin, false) }
     }
-    if !says(v, "auth") { fail Answered { answer: page_login_redirect(ctx) } }
-    if says(v, "forbidden") { fail Answered { answer: html_page(403, forbidden_page(), ctx.origin, true) } }
+    if !object_says(v, "auth") { fail Answered { answer: page_login_redirect(ctx) } }
+    if object_says(v, "forbidden") { fail Answered { answer: html_page(403, forbidden_page(), ctx.origin, true) } }
     v
 }
 
-fn says(v: std.json.Value, key: str) -> bool { value_bool(json_at(v, key)) ?? false }
+fn object_says(v: std.json.Value, key: str) -> bool { value_bool(json_at(v, key)) ?? false }
 
 /// Goes on to `address`, with the session's cookie renewed.
-fn settings_go(ctx: PageCtx, address: str) -> cf.Response needs { cf.Vars } {
+fn import_go(ctx: PageCtx, address: str) -> cf.Response needs { cf.Vars } {
     let res = page_redirect(address, ctx.origin)
     res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
     res
 }
 
 /// Goes to `address`, which shows `problem` once.
-fn settings_problem(ctx: PageCtx, address: str, problem: str) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
+fn import_problem(ctx: PageCtx, address: str, problem: str) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
     let message = json_obj([("message", json_str(problem)), ("level", json_num(40)), ("tags", json_str("error"))])
-    settings_call(ctx, "flash_message", [("messages_json", json_str(json_list([message])))])?
-    settings_go(ctx, address)
+    object_call(ctx, "flash_message", [("messages_json", json_str(json_list([message])))])?
+    import_go(ctx, address)
 }
 
 /// A page of Settings inside the frame. `body` draws what the operation `settings_page` answered for `page`.
-fn settings_page_of(ctx: PageCtx, page: str, tab: str, title: str, body: (Settings, Person, mut web.View<()>) -> ()) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
-    let v = settings_call(ctx, "settings_page", [
+fn import_page(ctx: PageCtx, page: str, tab: str, title: str, body: (Settings, Person, mut web.View<()>) -> ()) -> cf.Response needs { Data, cf.Vars } fails { Answered, cf.BindingError } {
+    let v = object_call(ctx, "settings_page", [
         ("page", json_str(page)), ("workspace_header", json_str(ctx.workspace_header)),
         ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")), ("query", json_str("")),
     ])?
-    if !says(v, "ok") {
+    if !object_says(v, "ok") {
         if i64_arg(v, "status", 500) == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
         return html_page(500, error_page(), ctx.origin, false)
     }
     let shell: Shell = read_as(json_at(v, "shell"))?
     let person: Person = read_as(json_at(v, "user"))?
-    let of = settings_of(json_at(v, "settings"), person.timezone, request_time(ctx.req), ctx.now_ms)?
+    let of = answer_settings(json_at(v, "settings"), person.timezone, request_time(ctx.req), ctx.now_ms)?
     let html = app_page(ctx, "$title — vTodo", shell, person, "page-settings") { v =>
         settings_view(tab, shell.is_site_admin, mut v) { v => body(of, person, mut v) }
     }
@@ -141,22 +141,22 @@ fn settings_page_of(ctx: PageCtx, page: str, tab: str, title: str, body: (Settin
 }
 
 /// The day that it is for a person in `tz`.
-pub fn today_from_ms(tz: str, now_ms: i64) -> str {
+pub fn day_of(tz: str, now_ms: i64) -> str {
     today_in(or_else(tz, "UTC"), now_ms)
 }
 
 /// What the object answered with, and its moments in words. `tz` is the person's time zone.
-fn settings_of(answer: std.json.Value, tz: str, now_iso: str, now_ms: i64) -> Settings fails { cf.BindingError } {
+fn answer_settings(answer: std.json.Value, tz: str, now_iso: str, now_ms: i64) -> Settings fails { cf.BindingError } {
     let of: Settings = read_as(answer)?
-    let today = today_from_ms(tz, now_ms)
-    of.devices = connected_in_words(of.devices, tz, today, now_iso)
-    of.oauth_apps = connected_in_words(of.oauth_apps, tz, today, now_iso)
-    of.agents = connected_in_words(of.agents, tz, today, now_iso)
+    let today = day_of(tz, now_ms)
+    of.devices = connected_words(of.devices, tz, today, now_iso)
+    of.oauth_apps = connected_words(of.oauth_apps, tz, today, now_iso)
+    of.agents = connected_words(of.agents, tz, today, now_iso)
     if of.connection is .Some(google) && google.last_synced_at.len() > 0 { of.last_synced = ago_text(google.last_synced_at, now_iso) }
     of
 }
 
-fn connected_in_words(rows: Vec<Connected>, tz: str, today: str, now: str) -> Vec<Connected> {
+fn connected_words(rows: Vec<Connected>, tz: str, today: str, now: str) -> Vec<Connected> {
     let out: Vec<Connected> = []
     for row in rows {
         let last_used = if row.last_used_at.len() > 0 { ago_text(row.last_used_at, now) } else { "" }
@@ -186,7 +186,7 @@ struct WebExportIn {
 /// The operation `web_import`.
 pub fn web_import(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let args = args_as<WebImportIn>(args_json)?
-    let w = settings_session(o, args.token, args.now_iso)?
+    let w = import_session(o, args.token, args.now_iso)?
     if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     if !w.can_write { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
     let dry_run = args.dry_run ?? true
@@ -224,7 +224,7 @@ pub fn web_import(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
 /// The operation `web_export`.
 pub fn web_export(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let args = args_as<WebExportIn>(args_json)?
-    let w = settings_session(o, args.token, args.now_iso)?
+    let w = import_session(o, args.token, args.now_iso)?
     if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     let eargs = json_obj([("viewer_id", json_num(w.uid)), ("workspace_id", json_num(w.ws))])
     let out = export_calendar_data(o, eargs)?
@@ -232,6 +232,6 @@ pub fn web_export(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails {
         let err = str_arg(parse_json(out) ?? std.json.Value.Null, "error", "export_failed")
         return json_obj([("ok", "false"), ("auth", "true"), ("domain_error", json_str(err))])
     }
-    let timezone = user_tz(o, w.uid)?
+    let timezone = person_timezone(o, w.uid)?
     json_obj([("ok", "true"), ("auth", "true"), ("result", out), ("timezone", json_str(timezone))])
 }

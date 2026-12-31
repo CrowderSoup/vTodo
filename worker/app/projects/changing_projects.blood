@@ -1,0 +1,128 @@
+/// Projects: their names, colors, duplicates and writes, shared by pages and the API.
+namespace vtodo
+
+/// Collapses ASCII whitespace the way the original project name cleaner did.
+pub fn clean_name(raw: str) -> str {
+    let out: str = ""
+    let gap: bool = false
+    for c in raw.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if out.len() > 0 { gap = true }
+        } else {
+            if gap { out.push(" "); gap = false }
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+pub fn color_known(color: str) -> bool {
+    for c in color_names() { if c == color { return true } }
+    false
+}
+
+/// The active project with a color fewest other active projects use, first in the palette on a tie.
+pub fn next_color(projects: Vec<ProjectRow>) -> str {
+    let palette = color_names()
+    let best = palette[0].clone()
+    let best_count: i64 = 999999
+    for color in palette {
+        let count: i64 = 0
+        for i in 0..projects.len() {
+            if !projects[i].is_archived && projects[i].color == color { count += 1 }
+        }
+        if count < best_count {
+            best_count = count
+            best = color.clone()
+        }
+    }
+    best
+}
+
+pub fn name_duplicate(projects: Vec<ProjectRow>, name: str, exclude_id: i64) -> bool {
+    let want = fold_case(name)
+    for p in projects {
+        if !p.is_archived && p.id != exclude_id && fold_case(p.name) == want { return true }
+    }
+    false
+}
+
+pub fn color_message() -> str {
+    "Pick one of: ${std.text.join(color_names(), ", ")}."
+}
+
+pub fn duplicate_message(name: str, restore: bool) -> str {
+    if restore { "There's already a project called ${name}. Rename one first." }
+    else { "There's already a project called ${name}." }
+}
+
+/// The name a folded workspace gets in the target workspace.
+pub fn free_name(source_name: str, projects: Vec<ProjectRow>) -> str {
+    let taken: Vec<str> = []
+    for p in projects.clone() { if !p.is_archived { taken.push(fold_case(p.name)) } }
+    let project_name = source_name.clone()
+    if taken.contains(fold_case(project_name)) {
+        let suffix: i64 = 2
+        while suffix < 10000 {
+            let cand = "${source_name} ${suffix}"
+            if !taken.contains(fold_case(cand)) { project_name = cand; break }
+            suffix += 1
+        }
+    }
+    head_chars(project_name, 100)
+}
+
+pub fn ask_project(project_id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${p.id} = $project_id"
+}
+
+/// The active projects of `ws`, by id.
+pub fn ask_projects(ws: sql.Query) -> sql.Query {
+    let p = ProjectRow.c()
+    let no = false
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${p.workspace_id} = (${ws}) AND ${p.is_archived} = $no ORDER BY ${p.id}"
+}
+
+/// The active projects of the workspace that project `project_id` is in.
+pub fn ask_projects_of(project_id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    let no = false
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (SELECT ${p.workspace_id} FROM ${ProjectRow.table()} WHERE ${p.id} = $project_id) AND ${p.is_archived.of("p")} = $no ORDER BY ${p.id.of("p")}"
+}
+
+/// The revisions of the tasks in a project, so deleting it checks them.
+pub fn project_task_revisions(project_id: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision AS revision FROM ${TaskRow.table()} WHERE ${t.project_id} = $project_id ORDER BY ${t.id}"
+}
+
+pub fn insert_project_query(ws: i64, name: str, color: str, created_by: i64, now: str) -> sql.Query {
+    let p = ProjectRow.c()
+    let archived = false
+    sql"INSERT INTO ${ProjectRow.table()} (${p.name}, ${p.color}, ${p.is_archived}, ${p.created_at}, ${p.created_by_id}, ${p.workspace_id}) VALUES ($name, $color, $archived, $now, $created_by, $ws)"
+}
+
+/// The project that was just inserted in a batch.
+pub fn last_project_query() -> sql.Query {
+    sql"SELECT COALESCE(MAX(id), 0) AS id FROM ${ProjectRow.table()}"
+}
+
+pub fn update_project_query(project_id: i64, name: str, color: str, archived: bool) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"UPDATE ${ProjectRow.table()} SET ${p.name} = $name, ${p.color} = $color, ${p.is_archived} = $archived WHERE ${p.id} = $project_id"
+}
+
+pub fn unassign_tasks_query(project_id: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let none: Option<i64> = .None
+    sql"UPDATE ${TaskRow.table()} SET ${t.project_id} = $none WHERE ${t.project_id} = $project_id"
+}
+
+pub fn delete_project_query(project_id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"DELETE FROM ${ProjectRow.table()} WHERE ${p.id} = $project_id"
+}
+
+@derive(sql.Row)
+pub struct LastIdRow { pub id: i64 }

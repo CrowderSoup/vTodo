@@ -1,0 +1,48 @@
+/// Import and export through the old object, on vTodo's own tables.
+namespace vtodo
+
+const IMPORT_TEST_NOW: str = "2026-02-01T00:00:00Z"
+
+fn import_value(out: str) -> std.json.Value { parse_json(out) ?? std.json.Value.Null }
+fn import_ok(out: str) -> bool { value_bool(json_at(import_value(out), "ok")) ?? false }
+
+fn import_key(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+fn import_login(uid: i64, token: str, active_ws: i64) needs { sql.Db } fails { sql.Error } {
+    let session = if active_ws > 0 {
+        json_obj([("user_id", json_num(uid)), ("active_workspace_id", json_num(active_ws))])
+    } else {
+        json_obj([("user_id", json_num(uid))])
+    }
+    let _ = SessionRow.insert(SessionRow { session_key: import_key(token), session_data: session, expire_date: "2030-01-01T00:00:00Z" })?
+}
+
+test "import and export go through the session's workspace" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        workspaces_test_tables()?
+        let personal = workspaces_test_add_human(1, "ada", "Ada")?
+        import_login(1, "tok-ada-io", 0)?
+        let exported = web_export(cf.Durable {}, json_obj([("token", json_str("tok-ada-io")), ("now_iso", json_str(IMPORT_TEST_NOW))]))?
+        assert import_ok(exported)
+        assert str_arg(import_value(exported), "timezone", "") == "UTC"
+        assert str_arg(json_at(import_value(exported), "result"), "workspace_name", "") == "Personal"
+        let dry = web_import(cf.Durable {}, json_obj([
+            ("token", json_str("tok-ada-io")), ("now_iso", json_str(IMPORT_TEST_NOW)),
+            ("dry_run", json_bool(true)), ("items_json", json_str("[]")),
+            ("warnings_json", json_str("[]")), ("filename", json_str("empty.ics")),
+        ]))?
+        assert import_ok(dry) && str_arg(import_value(dry), "active_name", "") == "Personal"
+        assert !bool_of(import_value(dry), "session_changed")
+        let real = web_import(cf.Durable {}, json_obj([
+            ("token", json_str("tok-ada-io")), ("now_iso", json_str(IMPORT_TEST_NOW)),
+            ("dry_run", json_bool(false)), ("items_json", json_str("[]")),
+            ("warnings_json", json_str("[]")), ("filename", json_str("empty.ics")),
+        ]))?
+        assert import_ok(real) && bool_of(import_value(real), "session_changed")
+        let .Some(session_row) = SessionRow.find(import_key("tok-ada-io"))? else { assert false }
+        assert session_row.session_data.contains("Imported empty.ics")
+        let _ = personal
+    }
+}
