@@ -1,0 +1,114 @@
+/// How a request asks D1 and other sites, and goes on with the answer.
+///
+/// Nothing here waits. When an answer isn't there yet, `ask` stops the whole request with the question. blood-web asks it,
+/// and the request runs again from its start, where `ask` now gives the answer. So what a request does may only depend on
+/// the request and its answers: the time and anything random come with it.
+namespace cf
+
+/// Why a request stopped.
+pub enum Stop {
+    /// It needs this answer first.
+    Ask { what: web.worker.Call }
+    /// What it read has changed before it could write. Nothing was written, and it can start over.
+    Changed
+    Broken { why: str }
+    /// It has its answer already: whoever asks isn't signed in, or may not do this.
+    Answer { response: Response }
+}
+
+pub struct Trip {
+    /// The answers so far.
+    priv heard: Vec<web.worker.Outcome> = []
+    /// How many of them this run has used.
+    priv used: u64 = 0
+    /// How many of them stay when the request starts over.
+    priv settled: u64 = 0
+    priv wrote: bool = false
+    /// Random, from outside. Every run of a request has the same.
+    priv seed: (u64, u64)
+    priv drawn: u64 = 0
+}
+
+pub fn Trip.new(seed: (u64, u64)) -> Trip { Trip { seed } }
+
+/// 32 random bytes, others each time.
+pub fn Trip.random(mut t: Trip) -> Vec<u8> {
+    let from = std.bytes.Bytes.new()
+    from.push_u64_le(t.seed.0)
+    from.push_u64_le(t.seed.1)
+    from.push_u64_le(t.drawn)
+    t.drawn += 1
+    std.crypto.sha256(from.view_of()).to_vec()
+}
+
+/// Takes the answer to the question that stopped it, for the next run.
+pub fn Trip.hear(mut t: Trip, move outcome: web.worker.Outcome) {
+    t.heard.push(outcome)
+    t.rewind()
+}
+
+/// Forgets every answer that isn't settled, to start over.
+pub fn Trip.forget(mut t: Trip) {
+    t.heard.truncate(t.settled)
+    t.rewind()
+}
+
+/// What was asked and written up to here is done, and stays so when the rest has to start over. After this the request may
+/// write once more. For a request that does several things after one another, each with a write of its own.
+pub fn Trip.settle(mut t: Trip) {
+    // A run that hasn't got as far again changes nothing.
+    if t.used > t.settled { t.settled = t.used }
+    t.wrote = false
+}
+
+priv fn Trip.rewind(mut t: Trip) {
+    t.used = 0
+    t.wrote = false
+    t.drawn = 0
+}
+
+/// The answer to `what`, which can be anything that blood-web's Worker does.
+pub fn Trip.perform(mut t: Trip, what: web.worker.Call) -> web.worker.Outcome fails { Stop } {
+    if t.used == t.heard.len() { fail Stop.Ask { what: what.clone() } }
+    t.used += 1
+    t.heard[t.used - 1].clone()
+}
+
+/// What another site says, or why it said nothing. Redirects aren't followed.
+pub fn Trip.fetch(mut t: Trip, r: Request, timeout_ms: u32 = 10_000u32) -> Result<Response, str> fails { Stop } {
+    let options = web.worker.FetchOptions { method: r.method.clone(), url: r.url.clone(), headers: r.headers.items.clone(), body: r.body.clone(), timeout_ms, max_bytes: 10_000_000u32 }
+    let .Fetch(reply) = t.perform(.Fetch(options))? else { fail Stop.Broken { why: "the answer was to something else" } }
+    if reply.status == 0 { return .Err(reply.error) }
+    .Ok(Response { status: reply.status, headers: Headers { items: reply.headers }, body: std.bytes.Bytes.from_vec(reply.body) })
+}
+
+/// Asks D1 all of `queries` in one trip and one transaction.
+pub fn Trip.ask(mut t: Trip, queries: Vec<sql.Query>) -> Answers fails { Stop } {
+    let what = try { batch_of(queries)? } catch { e => fail Stop.Broken { why: "a query can't be written: $e" } }
+    let .D1Batch(results) = t.perform(what)? else { fail Stop.Broken { why: "the answer was to something else" } }
+    for r in results { if !r.ok { fail stop_for(r.error) } }
+    Answers { results }
+}
+
+/// Writes all of `writes`, or nothing when one of `sure` isn't true any more: those say what this was decided from.
+/// The request then starts over, so there can be only one such write in it. Gives the answers to `then`, which see what
+/// was written.
+pub fn Trip.write(mut t: Trip, sure: Vec<sql.Query>, writes: Vec<sql.Query>, then: Vec<sql.Query>) -> Answers fails { Stop } {
+    if t.wrote { fail Stop.Broken { why: "a request writes once" } }
+    t.wrote = true
+    let all: Vec<sql.Query> = []
+    // The table takes only a 1, and keeps nothing. Without a row to look at, it isn't true either.
+    for still in sure { all.push(sql"INSERT INTO vtodo_sure (ok) SELECT COALESCE((${still.clone()}), 0)") }
+    if sure.len() > 0 { all.push(sql"DELETE FROM vtodo_sure") }
+    all.append_move(writes.clone())
+    let before = all.len()
+    all.append_move(then.clone())
+    let answers = t.ask(all)?
+    answers.at = before
+    answers
+}
+
+/// Somebody else may have written the same key a moment ago. Whoever starts over sees it.
+priv fn stop_for(why: str) -> Stop {
+    if why.contains("CHECK constraint failed: vtodo_sure") || why.contains("UNIQUE constraint failed") { .Changed } else { .Broken { why: why.clone() } }
+}

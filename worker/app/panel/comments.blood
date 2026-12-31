@@ -1,0 +1,62 @@
+/// Comments in the task panel, with their files.
+namespace vtodo
+
+const MOST_FILES_OF_COMMENT: u64 = 10
+
+/// POST /board/tasks/ID/comments/ with `body`, and with the files that were sent for it.
+pub fn new_comment_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx)
+    let sent = p.all("file_ids")
+    sent.truncate(MOST_FILES_OF_COMMENT)
+    let questions = ask_comment_create(task_id)
+    questions.push(ask_file_uses(json_strings(sent)))
+    questions.push(ask_next_id("attachments_attachment"))
+    let (v, a) = visit(ctx, mut trip, questions)?
+    v.must_write()?
+    let (task, next_comment) = try { comment_task_in(mut a, v.active.id)? } catch { Refused { status, message, .. } => fail v.refused(status, message), _ => ? }
+    let uses = a.rows<FileUseRow>()?
+    let next_file = if a.first<NextIdRow>()? is .Some(n) { n.id } else { 1 }
+    let now = request_time(ctx.req)
+    let comment_id = if next_comment is .Some(n) { n.id } else { 1 }
+    let rows: Vec<AttachmentRow> = []
+    let problem = ""
+    for id in sent {
+        let used = [u.clone() for u in uses if u.file_id == id]
+        // The same comment, sent twice.
+        if used.len() > 0 && used[0].task_id == task_id { continue }
+        if used.len() > 0 { problem = NO_UPLOAD; continue }
+        match v.uploaded(mut trip, id)? {
+            .Ok(file) => rows.push(v.file_row(file, next_file + rows.len().to_i64(), id, task_id, .Some(comment_id))),
+            .Err(why) => problem = why,
+        }
+    }
+    let body = p.text("body")
+    if body.len() == 0 && rows.len() == 0 { return v.send_task(mut trip, task_id, TaskProblems { comment: problem })? }
+    let new = NewComment {
+        task_id, actor_id: v.visitor.id, workspace_id: v.active.id, source: "web", now, body,
+        has_attachments: rows.len() > 0, attachments_allowed: true, files_count: rows.len().to_i64(),
+    }
+    let plan = try { comment_create_from(task, next_comment, new)? } catch { no => fail v.refused(no.status, no.message) }
+    let writes = plan.writes
+    for row in rows { writes.append_move(attachment_add_writes(row, task.user_id ?? 0, "web")) }
+    let after = change_tasks([task.at()], mut trip, v.with_session(writes), v.ask_shown(task_id))?
+    v.send_shown(mut after, TaskProblems { comment: problem })?
+}
+
+/// POST /board/tasks/ID/comments/COMMENT/delete/
+pub fn delete_comment_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64, comment_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_comment_delete_row(comment_id), ask_comment_attachment_files(comment_id)])?
+    v.must_write()?
+    let c = a.first<CommentDeleteRow>()? ?? fail missing(ctx)
+    let files = [f.file_id.clone() for f in a.rows<FileIdRow>()?]
+    if c.task_id != task_id || c.workspace_id != v.active.id { fail missing(ctx) }
+    if !v.may_delete(c.author_id) { fail forbidden(ctx) }
+    let now = request_time(ctx.req)
+    let writes: Vec<sql.Query> = [
+        add_activity(ActivityNote { task_id, task_owner: c.task_user_id ?? 0, workspace_id: v.active.id, actor_id: v.visitor.id, source: "web", action: "comment_deleted", new: "$comment_id", now: now.clone() }.row()),
+        sql"DELETE FROM ${TaskCommentRow.table()} WHERE id = $comment_id",
+    ]
+    if files.len() > 0 { writes.push(delete_files_later(files, now)) }
+    let after = change_tasks([TaskAt { id: task_id, revision: c.task_revision }], mut trip, v.with_session(writes), v.ask_shown(task_id))?
+    v.send_shown(mut after, TaskProblems {})?
+}

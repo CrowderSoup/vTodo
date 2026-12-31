@@ -1,0 +1,82 @@
+/// What the task panel reads.
+namespace vtodo
+
+/// What a task's row only has ids for.
+@derive(sql.Row)
+pub struct TaskNamesRow {
+    pub project_name: Option<str>
+    pub project_color: Option<str>
+    pub project_archived: Option<bool>
+    pub assignee: str
+    /// Nobody once the claim has run out.
+    pub claimed_by: str
+}
+
+@derive(sql.Row)
+pub struct CommentAuthorRow {
+    pub id: i64
+    pub body: str
+    pub created_at: str
+    pub author_id: Option<i64>
+    pub author: str
+}
+
+@derive(sql.Row)
+pub struct TagRow { pub tag: str }
+
+/// A file that is on a task already, or that waits to be deleted (`task_id` is 0).
+@derive(sql.Row)
+pub struct FileUseRow { pub file_id: str, pub task_id: i64 }
+
+/// The name of the person whose row is `at`, or "" without one.
+fn name_at(at: str) -> sql.Query {
+    let p = PersonRow.c()
+    sql"COALESCE(NULLIF(${p.display_name.of(at)}, ''), ${p.username.of(at)}, '')"
+}
+
+pub fn ask_task_names(task_id: i64, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    let p = ProjectRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${p.name.of("p")} AS project_name, ${p.color.of("p")} AS project_color, ${p.is_archived.of("p")} AS project_archived,
+            ${name_at("a")} AS assignee, CASE WHEN unixepoch(${t.claim_expires_at.of("t")}) > unixepoch($now) THEN ${name_at("c")} ELSE '' END AS claimed_by
+        FROM ${TaskRow.table()} t
+        LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")}
+        LEFT JOIN ${PersonRow.table()} a ON ${u.id.of("a")} = ${t.assignee_id.of("t")}
+        LEFT JOIN ${PersonRow.table()} c ON ${u.id.of("c")} = ${t.claimed_by_id.of("t")}
+        WHERE ${t.id.of("t")} = $task_id"
+}
+
+pub fn ask_everybody() -> sql.Query { sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY id" }
+
+/// The tags that a workspace's tasks have.
+pub fn ask_known_tags(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT DISTINCT CAST(j.value AS TEXT) AS tag FROM ${TaskRow.table()} t, json_each(${t.tags.of("t")}) j WHERE ${t.workspace_id.of("t")} = (${ws}) ORDER BY tag"
+}
+
+pub fn ask_comments_with_authors(task_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${c.id.of("c")} AS id, ${c.body.of("c")} AS body, ${c.created_at.of("c")} AS created_at, ${c.author_id.of("c")} AS author_id, ${name_at("u")} AS author
+        FROM ${TaskCommentRow.table()} c LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${c.author_id.of("c")}
+        WHERE ${c.task_id.of("c")} = $task_id ORDER BY ${c.created_at.of("c")}, ${c.id.of("c")}"
+}
+
+/// The open tasks that a task can be linked to, newest first.
+pub fn ask_linkable_tasks(ws: sql.Query, except: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let done = sql"SELECT ${s.slug} FROM ${TaskStatusRow.table()} WHERE ${s.workspace_id} = (${ws.clone()}) AND ${s.is_done} = 1"
+    sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) AND ${t.id} <> $except
+            AND ${t.is_archived} = 0 AND ${t.completed_at} IS NULL AND ${t.status} NOT IN (${done})
+        ORDER BY ${t.created_at} DESC, ${t.id} DESC LIMIT 500"
+}
+
+/// Which of these files are in use already.
+pub fn ask_file_uses(ids_json: str) -> sql.Query {
+    let a = AttachmentRow.c()
+    let p = PendingDeletionRow.c()
+    sql"SELECT ${a.file_id} AS file_id, ${a.task_id} AS task_id FROM ${AttachmentRow.table()} WHERE ${a.file_id} IN (SELECT value FROM json_each($ids_json))
+        UNION ALL SELECT ${p.target}, 0 FROM ${PendingDeletionRow.table()} WHERE ${p.kind} = 'file' AND ${p.target} IN (SELECT value FROM json_each($ids_json))"
+}

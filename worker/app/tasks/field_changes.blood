@@ -1,0 +1,120 @@
+/// Planning a task's custom field changes, without touching the database.
+namespace vtodo
+
+pub struct PlannedFieldChange {
+    pub field_id: i64
+    pub old: str
+    pub new: str
+}
+
+pub struct FieldPlan {
+    pub field_values: str,
+    pub field_reasons: str,
+    pub changes: Vec<PlannedFieldChange>,
+    pub comments: Vec<str>
+}
+
+/// The workspace's fields and people that deciding a change needs.
+pub struct FieldChangeContext {
+    pub fields: Vec<TaskField>,
+    pub assignable: Vec<PersonRow>,
+    pub all_people: Vec<PersonRow>,
+}
+
+struct FieldWork {
+    pub field_values: str,
+    pub field_reasons: str,
+    pub changes: Vec<PlannedFieldChange> = []
+    pub comments: Vec<str> = []
+}
+
+fn apply_field_post(ctx: FieldChangeContext, f: TaskField, raw_val: std.json.Value, reason: str, mut work: FieldWork) -> Result<(), str> {
+    let key = "f${f.id}"
+    let old_val = json_obj_get(work.field_values, key)
+    let old_disp = match old_val.clone() {
+        .Some(v) => shown_field_value(f, v, ctx.all_people),
+        .None => "",
+    }
+    match parse_field_value_with(f, raw_val, ctx.assignable) {
+        .Refused { code } => return .Err(field_parse_error(f, code, raw_val)),
+        .Clear => {
+            if old_val is .Some(_) {
+                let (nfv, _) = json_obj_remove(work.field_values, key)
+                work.field_values = nfv
+                let (nfr, _) = json_obj_remove(work.field_reasons, key)
+                work.field_reasons = nfr
+                if reason.len() > 0 { work.comments.push("**${f.name}: ${old_disp}** (cleared): ${reason}") }
+                work.changes.push(PlannedFieldChange { field_id: f.id, old: old_disp.clone(), new: "" })
+            }
+        },
+        .Value { json } => {
+            let same = if old_val is .Some(v) { json == json_encode_value(v, false) } else { false }
+            if same {
+                if f.ask_reason && reason.len() > 0 {
+                    let old_reason = value_str(json_obj_get(work.field_reasons, key) ?? std.json.Value.Null) ?? ""
+                    if reason != old_reason {
+                        let (nfr, _) = json_obj_remove(work.field_reasons, key)
+                        work.field_reasons = json_obj_set(nfr, key, json_str(head_chars(reason, 500)))
+                        work.comments.push("**${f.name}: ${old_disp}**: ${reason}")
+                    }
+                }
+            } else {
+                let new_disp = shown_field_value(f.clone(), parse_json(json) ?? std.json.Value.Null, ctx.all_people)
+                if f.ask_reason && reason.len() == 0 {
+                    return .Err("Say why when you set ${f.name}: what's needed from ${new_disp}?")
+                }
+                work.field_values = json_obj_set(work.field_values, key, json)
+                if f.ask_reason {
+                    work.field_reasons = json_obj_set(work.field_reasons, key, json_str(head_chars(reason, 500)))
+                    if reason.len() > 0 { work.comments.push("**${f.name}: ${new_disp}**: ${reason}") }
+                } else {
+                    let (nfr, _) = json_obj_remove(work.field_reasons, key)
+                    work.field_reasons = nfr
+                }
+                work.changes.push(PlannedFieldChange { field_id: f.id, old: old_disp.clone(), new: new_disp.clone() })
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// Applies the posted field values and reasons to `fv`/`fr`. Err is the sentence the person sees.
+pub fn plan_field_changes(ctx: FieldChangeContext, fv: str, fr: str, values_text: str, reasons_text: str) -> Result<FieldPlan, str> {
+    let values_obj = parse_json(values_text) ?? std.json.Value.Null
+    let .Object { keys: vkeys, values: vvals } = values_obj else { return .Err("") }
+    let reasons_raw = parse_json(reasons_text) ?? std.json.Value.Null
+    let reasons_obj = if reasons_raw is .Null { parse_json("{}") ?? std.json.Value.Null } else { reasons_raw }
+    let .Object { keys: rkeys, values: rvals } = reasons_obj.clone() else { return .Err("") }
+    let names: Vec<(str, std.json.Value)> = []
+    for i in 0..vkeys.len() { names.push((vkeys[i].clone(), vvals[i].clone())) }
+    for j in 0..rkeys.len() {
+        let rn = rkeys[j].clone()
+        let seen = false
+        for i in 0..vkeys.len() { if vkeys[i] == rn { seen = true } }
+        let .Some(rf) = find_field(ctx.fields.clone(), rn) else {
+            return .Err(no_field_message(ctx.fields, rn))
+        }
+        if !seen {
+            let key = "f${rf.id}"
+            let existing = json_obj_get(fv.clone(), key) ?? std.json.Value.Null
+            names.push((rn, existing))
+        }
+    }
+    let work = FieldWork { field_values: fv.clone(), field_reasons: fr.clone() }
+    for i in 0..names.len() {
+        let raw_name = names[i].0.clone()
+        let raw_val = names[i].1.clone()
+        let .Some(f) = find_field(ctx.fields.clone(), raw_name) else {
+            return .Err(no_field_message(ctx.fields, raw_name))
+        }
+        let reason = match json_find(reasons_obj.clone(), raw_name) {
+            .Some(v) => (value_str(v) ?? "").trim(),
+            .None => "",
+        }
+        match apply_field_post(ctx.clone(), f, raw_val, reason, mut work) {
+            .Err(msg) => return .Err(msg),
+            .Ok(_) => {},
+        }
+    }
+    .Ok(FieldPlan { field_values: work.field_values, field_reasons: work.field_reasons, changes: work.changes, comments: work.comments })
+}

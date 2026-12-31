@@ -1,0 +1,231 @@
+/// The REST API's attachment addresses: list, start, upload and finish, then detail, download and delete.
+namespace vtodo
+
+fn attachment_id_in(part: str, what: str) -> i64 fails { cf.Stop } {
+    let n = parse_ascii_i64(part) ?? -1
+    if n >= 0 { return n }
+    if what == "Task" && looks_like_task_pk(part) { fail not_found("Task") }
+    fail refusal(404, "Not found.")
+}
+
+/// Not available on this server.
+fn attachments_off() -> cf.Stop { refusal(400, "Attachments aren't available on this server.") }
+
+fn attachment_answer_json(row: AttachmentRow, uploader: Option<str>, origin: str) -> str {
+    let uploader_id = row.uploaded_by_id ?? 0
+    let upname_json: str = match uploader { .Some(x) => json_str(x), .None => json_null() }
+    let comment: str = match row.comment_id { .Some(v) => json_num(v), .None => json_null() }
+    let uploaded: str = if uploader_id > 0 { json_num(uploader_id) } else { json_null() }
+    json_obj([
+        ("id", json_num(row.id)), ("task", json_num(row.task_id)), ("comment", comment),
+        ("filename", json_str(row.original_name)), ("content_type", json_str(row.content_type)),
+        ("size", json_num(row.size)), ("is_image", json_bool(is_image(row.content_type))),
+        ("uploaded_by", uploaded), ("uploaded_by_name", upname_json),
+        ("created_at", json_str(utc_text(row.created_at))),
+        ("download_url", json_str("${origin}/api/v1/attachments/${row.id}/download/")),
+    ])
+}
+
+/// The body of a start or finish request, JSON, form or multipart.
+fn request_body(req: cf.Request) -> std.json.Value fails { cf.Stop } {
+    let ct_raw = req.header("content-type") ?? ""
+    let ct = std.text.ascii_lower_str(ct_raw)
+    if ct.starts_with("application/json") {
+        let body_text = req.text()
+        match parse_json(body_text) {
+            .Some(v) => return v,
+            .None => fail cf.Stop.Answer { response: parse_json_error(body_text) },
+        }
+    } else if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
+        return api_body(req) ?? std.json.Value.Null
+    } else {
+        let mt = ct.split(";")[0].trim()
+        fail refusal(415, "Unsupported media type \"${mt}\" in request.")
+    }
+}
+
+fn finish_prechecks(task_id: i64, comment_id: i64, file_id: str) -> Vec<sql.Query> {
+    [ask_attachment_comment_ok(task_id, comment_id), ask_attachment_by_file(file_id), ask_attachment_person_by_file(file_id), ask_attachment_pending(file_id), ask_next_id("attachments_attachment")]
+}
+
+/// Finishes attaching a file that vUpload has: checks it can be saved, completes it there, and writes its row.
+fn finish_attachment(c: Caller, space: Space, task: AttachmentTaskRef, file_id: str, comment_id: i64, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let task_id = task.id
+    let pre = trip.ask(finish_prechecks(task_id, comment_id, file_id))?
+    let comment_ok = match pre.first<AttachmentFlag>()? { .Some(f) => f.yes, .None => false }
+    let existing = pre.first<AttachmentRow>()?
+    let existing_person = pre.first<AttachmentPerson>()?
+    let pending = match pre.first<AttachmentFlag>()? { .Some(f) => f.yes, .None => false }
+    let next_id = match pre.first<NextIdRow>()? { .Some(n) => n.id, .None => 1 }
+    if comment_id > 0 && !comment_ok { fail bad_value("comment", "That comment isn't on this task.") }
+    if existing is .Some(row) {
+        if row.task_id != task_id { fail refusal(404, "That upload wasn't found.") }
+        let name: Option<str> = match existing_person { .Some(p) => uploader_name(p.display_name, p.username), .None => .None }
+        return c.json(201, attachment_answer_json(row, name, c.ctx.origin))
+    }
+    if pending { fail refusal(404, "That upload wasn't found.") }
+    let done = attachment_upload_complete(file_id, space.id, mut trip)?
+    let now = request_time(c.ctx.req)
+    let row = AttachmentRow {
+        id: next_id, file_id: file_id.clone(), original_name: done.filename.clone(), content_type: done.content_type.clone(),
+        size: done.size, created_at: now.clone(), comment_id: if comment_id > 0 { .Some(comment_id) } else { .None },
+        task_id, uploaded_by_id: if c.shown.id > 0 { .Some(c.shown.id) } else { .None },
+        workspace_id: space.id, vupload_owner: done.owner.clone(),
+    }
+    let name = uploader_name(.Some(c.shown.display_name.clone()), .Some(c.shown.username.clone()))
+    let answer = c.json(201, attachment_answer_json(row, name, c.ctx.origin))
+    let writes = attachment_add_writes(row, task.user_id ?? 0, c.source())
+    writes.append_move(c.receipt(answer))
+    let sure = attachment_save_sure(file_id, task_id, space.id, comment_id)
+    let _ = trip.write([sure], writes, [])?
+    answer
+}
+
+/// POST /api/v1/tasks/ID/attachments/start/
+pub fn api_task_attachment_start(ctx: PageCtx, task_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_task_in(task_id, asked_workspace(ctx))])?
+    let space = c.space_to_change()?
+    let _ = a.first<AttachmentTaskRef>()? ?? fail not_found("Task")
+    if !uploads_enabled() { fail attachments_off() }
+    start_upload(request_body(ctx.req)?, space.id, mut trip)?
+}
+
+/// Answers with where to send the file that `asked` describes.
+pub fn start_upload(asked: std.json.Value, space: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if !uploads_enabled() { fail refusal(503, "Attachments aren't available right now.") }
+    let val = match validate_start(asked) { .Ok(v) => v, .Err(err) => fail cf.Stop.Answer { response: json_answer(400, err) } }
+    let ct = guess_type(val.filename, val.content_type)
+    if check_declared_file(val.filename, ct, val.size) is .Some(problem) { fail refusal(problem.status.to_u16(), problem.message) }
+    let upload = attachment_upload_create(attachment_owner(space), val.filename, ct, val.size, mut trip)?
+    let header_parts: Vec<(str, str)> = []
+    for pair in upload.upload_headers { let owned = pair.clone(); header_parts.push((owned.0, json_str(owned.1))) }
+    let out = json_obj([
+        ("file_id", json_str(upload.file_id)), ("upload_url", json_str(upload.upload_url)),
+        ("upload_method", json_str(upload.upload_method)), ("upload_headers", json_obj(header_parts)),
+        ("expires_at", json_str(upload.expires_at)),
+    ])
+    json_answer(201, out)
+}
+
+/// Finishes a direct upload with its bytes.
+fn upload_attachment(c: Caller, space: Space, task: AttachmentTaskRef, move file: FormPart, comment_id: i64, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let filename = if file.filename.len() > 0 { file.filename.clone() } else { "upload" }
+    let ct = guess_type(filename, file.content_type)
+    let size = file.data.len().to_i64()
+    if check_declared_file(filename, ct, size) is .Some(problem) { fail refusal(problem.status.to_u16(), problem.message) }
+    let upload = attachment_upload_create(attachment_owner(space.id), filename, ct, size, mut trip)?
+    let file_id = upload.file_id.clone()
+    attachment_upload_put(upload, file.data, mut trip)?
+    finish_attachment(c, space, task, file_id, comment_id, mut trip)?
+}
+
+/// POST /api/v1/tasks/ID/attachments/ (one multipart file, optional comment)
+pub fn api_task_attachment_upload(ctx: PageCtx, task_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_task_in(task_id, asked_workspace(ctx))])?
+    let space = c.space_to_change()?
+    let task = a.first<AttachmentTaskRef>()? ?? fail not_found("Task")
+    if !uploads_enabled() { fail attachments_off() }
+    let ct_raw = ctx.req.header("content-type") ?? ""
+    let ct = std.text.ascii_lower_str(ct_raw)
+    if !ct.starts_with("multipart/form-data") {
+        if ct.starts_with("application/json") {
+            let body_text = ctx.req.text()
+            if parse_json(body_text) is .None { fail cf.Stop.Answer { response: parse_json_error(body_text) } }
+        }
+        fail bad_value("file", "Send the file as multipart field `file`.")
+    }
+    let parts = multipart_parts(ctx.req.body, ct_raw)
+    let file: Option<FormPart> = .None
+    let comment = std.json.Value.Null
+    for p in parts {
+        if p.is_file && p.name == "file" && file is .None { file = .Some(p.clone()) }
+        else if !p.is_file && p.name == "comment" { comment = .Str { value: p.text.clone() } }
+    }
+    let fpart = match file { .Some(f) => f, .None => fail bad_value("file", "Send the file as multipart field `file`.") }
+    let comment_id = match form_comment_id(comment) {
+        .Some(n) => n,
+        .None => fail bad_value("comment", "That comment isn't on this task."),
+    }
+    upload_attachment(c, space, task, fpart, comment_id, mut trip)?
+}
+
+/// POST /api/v1/tasks/ID/attachments/finish/
+pub fn api_task_attachment_finish(ctx: PageCtx, task_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_task_in(task_id, asked_workspace(ctx))])?
+    let space = c.space_to_change()?
+    let task = a.first<AttachmentTaskRef>()? ?? fail not_found("Task")
+    if !uploads_enabled() { fail attachments_off() }
+    let val = match validate_finish(request_body(ctx.req)?) { .Ok(v) => v, .Err(err) => fail cf.Stop.Answer { response: json_answer(400, err) } }
+    finish_attachment(c, space, task, val.file_id, val.comment_id, mut trip)?
+}
+
+/// GET /api/v1/tasks/ID/attachments/
+pub fn api_task_attachments_list(ctx: PageCtx, task_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ws = asked_workspace(ctx)
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_task_in(task_id, ws), ask_attachments_for_task(task_id, ws), ask_attachment_people_for_task(task_id, ws)])?
+    c.space()?;
+    let _ = a.first<AttachmentTaskRef>()? ?? fail not_found("Task")
+    let rows = a.rows<AttachmentRow>()?
+    let people = a.rows<AttachmentPerson>()?
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let name: Option<str> = if i < people.len() { uploader_name(people[i].display_name, people[i].username) } else { .None }
+        items.push(attachment_answer_json(rows[i].clone(), name, c.ctx.origin))
+    }
+    c.json(200, json_list(items))
+}
+
+/// GET /api/v1/attachments/ID/
+pub fn api_attachment_get(ctx: PageCtx, att_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_row(att_id, asked_workspace(ctx)), ask_attachment_person(att_id, asked_workspace(ctx))])?
+    c.space()?;
+    let row = a.first<AttachmentRow>()? ?? fail not_found("Attachment")
+    let person = a.first<AttachmentPerson>()?
+    let name: Option<str> = match person { .Some(p) => uploader_name(p.display_name, p.username), .None => .None }
+    c.json(200, attachment_answer_json(row, name, c.ctx.origin))
+}
+
+/// GET /api/v1/attachments/ID/download/
+pub fn api_attachment_download(ctx: PageCtx, att_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_row(att_id, asked_workspace(ctx))])?
+    c.space()?;
+    let row = a.first<AttachmentRow>()? ?? fail not_found("Attachment")
+    if !uploads_enabled() { fail refusal(503, "Attachments aren't available right now.") }
+    let q = query_pairs(cf.Request.query_string(ctx.req))
+    let inline_raw = query_get(q, "inline") ?? ""
+    let redirect_raw = query_get(q, "redirect") ?? ""
+    let want_inline = inline_raw == "1" || inline_raw == "true"
+    let url = attachment_download_url(row.file_id, want_inline && is_image(row.content_type), mut trip)?
+    if redirect_raw == "0" || redirect_raw == "false" { return c.json(200, json_obj([("url", json_str(url))])) }
+    let h = cf.Headers.new()
+    h.set("location", url)
+    h.set("content-type", "text/html; charset=utf-8")
+    h.set("cache-control", "private, no-store")
+    cf.Response { status: 302, headers: h, body: std.bytes.Bytes.new(), log: "" }
+}
+
+/// DELETE /api/v1/attachments/ID/
+pub fn api_attachment_delete(ctx: PageCtx, att_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_attachment_row(att_id, asked_workspace(ctx)), ask_attachment_person(att_id, asked_workspace(ctx))])?
+    let space = c.space_to_change()?
+    let row = a.first<AttachmentRow>()? ?? fail not_found("Attachment")
+    let person = a.first<AttachmentPerson>()?
+    let uploader = row.uploaded_by_id ?? 0
+    if !space.can_admin() && uploader != c.shown.id { fail refusal(403, "Only its uploader or an owner can delete this file.") }
+    let now = request_time(c.ctx.req)
+    let answer = no_content()
+    let owner_id = match person { .Some(p) => p.task_user_id, .None => 0 }
+    let writes = attachment_delete_writes(row, owner_id, c.shown.id, c.source(), now)
+    writes.append_move(c.receipt(answer))
+    let sure = attachment_delete_sure(row.id)
+    let _ = trip.write([sure], writes, [])?
+    answer
+}
+
+/// An attachment address asked with a method it doesn't take, or a tail it doesn't have.
+pub fn api_attachment_other(ctx: PageCtx, id: str, tail: str) -> cf.Response fails { cf.Stop } {
+    let _ = attachment_id_in(id, "Attachment")?
+    if tail == "" { return not_allowed(ctx, "GET, DELETE, HEAD, OPTIONS") }
+    if tail == "download" { return not_allowed(ctx, "GET, HEAD, OPTIONS") }
+    fail refusal(404, "Not found.")
+}

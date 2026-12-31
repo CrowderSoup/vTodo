@@ -1,0 +1,97 @@
+/// The MCP protocol methods, after a message has been read.
+namespace vtodo
+
+pub struct McpRpc { pub id_json: str = "", pub method: str = "", pub params: std.json.Value = .Null }
+
+fn invalid_params(id: str) -> str { rpc_error(id, -32602, "Invalid request parameters.", true) }
+
+fn list_params_ok(p: std.json.Value) -> bool {
+    p is .Null || (p is .Object { .. } && match json_find(p, "cursor") { .None | .Some(.Null) | .Some(.Str { .. }) => true, _ => false })
+}
+
+fn uri_params_ok(p: std.json.Value) -> bool { p is .Object { .. } && json_find(p, "uri") is .Some(.Str { .. }) }
+
+fn argument_ok(p: std.json.Value, key: str) -> bool {
+    p is .Object { .. } && match json_find(p, key) { .None | .Some(.Null) | .Some(.Object { .. }) => true, _ => false }
+}
+
+fn initialize_params_ok(p: std.json.Value) -> bool {
+    if !(p is .Object { .. }) || !has_arg(p, "protocolVersion") || !has_arg(p, "capabilities") || !has_arg(p, "clientInfo") { return false }
+    let ci = json_at(p, "clientInfo")
+    json_at(p, "capabilities") is .Object { .. } && ci is .Object { .. } && json_find(ci, "name") is .Some(.Str { .. }) && json_find(ci, "version") is .Some(.Str { .. })
+}
+
+fn level_ok(p: std.json.Value) -> bool {
+    if !(p is .Object { .. }) { return false }
+    match json_find(p, "level") {
+        .Some(.Str { value }) => value == "debug" || value == "info" || value == "notice" || value == "warning" || value == "error" || value == "critical" || value == "alert" || value == "emergency",
+        _ => false,
+    }
+}
+
+fn completion_params_ok(p: std.json.Value) -> bool {
+    if !(p is .Object { .. }) || !(json_find(p, "ref") is .Some(.Object { .. })) || !(json_find(p, "argument") is .Some(.Object { .. })) { return false }
+    let a = json_at(p, "argument")
+    json_find(a, "name") is .Some(.Str { .. }) && json_find(a, "value") is .Some(.Str { .. })
+}
+
+fn mcp_initialize(params: std.json.Value) -> str {
+    let asked = match json_find(params, "protocolVersion") { .Some(.Str { value }) => value, _ => "" }
+    let spoken = if is_mcp_handshake(asked) { asked } else { MCP_LATEST.clone() }
+    "{\"protocolVersion\":${json_str(spoken)},\"capabilities\":{\"experimental\":{},\"prompts\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"vtodo\",\"version\":\"1.30.0\"}}"
+}
+
+fn mcp_call_tool(ctx: PageCtx, token: str, id_json: str, params: std.json.Value, mut trip: cf.Trip) -> str needs { cf.Vars } fails { cf.Stop } {
+    let name = str_arg(params, "name", "")
+    let raw_args: std.json.Value = match json_find(params, "arguments") { .Some(.Object { .. }) => json_at(params, "arguments"), _ => parse_json("{}").unwrap_or(std.json.Value.Null) }
+    let .Some(spec) = find_tool(name) else { return rpc_result(id_json, tool_result("Unknown tool: ${name}", true)) }
+    let args = try { validate_tool_args(spec, raw_args)? } catch {
+        BadArgs { lines } => return rpc_result(id_json, tool_result("Error executing tool ${name}: ${std.text.join(lines, "; ")}.", true)),
+    }
+    let b = McpBridge.new(ctx.req, token)
+    let out = try {
+        resolve_target(mut b, mut trip, args)?
+        mcp_dispatch_tool(mut b, mut trip, name, args)?
+    } catch {
+        McpErr { status, detail } => return rpc_result(id_json, tool_result(mcp_err_text(McpErr { status, detail }), false)),
+        other => fail other,
+    }
+    rpc_result(id_json, tool_result(out, false))
+}
+
+pub fn mcp_answer_method(ctx: PageCtx, token: str, actor_id: i64, rpc: McpRpc, mut trip: cf.Trip) -> str needs { cf.Vars } fails { cf.Stop } {
+    let id = rpc.id_json
+    let params = rpc.params
+    match rpc.method {
+        "initialize" => if initialize_params_ok(params) { rpc_result(id, mcp_initialize(params)) } else { invalid_params(id) },
+        "ping" => if params is .Null || params is .Object { rpc_result(id, "{}") } else { invalid_params(id) },
+        "tools/list" => if list_params_ok(params) { rpc_result(id, mcp_tools_list_json()) } else { invalid_params(id) },
+        "resources/list" => if list_params_ok(params) { rpc_result(id, mcp_resources_list_json()) } else { invalid_params(id) },
+        "resources/templates/list" => if list_params_ok(params) { rpc_result(id, "{\"resourceTemplates\":[]}") } else { invalid_params(id) },
+        "prompts/list" => if list_params_ok(params) { rpc_result(id, "{\"prompts\":[]}") } else { invalid_params(id) },
+        "tools/call" => if params is .Object { .. } && json_find(params, "name") is .Some(.Str { .. }) && argument_ok(params, "arguments") {
+            mcp_call_tool(ctx, token, id, params, mut trip)?
+        } else { invalid_params(id) },
+        "resources/read" => {
+            if !uri_params_ok(params) { invalid_params(id) } else {
+                let uri = str_arg(params, "uri", "")
+                if uri == "vtodo://statuses" || uri == "vtodo://tasks/today" || uri == "vtodo://tasks/overdue" {
+                    let rname = if uri == "vtodo://statuses" { "resource_statuses" } else if uri == "vtodo://tasks/today" { "resource_tasks_today" } else { "resource_tasks_overdue" }
+                    let b = McpBridge.new(ctx.req, token)
+                    let text = try { resource_answer(mut b, mut trip, actor_id, rname)? } catch {
+                        McpErr { status, detail } => mcp_err_text(McpErr { status, detail }),
+                        other => fail other,
+                    }
+                    rpc_result(id, "{\"contents\":[{\"uri\":${json_str(uri)},\"mimeType\":\"text/plain\",\"text\":${json_str(text)}}]}")
+                } else { rpc_error(id, 0, "Unknown resource: ${uri}", false) }
+            }
+        },
+        "prompts/get" => if params is .Object { .. } && json_find(params, "name") is .Some(.Str { .. }) && argument_ok(params, "arguments") {
+            rpc_error(id, 0, "Unknown prompt: ${str_arg(params, "name", "")}", false)
+        } else { invalid_params(id) },
+        "resources/subscribe" | "resources/unsubscribe" => if uri_params_ok(params) { rpc_error(id, -32601, "Method not found.", false) } else { invalid_params(id) },
+        "logging/setLevel" => if level_ok(params) { rpc_error(id, -32601, "Method not found.", false) } else { invalid_params(id) },
+        "completion/complete" => if completion_params_ok(params) { rpc_error(id, -32601, "Method not found.", false) } else { invalid_params(id) },
+        _ => invalid_params(id),
+    }
+}

@@ -1,7 +1,85 @@
 /// One task as the API shows it.
 namespace vtodo
 
-fn task_links_json(rows: Vec<LinkedTaskRow>) -> Vec<str> {
+/// One task as the API shows it: the questions for its links, fields, project, people and workspace, and the
+/// typed JSON built from them.
+@derive(sql.Row)
+pub struct TaskLinkItem {
+    pub id: i64
+    pub title: str
+    pub status: str
+    pub completed_at: Option<str>
+    pub is_archived: bool
+}
+
+/// A task id as a query: one known id.
+pub fn task_ref_id(id: i64) -> sql.Query { sql"SELECT $id" }
+
+pub fn ask_task_exists_in(ws: sql.Query, id: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id FROM ${TaskRow.table()} WHERE ${t.id} = $id AND ${t.workspace_id} = (${ws}) LIMIT 1"
+}
+
+pub fn ask_task_row_ref(ref: sql.Query) -> sql.Query {
+    sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} WHERE id = (${ref}) LIMIT 1"
+}
+
+pub fn ask_task_blockers_ref(ref: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let t = TaskRow.c()
+    sql"SELECT ${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.status.of("t")} AS status,
+            ${t.completed_at.of("t")} AS completed_at, ${t.is_archived.of("t")} AS is_archived
+        FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${d.blocker_id.of("d")}
+        WHERE ${d.blocked_id.of("d")} = (${ref.clone()}) ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+pub fn ask_task_blocks_ref(ref: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let t = TaskRow.c()
+    sql"SELECT ${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.status.of("t")} AS status,
+            ${t.completed_at.of("t")} AS completed_at, ${t.is_archived.of("t")} AS is_archived
+        FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${d.blocked_id.of("d")}
+        WHERE ${d.blocker_id.of("d")} = (${ref.clone()}) ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+pub fn ask_task_fields_ref(ref: sql.Query) -> sql.Query {
+    let f = TaskFieldRow.c()
+    sql"SELECT ${TaskFieldRow.cols()} FROM ${TaskFieldRow.table()}
+        WHERE ${f.workspace_id} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = (${ref.clone()}))
+        ORDER BY ${f.order}, ${f.id}"
+}
+
+pub fn ask_task_project_ref(ref: sql.Query) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${p.id} = (SELECT project_id FROM ${TaskRow.table()} WHERE id = (${ref})) LIMIT 1"
+}
+
+pub fn ask_task_people_ref(ref: sql.Query) -> sql.Query {
+    let ws = sql"(SELECT workspace_id FROM ${TaskRow.table()} WHERE id = (${ref}))"
+    ask_workspace_people(ws)
+}
+
+pub fn ask_task_solo_ref(ref: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = (${ref.clone()}))"
+}
+
+/// The six questions after the task row itself: blockers, blocks, fields, project, people, solo count.
+pub fn ask_task_extras_queries(ref: sql.Query) -> Vec<sql.Query> {
+    [
+        ask_task_blockers_ref(ref), ask_task_blocks_ref(ref), ask_task_fields_ref(ref),
+        ask_task_project_ref(ref), ask_task_people_ref(ref), ask_task_solo_ref(ref),
+    ]
+}
+
+/// The seven questions one task JSON needs, in the order `read_task_json` reads them.
+pub fn ask_task_json_queries(ref: sql.Query) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = [ask_task_row_ref(ref)]
+    for q in ask_task_extras_queries(ref) { out.push(q.clone()) }
+    out
+}
+
+pub fn link_items_json(rows: Vec<TaskLinkItem>) -> Vec<str> {
     let out: Vec<str> = []
     for r in rows {
         let open = !r.is_archived && r.completed_at is .None
@@ -13,36 +91,118 @@ fn task_links_json(rows: Vec<LinkedTaskRow>) -> Vec<str> {
     out
 }
 
-fn is_task_mine(viewer: i64, owner_id: i64, assignee_id: i64, ws: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    if viewer <= 0 { return false }
-    if assignee_id == viewer { return true }
-    if assignee_id != 0 { return false }
-    if owner_id == viewer { return true }
-    solo_workspace(ws)?
+/// A field's value as a person reads it.
+pub fn shown_field_value(f: TaskField, v: std.json.Value, people: Vec<PersonRow>) -> str {
+    if f.kind == "select" {
+        let id = value_str(v) ?? ""
+        if id.len() == 0 { return "" }
+        for opt in f.options { if opt.id == id { return opt.label.clone() } }
+        return ""
+    }
+    if f.kind == "checkbox" { return if value_bool(v) ?? false { "Yes" } else { "" } }
+    if f.kind == "person" {
+        let id = value_i64(v) ?? 0
+        if id > 0 { return person_name(people, id) }
+        return ""
+    }
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
 }
 
-/// One task as JSON, with `mine` overriding who counts as its owner when an edit changed the assignee.
-pub fn task_json_mine(o: cf.Durable, row: TaskRow, viewer: i64, now: str, mine: Option<bool>) -> str needs { sql.Db } fails { sql.Error } {
+fn field_value_pairs(fields: Vec<TaskField>, fv_text: str, people: Vec<PersonRow>) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let .Some(doc) = parse_json(fv_text) else { return pairs }
+    let .Object { keys, values } = doc else { return pairs }
+    for f in fields {
+        let key = "f${f.id}"
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                let v = values[i].clone()
+                if !(v is .Null) {
+                    pairs.push((f.name.clone(), json_str(shown_field_value(f.clone(), v, people.clone()))))
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn field_reason_pairs(fields: Vec<TaskField>, fr_text: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let .Some(doc) = parse_json(fr_text) else { return pairs }
+    let .Object { keys, values } = doc else { return pairs }
+    for f in fields {
+        let key = "f${f.id}"
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                let v = values[i].clone()
+                let reason = match v {
+                    .Str { value } => value.clone(),
+                    .Null => "",
+                    _ => json_encode_value(v, false),
+                }
+                if reason.len() > 0 { pairs.push((f.name.clone(), json_str(reason))) }
+            }
+        }
+    }
+    pairs
+}
+
+/// Everything about a task besides its own row that its JSON shows.
+pub struct TaskExtras {
+    pub blockers: Vec<TaskLinkItem> = [],
+    pub blocks: Vec<TaskLinkItem> = [],
+    pub fields: Vec<TaskField> = [],
+    pub project: Option<ProjectRow> = .None,
+    pub people: Vec<PersonRow> = [],
+    pub solo: bool = false,
+}
+
+/// Reads the six answers after the task row: blockers, blocks, fields, project, people, solo count.
+pub fn read_task_extras(mut a: cf.Answers) -> TaskExtras fails { cf.Stop } {
+    let blocker_rows = a.rows<TaskLinkItem>()?
+    let block_rows = a.rows<TaskLinkItem>()?
+    let field_rows = a.rows<TaskFieldRow>()?
+    let project = a.first<ProjectRow>()?
+    let people = a.rows<PersonRow>()?
+    let solo_row = a.first<CountRow>()?
+    let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    TaskExtras { blockers: blocker_rows, blocks: block_rows, fields: fields, project: project, people: people, solo: solo }
+}
+
+/// One task's JSON from its row and extras.
+pub fn task_json_from(row: TaskRow, extras: TaskExtras, viewer: i64, now: str, mine: Option<bool>) -> str {
     let id = row.id
-    let ws = row.workspace_id
+    let blocker_rows = extras.blockers
+    let block_rows = extras.blocks
+    let fields = extras.fields
+    let project = extras.project
+    let people = extras.people
+    let solo = extras.solo
     let proj_id = row.project_id ?? 0
     let assignee_id = row.assignee_id ?? 0
     let owner_id = row.user_id ?? 0
     let claimed_id = row.claimed_by_id ?? 0
     let claim_exp_raw = row.claim_expires_at ?? ""
-    let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && epoch_at(claim_exp_raw)? > epoch_at(now)?
-    let blocked_by = task_links_json(blockers_of(id)?)
-    let blocks = task_links_json(blocked_tasks_of(id)?)
-    let is_blocked = task_is_blocked(id)?
-    let is_mine = match mine {
-        .Some(v) => v,
-        .None => is_task_mine(viewer, owner_id, assignee_id, ws)?,
-    }
+    let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && iso_to_epoch(claim_exp_raw) > iso_to_epoch(now)
+    let is_blocked = false
+    for b in blocker_rows.clone() { if !b.is_archived && b.completed_at is .None { is_blocked = true } }
+    let is_mine = if mine is .Some(v) { v } else { task_is_mine(viewer, owner_id, assignee_id, solo) }
     let tags = parse_json(row.tags) ?? std.json.Value.Null
-    let due_date: str = row.due_date ?? ""
-    let due_time: str = row.due_time ?? ""
-    let custom_fields_json = values_by_name(ws, row.field_values)?
-    let field_reasons_json = reasons_by_name(ws, row.field_reasons)?
+    let due_date = row.due_date ?? ""
+    let due_time = row.due_time ?? ""
+    let project_name = if proj_id > 0 {
+        match project { .Some(p) => p.name.clone(), .None => "" }
+    } else { "" }
+    let assignee_name = if assignee_id > 0 { person_name(people, assignee_id) } else { "" }
+    let claimed_name = if claim_live { person_name(people, claimed_id) } else { "" }
+    let cf_pairs = field_value_pairs(fields, row.field_values, people)
+    let fr_pairs = field_reason_pairs(fields, row.field_reasons)
     let pairs: Vec<(str, str)> = [
         ("id", json_num(id)), ("title", json_str(row.title)), ("notes", json_str(row.notes)),
         ("status", json_str(row.status)), ("order", json_num(row.order)),
@@ -52,34 +212,30 @@ pub fn task_json_mine(o: cf.Durable, row: TaskRow, viewer: i64, now: str, mine: 
         ("tags", json_encode_value(tags, false)),
         ("is_archived", json_bool(row.is_archived)),
         ("project", if proj_id > 0 { json_num(proj_id) } else { json_null() }),
-        ("project_name", if proj_id > 0 { json_str(project_name_of(proj_id)?) } else { json_null() }),
+        ("project_name", if proj_id > 0 { json_str(project_name) } else { json_null() }),
         ("assignee", if assignee_id > 0 { json_num(assignee_id) } else { json_null() }),
-        ("assignee_name", if assignee_id > 0 { json_str(person_display_name(assignee_id)?) } else { json_null() }),
+        ("assignee_name", if assignee_id > 0 { json_str(assignee_name) } else { json_null() }),
         ("is_mine", json_bool(is_mine)),
         ("claimed_by", if claim_live { json_num(claimed_id) } else { json_null() }),
-        ("claimed_by_name", if claim_live { json_str(person_display_name(claimed_id)?) } else { json_null() }),
+        ("claimed_by_name", if claim_live { json_str(claimed_name) } else { json_null() }),
         ("claim_expires_at", if claim_live { json_str(utc_text(claim_exp_raw)) } else { json_null() }),
-        ("blocked_by", json_list(blocked_by)), ("blocks", json_list(blocks)), ("is_blocked", json_bool(is_blocked)),
+        ("blocked_by", json_list(link_items_json(blocker_rows))), ("blocks", json_list(link_items_json(block_rows))),
+        ("is_blocked", json_bool(is_blocked)),
         ("recurrence_days", if row.recurrence_days is .Some(d) { json_num(d) } else { json_null() }),
         ("recurrence_from", json_str(row.recurrence_from)),
         ("created_at", json_str(utc_text(row.created_at))),
         ("updated_at", json_str(utc_text(row.updated_at))),
         ("completed_at", if row.completed_at is .Some(c) { json_str(utc_text(c)) } else { json_null() }),
-        ("custom_fields", custom_fields_json), ("field_reasons", field_reasons_json),
+        ("custom_fields", json_obj(cf_pairs)), ("field_reasons", json_obj(fr_pairs)),
     ]
     json_obj(pairs)
 }
 
-pub fn saved_task_json(o: cf.Durable, row: TaskRow, viewer: i64, now: str) -> str needs { sql.Db } fails { sql.Error } {
-    task_json_mine(o, row, viewer, now, .None)?
-}
-
-fn task_json_by_id(o: cf.Durable, task_id: i64, viewer: i64, now: str, mine: Option<bool>) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = TaskRow.find(task_id)? else { return json_err("task_not_found") }
-    task_json_mine(o, row, viewer, now, mine)?
-}
-
-/// The task with this id as JSON, or an error when it doesn't exist.
-fn task_json_for(o: cf.Durable, task_id: i64, viewer: i64, now: str) -> str needs { sql.Db } fails { sql.Error } {
-    task_json_by_id(o, task_id, viewer, now, .None)?
+/// How a task's change ends: the task as it is left, the answers its JSON needs, and what to
+/// write.
+pub struct TaskPlan {
+    pub row: TaskRow
+    pub extras: TaskExtras
+    pub writes: Vec<sql.Query>
+    pub mine: Option<bool> = .None
 }

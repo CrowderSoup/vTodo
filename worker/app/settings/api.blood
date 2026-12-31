@@ -1,0 +1,69 @@
+/// The API & Agents section: the REST API token, and the agents list.
+namespace vtodo
+
+@derive(sql.Row)
+struct ApiTokenRow { pub key: str }
+
+fn api_queries(uid: i64) -> Vec<sql.Query> {
+    let u = PersonRow.c()
+    let d = DeviceKeyRow.c()
+    let t = ApiKeyRow.c()
+    let kind = "agent"
+    [
+        sql"SELECT ${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.date_joined.of("u")} AS date_joined, (SELECT MAX(${d.last_used_at.of("d")}) FROM ${DeviceKeyRow.table()} d WHERE ${d.user_id.of("d")} = ${u.id.of("u")}) AS last_used_at FROM ${PersonRow.table()} u WHERE ${u.parent_id.of("u")} = $uid AND ${u.kind.of("u")} = $kind",
+        sql"SELECT ${t.key} AS key FROM ${ApiKeyRow.table()} WHERE ${t.user_id} = $uid LIMIT 1",
+    ]
+}
+
+/// GET /settings/api/: the token and the person's agents.
+pub fn api_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    v.shows_messages = true
+    let now_iso = request_time(ctx.req)
+    let kept_agent = v.take_session("_agent_token")
+    let uid = v.visitor.id
+    let k = ApiKeyRow.c()
+    let raw = std.enc.hex_str(trip.random())
+    let fresh = raw[0..40].clone()
+    let writes: Vec<sql.Query> = [
+        sql"INSERT OR IGNORE INTO ${ApiKeyRow.table()} (${k.key}, ${k.created}, ${k.user_id}) VALUES ($fresh, $now_iso, $uid)",
+    ]
+    writes.append_move(v.keep_session())
+    let a = trip.write([], writes, api_queries(uid))?
+    let of = Settings {
+        role: role_name(v.active), can_admin: v.active.can_admin(), can_write: v.active.can_write(),
+        workspace: WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() },
+    }
+    let agents = a.rows<AgentRow>()?
+    let token = a.first<ApiTokenRow>()?
+    of.api_token = match token { .Some(t) => t.key, .None => "" }
+    let keys: Vec<Keyed> = []
+    for i in 0..agents.len() { keys.push(Keyed { idx: i.to_i64(), k1: sort_key(agents[i].display_name.clone()), k2: "", id: agents[i].id }) }
+    for idx in keyed_order(keys) {
+        let r = agents[idx.to_u64()].clone()
+        let name = if r.display_name.len() > 0 { r.display_name } else { r.username }
+        of.agents.push(connected_entry(r.id, name, r.date_joined, r.last_used_at ?? "", v.visitor.timezone, v.today, now_iso))
+    }
+    if kept_agent is .Some(kept) {
+        of.new_token = str_arg(kept, "token", "")
+        of.new_token_agent = str_arg(kept, "agent", "")
+    }
+    let res = render_settings(ctx, v, "api", "API & Agents", of)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// POST /settings/api-token/regenerate/: replace the API token.
+pub fn token_regen(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let uid = v.visitor.id
+    let raw = std.enc.hex_str(trip.random())
+    let fresh = raw[0..40].clone()
+    let now_iso = request_time(ctx.req)
+    let k = ApiKeyRow.c()
+    let writes: Vec<sql.Query> = [
+        sql"DELETE FROM ${ApiKeyRow.table()} WHERE ${k.user_id} = $uid",
+        sql"INSERT INTO ${ApiKeyRow.table()} (${k.key}, ${k.created}, ${k.user_id}) VALUES ($fresh, $now_iso, $uid)",
+    ]
+    v.go(mut trip, "/settings/api/", [], [], writes)?
+}

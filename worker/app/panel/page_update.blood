@@ -1,0 +1,51 @@
+/// The page around the panel, which shows a changed task too.
+namespace vtodo
+
+pub enum PanelPage { Board, List, MyWork, Calendar }
+
+/// The page that the panel is on.
+pub fn panel_page(ctx: PageCtx) -> PanelPage {
+    match path_of_url(ctx.page_url) { "/list/" => .List, "/my-work/" => .MyWork, "/calendar/" => .Calendar, _ => .Board }
+}
+
+fn Visit.calendar_shown(v: Visit) -> CalendarState { calendar_state(calendar_view_at(v.ctx.page_url), v.today) }
+
+/// The questions for `read_page`.
+pub fn Visit.ask_page(v: Visit) -> Vec<sql.Query> {
+    let mine = v.my_work_scope()
+    let me = v.visitor.id
+    match panel_page(v.ctx) {
+        .MyWork => {
+            let soon = date_add_days(v.today, 7)
+            [ask_my_work_groups(me, mine, v.today, soon), ask_later_count(me, mine, soon)]
+        },
+        .Calendar => calendar_queries(me, mine, v.active.id, v.calendar_shown()),
+        .List | .Board => list_questions(v.ctx, sql"SELECT ${v.active.id}"),
+    }
+}
+
+/// The bytes of the page's own answer, in hex.
+pub fn Visit.read_page(v: Visit, mut a: cf.Answers) -> str fails { cf.Stop } {
+    let mine = v.my_work_scope()
+    let page = panel_page(v.ctx)
+    match page {
+        .MyWork => {
+            let rows = a.rows<MyWorkRow>()?
+            let later = if a.first<CountRow>()? is .Some(c) { c.n } else { 0 }
+            my_work_update(my_work_of(rows, later, mine.writable, v.today))
+        },
+        .Calendar => {
+            let tasks = [my_work_task(row, mine.writable) for row in a.rows<MyWorkRow>()?]
+            let undated = if a.first<CalendarCount>()? is .Some(c) { c.n } else { 0 }
+            let statuses = a.rows<CalendarStatus>()?
+            calendar_update(calendar_of(mine, v.sorted_projects(), v.active.can_write(), v.today, v.calendar_shown(), tasks, undated, statuses))
+        },
+        .List | .Board => {
+            let (board, _) = read_board(mut a)?
+            let .Some(board) = board else { return "" }
+            let rows = read_list_rows(board, mut a)?
+            let (shown, _) = list_page_and_shell(v, rows, filter_from_session(v.session_doc(), board.id), if page is .List { .List } else { .Board }, v.today)
+            std.enc.hex_str(web.encode(islands.tasks.Answer.Page(shown)))
+        },
+    }
+}

@@ -1,0 +1,257 @@
+/// Moving a task to another status: what that needs to know, and what it writes.
+namespace vtodo
+
+/// What a move is decided from.
+pub struct Move {
+    pub task: TaskRow
+    pub at: TaskAt
+    /// Whether the status means that it is done. None: the workspace has no such status.
+    is_done: Option<bool>
+    /// Its next copy is there already.
+    has_copy: bool
+    /// The fields that ask for a reason, which a copy starts without.
+    reason_fields: Vec<i64>
+}
+
+@derive(sql.Row)
+priv struct FieldId { id: i64 }
+
+@derive(sql.Row)
+priv struct DoneStatus { is_done: bool }
+
+/// Asks everything that moving task `id` to `status` depends on. `move_in` reads the answers.
+pub fn ask_move(id: i64, status: str, title: Option<str> = .None, days: Option<i64> = .None, from: Option<str> = .None) -> Vec<sql.Query> {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let f = TaskFieldRow.c()
+    let space = sql"(SELECT ${t.workspace_id} FROM ${TaskRow.table()} WHERE ${t.id} = $id)"
+    let same = sql"${t.workspace_id.of("t")} = ${t.workspace_id.of("me")}
+        AND ${t.title.of("t")} = COALESCE($title, ${t.title.of("me")})
+        AND ${t.recurrence_days.of("t")} = COALESCE($days, ${t.recurrence_days.of("me")})
+        AND ${t.recurrence_from.of("t")} = COALESCE($from, ${t.recurrence_from.of("me")})"
+    let is_open = sql"${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0"
+    [
+        sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} WHERE ${t.id} = $id",
+        sql"SELECT ${s.is_done} AS is_done FROM ${TaskStatusRow.table()} WHERE ${s.workspace_id} = ${space.clone()} AND ${s.slug} = $status",
+        sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} me
+            JOIN ${TaskRow.table()} t ON ${same}
+            LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")}
+            WHERE ${t.id.of("me")} = $id AND ${t.id.of("t")} <> $id AND ${is_open} LIMIT 1",
+        sql"SELECT ${f.id} AS id FROM ${TaskFieldRow.table()} WHERE ${f.workspace_id} = ${space} AND ${f.ask_reason} = 1",
+    ]
+}
+
+/// None when there is no such task.
+pub fn move_in(mut a: cf.Answers) -> Option<Move> fails { cf.Stop } {
+    let task = a.first<TaskRow>()?
+    let status = a.first<DoneStatus>()?
+    let has_copy = a.first<FieldId>()? is .Some(_)
+    let reason_fields = [f.id for f in a.rows<FieldId>()?]
+    let is_done: Option<bool> = if status is .Some(s) { .Some(s.is_done) } else { .None }
+    let .Some(row) = task else { return .None }
+    .Some(Move {
+        at: TaskAt { id: row.id, revision: row.revision }, task: row,
+        is_done: is_done, has_copy: has_copy, reason_fields: reason_fields,
+    })
+}
+
+pub fn Move.known(m: Move) -> bool { m.is_done is .Some(_) }
+
+pub fn Move.with_task(m: Move, task: TaskRow) -> Move {
+    Move { task: task.clone(), at: m.at.clone(), is_done: m.is_done, has_copy: m.has_copy, reason_fields: m.reason_fields.clone() }
+}
+
+/// Who moves it, and when. `today` is the day it is where they are.
+pub struct Mover {
+    pub person: i64
+    pub source: str = "web"
+    pub now: str
+    pub today: str
+}
+
+/// What the move writes, or None when the workspace has no such status.
+pub fn Move.writes(m: Move, status: str, by: Mover, mut trip: cf.Trip) -> Option<Vec<sql.Query>> {
+    let .Some(to_done) = m.is_done else { return .None }
+    let t = m.task
+    let effect = status_effect(t.completed_at, t.status, t.previous_status, to_done, by.now)
+    let out: Vec<sql.Query> = [set_task_status(t.id, status, effect.completed_at, effect.previous_status, by.now, effect.clear_claim)]
+    if t.status != status {
+        out.push(add_activity(ActivityNote {
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person,
+            source: by.source.clone(), action: "moved", field: "status", old: t.status.clone(), new: status.clone(), now: by.now.clone(),
+        }.row()))
+    }
+    if effect.complete && !m.has_copy && m.next_copy(by, mut trip) is .Some(next) {
+        out.push(add_task(next))
+        out.push(add_activity_to_new(ActivityNote {
+            task_id: 0, task_owner: next.user_id ?? 0, workspace_id: next.workspace_id,
+            source: "system", action: "created", new: next.title.clone(), now: by.now.clone(),
+        }.row()))
+    }
+    .Some(out)
+}
+
+/// The task as it is left by moving it to `status`, or nothing when the workspace has no such status.
+pub fn Move.status_row(m: Move, status: str, by: Mover) -> Option<TaskRow> {
+    let .Some(to_done) = m.is_done else { return .None }
+    let t = m.task
+    let effect = status_effect(t.completed_at, t.status, t.previous_status, to_done, by.now)
+    .Some(TaskRow {
+        status: status.clone(), completed_at: effect.completed_at, previous_status: effect.previous_status,
+        updated_at: by.now.clone(),
+        claimed_by_id: if effect.clear_claim { .None } else { t.claimed_by_id },
+        claim_expires_at: if effect.clear_claim { .None } else { t.claim_expires_at },
+        ..t.clone()
+    })
+}
+
+/// The next task that a repeating one makes when it is done.
+fn Move.next_copy(m: Move, by: Mover, mut trip: cf.Trip) -> Option<TaskRow> {
+    let t = m.task
+    let days = t.recurrence_days ?? 0
+    if days <= 0 { return .None }
+    let from = if t.recurrence_from == "due_date" { t.due_date.clone() ?? "" } else { by.today.clone() }
+    if from.len() == 0 { from = by.today.clone() }
+    let (values, _) = without_fields(m.reason_fields, t.field_values, t.field_reasons)
+    // SQLite's date() has no date past year 9999.
+    let due = date_add_days(from, days)
+    if due.len() > 10 { due = "" }
+    .Some(TaskRow {
+        id: 0, title: t.title.clone(), notes: t.notes.clone(), status: "backlog", order: 0,
+        due_date: .Some(due), due_time: t.due_time.clone(), duration_minutes: t.duration_minutes, tags: t.tags.clone(),
+        created_at: by.now.clone(), updated_at: by.now.clone(), completed_at: .None, user_id: t.user_id, is_archived: false,
+        recurrence_days: .Some(days), recurrence_from: t.recurrence_from.clone(), previous_status: "",
+        workspace_id: t.workspace_id, assignee_id: .None, claim_expires_at: .None, claimed_by_id: .None,
+        ical_uid: random_uuid(mut trip), project_id: t.project_id, field_reasons: "{}", field_values: values,
+    })
+}
+
+pub fn random_uuid(mut trip: cf.Trip) -> str {
+    let hex = std.enc.hex_str(trip.random())
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+/// The values of moving a task to another status.
+pub struct StatusMoveInput {
+    pub task_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub today: str = ""
+    pub new_status: str = ""
+}
+
+/// Moves a task from the answers to `ask_move` plus its task JSON extras.
+pub fn move_task_in(mut a: cf.Answers, ask: StatusMoveInput, mut trip: cf.Trip) -> TaskPlan fails { Refused, cf.Stop } {
+    let move_ = move_in(mut a)? ?? fail Refused { status: 404, message: "No Task matches the given query." }
+    let extras = read_task_extras(mut a)?
+    if move_.task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    if !move_.known() { fail Refused { status: 422, message: "Invalid status slug." } }
+    let .Some(writes) = move_.writes(ask.new_status, Mover {
+        person: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), today: ask.today.clone(),
+    }, mut trip) else {
+        fail Refused { status: 422, message: "Invalid status slug." }
+    }
+    let .Some(row) = move_.status_row(ask.new_status, Mover {
+        person: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), today: ask.today.clone(),
+    }) else {
+        fail Refused { status: 422, message: "Invalid status slug." }
+    }
+    TaskPlan { row: row, extras: extras, writes: writes, mine: .None }
+}
+
+/// A task that is open now, for deciding whether completing a repeating one makes a copy.
+@derive(sql.Row)
+pub struct MoveCopyRow {
+    pub id: i64
+    pub title: str
+    pub recurrence_days: Option<i64>
+    pub recurrence_from: str
+}
+
+/// The answers a bulk status move reads.
+pub struct BulkMoveRead {
+    pub rows: Vec<TaskRow> = []
+    pub reason_fields: Vec<i64> = []
+    pub open_rows: Vec<MoveCopyRow> = []
+    pub next_id: i64 = 1
+}
+
+/// Asks the selected tasks of `ws` in board order, the reason fields, open tasks, and the next task id.
+pub fn ask_move_many(ws: sql.Query, ids_json: str) -> Vec<sql.Query> {
+    let t = TaskRow.c()
+    let f = TaskFieldRow.c()
+    let s = TaskStatusRow.c()
+    [
+        sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t
+            WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.id.of("t")} IN (SELECT value FROM json_each($ids_json))
+            ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}",
+        sql"SELECT ${f.id} AS id FROM ${TaskFieldRow.table()} WHERE ${f.workspace_id} = (${ws.clone()}) AND ${f.ask_reason} = 1",
+        sql"SELECT ${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.recurrence_days.of("t")} AS recurrence_days,
+                ${t.recurrence_from.of("t")} AS recurrence_from
+            FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s
+                ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")}
+            WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.is_archived.of("t")} = 0
+                AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0
+            ORDER BY ${t.id.of("t")}",
+        ask_next_id("tasks_task"),
+    ]
+}
+
+pub fn read_move_many(mut a: cf.Answers) -> BulkMoveRead fails { cf.Stop } {
+    let rows = a.rows<TaskRow>()?
+    let reason_fields = [f.id for f in a.rows<FieldId>()?]
+    let open_rows = a.rows<MoveCopyRow>()?
+    let next_id = a.first<NextIdRow>()? ?? NextIdRow { id: 1 }
+    BulkMoveRead { rows, reason_fields, open_rows, next_id: next_id.id }
+}
+
+fn status_update_many(ids_json: str, slug: str, now: str, to_done: bool) -> sql.Query {
+    let t = TaskRow.c()
+    if to_done {
+        sql"UPDATE ${TaskRow.table()} SET ${t.status} = $slug,
+                ${t.previous_status} = CASE WHEN ${t.completed_at} IS NULL THEN ${t.status} ELSE ${t.previous_status} END,
+                ${t.completed_at} = COALESCE(${t.completed_at}, $now),
+                ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL, ${t.updated_at} = $now
+            WHERE ${t.id} IN (SELECT value FROM json_each($ids_json))"
+    } else {
+        sql"UPDATE ${TaskRow.table()} SET ${t.status} = $slug,
+                ${t.previous_status} = CASE WHEN ${t.completed_at} IS NULL THEN ${t.previous_status} ELSE '' END,
+                ${t.completed_at} = NULL, ${t.updated_at} = $now
+            WHERE ${t.id} IN (SELECT value FROM json_each($ids_json))"
+    }
+}
+
+/// Moves the tasks that aren't in `slug` yet. A repeating one that gets done leaves its next copy, unless there is one already.
+pub fn move_many_writes(read: BulkMoveRead, slug: str, to_done: bool, by: Mover, mut trip: cf.Trip) -> (Vec<TaskAt>, Vec<sql.Query>) {
+    let moved = [r.clone() for r in read.rows if r.status != slug]
+    if moved.len() == 0 { return ([], []) }
+    let closed = std.Set.new<i64>()
+    let copies: Vec<TaskRow> = []
+    let acts: Vec<TaskActivityRow> = []
+    for t in moved {
+        closed.insert(t.id)
+        acts.push(ActivityNote {
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person, source: by.source.clone(),
+            action: "moved", field: "status", old: t.status.clone(), new: slug.clone(), now: by.now.clone(),
+        }.row())
+        if !to_done || t.completed_at is .Some(_) || (t.recurrence_days ?? 0) <= 0 { continue }
+        let twins = [o.id for o in read.open_rows
+            if o.title == t.title && o.recurrence_days == t.recurrence_days && o.recurrence_from == t.recurrence_from && !closed.contains(o.id)]
+        let twin_copies = [c.id for c in copies
+            if c.title == t.title && c.recurrence_days == t.recurrence_days && c.recurrence_from == t.recurrence_from]
+        if twins.len() + twin_copies.len() > 0 { continue }
+        let one = Move { at: t.at(), task: t.clone(), is_done: .Some(true), has_copy: false, reason_fields: read.reason_fields.clone() }
+        let .Some(copy) = one.next_copy(by, mut trip) else { continue }
+        acts.push(ActivityNote {
+            task_id: read.next_id + copies.len().to_i64(), task_owner: copy.user_id ?? 0, workspace_id: copy.workspace_id,
+            actor_id: 0, source: "system", action: "created", new: copy.title.clone(), now: by.now.clone(),
+        }.row())
+        copies.push(copy)
+    }
+    let writes: Vec<sql.Query> = [status_update_many(task_ids_json([t.id for t in moved]), slug, by.now, to_done)]
+    if copies.len() > 0 { writes.push(insert_tasks_query(copies, read.next_id)) }
+    writes.append_move(add_activities(acts))
+    ([t.at() for t in moved], writes)
+}

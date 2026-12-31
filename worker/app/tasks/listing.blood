@@ -1,0 +1,234 @@
+/// The REST task list: its filters, the rows it asks for, and its JSON.
+namespace vtodo
+
+pub enum ProjectFilter { Any, Inbox, One(i64), Unreadable }
+pub enum AssigneeFilter { Any, Me, Nobody, One(i64), Unreadable }
+
+pub struct TaskFilters {
+    pub project: ProjectFilter = .Any
+    pub assignee: AssigneeFilter = .Any
+    pub claimable_on: bool = false
+    pub open_on: bool = false
+    pub status: str = ""
+    pub tags: Vec<str> = []
+    pub exclude_tags: Vec<str> = []
+    pub field_specs: Vec<str> = []
+}
+
+struct FieldFilter {
+    key: str
+    want: std.json.Value
+    missing: bool
+}
+
+struct DependencyItems {
+    blockers: Map<i64, Vec<TaskLinkItem>>,
+    blocks: Map<i64, Vec<TaskLinkItem>>,
+}
+
+fn project_filter(text: str) -> ProjectFilter {
+    if text.len() == 0 { return .Any }
+    if text == "inbox" { return .Inbox }
+    if is_ascii_digits(text) { .One(parse_ascii_i64(text) ?? 0) } else { .Unreadable }
+}
+
+fn assignee_filter(text: str) -> AssigneeFilter {
+    if text.len() == 0 { return .Any }
+    if text == "me" { return .Me }
+    if text == "none" { return .Nobody }
+    if is_ascii_digits(text) { .One(parse_ascii_i64(text) ?? 0) } else { .Unreadable }
+}
+
+/// Reads the query string once into the filters that the SQL question and the Blood check share.
+pub fn task_filters(qs: str) -> TaskFilters {
+    let project_raw = ""
+    let assignee_raw = ""
+    let claimable_raw = ""
+    let open_raw = ""
+    let status = ""
+    let tags: Vec<str> = []
+    let exclude_tags: Vec<str> = []
+    let field_specs: Vec<str> = []
+    for p in query_pairs(qs) {
+        if p.key == "project" { project_raw = p.val.clone() }
+        else if p.key == "assignee" { assignee_raw = p.val.clone() }
+        else if p.key == "claimable" { claimable_raw = p.val.clone() }
+        else if p.key == "open" { open_raw = p.val.clone() }
+        else if p.key == "status" { status = p.val.clone() }
+        else if p.key == "tags" { tags.push(p.val.clone()) }
+        else if p.key == "exclude_tags" { exclude_tags.push(p.val.clone()) }
+        else if p.key == "field" { field_specs.push(p.val.clone()) }
+    }
+    TaskFilters {
+        project: project_filter(vsuite.lower(vsuite.trim(project_raw))), assignee: assignee_filter(vsuite.lower(vsuite.trim(assignee_raw))),
+        claimable_on: claimable_raw == "1" || claimable_raw == "true",
+        open_on: open_raw == "1" || open_raw == "true",
+        status: status, tags: tags, exclude_tags: exclude_tags, field_specs: field_specs,
+    }
+}
+
+fn ask_list_tasks(ws: sql.Query, actor: sql.Query, now: str, filters: TaskFilters) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let status_filter = filters.status.clone()
+    let conds: Vec<sql.Query> = [sql"${t.workspace_id.of("t")} = (${ws.clone()})"]
+    match filters.project {
+        .Inbox => conds.push(sql"${t.project_id.of("t")} IS NULL"),
+        .One(id) => conds.push(sql"${t.project_id.of("t")} = $id"),
+        .Any | .Unreadable => {},
+    }
+    match filters.assignee {
+        .Me => conds.push(sql"${t.assignee_id.of("t")} = (${actor})"),
+        .Nobody => conds.push(sql"${t.assignee_id.of("t")} IS NULL"),
+        .One(id) => conds.push(sql"${t.assignee_id.of("t")} = $id"),
+        .Any | .Unreadable => {},
+    }
+    if filters.claimable_on {
+        conds.push(sql"(${t.claimed_by_id.of("t")} IS NULL OR ${t.claimed_by_id.of("t")} = 0
+            OR ${t.claim_expires_at.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} = ''
+            OR CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER)
+                <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER))")
+    }
+    if filters.open_on {
+        let done_statuses = sql"SELECT ${s.slug.of("s")} FROM ${TaskStatusRow.table()} s
+            WHERE ${s.workspace_id.of("s")} = (${ws.clone()}) AND ${s.is_done.of("s")} = 1"
+        conds.push(sql"(${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND ${t.status.of("t")} NOT IN (${done_statuses}))")
+    }
+    if status_filter.len() > 0 { conds.push(sql"${t.status.of("t")} = $status_filter") }
+    let whereq = sql.where_all(conds.view_of())
+    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t ${whereq}
+        ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+/// The questions of a task list, in the order `task_list_answer` reads them.
+pub fn ask_task_list_questions(ws: sql.Query, actor: sql.Query, now: str, filters: TaskFilters) -> Vec<sql.Query> {
+    [
+        ask_fields(ws), ask_workspace_people(ws), ask_projects_all(ws),
+        ask_workspace_member_roles(ws), ask_workspace_dependencies(ws),
+        ask_list_tasks(ws, actor, now, filters),
+    ]
+}
+
+fn dependency_items(deps: Vec<DependencyJoin>) -> DependencyItems {
+    let blockers = Map.new<i64, Vec<TaskLinkItem>>()
+    let blocks = Map.new<i64, Vec<TaskLinkItem>>()
+    for r in deps {
+        let b_item = TaskLinkItem {
+            id: r.blocker_id, title: r.b_title.clone(), status: r.b_status.clone(),
+            completed_at: r.b_completed_at.clone(), is_archived: r.b_archived,
+        }
+        let bd: Vec<TaskLinkItem> = match blockers.lookup(r.blocked_id) { .Some(v) => v.clone(), .None => [] }
+        bd.push(b_item)
+        blockers.insert(r.blocked_id, bd)
+        let d_item = TaskLinkItem {
+            id: r.blocked_id, title: r.d_title.clone(), status: r.d_status.clone(),
+            completed_at: r.d_completed_at.clone(), is_archived: r.d_archived,
+        }
+        let bl: Vec<TaskLinkItem> = match blocks.lookup(r.blocker_id) { .Some(v) => v.clone(), .None => [] }
+        bl.push(d_item)
+        blocks.insert(r.blocker_id, bl)
+    }
+    DependencyItems { blockers: blockers, blocks: blocks }
+}
+
+/// The tables and viewer that turn task list rows into JSON.
+pub struct TaskListJSON {
+    pub fields: Vec<TaskField>
+    pub people: Vec<PersonRow>
+    pub projects: Vec<ProjectRow>
+    pub deps: Vec<DependencyJoin>
+    pub solo: bool
+    pub viewer: i64
+    pub now: str
+}
+
+/// The JSON of list rows, sharing one dependency pass and the one task JSON builder.
+pub fn list_tasks_json(rows: Vec<TaskRow>, data: TaskListJSON) -> Vec<str> {
+    let dep_items = dependency_items(data.deps)
+    let items: Vec<str> = []
+    for row in rows {
+        let blockers: Vec<TaskLinkItem> = match dep_items.blockers.lookup(row.id) { .Some(v) => v.clone(), .None => [] }
+        let blocks: Vec<TaskLinkItem> = match dep_items.blocks.lookup(row.id) { .Some(v) => v.clone(), .None => [] }
+        let project: Option<ProjectRow> = .None
+        if row.project_id is .Some(pid) {
+            for p in data.projects.clone() { if p.id == pid { project = .Some(p.clone()) } }
+        }
+        let extras = TaskExtras {
+            blockers: blockers, blocks: blocks, fields: data.fields.clone(), project: project,
+            people: data.people.clone(), solo: data.solo,
+        }
+        items.push(task_json_from(row, extras, data.viewer, data.now.clone(), .None))
+    }
+    items
+}
+
+fn field_filters_from(filters: TaskFilters, fields: Vec<TaskField>, assignable: Vec<PersonRow>) -> Vec<FieldFilter> fails { Refused } {
+    let out: Vec<FieldFilter> = []
+    for spec in filters.field_specs.clone() {
+        let eq: u64 = spec.find("=") ?? spec.len()
+        if eq >= spec.len() {
+            fail Refused { status: 400, name: "field", message: "Use \"Name=Value\", e.g. \"Priority=Critical\"." }
+        }
+        let name = spec[0..eq].clone()
+        let raw_val = spec[eq + 1..spec.len()].clone()
+        let .Some(f) = find_field(fields.clone(), name) else {
+            fail Refused { status: 400, name: "field", message: no_field_message(fields, name.trim()) }
+        }
+        let raw_json = std.json.Value.Str { value: raw_val }
+        match parse_field_value_with(f, raw_json, assignable.clone()) {
+            .Refused { code } => fail Refused { status: 400, name: "field", message: field_parse_error(f, code, raw_json) },
+            .Clear => out.push(FieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
+            .Value { json } => {
+                let want = parse_json(json) ?? std.json.Value.Null
+                out.push(FieldFilter { key: "f${f.id}", want: want, missing: false })
+            },
+        }
+    }
+    out
+}
+
+fn task_passes(row: TaskRow, filters: TaskFilters, field_filters: Vec<FieldFilter>) -> bool {
+    let task_tags = view_tags(row.tags)
+    for want_tag in filters.tags.clone() {
+        if !task_tags.contains(want_tag) { return false }
+    }
+    for ex in filters.exclude_tags.clone() {
+        if task_tags.contains(ex) { return false }
+    }
+    for spec in field_filters.clone() {
+        if spec.missing {
+            if task_has_field(row.clone(), spec.key) { return false }
+        } else if !task_field_eq(row.clone(), spec.key, spec.want) {
+            return false
+        }
+    }
+    true
+}
+
+/// The answered list filters; fails with the value to show beside its name.
+pub fn task_list_answer(mut a: cf.Answers, viewer: i64, now: str, filters: TaskFilters) -> Vec<str> fails { Refused, cf.Stop } {
+    let field_rows = a.rows<TaskFieldRow>()?
+    let people = a.rows<PersonRow>()?
+    let project_rows = a.rows<ProjectRow>()?
+    let roles = a.rows<MemberRoleRow>()?
+    let dependency_rows = a.rows<DependencyJoin>()?
+    let task_rows = a.rows<TaskRow>()?
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let assignable = assignable_people(people, roles)
+    if filters.project is .Unreadable {
+        fail Refused { status: 400, name: "project", message: "Use a project id or \"inbox\"." }
+    }
+    if filters.assignee is .Unreadable {
+        fail Refused { status: 400, name: "assignee", message: "Use a user id, \"me\" or \"none\"." }
+    }
+    let field_filters = field_filters_from(filters, fields, assignable)?
+    let solo = roles.len() == 1
+    let kept: Vec<TaskRow> = []
+    for row in task_rows {
+        if task_passes(row, filters.clone(), field_filters.clone()) { kept.push(row.clone()) }
+    }
+    list_tasks_json(kept, TaskListJSON {
+        fields: fields, people: people, projects: project_rows, deps: dependency_rows,
+        solo: solo, viewer: viewer, now: now.clone(),
+    })
+}

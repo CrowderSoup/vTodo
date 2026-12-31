@@ -1,0 +1,85 @@
+/// A task's files. <file-upload> (static/elements.js) asks where to send one, sends it there, and then says that it's there.
+namespace vtodo
+
+const NO_UPLOAD: str = "That upload wasn't found."
+const NO_FILES_NOW: str = "Attachments aren't available right now."
+
+/// What the API's refusal of a file says.
+fn refusal_words(response: cf.Response) -> str {
+    or_else(str_arg(parse_json(std.text.from_utf8_lossy(response.body.view_of())) ?? std.json.Value.Null, "detail", ""), NO_FILES_NOW)
+}
+
+/// The file with that id, once vUpload has it, or why it can't be attached.
+fn Visit.uploaded(v: Visit, mut trip: cf.Trip, file_id: str) -> Result<AttachmentCompleted, str> needs { cf.Vars } fails { cf.Stop } {
+    if !uploads_enabled() { return .Err(NO_FILES_NOW) }
+    if python_uuid(file_id) != .Some(file_id.clone()) { return .Err(NO_UPLOAD) }
+    try { .Ok(attachment_upload_complete(file_id, v.active.id, mut trip)?) } catch { cf.Stop.Answer { response } => .Err(refusal_words(response)), _ => ? }
+}
+
+fn Visit.file_row(v: Visit, file: AttachmentCompleted, id: i64, file_id: str, task_id: i64, comment_id: Option<i64>) -> AttachmentRow {
+    AttachmentRow {
+        id, file_id: file_id.clone(), original_name: file.filename.clone(), content_type: file.content_type.clone(), size: file.size,
+        created_at: request_time(v.ctx.req), comment_id, task_id, uploaded_by_id: .Some(v.visitor.id), workspace_id: v.active.id, vupload_owner: file.owner.clone(),
+    }
+}
+
+/// POST /tasks/ID/attachments/start/ answers with where to send the file, or `{"error": …}`.
+pub fn start_file_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_attachment_task_in(task_id, asked_workspace(ctx))])?
+    v.must_write()?
+    if a.first<AttachmentTaskRef>()? is .None { fail missing(ctx) }
+    try { start_upload(parse_json(ctx.req.text()) ?? std.json.Value.Null, v.active.id, mut trip)? } catch {
+        cf.Stop.Answer { response } => json_answer(response.status, json_obj([("error", json_str(refusal_words(response)))])),
+        _ => ?,
+    }
+}
+
+/// POST /tasks/ID/attachments/finish/ with the id of a file that was sent.
+pub fn finish_file_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let file_id = posted(ctx).text("file_id")
+    let (v, a) = visit(ctx, mut trip, [ask_attachment_task_in(task_id, asked_workspace(ctx)), ask_file_uses(json_strings([file_id.clone()])), ask_next_id("attachments_attachment")])?
+    v.must_write()?
+    let task = a.first<AttachmentTaskRef>()? ?? fail missing(ctx)
+    let use = a.first<FileUseRow>()?
+    let next = if a.first<NextIdRow>()? is .Some(n) { n.id } else { 1 }
+    if use is .Some(use) { return v.send_task(mut trip, task_id, TaskProblems { file: if use.task_id == task_id { "" } else { NO_UPLOAD } })? }
+    let file = match v.uploaded(mut trip, file_id)? { .Ok(file) => file, .Err(why) => return v.send_task(mut trip, task_id, TaskProblems { file: why })? }
+    let writes = attachment_add_writes(v.file_row(file, next, file_id, task_id, .None), task.user_id ?? 0, "web")
+    let after = trip.write([attachment_save_sure(file_id, task_id, v.active.id, 0)], v.with_session(writes), v.ask_shown(task_id))?
+    v.send_shown(mut after, TaskProblems {})?
+}
+
+/// POST /tasks/ID/attachments/FILE/delete/
+pub fn delete_file_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ws = asked_workspace(ctx)
+    let (v, a) = visit(ctx, mut trip, [ask_attachment_row(id, ws), ask_attachment_task_in(task_id, ws)])?
+    let file = a.first<AttachmentRow>()? ?? fail missing(ctx)
+    let task = a.first<AttachmentTaskRef>()? ?? fail missing(ctx)
+    if file.task_id != task_id { fail missing(ctx) }
+    if !v.may_delete(file.uploaded_by_id) { fail forbidden(ctx) }
+    let writes = attachment_delete_writes(file, task.user_id ?? 0, v.visitor.id, "web", request_time(ctx.req))
+    let after = trip.write([attachment_delete_sure(id)], v.with_session(writes), v.ask_shown(task_id))?
+    v.send_shown(mut after, TaskProblems {})?
+}
+
+/// GET /tasks/ID/attachments/FILE/ goes to the file itself, in whichever of their workspaces it is.
+pub fn task_file_page(ctx: PageCtx, mut trip: cf.Trip, task_id: i64, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [sql"SELECT ${AttachmentRow.cols()} FROM ${AttachmentRow.table()} WHERE id = $id AND task_id = $task_id"])?
+    let file = a.first<AttachmentRow>()? ?? fail missing(ctx)
+    if v.space(file.workspace_id) is .None { fail missing(ctx) }
+    let as_image = posted(ctx).text("inline") == "1" && is_image(file.content_type)
+    try {
+        if !uploads_enabled() { fail refusal(503, NO_FILES_NOW) }
+        let res = page_redirect(iri_to_uri(attachment_download_url(file.file_id, as_image, mut trip)?), ctx.origin)
+        res.headers.set("cache-control", "private, no-store")
+        res.headers.set("referrer-policy", "no-referrer")
+        res
+    } catch {
+        cf.Stop.Answer { response } => {
+            v.shows_messages = true
+            let html = app_page(ctx, "vTodo", v.shell(), v.person()) { v => file_unavailable_view(refusal_words(response), mut v) }
+            v.finish(mut trip, html_page(response.status, html, ctx.origin, true))?
+        },
+        _ => ?,
+    }
+}

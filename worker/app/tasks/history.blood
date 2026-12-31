@@ -32,43 +32,41 @@ fn activity_row(task_pk: i64, task_id: Option<i64>, task_owner: i64, ws: i64, ac
     }
 }
 
-/// Writes one line in a task's history.
-pub fn record_activity(note: ActivityNote) needs { sql.Db } fails { sql.Error } {
-    let row = activity_row(note.task_id, .Some(note.task_id), note.task_owner, note.workspace_id, note.actor_id, note.source, note.action, note.field, note.old, note.new, note.now)
-    insert_activity(row)?
+fn ActivityNote.row(note: ActivityNote) -> TaskActivityRow {
+    activity_row(note.task_id, .Some(note.task_id), note.task_owner, note.workspace_id, note.actor_id, note.source, note.action, note.field, note.old, note.new, note.now)
 }
 
-/// The operation `task_activity`: one task's history lines, with who did each.
-pub fn task_activity(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_pk = i64_arg(args, "task_pk", i64_arg(args, "task_id", 0))
-    let viewer = i64_arg(args, "viewer_id", 0)
-    if viewer <= 0 { return json_err("generic_not_found") }
-    let ws_hdr = i64_arg(args, "workspace_id", 0)
-    let ws = if ws_hdr > 0 { ws_hdr } else { personal_ws(viewer)? }
-    if ws <= 0 || role_in_workspace(viewer, ws)? is .None { return json_err("workspace_not_found") }
-    let rows = activity_for_task(ws, task_pk)?
-    if rows.len() == 0 { rows = activity_for_task_pk(ws, task_pk)? }
-    if rows.len() == 0 && !task_exists_in(task_pk, ws)? { return json_err("generic_not_found") }
-    let items: Vec<str> = []
-    for r in rows {
-        let label = if r.field.starts_with("field:") {
-            let fid = try { std.num.parse_i64(r.field[6..r.field.len()].clone())? } catch { _ => 0 }
-            field_name_of(fid)? ?? "a field"
-        } else { r.field.replace("_", " ") }
-        let actor_name = match r.dn {
-            .Some(d) => if d.len() > 0 { d } else { r.un ?? "" },
-            .None => "",
-        }
-        items.push(json_obj([
-            ("id", json_num(r.id)), ("task", json_num(r.task_pk)),
-            ("actor", if r.actor_id is .Some(_) { json_num(r.actor_id ?? 0) } else { json_null() }),
-            ("actor_name", if r.actor_id is .None { json_null() } else if actor_name.len() > 0 { json_str(actor_name) } else { json_null() }),
-            ("source", json_str(r.source)), ("action", json_str(r.action)),
-            ("field", json_str(r.field)), ("field_label", json_str(label)),
-            ("old_value", json_str(r.old_value)), ("new_value", json_str(r.new_value)),
-            ("created_at", json_str(r.created_at)),
-        ]))
-    }
-    json_list(items)
+@derive(sql.Row)
+pub struct ActivityJoinRow {
+    pub id: i64
+    pub task_pk: i64
+    pub task_id: Option<i64>
+    pub actor_id: Option<i64>
+    pub source: str
+    pub action: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: str
+    pub dn: Option<str>
+    pub un: Option<str>
+    pub field_name: Option<str>
+}
+
+/// One task's history in `ws`, with the actor's names and the field's name when the field is known.
+pub fn ask_task_activity(ws: sql.Query, id: i64) -> sql.Query {
+    let a = TaskActivityRow.c()
+    let u = PersonRow.c()
+    let f = TaskFieldRow.c()
+    let field_id = sql"CASE WHEN ${a.field.of("a")} LIKE 'field:%' THEN CAST(substr(${a.field.of("a")}, 7) AS INTEGER) ELSE NULL END"
+    sql"SELECT ${a.id.of("a")} AS id, ${a.task_pk.of("a")} AS task_pk, ${a.task_id.of("a")} AS task_id,
+            ${a.actor_id.of("a")} AS actor_id, ${a.source.of("a")} AS source, ${a.action.of("a")} AS action,
+            ${a.field.of("a")} AS field, ${a.old_value.of("a")} AS old_value, ${a.new_value.of("a")} AS new_value,
+            ${a.created_at.of("a")} AS created_at, ${u.display_name.of("u")} AS dn, ${u.username.of("u")} AS un,
+            ${f.name.of("f")} AS field_name
+        FROM ${TaskActivityRow.table()} a
+        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.actor_id.of("a")}
+        LEFT JOIN ${TaskFieldRow.table()} f ON ${f.id.of("f")} = ${field_id}
+        WHERE ${a.workspace_id.of("a")} = (${ws}) AND (${a.task_id.of("a")} = $id OR ${a.task_pk.of("a")} = $id)
+        ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
 }

@@ -18,6 +18,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import io.sentry.okhttp.SentryOkHttpInterceptor
 import okhttp3.OkHttpClient
@@ -167,16 +168,26 @@ private data class MoveRequest(@SerialName("new_status") val newStatus: String)
 private data class MoveWorkspaceRequest(val ids: List<Long>, val workspace: Long, val project: Long? = null)
 
 @Serializable
-private data class GoogleClientResponse(@SerialName("client_id") val clientId: String = "")
+private data class AntigenClientResponse(val issuer: String = "", @SerialName("client_id") val clientId: String = "")
 
 @Serializable
-private data class GoogleExchangeRequest(
+private data class AntigenAddresses(
+    @SerialName("authorization_endpoint") val authorizationEndpoint: String = "",
+    @SerialName("token_endpoint") val tokenEndpoint: String = "",
+)
+
+@Serializable
+private data class AntigenTokens(@SerialName("id_token") val idToken: String = "")
+
+@Serializable
+private data class PhoneSignInRequest(
     @SerialName("id_token") val idToken: String,
+    val nonce: String,
     @SerialName("device_name") val deviceName: String,
 )
 
 @Serializable
-private data class GoogleExchangeResponse(val token: String = "")
+private data class PhoneSignInResponse(val token: String = "")
 
 @Serializable
 private data class ErrorBody(val detail: String? = null)
@@ -288,31 +299,43 @@ class VtodoApi(
         return items
     }
 
-    suspend fun fetchGoogleClientId(baseUrl: String): String {
-        val body = try {
-            call(anonymous(baseUrl, "/api/v1/auth/google/").get().build())
+    /** Starts a sign-in: what to remember until the browser is back, and the page to open in it. */
+    suspend fun startSignIn(baseUrl: String): Pair<PendingSignIn, String> {
+        val client = try {
+            decode<AntigenClientResponse>(call(anonymous("$baseUrl/api/v1/auth/antigen/").get().build()))
         } catch (e: VtodoApiException) {
-            throw googleSetupError(e)
+            if (e.httpCode != 404) throw e
+            throw VtodoApiException(404, "This server doesn't support signing in with Antigen yet. Update it, or paste an API token.")
         }
-        val clientId = decode<GoogleClientResponse>(body).clientId
-        if (clientId.isBlank()) {
-            throw VtodoApiException(null, "Google sign-in is not configured on this server.")
-        }
-        return clientId
+        val addresses = decode<AntigenAddresses>(
+            call(anonymous(client.issuer.trimEnd('/') + "/.well-known/openid-configuration").get().build()),
+        )
+        val pending = PendingSignIn(
+            baseUrl = baseUrl,
+            clientId = client.clientId,
+            tokenEndpoint = addresses.tokenEndpoint,
+            state = randomText(),
+            nonce = randomText(),
+            verifier = randomText(),
+        )
+        return pending to antigenPage(addresses.authorizationEndpoint, pending)
     }
 
-    suspend fun exchangeGoogleIdToken(baseUrl: String, idToken: String, deviceName: String): String {
-        val payload = json.encodeToString(GoogleExchangeRequest(idToken, deviceName))
-        val body = try {
-            call(
-                anonymous(baseUrl, "/api/v1/auth/google/")
-                    .post(payload.toRequestBody(jsonMedia))
-                    .build(),
-            )
-        } catch (e: VtodoApiException) {
-            throw googleSetupError(e)
-        }
-        val token = decode<GoogleExchangeResponse>(body).token
+    /** Trades the code that Antigen gave for an ID token, and that for this phone's own API token. */
+    suspend fun finishSignIn(pending: PendingSignIn, code: String, deviceName: String): String {
+        val form = FormBody.Builder()
+            .add("grant_type", "authorization_code")
+            .add("code", code)
+            .add("redirect_uri", ANTIGEN_RETURN)
+            .add("client_id", pending.clientId)
+            .add("code_verifier", pending.verifier)
+            .build()
+        val tokens = decode<AntigenTokens>(call(anonymous(pending.tokenEndpoint).post(form).build()))
+        val payload = json.encodeToString(PhoneSignInRequest(tokens.idToken, pending.nonce, deviceName))
+        val body = call(
+            anonymous("${pending.baseUrl}/api/v1/auth/antigen/").post(payload.toRequestBody(jsonMedia)).build(),
+        )
+        val token = decode<PhoneSignInResponse>(body).token
         if (token.isBlank()) {
             throw VtodoApiException(null, "The server didn't return an API token.")
         }
@@ -397,21 +420,11 @@ class VtodoApi(
         return builder
     }
 
-    private fun anonymous(baseUrl: String, path: String): Request.Builder {
+    private fun anonymous(url: String): Request.Builder {
         return Request.Builder()
-            .url(baseUrl + path)
+            .url(url)
             .header("Accept", "application/json")
             .header("User-Agent", "vtodo-android")
-    }
-
-    private fun googleSetupError(error: VtodoApiException): VtodoApiException {
-        if (error.httpCode == 404) {
-            return VtodoApiException(
-                404,
-                "This server does not support Google sign-in yet. Update it, or paste an API token.",
-            )
-        }
-        return error
     }
 
     private suspend fun call(request: Request, using: OkHttpClient = client): String = withContext(Dispatchers.IO) {

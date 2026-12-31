@@ -1,0 +1,170 @@
+/// The Google Calendar connection: starting it, coming back from Google, and disconnecting.
+namespace vtodo
+
+const GOOGLE_CONNECT_FAILED: str = "Couldn't connect to Google Calendar. Please try again."
+
+/// What a connection needs for the address of its calendar.
+@derive(sql.Row)
+struct GoogleCredential { calendar_id: str, refresh_token_encrypted: str }
+
+struct GoogleLinked { pub encrypted: str = "", pub calendar_id: str = "", pub message: str = "" }
+
+/// The state that this person's session holds, to be sure it is still there when it is taken out.
+fn oauth_state_is(ctx: PageCtx, expected: str) -> sql.Query {
+    let s = SessionRow.c()
+    let key = sha256_hex(ctx.session_token)
+    sql"SELECT COALESCE((SELECT json_extract(${s.session_data}, '$.google_calendar_oauth_state') FROM ${SessionRow.table()} WHERE ${s.session_key} = $key), '') = $expected"
+}
+
+/// The connection of the signed-in person, as the one query in the first trip.
+fn ask_connection(ctx: PageCtx) -> sql.Query {
+    let c = GoogleConnectionRow.c()
+    sql"SELECT ${c.calendar_id} AS calendar_id, ${c.refresh_token_encrypted} AS refresh_token_encrypted FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = ${session_person(ctx)} LIMIT 1"
+}
+
+fn calendar_redirect(v: Visit) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect("/settings/calendar/", v.ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn save_connection(ctx: PageCtx, user_id: i64, cal_id: str, enc: str) -> Vec<sql.Query> {
+    let c = GoogleConnectionRow.c()
+    let now = request_time(ctx.req)
+    [
+        sql"INSERT INTO ${GoogleConnectionRow.table()} (${c.calendar_id}, ${c.refresh_token_encrypted}, ${c.is_active}, ${c.created_at}, ${c.last_synced_at}, ${c.last_sync_error}, ${c.user_id}) VALUES ($cal_id, $enc, 1, $now, NULL, '', $user_id) ON CONFLICT(${c.user_id}) DO UPDATE SET ${c.refresh_token_encrypted} = excluded.${c.refresh_token_encrypted}, ${c.is_active} = 1, ${c.calendar_id} = excluded.${c.calendar_id}, ${c.last_sync_error} = ''",
+    ]
+}
+
+/// GET /integrations/google-calendar/connect/
+pub fn google_connect_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let state = vsuite.b64(trip.random())
+    v.put_session("google_calendar_oauth_state", json_str(state))
+    let _ = trip.write([], v.keep_session(), [])?
+    let callback = "${ctx.origin}/integrations/google-calendar/callback/"
+    let query = form_body([
+        ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
+        ("redirect_uri", callback),
+        ("response_type", "code"),
+        ("scope", "https://www.googleapis.com/auth/calendar"),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+        ("state", state),
+    ])
+    let auth_url = google_auth_url()
+    let sep = if auth_url.contains("?") { "&" } else { "?" }
+    let res = page_redirect("${auth_url}${sep}${query}", ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// Takes what Google answered, and gives the new connection when that worked.
+fn connect_calendar(ctx: PageCtx, code: str, mut trip: cf.Trip) -> GoogleLinked needs { cf.Vars } fails { cf.Stop } {
+    let callback = "${ctx.origin}/integrations/google-calendar/callback/"
+    let form = form_body([
+        ("code", code.clone()),
+        ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
+        ("client_secret", cf.Vars.get("GOOGLE_CLIENT_SECRET") ?? ""),
+        ("redirect_uri", callback),
+        ("grant_type", "authorization_code"),
+    ])
+    let said = match trip.fetch(form_request(google_token_url(), form))? {
+        .Ok(r) => r,
+        .Err(_) => return GoogleLinked { message: GOOGLE_CONNECT_FAILED.clone() },
+    }
+    let body = said.text_body()
+    if said.status != 200 { return GoogleLinked { message: GOOGLE_CONNECT_FAILED.clone() } }
+    let .Some(tok) = parse_json(body) else { return GoogleLinked { message: GOOGLE_CONNECT_FAILED.clone() } }
+    let refresh = str_arg(tok, "refresh_token", "")
+    if refresh.len() == 0 {
+        return GoogleLinked { message: "Google didn't return a refresh token. Remove vtodo's access under myaccount.google.com/permissions and try connecting again." }
+    }
+    let key = cf.Vars.get("INTEGRATIONS_ENCRYPTION_KEY") ?? ""
+    let rnd = trip.random()
+    let enc: Option<str> = if key.len() == 0 { .None } else { fernet_encrypt_at(key, ctx.now_ms / 1000, std.enc.hex_str(rnd[0..16]), refresh) }
+    let .Some(enc) = enc else { return GoogleLinked { message: GOOGLE_CONNECT_FAILED.clone() } }
+    let access = match google_access(refresh, mut trip)? {
+        .Ok(access) => access,
+        .Err(_) => return GoogleLinked { encrypted: enc.clone(), message: GOOGLE_CONNECT_FAILED.clone() },
+    }
+    let created = match google_calendar(access, "POST", "/calendars", json_obj([("summary", json_str("vTodo"))]), mut trip)? {
+        .Ok(said) => said,
+        .Err(_) => return GoogleLinked { encrypted: enc.clone(), message: GOOGLE_CONNECT_FAILED.clone() },
+    }
+    let cal_id = if parse_json(created) is .Some(v) { str_arg(v, "id", "") } else { "" }
+    if cal_id.len() == 0 { return GoogleLinked { encrypted: enc, message: GOOGLE_CONNECT_FAILED.clone() } }
+    GoogleLinked { encrypted: enc, calendar_id: cal_id, message: "" }
+}
+
+fn callback_link(ctx: PageCtx, expected: str, mut trip: cf.Trip) -> GoogleLinked needs { cf.Vars } fails { cf.Stop } {
+    let state = ctx.req.query("state") ?? ""
+    let code = ctx.req.query("code") ?? ""
+    if code.len() == 0 || state.len() == 0 || expected.len() == 0 || !std.crypto.ct_eq(std.bytes.of_str(state), std.bytes.of_str(expected)) {
+        return GoogleLinked { message: "Google Calendar connection failed. Please try again." }
+    }
+    connect_calendar(ctx, code, mut trip)?
+}
+
+fn callback_writes(ctx: PageCtx, user_id: i64, linked: GoogleLinked, move keep: Vec<sql.Query>) -> Vec<sql.Query> {
+    if linked.encrypted.len() > 0 { keep.append_move(save_connection(ctx, user_id, linked.calendar_id, linked.encrypted)) }
+    keep
+}
+
+fn state_checks(ctx: PageCtx, expected: str) -> Vec<sql.Query> {
+    if expected.len() > 0 { return [oauth_state_is(ctx, expected)] }
+    []
+}
+
+/// GET /integrations/google-calendar/callback/
+pub fn google_callback_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let popped = v.take_session("google_calendar_oauth_state")
+    let expected = match popped { .Some(.Str { value }) => value, _ => "" }
+    let linked = callback_link(ctx, expected, mut trip)?
+    if linked.message.len() == 0 { v.say("Connected Google Calendar.") } else { v.say_error(linked.message) }
+    let writes = callback_writes(ctx, v.visitor.id, linked, v.keep_session())
+    let sure = state_checks(ctx, expected)
+    let _ = trip.write(sure, writes, [])?
+    calendar_redirect(v)
+}
+
+/// Removes the Google links of the owner's personal tasks.
+fn delete_calendar_links(user_id: i64) -> sql.Query {
+    let l = ExternalLinkRow.c()
+    let t = TaskRow.c()
+    let w = WorkspaceRow.c()
+    sql"DELETE FROM ${ExternalLinkRow.table()} WHERE ${l.provider} = 'google_calendar' AND ${l.task_id} IN (SELECT ${t.id.of("t")} FROM ${TaskRow.table()} AS t JOIN ${WorkspaceRow.table()} AS w ON ${w.id.of("w")} = ${t.workspace_id.of("t")} WHERE ${w.owner_id.of("w")} = $user_id AND ${w.kind.of("w")} = 'personal')"
+}
+
+fn delete_calendar_connection(user_id: i64) -> sql.Query {
+    let c = GoogleConnectionRow.c()
+    sql"DELETE FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = $user_id"
+}
+
+/// Any method on /integrations/google-calendar/disconnect/
+pub fn google_disconnect_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let more: Vec<sql.Query> = if ctx.method == "POST" { [ask_connection(ctx)] } else { [] }
+    let (v, a) = visit(ctx, mut trip, more)?
+    if ctx.method != "POST" { return other_method(ctx, "POST, OPTIONS") }
+    let connection = a.first<GoogleCredential>()?
+    if connection is .Some(conn) {
+        if decrypt_refresh(conn.refresh_token_encrypted) is .Some(refresh) {
+            if conn.calendar_id.len() > 0 {
+                if google_access(refresh, mut trip)? is .Ok(access) {
+                    let _ = google_calendar(access, "DELETE", "/calendars/${cf.url_encode(conn.calendar_id)}", "", mut trip)?
+                }
+            }
+            let revoke = form_body([("token", refresh)])
+            let _ = trip.fetch(form_request(google_revoke_url(), revoke))?
+        }
+    }
+    let writes: Vec<sql.Query> = [
+        delete_calendar_links(v.visitor.id),
+        delete_calendar_connection(v.visitor.id),
+    ]
+    if connection is .Some(_) { v.say("Disconnected Google Calendar.") }
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    calendar_redirect(v)
+}

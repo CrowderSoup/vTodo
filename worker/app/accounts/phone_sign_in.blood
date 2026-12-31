@@ -1,0 +1,71 @@
+/// Signing in on a phone: the app shows the ID token that it got from Antigen, and gets a token of vTodo's.
+namespace vtodo
+
+/// GET /api/v1/auth/antigen/: what the app needs to ask Antigen for an ID token.
+pub fn antigen_config() -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (issuer, client) = antigen_phone_client()?
+    json_answer(200, json_obj([("issuer", json_str(issuer)), ("client_id", json_str(client))]))
+}
+
+/// POST /api/v1/auth/antigen/
+pub fn sign_in_with_antigen(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (issuer, client) = antigen_phone_client()?
+    let body = parse_json(ctx.req.text()) ?? std.json.Value.Null
+    let token = shown_id_token(body)?
+    let server = discover_server(mut trip, issuer)? ?? fail refusal(503, "Couldn't reach Antigen to check that sign-in.")
+    let nonce = vsuite.trim(str_arg(body, "nonce", ""))
+    let verified = verify_token(mut trip, token, server, client, nonce, |keys: bool, code: str| token_refused(keys, code))?
+    give_phone_token(ctx, mut trip, body, issuer, verified.sub, verified.claims)?
+}
+
+/// The phone app is a client of its own in Antigen: unlike the website it can't keep a secret.
+priv fn antigen_phone_client() -> (str, str) needs { cf.Vars } fails { cf.Stop } {
+    let issuer = antigen_issuer()
+    let client = cf.Vars.get("ANTIGEN_PHONE_CLIENT_ID") ?? ""
+    if issuer.len() == 0 || client.len() == 0 { fail refusal(503, "Antigen sign-in is not configured on this server.") }
+    (issuer, client)
+}
+
+priv fn shown_id_token(body: std.json.Value) -> str fails { cf.Stop } {
+    let token = vsuite.trim(str_arg(body, "id_token", ""))
+    if token.len() == 0 { fail refusal(401, "Antigen didn't accept that sign-in. Try again.") }
+    token
+}
+
+/// `keys`: it's not the token, but the keys to check it with couldn't be read.
+priv fn token_refused(keys: bool, code: str) -> cf.Response {
+    let why = if keys { "Couldn't reach Antigen to check that sign-in." } else { "Antigen didn't accept that sign-in. Try again." }
+    let res = json_answer(if keys { 503 } else { 401 }, json_obj([("detail", json_str(why))]))
+    res.log = code.clone()
+    res
+}
+
+/// Finds or makes their account, by the same rules as on the website, and gives the phone its own token.
+priv fn give_phone_token(ctx: PageCtx, mut trip: cf.Trip, body: std.json.Value, issuer: str, sub: str, claims: std.json.Value) -> cf.Response fails { cf.Stop } {
+    let now = request_time(ctx.req)
+    let ask = AccountAsk {
+        issuer: issuer.clone(), sub: sub.clone(), claims: phone_claims(issuer, sub, claims),
+        picture: vsuite.text_at(claims, "picture") ?? "", now: now.clone(),
+    }
+    let plan = account_plan(ask, mut trip, |_origin: str, _status: i64, kind: str| json_answer(403, json_obj([("detail", json_str(refusal_message(kind)))])))?
+    let token = "vtd_${random_hex_of(mut trip, 32)}"
+    let device_name = trim_bytes(vsuite.trim(str_arg(body, "device_name", "")), 100)
+    plan.writes.push(write_device_token(plan.person, device_name, sha256_hex(token), now))
+    trip.write(plan.sure, plan.writes, [])?
+    json_answer(200, json_obj([("token", json_str(token))]))
+}
+
+priv fn phone_claims(issuer: str, sub: str, v: std.json.Value) -> vsuite.Claims {
+    // Some send "true" as text.
+    let verified = match vsuite.value_at(v, "email_verified") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => vsuite.lower(value) == "true",
+        _ => false,
+    }
+    vsuite.Claims {
+        issuer: issuer.clone(), sub: sub.clone(), email_verified: verified,
+        username: vsuite.text_at(v, "preferred_username") ?? "", name: vsuite.text_at(v, "name") ?? "",
+        given_name: vsuite.text_at(v, "given_name") ?? "", family_name: vsuite.text_at(v, "family_name") ?? "",
+        email_raw: vsuite.text_at(v, "email") ?? "",
+    }
+}

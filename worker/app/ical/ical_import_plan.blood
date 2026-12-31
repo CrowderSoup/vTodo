@@ -10,33 +10,6 @@ pub struct ImportPlan {
     pub reason: str
 }
 
-fn optional_text(item: std.json.Value, key: str) -> Option<str> {
-    match json_at(item, key) {
-        .Str { value } => if value.len() > 0 { .Some(value) } else { .None },
-        _ => .None,
-    }
-}
-
-fn has_uid(item: std.json.Value) -> bool {
-    json_at(item, "uid") is .Str { .. }
-}
-
-fn item_uid(item: std.json.Value) -> str {
-    match json_at(item, "uid") { .Str { value } => value, _ => "" }
-}
-
-fn item_tags_json(item: std.json.Value) -> str {
-    json_encode_value(json_at(item, "tags"), false)
-}
-
-fn item_tags_python_join(item: std.json.Value) -> str {
-    let parts = match json_at(item, "tags") {
-        .List { items } => [python_scalar_text(items[i].clone()) for i in 0..items.len()],
-        _ => [],
-    }
-    std.text.join(parts, ", ")
-}
-
 fn time_parts(s: str) -> (str, i64) {
     // returns (HH:MM:SS, microseconds)
     if s.len() < 8 { return ("00:00:00", 0) }
@@ -70,72 +43,6 @@ fn completed_seconds(s: str) -> str {
     if s.len() >= 19 { s[0..19].clone() } else { s.clone() }
 }
 
-fn item_field_changes(row: TaskRow, item: std.json.Value, force_open: bool) -> Vec<str> {
-    let changes: Vec<str> = []
-    if row.title != str_arg(item, "title", "") { changes.push("title") }
-    if note_norm(row.notes) != note_norm(str_arg(item, "notes", "")) { changes.push("notes") }
-    let old_tags = match parse_json(row.tags) { .Some(v) => v, .None => std.json.Value.Null }
-    if json_encode_value(old_tags, false) != json_encode_value(json_at(item, "tags"), false) {
-        changes.push("tags")
-    }
-    let old_due = row.due_date.clone()
-    let new_due = optional_text(item, "due_date")
-    let due_same = match old_due {
-        .Some(a) => match new_due { .Some(b) => a == b, .None => false },
-        .None => new_due is .None,
-    }
-    if !due_same { changes.push("due_date") }
-    let old_time = row.due_time.clone()
-    let new_time = optional_text(item, "due_time")
-    let time_same = match old_time {
-        .Some(a) => match new_time { .Some(b) => time_equal(a, b), .None => false },
-        .None => new_time is .None,
-    }
-    if !time_same { changes.push("due_time") }
-    let old_dur = row.duration_minutes ?? -1
-    let new_dur = if json_at(item, "duration_minutes") is .Null { -1 } else { i64_arg(item, "duration_minutes", -1) }
-    if old_dur != new_dur { changes.push("duration_minutes") }
-    if row.is_archived != (value_bool(json_at(item, "is_archived")) ?? false) {
-        changes.push("is_archived")
-    }
-    let rec_known = value_bool(json_at(item, "recurrence_known")) ?? true
-    let rec_days: Option<i64> = if json_at(item, "recurrence_days") is .Null {
-        .None
-    } else {
-        .Some(i64_arg(item, "recurrence_days", 0))
-    }
-    if rec_known {
-        let old_rec = row.recurrence_days
-        let rec_same = match old_rec {
-            .Some(a) => match rec_days { .Some(b) => a == b, .None => false },
-            .None => rec_days is .None,
-        }
-        if !rec_same { changes.push("recurrence_days") }
-        if rec_days is .Some(d) && d != 0 {
-            let new_rf = optional_text(item, "recurrence_from") ?? "due_date"
-            if row.recurrence_from != new_rf { changes.push("recurrence_from") }
-        }
-    }
-    let is_done = row.completed_at is .Some(_)
-    let item_done = if force_open { false } else { value_bool(json_at(item, "done")) ?? false }
-    let done_change = if item_done != is_done {
-        true
-    } else if item_done {
-        let comp_opt: Option<str> = if force_open { .None } else { optional_text(item, "completed_at") }
-        match comp_opt {
-            .Some(ic) => {
-                let old_comp = row.completed_at.clone() ?? ""
-                completed_seconds(old_comp) != completed_seconds(ic)
-            },
-            .None => false,
-        }
-    } else { false }
-    if done_change {
-        changes.push(if item_done { "done" } else { "reopened" })
-    }
-    changes
-}
-
 fn has_done_status(statuses: Vec<TaskStatusRow>) -> bool {
     [i for i in 0..statuses.len() if statuses[i].is_done].len() > 0
 }
@@ -159,6 +66,92 @@ fn reopen_status_slug(statuses: Vec<TaskStatusRow>, previous: str) -> str {
     open_status_slug(statuses)
 }
 
-fn list_has_text(xs: Vec<str>, want: str) -> bool {
-    xs.contains(want.clone())
+fn nonempty_text(v: Option<str>) -> Option<str> {
+    match v { .Some(s) => if s.len() > 0 { .Some(s.clone()) } else { .None }, .None => .None }
+}
+
+fn option_text(n: Option<i64>) -> str { match n { .Some(v) => "${v}", .None => "" } }
+
+fn imported(row: CalendarTask, item: IcalItem, force_open: bool, statuses: Vec<TaskStatusRow>, now: str) -> CalendarTask {
+    let item_done = !force_open && item.done
+    let was_done = row.completed_at is .Some(_)
+    let completed_at: Option<str> = if item_done {
+        match item.completed_at {
+            .Some(ic) => if was_done && completed_seconds(row.completed_at ?? "") == completed_seconds(ic) { row.completed_at.clone() } else { .Some(ic.clone()) },
+            .None => if was_done { row.completed_at.clone() } else { .Some(now.clone()) },
+        }
+    } else if was_done { .None } else { row.completed_at }
+    let status = if item_done {
+        if was_done { row.status.clone() } else { done_status_slug(statuses) }
+    } else if was_done { reopen_status_slug(statuses, row.previous_status) } else { row.status.clone() }
+    let previous_status = if item_done {
+        if was_done { row.previous_status.clone() } else { row.status.clone() }
+    } else if was_done { "" } else { row.previous_status.clone() }
+    let recurrence_from = if item.recurrence_known && item.recurrence_days is .Some(d) && d != 0 { (item.recurrence_from ?? "due_date").clone() } else { row.recurrence_from.clone() }
+    CalendarTask {
+        id: row.id, revision: row.revision, title: item.title.clone(), notes: item.notes.clone(), tags: json_strings(item.tags),
+        due_date: nonempty_text(item.due_date), due_time: nonempty_text(item.due_time),
+        duration_minutes: item.duration_minutes, is_archived: item.is_archived,
+        recurrence_days: if item.recurrence_known { item.recurrence_days } else { row.recurrence_days },
+        recurrence_from, status, previous_status, completed_at,
+        user_id: row.user_id, ical_uid: row.ical_uid.clone(), ord: row.ord, created_at: row.created_at.clone(),
+    }
+}
+
+struct ImportRun {
+    ws: i64,
+    actor: i64,
+    source_low: str,
+    now: str,
+    dry_run: bool,
+    statuses: Vec<TaskStatusRow>,
+    force_open: bool,
+    open_slug: str,
+    order_i: i64,
+}
+
+fn activity_line(old: CalendarTask, run: ImportRun, action: str, field: str, old_value: str, new_value: str) -> TaskActivityRow {
+    TaskActivityRow {
+        id: 0, task_pk: old.id, source: run.source_low.clone(), action: action.clone(), field: field.clone(),
+        old_value: cut_activity_value(old_value), new_value: cut_activity_value(new_value),
+        created_at: run.now.clone(), actor_id: if run.actor > 0 { .Some(run.actor) } else { .None },
+        task_id: .Some(old.id), workspace_id: run.ws, user_id: if (old.user_id ?? 0) > 0 { old.user_id } else { .None },
+    }
+}
+
+fn changes_between(old: CalendarTask, want: CalendarTask, item: IcalItem, run: ImportRun) -> (Vec<str>, Vec<TaskActivityRow>) {
+    let title = old.title != want.title
+    let notes = note_norm(old.notes) != note_norm(want.notes)
+    let tags = json_encode_value(parse_json(old.tags) ?? std.json.Value.Null, false) != want.tags
+    let due_date = old.due_date != want.due_date
+    let time_same = match old.due_time { .Some(a) => match want.due_time { .Some(b) => time_equal(a, b), .None => false }, .None => want.due_time is .None }
+    let due_time = !time_same
+    let duration = old.duration_minutes != want.duration_minutes
+    let archived = old.is_archived != want.is_archived
+    let rec_days = item.recurrence_known && old.recurrence_days != want.recurrence_days
+    let rec_from = item.recurrence_known && old.recurrence_from != want.recurrence_from
+    let completed = old.completed_at != want.completed_at
+    let fields: Vec<str> = []
+    if title { fields.push("title") }
+    if notes { fields.push("notes") }
+    if tags { fields.push("tags") }
+    if due_date { fields.push("due_date") }
+    if due_time { fields.push("due_time") }
+    if duration { fields.push("duration_minutes") }
+    if archived { fields.push("is_archived") }
+    if rec_days { fields.push("recurrence_days") }
+    if rec_from { fields.push("recurrence_from") }
+    if completed { fields.push(if want.completed_at is .Some(_) { "done" } else { "reopened" }) }
+    let lines: Vec<TaskActivityRow> = []
+    if title { lines.push(activity_line(old, run, "updated", "title", old.title, want.title)) }
+    if notes { lines.push(activity_line(old, run, "updated", "notes", "", "")) }
+    if due_date { lines.push(activity_line(old, run, "updated", "due_date", old.due_date ?? "", want.due_date ?? "")) }
+    if due_time { lines.push(activity_line(old, run, "updated", "due_time", old.due_time ?? "", want.due_time ?? "")) }
+    if duration { lines.push(activity_line(old, run, "updated", "duration_minutes", option_text(old.duration_minutes), option_text(want.duration_minutes))) }
+    if tags { lines.push(activity_line(old, run, "updated", "tags", tags_text(old.tags), tags_text(want.tags))) }
+    if rec_days { lines.push(activity_line(old, run, "updated", "recurrence_days", option_text(old.recurrence_days), option_text(want.recurrence_days))) }
+    if rec_from { lines.push(activity_line(old, run, "updated", "recurrence_from", old.recurrence_from, want.recurrence_from)) }
+    if archived { lines.push(activity_line(old, run, if want.is_archived { "archived" } else { "unarchived" }, "", "", "")) }
+    if completed && old.status != want.status { lines.push(activity_line(old, run, "moved", "status", old.status, want.status)) }
+    (fields, lines)
 }

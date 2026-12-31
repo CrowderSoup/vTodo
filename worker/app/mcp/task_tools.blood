@@ -1,0 +1,148 @@
+/// Task tools that need more than one API call.
+namespace vtodo
+
+fn tasks_query(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let pairs: Vec<(str, str)> = []
+    if json_find(args, "custom_fields") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let val = match values[i].clone() { .Null => "", .Str { value } => value, .Bool { value } => if value { "True" } else { "False" }, .Number { value } => value.text.clone(), other => json_encode_value(other, false) }
+            pairs.push(("field", "${keys[i]}=${val}"))
+        }
+    }
+    let project = json_at(args, "project")
+    if !(project is .Null) {
+        let pid = pick_project(mut b, mut trip, project)?
+        if pid == 0 { pairs.push(("project", "inbox")) } else { pairs.push(("project", "${pid}")) }
+    }
+    if arg_str(args, "status") is .Some(st) { if st.len() > 0 { pairs.push(("status", st)) } }
+    for t in arg_str_list(args, "tags") { pairs.push(("tags", t.clone())) }
+    for t in arg_str_list(args, "exclude_tags") { pairs.push(("exclude_tags", t.clone())) }
+    if arg_str(args, "assignee") is .Some(a) { if a.len() > 0 { pairs.push(("assignee", a)) } }
+    if arg_bool(args, "claimable", false) { pairs.push(("claimable", "true")) }
+    let q = query_string(pairs)
+    if q.len() > 0 { "/api/v1/tasks/?${q}" } else { "/api/v1/tasks/" }
+}
+
+fn tasks_kept(data: std.json.Value, statuses: std.json.Value, args: std.json.Value) -> str {
+    let include_archived = arg_bool(args, "include_archived", false)
+    let include_done = arg_bool(args, "include_done", false)
+    let status_arg = arg_str(args, "status").unwrap_or("")
+    let hide_done = status_arg.len() == 0 && !include_done
+    let done_slugs: Vec<str> = if hide_done && statuses is .List { items } { [str_arg(items[i], "slug", "") for i in 0..items.len() if value_bool(json_at(items[i], "is_done")) ?? false] } else { [] }
+    let kept: Vec<str> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if !include_archived && (value_bool(json_at(it, "is_archived")) ?? false) { continue }
+            if hide_done && done_slugs.contains(str_arg(it, "status", "")) { continue }
+            kept.push(json_encode_value(it, false))
+        }
+    }
+    python_pretty(json_list(kept))
+}
+
+pub fn tool_list_tasks(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let path = tasks_query(mut b, mut trip, args)?
+    let data = b.json(mut trip, "GET", path, "")?
+    let status_arg = arg_str(args, "status").unwrap_or("")
+    let statuses = if status_arg.len() == 0 && !arg_bool(args, "include_done", false) { b.json(mut trip, "GET", "/api/v1/statuses/", "")? } else { std.json.Value.Null }
+    tasks_kept(data, statuses, args)
+}
+
+pub fn tool_create_task(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let assignee: Option<i64> = .None
+    if !arg_is_null(args, "assignee") { assignee = .Some(pick_assignee(mut b, mut trip, json_at(args, "assignee"))?) }
+    let project = if arg_is_null(args, "project") { 0 } else { pick_project(mut b, mut trip, json_at(args, "project"))? }
+    let pairs: Vec<(str, str)> = [("title", json_str(arg_str(args, "title").unwrap_or("")))]
+    for key in ["custom_fields", "field_reasons"] {
+        if json_find(args, key) is .Some(.Object { keys, .. }) { if keys.len() > 0 { pairs.push((key.clone(), json_encode_value(json_at(args, key), false))) } }
+    }
+    if project != 0 { pairs.push(("project", json_num(project))) }
+    for key in ["notes", "status", "due_date", "due_time"] { if arg_str(args, key) is .Some(s) { pairs.push((key.clone(), json_str(s))) } }
+    if arg_int(args, "duration_minutes") is .Some(n) { pairs.push(("duration_minutes", json_num(n))) }
+    if json_find(args, "tags") is .Some(.List { .. }) { pairs.push(("tags", json_encode_value(json_at(args, "tags"), false))) }
+    if arg_int(args, "recurrence_days") is .Some(n) { pairs.push(("recurrence_days", json_num(n))) }
+    if arg_str(args, "recurrence_from") is .Some(s) { pairs.push(("recurrence_from", json_str(s))) }
+    if assignee is .Some(a) { pairs.push(("assignee", json_num(a))) }
+    let task = b.json(mut trip, "POST", "/api/v1/tasks/", json_pairs_to_obj(pairs))?
+    let blocked_by = arg_int_list(args, "blocked_by")
+    let blocks = arg_int_list(args, "blocks")
+    if blocked_by.len() == 0 && blocks.len() == 0 { return python_pretty(json_encode_value(task, false)) }
+    with_links(mut b, mut trip, i64_arg(task, "id", 0), LinkChanges { add_blocked_by: blocked_by, add_blocks: blocks })?
+}
+
+pub fn tool_update_task(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let task_id = arg_int(args, "id").unwrap_or(0)
+    let fields: Vec<(str, str)> = []
+    if arg_str(args, "title") is .Some(s) { fields.push(("title", json_str(s))) }
+    if arg_bool(args, "clear_notes", false) { fields.push(("notes", json_str(""))) }
+    else if arg_str(args, "notes") is .Some(s) { fields.push(("notes", json_str(s))) }
+    if arg_str(args, "status") is .Some(s) { fields.push(("status", json_str(s))) }
+    let clear_due_date = arg_bool(args, "clear_due_date", false)
+    if clear_due_date { fields.push(("due_date", "null")); fields.push(("due_time", "null")) } else {
+        if arg_str(args, "due_date") is .Some(s) { fields.push(("due_date", json_str(s))) }
+        if arg_bool(args, "clear_due_time", false) { fields.push(("due_time", "null")) } else if arg_str(args, "due_time") is .Some(s) { fields.push(("due_time", json_str(s))) }
+    }
+    if arg_bool(args, "clear_duration", false) { fields.push(("duration_minutes", "null")) }
+    else if arg_int(args, "duration_minutes") is .Some(n) { fields.push(("duration_minutes", json_num(n))) }
+    if json_find(args, "tags") is .Some(.List { .. }) { fields.push(("tags", json_encode_value(json_at(args, "tags"), false))) }
+    if json_find(args, "archived") is .Some(.Bool { value }) { fields.push(("is_archived", given_bool(value))) }
+    if arg_bool(args, "clear_recurrence", false) { fields.push(("recurrence_days", "null")) }
+    else if arg_int(args, "recurrence_days") is .Some(n) { fields.push(("recurrence_days", json_num(n))) }
+    if arg_str(args, "recurrence_from") is .Some(s) { fields.push(("recurrence_from", json_str(s))) }
+    if arg_bool(args, "clear_assignee", false) { fields.push(("assignee", "null")) }
+    else if !arg_is_null(args, "assignee") { fields.push(("assignee", json_num(pick_assignee(mut b, mut trip, json_at(args, "assignee"))?))) }
+    if !arg_is_null(args, "project") {
+        let p = pick_project(mut b, mut trip, json_at(args, "project"))?
+        fields.push(("project", if p > 0 { json_num(p) } else { "null" }))
+    }
+    for key in ["custom_fields", "field_reasons"] {
+        if json_find(args, key) is .Some(.Object { keys, .. }) { if keys.len() > 0 { fields.push((key.clone(), json_encode_value(json_at(args, key), false))) } }
+    }
+    let links = LinkChanges { add_blocked_by: arg_int_list(args, "add_blocked_by"), remove_blocked_by: arg_int_list(args, "remove_blocked_by"), add_blocks: arg_int_list(args, "add_blocks"), remove_blocks: arg_int_list(args, "remove_blocks") }
+    let linking = links.add_blocked_by.len() + links.remove_blocked_by.len() + links.add_blocks.len() + links.remove_blocks.len() > 0
+    if fields.len() > 0 || !linking {
+        let task = b.json(mut trip, "PATCH", "/api/v1/tasks/${task_id}/", json_pairs_to_obj(fields))?
+        if !linking { return python_pretty(json_encode_value(task, false)) }
+    }
+    with_links(mut b, mut trip, task_id, links)?
+}
+
+struct LinkChanges {
+    add_blocked_by: Vec<i64> = []
+    remove_blocked_by: Vec<i64> = []
+    add_blocks: Vec<i64> = []
+    remove_blocks: Vec<i64> = []
+}
+
+fn with_links(mut b: McpBridge, mut trip: cf.Trip, task_id: i64, changes: LinkChanges) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let errors: Vec<str> = []
+    let steps: Vec<(str, str, str, Vec<i64>)> = [
+        ("DELETE", "blocked-by", "remove blocked by", changes.remove_blocked_by.clone()),
+        ("DELETE", "blocks", "remove blocks", changes.remove_blocks.clone()),
+        ("POST", "blocked-by", "blocked by", changes.add_blocked_by.clone()),
+        ("POST", "blocks", "blocks", changes.add_blocks.clone()),
+    ]
+    for step in steps {
+        for other in step.3 {
+            let res = b.raw(mut trip, step.0, if step.0 == "DELETE" { "/api/v1/tasks/${task_id}/${step.1}/${other}/" } else { "/api/v1/tasks/${task_id}/${step.1}/" }, if step.0 == "DELETE" { "" } else { "{\"task\":${other}}" })?
+            if res.status >= 400 { errors.push("${step.2} #${other}: ${mcp_err_text(McpErr { status: res.status, detail: mcp_error_detail(res.text) })}") }
+        }
+    }
+    let task = b.json(mut trip, "GET", "/api/v1/tasks/${task_id}/", "")?
+    if errors.len() == 0 { return python_pretty(json_encode_value(task, false)) }
+    python_pretty("{\"task\":${json_encode_value(task, false)},\"errors\":${json_list([json_str(e) for e in errors])}}")
+}
+
+pub fn tool_move_to_workspace(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    let current = b.ws; b.ws = 0
+    let target0 = pick_workspace(mut b, mut trip, json_at(args, "to"))?
+    b.ws = current
+    let target = if target0 == 0 { first_personal_workspace(mut b, mut trip)? } else { target0 }
+    let project_id: i64 = -1
+    if !arg_is_null(args, "project") { b.ws = target; project_id = pick_project(mut b, mut trip, json_at(args, "project"))?; b.ws = current }
+    let ids = arg_int_list(args, "ids")
+    let pairs: Vec<(str, str)> = [("ids", int_list_json(ids)), ("workspace", json_num(target))]
+    if project_id != -1 { pairs.push(("project", json_num(project_id))) }
+    b.ok(mut trip, "POST", "/api/v1/tasks/move-workspace/", json_pairs_to_obj(pairs))?
+}

@@ -1,0 +1,45 @@
+/// DELETE /api/v1/comments/ID/
+namespace vtodo
+
+fn comment_id_in(part: str) -> i64 fails { cf.Stop } {
+    let t = vsuite.trim(part)
+    let start: u64 = if t.len() > 0 && t.byte(0) == 45 { 1 } else { 0 }
+    let numeric = t.len() > 0 && start < t.len() && is_ascii_digits_at(t.clone(), start, t.len())
+    if !numeric { fail refusal(404, "Not found.") }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    let .Some(id) = parsed else { fail not_found("TaskComment") }
+    if id <= 0 { fail not_found("TaskComment") }
+    id
+}
+
+pub fn api_comments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    match (parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        (id, "", "", "DELETE") if id.len() > 0 => delete_comment(ctx, comment_id_in(id)?, mut trip)?,
+        (id, "", "", _) if id.len() > 0 => not_allowed(ctx, "DELETE, OPTIONS"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+pub fn delete_comment(ctx: PageCtx, id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let questions: Vec<sql.Query> = [ask_comment_delete_row(id), ask_comment_attachment_files(id)]
+    let (c, a) = caller(ctx, mut trip, questions)?
+    let space = c.space_to_change()?
+    let comment = a.first<CommentDeleteRow>()? ?? fail not_found("TaskComment")
+    if comment.workspace_id != space.id { fail not_found("TaskComment") }
+    if space.role != "owner" && comment.author_id != .Some(c.shown.id) {
+        fail refusal(403, "Only its author or an owner can delete this comment.")
+    }
+    let files = [f.file_id.clone() for f in a.rows<FileIdRow>()?]
+    let now = request_time(ctx.req)
+    let answer = no_content()
+    let act = ActivityNote {
+        task_id: comment.task_id, task_owner: comment.task_user_id ?? 0, workspace_id: space.id,
+        actor_id: c.shown.id, source: c.source(), action: "comment_deleted", new: "${id}", now: now.clone(),
+    }.row()
+    let writes: Vec<sql.Query> = [
+        delete_files_later(files, now), add_activity(act),
+        sql"DELETE FROM ${TaskCommentRow.table()} WHERE id = $id",
+    ]
+    let at = TaskAt { id: comment.task_id, revision: comment.task_revision }
+    c.finish(mut trip, [], [at], writes, answer)?
+}

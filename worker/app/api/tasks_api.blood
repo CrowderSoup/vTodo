@@ -1,7 +1,7 @@
 /// REST API routes: the v1 root, tasks, and what hangs off a task.
 namespace vtodo
 
-fn looks_like_task_pk(s: str) -> bool {
+pub fn looks_like_task_pk(s: str) -> bool {
     if s.len() == 0 { return false }
     for i in 0..s.len() {
         let c = s.byte(i)
@@ -10,7 +10,7 @@ fn looks_like_task_pk(s: str) -> bool {
     true
 }
 
-fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
+pub fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
     let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "" }
     let base = "${origin}/api/v1/"
     let keys = [
@@ -23,225 +23,6 @@ fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
     api_json(200, json_obj(pairs))
 }
 
-fn tasks_collection_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
-    if method == "GET" || method == "HEAD" {
-        let pairs = caller_pairs(req, auth, ws_hdr, 0)
-        let args = merge_body(empty_json(), pairs, false, false, [])
-        // The filters are read from the query string.
-        let .Some(doc) = parse_json(args) else { return .Some(api_detail(400, "Validation failed.")) }
-        let .Object { keys, values } = doc else { return .Some(api_detail(400, "Validation failed.")) }
-        let all_pairs = [(keys[i].clone(), json_encode_value(values[i].clone(), false)) for i in 0..keys.len()]
-        all_pairs.push(("query", json_str(cf.Request.query_string(req))))
-        let out = Data.call("tasks_all", json_obj(all_pairs))?
-        if out.starts_with("[") { return .Some(api_json(200, out)) }
-        let (_, v) = is_ok_result(out)
-        return .Some(map_domain_error(v, "list"))
-    }
-    if method == "POST" {
-        let body = request_json(req)
-        let args = merge_body(body, caller_pairs(req, auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
-        let out = Data.call("task_create", receipt_args(req, args))?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "create")) }
-        return .Some(api_json(201, json_encode_value(json_at(v, "task"), false)))
-    }
-    .Some(method_not_allowed(method))
-}
-
-fn task_base_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if method == "GET" || method == "HEAD" {
-        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
-        let out = Data.call("task_get", args)?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "get")) }
-        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-    }
-    if method == "PATCH" {
-        let body = request_json(req)
-        let args = prepare_args(merge_body(body, caller_pairs(req, auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
-        let out = Data.call("task_update", receipt_args(req, args))?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "update")) }
-        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-    }
-    if method == "DELETE" {
-        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
-        let out = Data.call("task_delete", receipt_args(req, args))?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "delete")) }
-        let _ = process_outbox()?
-        return .Some(api_no_content())
-    }
-    .Some(method_not_allowed(method))
-}
-
-fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method)) }
-    let body = request_json(req)
-    let args = merge_body(body, caller_pairs(req, auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
-    let out = if action == "claim" { Data.call("claim_task", receipt_args(req, args))? } else { Data.call("release_task", receipt_args(req, args))? }
-    let (ok, v) = is_ok_result(out)
-    if !ok {
-        if str_arg(v, "error", "") == "claimed" {
-            let get_args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
-            let fresh = Data.call("task_get", get_args)?
-            let (fok, fv) = is_ok_result(fresh)
-            let task = if fok { json_at(fv, "task") } else { std.json.Value.Null }
-            let holder_name = str_arg(task, "claimed_by_name", "")
-            let exp_s = str_arg(task, "claim_expires_at", "")
-            let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
-                "Claimed by ${holder_name} until ${py_iso(exp_s)}."
-            } else {
-                str_arg(v, "detail", "Claimed by someone else.")
-            }
-            let body_json = json_obj([
-                ("detail", json_str(detail)),
-                ("claimed_by", json_encode_value(json_at(task, "claimed_by"), false)),
-                ("claim_expires_at", json_encode_value(json_at(task, "claim_expires_at"), false)),
-            ])
-            return .Some(api_json(409, body_json))
-        }
-        return .Some(map_domain_error(v, action))
-    }
-    .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-}
-
-fn task_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str, origin: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if action.len() == 0 { return task_base_route(req, auth, ws_hdr, method, pk)? }
-    if action == "move" {
-        if method != "POST" { return .Some(method_not_allowed(method)) }
-        let body = request_json(req)
-        let args = prepare_args(merge_body(body, caller_pairs(req, auth, ws_hdr, pk), false, false, ["new_status","lease_seconds"]))
-        let out = Data.call("task_move", receipt_args(req, args))?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "move")) }
-        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-    }
-    if action == "claim" || action == "release" { return task_claim_route(req, auth, ws_hdr, method, pk, action)? }
-    if action == "activity" {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
-        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
-        let out = Data.call("task_activity", args)?
-        if out.starts_with("[") { return .Some(api_json(200, out)) }
-        let (_, v) = is_ok_result(out)
-        return .Some(map_domain_error(v, "activity"))
-    }
-    if action == "comments" {
-        return handle_comments(req, auth, ws_hdr, method, pk, origin)?
-    }
-    if action == "attachments" || action == "attachments/start" || action == "attachments/finish" {
-        let sub = if action == "attachments" { "" } else { action["attachments/".len()..action.len()].clone() }
-        return handle_task_attachments(req, auth, ws_hdr, method, pk, sub, origin)?
-    }
-    if action == "blocked-by" || action == "blocks" || action.starts_with("blocked-by/") || action.starts_with("blocks/") {
-        return task_dependencies_route(req, auth, ws_hdr, method, pk, action)?
-    }
-    .Some(api_detail(404, "Not found."))
-}
-
-fn tasks_reorder_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method)) }
-    let body = request_json(req)
-    let order_val = json_at(body, "order")
-    let args = json_obj(with_receipt(req, [
-        ("user_id", json_num(i64_arg(auth, "id", 0))),
-        ("workspace_id", json_num(ws_hdr)),
-        ("now", json_str(request_time(req))),
-        ("order", json_encode_value(order_val, false)),
-    ]))
-    let out = Data.call("reorder_tasks", args)?
-    let (ok, v) = is_ok_result(out)
-    if !ok { return .Some(map_domain_error(v, "reorder")) }
-    .Some(api_no_content())
-}
-
-fn tasks_claim_next_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method)) }
-    let body = request_json(req)
-    let args = merge_body(body, caller_pairs(req, auth, ws_hdr, 0), false, false, ["lease_seconds"])
-    let out = Data.call("claim_next_task", receipt_args(req, args))?
-    let (ok, v) = is_ok_result(out)
-    if !ok { return .Some(map_domain_error(v, "claim")) }
-    let task = json_at(v, "task")
-    if task is .Null { return .Some(api_no_content()) }
-    .Some(api_json(200, json_encode_value(task, false)))
-}
-
-fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (eff_path, path_fmt) = api_format_path(path)
-    let norm = if eff_path.ends_with("/") && eff_path != "/" { eff_path[0..eff_path.len() - 1].clone() } else { eff_path.clone() }
-    let is_root = norm == "/api/v1"
-    let is_comments = norm == "/api/v1/comments" || norm.starts_with("/api/v1/comments/")
-    let is_catalog = norm == "/api/v1/workspaces" || norm.starts_with("/api/v1/workspaces/")
-        || norm == "/api/v1/projects" || norm.starts_with("/api/v1/projects/")
-        || norm == "/api/v1/statuses" || norm.starts_with("/api/v1/statuses/")
-        || norm == "/api/v1/fields" || norm.starts_with("/api/v1/fields/")
-        || norm == "/api/v1/assignees" || norm.starts_with("/api/v1/assignees/")
-    let is_tasks = norm == "/api/v1/tasks" || norm.starts_with("/api/v1/tasks/")
-    let is_attach = norm == "/api/v1/attachments" || norm.starts_with("/api/v1/attachments/")
-    if !is_root && !is_tasks && !is_comments && !is_catalog && !is_attach { return .None }
-    if path_fmt.len() == 0 && eff_path.contains(".") { return .None }
-    let q_fmt = api_query_format(cf.Request.query_string(req))
-    let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt }
-    if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
-        return .Some(api_detail(404, "Not found."))
-    }
-    let raw_auth = call_api_auth(req, origin, eff_path, "")?
-    let .Some(auth) = parse_json(raw_auth) else { return .Some(auth_fail_default(req, raw_auth)) }
-    if !(value_bool(json_at(auth, "ok")) ?? false) { return .Some(auth_fail_default(req, raw_auth)) }
-    if !has_scope(auth) { return .Some(api_detail(403, "You do not have permission to perform this action.")) }
-    let (ws_ok, ws_hdr_raw) = requested_workspace(req)
-    if !ws_ok && norm != "/api/v1/workspaces" && !is_root { return .Some(api_detail(404, "No such workspace.")) }
-    let ws_hdr = if !ws_ok { 0 } else if ws_hdr_raw > 0 { ws_hdr_raw } else { i64_arg(auth, "active_workspace_id", 0) }
-    if is_attach {
-        if norm == "/api/v1/attachments" { return .Some(api_detail(404, "Not found.")) }
-        // A format suffix on a task custom action answers with a server error page.
-        if path_fmt.len() > 0 && norm.ends_with("/download") && (method == "GET" || method == "HEAD") {
-            return .Some(cf.Response.html(500, error_page()))
-        }
-        return handle_attachment_vs(req, auth, ws_hdr, method, norm, origin)?
-    }
-    if is_root {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
-        return .Some(api_root_links(origin, path_fmt, req))
-    }
-    if is_catalog {
-        return handle_catalog(req, auth, ws_hdr, method, norm)?
-    }
-    if is_comments {
-        if norm == "/api/v1/comments" { return .None }
-        let cre = norm["/api/v1/comments/".len()..norm.len()].clone()
-        if cre.len() == 0 || cre.contains("/") { return .Some(api_detail(404, "Not found.")) }
-        return handle_comment_delete(req, auth, ws_hdr, method, cre)?
-    }
-    let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
-    if is_tasks && path_fmt.len() > 0 && task_action_suffix_500(rest, method) {
-        return .Some(cf.Response.html(500, error_page()))
-    }
-    if rest.len() == 0 { return tasks_collection_route(req, auth, ws_hdr, method)? }
-    if rest == "export" {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
-        return handle_export(req, auth, ws_hdr)?
-    }
-    if rest == "import" {
-        if method != "POST" { return .Some(method_not_allowed(method)) }
-        return handle_import(req, auth, ws_hdr)?
-    }
-    if rest == "reorder" { return tasks_reorder_route(req, auth, ws_hdr, method)? }
-    if rest == "claim-next" { return tasks_claim_next_route(req, auth, ws_hdr, method)? }
-    if rest == "move-workspace" { return move_workspace_route(req, auth, ws_hdr, method)? }
-    let first = rest.find("/") ?? rest.len()
-    let pk_txt = rest[0..first].clone()
-    let pk = parse_ascii_i64(pk_txt) ?? -1
-    if pk <= 0 {
-        if norm.ends_with("/activity") || norm.contains("/activity/") { return .Some(api_detail(404, "Not found.")) }
-        if looks_like_task_pk(pk_txt) { return .Some(api_detail(404, "No Task matches the given query.")) }
-        return .Some(api_detail(404, "Not found."))
-    }
-    let action = if first >= rest.len() { "" } else { rest[first + 1..rest.len()].clone() }
-    task_detail_route(req, auth, ws_hdr, method, pk, action, origin)?
-}
-
 test "a task pk with a sign or extra character is answered differently from a missing one" {
     assert looks_like_task_pk("12")
     assert looks_like_task_pk("-12")
@@ -249,13 +30,4 @@ test "a task pk with a sign or extra character is answered differently from a mi
     assert !looks_like_task_pk("")
     assert !looks_like_task_pk("12a")
     assert !looks_like_task_pk("+12")
-}
-
-test "dependency ids accept a hash and plain digits, rejecting fractions and other values" {
-    assert dep_task_id(parse_json("12") ?? std.json.Value.Null) == 12
-    assert dep_task_id(parse_json("\" #42 \"") ?? std.json.Value.Null) == 42
-    assert dep_task_id(parse_json("1.5") ?? std.json.Value.Null) == -999999
-    assert dep_task_id(parse_json("\"#\"") ?? std.json.Value.Null) == -999999
-    assert dep_task_id(parse_json("true") ?? std.json.Value.Null) == -999999
-    assert dep_task_id(parse_json("\"12a\"") ?? std.json.Value.Null) == -999999
 }

@@ -1,0 +1,162 @@
+/// "Blocked by" and "Blocks": the rules for changing a task's links.
+namespace vtodo
+
+/// The values of linking or unlinking two tasks.
+pub struct LinkEdit {
+    pub task_id: i64 = 0
+    pub other_id: Option<i64> = .None
+    pub is_blocked_by: bool = true
+    pub removing: bool = false
+    pub workspace_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+}
+
+/// Every dependency with either side in `ws`, in the order they were made.
+pub fn ask_workspace_dependencies(ws: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let bt = TaskRow.c()
+    let dt = TaskRow.c()
+    sql"SELECT ${d.blocker_id.of("d")} AS blocker_id, ${d.blocked_id.of("d")} AS blocked_id,
+            ${bt.title.of("bt")} AS b_title, ${bt.status.of("bt")} AS b_status,
+            ${bt.completed_at.of("bt")} AS b_completed_at, ${bt.is_archived.of("bt")} AS b_archived,
+            ${dt.title.of("dt")} AS d_title, ${dt.status.of("dt")} AS d_status,
+            ${dt.completed_at.of("dt")} AS d_completed_at, ${dt.is_archived.of("dt")} AS d_archived
+        FROM ${TaskLinkRow.table()} d
+        JOIN ${TaskRow.table()} bt ON ${bt.id.of("bt")} = ${d.blocker_id.of("d")}
+        JOIN ${TaskRow.table()} dt ON ${dt.id.of("dt")} = ${d.blocked_id.of("d")}
+        WHERE ${bt.workspace_id.of("bt")} = (${ws.clone()}) OR ${dt.workspace_id.of("dt")} = (${ws})
+        ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+/// Every dependency touching a task of `ws`.
+pub fn ask_workspace_links(ws: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let blocker_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws.clone()})"
+    let blocked_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws})"
+    sql"SELECT ${TaskLinkRow.cols_as("d")} FROM ${TaskLinkRow.table()} d
+        WHERE ${d.blocker_id.of("d")} IN (${blocker_ids}) OR ${d.blocked_id.of("d")} IN (${blocked_ids})
+        ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+/// The questions about one task that changing its links starts with.
+pub fn ask_link_base(task_id: i64) -> Vec<sql.Query> {
+    ask_task_json_queries(task_ref_id(task_id))
+}
+
+/// The questions of changing a task's links, in the order `link_change_in` reads them.
+pub fn ask_link_change(task_id: i64, other: Option<i64>, ws: sql.Query) -> Vec<sql.Query> {
+    let q = ask_link_base(task_id)
+    let other_key = other ?? 0
+    q.push(ask_task_row_ref(task_ref_id(other_key)))
+    q.push(ask_workspace_links(ws))
+    q
+}
+
+fn link_between(links: Vec<TaskLinkRow>, blocker: i64, blocked: i64) -> Option<TaskLinkRow> {
+    for l in links { if l.blocker_id == blocker && l.blocked_id == blocked { return .Some(l.clone()) } }
+    .None
+}
+
+fn link_would_loop(links: Vec<TaskLinkRow>, blocker: i64, blocked: i64) -> bool {
+    let later: Vec<i64> = [blocked]
+    let at: u64 = 0
+    while at < later.len() {
+        if later[at] == blocker { return true }
+        for l in links.clone() {
+            if l.blocker_id == later[at] && !later.contains(l.blocked_id) { later.push(l.blocked_id) }
+        }
+        at += 1
+    }
+    false
+}
+
+fn link_label_text(row: TaskRow) -> str { "#${row.id} ${row.title}" }
+
+fn link_item_of(row: TaskRow) -> TaskLinkItem {
+    TaskLinkItem { id: row.id, title: row.title.clone(), status: row.status.clone(), completed_at: row.completed_at.clone(), is_archived: row.is_archived }
+}
+
+fn link_activity_row(task: TaskRow, edit: LinkEdit, action: str, field: str, old: str, new: str) -> TaskActivityRow {
+    ActivityNote {
+        task_id: task.id, task_owner: task.user_id ?? 0, workspace_id: task.workspace_id,
+        actor_id: edit.actor_id, source: edit.source.clone(), action: action.clone(), field: field.clone(),
+        old: old.clone(), new: new.clone(), now: edit.now.clone(),
+    }.row()
+}
+
+fn link_items_without(items: Vec<TaskLinkItem>, id: i64) -> Vec<TaskLinkItem> {
+    let kept: Vec<TaskLinkItem> = []
+    for item in items { if item.id != id { kept.push(item.clone()) } }
+    kept
+}
+
+fn link_remove(pk_row: TaskRow, other_row: TaskRow, extras: TaskExtras, edit: LinkEdit, all_links: Vec<TaskLinkRow>) -> TaskPlan fails { Refused } {
+    let blocker = if edit.is_blocked_by { other_row.clone() } else { pk_row.clone() }
+    let blocked = if edit.is_blocked_by { pk_row.clone() } else { other_row.clone() }
+    let .Some(link) = link_between(all_links, blocker.id, blocked.id) else {
+        fail Refused { status: 404, message: "#${blocker.id} doesn't block #${blocked.id}." }
+    }
+    let new_extras = TaskExtras {
+        blockers: if edit.is_blocked_by { link_items_without(extras.blockers, other_row.id) } else { extras.blockers.clone() },
+        blocks: if edit.is_blocked_by { extras.blocks.clone() } else { link_items_without(extras.blocks, other_row.id) },
+        fields: extras.fields.clone(), project: extras.project.clone(), people: extras.people.clone(), solo: extras.solo,
+    }
+    let c = TaskLinkRow.c()
+    let del = sql"DELETE FROM ${TaskLinkRow.table()} WHERE ${c.id} = ${link.id}"
+    let a1 = add_activity(link_activity_row(blocked, edit, "unlinked", "blocked_by", link_label_text(blocker), ""))
+    let a2 = add_activity(link_activity_row(blocker, edit, "unlinked", "blocks", link_label_text(blocked), ""))
+    TaskPlan { row: pk_row.clone(), extras: new_extras, writes: [del, a1, a2], mine: .None }
+}
+
+fn link_add(pk_row: TaskRow, other_row: TaskRow, extras: TaskExtras, edit: LinkEdit, all_links: Vec<TaskLinkRow>) -> TaskPlan fails { Refused } {
+    let blocker = if edit.is_blocked_by { other_row.clone() } else { pk_row.clone() }
+    let blocked = if edit.is_blocked_by { pk_row.clone() } else { other_row.clone() }
+    if blocker.id == blocked.id { fail Refused { status: 400, message: "A task can't block itself." } }
+    if blocker.workspace_id != blocked.workspace_id { fail Refused { status: 400, message: "Both tasks have to be in the same workspace." } }
+    if link_between(all_links, blocker.id, blocked.id) is .Some(_) {
+        fail Refused { status: 400, message: "#${blocker.id} already blocks #${blocked.id}." }
+    }
+    if link_would_loop(all_links, blocker.id, blocked.id) {
+        fail Refused { status: 400, message: "#${blocked.id} already blocks #${blocker.id}, directly or through other tasks, so this would make a loop." }
+    }
+    let new_extras = TaskExtras {
+        blockers: extras.blockers.clone(), blocks: extras.blocks.clone(), fields: extras.fields.clone(),
+        project: extras.project.clone(), people: extras.people.clone(), solo: extras.solo,
+    }
+    if edit.is_blocked_by { new_extras.blockers.push(link_item_of(other_row)) }
+    else { new_extras.blocks.push(link_item_of(other_row)) }
+    let c = TaskLinkRow.c()
+    let insert = sql"INSERT INTO ${TaskLinkRow.table()} (${c.created_at}, ${c.blocked_id}, ${c.blocker_id}, ${c.created_by_id})
+        VALUES (${edit.now}, ${blocked.id}, ${blocker.id}, ${edit.actor_id})"
+    let a1 = add_activity(link_activity_row(blocked, edit, "linked", "blocked_by", "", link_label_text(blocker)))
+    let a2 = add_activity(link_activity_row(blocker, edit, "linked", "blocks", "", link_label_text(blocked)))
+    TaskPlan { row: pk_row.clone(), extras: new_extras, writes: [insert, a1, a2], mine: .None }
+}
+
+/// Adds or removes a link from the answers to `ask_link_change`.
+pub fn link_change_in(mut a: cf.Answers, edit: LinkEdit) -> TaskPlan fails { Refused, cf.Stop } {
+    let row_opt = a.first<TaskRow>()?
+    let extras = read_task_extras(mut a)?
+    let other_opt = a.first<TaskRow>()?
+    let all_links = a.rows<TaskLinkRow>()?
+    let .Some(pk_row) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    plan_link_change(pk_row, extras, other_opt, all_links, edit)?
+}
+
+/// Adds or removes a link from a task already read, without touching the database.
+pub fn plan_link_change(pk_row: TaskRow, extras: TaskExtras, other_opt: Option<TaskRow>, all_links: Vec<TaskLinkRow>, edit: LinkEdit) -> TaskPlan fails { Refused } {
+    if pk_row.workspace_id != edit.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let .Some(other_id) = edit.other_id else {
+        fail Refused { status: 400, name: "task", message: "A task id." }
+    }
+    let .Some(other_row) = other_opt else {
+        fail Refused { status: 400, name: "task", message: "No task #${other_id} in this workspace." }
+    }
+    if other_row.workspace_id != edit.workspace_id {
+        fail Refused { status: 400, name: "task", message: "No task #${other_id} in this workspace." }
+    }
+    if edit.removing { return link_remove(pk_row, other_row, extras, edit, all_links)? }
+    link_add(pk_row, other_row, extras, edit, all_links)?
+}

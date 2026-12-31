@@ -1,0 +1,198 @@
+/// Planning and writing an iCalendar import in rows: nothing is asked or written one task at a time.
+namespace vtodo
+
+@derive(sql.Row)
+struct ImportCountRow { n: i64 }
+
+/// One task's calendar fields, read and written in JSON rows.
+@derive(sql.Row, std.Json)
+pub struct CalendarTask {
+    pub id: i64,
+    pub revision: i64,
+    pub title: str,
+    pub notes: str,
+    pub tags: str,
+    pub due_date: Option<str>,
+    pub due_time: Option<str>,
+    pub duration_minutes: Option<i64>,
+    pub is_archived: bool,
+    pub recurrence_days: Option<i64>,
+    pub recurrence_from: str,
+    pub status: str,
+    pub previous_status: str,
+    pub completed_at: Option<str>,
+    pub user_id: Option<i64>,
+    pub ical_uid: str,
+    pub ord: i64 = 0,
+    pub created_at: str = "",
+}
+
+pub fn ask_import_statuses(ws: i64) -> sql.Query {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}"
+}
+
+pub fn ask_import_count(ws: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = $ws"
+}
+
+pub fn ask_import_existing(ws: i64, uids_json: str) -> sql.Query {
+    let t = TaskRow.c()
+    let cols = sql"${t.id.of("t")} AS id, revision AS revision, ${t.title.of("t")} AS title, ${t.notes.of("t")} AS notes, ${t.tags.of("t")} AS tags, ${t.due_date.of("t")} AS due_date, ${t.due_time.of("t")} AS due_time, ${t.duration_minutes.of("t")} AS duration_minutes, ${t.is_archived.of("t")} AS is_archived, ${t.recurrence_days.of("t")} AS recurrence_days, ${t.recurrence_from.of("t")} AS recurrence_from, ${t.completed_at.of("t")} AS completed_at, ${t.status.of("t")} AS status, ${t.previous_status.of("t")} AS previous_status, ${t.user_id.of("t")} AS user_id, ${t.ical_uid.of("t")} AS ical_uid, ${t.order.of("t")} AS ord, ${t.created_at.of("t")} AS created_at"
+    sql"SELECT ${cols} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = $ws AND ${t.ical_uid.of("t")} IN (SELECT value FROM json_each($uids_json)) ORDER BY ${t.id.of("t")}"
+}
+
+/// What an import does: response plan, warning, and the writes for it.
+pub struct ImportWork {
+    pub plans: Vec<ImportPlan> = []
+    pub warnings: Vec<str> = []
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub skipped: i64 = 0
+    pub changed: Vec<TaskAt> = []
+    pub writes: Vec<sql.Query> = []
+}
+
+fn plan_counts(plans: Vec<ImportPlan>) -> (i64, i64, i64) {
+    let created: i64 = 0
+    let updated: i64 = 0
+    let skipped: i64 = 0
+    for p in plans {
+        if p.action == "create" { created += 1 } else if p.action == "update" { updated += 1 } else { skipped += 1 }
+    }
+    (created, updated, skipped)
+}
+
+pub fn ImportWork.summary(w: ImportWork) -> str { "${w.created} new, ${w.updated} updated, ${w.skipped} skipped" }
+
+struct ImportDraft {
+    run: ImportRun,
+    work: ImportWork,
+    existing: Map<str, CalendarTask>,
+    seen: std.Set<str>,
+    new_tasks: Vec<CalendarTask>,
+    updates: Vec<CalendarTask>,
+    lines: Vec<TaskActivityRow>,
+}
+
+fn ImportDraft.skip(mut d: ImportDraft, title: str, uid: str, uid_has: bool, reason: str, warning: str) {
+    if warning.len() > 0 { d.work.warnings.push(warning.clone()) }
+    d.work.plans.push(ImportPlan { action: "skip", title: title.clone(), uid: uid.clone(), uid_present: uid_has, changes: [], reason: reason.clone() })
+}
+
+fn ImportDraft.add(mut d: ImportDraft, item: IcalItem, mut trip: cf.Trip) {
+    let title = item.title.clone()
+    let uid_has = item.uid is .Some(_)
+    let uid = item.uid.clone() ?? ""
+    if item.is_override {
+        d.skip(title, uid, uid_has, "one occurrence of a repeating task", "\"${title}\": it changes one occurrence of a repeating task, which vTodo doesn't keep separately, so it's skipped.")
+        return
+    }
+    if uid_has && d.seen.contains(uid.clone()) {
+        d.skip(title, uid, uid_has, "duplicate UID", "\"${title}\": its UID appears earlier in the file, so it's skipped.")
+        return
+    }
+    if uid_has { let _ = d.seen.insert(uid.clone()) }
+    if ical_item_json(item).len() + 2 > 1000000 {
+        d.skip(title, uid, uid_has, "too long", "\"${title}\": it's more than 1 MB, which is too long for one task, so it's skipped.")
+        return
+    }
+    let row_opt: Option<CalendarTask> = try { .Some(d.existing.get(uid.clone())?) } catch { _ => .None }
+    match row_opt {
+        .None => {
+            if !uid_has { d.work.warnings.push("\"${title}\": it has no UID, so importing this file again will add it again.") }
+            d.work.plans.push(ImportPlan { action: "create", title, uid: uid.clone(), uid_present: uid_has, changes: [], reason: "" })
+            if !d.run.dry_run {
+                let ical_uid = if uid_has { uid } else { random_uuid(mut trip) }
+                let base = CalendarTask {
+                    id: 0, revision: 0, title: "", notes: "", tags: "[]", due_date: .None, due_time: .None, duration_minutes: .None,
+                    is_archived: false, recurrence_days: .None, recurrence_from: "completion", status: d.run.open_slug.clone(),
+                    previous_status: "", completed_at: .None, user_id: .Some(d.run.actor), ical_uid,
+                    ord: d.run.order_i + d.new_tasks.len().to_i64(), created_at: (item.created_at ?? d.run.now.clone()).clone(),
+                }
+                let task = imported(base, item, d.run.force_open, d.run.statuses, d.run.now)
+                task.previous_status = ""
+                d.new_tasks.push(task)
+            }
+        },
+        .Some(row) => {
+            let want = imported(row, item, d.run.force_open, d.run.statuses, d.run.now)
+            let (fields, lines) = changes_between(row, want, item, d.run)
+            if fields.len() == 0 {
+                d.work.plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "already up to date" })
+            } else {
+                d.work.plans.push(ImportPlan { action: "update", title, uid, uid_present: uid_has, changes: fields, reason: "" })
+                if !d.run.dry_run {
+                    d.work.changed.push(TaskAt { id: row.id, revision: row.revision })
+                    d.updates.push(want)
+                    d.lines.append_move(lines)
+                }
+            }
+        },
+    }
+}
+
+fn insert_calendar_tasks(part: str, ws: i64, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    sql"INSERT INTO ${TaskRow.table()} (${t.title}, ${t.notes}, ${t.status}, ${t.order}, ${t.due_date}, ${t.due_time}, ${t.duration_minutes}, ${t.tags}, ${t.field_values}, ${t.field_reasons}, ${t.ical_uid}, ${t.is_archived}, ${t.recurrence_days}, ${t.recurrence_from}, ${t.previous_status}, ${t.created_at}, ${t.updated_at}, ${t.completed_at}, ${t.user_id}, ${t.workspace_id}, ${t.assignee_id}, ${t.claim_expires_at}, ${t.claimed_by_id}, ${t.project_id}) SELECT json_extract(it.value, '$.title'), json_extract(it.value, '$.notes'), json_extract(it.value, '$.status'), CAST(json_extract(it.value, '$.ord') AS INTEGER), json_extract(it.value, '$.due_date'), json_extract(it.value, '$.due_time'), json_extract(it.value, '$.duration_minutes'), json_extract(it.value, '$.tags'), '{}', '{}', json_extract(it.value, '$.ical_uid'), json_extract(it.value, '$.is_archived'), json_extract(it.value, '$.recurrence_days'), json_extract(it.value, '$.recurrence_from'), json_extract(it.value, '$.previous_status'), json_extract(it.value, '$.created_at'), $now, json_extract(it.value, '$.completed_at'), json_extract(it.value, '$.user_id'), $ws, NULL, NULL, NULL, NULL FROM json_each($part) AS it ORDER BY CAST(it.key AS INTEGER)"
+}
+
+/// Says of the tasks that the statements before this one added, `count` of them, that they were created.
+fn created_activity(count: i64, ws: i64, actor: i64, source: str, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    let a = TaskActivityRow.c()
+    sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id})
+        SELECT ${t.id}, $source, 'created', '', '', CASE WHEN length(${t.title}) > 255 THEN substr(${t.title}, 1, 254) || '…' ELSE ${t.title} END, $now, $actor, ${t.id}, $ws, $actor
+        FROM ${TaskRow.table()} WHERE ${t.id} > (SELECT MAX(${t.id}) FROM ${TaskRow.table()}) - $count ORDER BY ${t.id}"
+}
+
+fn update_calendar_tasks(part: str, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    sql"UPDATE ${TaskRow.table()} AS t SET ${t.title} = json_extract(u.value, '$.title'), ${t.notes} = json_extract(u.value, '$.notes'), ${t.tags} = json_extract(u.value, '$.tags'), ${t.due_date} = json_extract(u.value, '$.due_date'), ${t.due_time} = json_extract(u.value, '$.due_time'), ${t.duration_minutes} = json_extract(u.value, '$.duration_minutes'), ${t.is_archived} = json_extract(u.value, '$.is_archived'), ${t.recurrence_days} = json_extract(u.value, '$.recurrence_days'), ${t.recurrence_from} = json_extract(u.value, '$.recurrence_from'), ${t.status} = json_extract(u.value, '$.status'), ${t.previous_status} = json_extract(u.value, '$.previous_status'), ${t.completed_at} = json_extract(u.value, '$.completed_at'), ${t.updated_at} = $now FROM json_each($part) AS u WHERE ${t.id.of("t")} = CAST(json_extract(u.value, '$.id') AS INTEGER)"
+}
+
+/// Reads what the import is compared against, then plans it with one batch of reads.
+pub fn plan_import(space: Space, actor: i64, parsed: IcalParsed, source: str, dry_run: bool, now: str, mut trip: cf.Trip) -> ImportWork fails { cf.Stop } {
+    let ws = space.id
+    let uid_values: Vec<str> = []
+    for item in parsed.items { if item.uid is .Some(uid) { uid_values.push(json_str(uid)) } }
+    let parts = pack_json_records(uid_values)
+    let queries: Vec<sql.Query> = [ask_import_statuses(ws), ask_import_count(ws)]
+    for part in parts.clone() { queries.push(ask_import_existing(ws, part)) }
+    let a = trip.ask(queries)?
+    let statuses = a.rows<TaskStatusRow>()?
+    let order_i = match a.first<ImportCountRow>()? { .Some(c) => c.n, .None => 0 }
+    let existing = Map.new<str, CalendarTask>()
+    for _ in parts {
+        for r in a.rows<CalendarTask>()? {
+            let uid = r.ical_uid.clone()
+            if !existing.contains(uid.clone()) { existing.insert(uid.clone(), r.clone()) }
+        }
+    }
+    let warnings = parsed.warnings.clone()
+    let any_done = [i for i in 0..parsed.items.len() if parsed.items[i].done].len() > 0
+    let force_open = !has_done_status(statuses) && any_done
+    if force_open { warnings.push("${space.name} has no done status, so completed tasks come in as open.") }
+    let run = ImportRun {
+        ws, actor, source_low: vsuite.lower(source), now: now.clone(), dry_run, statuses, force_open,
+        open_slug: open_status_slug(statuses), order_i,
+    }
+    let draft = ImportDraft { run, work: ImportWork { warnings }, existing, seen: std.Set.new<str>(), new_tasks: [], updates: [], lines: [] }
+    for item in parsed.items { draft.add(item, mut trip) }
+    let work = draft.work
+    if !draft.run.dry_run {
+        let new_tasks = pack_json_records([std.json.encode<CalendarTask>(t) for t in draft.new_tasks])
+        for part in new_tasks { work.writes.push(insert_calendar_tasks(part, ws, draft.run.now)) }
+        if new_tasks.len() > 0 { work.writes.push(created_activity(draft.new_tasks.len().to_i64(), ws, actor, draft.run.source_low, draft.run.now)) }
+        work.writes.append_move(add_activities(draft.lines))
+        for part in pack_json_records([std.json.encode<CalendarTask>(t) for t in draft.updates]) {
+            work.writes.push(update_calendar_tasks(part, draft.run.now))
+        }
+    }
+    let (created, updated, skipped) = plan_counts(work.plans)
+    work.created = created
+    work.updated = updated
+    work.skipped = skipped
+    work
+}

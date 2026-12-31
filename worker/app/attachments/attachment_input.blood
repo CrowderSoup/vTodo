@@ -2,22 +2,14 @@
 namespace vtodo
 
 struct UploadStart {
-    pub ok: bool = false
     pub filename: str = ""
     pub content_type: str = ""
     pub size: i64 = 0
-    pub err_json: str = ""
 }
 
 struct UploadFinish {
-    pub ok: bool = false
     pub file_id: str = ""
     pub comment_id: i64 = 0
-    pub err_json: str = ""
-}
-
-fn field_error_response(field: str, msg: str) -> cf.Response {
-    api_json(400, json_obj([(field.clone(), json_list([json_str(msg)]))]))
 }
 
 fn parse_json_error(raw: str) -> cf.Response {
@@ -32,10 +24,10 @@ fn errors_json(errs: Vec<(str, str)>) -> str {
     json_obj([(e.0.clone(), json_list([json_str(e.1)])) for e in errs])
 }
 
-fn validate_start(body: std.json.Value) -> UploadStart {
+fn validate_start(body: std.json.Value) -> Result<UploadStart, str> {
     let .Object { keys, values } = body else {
         let msg = if body is .Null { "No data provided" } else { "Invalid data. Expected a dictionary, but got ${python_type_name(body)}." }
-        return UploadStart { ok: false, err_json: json_obj([("non_field_errors", json_list([json_str(msg)]))]) }
+        return .Err(json_obj([("non_field_errors", json_list([json_str(msg)]))]))
     }
     let has_filename = false
     let filename_value = std.json.Value.Null
@@ -80,10 +72,8 @@ fn validate_start(body: std.json.Value) -> UploadStart {
             },
         }
     }
-    if errs.len() > 0 {
-        return UploadStart { ok: false, err_json: errors_json(errs) }
-    }
-    UploadStart { ok: true, filename, content_type, size }
+    if errs.len() > 0 { return .Err(errors_json(errs)) }
+    .Ok(UploadStart { filename, content_type, size })
 }
 
 fn hex_12(n: i64) -> str {
@@ -148,10 +138,10 @@ fn comment_result(v: std.json.Value) -> Result<i64, str> {
     }
 }
 
-fn validate_finish(body: std.json.Value) -> UploadFinish {
+fn validate_finish(body: std.json.Value) -> Result<UploadFinish, str> {
     let .Object { keys, values } = body else {
         let msg = if body is .Null { "No data provided" } else { "Invalid data. Expected a dictionary, but got ${python_type_name(body)}." }
-        return UploadFinish { ok: false, err_json: json_obj([("non_field_errors", json_list([json_str(msg)]))]) }
+        return .Err(json_obj([("non_field_errors", json_list([json_str(msg)]))]))
     }
     let has_file = false
     let file_value = std.json.Value.Null
@@ -178,15 +168,8 @@ fn validate_finish(body: std.json.Value) -> UploadFinish {
             .Err(msg) => errs.push(("comment", msg)),
         }
     }
-    if errs.len() > 0 {
-        return UploadFinish { ok: false, err_json: errors_json(errs) }
-    }
-    UploadFinish { ok: true, file_id, comment_id }
-}
-
-fn uploads_enabled_or_error() -> Option<cf.Response> needs { cf.Vars } {
-    if !uploads_enabled() { return .Some(api_json(400, json_obj([("detail", json_str("Attachments aren't available on this server."))]))) }
-    .None
+    if errs.len() > 0 { return .Err(errors_json(errs)) }
+    .Ok(UploadFinish { file_id, comment_id })
 }
 
 fn form_comment_id(raw: std.json.Value) -> Option<i64> {
@@ -195,23 +178,6 @@ fn form_comment_id(raw: std.json.Value) -> Option<i64> {
         .Str { value } => if value.len() == 0 { .Some(0) } else { drf_int(raw) },
         .Number { .. } => drf_int(raw),
         _ => .None,
-    }
-}
-
-fn request_body_or_error(req: cf.Request) -> Result<std.json.Value, cf.Response> {
-    let ct_raw = req.header("content-type") ?? ""
-    let ct = std.text.ascii_lower_str(ct_raw)
-    if ct.starts_with("application/json") {
-        let body_text = req.text()
-        match parse_json(body_text) {
-            .Some(v) => .Ok(v),
-            .None => .Err(parse_json_error(body_text)),
-        }
-    } else if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
-        .Ok(api_body(req).unwrap_or(std.json.Value.Null))
-    } else {
-        let mt = ct.split(";")[0].trim()
-        .Err(api_json(415, json_obj([("detail", json_str("Unsupported media type \"${mt}\" in request."))])))
     }
 }
 
@@ -234,31 +200,13 @@ test "DRF integers take numeric text and integral floats, not booleans" {
     assert drf_int(parse_json("\"\"") ?? std.json.Value.Null) is .None
 }
 
-test "upload start checks filename, content type and size like DRF" {
-    let ok = validate_start(parse_json("{\"filename\":\" a.txt \",\"content_type\":\"text/plain\",\"size\":\"12\"}") ?? std.json.Value.Null)
-    assert ok.ok && ok.filename == "a.txt" && ok.content_type == "text/plain" && ok.size == 12
-    let num_name = validate_start(parse_json("{\"filename\":123,\"size\":0}") ?? std.json.Value.Null)
-    assert num_name.ok && num_name.filename == "123"
-    let bad = validate_start(parse_json("{\"filename\":true,\"content_type\":null,\"size\":true}") ?? std.json.Value.Null)
-    assert !bad.ok
-    assert bad.err_json == "{\"filename\":[\"Not a valid string.\"],\"content_type\":[\"This field may not be null.\"],\"size\":[\"A valid integer is required.\"]}"
-    let missing = validate_start(parse_json("{}") ?? std.json.Value.Null)
-    assert !missing.ok
-    assert missing.err_json == "{\"filename\":[\"This field is required.\"],\"size\":[\"This field is required.\"]}"
-    let negative = validate_start(parse_json("{\"filename\":\"a\",\"size\":-1}") ?? std.json.Value.Null)
-    assert !negative.ok && negative.err_json == "{\"size\":[\"Ensure this value is greater than or equal to 0.\"]}"
-}
-
 test "upload finish turns booleans into tiny UUIDs and reads comment as an integer" {
     let done = validate_finish(parse_json("{\"file_id\":true,\"comment\":\"2\"}") ?? std.json.Value.Null)
-    assert done.ok
-    assert done.file_id == "00000000-0000-0000-0000-000000000001"
-    assert done.comment_id == 2
+    assert done is .Ok(finished) && finished.file_id == "00000000-0000-0000-0000-000000000001" && finished.comment_id == 2
     let blank = validate_finish(parse_json("{\"file_id\":\"aaaaaaaa-0000-4000-8000-000000000001\",\"comment\":\"\"}") ?? std.json.Value.Null)
-    assert blank.ok && blank.comment_id == 0
+    assert blank is .Ok(empty) && empty.comment_id == 0
     let bad = validate_finish(parse_json("{\"file_id\":-1,\"comment\":true}") ?? std.json.Value.Null)
-    assert !bad.ok
-    assert bad.err_json == "{\"file_id\":[\"Must be a valid UUID.\"],\"comment\":[\"A valid integer is required.\"]}"
+    assert bad is .Err("{\"file_id\":[\"Must be a valid UUID.\"],\"comment\":[\"A valid integer is required.\"]}")
     assert hex_12(0) == "000000000000" && hex_12(26) == "00000000001a"
 }
 

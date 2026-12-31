@@ -32,25 +32,6 @@ fn field_input_select(f: TaskField, raw: std.json.Value) -> FieldInput {
     .Refused { code: "bad_select" }
 }
 
-fn field_input_person(ws: i64, raw: std.json.Value) -> FieldInput needs { sql.Db } fails { sql.Error } {
-    let text = match value_str(raw) { .Some(s) => s.trim(), .None => return .Refused { code: "bad_value" } }
-    if text.len() == 0 { return .Clear }
-    let is_id: Option<i64> = (try std.num.parse_i64(text)).ok()
-    let text_low = fold_case(text)
-    let matches: i64 = 0
-    let found_id = 0
-    for r in assignable_rows(ws)? {
-        let pname = if r.display_name.len() > 0 { r.display_name } else { r.username }
-        if (is_id is .Some(v) && v == r.id) || (is_id is .None && fold_case(pname) == text_low) {
-            matches += 1
-            found_id = r.id
-        }
-    }
-    if matches == 1 { return .Value { json: json_num(found_id) } }
-    if matches == 0 { return .Refused { code: "bad_person" } }
-    .Refused { code: "ambiguous_person" }
-}
-
 fn field_input_number(raw: std.json.Value) -> FieldInput {
     let text = match raw {
         std.json.Value.Number { value } => value.text.clone(),
@@ -96,11 +77,31 @@ fn field_input_checkbox(raw: std.json.Value) -> FieldInput {
     }
 }
 
-pub fn parse_field_value(ws: i64, f: TaskField, raw: std.json.Value) -> FieldInput needs { sql.Db } fails { sql.Error } {
+fn field_input_person_from(raw: std.json.Value, people: Vec<PersonRow>) -> FieldInput {
+    let text = match value_str(raw) { .Some(s) => s.trim(), .None => return .Refused { code: "bad_value" } }
+    if text.len() == 0 { return .Clear }
+    let is_id: Option<i64> = (try std.num.parse_i64(text)).ok()
+    let text_low = fold_case(text)
+    let matches: i64 = 0
+    let found_id = 0
+    for r in people {
+        let pname = if r.display_name.len() > 0 { r.display_name.clone() } else { r.username.clone() }
+        if (is_id is .Some(v) && v == r.id) || (is_id is .None && fold_case(pname) == text_low) {
+            matches += 1
+            found_id = r.id
+        }
+    }
+    if matches == 1 { return .Value { json: json_num(found_id) } }
+    if matches == 0 { return .Refused { code: "bad_person" } }
+    .Refused { code: "ambiguous_person" }
+}
+
+/// Like parse_field_value, with the people who may be assigned, read beforehand.
+pub fn parse_field_value_with(f: TaskField, raw: std.json.Value, people: Vec<PersonRow>) -> FieldInput {
     if raw is .Null { return .Clear }
     if f.kind == "text" { return field_input_text(raw) }
     if f.kind == "select" { return field_input_select(f, raw) }
-    if f.kind == "person" { return field_input_person(ws, raw)? }
+    if f.kind == "person" { return field_input_person_from(raw, people) }
     if f.kind == "number" { return field_input_number(raw) }
     if f.kind == "date" { return field_input_date(raw) }
     if f.kind == "checkbox" { return field_input_checkbox(raw) }
@@ -112,7 +113,7 @@ priv fn normalize_float(v: f64) -> str {
     if v == iv.to_f64() { "$iv" } else { "$v" }
 }
 
-fn field_parse_error(f: TaskField, code: str, raw: std.json.Value) -> str {
+pub fn field_parse_error(f: TaskField, code: str, raw: std.json.Value) -> str {
     if code == "bad_select" {
         let labels: Vec<str> = []
         for opt in f.options { labels.push(opt.label.clone()) }
@@ -127,292 +128,4 @@ fn field_parse_error(f: TaskField, code: str, raw: std.json.Value) -> str {
     if code == "bad_date" { return "${f.name} is a date, like 2026-12-01." }
     if code == "bad_checkbox" { return "${f.name} is yes or no." }
     "${f.name} is not valid."
-}
-
-/// The field values and reasons a task is given, as a field form sends them.
-pub struct TaskFieldSet {
-    pub task_id: i64
-    /// Field name or id to value, as a JSON object.
-    pub values: str
-    /// Field name or id to why, as a JSON object.
-    pub reasons: str = "{}"
-    /// Field name or id to what cleared it, as a JSON object.
-    pub answers: str = "{}"
-    pub actor_id: i64 = 0
-    pub source: str = "web"
-    pub now: str = ""
-    pub history: bool = true
-}
-
-pub struct TaskFieldsDone {
-    pub changed: i64
-    pub comments: i64
-    pub field_values: str
-    pub field_reasons: str
-}
-
-struct FieldChange {
-    field: TaskField
-    old: str
-    new: str
-}
-
-struct FieldWriteState {
-    field_values: str
-    field_reasons: str
-    changes: Vec<FieldChange>
-    comments: Vec<str>
-}
-
-struct FieldWriteRequest {
-    names: Vec<(str, std.json.Value)>
-    reasons: std.json.Value
-    answers: std.json.Value
-}
-
-fn read_field_write_request(ask: TaskFieldSet, fields: Vec<TaskField>, fv: str) -> FieldWriteRequest fails { TaskRefused } {
-    let values_obj = parse_json(ask.values) ?? std.json.Value.Null
-    let reasons_raw = parse_json(ask.reasons) ?? std.json.Value.Null
-    let reasons_obj = if reasons_raw is .Null { parse_json("{}") ?? std.json.Value.Null } else { reasons_raw }
-    let answers_obj = parse_json(ask.answers) ?? std.json.Value.Null
-    let .Object { keys: vkeys, values: vvals } = values_obj else { fail task_no("bad_values") }
-    let .Object { keys: rkeys, .. } = reasons_obj.clone() else { fail task_no("bad_reasons") }
-    let names: Vec<(str, std.json.Value)> = []
-    for i in 0..vkeys.len() { names.push((vkeys[i].clone(), vvals[i].clone())) }
-    for j in 0..rkeys.len() {
-        let rn = rkeys[j].clone()
-        let seen = false
-        for i in 0..vkeys.len() { if vkeys[i] == rn { seen = true } }
-        let .Some(rf) = find_field(fields.clone(), rn) else {
-            fail TaskRefused { code: "unknown_field", message: no_field_message(fields, rn) }
-        }
-        if !seen {
-            let key = field_key(rf.id)
-            let existing = json_obj_get(fv.clone(), key) ?? std.json.Value.Null
-            names.push((rn, existing))
-        }
-    }
-    FieldWriteRequest { names: names, reasons: reasons_obj, answers: answers_obj }
-}
-
-fn apply_clear_write(f: TaskField, key: str, reason: str, answer: str, old_val: Option<std.json.Value>, old_disp: str, mut state: FieldWriteState) {
-    if old_val is .None { return }
-    let (nfv, _) = json_obj_remove(state.field_values, key)
-    state.field_values = nfv
-    let (nfr, _) = json_obj_remove(state.field_reasons, key)
-    state.field_reasons = nfr
-    let ans = if answer.len() > 0 { answer.clone() } else { reason.clone() }
-    if ans.len() > 0 { state.comments.push("**${f.name}: ${old_disp}** (cleared): ${ans}") }
-    state.changes.push(FieldChange { field: f.clone(), old: old_disp.clone(), new: "" })
-}
-
-fn apply_value_write(f: TaskField, key: str, reason: str, json: str, old_val: Option<std.json.Value>, old_disp: str, mut state: FieldWriteState) needs { sql.Db } fails { TaskRefused, sql.Error } {
-    if old_val is .Some(v) {
-        if json == json_encode_value(v, false) {
-            if f.ask_reason && reason.len() > 0 {
-                let old_reason = value_str(json_obj_get(state.field_reasons, key) ?? std.json.Value.Null) ?? ""
-                if reason != old_reason {
-                    let (nfr, _) = json_obj_remove(state.field_reasons, key)
-                    state.field_reasons = json_obj_set(nfr, key, json_str(head_chars(reason, 500)))
-                    state.comments.push("**${f.name}: ${old_disp}**: ${reason}")
-                }
-            }
-            return
-        }
-    }
-    let new_disp = show_field_value(f.clone(), parse_json(json) ?? std.json.Value.Null)?
-    if f.ask_reason && reason.len() == 0 {
-        fail TaskRefused { code: "missing_reason", message: "Say why when you set ${f.name}: what's needed from ${new_disp}?" }
-    }
-    state.field_values = json_obj_set(state.field_values, key, json)
-    if f.ask_reason {
-        state.field_reasons = json_obj_set(state.field_reasons, key, json_str(head_chars(reason, 500)))
-        if reason.len() > 0 { state.comments.push("**${f.name}: ${new_disp}**: ${reason}") }
-    } else {
-        let (nfr, _) = json_obj_remove(state.field_reasons, key)
-        state.field_reasons = nfr
-    }
-    state.changes.push(FieldChange { field: f.clone(), old: old_disp.clone(), new: new_disp })
-}
-
-fn apply_field_write(ws: i64, fields: Vec<TaskField>, request: FieldWriteRequest, raw_name: str, raw_val: std.json.Value, mut state: FieldWriteState) needs { sql.Db } fails { TaskRefused, sql.Error } {
-    let .Some(f) = find_field(fields, raw_name) else {
-        fail TaskRefused { code: "unknown_field", message: no_field_message(fields, raw_name) }
-    }
-    let key = field_key(f.id)
-    let reason = match json_find(request.reasons, raw_name) { .Some(v) => (value_str(v) ?? "").trim(), .None => "" }
-    let answer = match json_find(request.answers, raw_name) { .Some(v) => (value_str(v) ?? "").trim(), .None => "" }
-    let old_val = json_obj_get(state.field_values, key)
-    let old_disp = match old_val.clone() {
-        .Some(v) => show_field_value(f, v)?,
-        .None => "",
-    }
-    match parse_field_value(ws, f, raw_val)? {
-        .Refused { code } => fail TaskRefused { code: code.clone(), message: field_parse_error(f, code, raw_val) },
-        .Clear => apply_clear_write(f, key, reason, answer, old_val, old_disp, mut state),
-        .Value { json } => apply_value_write(f, key, reason, json, old_val, old_disp, mut state)?,
-    }
-}
-
-fn apply_field_writes(ws: i64, fields: Vec<TaskField>, request: FieldWriteRequest, mut state: FieldWriteState) needs { sql.Db } fails { TaskRefused, sql.Error } {
-    for i in 0..request.names.len() {
-        let raw_name = request.names[i].0.clone()
-        let raw_val = request.names[i].1.clone()
-        apply_field_write(ws, fields.clone(), request, raw_name, raw_val, mut state)?
-    }
-}
-
-fn record_field_changes(ws: i64, owner: i64, ask: TaskFieldSet, changes: Vec<FieldChange>) -> i64 needs { sql.Db } fails { sql.Error } {
-    let changed = 0
-    for ch in changes {
-        if ask.history {
-            insert_activity(TaskActivityRow {
-                id: 0, task_pk: ask.task_id, source: ask.source.clone(), action: "updated",
-                field: "field:${ch.field.id}", old_value: cut_activity_value(ch.old), new_value: cut_activity_value(ch.new),
-                created_at: ask.now.clone(), actor_id: .Some(ask.actor_id), task_id: .Some(ask.task_id),
-                workspace_id: ws, user_id: .Some(owner),
-            })?
-        }
-        changed += 1
-    }
-    changed
-}
-
-fn record_field_comments(ws: i64, owner: i64, ask: TaskFieldSet, comments: Vec<str>) -> i64 needs { sql.Db } fails { sql.Error } {
-    let count = 0
-    for body in comments {
-        let cid = insert_comment_row(body, ask.now.clone(), ask.task_id, ask.actor_id)?
-        insert_activity(TaskActivityRow {
-            id: 0, task_pk: ask.task_id, source: ask.source.clone(), action: "commented",
-            field: "", old_value: "", new_value: "$cid",
-            created_at: ask.now.clone(), actor_id: .Some(ask.actor_id), task_id: .Some(ask.task_id),
-            workspace_id: ws, user_id: .Some(owner),
-        })?
-        count += 1
-    }
-    count
-}
-
-pub fn write_task_fields(ask: TaskFieldSet) -> TaskFieldsDone needs { sql.Db } fails { TaskRefused, sql.Error } {
-    let .Some(task) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
-    let fields = fields_of(task.workspace_id)?
-    let request = read_field_write_request(ask, fields, task.field_values)?
-    let state = FieldWriteState {
-        field_values: task.field_values.clone(), field_reasons: task.field_reasons.clone(),
-        changes: [], comments: [],
-    }
-    apply_field_writes(task.workspace_id, fields, request, mut state)?
-    if state.changes.len() == 0 && state.comments.len() == 0 {
-        return TaskFieldsDone { changed: 0, comments: 0, field_values: state.field_values, field_reasons: state.field_reasons }
-    }
-    save_task_field_values(ask.task_id, state.field_values, state.field_reasons, ask.now)?
-    let changed = record_field_changes(task.workspace_id, task.user_id ?? 0, ask, state.changes)?
-    let comments = record_field_comments(task.workspace_id, task.user_id ?? 0, ask, state.comments)?
-    TaskFieldsDone { changed: changed, comments: comments, field_values: state.field_values, field_reasons: state.field_reasons }
-}
-
-/// The operation `set_task_fields`.
-pub fn set_task_fields(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args, "task_id", 0)
-    let values = json_encode_value(json_at(args, "values"), false)
-    let reasons = json_encode_value(json_at(args, "reasons"), false)
-    let answers = json_encode_value(json_at(args, "answers"), false)
-    let actor_id = i64_arg(args, "actor_id", 0)
-    let source = str_arg(args, "source", "web")
-    let now = str_arg(args, "now", "")
-    let history = value_bool(json_at(args, "history")) ?? true
-    let ask = TaskFieldSet { task_id: task_id, values: values, reasons: reasons, answers: answers, actor_id: actor_id, source: source, now: now, history: history }
-    let done = try { write_task_fields(ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
-        _ => ?,
-    }
-    if done.changed == 0 && done.comments == 0 {
-        return json_ok([("changed", json_num(0)), ("comments", json_num(0))])
-    }
-    json_ok([
-        ("changed", json_num(done.changed)), ("comments", json_num(done.comments)),
-        ("field_values", json_str(done.field_values)), ("field_reasons", json_str(done.field_reasons)),
-    ])
-}
-
-pub fn show_field_value(f: TaskField, v: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
-    if f.kind == "select" {
-        let id = value_str(v) ?? ""
-        if id.len() == 0 { return "" }
-        for opt in f.options { if opt.id == id { return opt.label.clone() } }
-        return ""
-    }
-    if f.kind == "checkbox" { return if (value_bool(v) ?? false) { "Yes" } else { "" } }
-    if f.kind == "person" {
-        let id = value_i64(v) ?? 0
-        if id > 0 { return person_display_name(id)? }
-        return ""
-    }
-    match v {
-        std.json.Value.Str { value } => value.clone(),
-        std.json.Value.Number { value } => value.text.clone(),
-        std.json.Value.Bool { value } => if value { "true" } else { "false" },
-        _ => "",
-    }
-}
-
-fn obj_index(keys: std.json.Value, want: str) -> Option<i64> {
-    let .Object { keys: ks, values: _ } = keys else { return .None }
-    for i in 0..ks.len() { if ks[i] == want { return .Some(i.to_i64()) } }
-    .None
-}
-
-pub fn values_by_name(ws: i64, fv_text: str) -> str needs { sql.Db } fails { sql.Error } {
-    let fields = fields_of(ws)?
-    let .Some(doc) = parse_json(fv_text) else { return "{}" }
-    let .Object { keys: _k, values } = doc.clone() else { return "{}" }
-    let pairs: Vec<(str, str)> = []
-    for f in fields {
-        let key = field_key(f.id)
-        match obj_index(doc.clone(), key) {
-            .Some(i) => {
-                let v = values[i.to_u64()].clone()
-                if v is .Null { continue }
-                let disp = show_field_value(f, v)?
-                pairs.push((f.name.clone(), json_str(disp)))
-            },
-            .None => {},
-        }
-    }
-    json_obj(pairs)
-}
-
-pub fn reasons_by_name(ws: i64, fr_text: str) -> str needs { sql.Db } fails { sql.Error } {
-    let fields = fields_of(ws)?
-    let .Some(doc) = parse_json(fr_text) else { return "{}" }
-    let .Object { keys: _k, values } = doc.clone() else { return "{}" }
-    let pairs: Vec<(str, str)> = []
-    for f in fields {
-        let key = field_key(f.id)
-        match obj_index(doc.clone(), key) {
-            .Some(i) => {
-                let v = values[i.to_u64()].clone()
-                let reason = match v.clone() {
-                    std.json.Value.Str { value } => value.clone(),
-                    std.json.Value.Null => "",
-                    _ => json_encode_value(v, false),
-                }
-                if reason.len() > 0 { pairs.push((f.name.clone(), json_str(reason))) }
-            },
-            .None => {},
-        }
-    }
-    json_obj(pairs)
-}
-
-/// Test-only operation `test_task_fields`: one task's saved field values, reasons, comments and field-change count.
-pub fn test_task_fields(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args, "task_id", 0)
-    let .Some(row) = TaskRow.find(task_id)? else { return json_err("task_not_found") }
-    json_ok([
-        ("field_values", json_str(row.field_values)), ("field_reasons", json_str(row.field_reasons)),
-        ("comments", json_num(comment_count(task_id)?)), ("field_updates", json_num(field_update_count(task_id)?)),
-    ])
 }

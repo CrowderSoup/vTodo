@@ -1,0 +1,117 @@
+/// OAuth discovery metadata and the CORS answers MCP asks for.
+namespace vtodo
+
+fn oauth_mcp_cors(res: cf.Response) -> cf.Response {
+    let out = res.clone()
+    out.headers.set("access-control-allow-origin", "*")
+    out.headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+    out.headers.set(
+        "access-control-allow-headers",
+        "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
+    )
+    out.headers.set("access-control-expose-headers", "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version")
+    out
+}
+
+fn oauth_mcp_preflight() -> cf.Response {
+    let h = cf.Headers.new()
+    h.set("content-length", "0")
+    oauth_mcp_cors(cf.Response { status: 200, headers: h, body: std.bytes.Bytes.new() })
+}
+
+fn oauth_is_mcp_meta(path: str) -> bool {
+    path == "/.well-known/oauth-protected-resource"
+        || path.starts_with("/.well-known/oauth-protected-resource/")
+}
+
+fn oauth_meta_auth(origin: str) -> str {
+    let methods = json_list([json_str("client_secret_post"), json_str("client_secret_basic")])
+    let grants = [
+        "authorization_code", "client_credentials", "refresh_token",
+        "urn:ietf:params:oauth:grant-type:device_code",
+    ]
+    let pairs: Vec<(str, str)> = [
+        ("issuer", json_str("${origin}/o")),
+        ("response_types_supported", json_list([json_str("code")])),
+        ("grant_types_supported", json_list([json_str(g) for g in grants])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("client_id_metadata_document_supported", "false"),
+        ("authorization_response_iss_parameter_supported", "true"),
+        ("authorization_endpoint", json_str("${origin}/o/authorize/")),
+        ("token_endpoint", json_str("${origin}/o/token/")),
+        ("revocation_endpoint", json_str("${origin}/o/revoke_token/")),
+        ("introspection_endpoint", json_str("${origin}/o/introspect/")),
+        ("registration_endpoint", json_str("${origin}/o/register/")),
+        ("code_challenge_methods_supported", json_list([json_str("S256")])),
+        ("token_endpoint_auth_methods_supported", methods.clone()),
+        ("revocation_endpoint_auth_methods_supported", methods.clone()),
+        ("introspection_endpoint_auth_methods_supported", methods),
+    ]
+    json_obj(pairs)
+}
+
+fn oauth_meta_resource(path: str, origin: str, host: str) -> str needs { cf.Vars } {
+    let prefix = "/o/.well-known/oauth-protected-resource"
+    let resource = if path == prefix || path.starts_with("${prefix}/") {
+        "${origin}/o${path[prefix.len()..path.len()]}"
+    } else {
+        let old = "${old_mcp()}/mcp"
+        if host == request_host(old_mcp()) || origin == old_main() { old } else { "${origin}/mcp" }
+    }
+    json_obj([
+        ("resource", json_str(resource)),
+        ("authorization_servers", json_list([json_str("${origin}/o")])),
+        ("scopes_supported", json_list([json_str("tasks")])),
+        ("bearer_methods_supported", json_list([json_str("header")])),
+    ])
+}
+
+fn auth_metadata_answer(ctx: PageCtx, method: str) -> Option<cf.Response> {
+    let path = ctx.path
+    let auth_path = path == "/.well-known/oauth-authorization-server"
+        || path == "/o/.well-known/oauth-authorization-server"
+        || path.starts_with("/.well-known/oauth-authorization-server/")
+        || path.starts_with("/o/.well-known/oauth-authorization-server/")
+    if !auth_path { return .None }
+    if method != "GET" {
+        let r = plain_text(405, "Method Not Allowed\n")
+        r.headers.set("allow", "GET")
+        return .Some(r)
+    }
+    let r = meta_json(oauth_meta_auth(ctx.origin))
+    r.headers.set("access-control-allow-origin", "*")
+    .Some(r)
+}
+
+fn resource_metadata_answer(ctx: PageCtx, method: str) -> Option<cf.Response> needs { cf.Vars } {
+    let path = ctx.path
+    let resource_path = path == "/.well-known/oauth-protected-resource"
+        || path.starts_with("/.well-known/oauth-protected-resource/")
+        || path == "/o/.well-known/oauth-protected-resource"
+        || path.starts_with("/o/.well-known/oauth-protected-resource/")
+    if !resource_path { return .None }
+    let mcp = oauth_is_mcp_meta(path)
+    if method == "OPTIONS" && mcp { return .Some(oauth_mcp_preflight()) }
+    if method != "GET" {
+        let r = plain_text(405, "Method Not Allowed")
+        if mcp {
+            r.headers.set("allow", "HEAD, OPTIONS, GET")
+        } else {
+            r.headers.set("allow", "OPTIONS, GET, HEAD")
+        }
+        if mcp { return .Some(oauth_mcp_cors(r)) }
+        return .Some(r)
+    }
+    let r = meta_json(oauth_meta_resource(path, ctx.origin, request_host(ctx.req.url)))
+    r.headers.set("access-control-allow-origin", "*")
+    if mcp {
+        r.headers.set("cache-control", "public, max-age=3600")
+        return .Some(oauth_mcp_cors(r))
+    }
+    .Some(r)
+}
+
+fn metadata_answer(ctx: PageCtx, method: str) -> Option<cf.Response> needs { cf.Vars } {
+    if auth_metadata_answer(ctx, method) is .Some(r) { return .Some(r) }
+    resource_metadata_answer(ctx, method)
+}

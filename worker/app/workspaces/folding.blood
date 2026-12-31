@@ -1,0 +1,174 @@
+/// Folding a shared workspace into a project of another workspace.
+namespace vtodo
+
+@derive(sql.Row)
+struct FoldTaskRow {
+    pub id: i64
+    pub revision: i64
+    pub project_id: Option<i64>
+    pub project_name: Option<str>
+    pub tags: str
+    pub field_values: str
+    pub field_reasons: str
+    pub assignee_id: Option<i64>
+    pub user_id: Option<i64>
+    pub assignee_name: str
+    pub assignee_fits: i64
+}
+
+@derive(sql.Row)
+struct FoldCountRow { pub n: i64 }
+
+@derive(sql.Row)
+struct FoldOrderRow { pub n: i64 }
+
+struct FoldPlan {
+    source: Space
+    target: Space
+    project_name: str
+    source_fields: Vec<TaskFieldRow>
+    target_fields: Vec<TaskFieldRow>
+}
+
+struct FoldCarried {
+    at: TaskAt
+    update: CarriedTask
+    changes: Vec<CarriedChange>
+}
+
+fn tasks_for_fold(source: sql.Query, target: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    let p = ProjectRow.c()
+    let fits = sql"CASE WHEN au.id IS NOT NULL AND au.is_active = 1 AND am.id IS NOT NULL AND am.role IN ('owner','member','viewer') THEN 1 ELSE 0 END"
+    let assignee_name = sql"COALESCE(NULLIF(au.display_name, ''), au.username, '')"
+    sql"SELECT ${t.id.of("t")} AS id, revision AS revision, ${t.project_id.of("t")} AS project_id, ${p.name.of("p")} AS project_name, ${t.tags.of("t")} AS tags, ${t.field_values.of("t")} AS field_values, ${t.field_reasons.of("t")} AS field_reasons, ${t.assignee_id.of("t")} AS assignee_id, ${t.user_id.of("t")} AS user_id, ${assignee_name} AS assignee_name, ${fits} AS assignee_fits FROM ${TaskRow.table()} t LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")} LEFT JOIN ${PersonRow.table()} au ON au.id = ${t.assignee_id.of("t")} LEFT JOIN ${MembershipRow.table()} am ON am.workspace_id = (${target}) AND am.user_id = CASE WHEN au.kind = 'agent' THEN au.parent_id ELSE au.id END WHERE ${t.workspace_id.of("t")} = (${source}) ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+fn highest_task_order(target: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COALESCE(MAX(${t.order}), 0) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${target})"
+}
+
+fn other_member_count(source: sql.Query, actor: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${source}) AND ${m.user_id} <> (${actor})"
+}
+
+/// Decides one task's new place, tags, carried fields, assignee and history lines.
+fn carried(task: FoldTaskRow, order: i64, plan: FoldPlan) -> Option<FoldCarried> {
+    let tags = task.tags.clone()
+    if task.project_id is .Some(_) {
+        let .Some(folded) = tags_with(tags, task.project_name ?? "") else { return .None }
+        tags = folded
+    }
+    let texts = carried_fields(plan.source_fields, plan.target_fields, task.field_values, task.field_reasons)
+    let old_assignee = task.assignee_id
+    let new_assignee = carried_assignee(old_assignee, task.assignee_fits != 0)
+    let owner = task.user_id ?? 0
+    let changes: Vec<CarriedChange> = [
+        CarriedChange { task_id: task.id, owner_id: owner, field: "workspace", old: plan.source.name.clone(), new: plan.target.name.clone() },
+    ]
+    changes.push(CarriedChange { task_id: task.id, owner_id: owner, field: "project", old: (task.project_name ?? "").clone(), new: plan.project_name.clone() })
+    if new_assignee != old_assignee {
+        changes.push(CarriedChange { task_id: task.id, owner_id: owner, field: "assignee", old: task.assignee_name.clone(), new: "" })
+    }
+    .Some(FoldCarried {
+        at: TaskAt { id: task.id, revision: task.revision },
+        update: CarriedTask {
+            id: task.id, order: order, tags: tags, field_values: texts.values.clone(), field_reasons: texts.reasons.clone(), assignee_id: new_assignee,
+        },
+        changes: changes,
+    })
+}
+
+fn fold_target(ctx: PageCtx, mut v: Visit, mut trip: cf.Trip, raw: str) -> Space needs { cf.Vars } fails { cf.Stop } {
+    let .Some(chosen) = python_int(raw) else { fail v.problem(mut trip, "/settings/board/", "Pick a workspace to move to.")? }
+    let .Some(target) = v.space(chosen) else { fail v.problem(mut trip, "/settings/board/", "No such workspace.")? }
+    let .Some(role) = Role.parse(target.role) else { fail v.problem(mut trip, "/settings/board/", "No such workspace.")? }
+    if !role.can_write() { fail v.problem(mut trip, "/settings/board/", "You can't add tasks to that workspace.")? }
+    if v.active.id == chosen { fail v.problem(mut trip, "/settings/board/", "Pick another workspace.")? }
+    if v.active.kind != "shared" { fail v.problem(mut trip, "/settings/board/", "Your personal workspace can't be turned into a project.")? }
+    target
+}
+
+fn decide_fold(tasks: Vec<FoldTaskRow>, max_order: i64, plan: FoldPlan) -> Option<Vec<FoldCarried>> {
+    let out: Vec<FoldCarried> = []
+    for i in 0..tasks.len() {
+        let .Some(done) = carried(tasks[i], max_order + 1 + i.to_i64(), plan) else { return .None }
+        out.push(done)
+    }
+    .Some(out)
+}
+
+fn fold_questions(ctx: PageCtx, target_id: i64) -> Vec<sql.Query> {
+    let source = asked_workspace(ctx)
+    let target = sql"SELECT $target_id"
+    let actor = session_person(ctx)
+    [
+        tasks_for_fold(source, target),
+        highest_task_order(target),
+        other_member_count(source, actor),
+        ask_fields(source),
+        ask_fields(target),
+        ask_projects(target),
+    ]
+}
+
+/// POST /workspaces/fold/.
+pub fn fold_workspace(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let form = form_text(ctx.req)
+    let target_text = cf.form_param(form, "target") ?? ""
+    let target_id = python_int(target_text) ?? 0
+    let (v, a) = visit(ctx, mut trip, fold_questions(ctx, target_id))?
+    let source = v.active.clone()
+    if !source.can_admin() { fail forbidden(ctx) }
+    let target = fold_target(ctx, mut v, mut trip, target_text)?
+    let tasks = a.rows<FoldTaskRow>()?
+    let max_order = (a.first<FoldOrderRow>()? ?? FoldOrderRow { n: 0 }).n
+    let other_members = (a.first<FoldCountRow>()? ?? FoldCountRow { n: 0 }).n
+    let source_fields = a.rows<TaskFieldRow>()?
+    let target_fields = a.rows<TaskFieldRow>()?
+    let target_projects = a.rows<ProjectRow>()?
+    if other_members > 0 {
+        fail v.problem(mut trip, "/settings/board/", "Other people are in this workspace. Remove them first, so nobody loses access to these tasks.")?
+    }
+    let project_name = free_name(source.name, target_projects)
+    let project_color = next_color(target_projects)
+    let now = request_time(ctx.req)
+    let plan = FoldPlan {
+        source: source.clone(), target: target.clone(), project_name: project_name.clone(),
+        source_fields: source_fields, target_fields: target_fields,
+    }
+    let .Some(rows) = decide_fold(tasks, max_order, plan) else { return html_page(500, error_page(), ctx.origin, false) }
+    let updates: Vec<CarriedTask> = []
+    let changes: Vec<CarriedChange> = []
+    let revisions: Vec<TaskAt> = []
+    let ids: Vec<i64> = []
+    for done in rows {
+        ids.push(done.at.id)
+        revisions.push(done.at.clone())
+        updates.push(done.update.clone())
+        for c in done.changes { changes.push(c.clone()) }
+    }
+    let a = AttachmentRow.c()
+    let pd = PendingDeletionRow.c()
+    let files_of = "workspace:${source.id}"
+    // Somebody may have added a task or a file since the tasks were read. Then the workspace, or its files, stay.
+    let is_empty = sql"NOT EXISTS (SELECT 1 FROM ${TaskRow.table()} WHERE ${TaskRow.c().workspace_id} = ${source.id})"
+    let no_files = sql"NOT EXISTS (SELECT 1 FROM ${AttachmentRow.table()} WHERE ${a.vupload_owner} = $files_of)"
+    v.say("${project_name} is now a project in ${target.name}.")
+    let writes: Vec<sql.Query> = [
+        insert_project_query(target_id, project_name, project_color, v.visitor.id, now),
+        move_tasks_query(target_id, last_project_query(), now, updates),
+        move_attachments_query(target_id, ids),
+        move_history_query(target_id, source.id, ids),
+        move_changes_query(target_id, v.visitor.id, "web", now, changes),
+        sql"DELETE FROM ${WorkspaceRow.table()} WHERE ${WorkspaceRow.c().id} = ${source.id} AND $is_empty",
+        sql"INSERT INTO ${PendingDeletionRow.table()} (${pd.kind}, ${pd.target}, ${pd.attempts}, ${pd.last_error}, ${pd.created_at})
+            SELECT 'owner', $files_of, 0, '', $now WHERE $is_empty AND $no_files",
+    ]
+    writes.append_move(v.keep_session())
+    let after = change_spaces([source, target], revisions, mut trip, writes, [last_project_query()])?
+    let id = (after.first<LastIdRow>()? ?? LastIdRow { id: 0 }).id
+    v.redirect("/projects/${id}/")
+}

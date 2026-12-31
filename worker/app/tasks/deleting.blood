@@ -1,0 +1,39 @@
+/// Deleting a task: its history, its files to delete later, and the row.
+namespace vtodo
+
+/// What deleting a task writes and what revision it checked.
+pub struct DeletePlan {
+    pub at: TaskAt
+    pub writes: Vec<sql.Query>
+}
+
+/// Asks the task and its files.
+pub fn ask_delete_task(id: i64) -> Vec<sql.Query> {
+    [ask_task_row_ref(task_ref_id(id)), ask_task_attachment_files(id)]
+}
+
+/// The files on a task, in order.
+pub fn ask_task_attachment_files(task_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.task_id} = $task_id ORDER BY ${a.id}"
+}
+
+/// Deleting a task from the workspace it belongs to.
+pub fn delete_task_in(mut a: cf.Answers, id: i64, workspace_id: i64, actor_id: i64, source: str, now: str) -> DeletePlan fails { Refused, cf.Stop } {
+    let task_opt = a.first<TaskRow>()?
+    let files = a.rows<FileIdRow>()?
+    let .Some(task) = task_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    if task.workspace_id != workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let activity = ActivityNote {
+        task_id: id, task_owner: task.user_id ?? 0, workspace_id: workspace_id,
+        actor_id: actor_id, source: source.clone(), action: "deleted", old: task.title.clone(), now: now.clone(),
+    }.row()
+    let writes: Vec<sql.Query> = [add_activity(activity)]
+    let names: Vec<str> = [f.file_id.clone() for f in files]
+    if names.len() > 0 {
+        writes.push(delete_files_later(names, now))
+    }
+    let t = TaskRow.c()
+    writes.push(sql"DELETE FROM ${TaskRow.table()} WHERE ${t.id} = ${id}")
+    DeletePlan { at: task.at(), writes: writes }
+}

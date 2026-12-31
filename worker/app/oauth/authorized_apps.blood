@@ -1,57 +1,89 @@
-/// /o/authorized_tokens/: a person's own OAuth access tokens, and revoking one.
+/// The person's authorized OAuth tokens, and revoking one.
 namespace vtodo
 
-@derive(std.Json)
-struct AuthorizedTokensIn {
-    pub user_id: i64 = 0
-    pub action: str = "list"
-    pub token_id: i64 = 0
-    pub now: str = ""
+@derive(sql.Row)
+struct AuthorizedTokenRow {
+    pub id: i64
+    pub scope: str
+    pub application_id: Option<i64>
+    pub name: str
+    pub client_id: str
 }
 
-/// Lists or revokes a person's own OAuth tokens; revoking takes the refresh token, or the app would get a new one.
-pub fn authorized_tokens(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
-    let ask = args_as<AuthorizedTokensIn>(args_json)?
-    if ask.user_id <= 0 { return json_err("not_found") }
-    if ask.action == "list" {
-        let out: Vec<str> = []
-        for token in authorized_tokens_for(ask.user_id)? {
-            let app = if token.application_id is .None { "None" } else if token.name.len() > 0 { token.name } else { token.client_id }
-            out.push(json_obj([("id", json_num(token.id)), ("app", json_str(app)), ("scope", json_str(token.scope))]))
+fn ask_authorized_tokens(key: str, now_epoch: i64) -> sql.Query {
+    let t = AccessTokenRow.c()
+    let app = OauthAppRow.c()
+    let uid = person_of_session(key, now_epoch)
+    sql"SELECT ${t.id.of("t")} AS id, ${t.scope.of("t")} AS scope,
+            ${t.application_id.of("t")} AS application_id,
+            COALESCE(${app.name.of("app")}, '') AS name,
+            COALESCE(${app.client_id.of("app")}, '') AS client_id
+        FROM ${AccessTokenRow.table()} t
+        LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${t.application_id.of("t")}
+        WHERE ${t.user_id.of("t")} = ${uid}
+        ORDER BY ${t.id.of("t")}"
+}
+
+fn ask_access_owned(token_id: i64, key: str, now_epoch: i64) -> sql.Query {
+    let a = AccessTokenRow.c()
+    let r = RefreshTokenRow.c()
+    let uid = person_of_session(key, now_epoch)
+    let bound = sql"(SELECT ${r.id.of("r")} FROM ${RefreshTokenRow.table()} r
+            WHERE ${r.access_token_id.of("r")} = ${a.id.of("a")} LIMIT 1)"
+    sql"SELECT ${a.id.of("a")} AS id, ${bound} AS bound_refresh_id
+        FROM ${AccessTokenRow.table()} a
+        WHERE ${a.id.of("a")} = $token_id AND ${a.user_id.of("a")} = ${uid}"
+}
+
+fn sure_access_owned(token_id: i64, user_id: i64) -> sql.Query {
+    let c = AccessTokenRow.c()
+    sql"SELECT 1 FROM ${AccessTokenRow.table()}
+        WHERE ${c.id} = $token_id AND ${c.user_id} = $user_id"
+}
+
+fn authorized_list(ctx: PageCtx, tokens: Vec<AuthorizedTokenRow>) -> cf.Response needs { cf.Vars } {
+    let out: Vec<AccessToken> = []
+    for t in tokens {
+        let app = if t.application_id is .None {
+            "None"
+        } else if t.name.len() > 0 {
+            t.name.clone()
+        } else {
+            t.client_id.clone()
         }
-        return json_ok([("tokens", json_list(out))])
+        out.push(AccessToken { id: t.id, app: app, scope: t.scope.clone() })
     }
-    if !authorized_token_exists(ask.token_id, ask.user_id)? { return json_err("not_found") }
-    if ask.action == "revoke" { revoke_access_rows([ask.token_id], ask.now)? }
-    json_ok([])
+    html_page(200, tokens_view(out), ctx.origin, false)
 }
 
-/// Answers the OAuth authorized tokens page and its revoke requests.
-pub fn authorized_apps_route(req: cf.Request, origin: str, path: str, method: str) -> cf.Response needs { Data, cf.Vars } fails { cf.BindingError } {
-    if method != "GET" && method != "HEAD" && method != "OPTIONS" {
-        if !from_this_site(req, origin) { return refused_page(origin) }
-    }
-    let uid = oauth_session_user(req, origin)?
-    if uid <= 0 { return oauth_login_redirect(req) }
-    let rest = path["/o/authorized_tokens/".len()..path.len()].clone()
+fn authorized_apps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if ctx.session_token.len() == 0 { return oauth_login_redirect(ctx.req) }
+    let rest = path["/o/authorized_tokens/".len()..path.len()]
     let allow = if rest.len() == 0 { "GET, HEAD, OPTIONS" } else { "GET, POST, PUT, HEAD, OPTIONS" }
-    if method == "OPTIONS" || !(method == "GET" || method == "HEAD" || (rest.len() > 0 && (method == "POST" || method == "PUT"))) {
-        let res = html_page(if method == "OPTIONS" { 200 } else { 405 }, "", origin, false)
-        res.headers.set("allow", allow)
-        return res
+    let is_delete = rest.ends_with("/delete/") && rest.len() > 8
+    let token_id = if is_delete { parse_int(rest[0..rest.len() - 8], 0) } else { 0 }
+    let now_epoch = ctx.now_ms / 1000
+    let key = session_key_of(ctx)
+    let queries: Vec<sql.Query> = [ask_signed_in(ctx)]
+    let want_list = rest.len() == 0 && method == "GET"
+    let want_owner = is_delete && (method == "POST" || method == "PUT")
+    if want_list { queries.push(ask_authorized_tokens(key, now_epoch)) }
+    else if want_owner { queries.push(ask_access_owned(token_id, key, now_epoch)) }
+    let a = trip.ask(queries)?
+    let .Some(signed) = a.first<SignedIn>()? else { return oauth_login_redirect(ctx.req) }
+    let tokens: Vec<AuthorizedTokenRow> = if want_list { a.rows<AuthorizedTokenRow>()? } else { [] }
+    let owned: Option<BoundAccessRow> = if want_owner { a.first<BoundAccessRow>()? } else { .None }
+    let allowed_method = method == "GET" || (rest.len() > 0 && (method == "POST" || method == "PUT"))
+    if method == "OPTIONS" || !allowed_method { return other_method(ctx, allow) }
+    if rest.len() == 0 { return authorized_list(ctx, tokens) }
+    if !rest.ends_with("/delete/") { return html_page(404, not_found_page(), ctx.origin, false) }
+    if method != "POST" && method != "PUT" {
+        return page_redirect("/o/authorized_tokens/", ctx.origin)
     }
-    if rest.len() == 0 {
-        let v = json_or_null(Data.call("authorized_tokens", json_obj([("user_id", json_num(uid)), ("action", json_str("list"))]))?)
-        let tokens: Vec<AccessToken> = []
-        for token in list_items(json_at(v, "tokens")) { tokens.push(read_as(token)?) }
-        return html_page(200, tokens_view(tokens), origin, false)
-    }
-    if !rest.ends_with("/delete/") { return html_page(404, not_found_page(), origin, false) }
-    let id = parse_int(rest[0..rest.len() - 8].clone(), 0)
-    if method != "POST" && method != "PUT" { return page_redirect("/o/authorized_tokens/", origin) }
-    let args = with_receipt(req, [("user_id", json_num(uid)), ("token_id", json_num(id)), ("action", json_str("revoke")), ("now", json_str(request_time(req)))])
-    let v = json_or_null(Data.call("authorized_tokens", json_obj(args))?)
-    if !(value_bool(json_at(v, "ok")) ?? false) { return html_page(404, not_found_page(), origin, false) }
-    page_redirect("/o/authorized_tokens/", origin)
+    let .Some(owned) = owned else { return html_page(404, not_found_page(), ctx.origin, false) }
+    let refresh_ids: Vec<i64> = []
+    if owned.bound_refresh_id is .Some(id) { refresh_ids.push(id) }
+    let writes = revoke_writes([token_id], refresh_ids, request_time(ctx.req))
+    let _ = trip.write([sure_access_owned(token_id, signed.id)], writes, [])?
+    page_redirect("/o/authorized_tokens/", ctx.origin)
 }

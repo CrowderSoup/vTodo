@@ -1,7 +1,7 @@
 /// Reading dates, durations, repeat rules and whole iCalendar files.
 namespace vtodo
 
-fn ical_zone(tzid: str) -> Option<str> needs { cf.Intl } {
+fn ical_zone(tzid: str) -> Option<str> {
     if tzid.len() > 0 && zone_valid(tzid) { return .Some(tzid.clone()) }
     let t = tzid.trim()
     let start: u64 = 0
@@ -21,7 +21,7 @@ fn when_bad(is_date: bool) -> IcalWhen {
     IcalWhen { ok: false, is_date, date: "", time: "", utc: "" }
 }
 
-fn ical_parse_when(prop: IcalProp, importer_tz: str) -> (IcalWhen, str) needs { cf.Intl } fails { cf.BindingError } {
+fn ical_parse_when(prop: IcalProp, importer_tz: str) -> (IcalWhen, str) {
     let value = prop.value.trim()
     let warn = ""
     if value.len() == 8 && is_ascii_digits_at(value, 0, 8) {
@@ -71,15 +71,15 @@ fn ical_parse_when(prop: IcalProp, importer_tz: str) -> (IcalWhen, str) needs { 
             .None => fallback_zone.clone(),
         }
     }
-    let epoch = wall_to_epoch(zone, yi, moi, di, hi, mii, sei)?
-    let local_wall = epoch_to_wall(importer_tz_ok(importer_tz), epoch)?
-    let utc_wall = epoch_to_wall("UTC", epoch)?
+    let epoch = wall_to_epoch(zone, yi, moi, di, hi, mii, sei)
+    let local_wall = epoch_to_wall(importer_tz_ok(importer_tz), epoch)
+    let utc_wall = epoch_to_wall("UTC", epoch)
     let ldate = if local_wall.len() >= 10 { local_wall[0..10].clone() } else { ds }
     let ltime = if local_wall.len() >= 19 { local_wall[11..19].clone() } else { "00:00:00" }
     (IcalWhen { ok: true, is_date: false, date: ldate, time: ltime, utc: "${utc_wall}Z" }, warn)
 }
 
-fn importer_tz_ok(tz: str) -> str needs { cf.Intl } {
+fn importer_tz_ok(tz: str) -> str {
     if tz.len() > 0 && zone_valid(tz) { tz.clone() } else { "UTC" }
 }
 
@@ -183,12 +183,34 @@ fn ical_first(probs: Vec<IcalProp>, name: str) -> Option<IcalProp> {
     .None
 }
 
-fn ical_warnings(words: Vec<str>) -> Vec<str> {
-    [json_str(w) for w in words]
+/// One VTODO, read from an .ics file.
+pub struct IcalItem {
+    pub uid: Option<str> = .None
+    pub title: str = ""
+    pub notes: str = ""
+    pub tags: Vec<str> = []
+    pub due_date: Option<str> = .None
+    pub due_time: Option<str> = .None
+    pub duration_minutes: Option<i64> = .None
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_from: Option<str> = .None
+    pub recurrence_known: bool = true
+    pub done: bool = false
+    pub completed_at: Option<str> = .None
+    pub is_archived: bool = false
+    pub created_at: Option<str> = .None
+    pub is_override: bool = false
 }
 
-/// One VTODO's props as the item JSON the importer takes, adding warnings as it goes.
-fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> str needs { cf.Intl } fails { cf.BindingError } {
+/// What an .ics file held: its tasks, and what couldn't be kept as it was.
+pub struct IcalParsed {
+    pub ok: bool = false
+    pub items: Vec<IcalItem> = []
+    pub warnings: Vec<str> = []
+}
+
+/// One VTODO's props as an item, adding warnings as it goes.
+fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> IcalItem {
     let categories: Vec<str> = []
     for p in probs {
         if p.name == "CATEGORIES" {
@@ -228,7 +250,7 @@ fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> s
     let due_date: Option<str> = .None
     let due_time: Option<str> = .None
     if ical_first(probs, "DUE") is .Some(due_prop) {
-        let (when, wmsg) = ical_parse_when(due_prop, zone)?
+        let (when, wmsg) = ical_parse_when(due_prop, zone)
         if wmsg.len() > 0 { warnings.push("\"${label}\": ${wmsg}.") }
         if !when.ok {
             warnings.push("\"${label}\": its due date can't be read, so it's left off.")
@@ -247,7 +269,7 @@ fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> s
     let done = completed_prop is .Some(_) || status == "COMPLETED" || status == "CANCELLED"
     let completed: Option<str> = match completed_prop {
         .Some(cp) => {
-            let (when, wmsg) = ical_parse_when(cp, zone)?
+            let (when, wmsg) = ical_parse_when(cp, zone)
             if wmsg.len() > 0 { warnings.push("\"${label}\": ${wmsg}.") }
             if when.ok { .Some(when.utc) } else { .None }
         },
@@ -255,7 +277,7 @@ fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> s
     }
     let created: Option<str> = match ical_first(probs, "CREATED") {
         .Some(crp) => {
-            let (when, wmsg) = ical_parse_when(crp, zone)?
+            let (when, wmsg) = ical_parse_when(crp, zone)
             if wmsg.len() > 0 { warnings.push("\"${label}\": ${wmsg}.") }
             if when.ok && !when.is_date { .Some(when.utc) } else { .None }
         },
@@ -289,37 +311,43 @@ fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> s
         .Some(ap) => std.text.ascii_upper_str(ap.value.trim()) == "TRUE",
         .None => false,
     }
-    let tag_parts = [json_str(t) for t in tags]
+    IcalItem {
+        uid: if has_uid { .Some(uid) } else { .None },
+        title, notes, tags,
+        due_date, due_time, duration_minutes: duration,
+        recurrence_days: rec_days, recurrence_from: rec_from, recurrence_known: rec_known,
+        done, completed_at: completed, is_archived: archived, created_at: created, is_override,
+    }
+}
+
+pub fn ical_item_json(item: IcalItem) -> str {
+    let uid = match item.uid { .Some(u) => json_str(u), .None => "null" }
+    let due_date = match item.due_date { .Some(d) => json_str(d), .None => "null" }
+    let due_time = match item.due_time { .Some(d) => json_str(d), .None => "null" }
+    let duration = match item.duration_minutes { .Some(d) => json_num(d), .None => "null" }
+    let rec_days = match item.recurrence_days { .Some(d) => json_num(d), .None => "null" }
+    let rec_from = match item.recurrence_from { .Some(r) => json_str(r), .None => "null" }
+    let completed = match item.completed_at { .Some(c) => json_str(c), .None => "null" }
+    let created = match item.created_at { .Some(c) => json_str(c), .None => "null" }
     json_obj([
-        ("uid", if has_uid { json_str(uid) } else { "null" }),
-        ("title", json_str(title)), ("notes", json_str(notes)), ("tags", json_list(tag_parts)),
-        ("due_date", match due_date { .Some(d) => json_str(d), .None => "null" }),
-        ("due_time", match due_time { .Some(d) => json_str(d), .None => "null" }),
-        ("duration_minutes", match duration { .Some(d) => json_num(d), .None => "null" }),
-        ("recurrence_days", match rec_days { .Some(d) => json_num(d), .None => "null" }),
-        ("recurrence_from", match rec_from { .Some(r) => json_str(r), .None => "null" }),
-        ("recurrence_known", json_bool(rec_known)),
-        ("done", json_bool(done)),
-        ("completed_at", match completed { .Some(c) => json_str(c), .None => "null" }),
-        ("is_archived", json_bool(archived)),
-        ("created_at", match created { .Some(c) => json_str(c), .None => "null" }),
-        ("is_override", json_bool(is_override)),
+        ("uid", uid),
+        ("title", json_str(item.title)), ("notes", json_str(item.notes)), ("tags", json_strings(item.tags)),
+        ("due_date", due_date), ("due_time", due_time), ("duration_minutes", duration),
+        ("recurrence_days", rec_days), ("recurrence_from", rec_from),
+        ("recurrence_known", json_bool(item.recurrence_known)), ("done", json_bool(item.done)),
+        ("completed_at", completed), ("is_archived", json_bool(item.is_archived)),
+        ("created_at", created), ("is_override", json_bool(item.is_override)),
     ])
 }
 
-/// Parse one file into incoming items JSON and warnings. Returns JSON:
-/// {"ok":true,"items":[...],"warnings":[...]} or {"ok":false,"error":"not_ical"}.
-pub fn ical_parse(text: str, importer_tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+/// Reads a file into its tasks, or says that it isn't iCalendar.
+pub fn ical_parse_typed(text: str, importer_tz: str) -> IcalParsed {
     let zone = importer_tz_ok(importer_tz)
-    let .Some(todos) = ical_todos(text) else {
-        return json_obj([("ok", "false"), ("error", json_str("not_ical"))])
-    }
+    let .Some(todos) = ical_todos(text) else { return IcalParsed { ok: false } }
     let warnings: Vec<str> = []
-    let items: Vec<str> = []
-    for probs in todos {
-        items.push(parse_ical_item(probs, zone.clone(), mut warnings)?)
-    }
-    json_obj([("ok", "true"), ("items", json_list(items)), ("warnings", json_list(ical_warnings(warnings)))])
+    let items: Vec<IcalItem> = []
+    for probs in todos { items.push(parse_ical_item(probs, zone.clone(), mut warnings)) }
+    IcalParsed { ok: true, items, warnings }
 }
 
 test "calendar texts: escapes, lists and quotes, next to letters of more than one byte" {

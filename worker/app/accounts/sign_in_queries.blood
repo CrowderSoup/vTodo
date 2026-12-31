@@ -1,0 +1,155 @@
+/// Queries and writes for sign-in, account linking and sessions.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct SignInMatchRow {
+    pub user_id: i64
+    pub is_active: bool
+    pub display_name: str
+    pub avatar_url: str
+}
+
+@derive(sql.Row)
+pub struct SignInOwnerRow {
+    pub id: i64
+    pub is_active: bool
+    pub display_name: str
+    pub avatar_url: str
+    pub linked_sub: str
+}
+
+@derive(sql.Row)
+pub struct SignInInviteRow {
+    pub id: i64
+}
+
+fn ask_match(issuer: str, sub: str) -> sql.Query {
+    let l = AccountLinkRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${l.user_id.of("l")} AS user_id,
+            ${u.is_active.of("u")} AS is_active,
+            ${u.display_name.of("u")} AS display_name,
+            ${u.avatar_url.of("u")} AS avatar_url
+        FROM ${AccountLinkRow.table()} l
+        JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${l.user_id.of("l")}
+        WHERE ${l.issuer.of("l")} = $issuer AND ${l.sub.of("l")} = $sub
+        LIMIT 1"
+}
+
+fn ask_owners(issuer: str, email: str) -> sql.Query {
+    let p = PersonRow.c()
+    let i = EmailIdentityRow.c()
+    let a = EmailAddressRow.c()
+    let l = AccountLinkRow.c()
+    let owners = sql"SELECT ${i.user_id} FROM ${EmailIdentityRow.table()}
+            WHERE lower(${i.email}) = lower($email)
+        UNION
+        SELECT ${a.user_id} FROM ${EmailAddressRow.table()}
+            WHERE lower(${a.email}) = lower($email)"
+    let linked = sql"COALESCE((
+            SELECT ${l.sub.of("l")} FROM ${AccountLinkRow.table()} l
+            WHERE ${l.issuer.of("l")} = $issuer AND ${l.user_id.of("l")} = ${p.id.of("p")}
+            LIMIT 1
+        ), '')"
+    sql"SELECT ${p.id.of("p")} AS id,
+            ${p.is_active.of("p")} AS is_active,
+            ${p.display_name.of("p")} AS display_name,
+            ${p.avatar_url.of("p")} AS avatar_url,
+            ${linked} AS linked_sub
+        FROM ${PersonRow.table()} p
+        WHERE ${p.id.of("p")} IN (${owners})
+        ORDER BY ${p.id.of("p")}"
+}
+
+fn ask_invite(email: str, now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT ${c.id} AS id FROM ${SiteInviteRow.table()}
+        WHERE lower(${c.email}) = lower($email)
+            AND ${c.accepted_at} IS NULL
+            AND unixepoch(${c.expires_at}) > unixepoch($now)
+        ORDER BY ${c.created_at} DESC, ${c.id} DESC
+        LIMIT 1"
+}
+
+fn write_logout_session(key: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"DELETE FROM ${SessionRow.table()}
+        WHERE ${c.session_key} = $key"
+}
+
+fn write_session(session_key: str, person: sql.Query, expire_date: str) -> sql.Query {
+    let c = SessionRow.c()
+    sql"INSERT OR REPLACE INTO ${SessionRow.table()}
+            (${c.session_key}, ${c.session_data}, ${c.expire_date})
+        VALUES ($session_key, json_object('user_id', CAST(${person} AS INTEGER)), $expire_date)"
+}
+
+fn write_link(issuer: str, sub: str, person: sql.Query, now: str) -> sql.Query {
+    let l = AccountLinkRow.c()
+    sql"INSERT INTO ${AccountLinkRow.table()}
+            (${l.issuer}, ${l.sub}, ${l.user_id}, ${l.created_at})
+        VALUES ($issuer, $sub, ${person}, $now)"
+}
+
+fn write_mark_email_identity_verified(email: str, person: sql.Query) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"UPDATE ${EmailIdentityRow.table()} SET ${c.verified} = 1
+        WHERE lower(${c.email}) = lower($email) AND ${c.user_id} = ${person}"
+}
+
+fn write_display_name(person: sql.Query, name: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"UPDATE ${PersonRow.table()} SET ${c.display_name} = $name
+        WHERE ${c.id} = ${person} AND ${c.display_name} = ''"
+}
+
+fn write_avatar_url(person: sql.Query, url: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"UPDATE ${PersonRow.table()} SET ${c.avatar_url} = $url
+        WHERE ${c.id} = ${person}"
+}
+
+fn write_new_person(username: str, display_name: str, avatar_url: str, now: str) -> sql.Query {
+    let c = PersonRow.c()
+    let no_last: Option<str> = .None
+    let no_parent: Option<i64> = .None
+    sql"INSERT INTO ${PersonRow.table()}
+            (${c.password}, ${c.last_login}, ${c.is_superuser}, ${c.username},
+            ${c.display_name}, ${c.avatar_url}, ${c.is_active}, ${c.is_staff},
+            ${c.date_joined}, ${c.timezone}, ${c.kind}, ${c.parent_id})
+        VALUES (${"!"}, $no_last, ${false}, $username, $display_name, $avatar_url,
+            ${true}, ${false}, $now, ${"UTC"}, ${"human"}, $no_parent)"
+}
+
+fn new_person_query(username: str) -> sql.Query {
+    let p = PersonRow.c()
+    sql"(SELECT ${p.id} FROM ${PersonRow.table()}
+        WHERE ${p.username} = $username)"
+}
+
+fn write_new_email_identity(email: str, person: sql.Query, now: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"INSERT INTO ${EmailIdentityRow.table()}
+            (${c.email}, ${c.verified}, ${c.created_at}, ${c.user_id})
+        VALUES ($email, ${true}, $now, ${person})"
+}
+
+fn sure_invite_unaccepted(invite_id: i64) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT 1 FROM ${SiteInviteRow.table()}
+        WHERE ${c.id} = $invite_id AND ${c.accepted_at} IS NULL"
+}
+
+fn write_accept_invite(invite_id: i64, now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"UPDATE ${SiteInviteRow.table()} SET ${c.accepted_at} = $now
+        WHERE ${c.id} = $invite_id"
+}
+
+fn write_device_token(person: sql.Query, name: str, hash: str, now: str) -> sql.Query {
+    let c = DeviceKeyRow.c()
+    let no_used: Option<str> = .None
+    sql"INSERT INTO ${DeviceKeyRow.table()}
+            (${c.name}, ${c.key_hash}, ${c.created_at}, ${c.last_used_at}, ${c.user_id})
+        VALUES ($name, $hash, $now, $no_used, ${person})"
+}

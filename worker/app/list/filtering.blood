@@ -1,0 +1,449 @@
+/// The task filter the List and Board share: its stored form, changes, matching and the Filter menu.
+namespace vtodo
+
+@derive(std.Json)
+pub struct TaskFilter {
+    pub tags: Vec<str> = []
+    pub exclude_tags: Vec<str> = []
+    pub due: Vec<str> = []
+    pub q: str = ""
+    pub hidden_lanes: Vec<str> = []
+    pub show_done: bool = true
+    pub sort: str = "manual"
+    pub sort_dir: str = "asc"
+    pub group: str = "none"
+    pub collapsed_groups: Vec<str> = []
+    pub project: str = ""
+    pub fields: Map<str, Vec<str>> = Map.new()
+    pub hidden_props: Vec<str> = []
+    pub columns: str = "status"
+}
+
+pub fn utf8_order(a: str, b: str) -> std.Ordering {
+    let c = cmp_utf8(a, b)
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+fn is_field_key(value: str) -> bool { value.starts_with("field:") && is_ascii_digits(value["field:".len()..value.len()].clone()) }
+
+fn is_field_map_key(key: str) -> bool { key.len() >= 2 && key.byte(0) == 'f' && is_ascii_digits(key[1..key.len()].clone()) }
+
+/// The field id in a `field:ID` key, when there is one.
+pub fn field_key_id(key: str) -> Option<i64> {
+    if !is_field_key(key) { return .None }
+    parse_ascii_i64(key["field:".len()..key.len()].clone())
+}
+
+fn valid_lane_key(key: str) -> bool {
+    let (kind, _, _) = parse_lane_key(key)
+    kind.len() > 0
+}
+
+fn clean_project(value: str) -> str {
+    let t = vsuite.trim(value)
+    if t == "inbox" || is_ascii_digits(t) { t } else { "" }
+}
+
+fn valid_sort(value: str) -> bool {
+    value == "manual" || value == "due" || value == "status" || value == "assignee"
+        || value == "title" || value == "created" || value == "updated"
+}
+
+fn valid_group(value: str) -> bool { value == "none" || value == "status" || value == "assignee" || value == "due" || value == "tag" }
+
+fn text_list(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in values {
+        let t = raw.trim().clone()
+        if t.len() > 0 && !out.contains(t.clone()) { out.push(t) }
+    }
+    out
+}
+
+fn allowed_due(values: Vec<str>) -> Vec<str> {
+    [d.clone() for d in text_list(values) if d == "overdue" || d == "today" || d == "this_week"]
+}
+
+fn clean_fields(fields: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let entries: Vec<(str, Vec<str>)> = []
+    for (raw_key, raw_vals) in fields.entries() {
+        let key = raw_key.trim().clone()
+        if !is_field_map_key(key) { continue }
+        let values: Vec<str> = []
+        for raw in raw_vals {
+            let t = head_chars(raw.trim().clone(), 64)
+            if t.len() > 0 && !values.contains(t.clone()) { values.push(t) }
+        }
+        if values.len() > 0 { entries.push((key, values)) }
+    }
+    entries.sort_by { (a: (str, Vec<str>), b: (str, Vec<str>)) -> std.Ordering => utf8_order(a.0, b.0) }
+    let out = Map.new<str, Vec<str>>()
+    for pair in entries { out.insert(pair.0.clone(), pair.1.clone()) }
+    out
+}
+
+fn hidden_prop(name: str) -> bool {
+    name == "id" || name == "tags" || name == "fields" || name == "due" || name == "assignee" || name == "files"
+}
+
+/// Drops values the filter doesn't allow and puts the rest in its canonical form.
+pub fn TaskFilter.cleaned(f: TaskFilter) -> TaskFilter {
+    TaskFilter {
+        tags: text_list(f.tags),
+        exclude_tags: text_list(f.exclude_tags),
+        due: allowed_due(f.due),
+        q: vsuite.trim(f.q),
+        hidden_lanes: [k.clone() for k in text_list(f.hidden_lanes) if valid_lane_key(k)],
+        show_done: f.show_done,
+        sort: if valid_sort(f.sort) || is_field_key(f.sort) { f.sort.clone() } else { "manual" },
+        sort_dir: if f.sort_dir == "desc" { "desc" } else { "asc" },
+        group: if valid_group(f.group) || is_field_key(f.group) { f.group.clone() } else { "none" },
+        collapsed_groups: text_list(f.collapsed_groups),
+        project: clean_project(f.project),
+        fields: clean_fields(f.fields),
+        hidden_props: [p.clone() for p in text_list(f.hidden_props) if hidden_prop(p)],
+        columns: if is_field_key(f.columns) { f.columns.clone() } else { "status" },
+    }
+}
+
+pub fn filter_from_text(text: str) -> TaskFilter {
+    let decoded = try { std.json.decode<TaskFilter>(text)? } catch { _ => return TaskFilter {} }
+    decoded.cleaned()
+}
+
+pub fn filter_to_config(f: TaskFilter) -> str { std.json.encode<TaskFilter>(f) }
+
+fn due_matches(due: str, due_date: str, today: str) -> bool {
+    if due == "overdue" { return due_date.len() > 0 && cmp_utf8(due_date, today) < 0 }
+    if due == "today" { return due_date == today }
+    if due == "this_week" {
+        if due_date.len() == 0 { return false }
+        let end = date_add_days(today, 7)
+        return cmp_utf8(today, due_date) <= 0 && cmp_utf8(due_date, end) <= 0
+    }
+    true
+}
+
+fn any_due_matches(wanted: Vec<str>, due_date: str, today: str) -> bool {
+    if wanted.len() == 0 { return true }
+    for d in wanted {
+        if due_matches(d, due_date.clone(), today.clone()) { return true }
+    }
+    false
+}
+
+fn query_matches(q: str, title: str, notes: str) -> bool {
+    if q.len() == 0 { return true }
+    let query = lower_unicode(q)
+    let title_low = lower_unicode(title)
+    let notes_low = lower_unicode(notes)
+    title_low.contains(query) || notes_low.contains(query)
+}
+
+fn sort_texts(values: Vec<str>) -> Vec<str> {
+    let out = values.clone()
+    out.sort_by { (a: str, b: str) -> std.Ordering => utf8_order(a, b) }
+    out
+}
+
+/// A filter value that ignores the fields the current view doesn't store.
+fn filter_identity(f: TaskFilter, ignore: Vec<str>) -> str {
+    let copy = f.clone()
+    if ignore.contains("tags") { copy.tags = [] } else { copy.tags = sort_texts(copy.tags) }
+    if ignore.contains("exclude_tags") { copy.exclude_tags = [] } else { copy.exclude_tags = sort_texts(copy.exclude_tags) }
+    if ignore.contains("due") { copy.due = [] } else { copy.due = sort_texts(copy.due) }
+    if ignore.contains("q") { copy.q = "" }
+    if ignore.contains("show_done") { copy.show_done = true }
+    if ignore.contains("fields") { copy.fields = Map.new() } else {
+        let fields = Map.new<str, Vec<str>>()
+        for (key, values) in copy.fields.entries() { fields.insert(key.clone(), sort_texts(values)) }
+        copy.fields = fields
+    }
+    if ignore.contains("sort") { copy.sort = "manual" }
+    if ignore.contains("sort_dir") { copy.sort_dir = "asc" }
+    if ignore.contains("group") { copy.group = "none" }
+    if ignore.contains("collapsed_groups") { copy.collapsed_groups = [] } else { copy.collapsed_groups = sort_texts(copy.collapsed_groups) }
+    if ignore.contains("project") { copy.project = "" }
+    if ignore.contains("hidden_props") { copy.hidden_props = [] } else { copy.hidden_props = sort_texts(copy.hidden_props) }
+    if ignore.contains("columns") { copy.columns = "status" }
+    if ignore.contains("hidden_lanes") { copy.hidden_lanes = [] } else { copy.hidden_lanes = sort_texts(copy.hidden_lanes) }
+    filter_to_config(copy)
+}
+
+pub fn matching_saved_name(f: TaskFilter, saved: Vec<(i64, str, str)>, ignore: Vec<str>) -> str {
+    let mine = filter_identity(f, ignore)
+    for item in saved {
+        if mine == filter_identity(filter_from_text(item.2), ignore.clone()) { return item.1.clone() }
+    }
+    ""
+}
+
+pub fn active_filter_count(f: TaskFilter, ignore: Vec<str>) -> i64 {
+    let copy = f.clone()
+    if ignore.contains("tags") { copy.tags = [] }
+    if ignore.contains("exclude_tags") { copy.exclude_tags = [] }
+    if ignore.contains("due") { copy.due = [] }
+    if ignore.contains("q") { copy.q = "" }
+    if ignore.contains("show_done") { copy.show_done = true }
+    if ignore.contains("fields") { copy.fields = Map.new() }
+    let n = copy.tags.len().to_i64() + copy.exclude_tags.len().to_i64() + copy.fields.len().to_i64()
+    n + (if copy.due.len() > 0 { 1 } else { 0 }) + (if copy.q.len() > 0 { 1 } else { 0 })
+        + (if !copy.show_done { 1 } else { 0 })
+}
+
+fn menu_picked(choices: Vec<(str, str, str)>, value: str) -> islands.tasks.Picked {
+    for choice in choices {
+        if choice.0 == value {
+            return islands.tasks.Picked { value: value.clone(), label: choice.1.clone(), color: choice.2.clone() }
+        }
+    }
+    islands.tasks.Picked { value: value.clone(), label: value.clone(), color: "" }
+}
+
+fn menu_make(key: str, name: str, label: str, icon: str, choices: Vec<(str, str, str)>, picked: Vec<str>) -> islands.tasks.MenuEntry {
+    let options = [
+        islands.tasks.MenuOption {
+            value: ch.0.clone(), label: ch.1.clone(), color: ch.2.clone(),
+            checked: picked.contains(ch.0.clone()),
+        } for ch in choices.clone()
+    ]
+    let shown = [menu_picked(choices.clone(), value) for value in picked]
+    islands.tasks.MenuEntry {
+        field: islands.tasks.MenuField { key: key.clone(), name: name.clone(), label: label.clone(), icon: icon.clone(), options },
+        picked: shown,
+    }
+}
+
+fn menu_person_name(p: islands.tasks.Person) -> str { if p.display_name.len() > 0 { p.display_name.clone() } else { p.username.clone() } }
+
+fn sort_people_for_menu(people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Person> {
+    let out = people.clone()
+    out.sort_by { (a: islands.tasks.Person, b: islands.tasks.Person) -> std.Ordering => {
+        let af: i64 = if a.id == viewer { 0 } else { 1 }
+        let bf: i64 = if b.id == viewer { 0 } else { 1 }
+        if af != bf { return if af < bf { .Less } else { .Greater } }
+        utf8_order(fold_case(menu_person_name(a)), fold_case(menu_person_name(b)))
+    } }
+    out
+}
+
+fn field_menu_choices(tf: islands.tasks.Field, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<(str, str, str)> {
+    if tf.kind == "select" {
+        return [(o.id.clone(), o.label.clone(), o.color.clone()) for o in tf.options]
+    }
+    if tf.kind == "person" {
+        return [("${p.id}", if p.id == viewer { "Me" } else { menu_person_name(p) }, "") for p in people]
+    }
+    if tf.kind == "checkbox" { return [("yes", "Yes", "")] }
+    []
+}
+
+fn field_menu_icon(kind: str) -> str {
+    match kind {
+        "select" => "sort", "person" => "user",
+        "checkbox" => "checkbox", _ => "",
+    }
+}
+
+pub fn filter_menu(f: TaskFilter, fields: Vec<islands.tasks.Field>, users: Vec<islands.tasks.Person>,
+    viewer: i64, scope_tags: Vec<str>, include_due: bool) -> Vec<islands.tasks.MenuEntry> {
+    let entries: Vec<islands.tasks.MenuEntry> = []
+    let assignable = [u.clone() for u in users if u.assignable]
+    let people_sorted = sort_people_for_menu(assignable, viewer)
+    if include_due {
+        let choices: Vec<(str, str, str)> = [("overdue", "Overdue", ""), ("today", "Due today", ""), ("this_week", "Due this week", "")]
+        entries.push(menu_make("due", "due", "Due date", "clock", choices, f.due))
+    }
+    for tf in fields {
+        let icon = field_menu_icon(tf.kind)
+        if icon.len() == 0 { continue }
+        let key = "f${tf.id}"
+        let choices = field_menu_choices(tf, people_sorted.clone(), viewer)
+        entries.push(menu_make(key, "field_${key}", tf.name, icon, choices, f.fields.lookup_str(key.clone()).unwrap_or([])))
+    }
+    let tagset = Map.new<str, bool>()
+    for tag in scope_tags { tagset.insert(tag.clone(), true) }
+    for tag in f.tags.clone() { tagset.insert(tag.clone(), true) }
+    let sorted_tags = tagset.keys()
+    sorted_tags.sort_by { (a: str, b: str) -> std.Ordering => utf8_order(fold_case(a), fold_case(b)) }
+    let tag_choices = [(tag.clone(), "#${tag}", "") for tag in sorted_tags]
+    entries.push(menu_make("tags", "tags", "Tags", "tag", tag_choices, f.tags))
+    entries
+}
+
+pub fn filter_with_q(f: TaskFilter, q: str) -> TaskFilter {
+    let out = f.clone()
+    out.q = vsuite.trim(q)
+    out
+}
+
+/// The filter of one board in the session, parsed from its stored config.
+pub fn filter_from_session(sess: std.json.Value, board_id: i64) -> TaskFilter {
+    let .Some(bf) = json_find(sess, "board_filter") else { return TaskFilter {} }
+    let .Some(cfg) = json_find(bf, "${board_id}") else { return TaskFilter {} }
+    filter_from_text(json_encode_value(cfg, false))
+}
+
+/// Saves the board's filter in the session when it differs.
+pub fn keep_board_filter(mut v: Visit, board_id: i64, next: TaskFilter) {
+    let config = filter_to_config(next)
+    let before = v.visitor.session_data.clone()
+    let after = session_board_config(before, board_id, config)
+    if after != before {
+        let .Some(doc) = parse_json(after) else { return }
+        v.put_session("board_filter", json_encode_value(json_at(doc, "board_filter"), false))
+    }
+}
+
+fn without(items: Vec<str>, value: str) -> Vec<str> { [item.clone() for item in items if item != value] }
+
+/// The filter as the menu's checked boxes and search leave it.
+pub fn filter_set(current: TaskFilter, pick: islands.tasks.FilterPick) -> TaskFilter {
+    let drop = pick.drop.clone()
+    let tags = if drop == "tags" { [] } else { pick.tags.clone() }
+    let excluded = [x.clone() for x in pick.exclude_tags if drop != "exclude_tags:${x}"]
+    let due = if drop == "due" { [] } else { pick.due.clone() }
+    let q = if drop == "q" { "" } else { pick.q.clone() }
+    let show_done = if drop == "show_done" { true } else { pick.show_done }
+    let fields = Map.new<str, Vec<str>>()
+    for fp in pick.fields.clone() {
+        if drop == "field_${fp.key}" || drop == fp.key.clone() { continue }
+        fields.insert(fp.key.clone(), fp.values.clone())
+    }
+    let posted = TaskFilter { tags, exclude_tags: excluded, due, q, show_done, fields }.cleaned()
+    let changed = current.clone()
+    changed.tags = posted.tags
+    changed.exclude_tags = posted.exclude_tags
+    changed.due = posted.due
+    changed.q = posted.q
+    changed.show_done = posted.show_done
+    changed.fields = posted.fields
+    changed
+}
+
+pub fn filter_add_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    if !changed.tags.contains(tag.clone()) { changed.tags.push(tag.clone()) }
+    changed.exclude_tags = without(changed.exclude_tags, tag)
+    changed
+}
+
+pub fn filter_exclude_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    changed.tags = without(changed.tags, tag)
+    if !changed.exclude_tags.contains(tag.clone()) { changed.exclude_tags.push(tag.clone()) }
+    changed
+}
+
+/// The filter as the Display menu leaves it.
+pub fn filter_layout(current: TaskFilter, change: islands.tasks.LayoutChange) -> TaskFilter {
+    let updated = current.clone()
+    match change {
+        .Group(value) => { updated.group = value.clone() },
+        .Columns(value) => { updated.columns = value.clone() },
+        .Sort(value) => { updated.sort = value.clone() },
+        .Direction(value) => { updated.sort_dir = value.clone() },
+        .Properties(shown) => {
+            let props = ["id", "tags", "fields", "due", "assignee", "files"]
+            updated.hidden_props = [prop.clone() for prop in props if !shown.contains(prop)]
+        },
+    }
+    let normalized = updated.cleaned()
+    if normalized.group != current.group { normalized.collapsed_groups = [] }
+    normalized
+}
+
+fn toggle(items: Vec<str>, value: str) -> Vec<str> {
+    if !items.contains(value.clone()) {
+        let out = items.clone()
+        out.push(value.clone())
+        return out
+    }
+    without(items, value)
+}
+
+/// The filter with one group folded or opened. None for a key that isn't a group.
+pub fn filter_toggle_group(current: TaskFilter, key: str) -> Option<TaskFilter> {
+    if !key.contains(":") || std.text.char_count(key) > 300 { return .None }
+    let changed = current.clone()
+    changed.collapsed_groups = toggle(changed.collapsed_groups, key)
+    .Some(changed)
+}
+
+/// The filter with one lane shown or hidden.
+pub fn filter_toggle_lane(current: TaskFilter, lane_key: str) -> TaskFilter {
+    let changed = current.clone()
+    changed.hidden_lanes = toggle(changed.hidden_lanes, lane_key)
+    changed
+}
+
+/// Whether a task row is inside the filter's project scope.
+pub fn filter_row_in_project(f: TaskFilter, r: TaskRow) -> bool {
+    if f.project == "inbox" { return r.project_id is .None }
+    if f.project.len() > 0 {
+        let pid: i64 = try { std.num.parse_i64(f.project)? } catch { _ => 0 }
+        return match r.project_id {
+            .Some(owner) => owner == pid,
+            .None => false,
+        }
+    }
+    true
+}
+
+/// A task row's field value by key.
+pub fn row_field_value(r: TaskRow, key: str) -> Option<std.json.Value> {
+    let .Some(doc) = parse_json(r.field_values) else { return .None }
+    json_find(doc, key)
+}
+
+/// Whether a task row is shown by the filter.
+pub fn task_row_matches(f: TaskFilter, r: TaskRow, today: str) -> bool {
+    if !filter_row_in_project(f, r) { return false }
+    if f.tags.len() > 0 || f.exclude_tags.len() > 0 {
+        let tags = view_tags(r.tags)
+        for need in f.tags.clone() {
+            if !tags.contains(need) { return false }
+        }
+        for no in f.exclude_tags.clone() {
+            if tags.contains(no) { return false }
+        }
+    }
+    if !any_due_matches(f.due.clone(), r.due_date.clone() ?? "", today) { return false }
+    for (key, wanted) in f.fields.entries() {
+        if !wanted.contains(field_token(row_field_value(r.clone(), key))) { return false }
+    }
+    query_matches(f.q, r.title, r.notes)
+}
+
+/// A lane key as (kind, pk, value); kind is "" when it is not one.
+pub fn parse_lane_key(key: str) -> (str, i64, str) {
+    let colon: u64 = key.find(":") ?? key.len()
+    if colon >= key.len() { return ("", 0, "") }
+    let kind = key[0..colon].clone()
+    let rest = key[colon + 1..key.len()].clone()
+    if kind == "status" {
+        if rest.len() > 0 {
+            let digits_ok = true
+            for i in 0..rest.len() { let c = rest.byte(i); if c < 48 || c > 57 { digits_ok = false } }
+            if digits_ok { return ("status", parse_int(rest, 0), "") }
+        }
+        return ("", 0, "")
+    }
+    if kind == "field" {
+        let c2: u64 = rest.find(":") ?? rest.len()
+        if c2 >= rest.len() { return ("", 0, "") }
+        let pk_txt = rest[0..c2].clone()
+        let val = rest[c2 + 1..rest.len()].clone()
+        if pk_txt.len() == 0 || val.len() > 64 { return ("", 0, "") }
+        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return ("", 0, "") } }
+        for i in 0..val.len() {
+            let c = val.byte(i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+            if !ok { return ("", 0, "") }
+        }
+        return ("field", parse_int(pk_txt, 0), val)
+    }
+    ("", 0, "")
+}

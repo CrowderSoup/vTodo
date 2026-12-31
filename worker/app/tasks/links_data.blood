@@ -1,37 +1,48 @@
 /// What links between tasks are kept in: the tables and their queries.
 namespace vtodo
 
-/// The part of a task that its links need.
-@derive(sql.Table)
-@sql.Table(name: "tasks_task")
-pub struct LinkEnd {
-    pub id: i64
-    pub title: str
-    pub workspace_id: i64
-    pub user_id: Option<i64>
+pub fn add_activity(a: TaskActivityRow) -> sql.Query {
+    let task_pk = sql"${a.task_pk}"
+    add_activity_to(a, task_pk, sql"${a.task_id}")
 }
 
-fn find_link(blocker: i64, blocked: i64) -> Option<TaskLinkRow> needs { sql.Db } fails { sql.Error } {
-    let c = TaskLinkRow.c()
-    sql"SELECT ${TaskLinkRow.cols()} FROM ${TaskLinkRow.table()} WHERE ${c.blocker_id} = $blocker AND ${c.blocked_id} = $blocked".query_opt<TaskLinkRow>()?
+/// Packs JSON values into JSON lists whose text stays well below D1's value limit.
+pub fn pack_json_records(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<str> = []
+    let size: u64 = 2
+    for value in values {
+        let add = value.len() + 1
+        if part.len() > 0 && size + add > 1500000 {
+            out.push("[${std.text.join(part, ",")}]")
+            part = []
+            size = 2
+        }
+        part.push(value.clone())
+        size += add
+    }
+    if part.len() > 0 { out.push("[${std.text.join(part, ",")}]") }
+    out
 }
 
-/// Gives the new link's id.
-fn insert_link(blocker: i64, blocked: i64, by: i64, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let c = TaskLinkRow.c()
-    sql"INSERT INTO ${TaskLinkRow.table()} (${c.created_at}, ${c.blocked_id}, ${c.blocker_id}, ${c.created_by_id}) VALUES ($now, $blocked, $blocker, $by) RETURNING ${c.id}".scalar<i64>()?
+/// Adds history lines in one query per packed part.
+pub fn add_activities(lines: Vec<TaskActivityRow>) -> Vec<sql.Query> {
+    let a = TaskActivityRow.c()
+    let encoded = [std.json.encode<TaskActivityRow>(line) for line in lines]
+    let out: Vec<sql.Query> = []
+    for part in pack_json_records(encoded) {
+        out.push(sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id}) SELECT CAST(json_extract(it.value, '$.task_pk') AS INTEGER), json_extract(it.value, '$.source'), json_extract(it.value, '$.action'), json_extract(it.value, '$.field'), json_extract(it.value, '$.old_value'), json_extract(it.value, '$.new_value'), json_extract(it.value, '$.created_at'), json_extract(it.value, '$.actor_id'), CAST(json_extract(it.value, '$.task_id') AS INTEGER), CAST(json_extract(it.value, '$.workspace_id') AS INTEGER), json_extract(it.value, '$.user_id') FROM json_each($part) AS it ORDER BY CAST(it.key AS INTEGER)")
+    }
+    out
 }
 
-/// The tasks that can't start before `blocker` is done.
-fn blocked_by(blocker: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let c = TaskLinkRow.c()
-    let links = sql"SELECT ${TaskLinkRow.cols()} FROM ${TaskLinkRow.table()} WHERE ${c.blocker_id} = $blocker".query_as<TaskLinkRow>()?
-    let ids: Vec<i64> = []
-    for l in links { ids.push(l.blocked_id) }
-    ids
+/// The same for the task that was added just before it.
+pub fn add_activity_to_new(a: TaskActivityRow) -> sql.Query {
+    let new = sql"(SELECT MAX(id) FROM ${TaskRow.table()})"
+    add_activity_to(a, new, new)
 }
 
-fn insert_activity(a: TaskActivityRow) needs { sql.Db } fails { sql.Error } {
+priv fn add_activity_to(a: TaskActivityRow, task_pk: sql.Query, task_id: sql.Query) -> sql.Query {
     let c = TaskActivityRow.c()
-    let _ = sql"INSERT INTO ${TaskActivityRow.table()} (${c.task_pk}, ${c.source}, ${c.action}, ${c.field}, ${c.old_value}, ${c.new_value}, ${c.created_at}, ${c.actor_id}, ${c.task_id}, ${c.workspace_id}, ${c.user_id}) VALUES (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id})".exec()?
+    sql"INSERT INTO ${TaskActivityRow.table()} (${c.task_pk}, ${c.source}, ${c.action}, ${c.field}, ${c.old_value}, ${c.new_value}, ${c.created_at}, ${c.actor_id}, ${c.task_id}, ${c.workspace_id}, ${c.user_id}) VALUES (${task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${task_id}, ${a.workspace_id}, ${a.user_id})"
 }

@@ -1,0 +1,80 @@
+/// Rescheduling a task's due date: what that needs to know, and what it writes.
+namespace vtodo
+
+/// What a reschedule is decided from.
+pub struct Reschedule {
+    pub task: TaskRow
+    pub at: TaskAt
+}
+
+/// Who reschedules it, and when.
+pub struct Rescheduler {
+    pub person: i64
+    pub now: str
+}
+
+/// Asks the task and its revision. `reschedule_in` reads the answers.
+pub fn ask_reschedule(id: i64) -> Vec<sql.Query> {
+    let t = TaskRow.c()
+    [sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} WHERE ${t.id} = $id", ask_task_at(id)]
+}
+
+/// None when there is no such task.
+pub fn reschedule_in(mut a: cf.Answers) -> Option<Reschedule> fails { cf.Stop } {
+    let task = a.first<TaskRow>()?
+    let at = a.first<TaskAt>()?
+    if task is .Some(task) && at is .Some(at) { .Some(Reschedule { task, at }) } else { .None }
+}
+
+/// What a new due date writes. The time stays, and goes with the date when that is cleared.
+pub fn Reschedule.writes(r: Reschedule, due_date: str, by: Rescheduler) -> Vec<sql.Query> {
+    let t = r.task
+    let old_time = (t.due_time ?? "").clone()
+    let time = if due_date.len() > 0 { old_time.clone() } else { "" }
+    let new_due: Option<str> = if due_date.len() > 0 { .Some(due_date.clone()) } else { .None }
+    let new_time: Option<str> = if time.len() > 0 { .Some(time.clone()) } else { .None }
+    let c = TaskRow.c()
+    let out: Vec<sql.Query> = [
+        sql"UPDATE ${TaskRow.table()} SET ${c.due_date} = $new_due, ${c.due_time} = $new_time, ${c.updated_at} = ${by.now} WHERE ${c.id} = ${t.id}",
+    ]
+    for (field, old, new) in [("due_date", (t.due_date ?? "").clone(), due_date.clone()), ("due_time", old_time, time)] {
+        if old == new { continue }
+        out.push(add_activity(ActivityNote {
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person,
+            source: "web", action: "updated", field: field.clone(), old: old.clone(), new: new.clone(), now: by.now.clone(),
+        }.row()))
+    }
+    out
+}
+
+/// Asks the tasks of `ws` named by `ids_json`, in board order.
+pub fn ask_bulk_reschedule(ws: sql.Query, ids_json: str) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()}
+        WHERE ${t.workspace_id} = (${ws}) AND ${t.id} IN (SELECT value FROM json_each($ids_json))
+        ORDER BY ${t.order}, ${t.created_at}, ${t.id}"
+}
+
+/// Gives many tasks the same due date, or none. Without a date they have no time either.
+pub fn reschedule_many_writes(tasks: Vec<TaskRow>, due: str, by: Mover) -> Vec<sql.Query> {
+    let ids = task_ids_json([t.id for t in tasks])
+    let date: Option<str> = if due.len() > 0 { .Some(due.clone()) } else { .None }
+    let t = TaskRow.c()
+    let writes: Vec<sql.Query> = [sql"UPDATE ${TaskRow.table()} SET ${t.due_date} = $date,
+            ${t.due_time} = CASE WHEN $date IS NULL THEN NULL ELSE ${t.due_time} END, ${t.updated_at} = ${by.now}
+        WHERE ${t.id} IN (SELECT value FROM json_each($ids))"]
+    let acts: Vec<TaskActivityRow> = []
+    for task in tasks {
+        let old_time = task.due_time.clone() ?? ""
+        let changes = [("due_date", task.due_date.clone() ?? "", due.clone()), ("due_time", old_time.clone(), if due.len() == 0 { "" } else { old_time })]
+        for (field, old, new) in changes {
+            if old == new { continue }
+            acts.push(ActivityNote {
+                task_id: task.id, task_owner: task.user_id ?? 0, workspace_id: task.workspace_id, actor_id: by.person,
+                source: by.source.clone(), action: "updated", field: field.clone(), old: old.clone(), new: new.clone(), now: by.now.clone(),
+            }.row())
+        }
+    }
+    writes.append_move(add_activities(acts))
+    writes
+}

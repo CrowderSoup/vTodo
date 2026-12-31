@@ -1,0 +1,54 @@
+/// Counting how often something is tried, to stop whoever tries too often.
+namespace vtodo
+
+@derive(sql.Table)
+@sql.Table(name: "tries")
+pub struct TriesRow {
+    @sql.Table(pk: true)
+    pub key: str
+    pub count: i64
+    /// Then it starts again, in seconds.
+    pub until: i64
+}
+
+@derive(sql.Row)
+pub struct UsedRow {
+    pub key: str
+}
+
+/// Counts one more, and gives how many there were in this `window` of seconds.
+pub fn count_try(key: str, now: i64, window: i64) -> sql.Query {
+    let end = now + window
+    sql"INSERT INTO ${TriesRow.table()} (key, count, until) VALUES ($key, 1, $end)
+        ON CONFLICT (key) DO UPDATE SET
+            count = CASE WHEN until > $now THEN count + 1 ELSE 1 END,
+            until = CASE WHEN until > $now THEN until ELSE $end END
+        RETURNING key, count, until"
+}
+
+/// The answer to `count_try`.
+pub fn tries_in(mut a: cf.Answers) -> i64 fails { cf.Stop } {
+    if a.first<TriesRow>()? is .Some(row) {
+        row.count
+    } else {
+        0
+    }
+}
+
+/// A one-time use, kept as a row until `until` (epoch seconds). A second plain INSERT
+/// hits the primary key, which changes the request and makes it start over.
+pub fn use_once(key: str, until: i64) -> sql.Query {
+    let c = TriesRow.c()
+    sql"INSERT INTO ${TriesRow.table()} (${c.key}, ${c.count}, ${c.until})
+        VALUES ($key, 1, $until)"
+}
+
+/// Whether `key` was used and hasn't been cleaned up yet.
+pub fn was_used(key: str) -> sql.Query {
+    let c = TriesRow.c()
+    sql"SELECT ${c.key} AS key FROM ${TriesRow.table()}
+        WHERE ${c.key} = $key LIMIT 1"
+}
+
+/// Where a request comes from, as Cloudflare says.
+pub fn client_ip(req: cf.Request) -> str { req.header("cf-connecting-ip") ?? "local" }

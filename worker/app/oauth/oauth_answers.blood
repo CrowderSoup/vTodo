@@ -1,4 +1,4 @@
-/// OAuth form fields and response pages.
+/// JSON, form and redirect answers for OAuth and sign-in.
 namespace vtodo
 
 fn oauth_json(status: u16, body: str, no_store: bool) -> cf.Response {
@@ -11,35 +11,8 @@ fn oauth_json(status: u16, body: str, no_store: bool) -> cf.Response {
     r
 }
 
-fn form_field(form: str, name: str) -> str { cf.form_param(form, name) ?? "" }
-
-fn query_field(req: cf.Request, name: str) -> str { req.query(name) ?? "" }
-
-fn json_or_null(v: str) -> std.json.Value { parse_json(v) ?? std.json.Value.Null }
-
-/// Who is signed in, or null.
-fn oauth_session_person(req: cf.Request, origin: str) -> std.json.Value needs { Data } fails { cf.BindingError } {
-    let session = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
-    if session.len() == 0 { return .Null }
-    let person = json_or_null(Data.call("session_user", json_obj([("token", json_str(session)), ("now", json_str(request_time(req)))]))?)
-    if value_bool(json_at(person, "ok")) ?? false { person } else { .Null }
-}
-
-fn oauth_session_user(req: cf.Request, origin: str) -> i64 needs { Data } fails { cf.BindingError } { i64_arg(oauth_session_person(req, origin)?, "id", 0) }
-
-fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response {
-    let q = match q_override {
-        .Some(x) => x,
-        .None => cf.Request.query_string(req),
-    }
-    let path = cf.Request.path(req)
-    let full = if q.len() > 0 { "${path}?${q}" } else { path }
-    let enc = cf.url_encode(full).replace("%2F", "/")
-    vsuite.go("/login/?next=${enc}")
-}
-
-fn oauth_login_redirect(req: cf.Request) -> cf.Response {
-    oauth_login_redirect_with(req, .None)
+fn form_field(form: str, name: str) -> str {
+    cf.form_param(form, name) ?? ""
 }
 
 fn param_values(raw: str, name: str) -> Vec<str> {
@@ -53,132 +26,62 @@ fn param_last(raw: str, name: str) -> Option<str> {
 }
 
 fn remove_param(raw: str, name: str) -> str {
-    std.text.join(["${query_encode(p.0)}=${query_encode(p.1)}" for p in form_pairs(raw) if p.0 != name], "&")
-}
-
-fn json_string_array(items: Vec<str>) -> str {
-    json_list([json_str(x) for x in items])
-}
-
-fn auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -> cf.Response {
-    let sep = if base.contains("?") { "&" } else { "?" }
-    let q = ""
-    q.push("error=")
-    q.push(query_encode(error))
-    if desc.len() > 0 {
-        q.push("&error_description=")
-        q.push(query_encode(desc))
-    }
-    if state.len() > 0 {
-        q.push("&state=")
-        q.push(query_encode(state))
-    }
-    if iss.len() > 0 {
-        q.push("&iss=")
-        q.push(query_encode(iss))
-    }
-    vsuite.go("${base}${sep}${q}")
-}
-
-fn auth_success_response(base: str, code: str, state: str, iss: str) -> cf.Response {
-    let sep = if base.contains("?") { "&" } else { "?" }
-    let q = "code=${query_encode(code)}"
-    if state.len() > 0 { q.push("&state=${query_encode(state)}") }
-    if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
-    vsuite.go("${base}${sep}${q}")
+    let parts = [
+        "${query_encode(p.0)}=${query_encode(p.1)}"
+        for p in form_pairs(raw) if p.0 != name
+    ]
+    std.text.join(parts, "&")
 }
 
 fn prompt_has(req: cf.Request, value: str) -> bool {
-    let prompt = req.query("prompt") ?? ""
-    for p in prompt.split(" ") { if p == value { return true } }
-    false
-}
-
-fn oauth_404() -> cf.Response {
-    let r = cf.Response.text(404, "")
-    r.headers.set("content-type", "text/html; charset=utf-8")
-    r
+    split_spaces(req.query("prompt") ?? "").contains(value)
 }
 
 fn basic_credentials(req: cf.Request) -> (str, str) {
     let h = req.header("authorization") ?? ""
-    let low = vsuite.lower(h)
-    if !low.starts_with("basic ") { return ("", "") }
-    let enc = vsuite.trim(h[6..h.len()].clone())
-    let dec = try { std.enc.base64_decode_vec(enc, .Standard)? } catch { _ => return ("", "") }
+    if !vsuite.lower(h).starts_with("basic ") { return ("", "") }
+    let dec = try {
+        std.enc.base64_decode_vec(vsuite.trim(h[6..h.len()]), .Standard)?
+    } catch {
+        _ => return ("", ""),
+    }
     let text = std.text.from_utf8_lossy(dec)
     let colon = text.find(":") ?? text.len()
     if colon >= text.len() { return (text.clone(), "") }
     (text[0..colon].clone(), text[colon + 1..text.len()].clone())
 }
 
-fn request_args(req: cf.Request, form: str, args_extra: Vec<(str, str)>) -> str {
-    let (bid, bsec) = basic_credentials(req)
-    let raw_cid = form_field(form, "client_id")
-    let basic_used = bid.len() > 0
-    let client_id = if basic_used { bid } else { raw_cid.clone() }
-    let client_secret = if basic_used { bsec } else { form_field(form, "client_secret") }
-    let code_present = param_values(form, "code").len() > 0
-    let redirect_present = param_values(form, "redirect_uri").len() > 0
-    let verifier_present = param_values(form, "code_verifier").len() > 0
-    let refresh_present = param_values(form, "refresh_token").len() > 0
-    let pairs: Vec<(str, str)> = [
-        ("client_id", json_str(client_id)), ("client_secret", json_str(client_secret)),
-        ("grant_type", json_str(form_field(form, "grant_type"))),
-        ("code", json_str(form_field(form, "code"))),
-        ("redirect_uri", json_str(form_field(form, "redirect_uri"))),
-        ("code_verifier", json_str(form_field(form, "code_verifier"))),
-        ("refresh_token", json_str(form_field(form, "refresh_token"))),
-        ("device_code", json_str(form_field(form, "device_code"))),
-        ("resource", json_str(form_field(form, "resource"))),
-        ("code_present", json_bool(code_present)),
-        ("redirect_uri_present", json_bool(redirect_present)),
-        ("code_verifier_present", json_bool(verifier_present)),
-        ("refresh_token_present", json_bool(refresh_present)),
-        ("basic_used", json_bool(basic_used)),
-        ("body_client_id", json_str(raw_cid)),
-    ]
-    let all: Vec<(str, str)> = []
-    for p in pairs { all.push(p.clone()) }
-    for p in args_extra { all.push(p.clone()) }
-    json_obj(all)
-}
-
-fn tokens_from_args(req: cf.Request, extra: Vec<(str, str)>) -> str {
-    let form = req.text()
-    let extra2 = extra.clone()
-    extra2.push(("now", json_str(request_time(req))))
-    extra2.push(("now_epoch", json_num(now_i64(req))))
-    request_args(req, form, extra2)
-}
-
 fn oauth_result_error(status_in: i64, err: str, desc: str, no_store: bool) -> cf.Response {
     let pairs: Vec<(str, str)> = [("error", json_str(err))]
-    let all: Vec<(str, str)> = []
-    for p in pairs { all.push(p.clone()) }
-    if desc.len() > 0 { all.push(("error_description", json_str(desc))) }
-    let st: u16 = if status_in <= 0 { 400 } else { status_in.to_u16() }
-    oauth_json(st, json_obj(all), no_store)
+    if desc.len() > 0 { pairs.push(("error_description", json_str(desc))) }
+    let status: u16 = if status_in <= 0 { 400 } else { status_in.to_u16() }
+    oauth_json(status, json_obj(pairs), no_store)
 }
 
-fn oauth_result(out: str, no_store: bool) -> cf.Response {
-    let v = json_or_null(out)
-    if !(value_bool(json_at(v, "ok")) ?? false) {
-        let st = i64_arg(v, "status", 400)
-        let err = str_arg(v, "error", "invalid_request")
-        let desc = str_arg(v, "error_description", "")
-        return oauth_result_error(st, err, desc, no_store)
+/// The one OAuth error answer for token, revoke and client checks. `header` adds the
+/// invalid_client challenge where the endpoint asks for it. `invalid_target` is HTML and
+/// is not stored.
+fn oauth_error(status: i64, err: str, desc: str, header: bool) -> cf.Response {
+    if err == "invalid_target" {
+        let r = oauth_result_error(status, err, desc, false)
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        return r
     }
-    // Pass the success body through, minus the internal ok flag.
-    let .Object { keys, values } = v else { return oauth_json(200, out, no_store) }
-    let pairs = [(keys[i].clone(), json_encode_value(values[i].clone(), false)) for i in 0..keys.len() if keys[i] != "ok" && keys[i] != "status"]
-    oauth_json(200, json_obj(pairs), no_store)
+    let r = oauth_result_error(status, err, desc, true)
+    if header && status == 401 && err == "invalid_client" {
+        r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+    }
+    r
 }
 
-/// What to call someone: the name they chose, or else their username.
-fn shown_name(person: std.json.Value) -> str {
-    let chosen = str_of(person, "display_name")
-    if chosen.len() > 0 { chosen } else { str_of(person, "username") }
+fn oauth_refuse(status: i64, err: str, desc: str) -> cf.Stop {
+    cf.Stop.Answer { response: oauth_error(status, err, desc, true) }
+}
+
+fn oauth_404() -> cf.Response {
+    let r = cf.Response.text(404, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r
 }
 
 fn oauth_405(allow: str) -> cf.Response {
@@ -188,40 +91,30 @@ fn oauth_405(allow: str) -> cf.Response {
     r
 }
 
-fn dcr_result(out: str, origin: str, include_secret: bool, status: u16) -> cf.Response {
-    let v = json_or_null(out)
-    if !(value_bool(json_at(v, "ok")) ?? false) {
-        let st_i = i64_arg(v, "status", 400)
-        let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
-        let err = str_arg(v, "error", "invalid_request")
-        let desc = str_arg(v, "error_description", "")
-        let res = oauth_result_error(st_i, err, desc, false)
-        if st == 401 && err == "invalid_token" {
-            res.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"${desc}\"")
-        }
-        return res
-    }
-    let cid = str_arg(v, "client_id", "")
-    let reg = str_arg(v, "registration_access_token", "")
-    let name = str_arg(v, "client_name", "")
-    let auth_method = str_arg(v, "token_endpoint_auth_method", "client_secret_basic")
-    let secret = str_arg(v, "client_secret", "")
-    let resp_pairs: Vec<(str, str)> = [
-        ("client_id", json_str(cid)),
-        ("redirect_uris", json_encode_value(json_at(v, "redirect_uris"), false)),
-        ("grant_types", json_encode_value(json_at(v, "grant_types"), false)),
-        ("token_endpoint_auth_method", json_str(auth_method)),
-        ("registration_access_token", json_str(reg)),
-        ("registration_client_uri", json_str("${origin}/o/register/${cid}/")),
-    ]
-    if name.len() > 0 { resp_pairs.push(("client_name", json_str(name))) }
-    if include_secret && secret.len() > 0 { resp_pairs.push(("client_secret", json_str(secret))) }
-    oauth_json(status, json_obj(resp_pairs), false)
+fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response {
+    let q = q_override ?? cf.Request.query_string(req)
+    let path = cf.Request.path(req)
+    let full = if q.len() > 0 { "${path}?${q}" } else { path }
+    vsuite.go("/login/?next=${cf.url_encode(full).replace("%2F", "/")}")
 }
 
-/// The client's metadata pairs, without keys that belong to us or to receipts.
-fn dcr_metadata_pairs(body: std.json.Value) -> Vec<(str, str)> {
-    let reserved: Vec<str> = ["path_client_id", "registration_access_token", "read_only", "delete_application", "now"]
-    let .Object { keys, values } = body else { return [] }
-    [(keys[i].clone(), json_encode_value(values[i].clone(), false)) for i in 0..keys.len() if !keys[i].starts_with("_") && !reserved.contains(keys[i].clone())]
+fn oauth_login_redirect(req: cf.Request) -> cf.Response {
+    oauth_login_redirect_with(req, .None)
+}
+
+fn auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -> cf.Response {
+    let q = "error=${query_encode(error)}"
+    if desc.len() > 0 { q.push("&error_description=${query_encode(desc)}") }
+    if state.len() > 0 { q.push("&state=${query_encode(state)}") }
+    if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
+    let mark = if base.contains("?") { "&" } else { "?" }
+    vsuite.go("${base}${mark}${q}")
+}
+
+fn auth_success_response(base: str, code: str, state: str, iss: str) -> cf.Response {
+    let q = "code=${query_encode(code)}"
+    if state.len() > 0 { q.push("&state=${query_encode(state)}") }
+    if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
+    let mark = if base.contains("?") { "&" } else { "?" }
+    vsuite.go("${base}${mark}${q}")
 }

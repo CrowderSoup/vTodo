@@ -1,0 +1,194 @@
+/// Every address of the REST API, in one list.
+namespace vtodo
+
+/// What the API says to a request, as JSON, or as a page for whoever asks for that (`?format=api` or `.api`).
+pub fn api_answer(asked: PageCtx, method: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (path, suffix) = api_format_path(asked.path)
+    if suffix.len() == 0 && path.contains(".") { fail refusal(404, "Not found.") }
+    let ctx = asked.clone()
+    ctx.path = path
+    let format = if suffix.len() > 0 { suffix.clone() } else { asked.req.query("format") ?? "" }
+    if format.len() > 0 && format != "json" && format != "api" { fail refusal(404, "Not found.") }
+    let answer = try { api_address(ctx, method, suffix, mut trip)? } catch {
+        cf.Stop.Answer { response } => response,
+        Refused { status, name, message } => refused_response(Refused { status, name, message }),
+        other => fail other,
+    }
+    if format == "api" { browsable_response(asked.req.clone(), answer) } else { answer }
+}
+
+pub fn api_address(ctx: PageCtx, method: str, suffix: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    let rest: str = ctx.path["/api/v1/".len()..].clone()
+    let parts = [p.clone() for p in rest.split("/") if p.len() > 0]
+    if parts.len() > 4 { fail refusal(404, "Not found.") }
+    while parts.len() < 4 { parts.push("") }
+    match parts[0].clone() {
+        "" => api_root_address(ctx, method, suffix, parts, mut trip)?,
+        "me" => api_account_address(ctx, method, parts, mut trip)?,
+        "mcp" => api_account_address(ctx, method, parts, mut trip)?,
+        "auth" => api_account_address(ctx, method, parts, mut trip)?,
+        "agents" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "workspaces" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "assignees" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "fields" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "statuses" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "projects" => api_projects_address(ctx, method, parts, mut trip)?,
+        "comments" => api_comments_address(ctx, method, parts, mut trip)?,
+        "tasks" => api_tasks_address(ctx, method, parts, mut trip)?,
+        "attachments" => api_attachments_address(ctx, method, parts, mut trip)?,
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn api_root_address(ctx: PageCtx, method: str, suffix: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    match (parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        ("", "", "", "GET") => root_get(ctx, suffix, mut trip)?,
+        ("", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn api_account_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    match (parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        ("me", "", "", "", "GET") => api_me(ctx, mut trip)?,
+        ("me", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("mcp", "whoami", "", "", "GET") => api_whoami(ctx, mut trip)?,
+        ("mcp", "whoami", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("auth", "sign-out", "", "", "POST") => api_sign_out(ctx, mut trip)?,
+        ("auth", "sign-out", "", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("auth", "antigen", "", "", "GET") => antigen_config()?,
+        ("auth", "antigen", "", "", "POST") => sign_in_with_antigen(ctx, mut trip)?,
+        ("auth", "antigen", "", "", _) => not_allowed(ctx, "GET, POST"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn task_id_address(part: str, action: str, sub: str) -> i64 fails { cf.Stop } {
+    if !looks_like_task_pk(part) { fail refusal(404, "Not found.") }
+    let id = parse_signed_ascii_i64(part) ?? 0
+    if id <= 0 {
+        if action == "activity" || sub == "activity" { fail refusal(404, "Not found.") }
+        fail not_found("Task")
+    }
+    id
+}
+
+fn link_target_id(part: str) -> i64 fails { cf.Stop } {
+    let .Some(id) = parse_ascii_i64(part) else { fail refusal(404, "Not found.") }
+    id
+}
+
+fn api_tasks_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    let first = parts[1].clone()
+    let second = parts[2].clone()
+    let third = parts[3].clone()
+    if second.len() == 0 && third.len() == 0 {
+        match first.clone() {
+            "" => {
+                return match method {
+                    "GET" => tasks_list(ctx, mut trip)?,
+                    "POST" => task_create_one(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+                }
+            },
+            "reorder" => {
+                return match method {
+                    "POST" => tasks_reorder_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "claim-next" => {
+                return match method {
+                    "POST" => tasks_claim_next_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "export" => {
+                return match method {
+                    "GET" => api_tasks_export(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+                }
+            },
+            "import" => {
+                return match method {
+                    "POST" => api_tasks_import(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "move-workspace" => {
+                return match method {
+                    "POST" => tasks_move_workspace_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            _ => {},
+        }
+    }
+    let pk = task_id_address(first, second, third)?
+    match (second.clone(), third.clone(), method) {
+        ("", "", "GET") => task_get_one(ctx, mut trip, pk)?,
+        ("", "", "PATCH") => task_patch_one(ctx, mut trip, pk)?,
+        ("", "", "DELETE") => task_delete_one(ctx, mut trip, pk)?,
+        ("", "", _) => not_allowed(ctx, "GET, PATCH, DELETE, HEAD, OPTIONS"),
+        ("move", "", "POST") => task_move_one(ctx, mut trip, pk)?,
+        ("move", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("claim", "", "POST") => task_claim_one(ctx, mut trip, pk, true)?,
+        ("claim", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("release", "", "POST") => task_claim_one(ctx, mut trip, pk, false)?,
+        ("release", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("activity", "", "GET") => task_activity_one(ctx, mut trip, pk)?,
+        ("activity", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("comments", "", "GET") => task_comments_get_one(ctx, mut trip, pk)?,
+        ("comments", "", "POST") => task_comments_post_one(ctx, mut trip, pk)?,
+        ("comments", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("attachments", "", "GET") => api_task_attachments_list(ctx, pk, mut trip)?,
+        ("attachments", "", "POST") => api_task_attachment_upload(ctx, pk, mut trip)?,
+        ("attachments", "start", "POST") => api_task_attachment_start(ctx, pk, mut trip)?,
+        ("attachments", "finish", "POST") => api_task_attachment_finish(ctx, pk, mut trip)?,
+        ("attachments", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("attachments", "start", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("attachments", "finish", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("attachments", _, _) => fail refusal(404, "Not found."),
+        ("blocked-by", "", "GET") => task_links_get_one(ctx, mut trip, pk, true)?,
+        ("blocked-by", "", "POST") => task_links_add_one(ctx, mut trip, pk, true)?,
+        ("blocked-by", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("blocks", "", "GET") => task_links_get_one(ctx, mut trip, pk, false)?,
+        ("blocks", "", "POST") => task_links_add_one(ctx, mut trip, pk, false)?,
+        ("blocks", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("blocked-by", other, _) if other.len() > 0 => {
+            let target = link_target_id(other)?;
+            match method {
+                "DELETE" => task_links_remove_one(ctx, mut trip, pk, target, true)?,
+                _ => not_allowed(ctx, "DELETE, OPTIONS"),
+            }
+        },
+        ("blocks", other, _) if other.len() > 0 => {
+            let target = link_target_id(other)?;
+            match method {
+                "DELETE" => task_links_remove_one(ctx, mut trip, pk, target, false)?,
+                _ => not_allowed(ctx, "DELETE, OPTIONS"),
+            }
+        },
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn api_attachments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let id = parts[1].clone()
+    let tail = parts[2].clone()
+    let tail2 = parts[3].clone()
+    match (id, tail, tail2, method) {
+        (id, "", "", "GET") if id.len() > 0 => api_attachment_get(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        (id, "", "", "DELETE") if id.len() > 0 => api_attachment_delete(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        (id, "download", "", "GET") if id.len() > 0 => api_attachment_download(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        ("", _, _, _) => fail refusal(404, "Not found."),
+        (id, tail, "", _) => api_attachment_other(ctx, id, tail)?,
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+/// The links of the API root.
+pub fn root_get(ctx: PageCtx, suffix: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, _) = caller(ctx, mut trip, [])?
+    api_root_links(c.ctx.origin, suffix, c.ctx.req)
+}

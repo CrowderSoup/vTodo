@@ -1,0 +1,53 @@
+/// Deleting the files that nothing uses any more. They wait in a table until vUpload has done it.
+namespace vtodo
+
+const MOST_FILES: i64 = 25
+
+@derive(sql.Row)
+struct WaitingFile {
+    id: i64
+    kind: str
+    target: str
+}
+
+/// Gives when to look again.
+pub fn delete_waiting_files(now: i64, mut trip: cf.Trip) -> i64 needs { cf.Vars } fails { cf.Stop } {
+    if !uploads_enabled() { return now + 600 }
+    let w = PendingDeletionRow.table()
+    let waiting = trip.ask([sql"SELECT id, kind, target FROM $w ORDER BY attempts, id LIMIT $MOST_FILES"])?
+    let writes: Vec<sql.Query> = []
+    for file in waiting.rows<WaitingFile>()? {
+        let path = if file.kind == "owner" { "/v1/owners/${file.target}" } else { "/v1/files/${file.target}" }
+        let answer = ask_vupload("DELETE", path, "", mut trip)?
+        if answer is .Err(no) && no.status != 404 {
+            writes.push(sql"UPDATE $w SET attempts = attempts + 1, last_error = ${cut_text(vupload_error_text(no), 255)} WHERE id = ${file.id}")
+            // Nobody is there, so the others wait too.
+            if no.status == 0 { break }
+        } else { writes.push(sql"DELETE FROM $w WHERE id = ${file.id}") }
+    }
+    if writes.len() > 0 { let _ = trip.ask(writes)? }
+    now + 600
+}
+
+/// Asks vUpload, which only our own Workers can reach (worker.js). `body` is JSON, or nothing.
+pub fn ask_vupload(method: str, path: str, body: str, mut trip: cf.Trip) -> Result<str, VuploadErr> fails { cf.Stop } {
+    let request = json_obj([("method", json_str(method)), ("path", json_str(path)), ("body", json_str(body))])
+    let said = match trip.perform(.Custom { name: "vupload", payload: std.bytes.of_str(request) })? {
+        .BytesResult(.Ok(bytes)) => std.text.from_utf8_lossy(bytes),
+        .BytesResult(.Err(why)) => return .Err(VuploadErr { code: "unreachable", message: "unreachable: $why" }),
+        _ => fail cf.Stop.Broken { why: "the answer was to something else" },
+    }
+    // Its status, then what it says.
+    let status = int_part(said, 0, 3)
+    let text = said[3..].clone()
+    if status >= 400 { .Err(vupload_parse_error(status, text)) } else { .Ok(text) }
+}
+
+/// Files are deleted from storage by the clock (app/clock.blood).
+pub fn delete_files_later(ids: Vec<str>, now: str) -> sql.Query {
+    let p = PendingDeletionRow.c()
+    sql"INSERT INTO ${PendingDeletionRow.table()} (${p.kind}, ${p.target}, ${p.attempts}, ${p.last_error}, ${p.created_at}) SELECT 'file', value, 0, '', $now FROM json_each(${std.json.encode<Vec<str>>(ids)})"
+}
+
+/// The same for one file.
+pub fn delete_file_later(id: str, now: str) -> sql.Query { delete_files_later([id.clone()], now) }

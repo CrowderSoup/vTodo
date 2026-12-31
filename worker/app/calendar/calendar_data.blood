@@ -1,5 +1,5 @@
-/// The Calendar, inside the object: the month with its dated
-/// tasks, the count without a date, the scope picker, a page of No due date and a drag.
+/// The Calendar's data: the month with its dated tasks, the count without a date,
+/// the scope picker and a page of No due date.
 namespace vtodo
 
 pub struct CalendarState {
@@ -9,8 +9,7 @@ pub struct CalendarState {
     pub everyone: bool = false
 }
 
-/// The month as the object sends it; @derive(std.Json) encodes it once.
-@derive(std.Json)
+/// The month.
 pub struct Calendar {
     pub year: i64 = 0,
     pub month: i64 = 0,
@@ -29,21 +28,19 @@ pub struct Calendar {
 }
 
 /// A workspace in the picker, with its Inbox and projects.
-@derive(std.Json)
 pub struct ScopeGroup {
     pub label: str = "",
     pub options: Vec<islands.calendar.Choice> = [],
 }
 
 /// A status color for the cards.
-@derive(std.Json, sql.Row)
+@derive(sql.Row)
 pub struct CalendarStatus {
     pub slug: str,
     pub color: str,
 }
 
 /// One page of No due date.
-@derive(std.Json)
 pub struct CalendarUndated {
     pub tasks: Vec<MyWorkTask> = [],
     pub more: bool = false,
@@ -52,7 +49,12 @@ pub struct CalendarUndated {
     pub everyone: bool = false,
 }
 
-fn calendar_state(view: islands.calendar.View, today: str) -> CalendarState {
+@derive(sql.Row)
+pub struct CalendarCount {
+    pub n: i64,
+}
+
+pub fn calendar_state(view: islands.calendar.View, today: str) -> CalendarState {
     let (_, ty, tm, _) = parse_date(today)
     let y = ty
     let m = tm
@@ -68,13 +70,9 @@ fn calendar_state(view: islands.calendar.View, today: str) -> CalendarState {
 }
 
 /// The month and filters of the Calendar page at this full address.
-fn calendar_view_at(page_url: str) -> islands.calendar.View {
+pub fn calendar_view_at(page_url: str) -> islands.calendar.View {
     let query: u64 = page_url.find("?") ?? page_url.len()
     web.Route.parse<islands.calendar.View>("/calendar/${page_url[query..page_url.len()]}") ?? islands.calendar.View {}
-}
-
-fn view_arg(args: std.json.Value) -> islands.calendar.View {
-    try { read_as<islands.calendar.View>(json_at(args, "view"))? } catch { _ => islands.calendar.View {} }
 }
 
 fn is_bad_scope(scope: str) -> bool {
@@ -145,11 +143,6 @@ fn calendar_query(uid: i64, mine: MyWorkScope, scope: str, everyone: bool) -> sq
     sql.and_all(parts)
 }
 
-@derive(sql.Row)
-struct TaskWorkspaceRow {
-    workspace_id: i64,
-}
-
 fn calendar_from() -> sql.Query {
     let t = TaskRow.c()
     let s = TaskStatusRow.c()
@@ -163,14 +156,13 @@ fn calendar_from() -> sql.Query {
 }
 
 /// The scope picker: every workspace (yours first, then by name), its Inbox and projects.
-fn calendar_scope_groups(o: cf.Durable, mine: MyWorkScope) -> Vec<ScopeGroup> needs { sql.Db } fails { sql.Error } {
+fn calendar_scope_groups_of(mine: MyWorkScope, projects: Vec<MyWorkProject>) -> Vec<ScopeGroup> {
     let spaces = mine.spaces.clone()
     let keys: Vec<Keyed> = []
     for i in 0..spaces.len() {
         let first = if spaces[i].kind == "personal" { "0" } else { "1" }
         keys.push(Keyed { idx: i.to_i64(), k1: first, k2: lower_unicode(spaces[i].name.clone()), id: spaces[i].ws_id })
     }
-    let projects = my_work_projects(mine.ids)?
     let groups: Vec<ScopeGroup> = []
     for ki in keyed_order(keys) {
         let s = spaces[ki.to_u64()].clone()
@@ -209,15 +201,10 @@ pub fn calendar_date_text(days: i64) -> str {
     "${year_text(y)}-${if m < 10 { "0$m" } else { "$m" }}-${if d < 10 { "0$d" } else { "$d" }}"
 }
 
-/// What the month shows: its tasks in the grid, the count without a date, statuses and the scope picker.
-pub fn calendar_context(o: cf.Durable, uid: i64, active_ws: i64, can_write_ws: bool, today: str, state: CalendarState) -> str needs { sql.Db } fails { sql.Error } {
-    let mine = my_work_scope(o, uid)?
-    let (start, end) = calendar_grid(state.year, state.month)
-    let start_text = calendar_date_text(start)
-    let end_text = calendar_date_text(end)
+fn ask_calendar_tasks(uid: i64, mine: MyWorkScope, scope: str, everyone: bool, start_text: str, end_text: str) -> sql.Query {
     let t = TaskRow.c()
-    let where_q = calendar_query(uid, mine, state.scope, state.everyone)
-    let task_query = sql"""
+    let where_q = calendar_query(uid, mine, scope, everyone)
+    sql"""
         SELECT ${my_work_row_cols()}, 0 AS grp
         ${calendar_from()}
         WHERE ${where_q}
@@ -225,29 +212,26 @@ pub fn calendar_context(o: cf.Durable, uid: i64, active_ws: i64, can_write_ws: b
         ORDER BY ${t.due_date.of("t")}, ${t.due_time.of("t")} IS NOT NULL, ${t.due_time.of("t")},
                  ${t.title.of("t")}, ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}
     """
-    let rows = task_query.query_as<MyWorkRow>()?
-    let tasks: Vec<MyWorkTask> = []
-    for r in rows { tasks.push(my_work_task(r, mine.writable.clone())) }
-    let count_q = calendar_query(uid, mine, state.scope, state.everyone)
-    let undated = sql"SELECT COUNT(*) ${calendar_from()} WHERE ${count_q} AND ${t.due_date.of("t")} IS NULL".scalar<i64>()?
+}
+
+fn ask_calendar_undated_count(uid: i64, mine: MyWorkScope, scope: str, everyone: bool) -> sql.Query {
+    let t = TaskRow.c()
+    let where_q = calendar_query(uid, mine, scope, everyone)
+    sql"SELECT COUNT(*) AS n ${calendar_from()} WHERE ${where_q} AND ${t.due_date.of("t")} IS NULL"
+}
+
+fn ask_calendar_statuses(active_ws: i64) -> sql.Query {
     let st = TaskStatusRow.c()
-    let status_rows = sql"""
+    sql"""
         SELECT ${st.slug.of("s")} AS slug, ${st.color.of("s")} AS color
         FROM ${TaskStatusRow.table()} s
         WHERE ${st.workspace_id.of("s")} = $active_ws
         ORDER BY ${st.order.of("s")}, ${st.id.of("s")}
-    """.query_as<CalendarStatus>()?
-    let cal = Calendar {
-        year: state.year, month: state.month, today: today.clone(), scope: state.scope.clone(),
-        everyone: state.everyone, scope_groups: calendar_scope_groups(o, mine)?, statuses: status_rows,
-        can_write_workspace: can_write_ws, can_drop: mine.writable.len() > 0, tasks, undated_count: undated,
-    }
-    std.json.encode<Calendar>(cal)
+    """
 }
 
 /// A page of No due date: by workspace name, then board order.
-fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64) -> (Vec<MyWorkTask>, bool) needs { sql.Db } fails { sql.Error } {
-    let mine = my_work_scope(o, uid)?
+fn ask_calendar_undated(uid: i64, mine: MyWorkScope, scope: str, everyone: bool, page: i64) -> sql.Query {
     let t = TaskRow.c()
     let where_q = calendar_query(uid, mine, scope, everyone)
     let ranks = mine.ranks.clone()
@@ -255,7 +239,7 @@ fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64)
     let path_close = "\""
     let limit: i64 = 26
     let offset = (page - 1) * 25
-    let query = sql"""
+    sql"""
         SELECT ${my_work_row_cols()}, 0 AS grp
         ${calendar_from()}
         WHERE ${where_q} AND ${t.due_date.of("t")} IS NULL
@@ -263,128 +247,27 @@ fn undated_tasks(o: cf.Durable, uid: i64, scope: str, everyone: bool, page: i64)
                  ${t.order.of("t")}, ${t.id.of("t")}
         LIMIT $limit OFFSET $offset
     """
-    let rows = query.query_as<MyWorkRow>()?
-    let out: Vec<MyWorkTask> = []
-    for i in 0..rows.len() { if i < 25 { out.push(my_work_task(rows[i].clone(), mine.writable.clone())) } }
-    (out, rows.len() > 25)
 }
 
-/// The calendar page, a month alone, and a page of No due date.
-pub fn calendar_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Intl } fails { sql.Error } {
-    let args = parse_json(args_json) ?? std.json.Value.Null
-    let who = my_work_visitor(o, args)?
-    if !who.ok { return my_work_refusal(who.status) }
-    let what = str_arg(args, "what", "")
-    let data = if what == "undated" {
-        let scope = str_arg(args, "scope", "")
-        let everyone = value_bool(json_at(args, "everyone")) ?? false
-        if is_bad_scope(scope) { scope = "" }
-        let raw_page = i64_arg(args, "page", 1)
-        let page = if raw_page < 1 { 1 } else if raw_page > 100000000 { 100000000 } else { raw_page }
-        let (tasks, more) = undated_tasks(o, who.uid, scope, everyone, page)?
-        let page_data = CalendarUndated { tasks, more, today: who.today.clone(), scope, everyone }
-        std.json.encode<CalendarUndated>(page_data)
-    } else if what == "month" {
-        let state = calendar_state(view_arg(args), who.today)
-        let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today, state)?
-        json_obj([("calendar", cal)])
-    } else {
-        let frame = my_work_frame(o, mut who, str_arg(args, "admin_emails", ""))?
-        let state = calendar_state(view_arg(args), who.today)
-        let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today, state)?
-        json_obj([("frame", frame), ("calendar", cal)])
-    }
-    keep_session(who)?
-    my_work_answer(who, data)
-}
-
-/// The due_date of a drag as YYYY-MM-DD, YYYYMMDD, a week date, or empty to clear the date.
-pub fn date_text(raw: str) -> Option<str> {
-    let s = raw.trim()
-    if s.len() == 0 { return .Some("") }
-    // YYYY-MM-DD, YYYYMMDD, YYYY-Www-D, YYYYWwwD, YYYY-Www, YYYYWww
-    for b in std.bytes.of_str(s) { if b >= 128 { return .None } }
-    let n = s.len()
-    if n < 7 { return .None }
-    let .Some(year) = digits_at(s, 0, 4) else { return .None }
-    if year < 1 { return .None }
-    let dashed = s.byte(4) == '-'
-    let at: u64 = if dashed { 5 } else { 4 }
-    if s.byte(at) == 'W' {
-        let .Some(week) = digits_at(s, at + 1, 2) else { return .None }
-        let weekday: i64 = 1
-        let rest = at + 3
-        if n != rest {
-            if dashed && s.byte(rest) != '-' { return .None }
-            let digit_at = if dashed { rest + 1 } else { rest }
-            if n != digit_at + 1 { return .None }
-            let .Some(d) = digits_at(s, digit_at, 1) else { return .None }
-            weekday = d
-        }
-        if weekday < 1 || weekday > 7 || week < 1 || week > 53 { return .None }
-        // ISO week 1 holds January 4th; weeks start on Monday.
-        let jan4 = days_from_date(year, 1, 4)
-        let monday = jan4 - ((((jan4 + 3) % 7) + 7) % 7)
-        let jan1 = days_from_date(year, 1, 1)
-        let jan1_wd = ((((jan1 + 3) % 7) + 7) % 7)
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        if week == 53 && !(jan1_wd == 3 || (jan1_wd == 2 && leap)) { return .None }
-        let days = monday + (week - 1) * 7 + weekday - 1
-        if days < days_from_date(1, 1, 1) || days > days_from_date(9999, 12, 31) { return .None }
-        return .Some(calendar_date_text(days))
-    }
-    if n != (if dashed { 10 } else { 8 }) { return .None }
-    let .Some(month) = digits_at(s, at, 2) else { return .None }
-    if dashed && s.byte(at + 2) != '-' { return .None }
-    let .Some(day) = digits_at(s.clone(), if dashed { at + 3 } else { at + 2 }, 2) else { return .None }
-    let text = "${s[0..4]}-${if month < 10 { "0$month" } else { "$month" }}-${if day < 10 { "0$day" } else { "$day" }}"
-    let (ok, _, _, _) = parse_date(text)
-    if !ok { return .None }
-    .Some(text)
-}
-
-fn task_workspace_id(task_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let t = TaskRow.c()
-    match sql"""
-        SELECT ${t.workspace_id.of("t")} AS workspace_id
-        FROM ${TaskRow.table()} t
-        WHERE ${t.id.of("t")} = $task_id
-    """.query_opt<TaskWorkspaceRow>()? {
-        .Some(row) => .Some(row.workspace_id),
-        .None => .None,
+pub fn calendar_of(
+    mine: MyWorkScope, projects: Vec<MyWorkProject>, can_write_ws: bool, today: str,
+    state: CalendarState, tasks: Vec<MyWorkTask>, undated_count: i64, statuses: Vec<CalendarStatus>,
+) -> Calendar {
+    let can_drop = mine.writable.len() > 0
+    let scope_groups = calendar_scope_groups_of(mine, projects)
+    Calendar {
+        year: state.year, month: state.month, today: today.clone(), scope: state.scope.clone(),
+        everyone: state.everyone, scope_groups, statuses: statuses.clone(),
+        can_write_workspace: can_write_ws, can_drop, tasks: tasks.clone(), undated_count,
     }
 }
 
-/// A card dragged to a day or to No due date, in its own workspace.
-/// Everything is checked before the first write. Runs as one atomic operation.
-pub fn calendar_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
-    let args = parse_json(args_json) ?? std.json.Value.Null
-    let who = my_work_visitor(o, args)?
-    if !who.ok && who.status == 401 { return my_work_refusal(401) }
-    let receipt = web_receipt_key("calendar_reschedule", session_user_id(args)?, args_json)
-    if receipt.len() > 0 {
-        if receipt_get(receipt)? is .Some(prior) { return prior }
-    }
-    let task_id = i64_arg(args, "task_id", 0)
-    if !who.ok { return my_work_refusal(who.status) }
-    let .Some(due) = date_text(str_arg(args, "due_date", "")) else { return my_work_refusal(422) }
-    let .Some(ws) = task_workspace_id(task_id)? else { return my_work_refusal(404) }
-    let ask = TaskSchedule {
-        task_id: task_id, actor_id: who.uid, due_date: due, workspace_id: ws,
-        now: str_arg(args, "now_iso", ""),
-    }
-    let _ = try { reschedule_task(o, ask)? } catch {
-        TaskRefused { code, .. } => {
-            if code == "forbidden" { return my_work_refusal(403) }
-            if code == "bad_due_date" || code == "bad_due_time" { return my_work_refusal(422) }
-            return my_work_refusal(404)
-        },
-        _ => ?,
-    }
-    keep_session(who)?
-    let state = calendar_state(view_arg(args), who.today)
-    let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today, state)?
-    let answer = my_work_answer(who, json_obj([("calendar", cal)]))
-    if receipt.len() > 0 { receipt_put(receipt, answer, str_arg(args, "now_iso", ""))? }
-    answer
+/// The month and a page of No due date, as the island asks for them.
+pub fn calendar_queries(uid: i64, mine: MyWorkScope, active_ws: i64, state: CalendarState) -> Vec<sql.Query> {
+    let (start, end) = calendar_grid(state.year, state.month)
+    [
+        ask_calendar_tasks(uid, mine, state.scope, state.everyone, calendar_date_text(start), calendar_date_text(end)),
+        ask_calendar_undated_count(uid, mine, state.scope, state.everyone),
+        ask_calendar_statuses(active_ws),
+    ]
 }
