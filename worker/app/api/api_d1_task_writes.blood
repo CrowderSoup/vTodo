@@ -351,6 +351,7 @@ fn api_date_plus_days(base: str, days: i64) -> str {
     if !ok { return "" }
     let total = days_from_date(y, m, d) + days
     let (ny, nm, nd) = date_from_days(total)
+    if ny > 9999 || ny < 0 { return "" }
     let year = if ny < 10 { "000$ny" } else if ny < 100 { "00$ny" } else if ny < 1000 { "0$ny" } else { "$ny" }
     "${year}-${two_digits(nm)}-${two_digits(nd)}"
 }
@@ -528,4 +529,128 @@ fn api_move_apply(
     let at = if at_opt is .Some(x) { x } else { TaskAt { id: task.id, revision: 0 } }
     let _ = change_tasks([at], mut trip, writes, [])?
     api_finish_written(ctx, v, res)
+}
+
+fn api_extras_from_parts(chosen: TaskRow, field_rows: Vec<TaskFieldRow>, people: Vec<PersonNameRow>, projects: Vec<ProjectRow>, deps: Vec<DependencyJoin>, solo: bool) -> TaskExtras {
+    let blockers: Vec<TaskLinkItem> = []
+    let blocks: Vec<TaskLinkItem> = []
+    for d in deps {
+        if d.blocked_id == chosen.id {
+            blockers.push(TaskLinkItem {
+                id: d.blocker_id, title: d.b_title.clone(), status: d.b_status.clone(),
+                completed_at: d.b_completed_at.clone(), is_archived: d.b_archived,
+            })
+        }
+        if d.blocker_id == chosen.id {
+            blocks.push(TaskLinkItem {
+                id: d.blocked_id, title: d.d_title.clone(), status: d.d_status.clone(),
+                completed_at: d.d_completed_at.clone(), is_archived: d.d_archived,
+            })
+        }
+    }
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let project: Option<ProjectRow> = .None
+    if chosen.project_id is .Some(pid) {
+        for p in projects { if p.id == pid { project = .Some(p.clone()) } }
+    }
+    TaskExtras { blockers: blockers, blocks: blocks, fields: fields, project: project, people: people.clone(), solo: solo }
+}
+
+pub fn api_claim_next(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "POST" {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    let now = request_time(ctx.req)
+    let now_epoch = now_i64(ctx.req)
+    let rkey = api_receipt_key(ctx, "claim_next_task")
+    let wsval = api_workspace_value(ctx)
+    let actor_val = api_candidate_actor_value(ctx)
+    let questions: Vec<sql.Query> = []
+    if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    questions.push(ask_claim_candidates(wsval.clone(), actor_val, now.clone()))
+    questions.push(ask_api_fields(wsval.clone()))
+    questions.push(ask_api_people())
+    questions.push(ask_api_projects(wsval.clone(), true))
+    questions.push(ask_list_dependencies(wsval.clone()))
+    questions.push(ask_list_member_count(wsval.clone()))
+    questions.push(ask_workspace_task_revisions(wsval))
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    let rights = api_receipt_rights(v, [ws])
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    let body = request_json(ctx.req.clone())
+    let lease_opt = api_requested_lease(body)
+    let .Some(lease) = lease_opt else {
+        let res = api_refusal(TaskRefused { code: "bad_lease" }, "claim")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let role_opt = v.role(ws)
+    if role_opt is .None {
+        let res = api_refusal(TaskRefused { code: "workspace_not_found" }, "claim")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let role = role_opt ?? .Viewer
+    if !role.can_write() {
+        let res = api_refusal(TaskRefused { code: "forbidden" }, "claim")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let candidates = a.rows<TaskRow>()?
+    let field_rows = a.rows<TaskFieldRow>()?
+    let people = a.rows<PersonNameRow>()?
+    let projects = a.rows<ProjectRow>()?
+    let deps = a.rows<DependencyJoin>()?
+    let solo_row = a.first<ListSoloRow>()?
+    let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
+    let revisions = a.rows<TaskAt>()?
+    let chosen: Option<TaskRow> = .None
+    for t in candidates {
+        let holder = t.claimed_by_id ?? 0
+        let exp = t.claim_expires_at ?? ""
+        let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp.clone()) > iso_to_epoch(now.clone())
+        if held && holder != v.actor_id { continue }
+        chosen = .Some(t.clone())
+        break
+    }
+    let .Some(task) = chosen else {
+        let res = api_no_content_reply()
+        return api_write_answer(ctx, mut trip, v, rkey, rights, res, [])?
+    };
+    let extras = api_extras_from_parts(task.clone(), field_rows, people, projects, deps, solo)
+    let until = api_epoch_stamp(now_epoch + lease)
+    let updated = TaskRow { claimed_by_id: .Some(v.actor_id), claim_expires_at: .Some(until.clone()), ..task.clone() }
+    let body_json = task_json_from(updated, extras, v.actor_id, now.clone(), .Some(false))
+    let res = api_json_reply(200, body_json)
+    let t = TaskRow.c()
+    let claim_q = sql"UPDATE ${TaskRow.table()} SET ${t.claimed_by_id} = ${v.actor_id}, ${t.claim_expires_at} = $until WHERE ${t.id} = ${task.id}"
+    let owner_opt: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
+    let activity = TaskActivityRow {
+        id: 0, task_pk: task.id, source: vsuite.lower(v.source()), action: "claimed", field: "",
+        old_value: "", new_value: "", created_at: now.clone(), actor_id: .Some(v.actor_id),
+        task_id: .Some(task.id), workspace_id: task.workspace_id, user_id: owner_opt,
+    }
+    let extra: Vec<sql.Query> = [claim_q, add_activity(activity)]
+    let writes = api_write_extras(ctx, v, rkey, rights, res, extra)
+    let at: Option<TaskAt> = .None
+    for r in revisions { if r.id == task.id { at = .Some(r.clone()) } }
+    let one_at = if at is .Some(x) { x } else { TaskAt { id: task.id, revision: 0 } }
+    let _ = change_tasks([one_at], mut trip, writes, [])?
+    api_finish_written(ctx, v, res)
+}
+
+
+/// Advances an AUTOINCREMENT sequence as if `n` rows had been inserted and then removed.
+pub fn api_advance_sequence(name: str, n: i64) -> Vec<sql.Query> {
+    if n <= 0 { return [] }
+    [
+        sql"UPDATE sqlite_sequence SET seq = seq + $n WHERE name = $name",
+        sql"INSERT INTO sqlite_sequence (name, seq) SELECT $name, $n WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = $name)",
+    ]
 }

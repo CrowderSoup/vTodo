@@ -1,0 +1,559 @@
+/// Changing a task's own fields and custom fields from the API.
+namespace vtodo
+
+@derive(std.Json)
+struct ApiNewComment {
+    pub id: i64
+    pub body: str
+}
+
+fn api_body_key(body: std.json.Value, key: str) -> Option<std.json.Value> {
+    match body {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn api_text_arg(body: std.json.Value, key: str) -> Option<str> {
+    match api_body_key(body, key) {
+        .Some(v) => .Some(api_str_or_number(v)),
+        .None => .None,
+    }
+}
+
+fn api_whole_arg(body: std.json.Value, key: str, code: str) -> Result<std.FieldPatch<i64>, TaskRefused> {
+    match api_body_key(body, key) {
+        .None => .Ok(.Unchanged),
+        .Some(v) => {
+            if v is .Null { return .Ok(.Clear) }
+            if v is .Str { value: text } && vsuite.trim(text).len() == 0 { return .Ok(.Clear) }
+            match value_i64(v) {
+                .Some(n) => .Ok(.Set(n)),
+                .None => .Err(TaskRefused { code: code.clone(), message: "" }),
+            }
+        },
+    }
+}
+
+fn api_id_patch(body: std.json.Value, key: str) -> std.FieldPatch<i64> {
+    match api_body_key(body, key) {
+        .None => .Unchanged,
+        .Some(v) => {
+            if v is .Null { return .Clear }
+            if v is .Str { value: text } && (text.len() == 0 || text == "null") { return .Clear }
+            .Set(value_i64(v) ?? 0)
+        },
+    }
+}
+
+fn api_is_assignable(aid: i64, ws_members: Vec<ApiMemberRole>, all_people: Vec<PersonRow>) -> bool {
+    if aid <= 0 { return false }
+    let found: Option<PersonRow> = .None
+    for p in all_people { if p.id == aid { found = .Some(p.clone()) } }
+    let .Some(p) = found else { return false }
+    if !p.is_active { return false }
+    let acc = if p.kind == "agent" { p.parent_id ?? 0 } else { aid }
+    if acc <= 0 { return false }
+    for m in ws_members {
+        if m.user_id == acc {
+            let .Some(role) = Role.parse(m.role) else { return false }
+            return role.can_write()
+        }
+    }
+    false
+}
+
+fn api_assignable_rows(ws_members: Vec<ApiMemberRole>, all_people: Vec<PersonRow>) -> Vec<PersonRow> {
+    let members: Vec<i64> = []
+    for m in ws_members.clone() { if m.role == "owner" || m.role == "member" { members.push(m.user_id) } }
+    let out: Vec<PersonRow> = []
+    for p in all_people {
+        if !p.is_active { continue }
+        let is_member = members.contains(p.id)
+        let is_agent = p.kind == "agent" && p.parent_id is .Some(par) && members.contains(par)
+        if is_member || is_agent { out.push(p.clone()) }
+    }
+    out
+}
+
+fn api_number_text(n: Option<i64>) -> str {
+    match n { .Some(v) => "$v", .None => "" }
+}
+
+fn api_is_task_mine(viewer: i64, owner_id: i64, assignee_id: i64, solo: bool) -> bool {
+    if viewer <= 0 { return false }
+    if assignee_id == viewer { return true }
+    if assignee_id != 0 { return false }
+    if owner_id == viewer { return true }
+    solo
+}
+
+fn api_local_date_for(v: ApiVisit, now: str, now_epoch: i64) -> str {
+    let default_date = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
+    if v.timezone.len() > 0 && now.len() >= 10 {
+        let wall = epoch_to_wall(v.timezone.clone(), now_epoch)
+        if wall.len() >= 10 { return wall[0..10].clone() }
+    }
+    default_date
+}
+
+pub fn api_task_update_route(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let now = request_time(ctx.req)
+    let now_epoch = now_i64(ctx.req)
+    let body = request_json(ctx.req.clone())
+    let rkey = api_receipt_key(ctx, "task_update")
+    let wsval = api_workspace_value(ctx)
+    let preview_title: Option<str> = match api_body_key(body.clone(), "title") {
+        .Some(v) if !(v is .Null) => .Some(vsuite.trim(api_str_or_number(v)).clone()),
+        _ => .None,
+    }
+    let preview_days: Option<i64> = match api_whole_arg(body.clone(), "recurrence_days", "bad_recurrence_days_type") {
+        .Ok(.Set(n)) => .Some(n),
+        .Ok(.Clear) => .Some(-1),
+        _ => .None,
+    }
+    let preview_from: Option<str> = api_text_arg(body.clone(), "recurrence_from")
+    let questions: Vec<sql.Query> = []
+    if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    for q in ask_task_json_queries(task_ref_id(pk)) { questions.push(q.clone()) }
+    questions.push(ask_task_at(pk))
+    questions.push(ask_api_statuses(wsval.clone()))
+    questions.push(ask_workspace_member_roles(wsval))
+    questions.push(ask_all_people_full())
+    questions.push(ask_all_projects_rows())
+    questions.push(ask_next_id("tasks_taskcomment"))
+    questions.push(ask_open_copy_for(pk, preview_title, preview_days, preview_from))
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    let rights = api_receipt_rights(v, [ws])
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    let row_opt = a.first<TaskRow>()?
+    let .Some(task) = row_opt else {
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "task_not_found" }, "update"))?
+    }
+    let role_opt = v.role(ws)
+    if role_opt is .None {
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "workspace_not_found" }, "update"))?
+    }
+    if ws != task.workspace_id {
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "task_not_found" }, "update"))?
+    }
+    let role = role_opt ?? .Viewer
+    if !role.can_write() {
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "forbidden" }, "update"))?
+    }
+    let extras = read_task_extras(mut a)?
+    let at_opt = a.first<TaskAt>()?
+    let statuses = a.rows<TaskStatusRow>()?
+    let ws_members = a.rows<ApiMemberRole>()?
+    let all_people = a.rows<PersonRow>()?
+    let all_projects = a.rows<ProjectRow>()?
+    let next_comment = a.first<NextIdRow>()?
+    let has_copy = a.first<AskIdRow>()? is .Some(_)
+    // Parse and validate the edit, in the order the operation does.
+    let title_opt = api_text_arg(body.clone(), "title")
+    let title_null = match api_body_key(body.clone(), "title") { .Some(v) => v is .Null, .None => false }
+    if title_null {
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "title_null" }, "update"))?
+    }
+    let duration_patch = match api_whole_arg(body.clone(), "duration_minutes", "bad_duration_type") {
+        .Ok(p) => p,
+        .Err(r) => return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(r, "update"))?,
+    }
+    let recdays_patch = match api_whole_arg(body.clone(), "recurrence_days", "bad_recurrence_days_type") {
+        .Ok(p) => p,
+        .Err(r) => return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(r, "update"))?,
+    }
+    // Title.
+    let title = match title_opt {
+        .Some(raw) => {
+            let x = vsuite.trim(raw)
+            if x.len() == 0 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "title_blank" }, "update"))?
+            }
+            if std.text.char_count(x.clone()) > 500 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "title_too_long" }, "update"))?
+            }
+            x
+        },
+        .None => task.title.clone(),
+    }
+    let notes = match api_text_arg(body.clone(), "notes") {
+        .Some(raw) => vsuite.trim(raw),
+        .None => task.notes.clone(),
+    }
+    // Due date and time.
+    let due_date = match api_body_key(body.clone(), "due_date") {
+        .None => (task.due_date ?? "").clone(),
+        .Some(day_v) => {
+            let x = vsuite.trim(api_str_or_number(day_v))
+            if x.len() > 0 && !is_iso_date(x.clone()) {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_due_date" }, "update"))?
+            }
+            x
+        },
+    }
+    let due_time_candidate = match api_body_key(body.clone(), "due_time") {
+        .None => (task.due_time ?? "").clone(),
+        .Some(time_v) => {
+            let raw = vsuite.trim(api_str_or_number(time_v))
+            if raw.len() == 0 { "" } else {
+                let .Some(norm) = clean_time(raw) else {
+                    return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_due_time" }, "update"))?
+                }
+                if !is_time(norm.clone()) {
+                    return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_due_time" }, "update"))?
+                }
+                norm
+            }
+        },
+    }
+    let due_time = if due_date.len() == 0 { "" } else { due_time_candidate }
+    // Duration and recurrence.
+    let mut_duration: i64 = task.duration_minutes ?? -1
+    match duration_patch {
+        .Unchanged => {},
+        .Clear => mut_duration = -1,
+        .Set(d) => {
+            if d < 0 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_duration_low" }, "update"))?
+            }
+            if d > 32767 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_duration" }, "update"))?
+            }
+            mut_duration = d
+        },
+    }
+    let mut_rec_days: i64 = task.recurrence_days ?? -1
+    match recdays_patch {
+        .Unchanged => {},
+        .Clear => mut_rec_days = -1,
+        .Set(d) => {
+            if d < 0 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_recurrence_days_low" }, "update"))?
+            }
+            if d > 32767 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_recurrence_days" }, "update"))?
+            }
+            mut_rec_days = d
+        },
+    }
+    let recurrence_from = match api_text_arg(body.clone(), "recurrence_from") {
+        .Some(x) => {
+            if x != "completion" && x != "due_date" {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                    code: "bad_recurrence_from", message: "\"${x}\" is not a valid choice.",
+                }, "update"))?
+            }
+            x
+        },
+        .None => task.recurrence_from.clone(),
+    }
+    // Project.
+    let old_project = task.project_id ?? 0
+    let project_id = match api_id_patch(body.clone(), "project") {
+        .Unchanged => old_project,
+        .Clear => 0,
+        .Set(pid) => {
+            if pid <= 0 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                    code: "project_missing", message: "Invalid pk \"${pid}\" - object does not exist.",
+                }, "update"))?
+            }
+            let found: Option<ProjectRow> = .None
+            for p in all_projects.clone() { if p.id == pid { found = .Some(p.clone()) } }
+            let .Some(pr) = found else {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                    code: "project_missing", message: "Invalid pk \"${pid}\" - object does not exist.",
+                }, "update"))?
+            }
+            if pr.workspace_id != ws {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_project" }, "update"))?
+            }
+            if pr.is_archived && pid != old_project {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "project_archived" }, "update"))?
+            }
+            pid
+        },
+    }
+    // Assignee.
+    let old_assignee = task.assignee_id ?? 0
+    let assignee_id = match api_id_patch(body.clone(), "assignee") {
+        .Unchanged => old_assignee,
+        .Clear => 0,
+        .Set(aid) => {
+            if aid <= 0 {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                    code: "assignee_missing", message: "Invalid pk \"${aid}\" - object does not exist.",
+                }, "update"))?
+            }
+            let found = false
+            for p in all_people.clone() { if p.id == aid { found = true } }
+            if !found {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                    code: "assignee_missing", message: "Invalid pk \"${aid}\" - object does not exist.",
+                }, "update"))?
+            }
+            if !api_is_assignable(aid, ws_members.clone(), all_people.clone()) {
+                return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused { code: "bad_assignee" }, "update"))?
+            }
+            aid
+        },
+    }
+    let new_tags: Option<str> = match api_body_key(body.clone(), "tags") {
+        .Some(v) => .Some(json_encode_value(v, false)),
+        .None => .None,
+    };
+    let is_archived = match api_body_key(body.clone(), "is_archived") {
+        .Some(v) => value_bool(v) ?? task.is_archived,
+        .None => task.is_archived,
+    };
+    let edited = TaskRow {
+        title: title.clone(), notes: notes, due_date: if due_date.len() > 0 { .Some(due_date.clone()) } else { .None },
+        due_time: if due_time.len() > 0 { .Some(due_time.clone()) } else { .None },
+        duration_minutes: if mut_duration < 0 { .None } else { .Some(mut_duration) },
+        tags: new_tags ?? task.tags.clone(), project_id: if project_id > 0 { .Some(project_id) } else { .None },
+        assignee_id: if assignee_id > 0 { .Some(assignee_id) } else { .None },
+        recurrence_days: if mut_rec_days < 0 { .None } else { .Some(mut_rec_days) },
+        recurrence_from: recurrence_from.clone(), is_archived: is_archived, updated_at: now.clone(),
+        ..task.clone()
+    }
+    // Status move validation.
+    let old_status = task.status.clone()
+    let move_to = ""
+    if api_body_key(body.clone(), "status") is .Some(status_v) {
+        let x = vsuite.trim(api_str_or_number(status_v))
+        let known = false
+        for s in statuses.clone() { if s.slug == x { known = true } }
+        if x.len() == 0 || !known {
+            return api_refuse_saved(ctx, mut trip, v, rkey, rights, api_refusal(TaskRefused {
+                code: "invalid_status", message: "'${x}' is not a valid status for this task.",
+            }, "update"))?
+        }
+        if x != old_status { move_to = x }
+    }
+    // Custom fields.
+    let has_fields = api_body_key(body.clone(), "custom_fields") is .Some(_) || api_body_key(body.clone(), "field_reasons") is .Some(_)
+    let plan_opt: Option<ApiFieldPlan> = .None
+    if has_fields {
+        let values_text = match api_body_key(body.clone(), "custom_fields") {
+            .Some(v) => json_encode_value(v, false),
+            .None => "{}",
+        }
+        let reasons_text = match api_body_key(body.clone(), "field_reasons") {
+            .Some(v) => json_encode_value(v, false),
+            .None => "{}",
+        }
+        let assignable = api_assignable_rows(ws_members.clone(), all_people.clone())
+        match api_plan_fields(extras.fields.clone(), assignable, extras.people.clone(), task.field_values.clone(), task.field_reasons.clone(), values_text, reasons_text) {
+            .Err(msg) => {
+                // The old operation saved the edit and wrote its history lines before a field value was refused, so
+                // those activity ids are spent even though the edit is undone.
+                let spent = api_edit_history_count(task.clone(), edited.clone())
+                let res = api_refusal(TaskRefused { code: "field_error", message: msg }, "update")
+                return api_write_answer(ctx, mut trip, v, rkey, rights, res, api_advance_sequence("tasks_taskactivity", spent))?
+            },
+            .Ok(plan) => plan_opt = .Some(plan),
+        }
+    }
+    // Compose the writes, in the order the operation makes them.
+    let owner_opt: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
+    let owner = task.user_id ?? 0
+    let src_lower = vsuite.lower(v.source())
+    let c = TaskRow.c()
+    let extra_writes: Vec<sql.Query> = []
+    extra_writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.title} = ${edited.title}, ${c.notes} = ${edited.notes}, ${c.due_date} = ${edited.due_date}, ${c.due_time} = ${edited.due_time}, ${c.duration_minutes} = ${edited.duration_minutes}, ${c.tags} = ${edited.tags}, ${c.project_id} = ${edited.project_id}, ${c.assignee_id} = ${edited.assignee_id}, ${c.recurrence_days} = ${edited.recurrence_days}, ${c.recurrence_from} = ${edited.recurrence_from}, ${c.is_archived} = ${edited.is_archived}, ${c.updated_at} = $now WHERE ${c.id} = ${pk}")
+    let acts: Vec<ApiActIn> = []
+    // History of edited fields.
+    if task.title != edited.title {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "title", task.title.clone(), edited.title.clone(), ws, now.clone()))
+    }
+    if task.notes != edited.notes {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "notes", "", "", ws, now.clone()))
+    }
+    if (task.due_date ?? "") != (edited.due_date ?? "") {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "due_date", (task.due_date ?? "").clone(), (edited.due_date ?? "").clone(), ws, now.clone()))
+    }
+    if (task.due_time ?? "") != (edited.due_time ?? "") {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "due_time", (task.due_time ?? "").clone(), (edited.due_time ?? "").clone(), ws, now.clone()))
+    }
+    if task.duration_minutes != edited.duration_minutes {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "duration_minutes", api_number_text(task.duration_minutes), api_number_text(edited.duration_minutes), ws, now.clone()))
+    }
+    if task.tags != edited.tags {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "tags", tags_text(task.tags.clone()), tags_text(edited.tags.clone()), ws, now.clone()))
+    }
+    if old_project != project_id {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "project", api_project_name_from(all_projects.clone(), old_project), api_project_name_from(all_projects.clone(), project_id), ws, now.clone()))
+    }
+    if old_assignee != assignee_id {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "assignee", api_person_display_from(all_people.clone(), old_assignee), api_person_display_from(all_people.clone(), assignee_id), ws, now.clone()))
+    }
+    if task.recurrence_days != edited.recurrence_days {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "recurrence_days", api_number_text(task.recurrence_days), api_number_text(edited.recurrence_days), ws, now.clone()))
+    }
+    if task.recurrence_from != edited.recurrence_from {
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "updated", "recurrence_from", task.recurrence_from.clone(), edited.recurrence_from.clone(), ws, now.clone()))
+    }
+    if task.is_archived != edited.is_archived {
+        let action = if edited.is_archived { "archived" } else { "unarchived" }
+        acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), action, "", "", "", ws, now.clone()))
+    }
+    // Custom field changes and comments.
+    let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
+    let cid_used: i64 = 0
+    let comment_rows: Vec<ApiNewComment> = []
+    let field_values_final = task.field_values.clone()
+    let field_reasons_final = task.field_reasons.clone()
+    if plan_opt is .Some(plan) {
+        let needs_update = plan.changes.len() > 0 || plan.comments.len() > 0
+        if needs_update {
+            field_values_final = plan.field_values.clone()
+            field_reasons_final = plan.field_reasons.clone()
+            extra_writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = ${field_values_final}, ${c.field_reasons} = ${field_reasons_final}, ${c.updated_at} = $now WHERE ${c.id} = ${pk}")
+            for ch in plan.changes.clone() {
+                acts.push(api_edit_act(pk, owner_opt, v.actor_id, v.source(), "updated", "field:${ch.field_id}", ch.old.clone(), ch.new.clone(), ws, now.clone()))
+            }
+        }
+        for body_text in plan.comments.clone() {
+            let cid = next_cid + cid_used
+            cid_used += 1
+            comment_rows.push(ApiNewComment { id: cid, body: body_text.clone() })
+            acts.push(ApiActIn {
+                task_pk: pk, task_id: .Some(pk), owner: owner_opt, actor: .Some(v.actor_id), source: v.source(),
+                action: "commented", field: "", old_value: "", new_value: "${cid}", created_at: now.clone(),
+                workspace_id: ws,
+            })
+        }
+    }
+    // Status move.
+    let was_done = task.completed_at is .Some(_)
+    let final_status = task.status.clone()
+    let final_completed = task.completed_at.clone()
+    let final_previous = task.previous_status.clone()
+    let clear_claim = false
+    let complete = false
+    if move_to.len() > 0 {
+        let to_done = false
+        for s in statuses.clone() { if s.slug == move_to { to_done = s.is_done } }
+        if to_done && !was_done {
+            final_completed = .Some(now.clone())
+            final_previous = old_status.clone()
+            clear_claim = true
+            complete = true
+        } else if was_done && !to_done {
+            final_completed = .None
+            final_previous = ""
+        } else {
+            clear_claim = to_done
+            complete = false
+        }
+        final_status = move_to.clone()
+        let setq = if clear_claim {
+            sql"UPDATE ${TaskRow.table()} SET ${c.status} = $move_to, ${c.completed_at} = ${final_completed}, ${c.previous_status} = ${final_previous}, ${c.claimed_by_id} = NULL, ${c.claim_expires_at} = NULL, ${c.updated_at} = $now WHERE ${c.id} = ${pk}"
+        } else {
+            sql"UPDATE ${TaskRow.table()} SET ${c.status} = $move_to, ${c.completed_at} = ${final_completed}, ${c.previous_status} = ${final_previous}, ${c.updated_at} = $now WHERE ${c.id} = ${pk}"
+        }
+        extra_writes.push(setq)
+        if old_status != move_to {
+            acts.push(api_edit_act(pk, owner_opt, v.actor_id, src_lower.clone(), "moved", "status", old_status.clone(), move_to.clone(), ws, now.clone()))
+        }
+    }
+    // Write activity rows, comments, and a recurring task's next copy.
+    if acts.len() > 0 { extra_writes.push(api_insert_activities(acts)) }
+    if comment_rows.len() > 0 {
+        let comments_json = std.json.encode<Vec<ApiNewComment>>(comment_rows)
+        let cc = TaskCommentRow.c()
+        extra_writes.push(sql"INSERT INTO ${TaskCommentRow.table()} (${cc.id}, ${cc.body}, ${cc.created_at}, ${cc.task_id}, ${cc.author_id}) SELECT json_extract(j.value, '$.id'), json_extract(j.value, '$.body'), $now, ${pk}, ${v.actor_id} FROM json_each($comments_json) j ORDER BY CAST(j.key AS INTEGER)")
+    }
+    let spawn_copy = false
+    if complete && !has_copy && (edited.recurrence_days ?? 0) > 0 {
+        spawn_copy = true
+        let days = edited.recurrence_days ?? 0
+        let rfrom = edited.recurrence_from.clone()
+        let local_date = api_local_date_for(v, now.clone(), now_epoch)
+        let due_opt = (edited.due_date ?? "").clone()
+        let base = if rfrom == "due_date" && due_opt.len() > 0 { due_opt } else { local_date }
+        let base = if base.len() == 0 { if now.len() >= 10 { now[0..10].clone() } else { now.clone() } } else { base }
+        let new_due = api_date_plus_days(base, days)
+        let reason_ids: Vec<i64> = [extras.fields[i].id for i in 0..extras.fields.len() if extras.fields[i].ask_reason]
+        let (nfv, _nfr) = api_without_fields(reason_ids, field_values_final.clone(), field_reasons_final.clone())
+        let copy_row = TaskRow {
+            id: 0, title: edited.title.clone(), notes: edited.notes.clone(), status: "backlog", order: 0,
+            due_date: .Some(new_due), tags: edited.tags.clone(), created_at: now.clone(), updated_at: now.clone(),
+            completed_at: .None, user_id: edited.user_id, is_archived: false, recurrence_days: .Some(days),
+            recurrence_from: rfrom, previous_status: "", due_time: edited.due_time.clone(),
+            duration_minutes: edited.duration_minutes, workspace_id: edited.workspace_id, assignee_id: .None,
+            claim_expires_at: .None, claimed_by_id: .None, ical_uid: random_uuid(mut trip),
+            project_id: edited.project_id, field_reasons: "{}", field_values: nfv,
+        }
+        extra_writes.push(add_task(copy_row))
+        let created = TaskActivityRow {
+            id: 0, task_pk: 0, source: "system", action: "created", field: "",
+            old_value: "", new_value: cut_activity_value(edited.title.clone()), created_at: now.clone(),
+            actor_id: .None, task_id: .None, workspace_id: ws, user_id: owner_opt,
+        }
+        extra_writes.push(add_activity_to_new(created))
+    }
+    // The task as it is left.
+    let saved = TaskRow {
+        title: edited.title.clone(), notes: edited.notes.clone(), due_date: edited.due_date.clone(),
+        due_time: edited.due_time.clone(), duration_minutes: edited.duration_minutes, tags: edited.tags.clone(),
+        project_id: edited.project_id, assignee_id: edited.assignee_id, recurrence_days: edited.recurrence_days,
+        recurrence_from: edited.recurrence_from.clone(), is_archived: edited.is_archived,
+        field_values: field_values_final.clone(), field_reasons: field_reasons_final.clone(),
+        status: final_status, completed_at: final_completed, previous_status: final_previous,
+        claimed_by_id: if clear_claim { .None } else { task.claimed_by_id },
+        claim_expires_at: if clear_claim { .None } else { task.claim_expires_at },
+        updated_at: now.clone(), ..task.clone()
+    };
+    let response_extras = extras.clone()
+    let response_project: Option<ProjectRow> = .None
+    if saved.project_id is .Some(pid) {
+        for p in all_projects.clone() { if p.id == pid { response_project = .Some(p.clone()) } }
+    }
+    response_extras.project = response_project
+    let mine: Option<bool> = if old_assignee != (saved.assignee_id ?? 0) {
+        .Some(api_is_task_mine(v.actor_id, task.user_id ?? 0, old_assignee, extras.solo))
+    } else { .None }
+    let body_json = task_json_from(saved, response_extras, v.actor_id, now.clone(), mine)
+    let res = api_json_reply(200, body_json)
+    let writes = api_write_extras(ctx, v, rkey, rights, res, extra_writes)
+    let at = if at_opt is .Some(x) { x } else { TaskAt { id: pk, revision: 0 } }
+    let _ = change_tasks([at], mut trip, writes, [])?
+    let _ = (spawn_copy, owner)
+    api_finish_written(ctx, v, res)
+}
+
+fn api_edit_act(task_id: i64, owner_opt: Option<i64>, actor: i64, source: str, action: str, field: str, old: str, new: str, ws: i64, now: str) -> ApiActIn {
+    ApiActIn {
+        task_pk: task_id, task_id: .Some(task_id), owner: owner_opt, actor: .Some(actor), source: source.clone(),
+        action: action.clone(), field: field.clone(), old_value: cut_activity_value(old), new_value: cut_activity_value(new),
+        created_at: now.clone(), workspace_id: ws,
+    }
+}
+
+
+fn api_edit_history_count(before: TaskRow, after: TaskRow) -> i64 {
+    let n: i64 = 0
+    if before.title != after.title { n += 1 }
+    if before.notes != after.notes { n += 1 }
+    if (before.due_date ?? "") != (after.due_date ?? "") { n += 1 }
+    if (before.due_time ?? "") != (after.due_time ?? "") { n += 1 }
+    if before.duration_minutes != after.duration_minutes { n += 1 }
+    if before.tags != after.tags { n += 1 }
+    if (before.project_id ?? 0) != (after.project_id ?? 0) { n += 1 }
+    if (before.assignee_id ?? 0) != (after.assignee_id ?? 0) { n += 1 }
+    if before.recurrence_days != after.recurrence_days { n += 1 }
+    if before.recurrence_from != after.recurrence_from { n += 1 }
+    if before.is_archived != after.is_archived { n += 1 }
+    n
+}

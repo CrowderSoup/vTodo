@@ -1,0 +1,495 @@
+/// Moving tasks to another workspace or project from the API.
+namespace vtodo
+
+struct ApiMoveId {
+    pub id: i64
+    pub display: str
+}
+
+struct ApiMoveChoice {
+    pub project_id: i64
+    pub target_workspace_id: i64
+}
+
+@derive(std.Json)
+struct ApiActIn {
+    pub task_pk: i64
+    pub task_id: Option<i64>
+    pub owner: Option<i64>
+    pub actor: Option<i64>
+    pub source: str
+    pub action: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: str
+    pub workspace_id: i64
+}
+
+@derive(std.Json)
+struct ApiMoveUpdate {
+    pub id: i64
+    pub order: i64
+    pub field_values: str
+    pub field_reasons: str
+    pub assignee: Option<i64>
+}
+
+fn api_move_id_of(v: std.json.Value) -> Option<ApiMoveId> {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
+            match parse_signed_ascii_i64(vsuite.trim(t.clone())) {
+                .Some(id) => .Some(ApiMoveId { id: id, display: t }),
+                .None => .None,
+            }
+        },
+        .Bool { value } => .Some(ApiMoveId { id: if value { 1 } else { 0 }, display: if value { "True" } else { "False" } }),
+        _ => .None,
+    }
+}
+
+fn api_move_ids(body: std.json.Value) -> Option<Vec<ApiMoveId>> {
+    let .List { items } = json_at(body, "ids") else { return .None }
+    if items.len() == 0 { return .None }
+    let ids: Vec<ApiMoveId> = []
+    let seen = std.Set.new<i64>()
+    for i in 0..items.len() {
+        let .Some(mid) = api_move_id_of(items[i].clone()) else { return .None }
+        if seen.insert(mid.id) { ids.push(mid) }
+    }
+    .Some(ids)
+}
+
+/// The choice in the body; Err is "project", "workspace" or "pick".
+fn api_move_choice_of(body: std.json.Value) -> Result<ApiMoveChoice, str> {
+    let proj_val = json_at(body, "project")
+    if !(proj_val is .Null) {
+        match proj_val {
+            .Number { value } => {
+                let t = value.text.clone()
+                if t.contains(".") || t.contains("e") || t.contains("E") { return .Err("project") }
+                let pid = parse_signed_ascii_i64(vsuite.trim(t)) ?? -1
+                return .Ok(ApiMoveChoice { project_id: if pid > 0 { pid } else { 0 }, target_workspace_id: 0 })
+            },
+            .Bool { .. } => return .Ok(ApiMoveChoice { project_id: 0, target_workspace_id: 0 }),
+            _ => return .Err("project"),
+        }
+    }
+    let wsv = json_at(body, "workspace")
+    if wsv is .Null { return .Err("workspace") }
+    let parsed: Option<i64> = match wsv {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { .None }
+            else { parse_signed_ascii_i64(vsuite.trim(t)) }
+        },
+        .Str { value } => {
+            let s = vsuite.trim(value)
+            if s.len() > 0 { parse_signed_ascii_i64(s) } else { .None }
+        },
+        _ => .None,
+    }
+    let .Some(target) = parsed else { return .Err("pick") }
+    .Ok(ApiMoveChoice { project_id: -1, target_workspace_id: target })
+}
+
+fn api_target_ws_expr(choice: ApiMoveChoice) -> sql.Query {
+    if choice.project_id > 0 {
+        let pid = choice.project_id
+        return sql"SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $pid"
+    }
+    if choice.project_id < 0 {
+        let tid = choice.target_workspace_id
+        return sql"SELECT $tid"
+    }
+    sql"SELECT NULL"
+}
+
+fn api_insert_activities(items: Vec<ApiActIn>) -> sql.Query {
+    let a = TaskActivityRow.c()
+    let text = std.json.encode<Vec<ApiActIn>>(items)
+    sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id}) SELECT json_extract(j.value, '$.task_pk'), json_extract(j.value, '$.source'), json_extract(j.value, '$.action'), json_extract(j.value, '$.field'), json_extract(j.value, '$.old_value'), json_extract(j.value, '$.new_value'), json_extract(j.value, '$.created_at'), json_extract(j.value, '$.actor'), json_extract(j.value, '$.task_id'), json_extract(j.value, '$.workspace_id'), json_extract(j.value, '$.owner') FROM json_each($text) j ORDER BY CAST(j.key AS INTEGER)"
+}
+
+fn api_option_label(options_json: str, option_id: str) -> str {
+    for o in parse_options(options_json) { if o.id == option_id { return o.label.clone() } }
+    ""
+}
+
+fn api_option_id_for(options_json: str, label: str) -> str {
+    let want = fold_case(label)
+    for o in parse_options(options_json) { if fold_case(o.label.clone()) == want { return o.id.clone() } }
+    ""
+}
+
+fn api_carry_fields(old_fields: Vec<TaskFieldRow>, new_fields: Vec<TaskFieldRow>, fv_text: str, fr_text: str) -> (str, str) {
+    let .Some(fv_doc) = parse_json(fv_text) else { return ("{}", "{}") }
+    let .Object { keys, values } = fv_doc else { return ("{}", "{}") }
+    let .Some(fr_doc) = parse_json(fr_text) else { return ("{}", "{}") }
+    let .Object { keys: rkeys, values: rvals } = fr_doc else { return ("{}", "{}") }
+    let vparts: Vec<(str, str)> = []
+    let rparts: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !key.starts_with("f") { continue }
+        let id: i64 = try { std.num.parse_i64(key[1..key.len()].clone())? } catch { _ => -1 }
+        if id <= 0 { continue }
+        let old_row: Option<TaskFieldRow> = .None
+        for f in old_fields.clone() { if f.id == id { old_row = .Some(f.clone()) } }
+        let .Some(of) = old_row else { continue }
+        let kind = of.kind.clone()
+        let name_fold = fold_case(of.name.clone())
+        let new_row: Option<TaskFieldRow> = .None
+        for f in new_fields.clone() {
+            if fold_case(f.name.clone()) == name_fold && f.kind == kind { new_row = .Some(f.clone()) }
+        }
+        let .Some(nf) = new_row else { continue }
+        let new_key = "f${nf.id}"
+        if kind == "select" {
+            let opt_id = match values[i].clone() { .Str { value } => value, _ => "" }
+            if opt_id.len() == 0 { continue }
+            let label = api_option_label(of.options.clone(), opt_id)
+            if label.len() == 0 { continue }
+            let new_opt = api_option_id_for(nf.options.clone(), label)
+            if new_opt.len() == 0 { continue }
+            vparts.push((new_key.clone(), json_str(new_opt)))
+        } else {
+            vparts.push((new_key.clone(), json_encode_value(values[i].clone(), false)))
+        }
+        for j in 0..rkeys.len() {
+            if rkeys[j] == key { rparts.push((new_key.clone(), json_encode_value(rvals[j].clone(), false))) }
+        }
+    }
+    (json_obj(vparts), json_obj(rparts))
+}
+
+fn api_project_name_from(rows: Vec<ProjectRow>, id: i64) -> str {
+    if id <= 0 { return "" }
+    for p in rows { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+fn api_person_display_from(rows: Vec<PersonRow>, id: i64) -> str {
+    if id <= 0 { return "" }
+    for p in rows {
+        if p.id == id {
+            if p.display_name.len() > 0 { return p.display_name.clone() }
+            return p.username.clone()
+        }
+    }
+    ""
+}
+
+fn api_assignee_fits(person: i64, people: Vec<PersonRow>, members: Vec<ApiMemberRole>) -> bool {
+    let found: Option<PersonRow> = .None
+    for p in people { if p.id == person { found = .Some(p.clone()) } }
+    let .Some(p) = found else { return false }
+    if !p.is_active { return false }
+    let acc = if p.kind == "agent" { p.parent_id ?? 0 } else { person }
+    if acc <= 0 { return false }
+    for m in members {
+        if m.user_id == acc {
+            return Role.parse(m.role.clone()) is .Some(_)
+        }
+    }
+    false
+}
+
+/// Writes that drop links whose two tasks are now in different workspaces.
+fn api_cross_unlink_writes(cross_deps: Vec<ApiCrossDep>, moved: Vec<i64>, target_ws: i64, actor: i64, source: str, now: str) -> Vec<sql.Query> {
+    let drop_ids: Vec<i64> = []
+    let acts: Vec<ApiActIn> = []
+    for dep in cross_deps {
+        let b_moved = moved.contains(dep.b)
+        let d_moved = moved.contains(dep.d)
+        if !b_moved && !d_moved { continue }
+        let bw = if b_moved { target_ws } else { dep.bw }
+        let dw = if d_moved { target_ws } else { dep.dw }
+        if bw == dw { continue }
+        drop_ids.push(dep.id)
+        acts.push(ApiActIn {
+            task_pk: dep.d, task_id: .Some(dep.d), owner: dep.du, actor: .Some(actor), source: source.clone(),
+            action: "unlinked", field: "blocked_by", old_value: cut_activity_value("#${dep.b} ${dep.bt}"),
+            new_value: "", created_at: now.clone(), workspace_id: dw,
+        })
+        acts.push(ApiActIn {
+            task_pk: dep.b, task_id: .Some(dep.b), owner: dep.bu, actor: .Some(actor), source: source.clone(),
+            action: "unlinked", field: "blocks", old_value: cut_activity_value("#${dep.d} ${dep.dt}"),
+            new_value: "", created_at: now.clone(), workspace_id: bw,
+        })
+    }
+    if drop_ids.len() == 0 { return [] }
+    let d = TaskLinkRow.c()
+    let ids_json = json_list([json_num(id) for id in drop_ids])
+    [
+        sql"DELETE FROM ${TaskLinkRow.table()} WHERE ${d.id} IN (SELECT value FROM json_each($ids_json))",
+        api_insert_activities(acts),
+    ]
+}
+
+fn api_switch_workspace_expr() -> sql.Query { sql"SELECT 1" }
+
+fn api_write_status_response(dest_project: i64, target_ws: i64, moved: Vec<i64>) -> cf.Response {
+    api_json_reply(200, json_obj([
+        ("moved", json_list([json_num(id) for id in moved])),
+        ("workspace", json_num(target_ws)),
+        ("project", if dest_project > 0 { json_num(dest_project) } else { json_null() }),
+    ]))
+}
+
+pub fn api_move_workspace(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "POST" {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    let now = request_time(ctx.req)
+    let body = request_json(ctx.req.clone())
+    let ids_opt = api_move_ids(body.clone())
+    let ids_preview: Vec<i64> = if ids_opt is .Some(list) { [list[i].id for i in 0..list.len()] } else { [] }
+    let rkey = api_receipt_key(ctx, "move_tasks")
+    let active_expr = api_workspace_value(ctx)
+    let choice_preview = match api_move_choice_of(body.clone()) { .Ok(c) => c, .Err(_) => ApiMoveChoice { project_id: 0, target_workspace_id: 0 } }
+    let target_expr = api_target_ws_expr(choice_preview.clone())
+    let ids_json = json_list([json_num(id) for id in ids_preview])
+    let questions: Vec<sql.Query> = [
+        ask_move_sources(ids_json),
+        ask_api_project(if choice_preview.project_id > 0 { choice_preview.project_id } else { 0 }),
+        ask_workspace_by_value(target_expr.clone()),
+        ask_workspace_member_roles(target_expr.clone()),
+        ask_max_order_in(target_expr.clone()),
+        ask_api_fields(active_expr.clone()),
+        ask_api_fields(target_expr.clone()),
+        ask_all_people_full(),
+        ask_all_projects_rows(),
+        ask_cross_dependencies(),
+    ]
+    if rkey.len() > 0 { questions.push(ask_api_receipt(rkey.clone())) }
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, active_ws) = v.operation_workspace()
+    let role_opt = v.role(active_ws)
+    if role_opt is .None {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "move"))?
+    }
+    let role = role_opt ?? .Viewer
+    if !role.can_write() {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "forbidden" }, "move"))?
+    }
+    let .Some(ids) = ids_opt else {
+        return api_read_done(ctx, mut trip, v, api_json_reply(400, json_obj([("ids", json_list([json_str("A list of task ids.")]))])))?
+    }
+    let rows = a.rows<ApiMoveSource>()?
+    let found = std.Set.new<i64>()
+    for r in rows.clone() { if r.workspace_id == active_ws { found.insert(r.id) } }
+    let missing: Vec<ApiMoveId> = []
+    for m in ids.clone() { if !found.contains(m.id) { missing.push(m.clone()) } }
+    if missing.len() > 0 {
+        missing.sort_by { (x: ApiMoveId, y: ApiMoveId) -> std.Ordering => {
+            if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+        } }
+        let names: Vec<str> = [missing[i].display.clone() for i in 0..missing.len()]
+        return api_read_done(ctx, mut trip, v, api_detail_reply(404, "No such task in this workspace: ${std.text.join(names, ", ")}."))?
+    }
+    let choice_opt = api_move_choice_of(body)
+    let choice = match choice_opt {
+        .Ok(c) => c,
+        .Err(kind) => {
+            let res = if kind == "project" { api_json_reply(400, json_obj([("project", json_list([json_str("A project id, or null for the Inbox.")]))])) }
+                else if kind == "workspace" { api_json_reply(400, json_obj([("workspace", json_list([json_str("Send a workspace, or a project.")]))])) }
+                else { api_detail_reply(400, "Pick a workspace to move to.") }
+            return api_read_done(ctx, mut trip, v, res)?
+        },
+    }
+    let target_project = a.first<ProjectRow>()?
+    let target_ws_row = a.first<WorkspaceRow>()?
+    let target_members = a.rows<ApiMemberRole>()?
+    let max_order_row = a.first<ListSoloRow>()?
+    let old_fields = a.rows<TaskFieldRow>()?
+    let new_fields = a.rows<TaskFieldRow>()?
+    let all_people = a.rows<PersonRow>()?
+    let all_projects = a.rows<ProjectRow>()?
+    let cross_deps = a.rows<ApiCrossDep>()?
+    let ws_ids: Vec<i64> = if choice.project_id < 0 { [active_ws, choice.target_workspace_id] } else { [active_ws] }
+    let rights = api_receipt_rights(v, ws_ids)
+    if rkey.len() > 0 {
+        let replay = api_receipt_replay(ctx, mut trip, v, mut a, rkey.clone(), rights.clone())?
+        if replay is .Some(r) { return r }
+    }
+    if choice.project_id == 0 {
+        let res = api_refusal(TaskRefused { code: "no_project" }, "move")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let dest_project = if choice.project_id > 0 { choice.project_id } else { 0 }
+    let target_ws: i64 = if choice.project_id > 0 {
+        let .Some(pr) = target_project else {
+            let res = api_refusal(TaskRefused { code: "no_project" }, "move")
+            return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+        }
+        if pr.is_archived {
+            let res = api_refusal(TaskRefused { code: "no_project" }, "move")
+            return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+        }
+        pr.workspace_id
+    } else { choice.target_workspace_id }
+    if target_ws <= 0 {
+        let res = api_refusal(TaskRefused { code: "no_workspace" }, "move")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let target_role_opt = v.role(target_ws)
+    if target_role_opt is .None {
+        let res = api_refusal(TaskRefused { code: "no_workspace" }, "move")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let target_role = target_role_opt ?? .Viewer
+    if !target_role.can_write() {
+        let res = api_refusal(TaskRefused { code: "cannot_add" }, "move")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    if rows.len() != ids.len() {
+        let res = api_refusal(TaskRefused { code: "task_not_found" }, "move")
+        return api_refuse_saved(ctx, mut trip, v, rkey, rights, res)?
+    }
+    let same_ws = active_ws == target_ws
+    let old_name = {
+        let n = ""
+        for s in v.spaces.clone() { if s.id == active_ws { n = s.name.clone() } }
+        n
+    }
+    let target_name = if same_ws { old_name.clone() } else if target_ws_row is .Some(w) { w.name.clone() } else { "" }
+    let next_order = if same_ws { 0 } else { (if max_order_row is .Some(o) { o.n } else { 0 }) + 1 }
+    if same_ws {
+        return api_move_project_batch(ctx, mut trip, v, rkey, rights, rows, dest_project, active_ws, target_ws, now, all_projects, cross_deps)?
+    }
+    api_move_workspace_batch(ctx, mut trip, v, rkey, rights, rows, dest_project, target_ws, old_name, target_name, next_order, now,
+        old_fields, new_fields, all_people, all_projects, target_members, cross_deps)?
+}
+
+fn api_move_project_batch(
+    ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, rkey: str, rights: str, rows: Vec<ApiMoveSource>,
+    dest_project: i64, active_ws: i64, target_ws: i64, now: str, projects: Vec<ProjectRow>, cross_deps: Vec<ApiCrossDep>,
+) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let moved: Vec<i64> = []
+    let ats: Vec<TaskAt> = []
+    let acts: Vec<ApiActIn> = []
+    let source = vsuite.lower(v.source())
+    for r in rows.clone() {
+        let tproj = r.project_id ?? 0
+        if tproj == dest_project { continue }
+        let owner = r.user_id ?? 0
+        let opn = api_project_name_from(projects.clone(), tproj)
+        let npn = api_project_name_from(projects.clone(), dest_project)
+        acts.push(ApiActIn {
+            task_pk: r.id, task_id: .Some(r.id), owner: if owner > 0 { .Some(owner) } else { .None },
+            actor: .Some(v.actor_id), source: source.clone(), action: "updated", field: "project",
+            old_value: cut_activity_value(opn), new_value: cut_activity_value(npn), created_at: now.clone(),
+            workspace_id: target_ws,
+        })
+        moved.push(r.id)
+        ats.push(TaskAt { id: r.id, revision: r.revision })
+    }
+    let res = api_write_status_response(dest_project, target_ws, moved.clone())
+    let extra: Vec<sql.Query> = []
+    if moved.len() > 0 {
+        let moved_json = json_list([json_num(id) for id in moved.clone()])
+        let c = TaskRow.c()
+        let proj_val: Option<i64> = if dest_project > 0 { .Some(dest_project) } else { .None }
+        extra.push(sql"UPDATE ${TaskRow.table()} SET ${c.project_id} = $proj_val, ${c.updated_at} = $now WHERE ${c.id} IN (SELECT value FROM json_each($moved_json))")
+        if acts.len() > 0 { extra.push(api_insert_activities(acts)) }
+        for q in api_cross_unlink_writes(cross_deps, moved.clone(), target_ws, v.actor_id, vsuite.lower(v.source()), now.clone()) { extra.push(q.clone()) }
+    }
+    let _ = active_ws
+    if ats.len() == 0 { return api_write_answer(ctx, mut trip, v, rkey, rights, res, extra)? }
+    let writes = api_write_extras(ctx, v, rkey, rights, res, extra)
+    let _ = change_tasks(ats, mut trip, writes, [])?
+    api_finish_written(ctx, v, res)
+}
+
+fn api_move_workspace_batch(
+    ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, rkey: str, rights: str, rows: Vec<ApiMoveSource>,
+    dest_project: i64, target_ws: i64, old_name: str, target_name: str, next_order0: i64, now: str,
+    old_fields: Vec<TaskFieldRow>, new_fields: Vec<TaskFieldRow>, all_people: Vec<PersonRow>, all_projects: Vec<ProjectRow>,
+    target_members: Vec<ApiMemberRole>, cross_deps: Vec<ApiCrossDep>,
+) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let moved: Vec<i64> = []
+    let ats: Vec<TaskAt> = []
+    let updates: Vec<ApiMoveUpdate> = []
+    let acts: Vec<ApiActIn> = []
+    let source = vsuite.lower(v.source())
+    let next_order = next_order0
+    for r in rows.clone() {
+        let tid = r.id
+        let tproj = r.project_id ?? 0
+        let owner = r.user_id ?? 0
+        let fv = r.field_values ?? "{}"
+        let fr = r.field_reasons ?? "{}"
+        let nfv = "{}"
+        let nfr = "{}"
+        if fv != "{}" || fr != "{}" {
+            let (a1, a2) = api_carry_fields(old_fields.clone(), new_fields.clone(), fv, fr)
+            nfv = a1
+            nfr = a2
+        }
+        let old_assignee = r.assignee_id ?? 0
+        let new_assignee = old_assignee
+        if old_assignee > 0 && !api_assignee_fits(old_assignee, all_people.clone(), target_members.clone()) { new_assignee = 0 }
+        updates.push(ApiMoveUpdate {
+            id: tid, order: next_order, field_values: nfv, field_reasons: nfr,
+            assignee: if new_assignee > 0 { .Some(new_assignee) } else { .None },
+        })
+        next_order += 1
+        let owner_opt: Option<i64> = if owner > 0 { .Some(owner) } else { .None }
+        acts.push(ApiActIn {
+            task_pk: tid, task_id: .Some(tid), owner: owner_opt, actor: .Some(v.actor_id), source: source.clone(),
+            action: "updated", field: "workspace", old_value: cut_activity_value(old_name.clone()),
+            new_value: cut_activity_value(target_name.clone()), created_at: now.clone(), workspace_id: target_ws,
+        })
+        if tproj != dest_project {
+            let opn = api_project_name_from(all_projects.clone(), tproj)
+            let npn = api_project_name_from(all_projects.clone(), dest_project)
+            acts.push(ApiActIn {
+                task_pk: tid, task_id: .Some(tid), owner: owner_opt, actor: .Some(v.actor_id), source: source.clone(),
+                action: "updated", field: "project", old_value: cut_activity_value(opn),
+                new_value: cut_activity_value(npn), created_at: now.clone(), workspace_id: target_ws,
+            })
+        }
+        if new_assignee != old_assignee {
+            let oname = api_person_display_from(all_people.clone(), old_assignee)
+            acts.push(ApiActIn {
+                task_pk: tid, task_id: .Some(tid), owner: owner_opt, actor: .Some(v.actor_id), source: source.clone(),
+                action: "updated", field: "assignee", old_value: cut_activity_value(oname),
+                new_value: "", created_at: now.clone(), workspace_id: target_ws,
+            })
+        }
+        moved.push(tid)
+        ats.push(TaskAt { id: tid, revision: r.revision })
+    }
+    let res = api_write_status_response(dest_project, target_ws, moved.clone())
+    let extra: Vec<sql.Query> = []
+    if moved.len() > 0 {
+        let items_json = std.json.encode<Vec<ApiMoveUpdate>>(updates)
+        let t = TaskRow.c()
+        let proj_val: Option<i64> = if dest_project > 0 { .Some(dest_project) } else { .None }
+        let ord_sub = sql"(SELECT CAST(json_extract(j.value, '$.order') AS INTEGER) FROM json_each($items_json) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${TaskRow.table()}.id)"
+        let fv_sub = sql"(SELECT json_extract(j.value, '$.field_values') FROM json_each($items_json) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${TaskRow.table()}.id)"
+        let fr_sub = sql"(SELECT json_extract(j.value, '$.field_reasons') FROM json_each($items_json) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${TaskRow.table()}.id)"
+        let as_sub = sql"(SELECT json_extract(j.value, '$.assignee') FROM json_each($items_json) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${TaskRow.table()}.id)"
+        let ids_in = sql"SELECT CAST(json_extract(value, '$.id') AS INTEGER) FROM json_each($items_json)"
+        extra.push(sql"UPDATE ${TaskRow.table()} SET ${t.workspace_id} = $target_ws, ${t.project_id} = $proj_val, ${t.order} = ${ord_sub}, ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL, ${t.field_values} = ${fv_sub}, ${t.field_reasons} = ${fr_sub}, ${t.assignee_id} = ${as_sub}, ${t.updated_at} = $now WHERE ${t.id} IN (${ids_in})")
+        if acts.len() > 0 { extra.push(api_insert_activities(acts)) }
+        let moved_json = json_list([json_num(id) for id in moved.clone()])
+        let a = AttachmentRow.c()
+        extra.push(sql"UPDATE ${AttachmentRow.table()} SET ${a.workspace_id} = $target_ws WHERE ${a.task_id} IN (SELECT CAST(value AS TEXT) FROM json_each($moved_json))")
+        let ac = TaskActivityRow.c()
+        extra.push(sql"UPDATE ${TaskActivityRow.table()} SET ${ac.workspace_id} = $target_ws WHERE ${ac.workspace_id} = ${v.operation_workspace().1} AND ${ac.task_pk} IN (SELECT CAST(value AS TEXT) FROM json_each($moved_json))")
+        for q in api_cross_unlink_writes(cross_deps, moved.clone(), target_ws, v.actor_id, vsuite.lower(v.source()), now.clone()) { extra.push(q.clone()) }
+    }
+    if ats.len() == 0 { return api_write_answer(ctx, mut trip, v, rkey, rights, res, extra)? }
+    let writes = api_write_extras(ctx, v, rkey, rights, res, extra)
+    let _ = change_tasks(ats, mut trip, writes, [])?
+    api_finish_written(ctx, v, res)
+}

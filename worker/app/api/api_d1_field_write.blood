@@ -1,0 +1,104 @@
+/// Planning a task's custom field changes, without touching the database.
+namespace vtodo
+
+pub struct ApiFieldChange {
+    pub field_id: i64
+    pub old: str
+    pub new: str,
+}
+
+pub struct ApiFieldPlan {
+    pub field_values: str,
+    pub field_reasons: str,
+    pub changes: Vec<ApiFieldChange>,
+    pub comments: Vec<str>,
+}
+
+/// Applies the posted field values and reasons to `fv`/`fr`. Err is the sentence the person sees.
+pub fn api_plan_fields(
+    fields: Vec<TaskField>, assignable: Vec<PersonRow>, all_people: Vec<PersonNameRow>,
+    fv: str, fr: str, values_text: str, reasons_text: str,
+) -> Result<ApiFieldPlan, str> {
+    let values_obj = parse_json(values_text) ?? std.json.Value.Null
+    let .Object { keys: vkeys, values: vvals } = values_obj else { return .Err("") }
+    let reasons_raw = parse_json(reasons_text) ?? std.json.Value.Null
+    let reasons_obj = if reasons_raw is .Null { parse_json("{}") ?? std.json.Value.Null } else { reasons_raw }
+    let .Object { keys: rkeys, values: rvals } = reasons_obj.clone() else { return .Err("") }
+    let names: Vec<(str, std.json.Value)> = []
+    for i in 0..vkeys.len() { names.push((vkeys[i].clone(), vvals[i].clone())) }
+    for j in 0..rkeys.len() {
+        let rn = rkeys[j].clone()
+        let seen = false
+        for i in 0..vkeys.len() { if vkeys[i] == rn { seen = true } }
+        let .Some(rf) = find_field(fields.clone(), rn.clone()) else {
+            return .Err(no_field_message(fields, rn))
+        }
+        if !seen {
+            let key = "f${rf.id}"
+            let existing = json_obj_get(fv.clone(), key) ?? std.json.Value.Null
+            names.push((rn, existing))
+        }
+    }
+    let field_values = fv.clone()
+    let field_reasons = fr.clone()
+    let changes: Vec<ApiFieldChange> = []
+    let comments: Vec<str> = []
+    for i in 0..names.len() {
+        let raw_name = names[i].0.clone()
+        let raw_val = names[i].1.clone()
+        let .Some(f) = find_field(fields.clone(), raw_name.clone()) else {
+            return .Err(no_field_message(fields, raw_name))
+        }
+        let key = "f${f.id}"
+        let reason = match json_find(reasons_obj.clone(), raw_name) {
+            .Some(v) => (value_str(v) ?? "").trim(),
+            .None => "",
+        }
+        let old_val = json_obj_get(field_values.clone(), key.clone())
+        let old_disp = match old_val.clone() {
+            .Some(v) => d1_show_field_value(f.clone(), v, all_people.clone()),
+            .None => "",
+        }
+        match parse_field_value_with(f.clone(), raw_val.clone(), assignable.clone()) {
+            .Refused { code } => return .Err(field_parse_error(f.clone(), code, raw_val)),
+            .Clear => {
+                if old_val is .Some(_) {
+                    let (nfv, _) = json_obj_remove(field_values.clone(), key.clone())
+                    field_values = nfv
+                    let (nfr, _) = json_obj_remove(field_reasons.clone(), key.clone())
+                    field_reasons = nfr
+                    if reason.len() > 0 { comments.push("**${f.name}: ${old_disp}** (cleared): ${reason}") }
+                    changes.push(ApiFieldChange { field_id: f.id, old: old_disp.clone(), new: "" })
+                }
+            },
+            .Value { json } => {
+                let same = if old_val is .Some(v) { json == json_encode_value(v.clone(), false) } else { false }
+                if same {
+                    if f.ask_reason && reason.len() > 0 {
+                        let old_reason = value_str(json_obj_get(field_reasons.clone(), key.clone()) ?? std.json.Value.Null) ?? ""
+                        if reason != old_reason {
+                            let (nfr, _) = json_obj_remove(field_reasons.clone(), key.clone())
+                            field_reasons = json_obj_set(nfr, key.clone(), json_str(head_chars(reason.clone(), 500)))
+                            comments.push("**${f.name}: ${old_disp}**: ${reason}")
+                        }
+                    }
+                } else {
+                    let new_disp = d1_show_field_value(f.clone(), parse_json(json.clone()) ?? std.json.Value.Null, all_people.clone())
+                    if f.ask_reason && reason.len() == 0 {
+                        return .Err("Say why when you set ${f.name}: what's needed from ${new_disp}?")
+                    }
+                    field_values = json_obj_set(field_values.clone(), key.clone(), json)
+                    if f.ask_reason {
+                        field_reasons = json_obj_set(field_reasons.clone(), key.clone(), json_str(head_chars(reason.clone(), 500)))
+                        if reason.len() > 0 { comments.push("**${f.name}: ${new_disp}**: ${reason}") }
+                    } else {
+                        let (nfr, _) = json_obj_remove(field_reasons.clone(), key.clone())
+                        field_reasons = nfr
+                    }
+                    changes.push(ApiFieldChange { field_id: f.id, old: old_disp.clone(), new: new_disp.clone() })
+                }
+            },
+        }
+    }
+    .Ok(ApiFieldPlan { field_values: field_values, field_reasons: field_reasons, changes: changes, comments: comments })
+}

@@ -206,3 +206,95 @@ pub fn ask_open_copy(pk: i64) -> sql.Query {
     let me = sql"SELECT title, recurrence_days, recurrence_from, workspace_id FROM ${TaskRow.table()} WHERE id = $pk"
     sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = (SELECT title FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_days.of("t")} = (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_from.of("t")} = (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
 }
+
+
+/// Tasks assigned to the actor that may be claimed next, in board order.
+pub fn ask_claim_candidates(ws: sql.Query, actor: sql.Query, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.assignee_id.of("t")} = (${actor}) AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 AND (${t.claimed_by_id.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} IS NULL OR CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)) ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")} LIMIT 20"
+}
+
+
+@derive(sql.Row)
+pub struct ApiMoveSource {
+    pub id: i64
+    pub user_id: Option<i64>
+    pub project_id: Option<i64>
+    pub workspace_id: i64
+    pub field_values: Option<str>
+    pub field_reasons: Option<str>
+    pub assignee_id: Option<i64>
+    pub revision: i64
+}
+
+@derive(sql.Row)
+pub struct ApiMemberRole {
+    pub user_id: i64
+    pub role: str
+}
+
+@derive(sql.Row)
+pub struct ApiCrossDep {
+    pub id: i64
+    pub b: i64
+    pub d: i64
+    pub bw: i64
+    pub dw: i64
+    pub bt: str
+    pub dt: str
+    pub bu: Option<i64>
+    pub du: Option<i64>
+}
+
+pub fn ask_move_sources(ids_json: str) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id.of("t")} AS id, ${t.user_id.of("t")} AS user_id, ${t.project_id.of("t")} AS project_id, ${t.workspace_id.of("t")} AS workspace_id, ${t.field_values.of("t")} AS field_values, ${t.field_reasons.of("t")} AS field_reasons, ${t.assignee_id.of("t")} AS assignee_id, revision FROM ${TaskRow.table()} t WHERE ${t.id.of("t")} IN (SELECT value FROM json_each($ids_json)) ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+pub fn ask_workspace_by_value(expr: sql.Query) -> sql.Query {
+    sql"SELECT ${WorkspaceRow.cols()} FROM ${WorkspaceRow.table()} WHERE id = (${expr}) LIMIT 1"
+}
+
+pub fn ask_workspace_member_roles(expr: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT ${m.user_id} AS user_id, ${m.role} AS role FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${expr}) ORDER BY ${m.id}"
+}
+
+pub fn ask_max_order_in(expr: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COALESCE(MAX(${t.order}), 0) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${expr})"
+}
+
+pub fn ask_all_people_full() -> sql.Query {
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY id"
+}
+
+pub fn ask_all_projects_rows() -> sql.Query {
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} ORDER BY id"
+}
+
+pub fn ask_cross_dependencies() -> sql.Query {
+    let d = TaskLinkRow.c()
+    let tb = TaskRow.c()
+    let td = TaskRow.c()
+    sql"SELECT ${d.id.of("d")} AS id, ${d.blocker_id.of("d")} AS b, ${d.blocked_id.of("d")} AS d, ${tb.workspace_id.of("tb")} AS bw, ${td.workspace_id.of("td")} AS dw, ${tb.title.of("tb")} AS bt, ${td.title.of("td")} AS dt, ${tb.user_id.of("tb")} AS bu, ${td.user_id.of("td")} AS du FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} tb ON ${tb.id.of("tb")} = ${d.blocker_id.of("d")} JOIN ${TaskRow.table()} td ON ${td.id.of("td")} = ${d.blocked_id.of("d")} ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+
+/// The open copy after an edit, matching the values the edit will leave (NULL means keep the stored value).
+pub fn ask_open_copy_for(pk: i64, title: Option<str>, days: Option<i64>, from: Option<str>) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let title_q = sql"COALESCE($title, (SELECT title FROM ${TaskRow.table()} WHERE id = $pk))"
+    let days_q = sql"COALESCE($days, (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk))"
+    let from_q = sql"COALESCE($from, (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk))"
+    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = ${title_q} AND ${t.recurrence_days.of("t")} = ${days_q} AND ${t.recurrence_from.of("t")} = ${from_q} AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
+}
+
+
+/// How many tasks `ws` has, for a new task's order.
+pub fn ask_count_tasks_in(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws})"
+}
