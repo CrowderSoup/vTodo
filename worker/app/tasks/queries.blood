@@ -560,14 +560,14 @@ fn ask_list_tasks(ws: sql.Query, qs: str, now: str, viewer: i64) -> sql.Query {
 /// The questions of a task list, in the order `task_list_answer` reads them.
 pub fn ask_task_list_questions(ws: sql.Query, qs: str, now: str, viewer: i64) -> Vec<sql.Query> {
     [
-        ask_api_fields(ws.clone()), ask_api_people(), ask_list_projects(ws.clone()),
+        ask_fields(ws.clone()), ask_people(), ask_list_projects(ws.clone()),
         ask_list_status_kinds(ws.clone()), ask_list_dependencies(ws.clone()), ask_list_member_count(ws.clone()),
-        ask_api_assignees(ws.clone()), ask_list_tasks(ws, qs, now, viewer),
+        ask_assignable_people(ws.clone()), ask_list_tasks(ws, qs, now, viewer),
     ]
 }
 
-/// The answered list filters, and the error to show instead.
-pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: str) -> Result<Vec<str>, TaskRefused> fails { cf.Stop } {
+/// The answered list filters; fails with the value to show beside its name.
+pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: str) -> Vec<str> fails { Refused, cf.Stop } {
     let field_rows = a.rows<TaskFieldRow>()?
     let people_rows = a.rows<PersonShort>()?
     let project_rows = a.rows<ProjectShort>()?
@@ -585,11 +585,11 @@ pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: s
     let pairs = query_pairs(qs)
     let (proj_mode, proj_id) = match read_filter_project(pairs.clone()) {
         .Ok(v) => v,
-        .Err(_) => return .Err(task_no("bad_filter_project")),
+        .Err(_) => fail Refused { status: 400, name: "project", message: "Use a project id or \"inbox\"." },
     }
     let (ass_mode, ass_id) = match read_filter_assignee(pairs.clone()) {
         .Ok(v) => v,
-        .Err(_) => return .Err(task_no("bad_filter_assignee")),
+        .Err(_) => fail Refused { status: 400, name: "assignee", message: "Use a user id, \"me\" or \"none\"." },
     }
     let claimable_on = match query_get(pairs.clone(), "claimable") { .Some(v) => v == "1" || v == "true", .None => false }
     let open_on = match query_get(pairs.clone(), "open") { .Some(v) => v == "1" || v == "true", .None => false }
@@ -600,16 +600,16 @@ pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: s
     for spec in query_list(pairs.clone(), "field") {
         let eq: u64 = spec.find("=") ?? spec.len()
         if eq >= spec.len() {
-            return .Err(TaskRefused { code: "field_filter", message: "Use \"Name=Value\", e.g. \"Priority=Critical\"." })
+            fail Refused { status: 400, name: "field", message: "Use \"Name=Value\", e.g. \"Priority=Critical\"." }
         }
         let name = spec[0..eq].clone()
         let raw_val = spec[eq + 1..spec.len()].clone()
         let .Some(f) = find_field(fields.clone(), name.clone()) else {
-            return .Err(TaskRefused { code: "field_filter", message: no_field_message(fields.clone(), name.trim()) })
+            fail Refused { status: 400, name: "field", message: no_field_message(fields.clone(), name.trim()) }
         }
         let raw_json = std.json.Value.Str { value: raw_val }
         match parse_field_value_with(f.clone(), raw_json.clone(), assignable_rows.clone()) {
-            .Refused { code } => return .Err(TaskRefused { code: "field_filter", message: field_parse_error(f, code, raw_json) }),
+            .Refused { code } => fail Refused { status: 400, name: "field", message: field_parse_error(f, code, raw_json) },
             .Clear => field_filters.push(FieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
             .Value { json } => {
                 let want = parse_json(json) ?? std.json.Value.Null
@@ -624,5 +624,212 @@ pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: s
     }
     let statuses = tables.statuses.clone()
     let kept = filter_task_rows(task_rows, filters, statuses, viewer, now)
-    .Ok(task_list_items(kept, tables, viewer, now))
+    task_list_items(kept, tables, viewer, now)
+}
+
+@derive(sql.Row)
+pub struct NextIdRow {
+    pub id: i64
+}
+
+/// The next id the table's AUTOINCREMENT would give.
+pub fn ask_next_id(table_name: str) -> sql.Query {
+    sql"SELECT COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name = $table_name), 0) + 1 AS id"
+}
+
+@derive(sql.Row)
+pub struct IdRow {
+    pub id: i64
+}
+
+
+@derive(sql.Row)
+pub struct FileIdRow {
+    pub file_id: str
+}
+
+@derive(sql.Row)
+pub struct MemberRoleRow {
+    pub user_id: i64
+    pub role: str
+}
+
+@derive(sql.Row)
+pub struct ProjectOpenCount {
+    pub project_id: Option<i64>
+    pub n: i64
+}
+
+@derive(sql.Row)
+pub struct ActivityJoinRow {
+    pub id: i64
+    pub task_pk: i64
+    pub task_id: Option<i64>
+    pub actor_id: Option<i64>
+    pub source: str
+    pub action: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: str
+    pub dn: Option<str>
+    pub un: Option<str>
+    pub field_name: Option<str>
+}
+
+/// The statuses of `ws`, in their order.
+pub fn ask_statuses(ws: sql.Query) -> sql.Query {
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) ORDER BY ${s.order.of("s")}, ${s.id.of("s")}"
+}
+
+/// One status of `ws` by its slug.
+pub fn ask_status_by_slug(ws: sql.Query, slug: str) -> sql.Query {
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) AND ${s.slug.of("s")} = $slug LIMIT 1"
+}
+
+/// The custom fields of `ws`, in their order.
+pub fn ask_fields(ws: sql.Query) -> sql.Query {
+    let f = TaskFieldRow.c()
+    sql"SELECT ${TaskFieldRow.cols_as("f")} FROM ${TaskFieldRow.table()} f WHERE ${f.workspace_id.of("f")} = (${ws}) ORDER BY ${f.order.of("f")}, ${f.id.of("f")}"
+}
+
+/// The names of all people, for task JSON.
+pub fn ask_people() -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${u.id} AS id, ${u.username} AS username, ${u.display_name} AS display_name FROM ${PersonRow.table()} ORDER BY ${u.id}"
+}
+
+/// People who can work in `ws`, or agents of theirs.
+pub fn ask_assignable_people(ws: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    let m = MembershipRow.c()
+    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${ws}) AND ${m.role.of("m")} IN ('owner', 'member')"
+    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${u.id.of("u")} IN (${members.clone()}) OR (${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${members}))) ORDER BY ${u.id.of("u")}"
+}
+
+/// The projects of `ws`, by id.
+pub fn ask_projects(ws: sql.Query, archived: bool) -> sql.Query {
+    let p = ProjectRow.c()
+    if archived {
+        return sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) ORDER BY ${p.id.of("p")}"
+    }
+    let no = false
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) AND ${p.is_archived.of("p")} = $no ORDER BY ${p.id.of("p")}"
+}
+
+/// The active projects of `ws`, by id.
+pub fn ask_active_projects(ws: sql.Query) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) AND ${p.is_archived.of("p")} = 0 ORDER BY ${p.id.of("p")}"
+}
+
+/// Open tasks per project of `ws`.
+pub fn ask_project_counts(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT ${t.project_id.of("t")} AS project_id, COUNT(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 AND ${t.project_id.of("t")} IS NOT NULL GROUP BY ${t.project_id.of("t")}"
+}
+
+/// One project by its id.
+pub fn ask_project(id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${p.id} = $id LIMIT 1"
+}
+
+/// One project of `ws` by its id.
+pub fn ask_project_in(ws: sql.Query, id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.id.of("p")} = $id AND ${p.workspace_id.of("p")} = (${ws}) LIMIT 1"
+}
+
+/// The revisions of the tasks in one project, for a project delete.
+pub fn ask_project_tasks(pid: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision FROM ${TaskRow.table()} WHERE ${t.project_id} = $pid ORDER BY ${t.id}"
+}
+
+/// The agents of a person, by id.
+pub fn ask_agents(account: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.parent_id.of("u")} = (${account}) AND ${u.kind.of("u")} = 'agent' ORDER BY ${u.id.of("u")}"
+}
+
+/// Whether task `id` exists in `ws`.
+pub fn ask_task_exists_in(ws: sql.Query, id: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id FROM ${TaskRow.table()} WHERE ${t.id} = $id AND ${t.workspace_id} = (${ws}) LIMIT 1"
+}
+
+/// One task's history in `ws`, with the actor's names and the field's name when the field is known.
+pub fn ask_task_activity(ws: sql.Query, id: i64) -> sql.Query {
+    let a = TaskActivityRow.c()
+    let u = PersonRow.c()
+    let f = TaskFieldRow.c()
+    let field_id = sql"CASE WHEN ${a.field.of("a")} LIKE 'field:%' THEN CAST(substr(${a.field.of("a")}, 7) AS INTEGER) ELSE NULL END"
+    sql"SELECT ${a.id.of("a")} AS id, ${a.task_pk.of("a")} AS task_pk, ${a.task_id.of("a")} AS task_id, ${a.actor_id.of("a")} AS actor_id, ${a.source.of("a")} AS source, ${a.action.of("a")} AS action, ${a.field.of("a")} AS field, ${a.old_value.of("a")} AS old_value, ${a.new_value.of("a")} AS new_value, ${a.created_at.of("a")} AS created_at, ${u.display_name.of("u")} AS dn, ${u.username.of("u")} AS un, ${f.name.of("f")} AS field_name FROM ${TaskActivityRow.table()} a LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.actor_id.of("a")} LEFT JOIN ${TaskFieldRow.table()} f ON ${f.id.of("f")} = ${field_id} WHERE ${a.workspace_id.of("a")} = (${ws}) AND (${a.task_id.of("a")} = $id OR ${a.task_pk.of("a")} = $id) ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
+}
+
+/// The comments of a task, oldest first.
+pub fn ask_task_comments(task_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    sql"SELECT ${TaskCommentRow.cols()} FROM ${TaskCommentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.created_at}, ${c.id}"
+}
+
+/// The files on a task, in order.
+pub fn ask_task_attachment_files(task_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.task_id} = $task_id ORDER BY ${a.id}"
+}
+
+/// The revisions of the tasks of a workspace, for a reorder.
+pub fn ask_workspace_task_revisions(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) ORDER BY ${t.id}"
+}
+
+/// How many tasks `ws` has, for a new task's order.
+pub fn ask_count_tasks_in(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws})"
+}
+
+pub fn ask_workspace_by_value(expr: sql.Query) -> sql.Query {
+    sql"SELECT ${WorkspaceRow.cols()} FROM ${WorkspaceRow.table()} WHERE id = (${expr}) LIMIT 1"
+}
+
+pub fn ask_workspace_member_roles(expr: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT ${m.user_id} AS user_id, ${m.role} AS role FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${expr}) ORDER BY ${m.id}"
+}
+
+pub fn ask_max_order_in(expr: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COALESCE(MAX(${t.order}), 0) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${expr})"
+}
+
+pub fn ask_all_people_full() -> sql.Query {
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY id"
+}
+
+pub fn ask_all_projects_rows() -> sql.Query {
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} ORDER BY id"
+}
+
+/// The open copy a repeating task already has waiting, if any.
+pub fn ask_open_copy(pk: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = (SELECT title FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_days.of("t")} = (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_from.of("t")} = (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
+}
+
+/// The open copy after an edit, matching the values the edit will leave (NULL means keep the stored value).
+pub fn ask_open_copy_for(pk: i64, title: Option<str>, days: Option<i64>, from: Option<str>) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let title_q = sql"COALESCE($title, (SELECT title FROM ${TaskRow.table()} WHERE id = $pk))"
+    let days_q = sql"COALESCE($days, (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk))"
+    let from_q = sql"COALESCE($from, (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk))"
+    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = ${title_q} AND ${t.recurrence_days.of("t")} = ${days_q} AND ${t.recurrence_from.of("t")} = ${from_q} AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
 }

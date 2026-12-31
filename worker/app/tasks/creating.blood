@@ -1,0 +1,216 @@
+/// Creating a task: what its values must be and what making one writes.
+namespace vtodo
+
+/// The values that make a new task. `title` keeps the difference between missing, null and blank.
+pub struct TaskNewInput {
+    pub actor_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub notes: str = ""
+    pub status: str = ""
+    pub due_date: str = ""
+    pub due_time: str = ""
+    pub duration_minutes: Option<i64> = .None
+    pub duration_bad: bool = false
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_bad: bool = false
+    pub recurrence_from: Option<str> = .None
+    pub tags: str = "[]"
+    pub is_archived: bool = false
+    pub project_id: i64 = 0
+    pub assignee_id: i64 = 0
+    pub field_values: Option<str> = .None
+    pub field_reasons: Option<str> = .None
+}
+
+/// What a new task needs to know before it is made.
+pub fn ask_new_task(ws: sql.Query, project_id: i64) -> Vec<sql.Query> {
+    [
+        ask_statuses(ws.clone()),
+        ask_project(if project_id > 0 { project_id } else { 0 }),
+        ask_all_people_full(),
+        ask_workspace_member_roles(ws.clone()),
+        ask_fields(ws.clone()),
+        ask_next_id("tasks_task"),
+        ask_next_id("tasks_taskcomment"),
+        ask_count_tasks_in(ws),
+    ]
+}
+
+fn create_title(ask: TaskNewInput) -> str fails { Refused } {
+    match ask.title.clone() {
+        .Unchanged => fail Refused { status: 400, name: "title", message: "This field is required." },
+        .Clear => fail Refused { status: 400, name: "title", message: "This field may not be null." },
+        .Set(_) => {},
+    }
+    if ask.duration_bad { fail Refused { status: 400, name: "duration_minutes", message: "A valid integer is required." } }
+    if ask.recurrence_bad { fail Refused { status: 400, name: "recurrence_days", message: "A valid integer is required." } }
+    let .Set(raw) = ask.title else { return "" }
+    let title = vsuite.trim(raw)
+    if title.len() == 0 { fail Refused { status: 400, name: "title", message: "This field may not be blank." } }
+    if std.text.char_count(title.clone()) > 500 {
+        fail Refused { status: 400, name: "title", message: "Ensure this field has no more than 500 characters." }
+    }
+    title
+}
+
+fn create_due(ask: TaskNewInput) -> (str, Option<str>) fails { Refused } {
+    let due_date = vsuite.trim(ask.due_date)
+    if due_date.len() > 0 && !is_iso_date(due_date.clone()) {
+        fail Refused { status: 400, name: "due_date", message: "Date has wrong format. Use one of these formats instead: YYYY-MM-DD." }
+    }
+    let time_raw = vsuite.trim(ask.due_time)
+    let due_time: Option<str> = .None
+    if due_date.len() > 0 && time_raw.len() > 0 {
+        let .Some(norm) = clean_time(time_raw) else {
+            fail Refused { status: 400, name: "due_time", message: "Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]]." }
+        }
+        if !is_time(norm.clone()) {
+            fail Refused { status: 400, name: "due_time", message: "Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]]." }
+        }
+        due_time = .Some(norm)
+    }
+    (due_date, due_time)
+}
+
+fn create_numbers(ask: TaskNewInput) -> str fails { Refused } {
+    if ask.duration_minutes is .Some(d) {
+        if d < 0 { fail Refused { status: 400, name: "duration_minutes", message: "Ensure this value is greater than or equal to 0." } }
+        if d > 32767 { fail Refused { status: 400, name: "duration_minutes", message: "Ensure this value is less than or equal to 32767." } }
+    }
+    if ask.recurrence_days is .Some(d) {
+        if d < 0 { fail Refused { status: 400, name: "recurrence_days", message: "Ensure this value is greater than or equal to 0." } }
+        if d > 32767 { fail Refused { status: 400, name: "recurrence_days", message: "Ensure this value is less than or equal to 32767." } }
+    }
+    let rfrom = (ask.recurrence_from ?? "completion").clone()
+    if rfrom != "completion" && rfrom != "due_date" {
+        fail Refused { status: 400, name: "recurrence_from", message: "\"${rfrom}\" is not a valid choice." }
+    }
+    rfrom
+}
+
+fn check_new_project(ask: TaskNewInput, project: Option<ProjectRow>, ws: i64) fails { Refused } {
+    if ask.project_id <= 0 { return }
+    let .Some(pr) = project else {
+        fail Refused { status: 400, name: "project", message: "Invalid pk \"${ask.project_id}\" - object does not exist." }
+    }
+    if pr.workspace_id != ws { fail Refused { status: 400, name: "project", message: "Pick a project in this task's workspace." } }
+    if pr.is_archived { fail Refused { status: 400, name: "project", message: "That project is archived." } }
+}
+
+fn create_assignee(ask: TaskNewInput, members: Vec<MemberRoleRow>, people: Vec<PersonRow>) fails { Refused } {
+    if ask.assignee_id <= 0 { return }
+    let found = false
+    for p in people.clone() { if p.id == ask.assignee_id { found = true } }
+    if !found {
+        fail Refused { status: 400, name: "assignee", message: "Invalid pk \"${ask.assignee_id}\" - object does not exist." }
+    }
+    if !person_assignable(ask.assignee_id, members, people) {
+        fail Refused { status: 400, name: "assignee", message: "Assign someone who can change this workspace's tasks, or one of their agents." }
+    }
+}
+
+fn insert_task_at(row: TaskRow, id: i64) -> sql.Query {
+    let c = TaskRow.c()
+    sql"INSERT INTO ${TaskRow.table()} (${c.id}, ${c.title}, ${c.notes}, ${c.status}, ${c.order}, ${c.due_date}, ${c.tags}, ${c.created_at}, ${c.updated_at}, ${c.completed_at}, ${c.user_id}, ${c.is_archived}, ${c.recurrence_days}, ${c.recurrence_from}, ${c.previous_status}, ${c.due_time}, ${c.duration_minutes}, ${c.workspace_id}, ${c.assignee_id}, ${c.claim_expires_at}, ${c.claimed_by_id}, ${c.ical_uid}, ${c.project_id}, ${c.field_reasons}, ${c.field_values}) VALUES (${id}, ${row.title}, ${row.notes}, ${row.status}, ${row.order}, ${row.due_date}, ${row.tags}, ${row.created_at}, ${row.updated_at}, ${row.completed_at}, ${row.user_id}, ${row.is_archived}, ${row.recurrence_days}, ${row.recurrence_from}, ${row.previous_status}, ${row.due_time}, ${row.duration_minutes}, ${row.workspace_id}, ${row.assignee_id}, ${row.claim_expires_at}, ${row.claimed_by_id}, ${row.ical_uid}, ${row.project_id}, ${row.field_reasons}, ${row.field_values})"
+}
+
+/// Makes a new task from the answers to `ask_new_task` and the values in `ask`.
+pub fn create_task_in(mut a: cf.Answers, ask: TaskNewInput, mut trip: cf.Trip) -> TaskPlan fails { Refused, cf.Stop } {
+    let statuses = a.rows<TaskStatusRow>()?
+    let project = a.first<ProjectRow>()?
+    let all_people = a.rows<PersonRow>()?
+    let members = a.rows<MemberRoleRow>()?
+    let field_rows = a.rows<TaskFieldRow>()?
+    let next_task = a.first<NextIdRow>()?
+    let next_comment = a.first<NextIdRow>()?
+    let count_row = a.first<ListSoloRow>()?
+    let ws = ask.workspace_id
+    let now = ask.now.clone()
+    let title = create_title(ask)?
+    let notes = vsuite.trim(ask.notes)
+    let status_raw = vsuite.trim(ask.status)
+    let status = if status_raw.len() == 0 { "todo".clone() } else { status_raw }
+    let status_done = false
+    let status_known = false
+    for s in statuses.clone() {
+        if s.slug == status { status_known = true; status_done = s.is_done }
+    }
+    if !status_known { fail Refused { status: 400, name: "status", message: "Invalid status." } }
+    let (due_date, due_time) = create_due(ask)?
+    let recurrence_from = create_numbers(ask)?
+    check_new_project(ask, project.clone(), ws)?
+    create_assignee(ask, members.clone(), all_people.clone())?
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let has_fields = ask.field_values is .Some(_) || ask.field_reasons is .Some(_)
+    let plan_opt: Option<FieldPlan> = .None
+    if has_fields {
+        let values_text = ask.field_values ?? "{}"
+        let reasons_text = ask.field_reasons ?? "{}"
+        let assignable = assignable_people(members.clone(), all_people.clone())
+        match plan_field_changes(fields.clone(), assignable, person_names(all_people.clone()), "{}", "{}", values_text, reasons_text) {
+            .Err(msg) => fail Refused { status: 400, name: "custom_fields", message: msg },
+            .Ok(plan) => plan_opt = .Some(plan),
+        }
+    }
+    let new_id = if next_task is .Some(x) { x.id } else { 1 }
+    let new_order = if count_row is .Some(c) { c.n } else { 0 }
+    let final_fields = "{}"
+    let final_reasons = "{}"
+    if plan_opt is .Some(plan) {
+        if plan.changes.len() > 0 || plan.comments.len() > 0 {
+            final_fields = plan.field_values.clone()
+            final_reasons = plan.field_reasons.clone()
+        }
+    }
+    let row = TaskRow {
+        id: new_id, title: title.clone(), notes: notes, status: status.clone(), order: new_order,
+        due_date: if due_date.len() > 0 { .Some(due_date.clone()) } else { .None },
+        tags: ask.tags.clone(), created_at: ask.now.clone(), updated_at: ask.now.clone(),
+        completed_at: if status_done { .Some(ask.now.clone()) } else { .None },
+        user_id: .Some(ask.actor_id), is_archived: ask.is_archived, recurrence_days: ask.recurrence_days,
+        recurrence_from: recurrence_from.clone(), previous_status: "", due_time: due_time,
+        duration_minutes: ask.duration_minutes, workspace_id: ws,
+        assignee_id: if ask.assignee_id > 0 { .Some(ask.assignee_id) } else { .None },
+        claim_expires_at: .None, claimed_by_id: .None, ical_uid: random_uuid(mut trip),
+        project_id: if ask.project_id > 0 { .Some(ask.project_id) } else { .None },
+        field_reasons: final_reasons.clone(), field_values: final_fields.clone(),
+    }
+    let extras = TaskExtras {
+        blockers: [], blocks: [], fields: fields, project: project, people: person_names(all_people.clone()),
+        solo: members.len() == 1,
+    }
+    let writes: Vec<sql.Query> = []
+    writes.push(insert_task_at(row.clone(), new_id))
+    let created = TaskActivityRow {
+        id: 0, task_pk: new_id, source: vsuite.lower(ask.source), action: "created", field: "",
+        old_value: "", new_value: cut_activity_value(title.clone()), created_at: ask.now.clone(),
+        actor_id: .Some(ask.actor_id), task_id: .Some(new_id), workspace_id: ws, user_id: .Some(ask.actor_id),
+    }
+    writes.push(add_activity(created))
+    if plan_opt is .Some(plan) {
+        if plan.changes.len() > 0 || plan.comments.len() > 0 {
+            let c = TaskRow.c()
+            writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $final_fields, ${c.field_reasons} = $final_reasons, ${c.updated_at} = $now WHERE ${c.id} = $new_id")
+        }
+        if plan.comments.len() > 0 {
+            let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
+            let comment_rows: Vec<CommentWrite> = []
+            let acts: Vec<ActivityWrite> = []
+            for i in 0..plan.comments.len() {
+                let cid = next_cid + i.to_i64()
+                comment_rows.push(CommentWrite { id: cid, body: plan.comments[i].clone() })
+                acts.push(ActivityWrite {
+                    task_pk: new_id, task_id: .Some(new_id), owner: .Some(ask.actor_id), actor: .Some(ask.actor_id),
+                    source: ask.source.clone(), action: "commented", field: "", old_value: "", new_value: "${cid}",
+                    created_at: ask.now.clone(), workspace_id: ws,
+                })
+            }
+            writes.push(insert_comments(new_id, ask.actor_id, ask.now.clone(), comment_rows))
+            writes.push(insert_activities(acts))
+        }
+    }
+    TaskPlan { row, extras, writes, at: .None, mine: .None }
+}

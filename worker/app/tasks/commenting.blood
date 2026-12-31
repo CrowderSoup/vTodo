@@ -1,0 +1,88 @@
+/// Comments on a task: what creating and deleting one needs to know and write.
+namespace vtodo
+
+/// The values that make a new comment.
+pub struct NewComment {
+    pub task_id: i64
+    pub actor_id: i64
+    pub workspace_id: i64
+    pub source: str = "api"
+    pub now: str = ""
+    pub body: str = ""
+    pub has_attachments: bool = false
+    pub attachments_allowed: bool = false
+    pub files_count: i64 = 0
+    /// What is wrong with the body field, when its JSON form wasn't a string.
+    pub body_problem: str = ""
+}
+
+/// The comment to write, and the statements that write it.
+pub struct CommentPlanned {
+    pub comment: TaskCommentRow
+    pub writes: Vec<sql.Query>
+}
+
+/// Asks the task and the next comment id.
+pub fn ask_comment_create(task_id: i64) -> Vec<sql.Query> {
+    [ask_task_row_ref(task_ref_id(task_id)), ask_next_id("tasks_taskcomment")]
+}
+
+/// Makes a comment and its history line. Fails when the task isn't here or the comment has nothing to say.
+pub fn comment_in(mut a: cf.Answers, ask: NewComment) -> CommentPlanned fails { Refused, cf.Stop } {
+    let task_opt = a.first<TaskRow>()?
+    let .Some(task) = task_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    if task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let next = a.first<NextIdRow>()? ?? NextIdRow { id: 1 }
+    if ask.has_attachments && !ask.attachments_allowed {
+        fail Refused { status: 400, message: "Attachments aren't available on this server." }
+    }
+    if ask.files_count > 10 {
+        fail Refused { status: 400, name: "files", message: "Up to 10 files per comment." }
+    }
+    if ask.body_problem.len() > 0 {
+        fail Refused { status: 400, name: "body", message: ask.body_problem.clone() }
+    }
+    let trimmed = vsuite.trim(ask.body)
+    if trimmed.len() == 0 && !ask.has_attachments {
+        fail Refused { status: 400, name: "body", message: "Write something or attach a file." }
+    }
+    let c = TaskCommentRow.c()
+    let comment = TaskCommentRow { id: next.id, body: trimmed.clone(), created_at: ask.now.clone(), task_id: ask.task_id, author_id: if ask.actor_id > 0 { .Some(ask.actor_id) } else { .None } }
+    let insert = sql"INSERT INTO ${TaskCommentRow.table()} (${c.id}, ${c.body}, ${c.created_at}, ${c.task_id}, ${c.author_id}) VALUES (${comment.id}, ${comment.body}, ${comment.created_at}, ${comment.task_id}, ${comment.author_id})"
+    let owner: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
+    let act = TaskActivityRow {
+        id: 0, task_pk: ask.task_id, source: vsuite.lower(ask.source), action: "commented", field: "",
+        old_value: "", new_value: "${next.id}", created_at: ask.now.clone(), actor_id: if ask.actor_id > 0 { .Some(ask.actor_id) } else { .None },
+        task_id: .Some(ask.task_id), workspace_id: ask.workspace_id, user_id: owner,
+    }
+    CommentPlanned { comment, writes: [insert, add_activity(act)] }
+}
+
+/// A comment with the task it is on, for deleting it.
+pub fn ask_comment_delete_row(comment_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    let t = TaskRow.c()
+    let cols = sql"${c.id.of("c")} AS id, ${c.task_id.of("c")} AS task_id, ${c.author_id.of("c")} AS author_id, ${t.workspace_id.of("t")} AS workspace_id, ${t.user_id.of("t")} AS task_user_id"
+    sql"SELECT ${cols} FROM ${TaskCommentRow.table()} c JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${c.task_id.of("c")} WHERE ${c.id.of("c")} = $comment_id LIMIT 1"
+}
+
+/// The files attached to a comment, in order.
+pub fn ask_comment_attachment_files(comment_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.comment_id} = $comment_id ORDER BY ${a.id}"
+}
+
+
+/// A comment row to add in a batch: its id and body.
+@derive(std.Json)
+pub struct CommentWrite {
+    pub id: i64
+    pub body: str
+}
+
+/// Inserts comments on a task, giving them the ids in `rows`.
+pub fn insert_comments(task_id: i64, actor: i64, now: str, rows: Vec<CommentWrite>) -> sql.Query {
+    let text = std.json.encode<Vec<CommentWrite>>(rows)
+    let cc = TaskCommentRow.c()
+    sql"INSERT INTO ${TaskCommentRow.table()} (${cc.id}, ${cc.body}, ${cc.created_at}, ${cc.task_id}, ${cc.author_id}) SELECT json_extract(j.value, '$.id'), json_extract(j.value, '$.body'), $now, $task_id, $actor FROM json_each($text) j ORDER BY CAST(j.key AS INTEGER)"
+}
