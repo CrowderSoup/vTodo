@@ -73,7 +73,7 @@ pub fn ask_task_json_queries(ref: sql.Query) -> Vec<sql.Query> {
     ]
 }
 
-fn person_name_in(people: Vec<PersonNameRow>, id: i64) -> str {
+pub fn person_name_in(people: Vec<PersonNameRow>, id: i64) -> str {
     if id <= 0 { return "" }
     for p in people {
         if p.id == id {
@@ -166,8 +166,18 @@ fn d1_field_reason_pairs(fields: Vec<TaskField>, fr_text: str) -> Vec<(str, str)
     pairs
 }
 
-/// One task's JSON from the answers after its row was read: blockers, blocks, fields, project, people, solo count.
-pub fn read_task_json_rest(mut a: cf.Answers, row: TaskRow, viewer: i64, now: str, mine: Option<bool>) -> str fails { cf.Stop } {
+/// Everything about a task besides its own row that its JSON shows.
+pub struct TaskExtras {
+    pub blockers: Vec<TaskLinkItem> = [],
+    pub blocks: Vec<TaskLinkItem> = [],
+    pub fields: Vec<TaskField> = [],
+    pub project: Option<ProjectRow> = .None,
+    pub people: Vec<PersonNameRow> = [],
+    pub solo: bool = false,
+}
+
+/// Reads the six answers after the task row: blockers, blocks, fields, project, people, solo count.
+pub fn read_task_extras(mut a: cf.Answers) -> TaskExtras fails { cf.Stop } {
     let blocker_rows = a.rows<TaskLinkItem>()?
     let block_rows = a.rows<TaskLinkItem>()?
     let field_rows = a.rows<TaskFieldRow>()?
@@ -176,8 +186,18 @@ pub fn read_task_json_rest(mut a: cf.Answers, row: TaskRow, viewer: i64, now: st
     let solo_row = a.first<SoloCountRow>()?
     let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
     let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    TaskExtras { blockers: blocker_rows, blocks: block_rows, fields, project, people, solo }
+}
+
+/// One task's JSON from its row and extras.
+pub fn task_json_from(row: TaskRow, extras: TaskExtras, viewer: i64, now: str, mine: Option<bool>) -> str {
     let id = row.id
-    let ws = row.workspace_id
+    let blocker_rows = extras.blockers
+    let block_rows = extras.blocks
+    let fields = extras.fields
+    let project = extras.project
+    let people = extras.people
+    let solo = extras.solo
     let proj_id = row.project_id ?? 0
     let assignee_id = row.assignee_id ?? 0
     let owner_id = row.user_id ?? 0
@@ -199,14 +219,11 @@ pub fn read_task_json_rest(mut a: cf.Answers, row: TaskRow, viewer: i64, now: st
     let tags = parse_json(row.tags) ?? std.json.Value.Null
     let due_date = row.due_date ?? ""
     let due_time = row.due_time ?? ""
-    let project_name = ""
-    if proj_id > 0 {
-        if project is .Some(p) { project_name = p.name.clone() }
-    }
-    let assignee_name = ""
-    if assignee_id > 0 { assignee_name = person_name_in(people.clone(), assignee_id) }
-    let claimed_name = ""
-    if claim_live { claimed_name = person_name_in(people.clone(), claimed_id) }
+    let project_name = if proj_id > 0 {
+        match project { .Some(p) => p.name.clone(), .None => "" }
+    } else { "" }
+    let assignee_name = if assignee_id > 0 { person_name_in(people.clone(), assignee_id) } else { "" }
+    let claimed_name = if claim_live { person_name_in(people.clone(), claimed_id) } else { "" }
     let cf_pairs = d1_field_value_pairs(fields.clone(), row.field_values.clone(), people.clone())
     let fr_pairs = d1_field_reason_pairs(fields, row.field_reasons.clone())
     let pairs: Vec<(str, str)> = [
@@ -234,8 +251,13 @@ pub fn read_task_json_rest(mut a: cf.Answers, row: TaskRow, viewer: i64, now: st
         ("completed_at", if row.completed_at is .Some(c) { json_str(utc_text(c)) } else { json_null() }),
         ("custom_fields", json_obj(cf_pairs)), ("field_reasons", json_obj(fr_pairs)),
     ]
-    let _ = ws
     json_obj(pairs)
+}
+
+/// One task's JSON from the answers after its row was read: blockers, blocks, fields, project, people, solo count.
+pub fn read_task_json_rest(mut a: cf.Answers, row: TaskRow, viewer: i64, now: str, mine: Option<bool>) -> str fails { cf.Stop } {
+    let extras = read_task_extras(mut a)?
+    task_json_from(row, extras, viewer, now, mine)
 }
 
 /// One task's JSON from all seven answers; nothing when the task row is missing.
