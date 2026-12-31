@@ -77,6 +77,69 @@ struct AttachmentNewId {
     id: i64,
 }
 
+struct AttachmentAccess {
+    active: i64,
+    role: str,
+}
+
+fn attachment_access(o: cf.Durable, user: i64, ws_hdr: i64, require_write: bool) -> Result<AttachmentAccess, str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    if active <= 0 { return .Err("workspace_not_found") }
+    let role = membership_role(o, user, active)?
+    if role.len() == 0 { return .Err("workspace_not_found") }
+    if require_write && !role_can_write(role) { return .Err("forbidden") }
+    .Ok(AttachmentAccess { active: active, role: role })
+}
+
+struct AttachmentFileCheck {
+    existing: Option<AttachmentWithUser>
+    refusal: Option<str>
+}
+
+fn attachment_file_check(task_id: i64, file_id: str) -> AttachmentFileCheck needs { sql.Db } fails { sql.Error } {
+    match attachment_by_file(file_id.clone())? {
+        .Some(ex) => {
+            if ex.task_id != task_id {
+                return AttachmentFileCheck { existing: .None, refusal: .Some("upload_not_found") }
+            }
+            AttachmentFileCheck { existing: .Some(ex), refusal: .None }
+        },
+        .None => {
+            if file_pending_delete(file_id)? {
+                AttachmentFileCheck { existing: .None, refusal: .Some("upload_not_found") }
+            } else {
+                AttachmentFileCheck { existing: .None, refusal: .None }
+            }
+        },
+    }
+}
+
+struct NewAttachment {
+    task_id: i64
+    owner_id: i64
+    workspace_id: i64
+    actor: i64
+    comment_id: i64
+    file_id: str
+    original_name: str
+    content_type: str
+    size: i64
+    vupload_owner: str
+    source: str
+    now: str
+}
+
+fn attachment_save(o: cf.Durable, item: NewAttachment) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let NewAttachment { task_id, owner_id, workspace_id, actor, comment_id, file_id, original_name, content_type, size, vupload_owner, source, now } = item
+    let c = AttachmentRow.c()
+    let comment_arg: Option<i64> = if comment_id > 0 { .Some(comment_id) } else { .None }
+    let uploader_arg: Option<i64> = if actor > 0 { .Some(actor) } else { .None }
+    let aid = sql"INSERT INTO ${AttachmentRow.table()} (${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES (${file_id}, ${original_name}, ${content_type}, ${size}, ${now}, ${comment_arg}, ${task_id}, ${uploader_arg}, ${workspace_id}, ${vupload_owner}) RETURNING ${c.id}".returning_one<AttachmentNewId>()?.id
+    add_activity(o, task_id, task_id, owner_id, workspace_id, actor, source, "attached", "", "", original_name, now.clone())?
+    let _ = live_emit(o, workspace_id, "attachment", "created", aid, now)?
+    aid
+}
+
 fn attachment_select() -> sql.Query {
     let a = AttachmentRow.c()
     let u = PersonRow.c()
@@ -157,11 +220,11 @@ pub fn attachment_task_check(o: cf.Durable, args_json: str) -> str needs { sql.D
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let task_id = i64_arg(args.clone(), "task_id", 0)
     let require_write = value_bool(json_at(args.clone(), "require_write")) ?? false
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
-    if role.len() == 0 { return json_err("workspace_not_found") }
-    if require_write && !role_can_write(role) { return json_err("forbidden") }
+    let access = match attachment_access(o, user, ws_hdr, require_write)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     let .Some(tr) = attachment_task_row(task_id, active)? else { return json_err("task_not_found") }
     json_ok([
         ("workspace_id", json_num(active)),
@@ -176,9 +239,11 @@ pub fn attachments_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let task_id = i64_arg(args.clone(), "task_id", 0)
     let origin = str_arg(args.clone(), "origin", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    if membership_role(o, user, active)? == "" { return json_err("workspace_not_found") }
+    let access = match attachment_access(o, user, ws_hdr, false)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     if attachment_task_row(task_id, active)? is .None { return json_err("task_not_found") }
     let rows = attachments_for_task(task_id)?
     let items: Vec<str> = []
@@ -192,9 +257,11 @@ pub fn attachment_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let att_id = i64_arg(args.clone(), "attachment_id", 0)
     let origin = str_arg(args.clone(), "origin", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    if membership_role(o, user, active)? == "" { return json_err("workspace_not_found") }
+    let access = match attachment_access(o, user, ws_hdr, false)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     let .Some(row) = attachment_by_id(att_id)? else { return json_err("attachment_not_found") }
     let c = TaskRow.c()
     let found = sql"SELECT ${c.id} FROM ${TaskRow.table()} WHERE ${c.id} = ${row.task_id} AND ${c.workspace_id} = $active LIMIT 1".scalar_opt<i64>()?
@@ -217,30 +284,24 @@ pub fn attachment_finish(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
     let source = str_arg(args.clone(), "source", "api")
     let now = str_arg(args.clone(), "now", "")
     let origin = str_arg(args.clone(), "origin", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
-    if role.len() == 0 { return json_err("workspace_not_found") }
-    if !role_can_write(role) { return json_err("forbidden") }
+    let access = match attachment_access(o, user, ws_hdr, true)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     let .Some(tr) = attachment_task_row(task_id, active)? else { return json_err("task_not_found") }
     if !comment_on_task(task_id, comment_id)? { return json_err("comment_not_on_task") }
-    let has_comment = comment_id > 0
     // Idempotent finish: same file on another task is not found.
-    match attachment_by_file(file_id.clone())? {
-        .Some(ex) => {
-            if ex.task_id != task_id { return json_err("upload_not_found") }
-            return json_ok([("attachment", attachment_json(ex, origin)), ("created", "false")])
-        },
-        .None => {},
+    let file_check = attachment_file_check(task_id, file_id.clone())?
+    if file_check.refusal is .Some(code) { return json_err(code) }
+    if file_check.existing is .Some(ex) {
+        return json_ok([("attachment", attachment_json(ex, origin)), ("created", "false")])
     }
-    if file_pending_delete(file_id.clone())? { return json_err("upload_not_found") }
-    let c = AttachmentRow.c()
-    let comment_arg: Option<i64> = if has_comment { .Some(comment_id) } else { .None }
-    let uploader_arg: Option<i64> = if actor > 0 { .Some(actor) } else { .None }
-    let aid = sql"INSERT INTO ${AttachmentRow.table()} (${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES ($file_id, $original_name, $content_type, $size, $now, ${comment_arg}, $task_id, ${uploader_arg}, $active, $vupload_owner) RETURNING ${c.id}".returning_one<AttachmentNewId>()?.id
-    let owner_id = tr.user_id ?? 0
-    add_activity(o, task_id, task_id, owner_id, active, actor, source, "attached", "", "", original_name, now.clone())?
-    let _ = live_emit(o, active, "attachment".clone(), "created".clone(), aid, now)?
+    let aid = attachment_save(o, NewAttachment {
+        task_id: task_id, owner_id: tr.user_id ?? 0, workspace_id: active, actor: actor,
+        comment_id: comment_id, file_id: file_id, original_name: original_name, content_type: content_type,
+        size: size, vupload_owner: vupload_owner, source: source, now: now,
+    })?
     let .Some(row) = attachment_by_id(aid)? else { return json_err("attachment_not_found") }
     json_ok([("attachment", attachment_json(row, origin)), ("created", "true")])
 }
@@ -252,24 +313,23 @@ pub fn attachment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
     let att_id = i64_arg(args.clone(), "attachment_id", 0)
     let source = str_arg(args.clone(), "source", "api")
     let now = str_arg(args.clone(), "now", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
-    if role.len() == 0 { return json_err("workspace_not_found") }
-    if !role_can_write(role) { return json_err("forbidden") }
+    let access = match attachment_access(o, user, ws_hdr, true)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     let .Some(row) = attachment_by_id(att_id)? else { return json_err("attachment_not_found") }
     let .Some(task) = attachment_task_row(row.task_id, active)? else { return json_err("attachment_not_found") }
     let uploader = row.uploaded_by_id ?? 0
-    if !role_can_admin(role) && uploader != user { return json_err("attachment_forbidden") }
+    if !role_can_admin(access.role) && uploader != user { return json_err("attachment_forbidden") }
     add_activity(o, row.task_id, row.task_id, task.user_id ?? 0, active, user, source, "attachment_deleted", "", row.original_name, "", now.clone())?
     queue_file_deletion(row.file_id, now.clone())?
     let _ = AttachmentRow.delete(att_id)?
-    let _ = live_emit(o, active, "attachment".clone(), "deleted".clone(), att_id, now)?
+    let _ = live_emit(o, active, "attachment", "deleted", att_id, now)?
     json_ok([("deleted", "true")])
 }
 
-pub fn comment_attachments(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn comment_attachments(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let comment_id = i64_arg(args.clone(), "comment_id", 0)
     let origin = str_arg(args.clone(), "origin", "")
@@ -279,8 +339,7 @@ pub fn comment_attachments(o: cf.Durable, args_json: str) -> str needs { sql.Db 
     json_list(items)
 }
 
-pub fn comment_drop_empty(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn comment_drop_empty(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let comment_id = i64_arg(args.clone(), "comment_id", 0)
     let .Some(row) = TaskCommentRow.find(comment_id)? else { return json_ok([("dropped", "false")]) }
@@ -292,8 +351,7 @@ pub fn comment_drop_empty(o: cf.Durable, args_json: str) -> str needs { sql.Db }
     json_ok([("dropped", "true")])
 }
 
-pub fn pending_deletions(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn pending_deletions(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let lim = {
         let l = i64_arg(args, "limit", 200)
@@ -312,23 +370,19 @@ pub fn pending_deletions(o: cf.Durable, args_json: str) -> str needs { sql.Db } 
     json_list(items)
 }
 
-pub fn pending_deletion_count(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let _ = args_json
+pub fn pending_deletion_count(_o: cf.Durable, _args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let n = sql"SELECT count(*) FROM ${PendingDeletionRow.table()}".scalar<i64>()?
     json_ok([("remaining", json_num(n))])
 }
 
-pub fn outbox_done(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn outbox_done(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let id = i64_arg(args, "id", 0)
     let _ = PendingDeletionRow.delete(id)?
     json_ok([("done", "true")])
 }
 
-pub fn outbox_fail(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn outbox_fail(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let id = i64_arg(args.clone(), "id", 0)
     let err = str_arg(args, "error", "")
@@ -338,15 +392,13 @@ pub fn outbox_fail(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails 
     json_ok([("failed", "true")])
 }
 
-pub fn queue_task_attachments(o: cf.Durable, task_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn queue_task_attachments(task_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let c = AttachmentRow.c()
     let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.file_id} FROM ${AttachmentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.id}")?
     for file_id in rows { queue_file_deletion(file_id.clone(), now.clone())? }
 }
 
-pub fn queue_comment_attachments(o: cf.Durable, comment_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn queue_comment_attachments(comment_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let c = AttachmentRow.c()
     let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.file_id} FROM ${AttachmentRow.table()} WHERE ${c.comment_id} = $comment_id ORDER BY ${c.id}")?
     for file_id in rows { queue_file_deletion(file_id.clone(), now.clone())? }
@@ -361,21 +413,18 @@ pub fn finish_precheck(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.
     let comment_id = i64_arg(args.clone(), "comment_id", 0)
     let file_id = str_arg(args.clone(), "file_id", "")
     let origin = str_arg(args.clone(), "origin", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
-    if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
-    if role.len() == 0 { return json_err("workspace_not_found") }
-    if !role_can_write(role) { return json_err("forbidden") }
+    let access = match attachment_access(o, user, ws_hdr, true)? {
+        .Ok(access) => access,
+        .Err(code) => return json_err(code),
+    }
+    let active = access.active
     if attachment_task_row(task_id, active)? is .None { return json_err("task_not_found") }
     if !comment_on_task(task_id, comment_id)? { return json_err("comment_not_on_task") }
     let has_comment = comment_id > 0
-    match attachment_by_file(file_id.clone())? {
-        .Some(ex) => {
-            if ex.task_id != task_id { return json_err("upload_not_found") }
-            return json_ok([("existing", attachment_json(ex, origin)), ("workspace_id", json_num(active))])
-        },
-        .None => {},
+    let file_check = attachment_file_check(task_id, file_id)?
+    if file_check.refusal is .Some(code) { return json_err(code) }
+    if file_check.existing is .Some(ex) {
+        return json_ok([("existing", attachment_json(ex, origin)), ("workspace_id", json_num(active))])
     }
-    if file_pending_delete(file_id)? { return json_err("upload_not_found") }
     json_ok([("existing", "null"), ("workspace_id", json_num(active)), ("has_comment", if has_comment { "true" } else { "false" })])
 }

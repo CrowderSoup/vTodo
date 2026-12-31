@@ -10,15 +10,13 @@ fn is_open(o: cf.Durable) -> bool needs { cf.Storage } fails { cf.BindingError }
     (o.get("move:open")? ?? "") == "1"
 }
 
-pub fn load_active(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let _ = args_json
+pub fn load_active(o: cf.Durable, _args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     let run = o.get("load:run")? ?? ""
     let finished = o.get("load:finished")? ?? ""
     json_obj([("active", json_bool(run.len() > 0 && finished != "1"))])
 }
 
-pub fn open_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let _ = args_json
+pub fn open_state(o: cf.Durable, _args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
     if was_ever_opened(o)? {
         if is_open(o)? { return json_obj([("open", "true")]) }
         return json_obj([("open", "false"), ("status", json_num(503)), ("error", json_str("closed"))])
@@ -26,8 +24,7 @@ pub fn open_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fai
     json_obj([("open", "false"), ("status", json_num(503)), ("error", json_str("loading; try again"))])
 }
 
-pub fn app_state(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
-    let _ = args_json
+pub fn app_state(o: cf.Durable, _args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
     let ever = was_ever_opened(o)?
     let open = is_open(o)?
     let loaded = (o.get("load:finished")? ?? "") == "1"
@@ -67,13 +64,13 @@ pub fn open_app(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
     }
     let now = str_arg(args.clone(), "now", "")
     let snapshot = o.get("load:run")? ?? ""
-    o.put("move:ever_opened", "1".clone())?
-    o.put("move:open", "1".clone())?
-    o.put("move:closed_at", "".clone())?
+    o.put("move:ever_opened", "1")?
+    o.put("move:open", "1")?
+    o.put("move:closed_at", "")?
     o.put("move:opened_at", now.clone())?
     o.put("move:snapshot", snapshot.clone())?
     let ms = if now.len() >= 10 { now_ms_from_text(now.clone())? } else { 0 }
-    let start_ms = if ms <= 0 { database_now_ms(o)? } else { ms }
+    let start_ms = if ms <= 0 { database_now_ms()? } else { ms }
     jobs_ensure(o, start_ms)?
     let _ = jobs_arm(o, json_obj([("now_ms", json_num(start_ms))]))?
     json_obj([("ok", "true"), ("opened_at", json_str(now)), ("snapshot_id", json_str(snapshot))])
@@ -90,7 +87,7 @@ pub fn close_app(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.So
         return json_obj([("ok", "true"), ("closed", "true"), ("already", "true"), ("closed_at", if prev.len() > 0 { json_str(prev) } else { json_null() }), ("sockets_closed", json_num(0))])
     }
     let now = str_arg(args, "now", "")
-    o.put("move:open", "0".clone())?
+    o.put("move:open", "0")?
     o.put("move:closed_at", now.clone())?
     let n = o.socket_count()?
     o.close_sockets(1001, "service closed")?
@@ -103,10 +100,10 @@ pub fn reopen_app(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
     if !ever { return json_obj([("ok", "false"), ("status", json_num(409)), ("error", json_str("not open"))]) }
     if is_open(o)? { return json_obj([("ok", "false"), ("status", json_num(409)), ("error", json_str("already open"))]) }
     let now = str_arg(args, "now", "")
-    o.put("move:open", "1".clone())?
-    o.put("move:closed_at", "".clone())?
+    o.put("move:open", "1")?
+    o.put("move:closed_at", "")?
     let ms = if now.len() >= 10 { now_ms_from_text(now.clone())? } else { 0 }
-    let start_ms = if ms <= 0 { database_now_ms(o)? } else { ms }
+    let start_ms = if ms <= 0 { database_now_ms()? } else { ms }
     jobs_ensure(o, start_ms)?
     let _ = jobs_arm(o, json_obj([("now_ms", json_num(start_ms))]))?
     json_obj([("ok", "true"), ("reopened", "true"), ("reopened_at", json_str(now))])
@@ -151,16 +148,11 @@ fn dump_table_query(table: str, cols: Vec<str>, pk: str, after: str, limit: i64)
     b.finish()
 }
 
-pub fn dump_table(o: cf.Durable, table: str, after: str, limit: i64) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn dump_table(_o: cf.Durable, table: str, after: str, limit: i64) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     // json_array is exact here: the reviewed 45-table schema has only INTEGER and TEXT columns
     // (no REAL/BLOB affinity to round or reject); tests/checks/dump.mjs checks the schema and extremes.
-    let name_ok = table.len() > 0 && table.len() <= 128
+    let name_ok = safe_name(table)
     if !name_ok { return json_obj([("ok", "false"), ("error", json_str("unknown table"))]) }
-    for i in 0..table.len() {
-        let c = table.byte(i)
-        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return json_obj([("ok", "false"), ("error", json_str("unknown table"))]) }
-    }
     let exists = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = $table LIMIT 1".scalar_opt<str>()?
     if exists is .None { return json_obj([("ok", "false"), ("error", json_str("unknown table"))]) }
     let lim: i64 = if limit <= 0 { 2000 } else if limit > 3000 { 3000 } else { limit }
@@ -196,8 +188,7 @@ pub fn dump_table(o: cf.Durable, table: str, after: str, limit: i64) -> str need
     ])
 }
 
-pub fn dump_sequences(o: cf.Durable) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn dump_sequences(_o: cf.Durable) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let rows = sql"SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence ORDER BY name".query_as<DumpSequenceRow>()?
     let items: Vec<str> = []
     for r in rows {
