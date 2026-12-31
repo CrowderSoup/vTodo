@@ -271,25 +271,6 @@
     }
   });
 
-  // <page-changes count="1"> has the HTML or value of what else changed on the page as its value, and gives it to
-  // the island with [data-page-changes] each time that the count changes.
-  customElements.define("page-changes", class extends HTMLElement {
-    static observedAttributes = ["count"];
-
-    attributeChangedCallback(_, before) {
-      if (before !== null) {
-        // Once the island is done drawing, and so the value is there too.
-        queueMicrotask(() => {
-          var target = document.querySelector("[data-page-changes]");
-          if (target) {
-            target.value = this.value;
-            target.dispatchEvent(new Event("change", { bubbles: true }));
-          }
-        });
-      }
-    }
-  });
-
   // A click on [data-panel] opens that address in the task panel (packages/islands/panel). data-panel-workspace names
   // the workspace of a task that isn't in the one on the page: My work and the Calendar have them all. A link stays a
   // real link, so a ctrl/cmd/middle click still opens the task's project in a new tab.
