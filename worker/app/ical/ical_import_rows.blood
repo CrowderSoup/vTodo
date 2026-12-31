@@ -192,56 +192,69 @@ fn update_state(row: ImportTaskRow, item: IcalItem, changes: Vec<str>, force_ope
     }
 }
 
-fn add_update_activity(mut acts: Vec<str>, row: ImportTaskRow, ws: i64, actor: i64, source_low: str, now: str, action: str, field: str, old: str, new: str) {
-    let owner = row.user_id ?? 0
-    acts.push(json_obj([
-        ("task_pk", json_num(row.id)), ("source", json_str(source_low)), ("action", json_str(action)),
-        ("field", json_str(field)), ("old_value", json_str(cut_activity_value(old))), ("new_value", json_str(cut_activity_value(new))),
-        ("created_at", json_str(now)), ("actor_id", if actor > 0 { json_num(actor) } else { "null" }),
-        ("task_id", json_num(row.id)), ("workspace_id", json_num(ws)),
-        ("user_id", if owner > 0 { json_num(owner) } else { "null" }),
-    ]))
+struct UpdatePlace {
+    row: ImportTaskRow
+    ws: i64
+    actor: i64
+    source_low: str
+    now: str
 }
 
-fn add_update_activities(row: ImportTaskRow, item: IcalItem, changes: Vec<str>, state: UpdateState, ws: i64, actor: i64, source_low: str, now: str, mut acts: Vec<str>) {
-    if list_has_text(changes, "title") { add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "title", row.title.clone(), item.title.clone()) }
-    if list_has_text(changes, "notes") { add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "notes", "", "") }
+struct ActivityText {
+    action: str
+    field: str
+    old: str
+    new: str
+}
+
+fn add_update_activities(item: IcalItem, changes: Vec<str>, state: UpdateState, place: UpdatePlace, mut acts: Vec<str>) {
+    let row = place.row.clone()
+    if list_has_text(changes, "title") { acts.push(update_activity_text(place.clone(), "updated", "title", row.title.clone(), item.title.clone())) }
+    if list_has_text(changes, "notes") { acts.push(update_activity_text(place.clone(), "updated", "notes", "", "")) }
     if list_has_text(changes, "due_date") {
-        let old_s = row.due_date ?? ""
-        let new_s = import_opt_str(item.due_date) ?? ""
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "due_date", old_s, new_s)
+        acts.push(update_activity_text(place.clone(), "updated", "due_date", row.due_date ?? "", import_opt_str(item.due_date) ?? ""))
     }
     if list_has_text(changes, "due_time") {
-        let old_s = row.due_time ?? ""
-        let new_s = import_opt_str(item.due_time) ?? ""
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "due_time", old_s, new_s)
+        acts.push(update_activity_text(place.clone(), "updated", "due_time", row.due_time ?? "", import_opt_str(item.due_time) ?? ""))
     }
     if list_has_text(changes, "duration_minutes") {
         let old_i = row.duration_minutes ?? -1
         let new_i = item.duration_minutes ?? -1
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "duration_minutes", if old_i < 0 { "" } else { "$old_i" }, if new_i < 0 { "" } else { "$new_i" })
+        acts.push(update_activity_text(place.clone(), "updated", "duration_minutes", if old_i < 0 { "" } else { "$old_i" }, if new_i < 0 { "" } else { "$new_i" }))
     }
     if list_has_text(changes, "tags") {
         let old_disp = tags_text(row.tags.clone())
         let new_disp = std.text.join(item.tags.clone(), ", ")
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "tags", old_disp, new_disp)
+        acts.push(update_activity_text(place.clone(), "updated", "tags", old_disp, new_disp))
     }
     if list_has_text(changes, "recurrence_days") {
         let old_i = row.recurrence_days ?? -1
         let new_i = item.recurrence_days ?? -1
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "recurrence_days", if old_i < 0 { "" } else { "$old_i" }, if new_i < 0 { "" } else { "$new_i" })
+        acts.push(update_activity_text(place.clone(), "updated", "recurrence_days", if old_i < 0 { "" } else { "$old_i" }, if new_i < 0 { "" } else { "$new_i" }))
     }
     if list_has_text(changes, "recurrence_from") {
         let new_rf = item.recurrence_from ?? "due_date"
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), "updated", "recurrence_from", row.recurrence_from.clone(), new_rf)
+        acts.push(update_activity_text(place.clone(), "updated", "recurrence_from", row.recurrence_from.clone(), new_rf))
     }
     if list_has_text(changes, "is_archived") {
         let action = if item.is_archived { "archived" } else { "unarchived" }
-        add_update_activity(mut acts, row.clone(), ws, actor, source_low.clone(), now.clone(), action, "", "", "")
+        acts.push(update_activity_text(place.clone(), action, "", "", ""))
     }
     if state.completion_changed && state.changed_status_from.len() > 0 {
-        add_update_activity(mut acts, row, ws, actor, source_low, now, "moved", "status", state.changed_status_from, state.status)
+        acts.push(update_activity_text(place.clone(), "moved", "status", state.changed_status_from, state.status))
     }
+}
+
+fn update_activity_text(place: UpdatePlace, action: str, field: str, old: str, new: str) -> str {
+    let row = place.row
+    let owner = row.user_id ?? 0
+    json_obj([
+        ("task_pk", json_num(row.id)), ("source", json_str(place.source_low)), ("action", json_str(action)),
+        ("field", json_str(field)), ("old_value", json_str(cut_activity_value(old))), ("new_value", json_str(cut_activity_value(new))),
+        ("created_at", json_str(place.now)), ("actor_id", if place.actor > 0 { json_num(place.actor) } else { "null" }),
+        ("task_id", json_num(row.id)), ("workspace_id", json_num(place.ws)),
+        ("user_id", if owner > 0 { json_num(owner) } else { "null" }),
+    ])
 }
 
 fn update_record_json(row: ImportTaskRow, changes: Vec<str>, state: UpdateState) -> str {
@@ -281,83 +294,140 @@ fn insert_activities_query(part: str) -> sql.Query {
     sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id}) SELECT CAST(json_extract(it.value, '$.task_pk') AS INTEGER), json_extract(it.value, '$.source'), json_extract(it.value, '$.action'), json_extract(it.value, '$.field'), json_extract(it.value, '$.old_value'), json_extract(it.value, '$.new_value'), json_extract(it.value, '$.created_at'), json_extract(it.value, '$.actor_id'), CAST(json_extract(it.value, '$.task_id') AS INTEGER), CAST(json_extract(it.value, '$.workspace_id') AS INTEGER), json_extract(it.value, '$.user_id') FROM json_each($part) AS it ORDER BY CAST(it.key AS INTEGER)"
 }
 
+/// What an import is asked to do.
+pub struct ImportRun {
+    pub items: Vec<IcalItem> = []
+    pub warnings: Vec<str> = []
+    pub ws: i64 = 0
+    pub ws_name: str = ""
+    pub statuses: Vec<TaskStatusRow> = []
+    pub existing_rows: Vec<ImportTaskRow> = []
+    pub order_i: i64 = 0
+    pub actor: i64 = 0
+    pub source: str = ""
+    pub now: str = ""
+    pub dry_run: bool = false
+}
+
+struct NewRecord {
+    item: IcalItem
+    title: str
+    uid: str
+    uid_has: bool
+    order: i64
+    can_be_done: bool
+    done_slug: str
+    open_slug: str
+    now: str
+}
+
+struct SkipPlan {
+    title: str
+    uid: str
+    uid_has: bool
+    reason: str
+    warning: str
+}
+
+struct ImportCollect {
+    run: ImportRun
+    existing: Map<str, ImportTaskRow>
+    seen: std.Set<str>
+    force_open: bool
+    can_be_done: bool
+    done_slug: str
+    open_slug: str
+    plans: Vec<ImportPlan>
+    warnings: Vec<str>
+    new_records: Vec<str>
+    update_records: Vec<str>
+    activities: Vec<str>
+    changed: Vec<TaskAt>
+    created: i64
+    updated_count: i64
+}
+
+fn ImportCollect.skip(mut c: ImportCollect, skip: SkipPlan) {
+    if skip.warning.len() > 0 { c.warnings.push(skip.warning.clone()) }
+    c.plans.push(ImportPlan { action: "skip", title: skip.title.clone(), uid: skip.uid.clone(), uid_present: skip.uid_has, changes: [], reason: skip.reason.clone() })
+}
+
+fn ImportCollect.add_item(mut c: ImportCollect, item: IcalItem, mut trip: cf.Trip) {
+    let run = c.run.clone()
+    let title = item.title.clone()
+    let uid_has = item.uid is .Some(_)
+    let uid = item.uid.clone() ?? ""
+    if item.is_override {
+        c.skip(SkipPlan { title, uid, uid_has, reason: "one occurrence of a repeating task", warning: "\"${title}\": it changes one occurrence of a repeating task, which vTodo doesn't keep separately, so it's skipped." })
+        return
+    }
+    if uid_has && c.seen.contains(uid.clone()) {
+        c.skip(SkipPlan { title, uid, uid_has, reason: "duplicate UID", warning: "\"${title}\": its UID appears earlier in the file, so it's skipped." })
+        return
+    }
+    if uid_has { let _ = c.seen.insert(uid.clone()) }
+    if ical_item_json(item.clone()).len() + 2 > 1000000 {
+        c.skip(SkipPlan { title, uid, uid_has, reason: "too long", warning: "\"${title}\": it's more than 1 MB, which is too long for one task, so it's skipped." })
+        return
+    }
+    let row_opt: Option<ImportTaskRow> = try { .Some(c.existing.get(uid.clone())?.clone()) } catch { _ => .None }
+    match row_opt {
+        .None => {
+            if !uid_has { c.warnings.push("\"${title}\": it has no UID, so importing this file again will add it again.") }
+            c.plans.push(ImportPlan { action: "create", title: title.clone(), uid: uid.clone(), uid_present: uid_has, changes: [], reason: "" })
+            c.created += 1
+            if !run.dry_run {
+                c.new_records.push(import_new_record(NewRecord {
+                    item: item.clone(), title, uid, uid_has, order: run.order_i + c.created - 1, can_be_done: c.can_be_done,
+                    done_slug: c.done_slug.clone(), open_slug: c.open_slug.clone(), now: run.now.clone(),
+                }, mut trip))
+            }
+        },
+        .Some(row) => {
+            let changes = import_field_changes(row.clone(), item.clone(), c.force_open)
+            if changes.len() == 0 {
+                c.plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "already up to date" })
+            } else {
+                c.plans.push(ImportPlan { action: "update", title, uid, uid_present: uid_has, changes: changes.clone(), reason: "" })
+                c.updated_count += 1
+                if !run.dry_run {
+                    let state = update_state(row.clone(), item.clone(), changes.clone(), c.force_open, run.statuses.clone(), run.now.clone())
+                    let place = UpdatePlace { row: row.clone(), ws: run.ws, actor: run.actor, source_low: vsuite.lower(run.source.clone()), now: run.now.clone() }
+                    add_update_activities(item, changes.clone(), state.clone(), place, mut c.activities)
+                    c.update_records.push(update_record_json(row.clone(), changes.clone(), state))
+                    c.changed.push(TaskAt { id: row.id, revision: row.revision })
+                }
+            }
+        },
+    }
+}
+
 /// Plans an import and, unless `dry_run`, prepares the writes for it.
-pub fn import_work(items: Vec<IcalItem>, parse_warnings: Vec<str>, ws: i64, ws_name: str, statuses: Vec<TaskStatusRow>, existing_rows: Vec<ImportTaskRow>, order_i: i64, actor: i64, source: str, now: str, dry_run: bool, mut trip: cf.Trip) -> ImportWork {
-    let warnings = parse_warnings.clone()
+pub fn import_work(run: ImportRun, mut trip: cf.Trip) -> ImportWork {
     let existing = Map.new<str, ImportTaskRow>()
-    for r in existing_rows {
+    for r in run.existing_rows.clone() {
         let uid = r.ical_uid.clone()
         if !existing.contains(uid.clone()) { existing.insert(uid, r.clone()) }
     }
-    let force_open = import_force_open(statuses.clone(), items.clone(), ws_name.clone(), mut warnings)
-    let done_slug = done_status_slug(statuses.clone())
-    let open_slug = open_status_slug(statuses.clone())
-    let can_be_done = !force_open
-    let plans: Vec<ImportPlan> = []
-    let new_records: Vec<str> = []
-    let update_records: Vec<str> = []
-    let activities: Vec<str> = []
-    let changed: Vec<TaskAt> = []
-    let seen = std.Set.new<str>()
-    let created: i64 = 0
-    let updated_count: i64 = 0
-    for i in 0..items.len() {
-        let item = items[i].clone()
-        let title = item.title.clone()
-        let uid_has = item.uid is .Some(_)
-        let uid = item.uid.clone() ?? ""
-        if item.is_override {
-            warnings.push("\"${title}\": it changes one occurrence of a repeating task, which vTodo doesn't keep separately, so it's skipped.")
-            plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "one occurrence of a repeating task" })
-            continue
-        }
-        if uid_has && seen.contains(uid.clone()) {
-            warnings.push("\"${title}\": its UID appears earlier in the file, so it's skipped.")
-            plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "duplicate UID" })
-            continue
-        }
-        if uid_has { let _ = seen.insert(uid.clone()) }
-        let item_json = ical_item_json(item.clone())
-        if item_json.len() + 2 > 1000000 {
-            warnings.push("\"${title}\": it's more than 1 MB, which is too long for one task, so it's skipped.")
-            plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "too long" })
-            continue
-        }
-        let row_opt: Option<ImportTaskRow> = try { .Some(existing.get(uid.clone())?.clone()) } catch { _ => .None }
-        match row_opt {
-            .None => {
-                if !uid_has { warnings.push("\"${title}\": it has no UID, so importing this file again will add it again.") }
-                plans.push(ImportPlan { action: "create", title: title.clone(), uid: uid.clone(), uid_present: uid_has, changes: [], reason: "" })
-                created += 1
-                if !dry_run { new_records.push(import_new_record(item, title, uid, uid_has, order_i + created - 1, can_be_done, done_slug.clone(), open_slug.clone(), now.clone(), mut trip)) }
-            },
-            .Some(row) => {
-                let changes = import_field_changes(row.clone(), item.clone(), force_open)
-                if changes.len() == 0 {
-                    plans.push(ImportPlan { action: "skip", title, uid, uid_present: uid_has, changes: [], reason: "already up to date" })
-                } else {
-                    plans.push(ImportPlan { action: "update", title, uid, uid_present: uid_has, changes: changes.clone(), reason: "" })
-                    updated_count += 1
-                    if !dry_run {
-                        let state = update_state(row.clone(), item.clone(), changes.clone(), force_open, statuses.clone(), now.clone())
-                        add_update_activities(row.clone(), item, changes.clone(), state.clone(), ws, actor, vsuite.lower(source.clone()), now.clone(), mut activities)
-                        update_records.push(update_record_json(row.clone(), changes.clone(), state))
-                        changed.push(TaskAt { id: row.id, revision: row.revision })
-                    }
-                }
-            },
-        }
+    let warnings = run.warnings.clone()
+    let force_open = import_force_open(run.statuses.clone(), run.items.clone(), run.ws_name.clone(), mut warnings)
+    let collect = ImportCollect {
+        run: run.clone(), existing, seen: std.Set.new<str>(), force_open, can_be_done: !force_open,
+        done_slug: done_status_slug(run.statuses.clone()), open_slug: open_status_slug(run.statuses.clone()),
+        plans: [], warnings, new_records: [], update_records: [], activities: [], changed: [], created: 0, updated_count: 0,
     }
+    for i in 0..run.items.len() { collect.add_item(run.items[i].clone(), mut trip) }
     let work = ImportWork {
-        plans, warnings, created, updated: updated_count, skipped: 0, changed: changed.clone(), writes: [],
+        plans: collect.plans, warnings: collect.warnings, created: collect.created, updated: collect.updated_count,
+        skipped: 0, changed: collect.changed.clone(), writes: [],
     }
     work.skipped = work.plans.len().to_i64() - work.created - work.updated
-    if dry_run { return work }
-    for part in pack_json_records(new_records) {
-        work.writes.append_move(insert_created_queries(part, ws, actor, vsuite.lower(source.clone()), now.clone()))
+    if run.dry_run { return work }
+    for part in pack_json_records(collect.new_records) {
+        work.writes.append_move(insert_created_queries(part, run.ws, run.actor, vsuite.lower(run.source.clone()), run.now.clone()))
     }
-    for part in pack_json_records(activities) { work.writes.push(insert_activities_query(part)) }
-    for part in pack_json_records(update_records) { work.writes.push(update_tasks_query(part, now.clone())) }
+    for part in pack_json_records(collect.activities) { work.writes.push(insert_activities_query(part)) }
+    for part in pack_json_records(collect.update_records) { work.writes.push(update_tasks_query(part, run.now.clone())) }
     work
 }
 
@@ -370,7 +440,16 @@ fn import_force_open(statuses: Vec<TaskStatusRow>, items: Vec<IcalItem>, ws_name
     false
 }
 
-fn import_new_record(item: IcalItem, title: str, uid: str, uid_has: bool, order: i64, can_be_done: bool, done_slug: str, open_slug: str, now: str, mut trip: cf.Trip) -> str {
+fn import_new_record(rec: NewRecord, mut trip: cf.Trip) -> str {
+    let item = rec.item
+    let title = rec.title
+    let uid = rec.uid
+    let uid_has = rec.uid_has
+    let order = rec.order
+    let can_be_done = rec.can_be_done
+    let done_slug = rec.done_slug
+    let open_slug = rec.open_slug
+    let now = rec.now
     let done = can_be_done && item.done
     let status = if done { done_slug } else { open_slug }
     let created_at = item.created_at ?? now.clone()
