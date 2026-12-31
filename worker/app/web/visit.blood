@@ -175,6 +175,9 @@ pub fn Visit.switch_to(mut v: Visit, id: i64) { v.put_session("active_workspace_
 
 pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) { v.session = json_put(v.session, key, value_json) }
 
+/// Records the session as it is after this request when it was already saved in the same trip.
+pub fn Visit.session_written(mut v: Visit, text: str) { v.session = text.clone() }
+
 /// Makes the workspace that this request is making the active one, for the next page.
 pub fn Visit.switch_to_new_workspace(mut v: Visit) { v.opened_workspace = true }
 
@@ -258,6 +261,17 @@ pub fn Visit.shell(v: Visit) -> Shell {
     }
 }
 
+/// The shell of the List or Board: saved views in the sidebar and the workspace that this page shows marked as current.
+pub fn Visit.list_shell(v: Visit, board_ws: i64, scope: str, saved_filters: Vec<SavedView>) -> Shell {
+    let messages: Vec<str> = []
+    let session = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+    for item in list_items(json_at(session, "_messages")) { messages.push(str_arg(item, "message", "")) }
+    Shell {
+        active_workspace: .Some(NavWorkspace { name: v.active.name.clone() }), project_nav: v.sidebar_with(true, board_ws, scope),
+        saved_filters: saved_filters.clone(), can_write_workspace: v.active.can_write(), is_site_admin: v.visitor.is_site_admin, messages,
+    }
+}
+
 /// The projects of their workspaces, by name, like Postgres sorted them.
 pub fn Visit.sorted_projects(v: Visit) -> Vec<MyWorkProject> {
     let projects: Vec<MyWorkProject> = []
@@ -267,17 +281,28 @@ pub fn Visit.sorted_projects(v: Visit) -> Vec<MyWorkProject> {
 }
 
 /// Their own workspace first, and the others by name.
-priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
+priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> { v.sidebar_with(false, 0, "") }
+
+priv fn Visit.sidebar_with(v: Visit, mark: bool, board_ws: i64, scope: str) -> Vec<NavSpace> {
     let spaces: Vec<ViewWorkspace> = []
     for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
     let projects = v.sorted_projects()
     let out: Vec<NavSpace> = []
     for s in sort_spaces(spaces) {
+        let here = mark && s.ws_id == board_ws
         let items: Vec<NavProject> = []
         for p in projects {
-            if p.ws_id == s.ws_id { items.push(NavProject { id: p.id, name: p.name.clone(), color: p.color.clone(), open_count: v.open_in(s.ws_id, .Some(p.id)) }) }
+            if p.ws_id == s.ws_id {
+                items.push(NavProject {
+                    id: p.id, name: p.name.clone(), color: p.color.clone(),
+                    open_count: v.open_in(s.ws_id, .Some(p.id)), is_current: here && scope == "${p.id}",
+                })
+            }
         }
-        out.push(NavSpace { ws_id: s.ws_id, name: s.name.clone(), can_write: s.can_write, projects: items, inbox_count: v.open_in(s.ws_id, .None) })
+        out.push(NavSpace {
+            ws_id: s.ws_id, name: s.name.clone(), can_write: s.can_write, projects: items,
+            inbox_count: v.open_in(s.ws_id, .None), all_current: here && scope == "", inbox_current: here && scope == "inbox",
+        })
     }
     out
 }

@@ -1,5 +1,5 @@
-/// The task filter the Board and List share, parsed from the session config, with the
-/// Filter menu entries, chips, saved-view matching and counts.
+/// The task filter the Board and List share: its parsed form, the changes the island asks for, matching
+/// against task rows, and the Filter menu entries, saved-view matching and counts.
 namespace vtodo
 
 pub struct TaskFilter {
@@ -375,28 +375,14 @@ fn menu_make(key: str, name: str, label: str, icon: str, choices: Vec<(str, str,
 }
 
 fn sort_people_for_menu(people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Person> {
-    let out: Vec<islands.tasks.Person> = []
-    for item in people {
-        let next: Vec<islands.tasks.Person> = []
-        let inserted = false
-        for j in 0..out.len() {
-            if !inserted {
-                let a_flag: i64 = if item.id != viewer { 1 } else { 0 }
-                let b_flag: i64 = if out[j].id != viewer { 1 } else { 0 }
-                let before = false
-                if a_flag != b_flag { before = a_flag < b_flag }
-                else {
-                    let an = if item.display_name.len() > 0 { item.display_name.clone() } else { item.username.clone() }
-                    let bn = if out[j].display_name.len() > 0 { out[j].display_name.clone() } else { out[j].username.clone() }
-                    before = cmp_utf8(fold_case(an), fold_case(bn)) < 0
-                }
-                if before { next.push(item.clone()); inserted = true }
-            }
-            next.push(out[j].clone())
-        }
-        if !inserted { next.push(item.clone()) }
-        out = next
+    let keys: Vec<Keyed> = []
+    for i in 0..people.len() {
+        let flag = if people[i].id == viewer { "0" } else { "1" }
+        let an = if people[i].display_name.len() > 0 { people[i].display_name.clone() } else { people[i].username.clone() }
+        keys.push(Keyed { idx: i.to_i64(), k1: flag.clone(), k2: fold_case(an), id: i.to_i64() })
     }
+    let out: Vec<islands.tasks.Person> = []
+    for idx in keyed_order(keys) { out.push(people[idx.to_u64()].clone()) }
     out
 }
 
@@ -437,30 +423,19 @@ pub fn filter_menu(f: TaskFilter, fields: Vec<islands.tasks.Field>, users: Vec<i
     }
     // tags: sorted unique of tags in scope union picked tags, by casefold
     let tagset: Vec<str> = []
+    let tag_seen: Map<str, bool> = Map.new<str, bool>()
     for tag in scope_tags {
-        let found = false
-        for x in tagset.clone() { if x == tag { found = true } }
-        if !found { tagset.push(tag.clone()) }
+        if tag_seen.lookup(tag.clone()) is .None { tag_seen.insert(tag.clone(), true); tagset.push(tag.clone()) }
     }
     for tag in f.tags.clone() {
-        let found = false
-        for x in tagset.clone() { if x == tag { found = true } }
-        if !found { tagset.push(tag.clone()) }
+        if tag_seen.lookup(tag.clone()) is .None { tag_seen.insert(tag.clone(), true); tagset.push(tag.clone()) }
     }
-    // stable sort by casefold
+    let tag_keys: Vec<Keyed> = []
+    for i in 0..tagset.len() {
+        tag_keys.push(Keyed { idx: i.to_i64(), k1: fold_case(tagset[i].clone()), k2: "", id: i.to_i64() })
+    }
     let sorted_tags: Vec<str> = []
-    for tag in tagset {
-        let next: Vec<str> = []
-        let inserted = false
-        for j in 0..sorted_tags.len() {
-            if !inserted && cmp_utf8(fold_case(tag.clone()), fold_case(sorted_tags[j].clone())) < 0 {
-                next.push(tag.clone()); inserted = true
-            }
-            next.push(sorted_tags[j].clone())
-        }
-        if !inserted { next.push(tag.clone()) }
-        sorted_tags = next
-    }
+    for idx in keyed_order(tag_keys) { sorted_tags.push(tagset[idx.to_u64()].clone()) }
     let tag_choices: Vec<(str, str, str)> = []
     for tag in sorted_tags { tag_choices.push((tag.clone(), "#${tag}".clone(), "")) }
     entries.push(menu_make("tags", "tags", "Tags", "tag", tag_choices, f.tags))
@@ -564,4 +539,172 @@ pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
             _ => false,
         },
     }
+}
+
+/// The filter of one board in the session, parsed from its stored config.
+pub fn filter_from_session(sess: std.json.Value, board_id: i64) -> TaskFilter {
+    let raw = ""
+    match json_find(sess, "board_filter") {
+        .Some(bf) => match json_find(bf, "${board_id}") {
+            .Some(cfg) => raw = json_encode_value(cfg, false),
+            .None => {},
+        },
+        .None => {},
+    }
+    filter_from_text(raw)
+}
+
+/// Saves a filter's canonical config in the session text and gives the session text back.
+pub fn save_filter_to_session(sess: std.json.Value, board_id: i64, f: TaskFilter) -> str {
+    let old = json_encode_value(sess, false)
+    session_save_filter(old, board_id, filter_to_config(f))
+}
+
+fn filter_without(items: Vec<str>, value: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for item in items { if item != value { kept.push(item.clone()) } }
+    kept
+}
+
+/// The filter as the menu's checked boxes and search leave it.
+pub fn filter_set(current: TaskFilter, pick: islands.tasks.FilterPick) -> TaskFilter {
+    let drop = pick.drop.clone()
+    let tags = if drop == "tags" { [] } else { pick.tags.clone() }
+    let excluded: Vec<str> = []
+    for x in pick.exclude_tags.clone() {
+        if drop != "exclude_tags:${x}" { excluded.push(x.clone()) }
+    }
+    let due = if drop == "due" { [] } else { pick.due.clone() }
+    let q = if drop == "q" { "" } else { pick.q.clone() }
+    let show_done = if drop == "show_done" { true } else { pick.show_done }
+    let fields: Vec<(str, str)> = []
+    for fp in pick.fields.clone() {
+        if drop == "field_${fp.key}" || drop == fp.key { continue }
+        let values: Vec<str> = []
+        for v in fp.values { values.push(json_str(v)) }
+        fields.push((fp.key.clone(), "[${std.text.join(values, ",")}]"))
+    }
+    let posted_cfg = json_obj([
+        ("tags", json_strings(tags)),
+        ("exclude_tags", json_strings(excluded)),
+        ("due", json_strings(due)),
+        ("q", json_str(q)),
+        ("show_done", json_bool(show_done)),
+        ("fields", json_obj(fields)),
+    ])
+    let posted = filter_from_text(posted_cfg)
+    let changed = current.clone()
+    changed.tags = posted.tags
+    changed.exclude_tags = posted.exclude_tags
+    changed.due = posted.due
+    changed.q = posted.q
+    changed.show_done = posted.show_done
+    changed.fields = posted.fields
+    changed
+}
+
+pub fn filter_add_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    if !changed.tags.contains(tag.clone()) { changed.tags.push(tag.clone()) }
+    changed.exclude_tags = filter_without(changed.exclude_tags, tag)
+    changed
+}
+
+pub fn filter_exclude_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    changed.tags = filter_without(changed.tags, tag)
+    if !changed.exclude_tags.contains(tag.clone()) { changed.exclude_tags.push(tag.clone()) }
+    changed
+}
+
+/// The filter as the Display menu leaves it.
+pub fn filter_layout(current: TaskFilter, change: islands.tasks.LayoutChange) -> TaskFilter {
+    let updated = current.clone()
+    match change {
+        .Group(value) => { updated.group = value.clone() },
+        .Columns(value) => { updated.columns = value.clone() },
+        .Sort(value) => { updated.sort = value.clone() },
+        .Direction(value) => { updated.sort_dir = value.clone() },
+        .Properties(shown) => {
+            let hidden: Vec<str> = []
+            for prop in ["id", "tags", "fields", "due", "assignee", "files"] {
+                if !shown.contains(prop.clone()) { hidden.push(prop.clone()) }
+            }
+            updated.hidden_props = hidden
+        },
+    }
+    let normalized = filter_from_text(filter_to_config(updated))
+    if normalized.group != current.group { normalized.collapsed_groups = [] }
+    normalized
+}
+
+/// The filter with one group folded or opened. None for a key that isn't a group.
+pub fn filter_toggle_group(current: TaskFilter, key: str) -> Option<TaskFilter> {
+    if !key.contains(":") || std.text.char_count(key) > 300 { return .None }
+    let changed = current.clone()
+    if changed.collapsed_groups.contains(key.clone()) {
+        changed.collapsed_groups = filter_without(changed.collapsed_groups, key)
+    } else {
+        changed.collapsed_groups.push(key.clone())
+    }
+    .Some(changed)
+}
+
+/// Whether a task row is inside the filter's project scope.
+pub fn filter_row_in_project(f: TaskFilter, r: TaskRow) -> bool {
+    if f.project == "inbox" { return r.project_id is .None }
+    if f.project.len() > 0 {
+        let pid: i64 = try { std.num.parse_i64(f.project)? } catch { _ => 0 }
+        return match r.project_id {
+            .Some(owner) => owner == pid,
+            .None => false,
+        }
+    }
+    true
+}
+
+fn row_field_value(r: TaskRow, key: str) -> Option<std.json.Value> {
+    let .Some(doc) = parse_json(r.field_values.clone()) else { return .None }
+    json_find(doc, key)
+}
+
+/// Whether a task row is shown by the filter (project, tags, due, fields and search text).
+pub fn task_row_matches(f: TaskFilter, r: TaskRow, today: str) -> bool {
+    if !filter_row_in_project(f, r) { return false }
+    if f.tags.len() > 0 || f.exclude_tags.len() > 0 {
+        let tags = view_tags(r.tags.clone())
+        if f.tags.len() > 0 {
+            for need in f.tags.clone() {
+                if !tags.contains(need) { return false }
+            }
+        }
+        if f.exclude_tags.len() > 0 {
+            for no in f.exclude_tags.clone() {
+                if tags.contains(no) { return false }
+            }
+        }
+    }
+    if f.due.len() > 0 {
+        let due_date = r.due_date.clone() ?? ""
+        let ok = false
+        for d in f.due.clone() { if due_matches(d, due_date.clone(), today.clone()) { ok = true } }
+        if !ok { return false }
+    }
+    if f.fields.len() > 0 {
+        for pair in f.fields.clone() {
+            let token = field_token(row_field_value(r.clone(), pair.0.clone()))
+            let found = false
+            for w in pair.1 { if w == token { found = true } }
+            if !found { return false }
+        }
+    }
+    if f.q.len() > 0 {
+        let query = lower_unicode(f.q)
+        let title_low = lower_unicode(r.title)
+        let notes_low = lower_unicode(r.notes)
+        if !title_low.contains(query.clone()) && !notes_low.contains(query) { return false }
+    }
+    true
 }

@@ -1,0 +1,535 @@
+/// Sorting and grouping tasks for the List and the Board: the List's groups and the Board's lanes.
+namespace vtodo
+
+fn task_done(r: TaskRow) -> bool {
+    match r.completed_at { .Some(at) => at.len() > 0, .None => false }
+}
+
+fn row_due(r: TaskRow) -> str { r.due_date.clone() ?? "" }
+fn row_due_time(r: TaskRow) -> str { r.due_time.clone() ?? "" }
+fn row_project(r: TaskRow) -> i64 { r.project_id ?? 0 }
+fn row_assignee(r: TaskRow) -> i64 { r.assignee_id ?? 0 }
+
+fn field_value_in_row(r: TaskRow, key: str) -> Option<std.json.Value> {
+    let .Some(doc) = parse_json(r.field_values.clone()) else { return .None }
+    json_find(doc, key)
+}
+
+fn raw_opt_i64(v: Option<std.json.Value>) -> i64 {
+    match v {
+        .Some(.Number { value }) => try { std.num.parse_i64(value.text)? } catch { _ => 0 },
+        .Some(.Str { value }) => try { std.num.parse_i64(value)? } catch { _ => 0 },
+        _ => 0,
+    }
+}
+
+fn raw_opt_f64(v: Option<std.json.Value>) -> f64 {
+    match v {
+        .Some(.Number { value }) => try { std.num.parse_f64(value.text)? } catch { _ => 0.0 },
+        .Some(.Str { value }) => try { std.num.parse_f64(value)? } catch { _ => 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn list_cmp_i64(a: i64, b: i64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+fn list_cmp_f64(a: f64, b: f64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+fn ordering(c: i64) -> std.Ordering {
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+fn manual_cmp_rows(a: TaskRow, b: TaskRow) -> i64 {
+    if a.order != b.order { return list_cmp_i64(a.order, b.order) }
+    let c = cmp_utf8(timestamp_key(a.created_at), timestamp_key(b.created_at))
+    if c != 0 { return c }
+    if a.id != b.id { return if a.id > b.id { -1 } else { 1 } }
+    0
+}
+
+fn manual_cmp_keys(a: TaskRow, b: TaskRow) -> i64 {
+    if a.order != b.order { return list_cmp_i64(a.order, b.order) }
+    cmp_utf8(timestamp_key(a.created_at), timestamp_key(b.created_at))
+}
+
+fn sort_manual_rows(rows: Vec<TaskRow>) -> Vec<TaskRow> {
+    let arr = rows.clone()
+    arr.sort_by { (a: TaskRow, b: TaskRow) -> std.Ordering => ordering(manual_cmp_rows(a, b)) }
+    arr
+}
+
+fn field_for_sort_row(sort: str, fields: Vec<islands.tasks.Field>) -> Option<islands.tasks.Field> {
+    if !sort.starts_with("field:") { return .None }
+    let pk_txt = sort["field:".len()..sort.len()].clone()
+    if !is_ascii_digits(pk_txt) { return .None }
+    let pk: i64 = try { std.num.parse_i64(pk_txt)? } catch { _ => 0 }
+    for f in fields { if f.id == pk { return .Some(f.clone()) } }
+    .None
+}
+
+fn row_missing(r: TaskRow, sort: str, field_opt: Option<islands.tasks.Field>, statuses: Vec<TaskStatusRow>, people: Vec<islands.tasks.Person>) -> bool {
+    if sort == "due" { return row_due(r).len() == 0 }
+    if sort == "status" {
+        for s in statuses { if s.slug == r.status { return false } }
+        return true
+    }
+    if sort == "assignee" {
+        let id = row_assignee(r)
+        if id <= 0 { return true }
+        return islands.tasks.person_name(people, id).len() == 0
+    }
+    if sort == "title" || sort == "created" || sort == "updated" || sort == "manual" { return false }
+    match field_opt {
+        .Some(f) => {
+            let raw = field_value_in_row(r, "f${f.id}")
+            match raw {
+                .None | .Some(.Null) => return true,
+                _ => {},
+            }
+            if f.kind == "select" {
+                let token = field_token(raw)
+                for o in f.options { if o.id == token { return false } }
+                return true
+            }
+            if f.kind == "person" {
+                let id = raw_opt_i64(raw)
+                return islands.tasks.person_name(people, id).len() == 0
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+fn assignee_sort_name(r: TaskRow, people: Vec<islands.tasks.Person>) -> str {
+    let id = row_assignee(r)
+    if id <= 0 { return "" }
+    fold_case(islands.tasks.person_name(people, id))
+}
+
+fn cmp_task_rows(a: TaskRow, b: TaskRow, sort: str, field_opt: Option<islands.tasks.Field>, statuses: Vec<TaskStatusRow>, people: Vec<islands.tasks.Person>) -> i64 {
+    if sort == "manual" || sort == "" { return manual_cmp_keys(a, b) }
+    if sort == "due" {
+        let c = cmp_utf8(row_due(a), row_due(b))
+        if c != 0 { return c }
+        let at = row_due_time(a).len() > 0
+        let bt = row_due_time(b).len() > 0
+        if at != bt { return if at { 1 } else { -1 } }
+        return cmp_utf8(row_due_time(a), row_due_time(b))
+    }
+    if sort == "status" {
+        let ar: i64 = 999999
+        let br: i64 = 999999
+        let i: i64 = 0
+        for s in statuses.clone() {
+            if s.slug == a.status { ar = i }
+            if s.slug == b.status { br = i }
+            i += 1
+        }
+        return list_cmp_i64(ar, br)
+    }
+    if sort == "assignee" {
+        return cmp_utf8(assignee_sort_name(a, people.clone()), assignee_sort_name(b, people))
+    }
+    if sort == "title" { return cmp_utf8(fold_case(a.title), fold_case(b.title)) }
+    if sort == "created" { return cmp_utf8(timestamp_key(a.created_at), timestamp_key(b.created_at)) }
+    if sort == "updated" { return cmp_utf8(timestamp_key(a.updated_at), timestamp_key(b.updated_at)) }
+    match field_opt {
+        .Some(f) => {
+            let av = field_value_in_row(a, "f${f.id}")
+            let bv = field_value_in_row(b, "f${f.id}")
+            if f.kind == "select" {
+                let at = field_token(av)
+                let bt = field_token(bv)
+                let ai: i64 = 999999
+                let bi: i64 = 999999
+                let i: i64 = 0
+                for o in f.options.clone() {
+                    if o.id == at { ai = i }
+                    if o.id == bt { bi = i }
+                    i += 1
+                }
+                return list_cmp_i64(ai, bi)
+            }
+            if f.kind == "person" {
+                let an = fold_case(islands.tasks.person_name(people.clone(), raw_opt_i64(av)))
+                let bn = fold_case(islands.tasks.person_name(people, raw_opt_i64(bv)))
+                return cmp_utf8(an, bn)
+            }
+            if f.kind == "number" { return list_cmp_f64(raw_opt_f64(av), raw_opt_f64(bv)) }
+            if f.kind == "checkbox" { return 0 }
+            return cmp_utf8(fold_case(json_python_text(av ?? .Null)), fold_case(json_python_text(bv ?? .Null)))
+        },
+        .None => 0,
+    }
+}
+
+fn sort_valued_rows(rows: Vec<TaskRow>, sort: str, desc: bool, field_opt: Option<islands.tasks.Field>, statuses: Vec<TaskStatusRow>, people: Vec<islands.tasks.Person>) -> Vec<TaskRow> {
+    let arr = rows.clone()
+    arr.sort_by { (a: TaskRow, b: TaskRow) -> std.Ordering => {
+        let c = cmp_task_rows(a.clone(), b.clone(), sort.clone(), field_opt.clone(), statuses.clone(), people.clone())
+        if c == 0 { return ordering(manual_cmp_rows(a, b)) }
+        if desc { ordering(-c) } else { ordering(c) }
+    } }
+    arr
+}
+
+fn sort_section_rows(rows: Vec<TaskRow>, sort: str, desc: bool, field_opt: Option<islands.tasks.Field>, statuses: Vec<TaskStatusRow>, people: Vec<islands.tasks.Person>) -> Vec<TaskRow> {
+    let ordered = sort_manual_rows(rows)
+    if sort == "manual" {
+        if desc { return sort_valued_rows(ordered, "manual", true, .None, statuses, people) }
+        return ordered
+    }
+    let valued: Vec<TaskRow> = []
+    let missing: Vec<TaskRow> = []
+    for t in ordered {
+        if row_missing(t.clone(), sort.clone(), field_opt.clone(), statuses.clone(), people.clone()) { missing.push(t.clone()) }
+        else { valued.push(t.clone()) }
+    }
+    let sorted = sort_valued_rows(valued, sort, desc, field_opt, statuses, people)
+    for t in missing { sorted.push(t.clone()) }
+    sorted
+}
+
+/// Sorts task rows the way the List and Board do: open tasks first, then done.
+pub fn sort_task_rows(rows: Vec<TaskRow>, sort_in: str, sort_dir: str, statuses: Vec<TaskStatusRow>, people: Vec<islands.tasks.Person>, fields: Vec<islands.tasks.Field>) -> Vec<TaskRow> {
+    let sort = sort_in.clone()
+    let field_opt: Option<islands.tasks.Field> = .None
+    if sort.starts_with("field:") {
+        field_opt = field_for_sort_row(sort.clone(), fields)
+        if field_opt is .None { sort = "manual" }
+    }
+    let desc = sort_dir == "desc"
+    let open_rows: Vec<TaskRow> = []
+    let done_rows: Vec<TaskRow> = []
+    for t in rows {
+        if task_done(t.clone()) { done_rows.push(t.clone()) } else { open_rows.push(t.clone()) }
+    }
+    let out = sort_section_rows(open_rows, sort.clone(), desc, field_opt.clone(), statuses.clone(), people.clone())
+    let later = sort_section_rows(done_rows, sort, desc, field_opt, statuses, people)
+    for t in later { out.push(t.clone()) }
+    out
+}
+
+fn tokens_of(tasks: Vec<islands.tasks.Task>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tasks { out.push(islands.tasks.field_token(islands.tasks.field_value_of(t, key.clone()))) }
+    out
+}
+
+/// The tasks sorted by id, as the island looks them up.
+fn by_id(tasks: Vec<islands.tasks.Task>) -> Vec<islands.tasks.Task> {
+    let out = tasks.clone()
+    out.sort_by { (a: islands.tasks.Task, b: islands.tasks.Task) -> std.Ordering => if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal } }
+    out
+}
+
+fn groups_kept(groups: Vec<islands.tasks.Group>) -> Vec<islands.tasks.Group> {
+    let out: Vec<islands.tasks.Group> = []
+    for g in groups { if g.task_ids.len() > 0 { out.push(g.clone()) } }
+    out
+}
+
+fn sorted_ids_for(ids: Vec<i64>, viewer: i64, people: Vec<islands.tasks.Person>) -> Vec<i64> {
+    let keys: Vec<Keyed> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let flag = if id == viewer { "0" } else { "1" }
+        let name = islands.tasks.person_name(people.clone(), id)
+        keys.push(Keyed { idx: i.to_i64(), k1: flag.clone(), k2: fold_case(name), id: i.to_i64() })
+    }
+    let out: Vec<i64> = []
+    for idx in keyed_order(keys) { out.push(ids[idx.to_u64()]) }
+    out
+}
+
+fn sorted_strs_casefold(vals: Vec<str>) -> Vec<str> {
+    let keys: Vec<Keyed> = []
+    for i in 0..vals.len() {
+        keys.push(Keyed { idx: i.to_i64(), k1: fold_case(vals[i].clone()), k2: "", id: i.to_i64() })
+    }
+    let out: Vec<str> = []
+    for idx in keyed_order(keys) { out.push(vals[idx.to_u64()].clone()) }
+    out
+}
+
+fn group_field_select(group_key: str, f: islands.tasks.Field, ids: Vec<i64>, tokens: Vec<str>) -> Vec<islands.tasks.Group> {
+    let out: Vec<islands.tasks.Group> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for o in f.options.clone() {
+        buckets.insert(o.id.clone(), out.len().to_i64())
+        out.push(islands.tasks.Group { key: "${group_key}:${o.id}", label: o.label.clone(), color: o.color.clone(), task_ids: [] })
+    }
+    let none_idx = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "${group_key}:", label: "No ${lower_unicode(f.name)}", color: "", task_ids: [] })
+    for i in 0..ids.len() {
+        let tok = tokens[i].clone()
+        if tok.len() == 0 { out[none_idx.to_u64()].task_ids.push(ids[i]) }
+        match buckets.lookup(tok) {
+            .Some(idx) => out[idx.to_u64()].task_ids.push(ids[i]),
+            .None => {},
+        }
+    }
+    groups_kept(out)
+}
+
+fn group_field_person(group_key: str, f: islands.tasks.Field, ids: Vec<i64>, tokens: Vec<str>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Group> {
+    let seen: Vec<i64> = []
+    let seen_keys: Map<i64, bool> = Map.new<i64, bool>()
+    for tok in tokens.clone() {
+        if tok.len() == 0 { continue }
+        let id: i64 = try { std.num.parse_i64(tok)? } catch { _ => 0 }
+        if seen_keys.lookup(id) is .None { seen_keys.insert(id, true); seen.push(id) }
+    }
+    let sorted = sorted_ids_for(seen, viewer, people.clone())
+    let out: Vec<islands.tasks.Group> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for id in sorted {
+        let tok = "${id}"
+        let label = if id == viewer { "Me".clone() } else { islands.tasks.person_name(people.clone(), id) }
+        buckets.insert(tok.clone(), out.len().to_i64())
+        out.push(islands.tasks.Group { key: "${group_key}:${tok}", label, color: "", task_ids: [] })
+    }
+    let none_idx = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "${group_key}:", label: "No ${lower_unicode(f.name)}", color: "", task_ids: [] })
+    for i in 0..ids.len() {
+        let tok = tokens[i].clone()
+        if tok.len() == 0 { out[none_idx.to_u64()].task_ids.push(ids[i]); continue }
+        match buckets.lookup(tok) {
+            .Some(idx) => out[idx.to_u64()].task_ids.push(ids[i]),
+            .None => {},
+        }
+    }
+    groups_kept(out)
+}
+
+fn group_field_tokens(group_key: str, f: islands.tasks.Field, ids: Vec<i64>, tokens: Vec<str>, people: Vec<islands.tasks.Person>) -> Vec<islands.tasks.Group> {
+    let seen: Vec<str> = []
+    let seen_keys: Map<str, bool> = Map.new<str, bool>()
+    for tok in tokens.clone() {
+        if tok.len() == 0 { continue }
+        if seen_keys.lookup(tok.clone()) is .None { seen_keys.insert(tok.clone(), true); seen.push(tok.clone()) }
+    }
+    let out: Vec<islands.tasks.Group> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for tok in sorted_strs_casefold(seen) {
+        let label = if f.kind == "checkbox" { f.name.clone() } else {
+            let raw: std.json.Value = .Str { value: tok.clone() }
+            let one = islands.tasks.field_text(f.clone(), raw, people.clone())
+            if one.len() > 0 { one } else { tok.clone() }
+        }
+        buckets.insert(tok.clone(), out.len().to_i64())
+        out.push(islands.tasks.Group { key: "${group_key}:${tok}", label, color: "", task_ids: [] })
+    }
+    let none_idx = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "${group_key}:", label: "No ${lower_unicode(f.name)}", color: "", task_ids: [] })
+    for i in 0..ids.len() {
+        let tok = tokens[i].clone()
+        if tok.len() == 0 { out[none_idx.to_u64()].task_ids.push(ids[i]); continue }
+        match buckets.lookup(tok) {
+            .Some(idx) => out[idx.to_u64()].task_ids.push(ids[i]),
+            .None => {},
+        }
+    }
+    groups_kept(out)
+}
+
+fn group_field(group_key: str, f: islands.tasks.Field, tasks: Vec<islands.tasks.Task>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Group> {
+    let key = "f${f.id}"
+    let tokens = tokens_of(tasks.clone(), key)
+    let ids: Vec<i64> = []
+    for t in tasks { ids.push(t.id) }
+    if f.kind == "select" { return group_field_select(group_key, f, ids, tokens) }
+    if f.kind == "person" { return group_field_person(group_key, f, ids, tokens, people, viewer) }
+    group_field_tokens(group_key, f, ids, tokens, people)
+}
+
+fn due_bucket_index(t: islands.tasks.Task, today: str, week_end: str) -> i64 {
+    if t.completed { return 5 }
+    if t.due_date.len() == 0 { return 4 }
+    if t.due_date < today { return 0 }
+    if t.due_date == today { return 1 }
+    if t.due_date <= week_end { return 2 }
+    3
+}
+
+fn groups_by_status(tasks: Vec<islands.tasks.Task>, statuses: Vec<islands.tasks.Status>) -> Vec<islands.tasks.Group> {
+    let out: Vec<islands.tasks.Group> = []
+    let by_slug: Map<str, i64> = Map.new<str, i64>()
+    for s in statuses {
+        by_slug.insert(s.slug.clone(), out.len().to_i64())
+        out.push(islands.tasks.Group { key: "status:${s.slug}", label: s.name.clone(), color: s.color.clone(), task_ids: [] })
+    }
+    let other = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "status:", label: "No status", color: "", task_ids: [] })
+    for t in tasks {
+        match by_slug.lookup(t.status.clone()) {
+            .Some(idx) => out[idx.to_u64()].task_ids.push(t.id),
+            .None => out[other.to_u64()].task_ids.push(t.id),
+        }
+    }
+    groups_kept(out)
+}
+
+fn groups_by_assignee(tasks: Vec<islands.tasks.Task>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Group> {
+    let ids: Vec<i64> = []
+    let seen: Map<i64, bool> = Map.new<i64, bool>()
+    for t in tasks.clone() {
+        let id = t.assignee_id
+        if id > 0 && seen.lookup(id) is .None { seen.insert(id, true); ids.push(id) }
+    }
+    let sorted = sorted_ids_for(ids, viewer, people.clone())
+    let out: Vec<islands.tasks.Group> = []
+    let buckets: Map<i64, i64> = Map.new<i64, i64>()
+    for id in sorted {
+        let label = if id == viewer { "Me".clone() } else { islands.tasks.person_name(people.clone(), id) }
+        buckets.insert(id, out.len().to_i64())
+        out.push(islands.tasks.Group { key: "assignee:${id}", label, color: "", task_ids: [] })
+    }
+    let none_idx = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "assignee:", label: "Unassigned", color: "", task_ids: [] })
+    for t in tasks {
+        if t.assignee_id <= 0 { out[none_idx.to_u64()].task_ids.push(t.id); continue }
+        match buckets.lookup(t.assignee_id) {
+            .Some(idx) => out[idx.to_u64()].task_ids.push(t.id),
+            .None => {},
+        }
+    }
+    groups_kept(out)
+}
+
+fn groups_by_due(tasks: Vec<islands.tasks.Task>, today: str) -> Vec<islands.tasks.Group> {
+    let keys = ["overdue", "today", "this_week", "later", "none", "done"]
+    let labels = ["Overdue", "Today", "Next 7 days", "Later", "No due date", "Done"]
+    let week_end = date_add_days(today.clone(), 7)
+    let out: Vec<islands.tasks.Group> = []
+    for i in 0..6 {
+        out.push(islands.tasks.Group { key: "due:${keys[i]}", label: labels[i].clone(), color: "", task_ids: [] })
+    }
+    for t in tasks {
+        let idx = due_bucket_index(t.clone(), today.clone(), week_end.clone())
+        out[idx.to_u64()].task_ids.push(t.id)
+    }
+    groups_kept(out)
+}
+
+fn groups_by_tag(tasks: Vec<islands.tasks.Task>) -> Vec<islands.tasks.Group> {
+    let seen: Vec<str> = []
+    let seen_keys: Map<str, bool> = Map.new<str, bool>()
+    for t in tasks.clone() {
+        for tag in t.tags.clone() {
+            if seen_keys.lookup(tag.clone()) is .None { seen_keys.insert(tag.clone(), true); seen.push(tag.clone()) }
+        }
+    }
+    let sorted = sorted_strs_casefold(seen)
+    let out: Vec<islands.tasks.Group> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for ti in 0..sorted.len() {
+        let tag = sorted[ti].clone()
+        buckets.insert(tag.clone(), out.len().to_i64())
+        out.push(islands.tasks.Group { key: "tag:${tag}", label: tag.clone(), color: "", task_ids: [] })
+    }
+    let none_idx = out.len().to_i64()
+    out.push(islands.tasks.Group { key: "tag:", label: "Untagged", color: "", task_ids: [] })
+    for t in tasks {
+        if t.tags.len() == 0 { out[none_idx.to_u64()].task_ids.push(t.id); continue }
+        let used: Vec<str> = []
+        for tag in t.tags.clone() {
+            if used.contains(tag.clone()) { continue }
+            used.push(tag.clone())
+            match buckets.lookup(tag) {
+                .Some(idx) => out[idx.to_u64()].task_ids.push(t.id),
+                .None => {},
+            }
+        }
+    }
+    groups_kept(out)
+}
+
+/// Groups tasks for the List.
+pub fn group_page_tasks(tasks: Vec<islands.tasks.Task>, group: str, statuses: Vec<islands.tasks.Status>, people: Vec<islands.tasks.Person>, viewer: i64, today: str, fields: Vec<islands.tasks.Field>) -> Vec<islands.tasks.Group> {
+    if group == "status" { return groups_by_status(tasks, statuses) }
+    if group == "assignee" { return groups_by_assignee(tasks, people, viewer) }
+    if group == "due" { return groups_by_due(tasks, today) }
+    if group == "tag" { return groups_by_tag(tasks) }
+    if group.starts_with("field:") {
+        let pk_txt = group["field:".len()..group.len()].clone()
+        if is_ascii_digits(pk_txt) {
+            let pk: i64 = try { std.num.parse_i64(pk_txt)? } catch { _ => 0 }
+            for f in fields { if f.id == pk { return group_field(group, f, tasks, people, viewer) } }
+        }
+    }
+    let ids: Vec<i64> = []
+    for t in tasks { ids.push(t.id) }
+    [islands.tasks.Group { key: "none:", label: "", color: "", task_ids: ids }]
+}
+
+/// The Board's lanes when it is laid out by one of the workspace's own fields.
+pub fn page_field_lanes(f: islands.tasks.Field, tasks: Vec<islands.tasks.Task>, hidden_keys: Vec<str>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Lane> {
+    let key_f = "f${f.id}"
+    let tokens = tokens_of(tasks.clone(), key_f)
+    let values: Vec<(str, str, str)> = []
+    if f.kind == "select" {
+        for o in f.options.clone() { values.push((o.id.clone(), o.label.clone(), o.color.clone())) }
+    } else if f.kind == "person" {
+        let held: Map<str, bool> = Map.new<str, bool>()
+        for tok in tokens.clone() { held.insert(tok.clone(), true) }
+        let mut_ids: Vec<i64> = []
+        for u in people.clone() {
+            if !u.assignable { continue }
+            if u.id == viewer || held.lookup("${u.id}") is .Some(_) { mut_ids.push(u.id) }
+        }
+        let sorted = sorted_ids_for(mut_ids, viewer, people.clone())
+        for id in sorted {
+            let label = if id == viewer { "Me".clone() } else { islands.tasks.person_name(people.clone(), id) }
+            values.push(("${id}".clone(), label, ""))
+        }
+    } else {
+        values.push(("yes".clone(), "Yes".clone(), ""))
+    }
+    values.push(("".clone(), "No ${lower_unicode(f.name)}".clone(), ""))
+    let lanes: Vec<islands.tasks.Lane> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for raw in values {
+        let value = raw.0.clone()
+        let dom_id = "field:${f.id}:${value}"
+        let collapsed = hidden_keys.contains(dom_id.clone())
+        buckets.insert(value.clone(), lanes.len().to_i64())
+        let color = if raw.2.len() > 0 { "var(--proj-${raw.2})" } else { "" }
+        lanes.push(islands.tasks.Lane {
+            kind: "field", pk: "${f.id}-${if value.len() > 0 { value.clone() } else { "none".clone() }}",
+            dom_id, label: raw.1.clone(), color, task_ids: [], default_status: "",
+            field_id: f.id, field_value: value, collapsed,
+        })
+    }
+    for i in 0..tasks.len() {
+        match buckets.lookup(tokens[i].clone()) {
+            .Some(idx) => lanes[idx.to_u64()].task_ids.push(tasks[i].id),
+            .None => {},
+        }
+    }
+    lanes
+}
+
+pub fn page_status_lanes(statuses: Vec<islands.tasks.Status>, tasks: Vec<islands.tasks.Task>, hidden_keys: Vec<str>) -> Vec<islands.tasks.Lane> {
+    let lanes: Vec<islands.tasks.Lane> = []
+    let buckets: Map<str, i64> = Map.new<str, i64>()
+    for s in statuses {
+        let key = "status:${s.id}"
+        let collapsed = hidden_keys.contains(key.clone())
+        buckets.insert(s.slug.clone(), lanes.len().to_i64())
+        lanes.push(islands.tasks.Lane {
+            kind: "status", pk: "${s.id}", dom_id: key, label: s.name.clone(), color: s.color.clone(),
+            task_ids: [], default_status: s.slug.clone(), collapsed,
+        })
+    }
+    for t in tasks {
+        match buckets.lookup(t.status.clone()) {
+            .Some(idx) => lanes[idx.to_u64()].task_ids.push(t.id),
+            .None => {},
+        }
+    }
+    lanes
+}
+
+/// The page's tasks, sorted by id for the island's lookups.
+pub fn tasks_by_id(tasks: Vec<islands.tasks.Task>) -> Vec<islands.tasks.Task> { by_id(tasks) }

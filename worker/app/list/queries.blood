@@ -1,0 +1,127 @@
+/// What the List and Board read from D1, in one batch: the board, catalogs, saved views, task rows and small counts.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct ListUserRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub kind: str
+    pub assignable: bool
+}
+
+@derive(sql.Row)
+pub struct ListCountRow {
+    pub id: i64
+    pub n: i64
+}
+
+@derive(sql.Row)
+pub struct ListMemberRow {
+    pub workspace_id: i64
+}
+
+@derive(sql.Row)
+pub struct ListSessionRow {
+    pub session_data: str
+}
+
+/// The workspace a board belongs to, as a query.
+pub fn board_workspace(board_id: i64) -> sql.Query {
+    let b = BoardRow.c()
+    sql"SELECT ${b.workspace_id} FROM ${BoardRow.table()} WHERE ${b.id} = $board_id"
+}
+
+/// The workspace of a saved view's board, as a query.
+pub fn saved_view_workspace(pk: i64) -> sql.Query {
+    let sf = SavedFilterRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${b.workspace_id.of("b")} FROM ${SavedFilterRow.table()} sf JOIN ${BoardRow.table()} b ON ${b.id.of("b")} = ${sf.board_id.of("sf")} WHERE ${sf.id.of("sf")} = $pk"
+}
+
+/// The workspace of the board a status lane belongs to, as a query.
+pub fn status_lane_workspace(pk: i64) -> sql.Query {
+    let s = TaskStatusRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${b.workspace_id.of("b")} FROM ${TaskStatusRow.table()} s JOIN ${BoardRow.table()} b ON ${b.workspace_id.of("b")} = ${s.workspace_id.of("s")} WHERE ${s.id.of("s")} = $pk"
+}
+
+/// The workspace of the board a field lane belongs to, as a query.
+pub fn field_lane_workspace(pk: i64) -> sql.Query {
+    let f = TaskFieldRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${b.workspace_id.of("b")} FROM ${TaskFieldRow.table()} f JOIN ${BoardRow.table()} b ON ${b.workspace_id.of("b")} = ${f.workspace_id.of("f")} WHERE ${f.id.of("f")} = $pk"
+}
+
+pub fn ask_page_board(ws: sql.Query) -> sql.Query {
+    let b = BoardRow.c()
+    sql"SELECT ${BoardRow.cols_as("b")} FROM ${BoardRow.table()} b WHERE ${b.workspace_id.of("b")} = (${ws}) LIMIT 1"
+}
+
+pub fn ask_page_saved(ws: sql.Query) -> sql.Query {
+    let sf = SavedFilterRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${SavedFilterRow.cols_as("sf")} FROM ${SavedFilterRow.table()} sf WHERE ${sf.board_id.of("sf")} IN (SELECT ${b.id.of("b")} FROM ${BoardRow.table()} b WHERE ${b.workspace_id.of("b")} = (${ws}))"
+}
+
+pub fn ask_page_saved_for_board(board_id: i64) -> sql.Query {
+    let sf = SavedFilterRow.c()
+    sql"SELECT ${SavedFilterRow.cols_as("sf")} FROM ${SavedFilterRow.table()} sf WHERE ${sf.board_id.of("sf")} = $board_id"
+}
+
+pub fn ask_page_tasks(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.is_archived.of("t")} = 0 ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+pub fn ask_page_blockers(ws: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let b = TaskRow.c()
+    sql"SELECT ${d.blocked_id.of("d")} AS id, COUNT(*) AS n FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${b.id.of("b")} = ${d.blocker_id.of("d")} WHERE ${b.workspace_id.of("b")} = (${ws}) AND ${b.is_archived.of("b")} = 0 AND ${b.completed_at.of("b")} IS NULL GROUP BY ${d.blocked_id.of("d")}"
+}
+
+pub fn ask_page_attachments(ws: sql.Query) -> sql.Query {
+    let a = AttachmentRow.c()
+    let ta = TaskRow.c()
+    sql"SELECT ${a.task_id.of("a")} AS id, COUNT(*) AS n FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} ta ON ${ta.id.of("ta")} = ${a.task_id.of("a")} WHERE ${ta.workspace_id.of("ta")} = (${ws}) GROUP BY ${a.task_id.of("a")}"
+}
+
+/// The people shown in a workspace: its writing members, their agents, assignees and people in person fields.
+pub fn ask_page_users(ws: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    let t = TaskRow.c()
+    let tf = TaskFieldRow.c()
+    let member_ids = sql"${u.id.of("u")} IN (SELECT user_id FROM members)"
+    let parent_member = sql"${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (SELECT user_id FROM members)"
+    let human_member = sql"${u.kind.of("u")} = 'human' AND ${member_ids.clone()}"
+    let assignable = sql"${human_member.clone()} OR ${parent_member.clone()}"
+    let assigned = sql"${u.id.of("u")} IN (SELECT ${t.assignee_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.is_archived.of("t")} = 0 AND ${t.assignee_id.of("t")} IS NOT NULL)"
+    let field_person = sql"${u.id.of("u")} IN (SELECT CAST(je.value AS INTEGER) FROM ${TaskRow.table()} t JOIN json_each(${t.field_values.of("t")}) je JOIN ${TaskFieldRow.table()} tf ON ${tf.workspace_id.of("tf")} = ${t.workspace_id.of("t")} AND ('f' || ${tf.id.of("tf")}) = je.key WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.is_archived.of("t")} = 0 AND ${tf.kind.of("tf")} = 'person' AND CAST(je.value AS INTEGER) > 0)"
+    sql"WITH members(user_id) AS (SELECT user_id FROM ${MembershipRow.table()} WHERE workspace_id = (${ws}) AND role IN ('owner', 'member')) SELECT DISTINCT ${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.kind.of("u")} AS kind, CASE WHEN (${assignable}) THEN 1 ELSE 0 END AS assignable FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${member_ids} OR ${parent_member} OR ${assigned} OR ${field_person})"
+}
+
+pub fn ask_page_member(ws: sql.Query, person: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT ${m.workspace_id} FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws}) AND ${m.user_id} = (${person}) LIMIT 1"
+}
+
+/// Saves the page's session changes (open workspace, the last view and used-up messages) in the page's read batch.
+pub fn ask_list_session_touch(ctx: PageCtx, page_name: str, ws: sql.Query) -> sql.Query {
+    let key = sha256_hex(ctx.session_token)
+    let now = ctx.now_ms / 1000
+    let header_empty = vsuite.trim(ctx.workspace_header).len() == 0
+    let ws_id = sql"(SELECT id FROM w)"
+    let active = if header_empty {
+        sql"CASE WHEN json_valid(session_data) AND COALESCE(CAST(json_extract(session_data, '$.active_workspace_id') AS INTEGER), 0) <> ${ws_id.clone()} THEN json_set(session_data, '$.active_workspace_id', ${ws_id.clone()}) ELSE session_data END"
+    } else { sql"session_data" }
+    let last = sql"CASE WHEN COALESCE(CAST(json_extract(${active.clone()}, '$.vtodo_last_view') AS TEXT), '') <> $page_name THEN json_set(${active.clone()}, '$.vtodo_last_view', $page_name) ELSE ${active.clone()} END"
+    let done = sql"CASE WHEN json_type(${last.clone()}, '$._messages') = 'array' AND json_array_length(${last.clone()}, '$._messages') > 0 THEN json_remove(${last.clone()}, '$._messages') ELSE ${last} END"
+    sql"WITH w(id) AS (SELECT * FROM (${ws})), next(s) AS (SELECT ${done} FROM django_session WHERE session_key = $key AND json_valid(session_data) LIMIT 1) UPDATE django_session SET session_data = (SELECT s FROM next) WHERE session_key = $key AND json_valid(session_data) AND CAST(strftime('%s', expire_date) AS INTEGER) > $now AND EXISTS (SELECT 1 FROM users_user u WHERE u.id = CAST(json_extract(session_data, '$.user_id') AS INTEGER) AND u.is_active = 1) AND EXISTS (SELECT 1 FROM w) AND EXISTS (SELECT 1 FROM boards_board b WHERE b.workspace_id = ${ws_id}) AND EXISTS (SELECT 1 FROM next)"
+}
+
+/// The session as the page's changes left it, read in the same batch after ask_list_session_touch.
+pub fn ask_list_session_text(ctx: PageCtx) -> sql.Query {
+    let s = SessionRow.c()
+    let key = sha256_hex(ctx.session_token)
+    sql"SELECT ${s.session_data} FROM ${SessionRow.table()} WHERE ${s.session_key} = $key LIMIT 1"
+}
