@@ -7,6 +7,7 @@ pub const ICAL_RECUR_FROM: str = "X-VTODO-RECUR-FROM"
 pub const ICAL_DURATION: str = "X-VTODO-DURATION"
 pub const ICAL_ARCHIVED: str = "X-VTODO-ARCHIVED"
 pub const ICAL_MAX_BYTES: i64 = 2097152
+pub const ICAL_NOT_FILE: str = "That isn't an iCalendar (.ics) file."
 
 pub struct IcalProp {
     pub name: str
@@ -114,42 +115,58 @@ fn ical_tag_text(v: std.json.Value) -> str {
     }
 }
 
-/// Format one workspace's tasks (JSON array from the object) as an .ics document.
-pub fn ical_render(tasks: Vec<std.json.Value>, zone_in: str, today: str) -> str {
+/// A task as the .ics export writes it.
+@derive(sql.Row)
+pub struct IcalTask {
+    pub title: str = ""
+    pub notes: str = ""
+    pub tags: str = "[]"
+    pub ical_uid: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub due_date: Option<str> = .None
+    pub due_time: Option<str> = .None
+    pub duration_minutes: Option<i64> = .None
+    pub completed_at: Option<str> = .None
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_from: str = "completion"
+    pub is_archived: bool = false
+}
+
+/// Formats one workspace's tasks as an .ics document.
+pub fn ical_render_tasks(tasks: Vec<IcalTask>, zone_in: str, today: str) -> str {
     let lines: Vec<str> = [
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:${ICAL_PRODID}", "CALSCALE:GREGORIAN",
     ]
     let zone = if zone_in.len() > 0 && zone_valid(zone_in) { zone_in } else { "UTC" }
     let _ = today
-    for i in 0..tasks.len() {
-        let task = tasks[i].clone()
+    for task in tasks {
         lines.push("BEGIN:VTODO")
-        lines.push("UID:${ical_escape(str_arg(task, "ical_uid", ""))}")
-        lines.push("DTSTAMP:${ical_timestamp(str_arg(task, "updated_at", ""))}")
-        lines.push("CREATED:${ical_timestamp(str_arg(task, "created_at", ""))}")
-        lines.push("SUMMARY:${ical_escape(str_arg(task, "title", ""))}")
-        let notes = str_arg(task, "notes", "")
-        if notes.len() > 0 { lines.push("DESCRIPTION:${ical_escape(notes)}") }
-        let tags_val = json_at(task, "tags")
+        lines.push("UID:${ical_escape(task.ical_uid)}")
+        lines.push("DTSTAMP:${ical_timestamp(task.updated_at)}")
+        lines.push("CREATED:${ical_timestamp(task.created_at)}")
+        lines.push("SUMMARY:${ical_escape(task.title)}")
+        if task.notes.len() > 0 { lines.push("DESCRIPTION:${ical_escape(task.notes)}") }
         let tag_parts: Vec<str> = []
-        if tags_val is .List { items } {
-            for k in 0..items.len() {
-                let ts = ical_tag_text(items[k].clone())
-                if ts.len() > 0 { tag_parts.push(ical_escape(ts)) }
+        if parse_json(task.tags) is .Some(tags_val) {
+            if tags_val is .List { items } {
+                for i in 0..items.len() {
+                    let ts = ical_tag_text(items[i].clone())
+                    if ts.len() > 0 { tag_parts.push(ical_escape(ts)) }
+                }
             }
         }
         if tag_parts.len() > 0 { lines.push("CATEGORIES:${std.text.join(tag_parts, ",")}") }
-        let due_date = str_arg(task, "due_date", "")
-        let due_time = str_arg(task, "due_time", "")
-        let completed = if json_at(task, "completed_at") is .Null { "" } else { str_arg(task, "completed_at", "") }
-        let rec_days = i64_arg(task, "recurrence_days", 0)
-        let rec_from = str_arg(task, "recurrence_from", "completion")
+        let due_date = task.due_date ?? ""
+        let due_time = task.due_time ?? ""
+        let completed = task.completed_at ?? ""
+        let rec_days = task.recurrence_days ?? 0
         let recurs = rec_days > 0 && completed.len() == 0
         if recurs {
             if due_date.len() > 0 {
                 lines.push(ical_due_line("DTSTART", due_date, due_time, zone))
             } else {
-                let created = str_arg(task, "created_at", "")
+                let created = task.created_at
                 let cdate = if created.len() >= 10 { created[0..10].clone() } else { "1970-01-01" }
                 lines.push("DTSTART;VALUE=DATE:${ical_date(cdate)}")
             }
@@ -157,7 +174,7 @@ pub fn ical_render(tasks: Vec<std.json.Value>, zone_in: str, today: str) -> str 
         if due_date.len() > 0 { lines.push(ical_due_line("DUE", due_date, due_time, zone)) }
         if recurs {
             lines.push("RRULE:FREQ=DAILY;INTERVAL=${rec_days}")
-            if rec_from == "completion" { lines.push("${ICAL_RECUR_FROM}:COMPLETION") }
+            if task.recurrence_from == "completion" { lines.push("${ICAL_RECUR_FROM}:COMPLETION") }
         }
         if completed.len() > 0 {
             lines.push("STATUS:COMPLETED")
@@ -165,15 +182,41 @@ pub fn ical_render(tasks: Vec<std.json.Value>, zone_in: str, today: str) -> str 
         } else {
             lines.push("STATUS:NEEDS-ACTION")
         }
-        let dur = i64_arg(task, "duration_minutes", 0)
+        let dur = task.duration_minutes ?? 0
         if dur > 0 { lines.push("${ICAL_DURATION}:${ical_duration(dur)}") }
-        if value_bool(json_at(task, "is_archived")) ?? false { lines.push("${ICAL_ARCHIVED}:TRUE") }
+        if task.is_archived { lines.push("${ICAL_ARCHIVED}:TRUE") }
         lines.push("END:VTODO")
     }
     lines.push("END:VCALENDAR")
     let out = std.text.join([ical_fold_line(line) for line in lines], "\r\n")
     out.push("\r\n")
     out
+}
+
+fn ical_task_from_json(task: std.json.Value) -> IcalTask {
+    let due_date = str_arg(task, "due_date", "")
+    let due_time = str_arg(task, "due_time", "")
+    let completed = if json_at(task, "completed_at") is .Null { "" } else { str_arg(task, "completed_at", "") }
+    let duration: Option<i64> = if json_at(task, "duration_minutes") is .Null { .None } else { .Some(i64_arg(task, "duration_minutes", 0)) }
+    let rec_days: Option<i64> = if json_at(task, "recurrence_days") is .Null { .None } else { .Some(i64_arg(task, "recurrence_days", 0)) }
+    IcalTask {
+        title: str_arg(task, "title", ""), notes: str_arg(task, "notes", ""),
+        tags: json_encode_value(json_at(task, "tags"), false),
+        ical_uid: str_arg(task, "ical_uid", ""),
+        created_at: str_arg(task, "created_at", ""), updated_at: str_arg(task, "updated_at", ""),
+        due_date: if due_date.len() > 0 { .Some(due_date) } else { .None },
+        due_time: if due_time.len() > 0 { .Some(due_time) } else { .None },
+        duration_minutes: duration,
+        completed_at: if completed.len() > 0 { .Some(completed) } else { .None },
+        recurrence_days: rec_days,
+        recurrence_from: str_arg(task, "recurrence_from", "completion"),
+        is_archived: value_bool(json_at(task, "is_archived")) ?? false,
+    }
+}
+
+/// Format one workspace's tasks (JSON array from the object) as an .ics document.
+pub fn ical_render(tasks: Vec<std.json.Value>, zone_in: str, today: str) -> str {
+    ical_render_tasks([ical_task_from_json(t) for t in tasks], zone_in, today)
 }
 
 // ── Import parsing ───────────────────────────────────────────────────────────

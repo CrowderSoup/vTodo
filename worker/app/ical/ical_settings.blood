@@ -1,0 +1,82 @@
+/// The Settings pages for importing and exporting .ics files.
+namespace vtodo
+
+/// What import's form sent: a multipart file, or the preview form sent again with `confirm`.
+struct ChosenIcs {
+    pub name: str = ""
+    pub text: str = ""
+    pub problem: str = ""
+}
+
+fn chosen_ics(ctx: PageCtx, confirmed: bool, form: str) -> ChosenIcs {
+    if confirmed {
+        return ChosenIcs { name: cf.form_param(form, "filename") ?? "", text: cf.form_param(form, "ics") ?? "" }
+    }
+    let parts = multipart_parts(ctx.req.body, ctx.req.header("content-type") ?? "")
+    let .Some(file) = form_file(parts, "file") else { return ChosenIcs { problem: "Choose an .ics file to import." } }
+    if file.data.len().to_i64() > ICAL_MAX_BYTES { return ChosenIcs { problem: "That file is too big. The limit is 2 MB." } }
+    let text = try { std.text.from_utf8(file.data)? } catch { _ => return ChosenIcs { problem: "That file isn't UTF-8 text, so it can't be an .ics file." } }
+    ChosenIcs { name: file.filename.clone(), text: if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text } }
+}
+
+fn preview_page(mut v: Visit, mut trip: cf.Trip, work: ImportWork, name: str, ics: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    v.shows_messages = true
+    let tasks: Vec<ImportedTask> = [ImportedTask { title: p.title.clone(), action: p.action.clone(), changes: p.changes.clone(), reason: p.reason.clone() } for p in work.plans]
+    let preview = ImportPreview {
+        summary: work.summary(), created: work.created, updated: work.updated, warnings: work.warnings.clone(), tasks,
+    }
+    let is_admin = v.visitor.is_site_admin
+    let shell = v.shell()
+    let of = Settings { workspace: WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() } }
+    let html = app_page(v.ctx.clone(), "Import preview — vTodo", shell, v.person(), "page-settings") { w =>
+        settings_view("board", is_admin, mut w) { w => import_view(preview, name, ics, of, mut w) }
+    }
+    let res = html_page(200, html, v.ctx.origin, true)
+    v.finish(mut trip, res)?
+}
+
+/// `/settings/import/`: a preview for a file, then the import of the confirmed one.
+pub fn settings_import_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ctx = ctx.clone()
+    ctx.workspace_header = ""
+    let (v, _) = visit(ctx, mut trip, [])?
+    if ctx.method != "POST" {
+        if ctx.method == "GET" || ctx.method == "HEAD" {
+            return v.finish(mut trip, page_redirect("/settings/board/", ctx.origin))?
+        }
+        return other_method(ctx, "GET, POST, HEAD, OPTIONS")
+    }
+    if !v.active.can_write() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let confirmed = (cf.form_param(form, "confirm") ?? "") == "1"
+    let chosen = chosen_ics(ctx, confirmed, form)
+    if chosen.problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", chosen.problem)? }
+    let parsed = ical_parse_typed(chosen.text, v.visitor.timezone)
+    if !parsed.ok { fail v.problem(mut trip, "/settings/board/", ICAL_NOT_FILE)? }
+    let work = plan_import(v.active, v.visitor.id, parsed, "web", !confirmed, request_time(ctx.req), mut trip)?
+    if !confirmed { return preview_page(mut v, mut trip, work, chosen.name, chosen.text)? }
+    let filename = if chosen.name.len() == 0 { "the file" } else { chosen.name }
+    v.say("Imported ${filename}: ${work.summary()}.")
+    let warnings = work.warnings
+    for i in 0..warnings.len() {
+        if i >= 5 { break }
+        v.say_warning(warnings[i])
+    }
+    if warnings.len() > 5 { v.say_warning("…and ${warnings.len() - 5} more warnings.") }
+    let writes = work.writes
+    let changed = work.changed
+    v.go(mut trip, "/settings/board/", [], changed, writes)?
+}
+
+/// `/settings/export.ics`: every task in the active workspace as an .ics file.
+pub fn settings_export_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ctx = ctx.clone()
+    ctx.workspace_header = ""
+    let (v, a) = visit(ctx, mut trip, [ask_export_tasks_in(asked_workspace(ctx))])?
+    if ctx.method != "GET" && ctx.method != "HEAD" { return other_method(ctx, "GET, HEAD, OPTIONS") }
+    let tasks = a.rows<IcalTask>()?
+    let (filename, body) = calendar_file(tasks, v.active.name, v.visitor.timezone, ctx.now_ms)
+    let res = text_page(200, body, ICAL_CONTENT_TYPE, ctx.origin, true, true, "")
+    res.headers.set("content-disposition", "attachment; filename=\"${filename}\"")
+    v.finish(mut trip, res)?
+}
