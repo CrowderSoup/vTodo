@@ -41,6 +41,7 @@ export async function startD1({ env = {}, rows = [], port } = {}) {
 			dev: offline,
 			config: {
 				name: "vtodo", compatibilityDate: "2026-12-22",
+				assets: { directory: path.join(root, "build/public"), hasUserWorker: true },
 				manifest: {
 					mainModule: "entry.js",
 					modules: {
@@ -48,7 +49,7 @@ export async function startD1({ env = {}, rows = [], port } = {}) {
 						"build/steps.wasm": { type: "wasm", contents: fs.readFileSync(path.join(root, "build/steps.wasm")) },
 					},
 				},
-				env: { DB: { type: "d1", id: "vtodo" }, ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { type: "text", value }])) },
+				env: { DB: { type: "d1", id: "vtodo" }, ASSETS: { type: "assets" }, ...Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { type: "text", value }])) },
 			},
 		}],
 	});
