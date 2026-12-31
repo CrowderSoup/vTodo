@@ -1,0 +1,266 @@
+/// Building the List and Board page from the typed rows read in one batch.
+namespace vtodo
+
+pub struct ListRows {
+    pub board: BoardRow,
+    pub statuses: Vec<TaskStatusRow>,
+    pub fields: Vec<TaskFieldRow>,
+    pub users: Vec<ListUserRow>,
+    pub projects: Vec<ProjectRow>,
+    pub saved: Vec<SavedFilterRow>,
+    pub tasks: Vec<TaskRow>,
+    pub blockers: Map<i64, i64>,
+    pub attachments: Map<i64, i64>,
+}
+
+fn count_map(rows: Vec<ListCountRow>) -> Map<i64, i64> {
+    let out = Map.new<i64, i64>()
+    for r in rows { out.insert(r.id, r.n) }
+    out
+}
+
+/// Reads everything after the board and the caller's membership.
+pub fn read_list_rows(board: BoardRow, mut a: cf.Answers) -> ListRows fails { cf.Stop } {
+    ListRows {
+        board: board.clone(), statuses: a.rows<TaskStatusRow>()?, fields: a.rows<TaskFieldRow>()?,
+        users: a.rows<ListUserRow>()?, projects: a.rows<ProjectRow>()?, saved: a.rows<SavedFilterRow>()?,
+        tasks: a.rows<TaskRow>()?, blockers: count_map(a.rows<ListCountRow>()?),
+        attachments: count_map(a.rows<ListCountRow>()?),
+    }
+}
+
+fn scope_tags_of(tasks: Vec<TaskRow>) -> Vec<str> {
+    let seen = Map.new<str, bool>()
+    for t in tasks { for tag in view_tags(t.tags.clone()) { seen.insert(tag.clone(), true) } }
+    let out = seen.keys()
+    out.sort_by { (a: str, b: str) -> std.Ordering => utf8_order(a, b) }
+    out
+}
+
+fn list_task_of(r: TaskRow, blockers: Map<i64, i64>, attachments: Map<i64, i64>) -> islands.tasks.Task {
+    let completed_at = r.completed_at.clone() ?? ""
+    islands.tasks.Task {
+        id: r.id, title: r.title.clone(), status: r.status.clone(),
+        due_date: r.due_date.clone() ?? "", due_time: r.due_time.clone() ?? "",
+        tags: view_tags(r.tags.clone()), completed: completed_at.len() > 0,
+        previous_status: r.previous_status.clone(), recurrence_days: r.recurrence_days ?? 0,
+        project_id: r.project_id ?? 0, assignee_id: r.assignee_id ?? 0,
+        field_values: if r.field_values.len() > 0 { r.field_values.clone() } else { "{}".clone() },
+        field_reasons: if r.field_reasons.len() > 0 { r.field_reasons.clone() } else { "{}".clone() },
+        blocker_count: blockers.lookup(r.id) ?? 0, attach_count: attachments.lookup(r.id) ?? 0,
+    }
+}
+
+fn page_choice(value: str, label: str) -> islands.tasks.Choice { islands.tasks.Choice { value: value.clone(), label: label.clone() } }
+
+pub fn page_sort_options(fields: Vec<islands.tasks.Field>, for_board: bool) -> Vec<islands.tasks.Choice> {
+    let base: Vec<(str, str)> = [("manual", "Board order"), ("due", "Due date"), ("status", "Status"),
+        ("assignee", "Assignee"), ("title", "Title"), ("created", "Created"), ("updated", "Updated")]
+    let out = [page_choice(opt.0, opt.1) for opt in base if !(for_board && opt.0 == "status")]
+    for f in fields { out.push(page_choice("field:${f.id}", f.name)) }
+    out
+}
+
+fn usable_field(f: islands.tasks.Field) -> bool { f.kind == "select" || f.kind == "person" || f.kind == "checkbox" }
+
+fn options_with_fields(base: Vec<(str, str)>, fields: Vec<islands.tasks.Field>) -> Vec<islands.tasks.Choice> {
+    let out = [page_choice(pair.0, pair.1) for pair in base]
+    for f in fields {
+        if usable_field(f.clone()) { out.push(page_choice("field:${f.id}", f.name.clone())) }
+    }
+    out
+}
+
+pub fn page_group_options(fields: Vec<islands.tasks.Field>) -> Vec<islands.tasks.Choice> {
+    let base: Vec<(str, str)> = [("none", "Nothing"), ("status", "Status"), ("assignee", "Assignee"),
+        ("due", "Due date"), ("tag", "Tag")]
+    options_with_fields(base, fields)
+}
+
+pub fn page_column_options(fields: Vec<islands.tasks.Field>) -> Vec<islands.tasks.Choice> {
+    options_with_fields([("status", "Status")], fields)
+}
+
+pub fn page_column_field(fields: Vec<islands.tasks.Field>, columns: str) -> Option<islands.tasks.Field> {
+    let .Some(pk) = field_key_id(columns) else { return .None }
+    for f in fields {
+        if f.id == pk && usable_field(f.clone()) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// The first done status, and the first that isn't.
+pub fn page_status_slugs(statuses: Vec<islands.tasks.Status>) -> (str, str) {
+    let done = [s.slug.clone() for s in statuses.clone() if s.is_done]
+    let active = [s.slug.clone() for s in statuses if !s.is_done]
+    let done_slug = if done.len() > 0 { done[0].clone() } else { "done".clone() }
+    let active_slug = if active.len() > 0 { active[0].clone() } else { "todo".clone() }
+    (done_slug, active_slug)
+}
+
+pub fn page_board_ignores() -> Vec<str> {
+    ["sort", "sort_dir", "group", "collapsed_groups", "hidden_lanes", "hidden_props", "columns", "show_done"]
+}
+
+pub fn page_filter(f: TaskFilter) -> islands.tasks.Filter {
+    islands.tasks.Filter {
+        tags: f.tags.clone(), exclude_tags: f.exclude_tags.clone(), due: f.due.clone(), q: f.q.clone(),
+        hidden_lanes: f.hidden_lanes.clone(), show_done: f.show_done, sort: f.sort.clone(), sort_dir: f.sort_dir.clone(),
+        group: f.group.clone(), collapsed_groups: f.collapsed_groups.clone(), project: f.project.clone(),
+        fields: [islands.tasks.FieldValues { key: key.clone(), values: values.clone() } for (key, values) in f.fields.entries()],
+        hidden_props: f.hidden_props.clone(), columns: f.columns.clone(),
+    }
+}
+
+struct ListState {
+    filter: TaskFilter,
+    fields: Vec<islands.tasks.Field>,
+    statuses: Vec<islands.tasks.Status>,
+    people: Vec<islands.tasks.Person>,
+    projects: Vec<islands.tasks.Project>,
+    saved_sorted: Vec<SavedFilterRow>,
+    saved: Vec<islands.tasks.Saved>,
+    active_saved_name: str,
+    active_count: i64,
+    done_slug: str,
+    active_slug: str,
+}
+
+struct ListLayout {
+    groups: Vec<islands.tasks.Group>,
+    lanes: Vec<islands.tasks.Lane>,
+    sort_options: Vec<islands.tasks.Choice>,
+    group_options: Vec<islands.tasks.Choice>,
+    column_options: Vec<islands.tasks.Choice>,
+    layout_columns: str,
+}
+
+fn list_state(rows: ListRows, filter: TaskFilter, view: islands.tasks.ViewKind) -> ListState {
+    let fields = [islands.tasks.Field {
+        id: f.id, name: f.name.clone(), kind: f.kind.clone(),
+        options: [islands.tasks.FieldOption { id: o.id.clone(), label: o.label.clone(), color: o.color.clone() } for o in f.options],
+        ask_reason: f.ask_reason, order: f.order,
+    } for f in field_views(rows.fields)]
+    let statuses = [islands.tasks.Status {
+        id: s.id, name: s.name.clone(), slug: s.slug.clone(), order: s.order,
+        color: s.color.clone(), is_done: s.is_done,
+    } for s in rows.statuses]
+    let sorted_users = rows.users.clone()
+    sorted_users.sort_by { (a: ListUserRow, b: ListUserRow) -> std.Ordering => {
+        let kind = cmp_utf8(sort_key(a.kind.clone()), sort_key(b.kind.clone()))
+        if kind != 0 { return if kind < 0 { .Less } else { .Greater } }
+        let name = cmp_utf8(sort_key(a.display_name.clone()), sort_key(b.display_name.clone()))
+        if name != 0 { return if name < 0 { .Less } else { .Greater } }
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    } }
+    let people = [islands.tasks.Person {
+        id: u.id, username: u.username.clone(), display_name: u.display_name.clone(),
+        kind: u.kind.clone(), assignable: u.assignable,
+    } for u in sorted_users]
+    let projects = [islands.tasks.Project {
+        id: p.id, name: p.name.clone(), color: p.color.clone(), is_archived: p.is_archived,
+    } for p in rows.projects]
+    let saved_sorted = saved_rows_sorted(rows.saved)
+    let ignores: Vec<str> = if view is .List { ["hidden_lanes"] } else { page_board_ignores() }
+    let active_saved_name = matching_saved_row_name(filter.clone(), saved_sorted.clone(), ignores.clone())
+    let saved = [
+        islands.tasks.Saved { id: s.id, name: s.name.clone(), current: s.name == active_saved_name }
+        for s in saved_sorted.clone()
+    ]
+    let active_count = active_filter_count(filter.clone(), ignores)
+    let (done_slug, active_slug) = page_status_slugs(statuses.clone())
+    ListState {
+        filter: filter.clone(), fields, statuses, people, projects, saved_sorted, saved,
+        active_saved_name, active_count, done_slug, active_slug,
+    }
+}
+
+fn list_layout(state: ListState, tasks: Vec<islands.tasks.Task>, view: islands.tasks.ViewKind,
+    viewer: i64, today: str) -> ListLayout {
+    if view is .List {
+        let raw = group_page_tasks(tasks, state.filter.group.clone(), state.statuses.clone(),
+            state.people.clone(), viewer, today, state.fields.clone())
+        let groups = [islands.tasks.Group {
+            key: raw[i].key.clone(), dom_id: "list-group-${i}", label: raw[i].label.clone(),
+            color: raw[i].color.clone(), task_ids: raw[i].task_ids.clone(),
+            collapsed: state.filter.collapsed_groups.contains(raw[i].key.clone()),
+        } for i in 0..raw.len()]
+        return ListLayout {
+            groups, lanes: [],
+            sort_options: page_sort_options(state.fields.clone(), false),
+            group_options: page_group_options(state.fields.clone()),
+            column_options: [], layout_columns: "status".clone(),
+        }
+    }
+    let cf = page_column_field(state.fields.clone(), state.filter.columns.clone())
+    let layout_columns = match cf.clone() {
+        .Some(fld) => "field:${fld.id}",
+        .None => "status".clone(),
+    }
+    let lanes = match cf {
+        .Some(fld) => page_field_lanes(fld, tasks, state.filter.hidden_lanes.clone(), state.people.clone(), viewer),
+        .None => page_status_lanes(state.statuses.clone(), tasks, state.filter.hidden_lanes.clone()),
+    }
+    let is_sorted = state.filter.sort != "manual"
+    for i in 0..lanes.len() { lanes[i].sorted = is_sorted }
+    ListLayout {
+        groups: [], lanes,
+        sort_options: page_sort_options(state.fields.clone(), true),
+        group_options: [], column_options: page_column_options(state.fields.clone()),
+        layout_columns,
+    }
+}
+
+fn shell_and_current(v: Visit, rows: ListRows, filter: TaskFilter, saved_sorted: Vec<SavedFilterRow>) -> (Shell, i64) {
+    let shell_scope = filter.project.clone()
+    let current: i64 = 0
+    if shell_scope.len() > 0 && shell_scope != "inbox" {
+        let pid: i64 = try { std.num.parse_i64(shell_scope.clone())? } catch { _ => 0 }
+        for p in rows.projects.clone() { if p.id == pid { current = pid } }
+        if current == 0 { shell_scope = "" }
+    }
+    let saved_views = [SavedView { id: s.id, name: s.name.clone() } for s in saved_sorted]
+    (v.list_shell(rows.board.workspace_id, shell_scope, saved_views), current)
+}
+
+/// Builds the island's page and the shell around it.
+pub fn list_page_and_shell(v: Visit, rows: ListRows, filter: TaskFilter, view: islands.tasks.ViewKind,
+    filter_today: str) -> (islands.tasks.Page, Shell) {
+    let state = list_state(rows.clone(), filter, view)
+    let scoped: Vec<TaskRow> = [t.clone() for t in rows.tasks.clone() if filter_row_in_project(state.filter.clone(), t.clone())]
+    let total = scoped.len().to_i64()
+    let done_rows: Vec<TaskRow> = [t.clone() for t in scoped.clone() if t.completed_at is .Some(_)]
+    let done = done_rows.len().to_i64()
+    let scope_tags = scope_tags_of(scoped.clone())
+    let candidates: Vec<TaskRow> = [
+        t.clone() for t in scoped
+        if !(view is .List && !state.filter.show_done && t.completed_at is .Some(_))
+            && task_row_matches(state.filter.clone(), t.clone(), filter_today.clone())
+    ]
+    let ordered = if view is .List || state.filter.sort != "manual" {
+        sort_task_rows(candidates, state.filter.sort.clone(), state.filter.sort_dir.clone(),
+            rows.statuses.clone(), state.people.clone(), state.fields.clone())
+    } else { candidates }
+    let task_models = [list_task_of(r, rows.blockers.clone(), rows.attachments.clone()) for r in ordered]
+    let visible = task_models.len().to_i64()
+    let menu = filter_menu(state.filter.clone(), state.fields.clone(), state.people.clone(), v.visitor.id, scope_tags, true)
+    let layout = list_layout(state.clone(), task_models.clone(), view, v.visitor.id, v.today.clone())
+    let (shell, current) = shell_and_current(v, rows.clone(), state.filter.clone(), state.saved_sorted)
+    let bulk_spaces = [islands.tasks.BulkSpace {
+        ws_id: space.ws_id, name: space.name.clone(),
+        projects: [islands.tasks.BulkProject { id: p.id, name: p.name.clone() } for p in space.projects],
+    } for space in shell.project_nav if space.can_write]
+    let page = islands.tasks.Page {
+        view, board_id: rows.board.id, can_write: shell.can_write_workspace,
+        can_admin: v.active.can_admin(), active_workspace_name: v.active.name.clone(),
+        project_scope: state.filter.project.clone(), current_project_id: current, user_id: v.visitor.id,
+        filter: page_filter(state.filter.clone()), menu, saved: state.saved,
+        statuses: state.statuses, projects: state.projects, people: state.people, fields: state.fields,
+        bulk_spaces, tasks: tasks_by_id(task_models), groups: layout.groups, lanes: layout.lanes,
+        sort_options: layout.sort_options, group_options: layout.group_options, column_options: layout.column_options,
+        layout_columns: layout.layout_columns, active_count: state.active_count, active_saved_name: state.active_saved_name,
+        total_tasks: total, visible_tasks: visible, hidden_tasks: total - visible, done_tasks: done,
+        done_slug: state.done_slug, active_slug: state.active_slug, today: v.today.clone(), toast: "",
+    }
+    (page, shell)
+}

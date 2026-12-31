@@ -506,3 +506,69 @@ pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { s
         user: .Some(user_out), shell: .Some(shell), page: .Some(page_out),
     })
 }
+
+pub fn filter_in_project(f: TaskFilter, task: ViewTask) -> bool {
+    if f.project == "inbox" { return task.project_id == 0 }
+    if f.project.len() > 0 {
+        let pid: i64 = try { std.num.parse_i64(f.project)? } catch { _ => 0 }
+        return task.project_id == pid
+    }
+    true
+}
+
+/// Whether a task read for the panel page matches the filter.
+pub fn filter_matches(f: TaskFilter, task: ViewTask, today: str) -> bool {
+    if !filter_in_project(f.clone(), task.clone()) { return false }
+    if f.tags.len() > 0 && !task_has_tags(task.clone(), f.tags.clone()) { return false }
+    if f.exclude_tags.len() > 0 && task_has_any_tag(task.clone(), f.exclude_tags.clone()) { return false }
+    if !any_due_matches(f.due.clone(), task.due_date.clone(), today.clone()) { return false }
+    for (key, wanted) in f.fields.entries() {
+        if !wanted.contains(task_token(task.clone(), key)) { return false }
+    }
+    query_matches(f.q.clone(), task.title.clone(), task.notes.clone())
+}
+
+/// Whether two JSON values are equal, ignoring the order of object keys.
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Number { value: av } => match b {
+            .Number { value: bv } => {
+                let af = try { std.num.parse_f64(av.text)? } catch { _ => return av.text == bv.text }
+                let bf = try { std.num.parse_f64(bv.text)? } catch { _ => return av.text == bv.text }
+                af == bf
+            },
+            _ => false,
+        },
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !json_same(ai[i].clone(), bi[i].clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let found = false
+                    for j in 0..bk.len() {
+                        if ak[i] == bk[j] {
+                            if !json_same(av[i].clone(), bv[j].clone()) { return false }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
