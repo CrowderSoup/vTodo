@@ -48,7 +48,7 @@ fn edited_title(ask: TaskEdit, old_title: str) -> str fails { TaskRefused } {
         .Some(raw) => {
             let x = vsuite.trim(raw)
             if x.len() == 0 { fail task_no("title_blank") }
-            if std.text.char_count(x.clone()) > 500 { fail task_no("title_too_long") }
+            if std.text.char_count(x) > 500 { fail task_no("title_too_long") }
             x
         },
         .None => old_title.clone(),
@@ -58,26 +58,26 @@ fn edited_title(ask: TaskEdit, old_title: str) -> str fails { TaskRefused } {
 fn edited_due(ask: TaskEdit, old_date: str, old_time: str) -> (str, str) fails { TaskRefused } {
     let due_date = match ask.due_date {
         .Unchanged => old_date.clone(),
-        .Clear => "".clone(),
+        .Clear => "",
         .Set(v) => {
             let x = vsuite.trim(v)
-            if x.len() > 0 && !is_iso_date(x.clone()) { fail task_no("bad_due_date") }
+            if x.len() > 0 && !is_iso_date(x) { fail task_no("bad_due_date") }
             x
         },
     }
     let due_time = match ask.due_time {
         .Unchanged => old_time.clone(),
-        .Clear => "".clone(),
+        .Clear => "",
         .Set(v) => {
             let raw = vsuite.trim(v)
-            if raw.len() == 0 { "".clone() } else {
-                let .Some(norm) = clean_time(raw.clone()) else { fail task_no("bad_due_time") }
-                if !is_time(norm.clone()) { fail task_no("bad_due_time") }
+            if raw.len() == 0 { "" } else {
+                let .Some(norm) = clean_time(raw) else { fail task_no("bad_due_time") }
+                if !is_time(norm) { fail task_no("bad_due_time") }
                 norm
             }
         },
     }
-    if due_date.len() == 0 { (due_date, "".clone()) } else { (due_date, due_time) }
+    if due_date.len() == 0 { (due_date, "") } else { (due_date, due_time) }
 }
 
 fn edited_duration(ask: TaskEdit, old_duration: i64) -> i64 fails { TaskRefused } {
@@ -147,22 +147,22 @@ fn edited_move_status(ws: i64, ask: TaskEdit, old_status: str) -> str needs { sq
     match ask.status {
         .Some(raw) => {
             let x = vsuite.trim(raw)
-            if x.len() == 0 || is_done_status(ws, x.clone())? is .None {
+            if x.len() == 0 || is_done_status(ws, x)? is .None {
                 fail TaskRefused { code: "invalid_status", message: "'${x}' is not a valid status for this task." }
             }
-            if x != old_status { x } else { "".clone() }
+            if x != old_status { x } else { "" }
         },
-        .None => "".clone(),
+        .None => "",
     }
 }
 
 /// The task as the edit leaves it. Everything is checked here, before the first write.
 fn edited_task(task: TaskRow, ask: TaskEdit) -> TaskRow needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let title = edited_title(ask, task.title.clone())?
+    let title = edited_title(ask, task.title)?
     let (due_date, due_time) = edited_due(ask, task.due_date ?? "", task.due_time ?? "")?
     let duration = edited_duration(ask, task.duration_minutes ?? -1)?
     let recurrence_days = edited_recurrence_days(ask, task.recurrence_days ?? -1)?
-    let recurrence_from = edited_recurrence_from(ask, task.recurrence_from.clone())?
+    let recurrence_from = edited_recurrence_from(ask, task.recurrence_from)?
     let project_id = edited_project(task.workspace_id, ask, task.project_id ?? 0)?
     let assignee_id = edited_assignee(task.workspace_id, ask, task.assignee_id ?? 0)?
     TaskRow {
@@ -206,7 +206,7 @@ fn record_edit_history(before: TaskRow, after: TaskRow, ask: TaskEdit) needs { s
     if before.duration_minutes != after.duration_minutes {
         edits.push(FieldEdit { name: "duration_minutes", old: number_text(before.duration_minutes), new: number_text(after.duration_minutes) })
     }
-    if before.tags != after.tags { edits.push(FieldEdit { name: "tags", old: tags_text(before.tags.clone()), new: tags_text(after.tags.clone()) }) }
+    if before.tags != after.tags { edits.push(FieldEdit { name: "tags", old: tags_text(before.tags), new: tags_text(after.tags) }) }
     let (old_project, new_project) = (before.project_id ?? 0, after.project_id ?? 0)
     if old_project != new_project {
         edits.push(FieldEdit { name: "project", old: project_name_of(old_project)?, new: project_name_of(new_project)? })
@@ -249,7 +249,7 @@ fn apply_edit_fields(task: TaskRow, ask: TaskEdit, max_activity: i64) needs { sq
         TaskRefused { message: msg, .. } => {
             // Take the edit and its history back: a refused field value changes nothing.
             delete_activity_after(max_activity)?
-            save_task_edit(task.clone())?
+            save_task_edit(task)?
             fail TaskRefused { code: "field_error", message: msg }
         },
         _ => ?,
@@ -261,14 +261,14 @@ pub fn update_task(o: cf.Durable, ask: TaskEdit) -> TaskEditResult needs { sql.D
     let task = task_for_write(ask.task_id, ask.actor_id, ask.workspace_id)?
     let task_id = task.id
     let ws = task.workspace_id
-    let edited = edited_task(task.clone(), ask)?
-    let move_to = edited_move_status(ws, ask, task.status.clone())?
+    let edited = edited_task(task, ask)?
+    let move_to = edited_move_status(ws, ask, task.status)?
     let max_activity = max_activity_id()?
-    save_task_edit(edited.clone())?
-    record_edit_history(task.clone(), edited.clone(), ask)?
-    apply_edit_fields(task.clone(), ask, max_activity)?
+    save_task_edit(edited)?
+    record_edit_history(task, edited, ask)?
+    apply_edit_fields(task, ask, max_activity)?
     if move_to.len() > 0 {
-        try { move_task_apply(o, task_id, ask.actor_id, move_to, ask.source.clone(), ask.now.clone(), ask.local_date.clone())? } catch {
+        try { move_task_apply(o, task_id, ask.actor_id, move_to, ask.source, ask.now, ask.local_date)? } catch {
             TaskRefused { .. } => {},
             _ => ?,
         }
@@ -278,35 +278,35 @@ pub fn update_task(o: cf.Durable, ask: TaskEdit) -> TaskEditResult needs { sql.D
         .Some(is_task_mine(ask.actor_id, task.user_id ?? 0, old_assignee, ws)?)
     } else { .None }
     let .Some(saved) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
-    let _ = live_emit(o, ws, "task", "updated", task_id, ask.now.clone())?
+    let _ = live_emit(o, ws, "task", "updated", task_id, ask.now)?
     TaskEditResult { task: saved, mine: mine }
 }
 
 /// The operation `task_update`.
 pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args.clone(), "task_id", 0)
-    let actor_id = i64_arg(args.clone(), "actor_id", 0)
-    let source = str_arg(args.clone(), "source", "web")
-    let now = str_arg(args.clone(), "now", "")
-    let now_epoch = i64_arg(args.clone(), "now_epoch", 0)
+    let task_id = i64_arg(args, "task_id", 0)
+    let actor_id = i64_arg(args, "actor_id", 0)
+    let source = str_arg(args, "source", "web")
+    let now = str_arg(args, "now", "")
+    let now_epoch = i64_arg(args, "now_epoch", 0)
     let local_default = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
-    let local_date = str_arg(args.clone(), "local_date", local_default)
-    let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
+    let local_date = str_arg(args, "local_date", local_default)
+    let workspace_id = i64_arg(args, "workspace_id", 0)
     try { let _ = task_for_write(task_id, actor_id, workspace_id)? } catch {
         TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
-    let title: Option<str> = if has_arg(args.clone(), "title") {
-        if json_at(args.clone(), "title") is .Null { return json_err("title_null") }
-        .Some(str_arg(args.clone(), "title", ""))
+    let title: Option<str> = if has_arg(args, "title") {
+        if json_at(args, "title") is .Null { return json_err("title_null") }
+        .Some(str_arg(args, "title", ""))
     } else { .None }
-    let notes: Option<str> = if has_arg(args.clone(), "notes") { .Some(str_arg(args.clone(), "notes", "")) } else { .None }
-    let status: Option<str> = if has_arg(args.clone(), "status") { .Some(str_arg(args.clone(), "status", "")) } else { .None }
-    let due_date: std.FieldPatch<str> = if has_arg(args.clone(), "due_date") { .Set(vsuite.trim(str_arg(args.clone(), "due_date", ""))) } else { .Unchanged }
-    let due_time: std.FieldPatch<str> = if has_arg(args.clone(), "due_time") { .Set(vsuite.trim(str_arg(args.clone(), "due_time", ""))) } else { .Unchanged }
-    let duration_minutes: std.FieldPatch<i64> = if has_arg(args.clone(), "duration_minutes") {
-        let x = json_at(args.clone(), "duration_minutes")
+    let notes: Option<str> = if has_arg(args, "notes") { .Some(str_arg(args, "notes", "")) } else { .None }
+    let status: Option<str> = if has_arg(args, "status") { .Some(str_arg(args, "status", "")) } else { .None }
+    let due_date: std.FieldPatch<str> = if has_arg(args, "due_date") { .Set(vsuite.trim(str_arg(args, "due_date", ""))) } else { .Unchanged }
+    let due_time: std.FieldPatch<str> = if has_arg(args, "due_time") { .Set(vsuite.trim(str_arg(args, "due_time", ""))) } else { .Unchanged }
+    let duration_minutes: std.FieldPatch<i64> = if has_arg(args, "duration_minutes") {
+        let x = json_at(args, "duration_minutes")
         let empty = match x.clone() { .Str { value } => value.len() == 0, _ => false }
         if x is .Null || empty { .Clear } else {
             match value_i64(x) {
@@ -315,8 +315,8 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
             }
         }
     } else { .Unchanged }
-    let recurrence_days: std.FieldPatch<i64> = if has_arg(args.clone(), "recurrence_days") {
-        let x = json_at(args.clone(), "recurrence_days")
+    let recurrence_days: std.FieldPatch<i64> = if has_arg(args, "recurrence_days") {
+        let x = json_at(args, "recurrence_days")
         let empty = match x.clone() { .Str { value } => value.len() == 0, _ => false }
         if x is .Null || empty { .Clear } else {
             match value_i64(x) {
@@ -325,10 +325,10 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
             }
         }
     } else { .Unchanged }
-    let recurrence_from: Option<str> = if has_arg(args.clone(), "recurrence_from") { .Some(str_arg(args.clone(), "recurrence_from", "")) } else { .None }
-    let tags: Option<str> = if has_arg(args.clone(), "tags") { .Some(json_encode_value(json_at(args.clone(), "tags"), false)) } else { .None }
-    let project_id: std.FieldPatch<i64> = if has_arg(args.clone(), "project_id") {
-        let x = json_at(args.clone(), "project_id")
+    let recurrence_from: Option<str> = if has_arg(args, "recurrence_from") { .Some(str_arg(args, "recurrence_from", "")) } else { .None }
+    let tags: Option<str> = if has_arg(args, "tags") { .Some(json_encode_value(json_at(args, "tags"), false)) } else { .None }
+    let project_id: std.FieldPatch<i64> = if has_arg(args, "project_id") {
+        let x = json_at(args, "project_id")
         let clear = match x.clone() {
             .Null => true,
             .Str { value } => value.len() == 0 || value == "null",
@@ -336,8 +336,8 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
         }
         if clear { .Clear } else { .Set(value_i64(x) ?? 0) }
     } else { .Unchanged }
-    let assignee_id: std.FieldPatch<i64> = if has_arg(args.clone(), "assignee_id") {
-        let x = json_at(args.clone(), "assignee_id")
+    let assignee_id: std.FieldPatch<i64> = if has_arg(args, "assignee_id") {
+        let x = json_at(args, "assignee_id")
         let clear = match x.clone() {
             .Null => true,
             .Str { value } => value.len() == 0 || value == "null",
@@ -345,9 +345,9 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
         }
         if clear { .Clear } else { .Set(value_i64(x) ?? 0) }
     } else { .Unchanged }
-    let is_archived: Option<bool> = if has_arg(args.clone(), "is_archived") { value_bool(json_at(args.clone(), "is_archived")) } else { .None }
-    let field_values: Option<str> = if has_arg(args.clone(), "custom_fields") { .Some(json_encode_value(json_at(args.clone(), "custom_fields"), false)) } else { .None }
-    let field_reasons: Option<str> = if has_arg(args.clone(), "field_reasons") { .Some(json_encode_value(json_at(args.clone(), "field_reasons"), false)) } else { .None }
+    let is_archived: Option<bool> = if has_arg(args, "is_archived") { value_bool(json_at(args, "is_archived")) } else { .None }
+    let field_values: Option<str> = if has_arg(args, "custom_fields") { .Some(json_encode_value(json_at(args, "custom_fields"), false)) } else { .None }
+    let field_reasons: Option<str> = if has_arg(args, "field_reasons") { .Some(json_encode_value(json_at(args, "field_reasons"), false)) } else { .None }
     let ask = TaskEdit {
         task_id: task_id, actor_id: actor_id, workspace_id: workspace_id, source: source.clone(), now: now.clone(),
         now_epoch: now_epoch, local_date: local_date, title: title, notes: notes, status: status,

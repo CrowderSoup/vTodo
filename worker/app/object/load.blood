@@ -11,8 +11,8 @@ priv fn cell_value(cell: std.json.Value) -> Option<sql.Val> {
         std.json.Value.Bool { value } => .Some(sql.Val.Int(if value { 1 } else { 0 })),
         std.json.Value.Number { value } => {
             let text = value.text.clone()
-            match try { std.num.parse_i64(text.clone())? } catch { _ => {
-                match try { std.num.parse_f64(text.clone())? } catch { _ => return .None } {
+            match try { std.num.parse_i64(text)? } catch { _ => {
+                match try { std.num.parse_f64(text)? } catch { _ => return .None } {
                     r => return .Some(sql.Val.Real(r)),
                 }
             } } {
@@ -60,8 +60,8 @@ pub fn load_begin(o: cf.Durable, run: str, manifest_hash: str) -> LoadResult nee
         if existing != run { return load_failed("another run is active: ${existing}") }
         return LoadResult { ok: true, replayed: true, answer: (o.get("load:manifest")? ?? "") }
     }
-    o.put("load:run", run.clone())?
-    o.put("load:manifest", manifest_hash.clone())?
+    o.put("load:run", run)?
+    o.put("load:manifest", manifest_hash)?
     o.put("load:finished", "")?
     LoadResult { ok: true, answer: manifest_hash.clone() }
 }
@@ -132,7 +132,7 @@ fn load_step_prepare(o: cf.Durable, run: str, table: str, cursor: i64, rows_json
     if cols.len() == 0 { return .Err(load_step_failed("table has no columns", table, 0, 0)) }
     // Validate every row/cell BEFORE the first write. An atomic operation keeps
     // whatever it wrote when it answers normally, even with ok:false.
-    let (prepared, later) = match load_step_rows(table, cols.clone(), rows) {
+    let (prepared, later) = match load_step_rows(table, cols, rows) {
         .Ok(rows) => rows,
         .Err(error) => return .Err(load_step_failed(error, table, cursor, loaded)),
     }
@@ -199,7 +199,7 @@ fn load_finish_counts(o: cf.Durable, run: str, expected_json: str) -> Result<Loa
 fn load_finish_kept_refs(o: cf.Durable, counts: LoadFinishCounts) -> Result<(), LoadFinish> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let ac = AccessTokenRow.c()
     for st in o.list("load:later:", 0)? {
-        let .Some(ldoc) = json_parse_text(st.value.clone()) else { return .Err(load_finish_failed_counts("kept references are not JSON", counts.tables, counts.rows)) }
+        let .Some(ldoc) = json_parse_text(st.value) else { return .Err(load_finish_failed_counts("kept references are not JSON", counts.tables, counts.rows)) }
         let .List { items: pairs } = ldoc else { return .Err(load_finish_failed_counts("kept references are not a list", counts.tables, counts.rows)) }
         for pi in 0..pairs.len() {
             let .List { items: two } = pairs[pi].clone() else { return .Err(load_finish_failed_counts("a kept reference is not a pair", counts.tables, counts.rows)) }
@@ -228,11 +228,11 @@ fn load_finish_sequences(sequences_json: str, counts: LoadFinishCounts) -> Resul
     for table in schema_id_tables() {
         let id_col = sql.ident("id")
         let max_id: i64 = sql"SELECT CAST(COALESCE(MAX(${id_col}), 0) AS INTEGER) FROM ${sql.ident(table)}".scalar<i64>()?
-        let .Some(sv) = json_find(seq_doc, table.clone()) else { missing_seq.push(table.clone()); continue }
+        let .Some(sv) = json_find(seq_doc, table) else { missing_seq.push(table.clone()); continue }
         let .Some(lv_val) = json_find(sv, "last_value") else { return .Err(load_finish_failed_counts("sequence ${table} has no last_value", counts.tables, counts.rows)) }
         let lv: i64 = match lv_val {
             std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)) },
-            std.json.Value.Str { value } => try { std.num.parse_i64(value.clone())? } catch { _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)) },
+            std.json.Value.Str { value } => try { std.num.parse_i64(value)? } catch { _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)) },
             _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)),
         }
         let .Some(called_val) = json_find(sv, "is_called") else { return .Err(load_finish_failed_counts("sequence ${table} has no is_called", counts.tables, counts.rows)) }

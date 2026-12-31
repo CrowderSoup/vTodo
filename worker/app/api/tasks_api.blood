@@ -25,65 +25,65 @@ fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
 
 fn tasks_collection_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     if method == "GET" || method == "HEAD" {
-        let pairs = caller_pairs(req.clone(), auth, ws_hdr, 0)
+        let pairs = caller_pairs(req, auth, ws_hdr, 0)
         let args = merge_body(empty_json(), pairs, false, false, [])
         // The filters are read from the query string.
         let .Some(doc) = parse_json(args) else { return .Some(api_detail(400, "Validation failed.")) }
         let .Object { keys, values } = doc else { return .Some(api_detail(400, "Validation failed.")) }
         let all_pairs = [(keys[i].clone(), json_encode_value(values[i].clone(), false)) for i in 0..keys.len()]
-        all_pairs.push(("query", json_str(cf.Request.query_string(req.clone()))))
+        all_pairs.push(("query", json_str(cf.Request.query_string(req))))
         let out = Data.call("tasks_all", json_obj(all_pairs))?
         if out.starts_with("[") { return .Some(api_json(200, out)) }
         let (_, v) = is_ok_result(out)
         return .Some(map_domain_error(v, "list"))
     }
     if method == "POST" {
-        let body = request_json(req.clone())
-        let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
+        let body = request_json(req)
+        let args = merge_body(body, caller_pairs(req, auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
         let out = Data.call("task_create", receipt_args(req, args))?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "create")) }
         return .Some(api_json(201, json_encode_value(json_at(v, "task"), false)))
     }
-    .Some(method_not_allowed(method.clone()))
+    .Some(method_not_allowed(method))
 }
 
 fn task_base_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     if method == "GET" || method == "HEAD" {
-        let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
         let out = Data.call("task_get", args)?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "get")) }
         return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
     }
     if method == "PATCH" {
-        let body = request_json(req.clone())
-        let args = prepare_args(merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
+        let body = request_json(req)
+        let args = prepare_args(merge_body(body, caller_pairs(req, auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
         let out = Data.call("task_update", receipt_args(req, args))?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "update")) }
         return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
     }
     if method == "DELETE" {
-        let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
         let out = Data.call("task_delete", receipt_args(req, args))?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "delete")) }
         let _ = process_outbox()?
         return .Some(api_no_content())
     }
-    .Some(method_not_allowed(method.clone()))
+    .Some(method_not_allowed(method))
 }
 
 fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-    let body = request_json(req.clone())
-    let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
-    let out = if action == "claim" { Data.call("claim_task", receipt_args(req.clone(), args))? } else { Data.call("release_task", receipt_args(req, args))? }
+    if method != "POST" { return .Some(method_not_allowed(method)) }
+    let body = request_json(req)
+    let args = merge_body(body, caller_pairs(req, auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
+    let out = if action == "claim" { Data.call("claim_task", receipt_args(req, args))? } else { Data.call("release_task", receipt_args(req, args))? }
     let (ok, v) = is_ok_result(out)
     if !ok {
         if str_arg(v, "error", "") == "claimed" {
-            let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+            let get_args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
             let fresh = Data.call("task_get", get_args)?
             let (fok, fv) = is_ok_result(fresh)
             let task = if fok { json_at(fv, "task") } else { std.json.Value.Null }
@@ -109,9 +109,9 @@ fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: 
 fn task_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str, origin: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     if action.len() == 0 { return task_base_route(req, auth, ws_hdr, method, pk)? }
     if action == "move" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let body = request_json(req.clone())
-        let args = prepare_args(merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["new_status","lease_seconds"]))
+        if method != "POST" { return .Some(method_not_allowed(method)) }
+        let body = request_json(req)
+        let args = prepare_args(merge_body(body, caller_pairs(req, auth, ws_hdr, pk), false, false, ["new_status","lease_seconds"]))
         let out = Data.call("task_move", receipt_args(req, args))?
         let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "move")) }
@@ -119,8 +119,8 @@ fn task_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method:
     }
     if action == "claim" || action == "release" { return task_claim_route(req, auth, ws_hdr, method, pk, action)? }
     if action == "activity" {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
-        let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
+        let args = merge_body(empty_json(), caller_pairs(req, auth, ws_hdr, pk), false, false, [])
         let out = Data.call("task_activity", args)?
         if out.starts_with("[") { return .Some(api_json(200, out)) }
         let (_, v) = is_ok_result(out)
@@ -140,13 +140,13 @@ fn task_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method:
 }
 
 fn tasks_reorder_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-    let body = request_json(req.clone())
+    if method != "POST" { return .Some(method_not_allowed(method)) }
+    let body = request_json(req)
     let order_val = json_at(body, "order")
-    let args = json_obj(with_receipt(req.clone(), [
+    let args = json_obj(with_receipt(req, [
         ("user_id", json_num(i64_arg(auth, "id", 0))),
         ("workspace_id", json_num(ws_hdr)),
-        ("now", json_str(request_time(req.clone()))),
+        ("now", json_str(request_time(req))),
         ("order", json_encode_value(order_val, false)),
     ]))
     let out = Data.call("reorder_tasks", args)?
@@ -156,9 +156,9 @@ fn tasks_reorder_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
 }
 
 fn tasks_claim_next_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-    let body = request_json(req.clone())
-    let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), false, false, ["lease_seconds"])
+    if method != "POST" { return .Some(method_not_allowed(method)) }
+    let body = request_json(req)
+    let args = merge_body(body, caller_pairs(req, auth, ws_hdr, 0), false, false, ["lease_seconds"])
     let out = Data.call("claim_next_task", receipt_args(req, args))?
     let (ok, v) = is_ok_result(out)
     if !ok { return .Some(map_domain_error(v, "claim")) }
@@ -181,12 +181,12 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
     let is_attach = norm == "/api/v1/attachments" || norm.starts_with("/api/v1/attachments/")
     if !is_root && !is_tasks && !is_comments && !is_catalog && !is_attach { return .None }
     if path_fmt.len() == 0 && eff_path.contains(".") { return .None }
-    let q_fmt = api_query_format(cf.Request.query_string(req.clone()))
+    let q_fmt = api_query_format(cf.Request.query_string(req))
     let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt }
     if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
         return .Some(api_detail(404, "Not found."))
     }
-    let raw_auth = call_api_auth(req.clone(), origin.clone(), eff_path, "")?
+    let raw_auth = call_api_auth(req, origin, eff_path, "")?
     let .Some(auth) = parse_json(raw_auth) else { return .Some(auth_fail_default(req, raw_auth)) }
     if !(value_bool(json_at(auth, "ok")) ?? false) { return .Some(auth_fail_default(req, raw_auth)) }
     if !has_scope(auth) { return .Some(api_detail(403, "You do not have permission to perform this action.")) }
@@ -202,7 +202,7 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
         return handle_attachment_vs(req, auth, ws_hdr, method, norm, origin)?
     }
     if is_root {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
         return .Some(api_root_links(origin, path_fmt, req))
     }
     if is_catalog {
@@ -215,16 +215,16 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
         return handle_comment_delete(req, auth, ws_hdr, method, cre)?
     }
     let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
-    if is_tasks && path_fmt.len() > 0 && task_action_suffix_500(rest.clone(), method.clone()) {
+    if is_tasks && path_fmt.len() > 0 && task_action_suffix_500(rest, method) {
         return .Some(cf.Response.html(500, error_page()))
     }
     if rest.len() == 0 { return tasks_collection_route(req, auth, ws_hdr, method)? }
     if rest == "export" {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
         return handle_export(req, auth, ws_hdr)?
     }
     if rest == "import" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+        if method != "POST" { return .Some(method_not_allowed(method)) }
         return handle_import(req, auth, ws_hdr)?
     }
     if rest == "reorder" { return tasks_reorder_route(req, auth, ws_hdr, method)? }

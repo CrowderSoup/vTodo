@@ -7,26 +7,26 @@ fn dcr_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.
         let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
         let .Object { .. } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
         let pairs = dcr_metadata_pairs(body)
-        pairs.push(("now", json_str(request_time(req.clone()))))
+        pairs.push(("now", json_str(request_time(req))))
         let out = Data.call("dcr_register", json_obj(pairs))?
-        return .Some(dcr_result(out, origin.clone(), true, 201))
+        return .Some(dcr_result(out, origin, true, 201))
     }
     if path.starts_with("/o/register/") {
         let rest = path["/o/register/".len()..path.len()].clone()
         let cid = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
-        let reg = bearer_token(req.clone())
-        let now = request_time(req.clone())
+        let reg = bearer_token(req)
+        let now = request_time(req)
         if method == "GET" {
             let args = json_obj([("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)), ("read_only", "true")]);
             let out = Data.call("dcr_update", args)?;
-            return .Some(dcr_result(out, origin.clone(), false, 200));
+            return .Some(dcr_result(out, origin, false, 200));
         }
         if method == "PUT" {
             // DOT authenticates the registration token before parsing the body.
             let pre = json_obj([("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)), ("read_only", "true")]);
             let preout = Data.call("dcr_update", pre)?;
             let pv = json_or_null(preout);
-            if !(value_bool(json_at(pv, "ok")) ?? false) { return .Some(dcr_result(preout, origin.clone(), false, 200)) }
+            if !(value_bool(json_at(pv, "ok")) ?? false) { return .Some(dcr_result(preout, origin, false, 200)) }
             let .Some(body) = parse_json(req.text()) else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)) }
             let .Object { .. } = body.clone() else { return .Some(oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)) }
             let pairs: Vec<(str, str)> = [
@@ -34,7 +34,7 @@ fn dcr_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.
             ]
             for p in dcr_metadata_pairs(body) { pairs.push(p.clone()) }
             let out = Data.call("dcr_update", json_obj(pairs))?;
-            return .Some(dcr_result(out, origin.clone(), false, 200));
+            return .Some(dcr_result(out, origin, false, 200));
         }
         return .Some(oauth_405("GET, PUT, DELETE, HEAD, OPTIONS"));
     }
@@ -66,7 +66,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
             r.headers.set("content-type", "text/html; charset=utf-8")
             return .Some(r)
         }
-        let r = oauth_result_error(st_i, err.clone(), desc, true)
+        let r = oauth_result_error(st_i, err, desc, true)
         if st == 401 && err == "invalid_client" && gt != "urn:ietf:params:oauth:grant-type:device_code" {
             r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
         }
@@ -79,7 +79,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
         let form = req.text()
         let tok = form_field(form, "token")
         if tok.len() == 0 { return .Some(oauth_result_error(400, "invalid_request", "Missing token parameter.", true)) }
-        let (bid, bsec) = basic_credentials(req.clone())
+        let (bid, bsec) = basic_credentials(req)
         let basic_used_r = bid.len() > 0
         let client_id = if basic_used_r { bid } else { form_field(form, "client_id") }
         let client_secret = if basic_used_r { bsec } else { form_field(form, "client_secret") }
@@ -89,7 +89,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
             ("client_secret", json_str(client_secret)),
             ("basic_used", json_bool(basic_used_r)),
             ("token_type_hint", json_str(form_field(form, "token_type_hint"))),
-            ("now", json_str(request_time(req.clone()))),
+            ("now", json_str(request_time(req))),
             ("now_epoch", json_num(now_i64(req))),
         ])
         let out = Data.call("oauth_revoke", args)?
@@ -99,7 +99,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
             let st: u16 = if st_i <= 0 { 400 } else { st_i.to_u16() }
             let err = str_arg(v, "error", "invalid_request")
             let desc = str_arg(v, "error_description", "")
-            let r = oauth_result_error(st_i, err.clone(), desc, true)
+            let r = oauth_result_error(st_i, err, desc, true)
             if st == 401 && err == "invalid_client" {
                 r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
             }
@@ -114,7 +114,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
         let form = if method == "POST" { req.text() } else { "" }
         let token = if method == "GET" || method == "HEAD" { param_last(qs, "token") ?? "" } else if method == "POST" { form_field(form, "token") } else { "" }
         let token_present = if method == "GET" || method == "HEAD" { param_values(qs, "token").len() > 0 } else if method == "POST" { param_values(form, "token").len() > 0 } else { false }
-        let (bid, bsec) = basic_credentials(req.clone())
+        let (bid, bsec) = basic_credentials(req)
         let use_basic = bid.len() > 0
         let client_id = if use_basic { bid } else if method == "POST" { form_field(form, "client_id") } else { param_last(qs, "client_id") ?? "" }
         let client_secret = if use_basic { bsec } else if method == "POST" { form_field(form, "client_secret") } else { param_last(qs, "client_secret") ?? "" }
@@ -128,7 +128,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
             ("client_secret", json_str(client_secret)),
             ("token", json_str(token)),
             ("token_present", json_bool(token_present)),
-            ("now", json_str(request_time(req.clone()))),
+            ("now", json_str(request_time(req))),
             ("now_epoch", json_num(now_i64(req))),
         ]))?
         let av = json_or_null(auth)
@@ -162,7 +162,7 @@ pub fn oauth_route(req: cf.Request, origin: str, path: str, method: str) -> Opti
             ("allowed_clients", json_str(allowed)), ("auth_limit", json_num(lim)), ("auth_window", json_num(win)),
             ("ip", json_str(req.header("cf-connecting-ip") ?? "local")),
             ("origin", json_str(origin)),
-            ("now", json_str(request_time(req.clone()))), ("now_epoch", json_num(now_i64(req))),
+            ("now", json_str(request_time(req))), ("now_epoch", json_num(now_i64(req))),
         ])
         let out = Data.call("device_start", args)?
         let v = json_or_null(out)

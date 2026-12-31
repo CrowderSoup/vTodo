@@ -18,21 +18,21 @@ pub fn reschedule_task(o: cf.Durable, ask: TaskSchedule) -> TaskRow needs { sql.
     let old_due = t.due_date ?? ""
     let old_time = t.due_time ?? ""
     let raw = vsuite.trim(ask.due_date)
-    if raw.len() > 0 && !is_iso_date(raw.clone()) { fail task_no("bad_due_date") }
+    if raw.len() > 0 && !is_iso_date(raw) { fail task_no("bad_due_date") }
     let time = old_time.clone()
-    if raw.len() == 0 { time = "".clone() }
+    if raw.len() == 0 { time = "" }
     match ask.due_time {
         .None => {},
         .Some(tr) => {
             let s = vsuite.trim(tr)
-            if s.len() == 0 { time = "".clone() } else {
+            if s.len() == 0 { time = "" } else {
                 let .Some(norm) = clean_time(s) else { fail task_no("bad_due_time") }
-                if !is_time(norm.clone()) { fail task_no("bad_due_time") }
+                if !is_time(norm) { fail task_no("bad_due_time") }
                 time = norm
             }
         },
     }
-    save_task_due(ask.task_id, if raw.len() > 0 { .Some(raw.clone()) } else { .None }, if time.len() > 0 { .Some(time.clone()) } else { .None }, ask.now.clone())?
+    save_task_due(ask.task_id, if raw.len() > 0 { .Some(raw.clone()) } else { .None }, if time.len() > 0 { .Some(time.clone()) } else { .None }, ask.now)?
     let owner = t.user_id ?? 0
     if old_due != raw {
         record_activity(ActivityNote {
@@ -46,7 +46,7 @@ pub fn reschedule_task(o: cf.Durable, ask: TaskSchedule) -> TaskRow needs { sql.
             source: "web", action: "updated", field: "due_time", old: old_time, new: time, now: ask.now.clone(),
         })?
     }
-    let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now.clone())?
+    let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now)?
     let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
     saved
 }
@@ -54,12 +54,12 @@ pub fn reschedule_task(o: cf.Durable, ask: TaskSchedule) -> TaskRow needs { sql.
 /// The operation `task_reschedule`.
 pub fn task_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args.clone(), "task_id", 0)
-    let actor_id = i64_arg(args.clone(), "actor_id", 0)
-    let now = str_arg(args.clone(), "now", "")
-    let due_date = str_arg(args.clone(), "due_date", "")
-    let due_time: Option<str> = if has_arg(args.clone(), "due_time") { .Some(str_arg(args.clone(), "due_time", "")) } else { .None }
-    let ask = TaskSchedule { task_id: task_id, actor_id: actor_id, due_date: due_date, due_time: due_time, workspace_id: i64_arg(args.clone(), "workspace_id", 0), now: now.clone() }
+    let task_id = i64_arg(args, "task_id", 0)
+    let actor_id = i64_arg(args, "actor_id", 0)
+    let now = str_arg(args, "now", "")
+    let due_date = str_arg(args, "due_date", "")
+    let due_time: Option<str> = if has_arg(args, "due_time") { .Some(str_arg(args, "due_time", "")) } else { .None }
+    let ask = TaskSchedule { task_id: task_id, actor_id: actor_id, due_date: due_date, due_time: due_time, workspace_id: i64_arg(args, "workspace_id", 0), now: now.clone() }
     let row = try { reschedule_task(o, ask)? } catch {
         TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
@@ -69,8 +69,8 @@ pub fn task_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.
 
 /// Bulk due dates from the list: one update and its history, then one live update per task.
 pub fn tasks_reschedule_many(o: cf.Durable, ws: i64, actor: i64, ids: Vec<i64>, due: str, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
-    let picked = task_ids_json(ids.clone())
-    record_rescheduled_many(picked.clone(), due.clone(), now.clone(), actor, ws)?
-    set_many_due(picked, due, now.clone(), ws)?
+    let picked = task_ids_json(ids)
+    record_rescheduled_many(picked, due, now, actor, ws)?
+    set_many_due(picked, due, now, ws)?
     let _ = live_emit_many(o, ws, "task", "updated", ids, now)?
 }

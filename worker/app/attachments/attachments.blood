@@ -266,7 +266,7 @@ pub fn attachment_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let c = TaskRow.c()
     let found = sql"SELECT ${c.id} FROM ${TaskRow.table()} WHERE ${c.id} = ${row.task_id} AND ${c.workspace_id} = $active LIMIT 1".scalar_opt<i64>()?
     if found is .None { return json_err("attachment_not_found") }
-    json_ok([("attachment", attachment_json(row.clone(), origin)), ("file_id", json_str(row.file_id))])
+    json_ok([("attachment", attachment_json(row, origin)), ("file_id", json_str(row.file_id))])
 }
 
 pub fn attachment_finish(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
@@ -292,7 +292,7 @@ pub fn attachment_finish(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
     let .Some(tr) = attachment_task_row(task_id, active)? else { return json_err("task_not_found") }
     if !comment_on_task(task_id, comment_id)? { return json_err("comment_not_on_task") }
     // Idempotent finish: same file on another task is not found.
-    let file_check = attachment_file_check(task_id, file_id.clone())?
+    let file_check = attachment_file_check(task_id, file_id)?
     if file_check.refusal is .Some(code) { return json_err(code) }
     if file_check.existing is .Some(ex) {
         return json_ok([("attachment", attachment_json(ex, origin)), ("created", "false")])
@@ -327,7 +327,7 @@ pub fn attachment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
         source: source.clone(), action: "attachment_deleted", new: row.original_name.clone(), now: now.clone(),
     })?
 
-    queue_file_deletion(row.file_id, now.clone())?
+    queue_file_deletion(row.file_id, now)?
     let _ = AttachmentRow.delete(att_id)?
     let _ = live_emit(o, active, "attachment", "deleted", att_id, now)?
     json_ok([("deleted", "true")])
@@ -397,13 +397,13 @@ pub fn outbox_fail(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails
 pub fn queue_task_attachments(task_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let c = AttachmentRow.c()
     let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.file_id} FROM ${AttachmentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.id}")?
-    for file_id in rows { queue_file_deletion(file_id.clone(), now.clone())? }
+    for file_id in rows { queue_file_deletion(file_id, now.clone())? }
 }
 
 pub fn queue_comment_attachments(comment_id: i64, now: str) needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let c = AttachmentRow.c()
     let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.file_id} FROM ${AttachmentRow.table()} WHERE ${c.comment_id} = $comment_id ORDER BY ${c.id}")?
-    for file_id in rows { queue_file_deletion(file_id.clone(), now.clone())? }
+    for file_id in rows { queue_file_deletion(file_id, now.clone())? }
 }
 
 /// Checks permissions, task, comment and idempotency before any vUpload HTTP call.

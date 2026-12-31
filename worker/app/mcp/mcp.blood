@@ -16,7 +16,7 @@ fn mcp_authenticate(req: cf.Request) -> Option<i64> needs { Data, cf.Vars, cf.Cr
     let old = cf.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
     let old_mcp = cf.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
     let args = json_obj([
-        ("token", json_str(token)), ("session", json_str("")), ("now", json_str(request_time(req.clone()))),
+        ("token", json_str(token)), ("session", json_str("")), ("now", json_str(request_time(req))),
         ("path", json_str("/api/v1/mcp/whoami/")), ("act_as", json_str("")), ("workspace_header", json_str("")),
         ("api_old", json_str("${old}/api/v1/")), ("api_new", json_str("${pub}/api/v1/")),
         ("mcp_old", json_str("${old_mcp}/mcp")), ("mcp_new", json_str("${pub}/mcp")),
@@ -33,7 +33,7 @@ fn mcp_authenticate(req: cf.Request) -> Option<i64> needs { Data, cf.Vars, cf.Cr
 
 fn mcp_unauthorized(origin: str) -> cf.Response {
     let body = "{\"error\": \"invalid_token\", \"error_description\": \"Authentication required\"}"
-    let r = json_response(401, body.clone())
+    let r = json_response(401, body)
     r.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"Authentication required\", resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\"")
     r
 }
@@ -44,7 +44,7 @@ fn mcp_params_ok(method: str, params: std.json.Value) -> bool {
     if method == "ping" { return params is .Null || params is .Object { .. } }
     if method == "initialize" {
         if !(params is .Object { .. }) { return false }
-        if !has_arg(params.clone(), "protocolVersion") || !has_arg(params.clone(), "capabilities") || !has_arg(params.clone(), "clientInfo") { return false }
+        if !has_arg(params, "protocolVersion") || !has_arg(params, "capabilities") || !has_arg(params, "clientInfo") { return false }
         if !(json_at(params, "capabilities") is .Object { .. }) { return false }
         let ci = json_at(params, "clientInfo")
         if !(ci is .Object { .. }) { return false }
@@ -96,7 +96,7 @@ fn mcp_params_ok(method: str, params: std.json.Value) -> bool {
 
 fn mcp_initialize(params: std.json.Value) -> str {
     let asked = match json_find(params, "protocolVersion") { .Some(.Str { value }) => value, _ => "" }
-    let spoken = if is_mcp_handshake(asked.clone()) { asked } else { MCP_LATEST.clone() }
+    let spoken = if is_mcp_handshake(asked) { asked } else { MCP_LATEST.clone() }
     "{\"protocolVersion\":${json_str(spoken)},\"capabilities\":{\"experimental\":{},\"prompts\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"vtodo\",\"version\":\"1.30.0\"}}"
 }
 
@@ -106,19 +106,19 @@ fn mcp_call_tool(req: cf.Request, token: str, actor_id: i64, id_json: str, param
         .Some(.Object { .. }) => json_at(params, "arguments"),
         _ => parse_json("{}").unwrap_or(std.json.Value.Null),
     }
-    match find_tool(name.clone()) {
+    match find_tool(name) {
         .None => {
             let txt = "Unknown tool: ${name}"
             return rpc_result(id_json, tool_result(txt, true))
         },
         .Some(spec) => {
-            let vr = validate_tool_args(name.clone(), spec, args_raw.clone())
+            let vr = validate_tool_args(name, spec, args_raw)
             if !vr.ok {
                 let txt = "Error executing tool ${name}: ${vr.error}"
                 return rpc_result(id_json, tool_result(txt, true))
             }
             let .Some(norm_args) = parse_json(vr.args_json) else { return rpc_result(id_json, tool_result("Error executing tool ${name}", true)) }
-            let out = dispatch_tool(req, token, actor_id, name.clone(), norm_args)?
+            let out = dispatch_tool(req, token, actor_id, name, norm_args)?
             if out.ok {
                 return rpc_result(id_json, tool_result(out.result, false))
             }
@@ -175,8 +175,8 @@ pub fn mcp_endpoint(req: cf.Request, method: str, origin: str, path: str) -> cf.
         return cf.Response { status: 307, headers: h, body: std.bytes.Bytes.new() }
     }
     let auth_res = mcp_authenticate(req)?
-    let actor_id = match auth_res { .Some(a) => a, .None => return mcp_unauthorized(origin.clone()) }
-    let .Some(token) = mcp_token(req) else { return mcp_unauthorized(origin.clone()) }
+    let actor_id = match auth_res { .Some(a) => a, .None => return mcp_unauthorized(origin) }
+    let .Some(token) = mcp_token(req) else { return mcp_unauthorized(origin) }
     if method == "GET" || method == "HEAD" {
         let (_, has_sse) = accepted_types(req.header("accept") ?? "")
         if !has_sse {
@@ -203,7 +203,7 @@ pub fn mcp_endpoint(req: cf.Request, method: str, origin: str, path: str) -> cf.
     }
     let pv_hdr = req.header("mcp-protocol-version")
     if pv_hdr is .Some(pv) {
-        if pv.len() > 0 && !is_mcp_handshake(pv.clone()) {
+        if pv.len() > 0 && !is_mcp_handshake(pv) {
             let msg = "Bad Request: Unsupported protocol version: ${pv}. Supported versions: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25"
             return json_response(400, rpc_error("\"server-error\"", -32600, msg, false))
         }
@@ -212,11 +212,11 @@ pub fn mcp_endpoint(req: cf.Request, method: str, origin: str, path: str) -> cf.
     let parsed: std.json.Value = match parse_json(body_text) {
         .Some(v) => v,
         .None => {
-            let err = try { let _ = std.json.Value.parse(body_text.clone())?; "" } catch { std.json.Bad { at, expected, found, .. } => parse_error_text(body_text.clone(), std.json.Bad { at: at, field: .None, expected: expected, found: found }) }
+            let err = try { let _ = std.json.Value.parse(body_text)?; "" } catch { std.json.Bad { at, expected, found, .. } => parse_error_text(body_text.clone(), std.json.Bad { at: at, field: .None, expected: expected, found: found }) }
             return json_response(400, rpc_error("\"server-error\"", -32700, "Parse error: ${err}", false))
         },
     }
-    let msg = parse_mcp_message(parsed.clone())
+    let msg = parse_mcp_message(parsed)
     if !msg.ok {
         let txt = union_error_text(parsed)
         return json_response(400, rpc_error("\"server-error\"", -32602, "Validation error: ${txt}", false))
@@ -224,12 +224,12 @@ pub fn mcp_endpoint(req: cf.Request, method: str, origin: str, path: str) -> cf.
     if msg.kind != "request" {
         return json_response(202, "")
     }
-    if !mcp_params_ok(msg.method.clone(), msg.params.clone()) {
-        return json_response(200, rpc_error(msg.id_json.clone(), -32602, "Invalid request parameters", true))
+    if !mcp_params_ok(msg.method, msg.params) {
+        return json_response(200, rpc_error(msg.id_json, -32602, "Invalid request parameters", true))
     }
-    if !mcp_method_known(msg.method.clone()) {
-        return json_response(200, rpc_error(msg.id_json.clone(), -32602, "Invalid request parameters", true))
+    if !mcp_method_known(msg.method) {
+        return json_response(200, rpc_error(msg.id_json, -32602, "Invalid request parameters", true))
     }
-    let body = mcp_handle_method(req, token, actor_id, msg.id_json.clone(), msg.method.clone(), msg.params.clone())?
+    let body = mcp_handle_method(req, token, actor_id, msg.id_json, msg.method, msg.params)?
     json_response(200, body)
 }

@@ -20,7 +20,7 @@ fn confirm_decode(token: str, secret: str, now_epoch: i64) -> (bool, bool, str) 
     let value = std.text.join([parts[i].clone() for i in 0..(parts.len() - 2)], ":")
     let ts_text = parts[parts.len() - 2].clone()
     let sig = parts[parts.len() - 1].clone()
-    let want = signed_text("${value}:${ts_text}", secret.clone(), "waitlist-confirm")
+    let want = signed_text("${value}:${ts_text}", secret, "waitlist-confirm")
     let same = vsuite.same_bytes(std.bytes.of_str(want), std.bytes.of_str(sig))?
     if !same { return (false, false, "") }
     let ts = b62_decode(ts_text)
@@ -55,50 +55,50 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
     }
     if path == "/" {
         if method != "GET" && method != "HEAD" {
-            let r = html_page(405, "", origin.clone(), false)
+            let r = html_page(405, "", origin, false)
             r.headers.set("allow", "GET, HEAD")
             return .Some(r)
         }
-        let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
+        let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
         if token.len() > 0 {
             let args = json_obj([("token", json_str(token)), ("now", json_str(now_iso))])
             let u = Data.call("session_user", args)?
             if parse_json(u) is .Some(uv) {
                 if value_bool(json_at(uv, "ok")) ?? false {
-                    return .Some(page_redirect("/home/", origin.clone()))
+                    return .Some(page_redirect("/home/", origin))
                 }
             }
         }
         let html = landing_html()
-        let res = html_page(200, html, origin.clone(), true)
+        let res = html_page(200, html, origin, true)
         return .Some(res)
     }
     if path == "/waitlist/" || path == "/waitlist" {
         if method == "GET" || method == "HEAD" {
-            return .Some(page_redirect("/#waitlist", origin.clone()))
+            return .Some(page_redirect("/#waitlist", origin))
         }
         if method != "POST" {
-            let r = html_page(405, "", origin.clone(), false)
+            let r = html_page(405, "", origin, false)
             r.headers.set("allow", "GET, HEAD, POST")
             return .Some(r)
         }
-        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
-        let body = form_text(req.clone())
+        if !from_this_site(req, origin) { return .Some(refused_page(origin)?) }
+        let body = form_text(req)
         let company = cf.form_param(body, "company") ?? ""
         if company.len() > 0 {
             let html = waitlist_view("sent", "", "")
-            return .Some(html_page(200, html, origin.clone(), true))
+            return .Some(html_page(200, html, origin, true))
         }
         let raw_email = cf.form_param(body, "email") ?? ""
-        let ip = client_ip(req.clone())
+        let ip = client_ip(req)
         let args = json_obj([
             ("email", json_str(raw_email)), ("ip", json_str(ip)),
             ("now_epoch", json_num(now_epoch)),
         ])
         let out = Data.call("waitlist_prepare", args)?
-        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin, false)) }
         if !(value_bool(json_at(v, "ok")) ?? false) {
-            return .Some(landing_error(origin.clone(), raw_email, str_arg(v, "error", "")))
+            return .Some(landing_error(origin, raw_email, str_arg(v, "error", "")))
         }
         let kind = str_arg(v, "kind", "new")
         let email = str_arg(v, "email", "")
@@ -107,21 +107,21 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let token = if kind == "new" {
             let json_email = json_quote(email, true)
             let .Some(tok) = django_dumps(json_email, secret, "waitlist-confirm", now_epoch) else {
-                return .Some(landing_error(origin.clone(), raw_email, "We couldn't send the confirmation email. Try again in a minute."))
+                return .Some(landing_error(origin, raw_email, "We couldn't send the confirmation email. Try again in a minute."))
             }
             tok
         } else { "" }
-        let (subject, text) = waitlist_letter(kind, email.clone(), public_url, token)
+        let (subject, text) = waitlist_letter(kind, email, public_url, token)
         let mail_err = send_letter(email, subject, text)
         if mail_err.len() > 0 {
-            return .Some(landing_error(origin.clone(), raw_email, "We couldn't send the confirmation email. Try again in a minute."))
+            return .Some(landing_error(origin, raw_email, "We couldn't send the confirmation email. Try again in a minute."))
         }
         let html = waitlist_view("sent", "", "")
-        return .Some(html_page(200, html, origin.clone(), true))
+        return .Some(html_page(200, html, origin, true))
     }
     if path.starts_with("/waitlist/confirm/") && !path.ends_with("/") {
         if method != "GET" && method != "HEAD" { return .None }
-        let qs = cf.Request.query_string(req.clone())
+        let qs = cf.Request.query_string(req)
         let loc = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
         let r = cf.Response.text(301, "")
         r.headers.set("location", loc)
@@ -133,7 +133,7 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
     }
     if path.starts_with("/waitlist/confirm/") {
         if method != "GET" && method != "HEAD" {
-            let r = html_page(405, "", origin.clone(), false)
+            let r = html_page(405, "", origin, false)
             r.headers.set("allow", "GET, HEAD")
             return .Some(r)
         }
@@ -144,22 +144,22 @@ pub fn site_route(req: cf.Request, origin: str, path: str, method: str, now_iso:
         let (expired, ok, email) = confirm_decode(rest, secret, now_epoch)?
         if expired {
             let html = waitlist_view("error", "", "That link has expired. Join the list again and we'll send a new one.")
-            return .Some(html_page(400, html, origin.clone(), true))
+            return .Some(html_page(400, html, origin, true))
         }
         if !ok {
             let html = waitlist_view("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")
-            return .Some(html_page(400, html, origin.clone(), true))
+            return .Some(html_page(400, html, origin, true))
         }
         let args = json_obj([("email", json_str(email)), ("now_iso", json_str(now_iso))])
         let out = Data.call("waitlist_confirm", args)?
-        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin, false)) }
         if !(value_bool(json_at(v, "ok")) ?? false) {
             let html = waitlist_view("error", "", "That link doesn't work. Check that you copied all of it, or join the list again.")
-            return .Some(html_page(400, html, origin.clone(), true))
+            return .Some(html_page(400, html, origin, true))
         }
         let stored = str_arg(v, "email", email)
         let html = waitlist_view("confirmed", stored, "")
-        return .Some(html_page(200, html, origin.clone(), true))
+        return .Some(html_page(200, html, origin, true))
     }
     .None
 }

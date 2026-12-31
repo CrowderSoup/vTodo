@@ -50,7 +50,7 @@ fn export_json_param(v: std.json.Value) -> sql.Val {
         .Bool { value } => sql.Val.Int(if value { 1 } else { 0 }),
         .Number { value } => {
             let text = value.text.clone()
-            if (try std.num.parse_i64(text.clone())).ok() is .Some(i) {
+            if (try std.num.parse_i64(text)).ok() is .Some(i) {
                 sql.Val.Int(i)
             } else {
                 let f = (try std.num.parse_f64(text)).ok() ?? 0.0
@@ -59,7 +59,7 @@ fn export_json_param(v: std.json.Value) -> sql.Val {
         },
         .Str { value } => sql.Val.Text(value.clone()),
         .Object { .. } => {
-            let b64 = str_arg(v.clone(), "__b64", "")
+            let b64 = str_arg(v, "__b64", "")
             if b64.len() > 0 {
                 match (try std.enc.base64_decode_vec(b64, .Standard)).ok() {
                     .Some(bytes) => sql.Val.Bytes(bytes),
@@ -95,7 +95,7 @@ fn restore_load_manifest(run_arg: str) -> RestoreManifest needs { cf.Vars, cf.R2
         let .Some(lv) = json_parse_text(std.text.from_utf8_lossy(latest_bytes)) else {
             return RestoreManifest { manifest: .Null, refusal: .Some(restore_refused("invalid latest.json", 422)) }
         }
-        let mkey = str_arg(lv.clone(), "manifest", "")
+        let mkey = str_arg(lv, "manifest", "")
         let msha = str_arg(lv, "manifest_sha256", "")
         if mkey.len() == 0 || msha.len() != 64 {
             return RestoreManifest { manifest: .Null, refusal: .Some(restore_refused("invalid latest pointer", 422)) }
@@ -111,10 +111,10 @@ fn restore_load_manifest(run_arg: str) -> RestoreManifest needs { cf.Vars, cf.R2
     let .Some(manifest) = json_parse_text(std.text.from_utf8_lossy(manifest_bytes)) else {
         return RestoreManifest { manifest: .Null, refusal: .Some(restore_refused("invalid manifest", 422)) }
     }
-    if i64_arg(manifest.clone(), "version", 0) != 2 {
+    if i64_arg(manifest, "version", 0) != 2 {
         return RestoreManifest { manifest: .Null, refusal: .Some(restore_refused("manifest version must be 2", 422)) }
     }
-    if str_arg(manifest.clone(), "run", "").len() == 0 {
+    if str_arg(manifest, "run", "").len() == 0 {
         return RestoreManifest { manifest: .Null, refusal: .Some(restore_refused("manifest run missing", 422)) }
     }
     RestoreManifest { manifest: manifest, refusal: .None }
@@ -122,34 +122,34 @@ fn restore_load_manifest(run_arg: str) -> RestoreManifest needs { cf.Vars, cf.R2
 
 fn restore_clear_tables(table_items: Vec<std.json.Value>) -> Option<RestoreRefusal> needs { sql.Db } fails { sql.Error } {
     for tv in table_items.clone() {
-        let table = str_arg(tv.clone(), "table", "")
+        let table = str_arg(tv, "table", "")
         if !export_safe_table(table)? {
             return .Some(restore_refused("unknown export table ${table}", 422))
         }
     }
     for tv in table_items {
-        let table = str_arg(tv.clone(), "table", "")
+        let table = str_arg(tv, "table", "")
         let _ = sql"DELETE FROM ${sql.ident(table)}".exec()?
     }
     .None
 }
 
 fn restore_load_table(tv: std.json.Value) -> RestoreTableResult needs { sql.Db, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
-    let table = str_arg(tv.clone(), "table", "")
-    let rows_expect = i64_arg(tv.clone(), "rows", -1)
+    let table = str_arg(tv, "table", "")
+    let rows_expect = i64_arg(tv, "rows", -1)
     if rows_expect < 0 {
         return RestoreTableResult { rows: 0, refusal: .Some(restore_refused("table rows invalid", 422)) }
     }
-    let row_digest_expect = str_arg(tv.clone(), "row_digest", "")
+    let row_digest_expect = str_arg(tv, "row_digest", "")
     let cols: Vec<str> = []
     for cr in sql"PRAGMA table_info(${sql.ident(table)})".query_as<ExportTableInfo>()? { cols.push(cr.name.clone()) }
     let seen_rows: i64 = 0
     let digest = export_sha_vec(std.bytes.of_str(""))
-    for pv in list_items(json_at(tv.clone(), "pieces")) {
-        let key = str_arg(pv.clone(), "key", "")
-        let pbytes_expect = i64_arg(pv.clone(), "bytes", -1)
-        let prows_expect = i64_arg(pv.clone(), "rows", -1)
-        let psha = str_arg(pv.clone(), "file_sha256", "")
+    for pv in list_items(json_at(tv, "pieces")) {
+        let key = str_arg(pv, "key", "")
+        let pbytes_expect = i64_arg(pv, "bytes", -1)
+        let prows_expect = i64_arg(pv, "rows", -1)
+        let psha = str_arg(pv, "file_sha256", "")
         let obj = match export_file_get(key)? {
             .Some(x) => x,
             .None => { return RestoreTableResult { rows: 0, refusal: .Some(restore_refused("piece missing ${key}", 422)) } },
@@ -161,16 +161,16 @@ fn restore_load_table(tv: std.json.Value) -> RestoreTableResult needs { sql.Db, 
         let lines = text.split("\n")
         let count: i64 = 0
         for line in lines {
-            if vsuite.trim(line.clone()).len() == 0 { continue }
-            let .Some(rowv) = json_parse_text(line.clone()) else {
+            if vsuite.trim(line).len() == 0 { continue }
+            let .Some(rowv) = json_parse_text(line) else {
                 return RestoreTableResult { rows: 0, refusal: .Some(restore_refused("invalid JSON line in ${key}", 422)) }
             }
             let params: Vec<sql.Val> = []
-            for col in cols.clone() { params.push(export_json_param(json_at(rowv.clone(), col.clone()))) }
+            for col in cols.clone() { params.push(export_json_param(json_at(rowv.clone(), col))) }
             let _ = insert_row_query(table, cols.clone(), params, true).exec()?
             count += 1
             seen_rows += 1
-            digest = export_digest_step(digest, line.clone())
+            digest = export_digest_step(digest, line)
         }
         if count != prows_expect {
             return RestoreTableResult { rows: 0, refusal: .Some(restore_refused("piece row count mismatch ${key}", 422)) }
@@ -203,9 +203,9 @@ fn restore_sequences(manifest: std.json.Value) -> Option<RestoreRefusal> needs {
         let found = false
         let floor: i64 = 0
         for sv in seq_items.clone() {
-            if str_arg(sv.clone(), "name", "") == table {
+            if str_arg(sv, "name", "") == table {
                 found = true
-                let lv_txt = str_arg(sv.clone(), "last_value", "0")
+                let lv_txt = str_arg(sv, "last_value", "0")
                 let lv: i64 = try { std.num.parse_i64(lv_txt)? } catch { _ => -1 }
                 let called = value_bool(json_at(sv, "is_called")) ?? false
                 floor = if called { lv } else { lv - 1 }
@@ -234,10 +234,10 @@ pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
         return restore_answer(refusal.message, refusal.status)
     }
     let manifest = loaded_manifest.manifest
-    let run = str_arg(manifest.clone(), "run", "")
-    let table_items = list_items(json_at(manifest.clone(), "tables"))
+    let run = str_arg(manifest, "run", "")
+    let table_items = list_items(json_at(manifest, "tables"))
     sql.exec_script("PRAGMA foreign_keys = OFF")?
-    if restore_clear_tables(table_items.clone())? is .Some(refusal) {
+    if restore_clear_tables(table_items)? is .Some(refusal) {
         return restore_unlock_answer(refusal.message, refusal.status)?
     }
     let loaded = restore_load_tables(table_items)?
@@ -245,7 +245,7 @@ pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
         return restore_unlock_answer(refusal.message, refusal.status)?
     }
     let counts = loaded.counts
-    let manifest_rows = i64_arg(manifest.clone(), "rows", -1)
+    let manifest_rows = i64_arg(manifest, "rows", -1)
     if manifest_rows >= 0 && counts.rows != manifest_rows {
         return restore_unlock_answer("manifest total rows mismatch", 422)?
     }
@@ -254,7 +254,7 @@ pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     }
     sql.exec_script("PRAGMA foreign_keys = ON")?
     o.put("load:finished", "1")?
-    o.put("load:run", run.clone())?
+    o.put("load:run", run)?
     ws_counts_refresh(o)?
     json_ok([("run", json_str(run)), ("tables", json_num(counts.tables)), ("rows", json_num(counts.rows))])
 }

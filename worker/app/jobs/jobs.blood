@@ -35,20 +35,20 @@ struct ExportClaim {
 
 pub fn export_claim_parse(raw: str) -> ExportClaim {
     if raw.len() == 0 { return ExportClaim {} }
-    if vsuite.trim(raw.clone()).starts_with("{") {
-        let .Some(v) = parse_json(raw.clone()) else { return ExportClaim {} }
-        let until = i64_arg(v.clone(), "lease_until_ms", 0)
+    if vsuite.trim(raw).starts_with("{") {
+        let .Some(v) = parse_json(raw) else { return ExportClaim {} }
+        let until = i64_arg(v, "lease_until_ms", 0)
         if until <= 0 { return ExportClaim {} }
         return ExportClaim {
             present: true,
-            run: str_arg(v.clone(), "run", ""),
-            started_ms: i64_arg(v.clone(), "started_ms", 0),
-            heartbeat_ms: i64_arg(v.clone(), "heartbeat_ms", 0),
+            run: str_arg(v, "run", ""),
+            started_ms: i64_arg(v, "started_ms", 0),
+            heartbeat_ms: i64_arg(v, "heartbeat_ms", 0),
             until_ms: until,
             phase: str_arg(v, "phase", ""),
         }
     }
-    let n: i64 = try { std.num.parse_i64(raw.clone())? } catch { _ => 0 }
+    let n: i64 = try { std.num.parse_i64(raw)? } catch { _ => 0 }
     if n > 0 { return ExportClaim { present: true, until_ms: n } }
     ExportClaim {}
 }
@@ -64,9 +64,9 @@ pub fn export_claim_json(run: str, started_ms: i64, heartbeat_ms: i64, until_ms:
 fn export_run_safe(run: str) -> bool { safe_name_chars(run, 120, true) }
 
 fn export_queue_cleanup(o: cf.Durable, run: str) needs { cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !export_run_safe(run.clone()) { return }
+    if !export_run_safe(run) { return }
     let cur = o.get(export_cleanup_key())? ?? ""
-    for p in cur.split(",") { if vsuite.trim(p.clone()) == run { return } }
+    for p in cur.split(",") { if vsuite.trim(p) == run { return } }
     let next = if cur.len() == 0 { run.clone() } else { "${cur},${run}" }
     o.put(export_cleanup_key(), next)?
 }
@@ -134,8 +134,8 @@ fn job_put(o: cf.Durable, job: str, interval: i64, next_run_ms: i64, last_attemp
 
 pub fn jobs_ensure(o: cf.Durable, now_ms: i64) needs { cf.Storage } fails { sql.Error, cf.BindingError } {
     for job in job_names() {
-        if o.get(job_key(job.clone()))? is .None {
-            let interval = job_interval(job.clone())
+        if o.get(job_key(job))? is .None {
+            let interval = job_interval(job)
             let due = if job == JOB_EXPORT { export_next_night(now_ms) } else { now_ms + interval }
             job_put(o, job, interval, due, "", "", "", 0, "", 0, "")?
         }
@@ -143,7 +143,7 @@ pub fn jobs_ensure(o: cf.Durable, now_ms: i64) needs { cf.Storage } fails { sql.
 }
 
 fn job_state_json(o: cf.Durable, job: str) -> str needs { cf.Storage } fails { sql.Error, cf.BindingError } {
-    let raw = o.get(job_key(job.clone()))? ?? ""
+    let raw = o.get(job_key(job))? ?? ""
     if raw.len() == 0 { return "null" }
     raw
 }
@@ -161,23 +161,23 @@ pub fn jobs_state(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
     jobs_ensure(o, now)?
     let items: Vec<str> = []
     for job in job_names() {
-        items.push(job_state_json(o, job.clone())?)
+        items.push(job_state_json(o, job)?)
     }
     json_ok([("jobs", json_list(items))])
 }
 
 fn jobs_plan_requested(args: std.json.Value) -> Vec<str> {
-    let only = vsuite.trim(str_arg(args.clone(), "only", ""))
+    let only = vsuite.trim(str_arg(args, "only", ""))
     let action = vsuite.trim(str_arg(args, "action", ""))
     let requested: Vec<str> = []
     if only.len() > 0 {
         for p in only.split(",") {
-            let t = vsuite.trim(p.clone())
+            let t = vsuite.trim(p)
             if t.len() > 0 && !requested.contains(t.clone()) { requested.push(t) }
         }
     } else if action.len() > 0 && action != "scheduled" && action != "tick" && action != "all" && action != "alarm" {
         for p in action.split(",") {
-            let t = vsuite.trim(p.clone())
+            let t = vsuite.trim(p)
             if t.len() > 0 && !requested.contains(t.clone()) { requested.push(t) }
         }
     }
@@ -192,7 +192,7 @@ fn jobs_plan_selected(o: cf.Durable, now: i64, requested: Vec<str>) -> Vec<str> 
         }
     } else {
         for job in job_names() {
-            let raw = job_state_json(o, job.clone())?
+            let raw = job_state_json(o, job)?
             let .Some(sv) = parse_json(raw) else { continue }
             let due = i64_arg(sv, "next_run_ms", 0) <= now
             if !due && job == JOB_EXPORT {
@@ -208,7 +208,7 @@ fn jobs_plan_selected(o: cf.Durable, now: i64, requested: Vec<str>) -> Vec<str> 
 
 pub fn jobs_plan(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let now = job_now_ms(args.clone())?
+    let now = job_now_ms(args)?
     jobs_ensure(o, now)?
     let requested = jobs_plan_requested(args)
     let selected = jobs_plan_selected(o, now, requested)?
@@ -218,15 +218,15 @@ pub fn jobs_plan(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storag
 }
 
 fn job_set_next(o: cf.Durable, job: str, next_ms: i64) needs { cf.Storage } fails { sql.Error, cf.BindingError } {
-    let raw = job_state_json(o, job.clone())?
+    let raw = job_state_json(o, job)?
     let .Some(prev) = parse_json(raw) else { return }
-    let interval = i64_arg(prev.clone(), "interval_ms", job_interval(job.clone()))
-    let la = match json_find(prev.clone(), "last_attempt_at") { .Some(.Str { value }) => value, _ => "" }
-    let ls = match json_find(prev.clone(), "last_success_at") { .Some(.Str { value }) => value, _ => "" }
-    let lf = match json_find(prev.clone(), "last_failure_at") { .Some(.Str { value }) => value, _ => "" }
-    let status = i64_arg(prev.clone(), "last_status", 0)
-    let err = str_arg(prev.clone(), "last_error", "")
-    let fails = i64_arg(prev.clone(), "consecutive_failures", 0)
+    let interval = i64_arg(prev, "interval_ms", job_interval(job))
+    let la = match json_find(prev, "last_attempt_at") { .Some(.Str { value }) => value, _ => "" }
+    let ls = match json_find(prev, "last_success_at") { .Some(.Str { value }) => value, _ => "" }
+    let lf = match json_find(prev, "last_failure_at") { .Some(.Str { value }) => value, _ => "" }
+    let status = i64_arg(prev, "last_status", 0)
+    let err = str_arg(prev, "last_error", "")
+    let fails = i64_arg(prev, "consecutive_failures", 0)
     let result = str_arg(prev, "last_result", "")
     job_put(o, job, interval, next_ms, la, ls, lf, status, err, fails, result)?
 }
@@ -279,8 +279,8 @@ fn job_claim_take(o: cf.Durable, job: str, now: i64, stale_run: str) -> i64 need
 
 pub fn job_claim(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let job = str_arg(args.clone(), "job", "")
-    let now = job_now_ms(args.clone())?
+    let job = str_arg(args, "job", "")
+    let now = job_now_ms(args)?
     if job_interval(job) == 0 { return json_err("unknown_job") }
     jobs_ensure(o, now)?
     let claim_raw = o.get(job_claim_key(job))? ?? "0"
@@ -299,11 +299,11 @@ struct JobFinish {
 }
 
 fn job_finish_input(args: std.json.Value) -> JobFinish needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let job = str_arg(args.clone(), "job", "")
-    let ok = value_bool(json_at(args.clone(), "ok")) ?? false
-    let now = job_now_ms(args.clone())?
-    let err = str_arg(args.clone(), "error", "")
-    let error = if std.text.char_count(err.clone()) > 500 { err[0..err.floor_char_boundary(500)].clone() } else { err }
+    let job = str_arg(args, "job", "")
+    let ok = value_bool(json_at(args, "ok")) ?? false
+    let now = job_now_ms(args)?
+    let err = str_arg(args, "error", "")
+    let error = if std.text.char_count(err) > 500 { err[0..err.floor_char_boundary(500)].clone() } else { err }
     let detail = str_arg(args, "detail", "")
     JobFinish { job: job, ok: ok, now: now, error: error, detail: detail }
 }
@@ -313,8 +313,8 @@ fn job_finish_apply(o: cf.Durable, finish: JobFinish) -> str needs { sql.Db, cf.
     if interval == 0 { return json_err("unknown_job") }
     jobs_ensure(o, finish.now)?
     let .Some(prev) = parse_json(job_state_json(o, finish.job)?) else { return json_err("missing_job") }
-    let prev_fail = i64_arg(prev.clone(), "consecutive_failures", 0)
-    let prev_success = match json_find(prev.clone(), "last_success_at") { .Some(.Str { value }) => value, _ => "" }
+    let prev_fail = i64_arg(prev, "consecutive_failures", 0)
+    let prev_success = match json_find(prev, "last_success_at") { .Some(.Str { value }) => value, _ => "" }
     let prev_failure = match json_find(prev, "last_failure_at") { .Some(.Str { value }) => value, _ => "" }
     let now_iso = iso_from_ms(finish.now)?
     let next = finish.now + interval
@@ -354,11 +354,11 @@ pub fn job_finish(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
 
 pub fn jobs_arm(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let now = job_now_ms(args.clone())?
+    let now = job_now_ms(args)?
     jobs_ensure(o, now)?
     let next: Option<i64> = .None
     for job in job_names() {
-        let raw = job_state_json(o, job.clone())?
+        let raw = job_state_json(o, job)?
         let .Some(sv) = parse_json(raw) else { continue }
         let nr = i64_arg(sv, "next_run_ms", 0)
         if nr > 0 {
@@ -378,7 +378,7 @@ pub fn jobs_arm(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
 /// sync and vUpload outbox) run in the Worker, never inside an object atomic op.
 pub fn job_purge(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let now = job_now_ms(args.clone())?
+    let now = job_now_ms(args)?
     let now_iso = iso_from_ms(now)?
     let dg = DeviceGrantRow.c()
     let grants = sql"DELETE FROM ${DeviceGrantRow.table()} WHERE CAST(COALESCE(strftime('%s', ${dg.expires}), '0') AS INTEGER) <= ${now / 1000}".exec()?
@@ -410,7 +410,7 @@ pub fn export_ask(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
 }
 
 pub fn export_now_state(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let now = job_now_ms(parse_json(args_json.clone()) ?? std.json.Value.Null)?
+    let now = job_now_ms(parse_json(args_json) ?? std.json.Value.Null)?
     let state = o.get(EXPORT_STATE_KEY)? ?? "none"
     let err = o.get(EXPORT_ERROR_KEY)? ?? ""
     let cr = o.get(export_claim_key())? ?? ""
@@ -418,10 +418,10 @@ pub fn export_now_state(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf
     if state == "running" && (!ec.present || ec.until_ms <= now) {
         state = "failed"
         err = "the export stopped before it finished; the minute timer will try again"
-        o.put(EXPORT_STATE_KEY, state.clone())?
-        o.put(EXPORT_ERROR_KEY, err.clone())?
+        o.put(EXPORT_STATE_KEY, state)?
+        o.put(EXPORT_ERROR_KEY, err)?
     }
-    let waiting = export_waiting_text(state.clone(), ec.clone())
+    let waiting = export_waiting_text(state, ec)
     json_obj([
         ("ok", "true"), ("state", json_str(state)), ("error", json_str(err)),
         ("waiting", json_str(waiting)),

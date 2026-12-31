@@ -38,7 +38,7 @@ fn api_route_inside(req: cf.Request, token: str, method: str, path_full: str, bo
     h.set("x-vtodo-client", "mcp")
     if ws > 0 { h.set("x-workspace-id", "${ws}") }
     if act_as > 0 { h.set("x-vtodo-act-as", "${act_as}") }
-    if content_type.len() > 0 { h.set("content-type", content_type.clone()) }
+    if content_type.len() > 0 { h.set("content-type", content_type) }
     if req.header("x-vtodo-now") is .Some(v) { h.set("x-vtodo-now", v) }
     if req.header("x-vtodo-now-iso") is .Some(v) { h.set("x-vtodo-now-iso", v) }
     if req.header("x-vtodo-client-key") is .Some(v) {
@@ -53,12 +53,12 @@ fn api_route_inside(req: cf.Request, token: str, method: str, path_full: str, bo
     let inner = cf.Request { method: method.clone(), url: url.clone(), headers: h, body: body.clone() }
     let q_at: u64 = path_full.find("?") ?? path_full.len()
     let path_only = path_full[0..q_at].clone()
-    let opt = task_route(inner.clone(), main.clone(), path_only.clone(), method.clone())?
+    let opt = task_route(inner, main, path_only, method)?
     let resp = match opt {
         .Some(r) => r,
         .None => {
             if path_only.starts_with("/api/v1/agents/") {
-                match auth_route(inner.clone(), main.clone(), path_only.clone(), method.clone())? {
+                match auth_route(inner, main, path_only, method)? {
                     .Some(r) => r,
                     .None => return McpApiAnswer { status: 404, text: "{\"detail\":\"Not found.\"}" },
                 }
@@ -86,7 +86,7 @@ fn mcp_api_json(req: cf.Request, token: str, method: str, path: str, body_json: 
 fn mcp_api_ok(req: cf.Request, token: str, method: str, path: str, body_json: str, ws: i64, act_as: i64) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let resp = mcp_api(req, token, method, path, body_json, ws, act_as)?
     if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    .Ok(python_pretty(resp.text.clone()))
+    .Ok(python_pretty(resp.text))
 }
 
 fn arg_str(args: std.json.Value, key: str) -> Option<str> {
@@ -112,7 +112,7 @@ fn arg_int_list(args: std.json.Value, key: str) -> Vec<i64> {
     let out: Vec<i64> = []
     if json_find(args, key) is .Some(.List { items }) {
         for i in 0..items.len() {
-            match items[i] { .Number { value } => { if (try std.num.parse_i64(value.text.clone())).ok() is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} }
+            match items[i] { .Number { value } => { if (try std.num.parse_i64(value.text)).ok() is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} }
         }
     }
     out
@@ -143,7 +143,7 @@ fn resolve_agent(req: cf.Request, token: str, args: std.json.Value) -> Result<i6
 fn resolve_agent_text(req: cf.Request, token: str, raw: str) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let text = vsuite.trim(raw)
     if text.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
+    if is_digits(text) {
         let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
         return .Ok(n)
     }
@@ -159,7 +159,7 @@ fn resolve_agent_text(req: cf.Request, token: str, raw: str) -> Result<i64, McpE
     }
     if matches.len() == 1 { return .Ok(matches[0]) }
     if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "You have no agent named ${repr_str(text.clone())}. Call list_agents to see yours; add one in vtodo under Settings → API." })
+        return .Err(McpErr { status: 404, detail: "You have no agent named ${repr_str(text)}. Call list_agents to see yours; add one in vtodo under Settings → API." })
     }
     .Err(McpErr { status: 400, detail: "More than one of your agents is named ${repr_str(text)}. Pass its id instead." })
 }
@@ -183,7 +183,7 @@ fn mcp_resolve_workspace(req: cf.Request, token: str, args: std.json.Value, act_
 fn resolve_workspace_text(req: cf.Request, token: str, raw: str, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let text = vsuite.trim(raw)
     if text.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
+    if is_digits(text) {
         let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
         return .Ok(n)
     }
@@ -198,7 +198,7 @@ fn resolve_workspace_text(req: cf.Request, token: str, raw: str, act_as: i64) ->
     }
     if matches.len() == 1 { return .Ok(matches[0]) }
     if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "No workspace named ${repr_str(text.clone())}. Call list_workspaces to see yours." })
+        return .Err(McpErr { status: 404, detail: "No workspace named ${repr_str(text)}. Call list_workspaces to see yours." })
     }
     .Err(McpErr { status: 400, detail: "More than one workspace is named ${repr_str(text)}. Pass its id instead." })
 }
@@ -221,9 +221,9 @@ fn resolve_project_value(req: cf.Request, token: str, v: std.json.Value, ws: i64
 
 fn resolve_project_text(req: cf.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let text = vsuite.trim(raw)
-    let low = python_lower(text.clone())
+    let low = python_lower(text)
     if low == "inbox" || low == "none" || low.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
+    if is_digits(text) {
         let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
         return .Ok(n)
     }
@@ -258,7 +258,7 @@ fn resolve_assignee(req: cf.Request, token: str, v: std.json.Value, ws: i64, act
 
 fn resolve_assignee_text(req: cf.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let text = vsuite.trim(raw)
-    if is_digits(text.clone()) {
+    if is_digits(text) {
         let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
         return .Ok(n)
     }
@@ -273,7 +273,7 @@ fn resolve_assignee_text(req: cf.Request, token: str, raw: str, ws: i64, act_as:
     }
     if matches.len() == 1 { return .Ok(matches[0]) }
     if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "No one named ${repr_str(text.clone())} can be assigned here. Call list_assignees." })
+        return .Err(McpErr { status: 404, detail: "No one named ${repr_str(text)} can be assigned here. Call list_assignees." })
     }
     .Err(McpErr { status: 400, detail: "More than one assignee is named ${repr_str(text)}. Pass their id instead." })
 }

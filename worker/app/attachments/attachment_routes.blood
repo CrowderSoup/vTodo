@@ -8,7 +8,7 @@ fn start_upload(owner: str, filename: str, content_type_raw: str, size: i64) -> 
     let body_json = upload_create_json(owner, filename, ct, size)
     match vupload_call("POST", "/v1/uploads", .Some(body_json)) {
         .Ok(res) => {
-            let .Some(v) = parse_json(res.body.clone()) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
+            let .Some(v) = parse_json(res.body) else { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
             let fid = str_arg(json_at(v, "file"), "id", "")
             if fid.len() == 0 { return (false, api_detail(503, "Attachments aren't available right now. Try again in a moment.")) }
             let out = json_obj([
@@ -31,8 +31,8 @@ fn vupload_unavailable() -> cf.Response { api_detail(503, "Attachments aren't av
 
 fn finish_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64, file_id: str, comment_id: i64, origin: str) -> (bool, cf.Response) needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
     let user_id = i64_arg(auth, "id", 0)
-    let source = source_of(req.clone(), auth)
-    let now = request_time(req.clone())
+    let source = source_of(req, auth)
+    let now = request_time(req)
     let pre_args = json_obj([
         ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)),
         ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id)), ("origin", json_str(origin)),
@@ -57,7 +57,7 @@ fn finish_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i6
             return (false, api_detail(status.to_u16(), msg))
         },
         .Ok(res) => {
-            let .Some(info) = parse_json(res.body.clone()) else { return (false, vupload_unavailable()) }
+            let .Some(info) = parse_json(res.body) else { return (false, vupload_unavailable()) }
             if str_arg(info, "owner", "") != attachment_owner(active_ws) {
                 return (false, api_detail(404, "That upload wasn't found."))
             }
@@ -69,11 +69,11 @@ fn finish_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i6
             return (false, api_detail(status.to_u16(), msg))
         },
         .Ok(res) => {
-            let .Some(info) = parse_json(res.body.clone()) else { return (false, vupload_unavailable()) }
+            let .Some(info) = parse_json(res.body) else { return (false, vupload_unavailable()) }
             info
         },
     }
-    let fin_args = json_obj(with_receipt(req.clone(), [
+    let fin_args = json_obj(with_receipt(req, [
         ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id)),
         ("comment_id", json_num(comment_id)), ("file_id", json_str(file_id)),
         ("original_name", json_str(str_arg(info, "filename", ""))),
@@ -112,7 +112,7 @@ fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64
             return (false, api_detail(st.to_u16(), m))
         },
     }
-    let .Some(v) = parse_json(created.body.clone()) else { return (false, vupload_unavailable()) }
+    let .Some(v) = parse_json(created.body) else { return (false, vupload_unavailable()) }
     let file_id = str_arg(json_at(v, "file"), "id", "")
     let upload_url = str_arg(v, "upload_url", "")
     let upload_method = str_arg(v, "upload_method", "PUT")
@@ -120,7 +120,7 @@ fn upload_bytes(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id: i64
     let h = cf.Headers.new()
     if upload_headers is .Object { keys, values } {
         for i in 0..keys.len() {
-            if values[i] is .Str { value } { h.set(keys[i].clone(), value.clone()) }
+            if values[i] is .Str { value } { h.set(keys[i].clone(), value) }
         }
     }
     let put_res = try { cf.Fetch.send(cf.Request { method: upload_method, url: upload_url, headers: h, body: data.clone() })? } catch { cf.BindingError { .. } => return (false, api_detail(503, "The upload failed. Try again.")) }
@@ -150,7 +150,7 @@ fn multipart_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id:
         }
         return .Some(field_error_response("file", "Send the file as multipart field `file`."))
     }
-    let parts = multipart_parts(req.body.clone(), ct_raw)
+    let parts = multipart_parts(req.body, ct_raw)
     let file: Option<FormPart> = .None
     let comment = std.json.Value.Null
     for p in parts {
@@ -163,7 +163,7 @@ fn multipart_upload(req: cf.Request, auth: std.json.Value, ws_hdr: i64, task_id:
         .None => return .Some(field_error_response("comment", "That comment isn't on this task.")),
     }
     let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload" }
-    let (_, res) = upload_bytes(req.clone(), auth, ws_hdr, task_id, fname, fpart.content_type, fpart.data, cid, origin)?
+    let (_, res) = upload_bytes(req, auth, ws_hdr, task_id, fname, fpart.content_type, fpart.data, cid, origin)?
     .Some(res)
 }
 
@@ -188,7 +188,7 @@ pub fn handle_task_attachments(req: cf.Request, auth: std.json.Value, ws_hdr: i6
         return multipart_upload(req, auth, ws_hdr, task_id, origin)?
     }
     if sub == "start" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+        if method != "POST" { return .Some(method_not_allowed(method)) }
         let active_ws = match check_writer_task(user_id, ws_hdr, task_id)? {
             .Ok(ws) => ws,
             .Err(response) => return .Some(response),
@@ -201,19 +201,19 @@ pub fn handle_task_attachments(req: cf.Request, auth: std.json.Value, ws_hdr: i6
         return .Some(res)
     }
     if sub == "finish" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+        if method != "POST" { return .Some(method_not_allowed(method)) }
         match check_writer_task(user_id, ws_hdr, task_id)? {
             .Ok(_) => {},
             .Err(response) => return .Some(response),
         }
         if uploads_enabled_or_error() is .Some(err) { return .Some(err) }
-        let body = match request_body_or_error(req.clone()) { .Ok(v) => v, .Err(r) => return .Some(r) }
+        let body = match request_body_or_error(req) { .Ok(v) => v, .Err(r) => return .Some(r) }
         let val = validate_finish(body)
         if !val.ok { return .Some(api_json(400, val.err_json)) }
         let (_, res) = finish_upload(req, auth, ws_hdr, task_id, val.file_id, val.comment_id, origin)?
         return .Some(res)
     }
-    .Some(method_not_allowed(method.clone()))
+    .Some(method_not_allowed(method))
 }
 
 fn attachment_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, att_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
@@ -229,8 +229,8 @@ fn attachment_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, m
         let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
         let (wok, wv) = is_ok_result(wr)
         if !wok { return .Some(map_domain_error(wv, "attachment")) }
-        let source = source_of(req.clone(), auth)
-        let args = json_obj(with_receipt(req.clone(), [
+        let source = source_of(req, auth)
+        let args = json_obj(with_receipt(req, [
             ("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("attachment_id", json_num(att_id)),
             ("source", json_str(source)), ("now", json_str(request_time(req))),
         ]))
@@ -240,11 +240,11 @@ fn attachment_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, m
         let _ = process_outbox()?
         return .Some(api_no_content())
     }
-    .Some(method_not_allowed(method.clone()))
+    .Some(method_not_allowed(method))
 }
 
 fn download_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, att_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+    if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method)) }
     let user_id = i64_arg(auth, "id", 0)
     let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("attachment_id", json_num(att_id)), ("origin", json_str(origin))])
     let out = Data.call("attachment_get", args)?
@@ -255,7 +255,7 @@ fn download_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: st
     let is_image = value_bool(json_at(att, "is_image")) ?? false
     if !uploads_enabled() { return .Some(api_detail(503, "Attachments aren't available right now.")) }
     let q = query_pairs(cf.Request.query_string(req))
-    let inline_raw = query_get(q.clone(), "inline") ?? ""
+    let inline_raw = query_get(q, "inline") ?? ""
     let redirect_raw = query_get(q, "redirect") ?? ""
     let want_inline = inline_raw == "1" || inline_raw == "true"
     let url = match download_url(fid, want_inline && is_image) {
