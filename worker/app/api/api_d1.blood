@@ -1,0 +1,383 @@
+/// The REST API on D1: answers, routing, and what every address shares.
+namespace vtodo
+
+pub fn api_json_reply(status: u16, body: str) -> cf.Response {
+    let r = cf.Response.text(status, body)
+    r.headers.set("content-type", "application/json")
+    r
+}
+
+pub fn api_detail_reply(status: u16, detail: str) -> cf.Response {
+    api_json_reply(status, json_obj([("detail", json_str(detail))]))
+}
+
+pub fn api_forbidden_reply() -> cf.Response {
+    api_detail_reply(403, "You do not have permission to perform this action.")
+}
+
+pub fn api_method_not_allowed_reply(method: str) -> cf.Response {
+    api_detail_reply(405, "Method \"${method}\" not allowed.")
+}
+
+pub fn api_no_content_reply() -> cf.Response {
+    cf.Response { status: 204, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
+}
+
+/// The refusal of a credential, in the words of the API.
+pub fn api_auth_fail(req: cf.Request, v: ApiVisit) -> cf.Response {
+    let code = v.error
+    if code == "other_site" { return api_detail_reply(403, "A browser's request has to come from a page of vTodo.") }
+    if code == "bad_act_as" { return api_detail_reply(400, "X-Vtodo-Act-As must be an agent's id.") }
+    if code == "agent_act_as_forbidden" { return api_detail_reply(403, "An agent can't act as another agent.") }
+    if code == "device_act_as_forbidden" { return api_detail_reply(403, "Device-authorized apps can't act as an agent.") }
+    if code == "no_agent" {
+        let raw = vsuite.trim(req.header("x-vtodo-act-as") ?? "")
+        return api_detail_reply(403, "You have no agent with id ${raw}.")
+    }
+    if code == "invalid_token" {
+        let h = vsuite.lower(req.header("authorization") ?? "")
+        if h.starts_with("token ") {
+            let r = api_detail_reply(401, "Invalid token.")
+            r.headers.set("www-authenticate", "Token")
+            return r
+        }
+    }
+    let r = api_detail_reply(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", "Token")
+    r
+}
+
+/// A refused token at the MCP whoami address.
+pub fn api_whoami_fail(req: cf.Request, code: str) -> cf.Response {
+    let h = vsuite.lower(req.header("authorization") ?? "")
+    let www = if code == "expired_token" {
+        "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\""
+    } else if code == "invalid_resource" {
+        "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\""
+    } else if code == "invalid_token" && h.starts_with("bearer ") {
+        "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\""
+    } else {
+        "Bearer realm=\"api\""
+    }
+    let r = api_detail_reply(401, "Authentication credentials were not provided.")
+    r.headers.set("www-authenticate", www)
+    r
+}
+
+/// A refused task or catalog change, with the API's words for it.
+pub fn api_refusal(r: TaskRefused, action: str) -> cf.Response {
+    let err = r.code
+    if err == "field_error" {
+        return api_json_reply(400, json_obj([("custom_fields", json_list([json_str(r.message)]))]))
+    }
+    if err == "task_not_found" || err == "not_found" { return api_detail_reply(404, "No Task matches the given query.") }
+    if err == "generic_not_found" { return api_detail_reply(404, "Not found.") }
+    if err == "workspace_not_found" { return api_detail_reply(404, "No such workspace.") }
+    if err == "forbidden" { return api_detail_reply(403, "You can't change this workspace.") }
+    if err == "claimed" {
+        let d = if r.detail.len() > 0 { r.detail } else { "Claimed by someone else." }
+        return api_detail_reply(409, d)
+    }
+    if err == "invalid_status" {
+        if action == "move" { return api_detail_reply(422, "Invalid status slug.") }
+        let msg = if r.message.len() > 0 { r.message } else { "Invalid status." }
+        return api_json_reply(400, json_obj([("status", json_list([json_str(msg)]))]))
+    }
+    if err == "bad_reorder" { return api_detail_reply(400, "order must be a list of task IDs.") }
+    if err == "comment_not_found" { return api_detail_reply(404, "No TaskComment matches the given query.") }
+    if err == "project_not_found" { return api_detail_reply(404, "No Project matches the given query.") }
+    if err == "status_not_found" { return api_detail_reply(404, "No TaskStatus matches the given query.") }
+    if err == "comment_forbidden" { return api_detail_reply(403, "Only its author or an owner can delete this comment.") }
+    if err == "attachment_not_found" { return api_detail_reply(404, "No Attachment matches the given query.") }
+    if err == "attachment_forbidden" { return api_detail_reply(403, "Only its uploader or an owner can delete this file.") }
+    if err == "upload_not_found" { return api_detail_reply(404, "That upload wasn't found.") }
+    if err == "comment_not_on_task" { return api_json_reply(400, json_obj([("comment", json_list([json_str("That comment isn't on this task.")]))])) }
+    if err == "bad_filter_project" { return api_json_reply(400, json_obj([("project", json_list([json_str("Use a project id or \"inbox\".")]))])) }
+    if err == "bad_filter_assignee" { return api_json_reply(400, json_obj([("assignee", json_list([json_str("Use a user id, \"me\" or \"none\".")]))])) }
+    if err == "field_filter" { return api_json_reply(400, json_obj([("field", json_list([json_str(r.message)]))])) }
+    if err == "title_required" { return api_json_reply(400, json_obj([("title", json_list([json_str("This field is required.")]))])) }
+    if err == "title_null" { return api_json_reply(400, json_obj([("title", json_list([json_str("This field may not be null.")]))])) }
+    if err == "title_blank" || err == "title_required_blank" { return api_json_reply(400, json_obj([("title", json_list([json_str("This field may not be blank.")]))])) }
+    if err == "title_too_long" { return api_json_reply(400, json_obj([("title", json_list([json_str("Ensure this field has no more than 500 characters.")]))])) }
+    if err == "bad_assignee" { return api_json_reply(400, json_obj([("assignee", json_list([json_str("Assign someone who can change this workspace's tasks, or one of their agents.")]))])) }
+    if err == "bad_project" { return api_json_reply(400, json_obj([("project", json_list([json_str("Pick a project in this task's workspace.")]))])) }
+    if err == "project_archived" { return api_json_reply(400, json_obj([("project", json_list([json_str("That project is archived.")]))])) }
+    if err == "no_project" { return api_detail_reply(404, "No such project.") }
+    if err == "no_workspace" { return api_detail_reply(404, "No such workspace.") }
+    if err == "cannot_add" { return api_detail_reply(403, "You can't add tasks to that workspace.") }
+    if err == "cannot_move_out" { return api_detail_reply(403, "You can't move tasks out of that workspace.") }
+    if err == "project_not_in_target" { return api_detail_reply(400, "That project isn't in the workspace you're moving to.") }
+    if err == "workspace_required" { return api_detail_reply(400, "Pick a workspace to move to.") }
+    if err == "project_missing" { return api_json_reply(400, json_obj([("project", json_list([json_str(r.message)]))])) }
+    if err == "assignee_missing" { return api_json_reply(400, json_obj([("assignee", json_list([json_str(r.message)]))])) }
+    if err == "bad_due_date" { return api_json_reply(400, json_obj([("due_date", json_list([json_str("Date has wrong format. Use one of these formats instead: YYYY-MM-DD.")]))])) }
+    if err == "bad_due_time" { return api_json_reply(400, json_obj([("due_time", json_list([json_str("Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]].")]))])) }
+    if err == "bad_duration" { return api_json_reply(400, json_obj([("duration_minutes", json_list([json_str("Ensure this value is less than or equal to 32767.")]))])) }
+    if err == "bad_duration_low" { return api_json_reply(400, json_obj([("duration_minutes", json_list([json_str("Ensure this value is greater than or equal to 0.")]))])) }
+    if err == "bad_duration_type" { return api_json_reply(400, json_obj([("duration_minutes", json_list([json_str("A valid integer is required.")]))])) }
+    if err == "bad_recurrence_days_type" { return api_json_reply(400, json_obj([("recurrence_days", json_list([json_str("A valid integer is required.")]))])) }
+    if err == "bad_recurrence_days" { return api_json_reply(400, json_obj([("recurrence_days", json_list([json_str("Ensure this value is less than or equal to 32767.")]))])) }
+    if err == "bad_recurrence_days_low" { return api_json_reply(400, json_obj([("recurrence_days", json_list([json_str("Ensure this value is greater than or equal to 0.")]))])) }
+    if err == "bad_recurrence_from" {
+        let msg = if r.message.len() > 0 { r.message } else { "Not a valid choice." }
+        return api_json_reply(400, json_obj([("recurrence_from", json_list([json_str(msg)]))]))
+    }
+    if err == "bad_tags" { return api_json_reply(400, json_obj([("tags", json_list([json_str("Expected a list of items.")]))])) }
+    if err == "bad_lease" { return api_json_reply(400, json_obj([("lease_seconds", json_list([json_str("lease_seconds must be a whole number of seconds.")]))])) }
+    if err == "would_cycle" || err == "self_dependency" || err == "already_linked" || err == "different_workspace" {
+        let d = if r.detail.len() > 0 { r.detail } else { r.code }
+        return api_detail_reply(400, d)
+    }
+    if err == "not_linked" {
+        let d = if r.detail.len() > 0 { r.detail } else { "#0 doesn't block #0." }
+        return api_detail_reply(404, d)
+    }
+    let detail = if err.len() > 0 { "Invalid request." } else { "Validation failed." }
+    api_detail_reply(400, detail)
+}
+
+fn api_scheme(ctx: PageCtx) -> str {
+    if ctx.req.url.starts_with("https://") { "https://" } else { "" }
+}
+
+/// When the old Worker would gzip a compressible answer of 500 bytes or more, it adds Vary: Accept-Encoding.
+fn api_add_gzip_vary(ctx: PageCtx, mut r: cf.Response) {
+    if r.status != 200 || ctx.req.method == "HEAD" { return }
+    let ct = vsuite.lower(r.headers.get("content-type") ?? "")
+    let compressible = ct.starts_with("text/") || ct.starts_with("application/json") || ct.starts_with("application/javascript") || ct.starts_with("application/xml") || ct.starts_with("application/manifest") || ct.starts_with("application/wasm") || ct.starts_with("image/svg")
+    if !compressible || ct.starts_with("text/event-stream") || ct.starts_with("text/html") { return }
+    if r.headers.get("content-encoding") is .Some(_) { return }
+    let ae = ctx.req.header("accept-encoding") ?? ""
+    if !ae.contains("gzip") { return }
+    if r.body.view_of().len() < 500 { return }
+    let cur = r.headers.get("vary") ?? ""
+    for part in cur.split(",") { if vsuite.lower(vsuite.trim(part)) == "accept-encoding" { return } }
+    r.headers.set("vary", if cur.len() > 0 { "${cur}, Accept-Encoding" } else { "Accept-Encoding" })
+}
+
+fn api_finish_task(ctx: PageCtx, tz: str, res: cf.Response) -> cf.Response needs { cf.Vars } {
+    let out = res.clone()
+    if tz.len() > 0 {
+        let text = std.text.from_utf8_lossy(out.body.view_of())
+        if text.len() > 0 {
+            if parse_json(text) is .Some(doc) {
+                let text2 = localize_any(doc, tz)
+                let b = std.bytes.Bytes.new()
+                b.push_str(text2)
+                out.body = b
+            }
+        }
+    }
+    let fmt1 = api_format_path(ctx.path).1
+    let fmt2 = api_query_format(cf.Request.query_string(ctx.req))
+    let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+    let r = if want_api { browsable_response(ctx.req.clone(), move out) } else { out }
+    let allow = task_allowed_methods(ctx.path)
+    if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
+    if r.status == 401 { r.headers.set("www-authenticate", "Token") }
+    security_headers(mut r, api_scheme(ctx), true)
+    api_add_gzip_vary(ctx, mut r)
+    r
+}
+
+fn api_finish_auth(ctx: PageCtx, res: cf.Response) -> cf.Response needs { cf.Vars } {
+    let out = res.clone()
+    let fmt1 = api_format_path(ctx.path).1
+    let fmt2 = api_query_format(cf.Request.query_string(ctx.req))
+    let want_api = fmt1 == "api" || (fmt1.len() == 0 && fmt2 == "api")
+    let r = if want_api { browsable_response(ctx.req.clone(), move out) } else { out }
+    let allow = auth_allowed_methods(ctx.path)
+    if allow.len() > 0 && r.status != 500 { r.headers.set("allow", allow) }
+    security_headers(mut r, api_scheme(ctx), true)
+    api_add_gzip_vary(ctx, mut r)
+    r
+}
+
+fn api_finish_plain(ctx: PageCtx, res: cf.Response) -> cf.Response needs { cf.Vars } {
+    let r = res.clone()
+    security_headers(mut r, api_scheme(ctx), true)
+    api_add_gzip_vary(ctx, mut r)
+    r
+}
+
+fn api_localize_tz(ctx: PageCtx, v: ApiVisit) -> str {
+    if !v.ok || v.auth_type != "session" || (ctx.req.header("authorization") ?? "").len() > 0 { return "" }
+    if v.timezone.len() == 0 || v.timezone == "UTC" { return "" }
+    v.timezone.clone()
+}
+
+/// The gate of a task-like API address after `api_visit`: the credential, the tasks scope and the workspace header.
+pub fn api_task_gate(ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, check_ws: bool) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if !v.ok { return .Some(api_finish_task(ctx, "", api_auth_fail(ctx.req.clone(), v))) }
+    let tz = api_localize_tz(ctx, v)
+    if !v.has_scope() {
+        let _ = api_touch_device(mut trip, v)?
+        return .Some(api_finish_task(ctx, "", api_forbidden_reply()))
+    }
+    if check_ws {
+        let (ws_ok, _) = requested_workspace(ctx.req)
+        if !ws_ok {
+            let _ = api_touch_device(mut trip, v)?
+            return .Some(api_finish_task(ctx, "", api_detail_reply(404, "No such workspace.")))
+        }
+    }
+    let _ = tz
+    .None
+}
+
+/// Ends a read-only task-like answer: updates a device's last-use day first when it changed, and wraps the response.
+pub fn api_read_done(ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, res: cf.Response) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if v.ok { let _ = api_touch_device(mut trip, v)? }
+    api_finish_task(ctx, api_localize_tz(ctx, v), res)
+}
+
+/// Ends an auth-address answer (me, agents, whoami).
+pub fn api_auth_done(ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, res: cf.Response) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if v.ok { let _ = api_touch_device(mut trip, v)? }
+    api_finish_auth(ctx, res)
+}
+
+/// The address was not found at all.
+pub fn api_not_found_html(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
+    let res = html_page(404, not_found_page(), ctx.origin, true)
+    api_finish_plain(ctx, res)
+}
+
+/// Every /api/ request the D1 Worker answers.
+pub fn api_answer(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let req = ctx.req.clone()
+    let path = ctx.path.clone()
+    let method = ctx.method.clone()
+    // Django's APPEND_SLASH for GET and HEAD under /api/.
+    if method == "GET" && path.starts_with("/api/") && !path.ends_with("/") {
+        let last_slash: u64 = 0
+        for i in 0..path.len() { if path.byte(i) == 47 { last_slash = i } }
+        let last_seg = if last_slash + 1 <= path.len() { path[last_slash + 1..path.len()].clone() } else { "" }
+        if !last_seg.contains(".") {
+            let qs = cf.Request.query_string(req.clone())
+            let loc: str = if qs.len() > 0 { "${path}/?${qs}" } else { "${path}/" }
+            let r = cf.Response.text(301, "")
+            r.headers.set("location", loc)
+            r.headers.set("content-type", "text/html; charset=utf-8")
+            return api_finish_plain(ctx, r)
+        }
+    }
+    // The OpenAPI schema and docs don't touch the database.
+    let norm_schema = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    if norm_schema == "/api/schema" || norm_schema == "/api/docs" || norm_schema == "/api/redoc" {
+        if handle_schema(req, path, method) is .Some(res) { return api_finish_plain(ctx, res) }
+    }
+    let (eff_path, path_fmt) = api_format_path(path.clone())
+    let norm = if eff_path.ends_with("/") && eff_path != "/" { eff_path[0..eff_path.len() - 1].clone() } else { eff_path.clone() }
+    let is_root = norm == "/api/v1"
+    let is_comments = norm == "/api/v1/comments" || norm.starts_with("/api/v1/comments/")
+    let is_catalog = norm == "/api/v1/workspaces" || norm.starts_with("/api/v1/workspaces/")
+        || norm == "/api/v1/projects" || norm.starts_with("/api/v1/projects/")
+        || norm == "/api/v1/statuses" || norm.starts_with("/api/v1/statuses/")
+        || norm == "/api/v1/fields" || norm.starts_with("/api/v1/fields/")
+        || norm == "/api/v1/assignees" || norm.starts_with("/api/v1/assignees/")
+    let is_tasks = norm == "/api/v1/tasks" || norm.starts_with("/api/v1/tasks/")
+    let is_attach = norm == "/api/v1/attachments" || norm.starts_with("/api/v1/attachments/")
+    if !is_root && !is_tasks && !is_comments && !is_catalog && !is_attach {
+        return api_auth_routes(ctx, mut trip)?
+    }
+    if path_fmt.len() == 0 && eff_path.contains(".") { return api_not_found_html(ctx) }
+    api_task_routes(ctx, mut trip, eff_path, path_fmt, norm, is_root, is_catalog, is_comments, is_tasks, is_attach)?
+}
+
+/// Auth-address routes (me, whoami, agents, sign-out). The others answer 501 until their area is on D1.
+fn api_auth_routes(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let path = ctx.path.clone()
+    let method = ctx.method.clone()
+    let (eff_path, eff_fmt) = api_format_path(path.clone())
+    let p = if eff_fmt.len() > 0 { eff_path } else { path.clone() }
+    if p == "/api/v1/me/" { return api_me(ctx, mut trip)? }
+    if p == "/api/v1/mcp/whoami/" { return api_whoami(ctx, mut trip)? }
+    if p == "/api/v1/agents/" { return api_agents(ctx, mut trip)? }
+    if p == "/api/v1/auth/sign-out/" { return api_sign_out(ctx, mut trip)? }
+    if p == "/api/v1/auth/google/" { return cf.Response.text(501, "Not on D1 yet\n") }
+    let _ = method
+    api_not_found_html(ctx)
+}
+
+fn api_task_routes(
+    ctx: PageCtx, mut trip: cf.Trip, eff_path: str, path_fmt: str, norm: str,
+    is_root: bool, is_catalog: bool, is_comments: bool, is_tasks: bool, is_attach: bool,
+) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let req = ctx.req.clone()
+    let method = ctx.method.clone()
+    let q_fmt = api_query_format(cf.Request.query_string(req))
+    let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt }
+    if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
+        return api_finish_task(ctx, "", api_detail_reply(404, "Not found."))
+    }
+    if is_attach { return cf.Response.text(501, "Not on D1 yet\n") }
+    if is_root {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, false)?; if gate is .Some(r) { return r }
+        if method != "GET" && method != "HEAD" {
+            return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))? 
+        }
+        let res = api_root_links(ctx.origin.clone(), path_fmt, req)
+        return api_read_done(ctx, mut trip, v, res)?
+    }
+    if is_catalog { return api_catalog_routes(ctx, mut trip, norm, method)? }
+    if is_comments {
+        if norm == "/api/v1/comments" {
+            let (v, _) = api_visit(ctx, mut trip, [])?
+            let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+            let _ = api_touch_device(mut trip, v)?
+            return api_not_found_html(ctx)
+        }
+        let cre = norm["/api/v1/comments/".len()..norm.len()].clone()
+        if cre.len() == 0 || cre.contains("/") {
+            let (v, _) = api_visit(ctx, mut trip, [])?
+            let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+            return api_read_done(ctx, mut trip, v, api_detail_reply(404, "Not found."))?
+        }
+        return api_comment_delete(ctx, mut trip, cre)?
+    }
+    // Tasks.
+    let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
+    if path_fmt.len() > 0 && task_action_suffix_500(rest, method) {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+        let _ = api_touch_device(mut trip, v)?
+        return api_finish_task(ctx, api_localize_tz(ctx, v), cf.Response.html(500, error_page()))
+    }
+    if rest.len() == 0 { return api_tasks_collection(ctx, mut trip, method)? }
+    if rest == "export" || rest == "import" { return cf.Response.text(501, "Not on D1 yet\n") }
+    if rest == "reorder" { return api_reorder(ctx, mut trip, method)? }
+    if rest == "claim-next" { return api_claim_next(ctx, mut trip, method)? }
+    if rest == "move-workspace" { return api_move_workspace(ctx, mut trip, method)? }
+    let first = rest.find("/") ?? rest.len()
+    let pk_txt = rest[0..first].clone()
+    let pk = parse_ascii_i64(pk_txt) ?? -1
+    if pk <= 0 {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+        if norm.ends_with("/activity") || norm.contains("/activity/") {
+            return api_read_done(ctx, mut trip, v, api_detail_reply(404, "Not found."))?
+        }
+        if looks_like_task_pk(pk_txt) {
+            return api_read_done(ctx, mut trip, v, api_detail_reply(404, "No Task matches the given query."))?
+        }
+        return api_read_done(ctx, mut trip, v, api_detail_reply(404, "Not found."))?
+    }
+    let action = if first >= rest.len() { "" } else { rest[first + 1..rest.len()].clone() }
+    if action.len() == 0 { return api_task_base(ctx, mut trip, method, pk)? }
+    if action == "move" { return api_task_move(ctx, mut trip, method, pk)? }
+    if action == "claim" || action == "release" { return api_task_claim_release(ctx, mut trip, method, pk, action)? }
+    if action == "activity" { return api_task_activity_get(ctx, mut trip, method, pk)? }
+    if action == "comments" { return api_task_comments(ctx, mut trip, method, pk)? }
+    if action == "attachments" || action == "attachments/start" || action == "attachments/finish" {
+        return cf.Response.text(501, "Not on D1 yet\n")
+    }
+    if action == "blocked-by" || action == "blocks" || action.starts_with("blocked-by/") || action.starts_with("blocks/") {
+        return api_task_links(ctx, mut trip, method, pk, action)?
+    }
+    // Unknown action: old task_detail_route returns 404 after auth.
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    api_read_done(ctx, mut trip, v, api_detail_reply(404, "Not found."))?
+}

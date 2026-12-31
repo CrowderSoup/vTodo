@@ -1,0 +1,341 @@
+/// The API's auth and catalog addresses on D1: me, whoami, agents, sign-out, workspaces, assignees, fields, statuses
+/// and projects.
+namespace vtodo
+
+fn api_assignee_name(username: str, display_name: str) -> str {
+    if display_name.len() > 0 { display_name.clone() } else { username.clone() }
+}
+
+fn api_sort_people(rows: Vec<PersonRow>) -> Vec<PersonRow> {
+    let keys: Vec<Keyed> = [Keyed {
+        idx: i.to_i64(), k1: sort_key(rows[i].kind.clone()),
+        k2: sort_key(rows[i].display_name.clone()), id: rows[i].id,
+    } for i in 0..rows.len()]
+    let out: Vec<PersonRow> = []
+    for idx in keyed_order(keys) { out.push(rows[idx.to_u64()].clone()) }
+    out
+}
+
+fn api_sort_projects(rows: Vec<ProjectRow>) -> Vec<ProjectRow> {
+    let keys: Vec<MyWorkName> = [MyWorkName {
+        id: rows[i].id, key: sort_key_lower(rows[i].name.clone()),
+    } for i in 0..rows.len()]
+    keys.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key, a.id, b.key, b.id) }
+    let out: Vec<ProjectRow> = []
+    for k in keys {
+        for r in rows.clone() { if r.id == k.id { out.push(r.clone()) } }
+    }
+    out
+}
+
+pub fn api_me(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    if !v.ok { return api_finish_auth(ctx, api_auth_fail(ctx.req.clone(), v)) }
+    if !v.has_scope() { return api_auth_done(ctx, mut trip, v, api_forbidden_reply())? }
+    if ctx.method != "GET" && ctx.method != "HEAD" {
+        return api_auth_done(ctx, mut trip, v, api_method_not_allowed_reply(ctx.method.clone()))?
+    }
+    let body = json_obj([
+        ("id", json_num(v.actor_id)), ("username", json_str(v.username)),
+        ("display_name", json_str(v.display_name)),
+    ])
+    api_auth_done(ctx, mut trip, v, api_json_reply(200, body))?
+}
+
+pub fn api_whoami(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    if !v.ok { return api_finish_auth(ctx, api_whoami_fail(ctx.req.clone(), v.error)) }
+    if v.auth_type != AUTH_OAUTH { return api_auth_done(ctx, mut trip, v, api_whoami_fail(ctx.req.clone(), ""))? }
+    if v.grant_type == DEVICE_GRANT { return api_auth_done(ctx, mut trip, v, api_forbidden_reply())? }
+    if !has_space_word(v.scope.clone(), "tasks") { return api_auth_done(ctx, mut trip, v, api_forbidden_reply())? }
+    if ctx.method != "GET" && ctx.method != "HEAD" {
+        return api_auth_done(ctx, mut trip, v, api_method_not_allowed_reply(ctx.method.clone()))?
+    }
+    let body = json_obj([("user_id", json_num(v.uid)), ("username", json_str(v.username))])
+    api_auth_done(ctx, mut trip, v, api_json_reply(200, body))?
+}
+
+pub fn api_agents(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let q = ask_api_agents(api_account_value(ctx))
+    let (v, a) = api_visit(ctx, mut trip, [q])?
+    if !v.ok { return api_finish_auth(ctx, api_auth_fail(ctx.req.clone(), v)) }
+    if !v.has_scope() { return api_auth_done(ctx, mut trip, v, api_forbidden_reply())? }
+    if ctx.method != "GET" && ctx.method != "HEAD" {
+        return api_auth_done(ctx, mut trip, v, api_method_not_allowed_reply(ctx.method.clone()))?
+    }
+    if v.account_id <= 0 { return api_auth_done(ctx, mut trip, v, api_json_reply(200, json_err("no_account")))? }
+    let rows = a.rows<PersonRow>()?
+    let keys: Vec<Keyed> = [Keyed {
+        idx: i.to_i64(), k1: sort_key(rows[i].display_name.clone()),
+        k2: sort_key(""), id: rows[i].id,
+    } for i in 0..rows.len()]
+    let order = keyed_order(keys)
+    let items: Vec<str> = []
+    for idx in order {
+        let r = rows[idx.to_u64()].clone()
+        items.push(json_obj([
+            ("id", json_num(r.id)),
+            ("name", json_str(api_assignee_name(r.username.clone(), r.display_name.clone()))),
+            ("kind", json_str("agent")),
+            ("parent", json_num(r.parent_id ?? 0)),
+        ]))
+    }
+    api_auth_done(ctx, mut trip, v, api_json_reply(200, json_list(items)))?
+}
+
+pub fn api_sign_out(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    if !v.ok { return api_finish_auth(ctx, api_auth_fail(ctx.req.clone(), v)) }
+    if !v.has_scope() { return api_auth_done(ctx, mut trip, v, api_forbidden_reply())? }
+    if ctx.method != "POST" {
+        return api_auth_done(ctx, mut trip, v, api_method_not_allowed_reply(ctx.method.clone()))?
+    }
+    if v.auth_type == AUTH_DEVICE && v.device_token_id > 0 {
+        let c = DeviceKeyRow.c()
+        let del = sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${c.id} = ${v.device_token_id}"
+        let _ = trip.write([], [del], [])?
+    } else {
+        let _ = api_touch_device(mut trip, v)?
+    }
+    api_finish_auth(ctx, api_no_content_reply())
+}
+
+fn api_after_gate_not_found(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    let _ = api_touch_device(mut trip, v)?
+    api_not_found_html(ctx)
+}
+
+fn api_workspaces_list(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = api_visit(ctx, mut trip, [])?
+    let gate = api_task_gate(ctx, mut trip, v, false)?; if gate is .Some(r) { return r }
+    if method != "GET" && method != "HEAD" {
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    let spaces = v.spaces.clone()
+    spaces.sort_by { (a: Space, b: Space) -> std.Ordering => {
+        let ck = cmp_utf8(a.kind, b.kind)
+        if ck != 0 { return if ck < 0 { .Less } else { .Greater } }
+        let cn = cmp_utf8(a.name, b.name)
+        if cn != 0 { return if cn < 0 { .Less } else { .Greater } }
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    } }
+    let items: Vec<ApiWorkspaceOut> = []
+    for s in spaces {
+        let parsed = Role.parse(s.role.clone())
+        if v.is_agent && parsed is .Some(.Owner) { parsed = .Some(.Member) }
+        let role_out = match parsed { .Some(r) => r.as_str().clone(), .None => s.role.clone() }
+        let can_write = match parsed { .Some(r) => r.can_write(), .None => false }
+        let can_admin = match parsed { .Some(r) => r.can_admin(), .None => false }
+        items.push(ApiWorkspaceOut {
+            id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: role_out,
+            can_write: can_write, can_admin: can_admin,
+        })
+    }
+    api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ApiWorkspaceOut>>(items)))?
+}
+
+fn api_list_assignees(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let wsval = api_workspace_value(ctx)
+    let (v, a) = api_visit(ctx, mut trip, [ask_api_assignees(wsval)])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if method == "GET" || method == "HEAD" {
+        if v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+        }
+        let rows = api_sort_people(a.rows<PersonRow>()?)
+        let items: Vec<ApiAssigneeOut> = []
+        for r in rows {
+            items.push(ApiAssigneeOut {
+                id: r.id, name: api_assignee_name(r.username.clone(), r.display_name.clone()),
+                kind: r.kind.clone(), parent: r.parent_id,
+            })
+        }
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ApiAssigneeOut>>(items)))?
+    }
+    match v.role(ws) {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?,
+        .Some(role) => if !role.can_write() {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("forbidden"), "catalog"))?
+        },
+    }
+    api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+}
+
+fn api_list_fields(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let wsval = api_workspace_value(ctx)
+    let (v, a) = api_visit(ctx, mut trip, [ask_api_fields(wsval.clone()), ask_api_assignees(wsval)])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if method == "GET" || method == "HEAD" {
+        if v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+        }
+        let field_rows = a.rows<TaskFieldRow>()?
+        let people = api_sort_people(a.rows<PersonRow>()?)
+        let items: Vec<ApiFieldOut> = []
+        for row in field_rows {
+            let f = field_from_row(row)
+            let options: Vec<ApiFieldOptionOut> = if f.kind == "person" {
+                [ApiFieldOptionOut {
+                    label: api_assignee_name(people[i].username.clone(), people[i].display_name.clone()), color: "",
+                } for i in 0..people.len()]
+            } else if f.kind == "select" {
+                [ApiFieldOptionOut { label: f.options[i].label.clone(), color: f.options[i].color.clone() } for i in 0..f.options.len()]
+            } else { [] }
+            items.push(ApiFieldOut {
+                id: f.id, name: f.name.clone(), kind: f.kind.clone(), options: options,
+                ask_reason: f.ask_reason, order: f.order,
+            })
+        }
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ApiFieldOut>>(items)))?
+    }
+    match v.role(ws) {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?,
+        .Some(role) => if !role.can_write() {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("forbidden"), "catalog"))?
+        },
+    }
+    api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+}
+
+fn api_statuses_out(rows: Vec<TaskStatusRow>) -> Vec<ViewStatus> {
+    let items: Vec<ViewStatus> = []
+    for r in rows {
+        items.push(ViewStatus {
+            id: r.id, name: r.name.clone(), slug: r.slug.clone(), order: r.order,
+            color: r.color.clone(), is_done: r.is_done,
+        })
+    }
+    items
+}
+
+fn api_statuses_collection(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let wsval = api_workspace_value(ctx)
+    let (v, a) = api_visit(ctx, mut trip, [ask_api_statuses(wsval)])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if method != "GET" && method != "HEAD" {
+        match v.role(ws) {
+            .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?,
+            .Some(role) => if !role.can_admin() {
+                return api_read_done(ctx, mut trip, v, api_refusal(task_no("forbidden"), "catalog"))?
+            },
+        }
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    if v.role(ws) is .None {
+        return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+    }
+    let rows = api_statuses_out(a.rows<TaskStatusRow>()?)
+    api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ViewStatus>>(rows)))?
+}
+
+fn api_status_detail(ctx: PageCtx, mut trip: cf.Trip, norm: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let slug = norm["/api/v1/statuses/".len()..norm.len()].clone()
+    if slug.contains("/") || slug.len() == 0 { return api_after_gate_not_found(ctx, mut trip)? }
+    let wsval = api_workspace_value(ctx)
+    let (v, a) = api_visit(ctx, mut trip, [ask_api_status_by_slug(wsval, slug.clone())])?
+    let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if method == "GET" || method == "HEAD" {
+        if v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+        }
+        let row = a.first<TaskStatusRow>()?
+        let .Some(r) = row else {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("status_not_found"), "catalog"))?
+        }
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<ViewStatus>(api_statuses_out([r])[0])))?
+    }
+    match v.role(ws) {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?,
+        .Some(role) => if !role.can_admin() {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("forbidden"), "catalog"))?
+        },
+    }
+    if method != "PATCH" { return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))? }
+    let row = a.first<TaskStatusRow>()?
+    match row {
+        .None => return api_read_done(ctx, mut trip, v, api_refusal(task_no("status_not_found"), "catalog"))?,
+        .Some(r) => return api_status_patch(ctx, mut trip, v, r, slug)?,
+    }
+}
+
+fn api_project_json(r: ProjectRow, open_tasks: i64) -> ApiProject {
+    ApiProject {
+        id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived,
+        open_tasks: open_tasks, created_at: utc_text(r.created_at),
+    }
+}
+
+fn api_projects_collection(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method == "GET" || method == "HEAD" {
+        let pairs = query_pairs(cf.Request.query_string(ctx.req.clone()))
+        let archived = match query_get(pairs, "archived") { .Some(v) => v == "1" || v == "true", .None => false }
+        let wsval = api_workspace_value(ctx)
+        let (v, a) = api_visit(ctx, mut trip, [ask_api_projects(wsval.clone(), archived), ask_api_project_counts(wsval)])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+        let (_, ws) = v.operation_workspace()
+        if v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+        }
+        let rows = api_sort_projects(a.rows<ProjectRow>()?)
+        let counts = a.rows<ApiProjectCountRow>()?
+        let items: Vec<ApiProject> = []
+        for r in rows {
+            let open: i64 = 0
+            for c in counts.clone() {
+                if c.project_id is .Some(pid) && pid == r.id { open = c.n }
+            }
+            items.push(api_project_json(r, open))
+        }
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ApiProject>>(items)))?
+    }
+    api_projects_write(ctx, mut trip, method)?
+}
+
+fn api_project_detail(ctx: PageCtx, mut trip: cf.Trip, norm: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let rest = norm["/api/v1/projects/".len()..norm.len()].clone()
+    if rest.contains("/") || rest.len() == 0 { return api_after_gate_not_found(ctx, mut trip)? }
+    let pid = parse_ascii_i64(rest.clone()) ?? -1
+    if pid <= 0 && rest != "0" {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+        return api_read_done(ctx, mut trip, v, api_detail_reply(404, "Not found."))?
+    }
+    if method == "GET" || method == "HEAD" {
+        let wsval = api_workspace_value(ctx)
+        let (v, a) = api_visit(ctx, mut trip, [ask_api_project_in(wsval.clone(), pid), ask_api_project_counts(wsval)])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?; if gate is .Some(r) { return r }
+        let (_, ws) = v.operation_workspace()
+        if v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("workspace_not_found"), "catalog"))?
+        }
+        let row = a.first<ProjectRow>()?
+        let counts = a.rows<ApiProjectCountRow>()?
+        let .Some(p) = row else {
+            return api_read_done(ctx, mut trip, v, api_refusal(task_no("project_not_found"), "catalog"))?
+        }
+        let open: i64 = 0
+        for c in counts { if c.project_id is .Some(x) && x == p.id { open = c.n } }
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<ApiProject>(api_project_json(p, open))))?
+    }
+    api_project_write_detail(ctx, mut trip, pid, method, norm)?
+}
+
+fn api_catalog_routes(ctx: PageCtx, mut trip: cf.Trip, norm: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if norm == "/api/v1/workspaces" { return api_workspaces_list(ctx, mut trip, method)? }
+    if norm.starts_with("/api/v1/workspaces/") { return api_after_gate_not_found(ctx, mut trip)? }
+    if norm == "/api/v1/assignees" { return api_list_assignees(ctx, mut trip, method)? }
+    if norm.starts_with("/api/v1/assignees/") { return api_after_gate_not_found(ctx, mut trip)? }
+    if norm == "/api/v1/fields" { return api_list_fields(ctx, mut trip, method)? }
+    if norm.starts_with("/api/v1/fields/") { return api_after_gate_not_found(ctx, mut trip)? }
+    if norm == "/api/v1/projects" { return api_projects_collection(ctx, mut trip, method)? }
+    if norm.starts_with("/api/v1/projects/") { return api_project_detail(ctx, mut trip, norm, method)? }
+    if norm == "/api/v1/statuses" { return api_statuses_collection(ctx, mut trip, method)? }
+    if norm.starts_with("/api/v1/statuses/") { return api_status_detail(ctx, mut trip, norm, method)? }
+    api_after_gate_not_found(ctx, mut trip)?
+}

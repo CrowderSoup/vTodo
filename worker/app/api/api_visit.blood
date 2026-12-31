@@ -1,0 +1,443 @@
+/// Who is asking the API: the credential, the actor, their workspaces and the active one, read in the same batch as
+/// the questions of the address itself.
+namespace vtodo
+
+@derive(sql.Row)
+struct ApiDeviceIdentity {
+    pub user_id: i64
+    pub is_active: bool
+    pub last_used_at: Option<str>
+    pub device_id: i64
+    pub username: str
+    pub display_name: str
+    pub kind: str
+    pub parent_id: Option<i64>
+    pub timezone: str
+}
+
+@derive(sql.Row)
+struct ApiTokenIdentity {
+    pub user_id: i64
+    pub is_active: bool
+    pub username: str
+    pub display_name: str
+    pub kind: str
+    pub parent_id: Option<i64>
+    pub timezone: str
+}
+
+@derive(sql.Row)
+struct ApiOAuthIdentity {
+    pub user_id: Option<i64>
+    pub is_active: Option<bool>
+    pub expires: str
+    pub scope: str
+    pub resource: Option<str>
+    pub grant_type: Option<str>
+    pub application_id: Option<i64>
+    pub username: Option<str>
+    pub display_name: Option<str>
+    pub kind: Option<str>
+    pub parent_id: Option<i64>
+    pub timezone: Option<str>
+}
+
+@derive(sql.Row)
+struct ApiSessionIdentity {
+    pub session_data: str
+    pub expire_date: str
+    pub is_active: Option<bool>
+    pub username: Option<str>
+    pub display_name: Option<str>
+    pub kind: Option<str>
+    pub parent_id: Option<i64>
+    pub timezone: Option<str>
+}
+
+@derive(sql.Row)
+struct ApiStoredSession {
+    pub session_data: str
+}
+
+@derive(sql.Row)
+struct ApiAgentIdentity {
+    pub id: i64
+    pub is_active: bool
+    pub kind: str
+    pub parent_id: Option<i64>
+    pub username: str
+    pub display_name: str
+    pub timezone: str
+}
+
+struct ApiCredState {
+    auth_type: str,
+    uid: i64,
+    username: str,
+    display_name: str,
+    kind: str,
+    parent: Option<i64>,
+    timezone: str,
+    device_id: i64 = 0,
+    scope: str = "",
+    grant_type: str = "",
+    application_id: i64 = 0,
+    resource: str = "",
+    session_stored: i64 = 0,
+    touch_device: bool = false,
+}
+
+/// Who asks the API, and what they may do where.
+pub struct ApiVisit {
+    pub ctx: PageCtx = PageCtx { req: cf.Request {} }
+    pub ok: bool = false
+    /// Why the credential was refused, or "".
+    pub error: str = "",
+    pub auth_type: str = "",
+    /// The person the credential belongs to.
+    pub uid: i64 = 0,
+    /// The person acting: the credential's person, or the agent they act as.
+    pub actor_id: i64 = 0,
+    pub account_id: i64 = 0,
+    pub device_token_id: i64 = 0,
+    pub scope: str = "",
+    pub grant_type: str = "",
+    pub application_id: i64 = 0,
+    pub resource: str = "",
+    pub username: str = "",
+    pub display_name: str = "",
+    pub kind: str = "",
+    pub timezone: str = "",
+    pub is_agent: bool = false,
+    /// The workspace the credential's session last used, when still a member.
+    pub active_workspace_id: i64 = 0,
+    pub spaces: Vec<Space> = [],
+    /// The device token's last use is on an earlier day.
+    pub touch_device: bool = false,
+    pub device_id: i64 = 0,
+}
+
+fn api_cookie(ctx: PageCtx) -> str {
+    ctx.req.cookie(vsuite.session_cookie_name(ctx.origin)) ?? ""
+}
+
+/// The id of the person the credential belongs to, as a query.
+fn ask_api_identity_uid(ctx: PageCtx) -> sql.Query {
+    let token = bearer_token(ctx.req)
+    let session = api_cookie(ctx)
+    if token.len() > 0 {
+        if token.starts_with("vtd_") {
+            let hash = sha256_hex(token)
+            return sql"SELECT user_id FROM api_devicetoken WHERE key_hash = $hash"
+        }
+        let key = token
+        return sql"SELECT COALESCE((SELECT user_id FROM authtoken_token WHERE key = $key), (SELECT user_id FROM oauth2_provider_accesstoken WHERE token = $key))"
+    }
+    if session.len() > 0 {
+        let key = sha256_hex(session)
+        return sql"SELECT CAST(COALESCE(CASE WHEN json_valid(session_data) THEN json_extract(session_data, '$.user_id') END, 0) AS INTEGER) FROM django_session WHERE session_key = $key"
+    }
+    sql"SELECT NULL"
+}
+
+/// The account a credential acts for: its person, or an agent's parent.
+pub fn api_account_value(ctx: PageCtx) -> sql.Query {
+    let uid = ask_api_identity_uid(ctx)
+    let u = PersonRow.c()
+    sql"(SELECT CASE WHEN ${u.kind.of("u")} = 'agent' THEN ${u.parent_id.of("u")} ELSE ${u.id.of("u")} END FROM ${PersonRow.table()} u WHERE ${u.id.of("u")} = (${uid}))"
+}
+
+/// The workspace the request acts in: X-Workspace-Id when given, else the session's workspace while a member, else
+/// the personal workspace while a member.
+pub fn api_workspace_value(ctx: PageCtx) -> sql.Query {
+    let header = vsuite.trim(ctx.workspace_header)
+    if header.len() > 0 {
+        let wanted: i64 = 0
+        if is_ascii_digits(header) {
+            wanted = parse_ascii_i64(header) ?? 0
+        }
+        if wanted > 0 { return sql"SELECT $wanted" }
+        return sql"SELECT NULL"
+    }
+    let acc = api_account_value(ctx)
+    let session = api_cookie(ctx)
+    let stored = if session.len() > 0 {
+        let key = sha256_hex(session)
+        sql"SELECT CAST(COALESCE(CASE WHEN json_valid(session_data) THEN json_extract(session_data, '$.active_workspace_id') END, 0) AS INTEGER) FROM django_session WHERE session_key = $key LIMIT 1"
+    } else {
+        sql"SELECT 0"
+    }
+    let m = MembershipRow.c()
+    let w = WorkspaceRow.c()
+    sql"SELECT COALESCE((SELECT ${m.workspace_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.user_id.of("m")} = (${acc.clone()}) AND ${m.workspace_id.of("m")} = (${stored.clone()}) AND ${m.workspace_id.of("m")} > 0 LIMIT 1), (SELECT ${w.id.of("w")} FROM ${WorkspaceRow.table()} w WHERE ${w.kind.of("w")} = 'personal' AND ${w.owner_id.of("w")} = (${acc.clone()}) AND EXISTS (SELECT 1 FROM ${MembershipRow.table()} mm WHERE mm.user_id = (${acc}) AND mm.workspace_id = ${w.id.of("w")}) LIMIT 1))"
+}
+
+/// True when `limit_at` is at or before `now`.
+fn api_time_lapsed(limit_at: str, now: str) -> bool {
+    iso_to_epoch(limit_at) <= iso_to_epoch(now)
+}
+
+fn api_resource_allowed(resource: str, auth_path: str) -> bool needs { cf.Vars } {
+    if auth_path.len() == 0 || resource.len() == 0 { return true }
+    let pub = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
+    let old = cf.Vars.get("VTODO_OLD_ORIGIN") ?? "https://vtodo.crowdersoup.com"
+    let old_mcp = cf.Vars.get("VTODO_OLD_MCP_ORIGIN") ?? "https://mcp.vtodo.crowdersoup.com"
+    let api_old = "${old}/api/v1/"
+    let api_new = "${pub}/api/v1/"
+    let mcp_old = "${old_mcp}/mcp"
+    let mcp_new = "${pub}/mcp"
+    let .Some(resource_value) = parse_json(resource) else { return false }
+    if !(resource_value is .List { .. }) { return false }
+    let mcp_path = auth_path.starts_with("/api/v1/mcp/")
+    for item in list_items(resource_value) {
+        let .Str { value } = item else { return false }
+        let is_mcp_resource = value == mcp_old || value == mcp_new
+        let ok = is_mcp_resource || (!mcp_path && (value == api_old || value == api_new))
+        if !ok { return false }
+    }
+    true
+}
+
+fn api_auth_path(ctx: PageCtx) -> str {
+    let (fp, fmt) = api_format_path(ctx.path)
+    if fmt.len() > 0 { fp } else { ctx.path.clone() }
+}
+
+/// Asks who is asking and their workspaces, with `more` (the address's own questions) in the same batch.
+/// Fails with cf.Stop only for the trip; a refused credential is in `v.ok` and `v.error`.
+pub fn api_visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (ApiVisit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+    let token = bearer_token(ctx.req)
+    let session = api_cookie(ctx)
+    let raw_method = ctx.req.method
+    let unsafe = !(raw_method == "GET" || raw_method == "HEAD" || raw_method == "OPTIONS" || raw_method == "TRACE")
+    // A browser's session cookie only changes things from a page of vTodo. Tokens are programs and don't need it.
+    if token.len() == 0 && session.len() > 0 && unsafe && !from_this_site(ctx.req, ctx.origin) {
+        return (ApiVisit { ctx: ctx.clone(), error: "other_site" }, cf.Answers.empty())
+    }
+    if token.len() == 0 && session.len() == 0 {
+        return (ApiVisit { ctx: ctx.clone(), error: "no_auth" }, cf.Answers.empty())
+    }
+    let skip_act_as = api_auth_path(ctx) == "/api/v1/mcp/whoami/"
+    let act_raw = vsuite.trim(ctx.req.header("x-vtodo-act-as") ?? "")
+    let act_id: i64 = 0
+    if is_ascii_digits(act_raw) { act_id = parse_ascii_i64(act_raw) ?? 0 }
+    let has_act_query = token.len() > 0 && !skip_act_as && act_raw.len() > 0 && act_id > 0
+    let has_stored_query = token.len() > 0 && session.len() > 0
+    let questions: Vec<sql.Query> = []
+    let branch = if token.len() > 0 {
+        if token.starts_with("vtd_") {
+            let hash = sha256_hex(token)
+            questions.push(sql"SELECT d.user_id, u.is_active, d.last_used_at, d.id AS device_id, u.username, u.display_name, u.kind, u.parent_id, u.timezone FROM api_devicetoken d JOIN users_user u ON u.id = d.user_id WHERE d.key_hash = $hash")
+            "device"
+        } else {
+            let key = token
+            questions.push(sql"SELECT t.user_id, u.is_active, u.username, u.display_name, u.kind, u.parent_id, u.timezone FROM authtoken_token t JOIN users_user u ON u.id = t.user_id WHERE t.key = $key")
+            questions.push(sql"SELECT a.user_id, u.is_active, a.expires, a.scope, a.resource, app.authorization_grant_type AS grant_type, a.application_id, u.username, u.display_name, u.kind, u.parent_id, u.timezone FROM oauth2_provider_accesstoken a LEFT JOIN users_user u ON u.id = a.user_id LEFT JOIN oauth2_provider_application app ON app.id = a.application_id WHERE a.token = $key LIMIT 1")
+            "token"
+        }
+    } else {
+        let key = sha256_hex(session)
+        questions.push(sql"SELECT s.session_data, s.expire_date, u.is_active, u.username, u.display_name, u.kind, u.parent_id, u.timezone FROM django_session s LEFT JOIN users_user u ON u.id = CASE WHEN json_valid(s.session_data) THEN CAST(json_extract(s.session_data, '$.user_id') AS INTEGER) ELSE NULL END WHERE s.session_key = $key LIMIT 1")
+        "session"
+    }
+    questions.push(workspaces_of_account(api_account_value(ctx)))
+    if has_stored_query {
+        let key = sha256_hex(session)
+        questions.push(sql"SELECT session_data FROM django_session WHERE session_key = $key LIMIT 1")
+    }
+    if has_act_query {
+        questions.push(sql"SELECT id, is_active, kind, parent_id, username, display_name, timezone FROM users_user WHERE id = $act_id LIMIT 1")
+    }
+    for q in more { questions.push(q.clone()) }
+    let answers = trip.ask(questions)?
+    let now = request_time(ctx.req)
+    if branch == "device" {
+        let device = answers.first<ApiDeviceIdentity>()?
+        let .Some(d) = device else { return (ApiVisit { ctx: ctx.clone(), error: "invalid_token" }, answers) }
+        if !d.is_active { return (ApiVisit { ctx: ctx.clone(), error: "inactive" }, answers) }
+        let spaces = answers.rows<Space>()?
+        let stored_row: Option<ApiStoredSession> = if has_stored_query { answers.first<ApiStoredSession>()? } else { .None }
+        let act_row: Option<ApiAgentIdentity> = if has_act_query { answers.first<ApiAgentIdentity>()? } else { .None }
+        let last = d.last_used_at ?? ""
+        let need = last.len() < 13 || now.len() < 13 || now[0..13] != last[0..13]
+        let ident = ApiCredState {
+            auth_type: "device", uid: d.user_id, username: d.username, display_name: d.display_name,
+            kind: d.kind, parent: d.parent_id, timezone: d.timezone, device_id: d.device_id, touch_device: need,
+        }
+        return api_decide(ctx, move answers, move ident, move spaces, move stored_row, move act_row, act_raw, skip_act_as)
+    }
+    if branch == "token" {
+        let token_row = answers.first<ApiTokenIdentity>()?
+        let oauth_row = answers.first<ApiOAuthIdentity>()?
+        let spaces = answers.rows<Space>()?
+        let stored_row: Option<ApiStoredSession> = if has_stored_query { answers.first<ApiStoredSession>()? } else { .None }
+        let act_row: Option<ApiAgentIdentity> = if has_act_query { answers.first<ApiAgentIdentity>()? } else { .None }
+        if token_row is .Some(t) {
+            if !t.is_active { return (ApiVisit { ctx: ctx.clone(), error: "inactive" }, answers) }
+            let ident = ApiCredState {
+                auth_type: "token", uid: t.user_id, username: t.username, display_name: t.display_name,
+                kind: t.kind, parent: t.parent_id, timezone: t.timezone,
+            }
+            return api_decide(ctx, move answers, move ident, move spaces, move stored_row, move act_row, act_raw, skip_act_as)
+        }
+        let .Some(o) = oauth_row else { return (ApiVisit { ctx: ctx.clone(), error: "invalid_token" }, answers) }
+        let .Some(uid) = o.user_id else { return (ApiVisit { ctx: ctx.clone(), error: "inactive" }, answers) }
+        if o.is_active != .Some(true) { return (ApiVisit { ctx: ctx.clone(), error: "inactive" }, answers) }
+        if api_time_lapsed(o.expires, now) { return (ApiVisit { ctx: ctx.clone(), error: "expired_token" }, answers) }
+        if uid <= 0 { return (ApiVisit { ctx: ctx.clone(), error: "invalid_token" }, answers) }
+        let ident = ApiCredState {
+            auth_type: "oauth", uid: uid, username: o.username ?? "", display_name: o.display_name ?? "",
+            kind: o.kind ?? "", parent: o.parent_id, timezone: o.timezone ?? "", scope: o.scope,
+            grant_type: o.grant_type ?? "", application_id: o.application_id ?? 0, resource: o.resource ?? "",
+        }
+        return api_decide(ctx, move answers, move ident, move spaces, move stored_row, move act_row, act_raw, skip_act_as)
+    }
+    let sess_row = answers.first<ApiSessionIdentity>()?
+    let spaces = answers.rows<Space>()?
+    let act_row: Option<ApiAgentIdentity> = if has_act_query { answers.first<ApiAgentIdentity>()? } else { .None }
+    let .Some(s) = sess_row else { return (ApiVisit { ctx: ctx.clone(), error: "invalid_session" }, answers) }
+    if api_time_lapsed(s.expire_date, now) { return (ApiVisit { ctx: ctx.clone(), error: "invalid_session" }, answers) }
+    let .Some(data) = parse_json(s.session_data) else { return (ApiVisit { ctx: ctx.clone(), error: "bad_session" }, answers) }
+    let uid = i64_arg(data, "user_id", 0)
+    if uid <= 0 { return (ApiVisit { ctx: ctx.clone(), error: "invalid_token" }, answers) }
+    if !(s.is_active ?? false) { return (ApiVisit { ctx: ctx.clone(), error: "inactive" }, answers) }
+    let ident = ApiCredState {
+        auth_type: "session", uid: uid, username: s.username ?? "", display_name: s.display_name ?? "",
+        kind: s.kind ?? "", parent: s.parent_id, timezone: s.timezone ?? "",
+        session_stored: i64_arg(data, "active_workspace_id", 0),
+    }
+    api_decide(ctx, move answers, move ident, move spaces, .None, move act_row, "", true)
+}
+
+/// The actor and resource checks, then the active workspace.
+fn api_decide(
+    ctx: PageCtx, move answers: cf.Answers, move ident: ApiCredState, move spaces: Vec<Space>,
+    move stored_row: Option<ApiStoredSession>, move act_row: Option<ApiAgentIdentity>,
+    act_raw: str, skip_act_as: bool,
+) -> (ApiVisit, cf.Answers) needs { cf.Vars } {
+    let actor_id = ident.uid
+    let username = ident.username.clone()
+    let display_name = ident.display_name.clone()
+    let kind = ident.kind.clone()
+    let parent = ident.parent
+    let timezone = ident.timezone.clone()
+    let is_agent = ident.kind == "agent"
+    if ident.auth_type != "session" && act_raw.len() > 0 && !skip_act_as {
+        if ident.auth_type == "oauth" && ident.grant_type == DEVICE_GRANT {
+            return (ApiVisit { ctx: ctx.clone(), error: "device_act_as_forbidden" }, answers)
+        }
+        if ident.kind == "agent" {
+            return (ApiVisit { ctx: ctx.clone(), error: "agent_act_as_forbidden" }, answers)
+        }
+        if !is_ascii_digits(act_raw) {
+            return (ApiVisit { ctx: ctx.clone(), error: "bad_act_as" }, answers)
+        }
+        let aid = parse_ascii_i64(act_raw) ?? -1
+        if aid <= 0 { return (ApiVisit { ctx: ctx.clone(), error: "no_agent" }, answers) }
+        let .Some(agent) = act_row else { return (ApiVisit { ctx: ctx.clone(), error: "no_agent" }, answers) }
+        if !agent.is_active || agent.kind != "agent" || agent.parent_id != .Some(ident.uid) {
+            return (ApiVisit { ctx: ctx.clone(), error: "no_agent" }, answers)
+        }
+        actor_id = aid
+        username = agent.username
+        display_name = agent.display_name
+        kind = agent.kind
+        parent = agent.parent_id
+        timezone = agent.timezone
+        is_agent = true
+    }
+    if ident.auth_type == "oauth" && !api_resource_allowed(ident.resource, api_auth_path(ctx)) {
+        return (ApiVisit { ctx: ctx.clone(), error: "invalid_resource" }, answers)
+    }
+    let account_id = if kind == "agent" { parent ?? 0 } else { actor_id }
+    let stored_ws = 0
+    if ident.auth_type == "session" {
+        stored_ws = ident.session_stored
+    } else if stored_row is .Some(row) {
+        let .Some(data) = parse_json(row.session_data) else {
+            return (ApiVisit { ctx: ctx.clone(), error: "bad_session" }, answers)
+        }
+        stored_ws = i64_arg(data, "active_workspace_id", 0)
+    }
+    // The active workspace: the header, then the stored session's, then the personal one.
+    let header = vsuite.trim(ctx.workspace_header)
+    let active = 0
+    if header.len() > 0 {
+        if is_ascii_digits(header) {
+            let n = parse_ascii_i64(header) ?? 0
+            if n > 0 { for s in spaces.clone() { if s.id == n { active = n } } }
+        }
+    } else {
+        if stored_ws > 0 { for s in spaces.clone() { if s.id == stored_ws { active = stored_ws } } }
+        if active == 0 {
+            for s in spaces.clone() { if s.kind == "personal" && s.is_own { active = s.id } }
+        }
+    }
+    let v = ApiVisit {
+        ctx: ctx.clone(), ok: true, error: "", auth_type: ident.auth_type, uid: ident.uid, actor_id: actor_id,
+        account_id: account_id, device_token_id: ident.device_id, scope: ident.scope, grant_type: ident.grant_type,
+        application_id: ident.application_id, resource: ident.resource, username: username, display_name: display_name,
+        kind: kind, timezone: timezone, is_agent: is_agent, active_workspace_id: active,
+        spaces: spaces, touch_device: ident.touch_device, device_id: ident.device_id,
+    }
+    (v, answers)
+}
+
+pub fn ApiVisit.has_scope(v: ApiVisit) -> bool {
+    if v.auth_type != AUTH_OAUTH { return true }
+    has_space_word(v.scope, "tasks")
+}
+
+/// The role the actor has in `ws`, with an agent's owner role counted as a member's.
+pub fn ApiVisit.role(v: ApiVisit, ws: i64) -> Option<Role> {
+    if ws <= 0 { return .None }
+    for s in v.spaces {
+        if s.id == ws {
+            let .Some(role) = Role.parse(s.role) else { return .None }
+            if v.is_agent && role is .Owner { return .Some(.Member) }
+            return .Some(role)
+        }
+    }
+    .None
+}
+
+pub fn ApiVisit.can_write(v: ApiVisit, ws: i64) -> bool {
+    match v.role(ws) { .Some(r) => r.can_write(), .None => false }
+}
+
+pub fn ApiVisit.can_admin(v: ApiVisit, ws: i64) -> bool {
+    match v.role(ws) { .Some(r) => r.can_admin(), .None => false }
+}
+
+/// The workspace the request's operations act in: the header when valid and positive, else the active one.
+pub fn ApiVisit.operation_workspace(v: ApiVisit) -> (bool, i64) {
+    let (ok, raw) = requested_workspace(v.ctx.req)
+    if !ok { return (false, 0) }
+    if raw > 0 { (raw > 0, raw) } else { (true, v.active_workspace_id) }
+}
+
+/// What the actor is doing for a task's history: "web", "api" or "mcp".
+pub fn ApiVisit.source(v: ApiVisit) -> str {
+    let at = v.auth_type.clone()
+    if at == "session" { return "web" }
+    if at == "oauth" {
+        if v.grant_type == DEVICE_GRANT { return "api" }
+        return "mcp"
+    }
+    let client = vsuite.lower(v.ctx.req.header("x-vtodo-client") ?? "")
+    if client == "mcp" { "mcp" } else { "api" }
+}
+
+/// Writes the device's last-use time when it moved to a new day. Call after a read or before refusing, when no
+/// write was made yet.
+pub fn api_touch_device(mut trip: cf.Trip, v: ApiVisit) -> cf.Answers fails { cf.Stop } {
+    if !v.ok || !v.touch_device || v.device_id <= 0 { return cf.Answers.empty() }
+    let q = api_device_touch_query(v.ctx, v.device_id)
+    trip.write([], [q], [])?
+}
+
+pub fn api_device_touch_query(ctx: PageCtx, device_id: i64) -> sql.Query {
+    let now = request_time(ctx.req)
+    let c = DeviceKeyRow.c()
+    sql"UPDATE ${DeviceKeyRow.table()} SET ${c.last_used_at} = $now WHERE ${c.id} = $device_id"
+}
