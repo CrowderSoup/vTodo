@@ -40,7 +40,7 @@ pub fn go_on(mut work: Work, move outcome: web.worker.Outcome) -> web.worker.Ste
             work = .Clock { clock: c }
             step
         },
-        .Away => unavailable("an answer came for nothing"),
+        .Away => unavailable("an answer came for nothing").step(),
     }
 }
 
@@ -74,48 +74,55 @@ priv fn Running.hear(mut r: Running, move outcome: web.worker.Outcome) -> web.wo
 /// Runs it from its start, up to the first question that has no answer yet.
 priv fn Running.run(mut r: Running) -> web.worker.Step {
     let vars = r.vars.clone()
-    let answered = provide { cf.Vars.Given(vars) } { try { answer_steps(r.req, mut r.trip)? } }
-    match answered {
-        .Ok(response) => response.step(),
-        .Err(.Answer { response }) => response.step(),
-        .Err(.Ask { what }) => web.worker.Step.call(what.clone()),
+    let answered = provide { cf.Vars.Given(vars.clone()) } { try { answer_steps(r.req, mut r.trip)? } }
+    let response = match answered {
+        .Ok(response) => response,
+        .Err(.Answer { response }) => response,
+        .Err(.Ask { what }) => return web.worker.Step.call(what.clone()),
         .Err(.Changed) if r.tries < MOST_TRIES => {
             r.tries += 1
             r.trip.forget()
-            r.run()
+            return r.run()
         },
         .Err(.Changed) => unavailable("${r.req.method} ${r.req.path()}: changed ${MOST_TRIES} times while it was read"),
         .Err(.Broken { why }) => unavailable("${r.req.method} ${r.req.path()}: $why"),
     }
+    provide { cf.Vars.Given(vars) } { security_headers(mut response, if r.req.url.starts_with("https://") { r.req.url } else { "" }, true) }
+    response.step()
 }
 
 /// `why` is for the log.
-priv fn unavailable(why: str) -> web.worker.Step {
+priv fn unavailable(why: str) -> cf.Response {
     let res = cf.Response.text(503, "Service temporarily unavailable\n")
     res.headers.set("retry-after", "30")
     res.headers.set("cache-control", "no-store")
     res.log = why.clone()
-    res.step()
+    res
 }
 
 priv fn answer_steps(req: cf.Request, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let origin = new_main()
-    let ctx = page_ctx(req, origin, req.path(), req.method)
-    if !from_this_site(req, origin) { return refused_page(origin) }
+    if other_host(req) is .Some(response) { return response }
+    let origin = request_origin(req)
+    let path = req.path()
+    let ctx = page_ctx(req, origin, path, req.method)
+    if !is_for_programs(path) && !from_this_site(req, origin) { return refused_page(origin) }
     let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
-    match (req.path(), method) {
+    match (path, method) {
         ("/my-work/", "GET") => my_work_page(ctx, mut trip)?,
         ("/my-work/", "POST") => my_work_asked(ctx, mut trip)?,
         ("/my-work/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
         ("/calendar/", "GET") => calendar_page(ctx, mut trip)?,
         ("/calendar/", "POST") => calendar_asked(ctx, mut trip)?,
         ("/calendar/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
-        _ => cf.Response.text(501, "Not on D1 yet\n"),
+        (_, method) => site_steps(ctx, method, mut trip)? ?? html_page(404, not_found_page(), origin, true),
     }
 }
 
+/// Programs ask these, and say who they are with a token. All other addresses only take changes from our own pages.
+priv fn is_for_programs(path: str) -> bool { path.starts_with("/api/") || path == "/up" || path == "/up/" }
+
 /// An address that is there, asked in a way that it doesn't answer.
-priv fn other_method(ctx: PageCtx, allowed: str) -> cf.Response needs { cf.Vars } {
+pub fn other_method(ctx: PageCtx, allowed: str) -> cf.Response needs { cf.Vars } {
     let res = html_page(if ctx.method == "OPTIONS" { 200 } else { 405 }, "", ctx.origin, true)
     res.headers.set("allow", allowed)
     res

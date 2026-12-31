@@ -27,8 +27,7 @@ const OWN_RECEIPT = ["web_action", "page_action", "tasks_ask"];
 const NO_RECEIPT = {
   api_auth: "who is asking; only notes when a token was last used",
   logout: "deleting the same session twice is the same",
-  web_page: "a page: keeps the session",
-  settings_page: "a page: keeps the session", site_page: "a page: keeps the session",
+  web_page: "a page: keeps the session", settings_page: "a page: keeps the session",
   jobs_state: "reads the timer's state", jobs_plan: "plans from the clock", jobs_arm: "sets the same alarm",
   job_claim: "a lost claim expires by its lease", job_finish: "the same end twice is the same", job_purge: "deletes what is old",
   counts_refresh: "counts again",
