@@ -1,0 +1,182 @@
+/// Reading query strings, form bodies and multipart uploads.
+namespace vtodo
+
+/// One field or file from a urlencoded or multipart request body.
+pub struct FormPart {
+    pub name: str = ""
+    pub filename: str = ""
+    pub content_type: str = ""
+    pub is_file: bool = false
+    pub text: str = ""
+    pub data: Vec<u8> = []
+}
+
+/// The `name=value` pairs of a urlencoded body or query string, in order.
+pub fn form_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.len() == 0 { return out }
+    for piece in raw.split("&") {
+        if piece.len() == 0 { continue }
+        let eq = piece.find("=") ?? piece.len()
+        let key_raw = piece[0..eq].clone()
+        let val_raw = if eq < piece.len() { piece[eq + 1..piece.len()].clone() } else { "" }
+        out.push((web.percent_decode(key_raw, true), web.percent_decode(val_raw, true)))
+    }
+    out
+}
+
+/// Fields from an urlencoded body, as parts so callers can read them like multipart fields.
+pub fn urlencoded_parts(body: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    for (name, value) in form_pairs(body) {
+        out.push(FormPart { name: name.clone(), text: value.clone(), is_file: false })
+    }
+    out
+}
+
+/// A `;` separated content-type parameter, unquoted, or `""`.
+pub fn content_type_param(ct: str, key: str) -> str {
+    content_type_param_opt(ct, key) ?? ""
+}
+
+fn content_type_param_opt(ct: str, key: str) -> Option<str> {
+    for part in ct.split(";") {
+        let p = part.trim()
+        let eq = p.find("=") ?? p.len()
+        if eq >= p.len() { continue }
+        let k = vsuite.lower(p[0..eq].trim().clone())
+        if k == key {
+            let v = p[eq + 1..p.len()].trim()
+            let quoted = v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"")
+            return .Some(if quoted { v[1..v.len() - 1].clone() } else { v.clone() })
+        }
+    }
+    .None
+}
+
+/// The unquoted `key=value` parameters of a header such as Content-Disposition.
+pub fn header_params(line: str) -> Vec<(str, str)> {
+    let parts = split_unquoted(line.clone(), 59)
+    let out: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let raw = parts[i].clone()
+        let eq = raw.find("=") ?? raw.len()
+        if eq >= raw.len() { continue }
+        let key = vsuite.lower(raw[0..eq].trim().clone())
+        let val = raw[eq + 1..raw.len()].trim()
+        let quoted = val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"")
+        out.push((key, if quoted { val[1..val.len() - 1].clone() } else { val.clone() }))
+    }
+    out
+}
+
+/// The last non-file field called `name`.
+pub fn form_last_field(parts: Vec<FormPart>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in parts {
+        if !p.is_file && p.name == name { found = .Some(p.text.clone()) }
+    }
+    found
+}
+
+/// The last file field called `name`.
+pub fn form_file(parts: Vec<FormPart>, name: str) -> Option<FormPart> {
+    let found: Option<FormPart> = .None
+    for p in parts {
+        if p.is_file && p.name == name { found = .Some(p.clone()) }
+    }
+    found
+}
+
+fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || hay.len() < n || from > hay.len() - n { return .None }
+    let last = hay.len() - n
+    let at = from
+    while at <= last {
+        if hay[at] == needle[0] {
+            let ok = true
+            for j in 1..n {
+                if hay[at + j] != needle[j] { ok = false; break }
+            }
+            if ok { return .Some(at) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Splits a multipart/form-data body into its fields and files.
+pub fn multipart_parts(body: Vec<u8>, content_type: str) -> Vec<FormPart> {
+    let out: Vec<FormPart> = []
+    let .Some(boundary) = content_type_param_opt(content_type, "boundary".clone()) else { return out }
+    let bytes = body.view_of()
+    let delim = std.bytes.of_str("--${boundary}")
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let marker = std.bytes.of_str("\r\n--${boundary}")
+    let .Some(first) = find_bytes(bytes, delim.view_of(), 0) else { return out }
+    let pos = first + delim.len()
+    while pos < bytes.len() {
+        if pos + 2 <= bytes.len() && bytes[pos] == 45u8 && bytes[pos + 1] == 45u8 { break }
+        if pos + 2 <= bytes.len() && bytes[pos] == 13u8 && bytes[pos + 1] == 10u8 { pos += 2 }
+        let .Some(head_end) = find_bytes(bytes, sep.view_of(), pos) else { break }
+        let head = std.text.from_utf8_lossy(bytes[pos..head_end])
+        let data_start = head_end + 4
+        let .Some(data_end) = find_bytes(bytes, marker.view_of(), data_start) else { break }
+        let data: Vec<u8> = if data_end > data_start { bytes[data_start..data_end].to_vec() } else { [] }
+        let part = multipart_part(head, move data)
+        if part.name.len() > 0 { out.push(part) }
+        pos = data_end + 2
+        if pos + delim.len() <= bytes.len() && find_bytes(bytes, delim.view_of(), pos) is .Some(at) && at == pos {
+            pos += delim.len()
+        } else { break }
+    }
+    out
+}
+
+/// The multipart parts of a text body, each with its bytes decoded as text (lossy).
+pub fn text_form_parts(body: str, boundary: str) -> Vec<FormPart> {
+    let parts = multipart_parts(std.bytes.of_str(body), "multipart/form-data; boundary=\"${boundary}\"")
+    let out: Vec<FormPart> = []
+    for p in move parts {
+        p.text = std.text.from_utf8_lossy(p.data.view_of())
+        out.push(p)
+    }
+    out
+}
+
+fn multipart_part(head: str, move data: Vec<u8>) -> FormPart {
+    let part = FormPart { content_type: "text/plain".clone(), data }
+    for line in head.split("\r\n") {
+        let colon = line.find(":") ?? line.len()
+        if colon >= line.len() { continue }
+        let key = vsuite.lower(line[0..colon].trim().clone())
+        let value = line[colon + 1..line.len()].trim()
+        if key == "content-disposition" {
+            for (k, v) in header_params(value.clone()) {
+                if k == "name" { part.name = v.clone() }
+                else if k == "filename" { part.filename = v.clone(); part.is_file = true }
+            }
+        } else if key == "content-type" {
+            part.content_type = value.clone()
+        }
+    }
+    if !part.is_file { part.text = std.text.from_utf8_lossy(part.data.view_of()) }
+    part
+}
+
+test "form pairs decode and keep order" {
+    assert form_pairs("a=1&b=two+words&a=3") == [("a", "1"), ("b", "two words"), ("a", "3")]
+    assert form_pairs("") == []
+}
+
+test "multipart reads fields and files with a quoted boundary" {
+    let body = std.bytes.of_str("--xy\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n--xy\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.txt\"\r\nContent-Type: text/plain\r\n\r\n1234\r\n--xy--\r\n")
+    let parts = multipart_parts(body, "multipart/form-data; boundary=\"xy\"")
+    assert parts.len() == 2
+    assert !parts[0].is_file && parts[0].name == "note" && parts[0].text == "hello"
+    assert parts[1].is_file && parts[1].filename == "a;b.txt" && parts[1].content_type == "text/plain"
+    assert parts[1].data == [49, 50, 51, 52]
+    assert form_last_field(parts.clone(), "note") == .Some("hello")
+    assert form_file(parts, "file") is .Some(_)
+}

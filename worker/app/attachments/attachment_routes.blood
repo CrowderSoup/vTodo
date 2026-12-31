@@ -1,122 +1,6 @@
 /// REST API: attachments.
 namespace vtodo
 
-struct UploadPart {
-    pub name: str = ""
-    pub filename: str = ""
-    pub content_type: str = ""
-    pub is_file: bool = false
-    pub text: str = ""
-    pub data: Vec<u8> = []
-}
-
-fn find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
-    let n: u64 = needle.len()
-    if n == 0 || hay.len() < n { return .None }
-    let last: u64 = hay.len() - n
-    let mut_i: u64 = from
-    while mut_i <= last {
-        if hay[mut_i] == needle[0] {
-            let ok: bool = true
-            let mut_j: u64 = 1
-            while mut_j < n {
-                if hay[mut_i + mut_j] != needle[mut_j] { ok = false; break }
-                mut_j += 1
-            }
-            if ok { return .Some(mut_i) }
-        }
-        mut_i += 1
-    }
-    .None
-}
-
-fn find_text(s: str, needle: str) -> Option<u64> { (try s.find(needle)).ok() }
-
-fn part_attr(head: str, key: str) -> Option<str> {
-    let low = vsuite.lower(head.clone())
-    let mark = "${key}=\""
-    if find_text(low.clone(), mark.clone()) is .Some(at) {
-        let start = at + mark.len()
-        let rest = head[start..].clone()
-        if find_text(rest.clone(), "\"".clone()) is .Some(end) { return .Some(rest[0..end].clone()) }
-    }
-    // unquoted attribute
-    let mark2 = "${key}="
-    if find_text(low, mark2.clone()) is .Some(at) {
-        let start = at + mark2.len()
-        let rest = head[start..].clone()
-        let end = find_text(rest.clone(), ";".clone()) ?? find_text(rest.clone(), "\r\n".clone()) ?? rest.len()
-        return .Some(vsuite.trim(rest[0..end].clone()))
-    }
-    .None
-}
-
-fn has_part_attr(head: str, key: str) -> bool {
-    let low = vsuite.lower(head.clone())
-    let mark = "${key}="
-    find_text(low, mark) is .Some(_)
-}
-
-fn multipart_boundary(content_type: str) -> Option<str> {
-    for part in content_type.split(";") {
-        let p = part.trim()
-        if vsuite.lower(p.clone()).starts_with("boundary=") {
-            let v = p[9..].trim().clone()
-            if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { return .Some(v[1..v.len() - 1].clone()) }
-            return .Some(v)
-        }
-    }
-    .None
-}
-
-fn multipart_parts(body: Vec<u8>, content_type: str) -> Vec<UploadPart> {
-    let out: Vec<UploadPart> = []
-    let .Some(boundary) = multipart_boundary(content_type) else { return out }
-    let delim = std.bytes.of_str("--${boundary}")
-    let sep = std.bytes.of_str("\r\n\r\n")
-    let .Some(first) = find_bytes(body, delim.view_of(), 0) else { return out }
-    let mut_pos: u64 = first + delim.len()
-    while mut_pos < body.len() {
-        if mut_pos + 2 <= body.len() && body[mut_pos] == 45u8 && body[mut_pos + 1] == 45u8 { break }
-        if mut_pos + 2 <= body.len() && body[mut_pos] == 13u8 && body[mut_pos + 1] == 10u8 { mut_pos += 2 }
-        let .Some(hend) = find_bytes(body, sep.view_of(), mut_pos) else { break }
-        let head = std.text.from_utf8_lossy(body[mut_pos..hend])
-        let data_start: u64 = hend + 4
-        let marker = std.bytes.of_str("\r\n--${boundary}")
-        let .Some(rel) = find_bytes(body, marker.view_of(), data_start) else { break }
-        let data_end = rel
-        let data: Vec<u8> = if data_end > data_start { body[data_start..data_end].to_vec() } else { [] }
-        let mut_name = ""
-        let mut_filename = ""
-        let mut_is_file = false
-        let mut_ct = "text/plain".clone()
-        for line in head.split("\r\n") {
-            let colon: u64 = line.find(":") ?? line.len()
-            if colon >= line.len() { continue }
-            let k = vsuite.lower(line[0..colon].trim().clone())
-            let val = line[colon + 1..line.len()].trim()
-            if k == "content-disposition" {
-                if part_attr(val.clone(), "name".clone()) is .Some(n) { mut_name = n }
-                if part_attr(val.clone(), "filename".clone()) is .Some(f) { mut_filename = f; mut_is_file = true }
-                if has_part_attr(val, "filename".clone()) { mut_is_file = true }
-            } else if k == "content-type" {
-                mut_ct = val.clone()
-            }
-        }
-        if mut_name.len() > 0 {
-            let text = if mut_is_file { "" } else { std.text.from_utf8_lossy(data.view_of()) }
-            out.push(UploadPart { name: mut_name, filename: mut_filename, content_type: mut_ct, is_file: mut_is_file, text: text, data: data })
-        }
-        mut_pos = data_end + 2
-        if mut_pos + delim.len() <= body.len() && find_bytes(body, delim.view_of(), mut_pos) is .Some(at) && at == mut_pos {
-            mut_pos += delim.len()
-        } else {
-            break
-        }
-    }
-    out
-}
-
 struct UploadStart {
     pub ok: bool = false
     pub filename: str = ""
@@ -562,7 +446,7 @@ pub fn handle_task_attachments(req: cf.Request, auth: std.json.Value, ws_hdr: i6
             return .Some(field_error_response("file", "Send the file as multipart field `file`."))
         }
         let parts = multipart_parts(req.body.clone(), ct_raw.clone())
-        let mut_file: Option<UploadPart> = .None
+        let mut_file: Option<FormPart> = .None
         let mut_comment: std.json.Value = .Null
         for p in parts {
             if p.is_file && p.name == "file" && mut_file is .None {

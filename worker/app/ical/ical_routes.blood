@@ -1,112 +1,7 @@
 /// REST API: exporting and importing iCalendar files, as JSON or multipart.
 namespace vtodo
 
-struct FormPart {
-    pub name: str
-    pub filename: str
-    pub is_file: bool
-    pub text: str
-}
-
 fn lower_text(s: str) -> str { vsuite.lower(s.clone()) }
-
-fn content_type_param(ct: str, key: str) -> str {
-    for part in ct.split(";") {
-        let p = part.trim()
-        let eq: u64 = p.find("=") ?? p.len()
-        if eq >= p.len() { continue }
-        let k = lower_text(p[0..eq].trim().clone())
-        if k == key {
-            let v = p[eq + 1..p.len()].trim()
-            let start: u64 = if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 { 1 } else { 0 }
-            let end: u64 = if start == 1 { v.len() - 1 } else { v.len() }
-            return v[start..end].clone()
-        }
-    }
-    ""
-}
-
-fn header_param_all(line: str) -> Vec<(str, str)> {
-    // line is full header value, e.g. form-data; name="file"; filename="a.ics"
-    let parts = split_unquoted(line.clone(), 59)
-    let out: Vec<(str, str)> = []
-    for i in 1..parts.len() {
-        let raw = parts[i].clone()
-        let eq: u64 = raw.find("=") ?? raw.len()
-        if eq >= raw.len() { continue }
-        let k = lower_text(raw[0..eq].trim().clone())
-        let val = raw[eq + 1..raw.len()].trim()
-        let start: u64 = if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 { 1 } else { 0 }
-        let end: u64 = if start == 1 { val.len() - 1 } else { val.len() }
-        out.push((k, val[start..end].clone()))
-    }
-    out
-}
-
-fn text_form_parts(body: str, boundary: str) -> Vec<FormPart> {
-    let out: Vec<FormPart> = []
-    let delim = "--${boundary}"
-    let mut_at: u64 = try { body.find(delim.clone())? } catch { _ => return out }
-    loop {
-        mut_at += delim.len()
-        let a_u = mut_at
-        if a_u >= body.len() || body[a_u..body.len()].starts_with("--") { break }
-        let head_start: u64 = body.find_from("\r\n", a_u) ?? body.len()
-        if head_start >= body.len() { break }
-        let head_end: u64 = body.find_from("\r\n\r\n", head_start) ?? body.len()
-        if head_end >= body.len() { break }
-        let next: u64 = body.find_from("\r\n${delim}", head_end + 4) ?? body.len()
-        if next >= body.len() { break }
-        let head = body[head_start + 2..head_end].clone()
-        let text = body[head_end + 4..next].clone()
-        let mut_name = ""
-        let mut_filename = ""
-        let mut_has_filename = false
-        for line in head.split("\r\n") {
-            let colon: u64 = line.find(":") ?? line.len()
-            if colon >= line.len() { continue }
-            let k = lower_text(line[0..colon].trim().clone())
-            if k == "content-disposition" {
-                let params = header_param_all(line[colon + 1..line.len()].clone())
-                for kv in params {
-                    if kv.0 == "name" { mut_name = kv.1.clone() }
-                    else if kv.0 == "filename" { mut_filename = kv.1.clone(); mut_has_filename = true }
-                }
-            }
-        }
-        if mut_name.len() > 0 {
-            out.push(FormPart { name: mut_name, filename: mut_filename, is_file: mut_has_filename, text: text })
-        }
-        mut_at = next + 2
-        if mut_at >= body.len() { break }
-    }
-    out
-}
-
-fn urlencoded_parts(body: str) -> Vec<FormPart> {
-    let out: Vec<FormPart> = []
-    if body.len() == 0 { return out }
-    for pair in body.split("&") {
-        if pair.len() == 0 { continue }
-        let eq: u64 = pair.find("=") ?? pair.len()
-        let k = web.percent_decode(pair[0..eq].clone(), true)
-        let v = if eq < pair.len() { web.percent_decode(pair[eq + 1..pair.len()].clone(), true) } else { "" }
-        out.push(FormPart { name: k, filename: "".clone(), is_file: false, text: v })
-    }
-    out
-}
-
-fn form_last_field(parts: Vec<FormPart>, name: str) -> Option<str> {
-    let mut_found: Option<str> = .None
-    for p in parts { if !p.is_file && p.name == name { mut_found = .Some(p.text.clone()) } }
-    mut_found
-}
-
-fn form_file(parts: Vec<FormPart>, name: str) -> Option<FormPart> {
-    let mut_found: Option<FormPart> = .None
-    for p in parts { if p.is_file && p.name == name { mut_found = .Some(p.clone()) } }
-    mut_found
-}
 
 fn bad_field(field: str, msg: str) -> cf.Response {
     api_json(400, json_obj([(field.clone(), json_list([json_str(msg.clone())]))]))
@@ -182,14 +77,13 @@ pub fn handle_import(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Opti
         // A multipart file's bytes must be valid UTF-8; check the whole body first.
         let valid_utf8 = try { let _ = std.text.from_utf8(req.body.clone())?; true } catch { _ => false }
         if !valid_utf8 { return .Some(bad_field("file", "The file isn't UTF-8 text.")) }
-        let body = req.text()
-        let parts = text_form_parts(body, boundary)
+        let parts = multipart_parts(req.body.clone(), ct_raw.clone())
         let file_opt = form_file(parts.clone(), "file".clone())
         match file_opt {
             .Some(fpart) => {
-                let fsize: i64 = std.bytes.of_str(fpart.text.clone()).len().to_i64()
+                let fsize: i64 = fpart.data.len().to_i64()
                 if fsize > ICAL_MAX_BYTES { return .Some(bad_field("file", "That file is too big.")) }
-                let mut_ft = fpart.text.clone()
+                let mut_ft = std.text.from_utf8_lossy(fpart.data.view_of())
                 if mut_ft.starts_with("\u{feff}") { mut_ft = mut_ft[3..mut_ft.len()].clone() }
                 mut_text = mut_ft
                 mut_have_text = true
