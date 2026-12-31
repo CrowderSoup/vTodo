@@ -46,27 +46,26 @@ fn new_task_uid(o: cf.Durable, task_id: i64) -> str needs { sql.Db, cf.Storage }
 }
 
 fn create_panel_task(o: cf.Durable, who: ActionWho, form: NewTaskForm, task: TaskDraft, selected_status: str, field_values: str, field_reasons: str, posted_fields: str) -> ActionAnswer needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
-    let created = web_task_create(o, TaskCreateAsk {
-        user_id: who.uid, workspace_id: who.ws, title: task.title.clone(), status: selected_status.clone(),
-        notes: form.notes.clone(),
-        due_date: task.due_date.clone(),
-        tags: task.tags.clone(),
-        recurrence_days: task.recurrence_days,
-        recurrence_from: task.recurrence_from.clone(),
-        project_id: task.project_id,
-        assignee_id: task.assignee_id,
-        custom_fields: json_text(field_values), field_reasons: json_text(field_reasons),
-        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
-    })?
-    if !created.ok {
-        let err = created.error
-        if err == "field_error" {
-            return panel_create_form_answer(o, who, form, posted_fields, created.message, 200)?
-        }
-        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-        fail Refused { status: 422, message: "" }
+    let task_id = try {
+        create_task(o, TaskNew {
+            user_id: who.uid, actor_id: who.uid, workspace_id: who.ws,
+            title: task.title.clone(), status: selected_status.clone(), notes: form.notes.clone(),
+            due_date: task.due_date.clone(), tags: json_strings(task.tags.clone()),
+            recurrence_days: task.recurrence_days, recurrence_from: task.recurrence_from.clone(),
+            project_id: task.project_id ?? 0, assignee_id: task.assignee_id ?? 0,
+            field_values: .Some(field_values.clone()), field_reasons: .Some(field_reasons.clone()),
+            source: "web", now: who.now.clone(),
+        })?
+    } catch {
+        TaskRefused { code, message, .. } => {
+            if code == "field_error" {
+                return panel_create_form_answer(o, who, form, posted_fields, message, 200)?
+            }
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            fail Refused { status: 422, message: "" }
+        },
+        _ => ?,
     }
-    let task_id = created.task.id
     action_set_created_task(task_id, form.notes.clone(), new_task_uid(o, task_id)?)?
     let context = who.task_panel(o, task_id)?
     let pr = PanelReply {
@@ -101,22 +100,34 @@ fn panel_update_edit_error(o: cf.Durable, who: ActionWho, edit: CheckedTaskEdit,
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
 }
 
-fn task_update_ask(who: ActionWho, edit: CheckedTaskEdit, vals_json: str, reasons_json: str) -> TaskUpdateAsk {
+fn task_form_edit(who: ActionWho, edit: CheckedTaskEdit, vals_json: str, reasons_json: str) -> TaskEdit {
     let has_fields = obj_posted_count(vals_json) > 0 || obj_posted_count(reasons_json) > 0
     let has_reasons = obj_posted_count(reasons_json) > 0
-    TaskUpdateAsk {
+    TaskEdit {
         task_id: edit.task_id, actor_id: who.uid, workspace_id: who.ws,
-        title: if edit.title.len() > 0 { .Set { value: edit.title.clone() } } else { .Unchanged },
-        notes: edit.notes_patch.clone(),
+        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+        title: if edit.title.len() > 0 { .Some(edit.title.clone()) } else { .None },
+        notes: match edit.notes_patch {
+            .Unchanged => .None,
+            .Clear => .Some("".clone()),
+            .Set { value } => .Some(value.clone()),
+        },
         due_date: edit.due_date.clone(),
         recurrence_days: edit.recurrence_days.clone(),
-        recurrence_from: edit.recurrence_from.clone(),
-        tags: edit.tags.clone(),
+        recurrence_from: match edit.recurrence_from {
+            .Unchanged => .None,
+            .Clear => .Some("".clone()),
+            .Set { value } => .Some(value.clone()),
+        },
+        tags: match edit.tags {
+            .Unchanged => .None,
+            .Clear => .Some("[]".clone()),
+            .Set { value } => .Some(json_strings(value.clone())),
+        },
         assignee_id: edit.assignee_id.clone(),
         project_id: edit.project_id.clone(),
-        custom_fields: if has_fields { .Set { value: json_text(vals_json) } } else { .Unchanged },
-        field_reasons: if has_reasons { .Set { value: json_text(reasons_json) } } else { .Unchanged },
-        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+        field_values: if has_fields { .Some(vals_json.clone()) } else { .None },
+        field_reasons: if has_reasons { .Some(reasons_json.clone()) } else { .None },
     }
 }
 
@@ -135,13 +146,16 @@ pub fn action_panel_update(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     let (vals_json, reasons_json, posted_json) = obj_posted_fields(o, who.ws, edits)?
     let before_max = action_task_activity_max()?
     let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
-    let updated = web_task_update(o, task_update_ask(who, edit, vals_json, reasons_json))?
-    if !updated.ok {
-        let err = updated.error
-        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-        if err == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
-        if err == "field_error" { return panel_update_edit_error(o, who, edit, updated.message, posted_json)? }
-        fail Refused { status: 422, message: "" }
+    try {
+        let _ = update_task(o, task_form_edit(who, edit, vals_json, reasons_json))?
+    } catch {
+        TaskRefused { code, message, .. } => {
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            if code == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
+            if code == "field_error" { return panel_update_edit_error(o, who, edit, message, posted_json)? }
+            fail Refused { status: 422, message: "" }
+        },
+        _ => ?,
     }
     if edit.notes_raw != edit.old_notes { action_set_task_notes(task_id, edit.notes_raw)? }
     if edit.old_owner != who.uid { action_reassign_activity(before_max, edit.old_owner, who.uid)? }
