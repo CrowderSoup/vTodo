@@ -1,0 +1,159 @@
+/// Saving the new-task form: checking it, making the task, and answering.
+namespace vtodo
+
+pub struct PanelTaskDraft {
+    pub title: str = ""
+    pub notes: str = ""
+    pub due_date: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_from: str = "completion"
+    pub project_id: Option<i64> = .None
+    pub assignee_id: Option<i64> = .None
+}
+
+pub enum PanelCreateCheck {
+    Ready(PanelTaskDraft)
+    Problem(PanelNewTaskForm, str)
+}
+
+fn panel_person_assignable(id: i64, people: Vec<PersonRow>, members: Vec<MemberRoleRow>) -> bool {
+    if id <= 0 { return false }
+    let found: Option<PersonRow> = .None
+    for i in 0..people.len() { if people[i].id == id { found = .Some(people[i].clone()) } }
+    let .Some(p) = found else { return false }
+    if !p.is_active { return false }
+    let member_ids: Vec<i64> = []
+    for m in members { if m.role == "owner" || m.role == "member" { member_ids.push(m.user_id) } }
+    if member_ids.contains(p.id) { return true }
+    p.kind == "agent" && match p.parent_id { .Some(pid) => member_ids.contains(pid), .None => false }
+}
+
+/// Checks the posted new-task form into the task to make, or the form to draw again and why.
+fn check_panel_new_task(form: PanelNewTaskForm, data: NewTaskData, ws: i64) -> PanelCreateCheck {
+    let checked = form.clone()
+    if checked.title.len() == 0 { return .Problem(checked, "Add a title before creating the task.".clone()) }
+    let assignee_id: i64 = 0
+    if checked.assignee.len() > 0 {
+        let valid = is_ascii_digits(checked.assignee.clone())
+        let id = if valid { panel_parse_int(checked.assignee.clone(), 0) } else { 0 }
+        if !valid || !panel_person_assignable(id, data.people.clone(), data.members.clone()) {
+            checked.assignee = "".clone()
+            return .Problem(checked, "Pick someone who can work in this workspace.".clone())
+        }
+        assignee_id = id
+    }
+    let project_id: i64 = 0
+    if checked.project.len() > 0 && checked.project != "inbox" && checked.project != "null" && checked.project != "None" {
+        let valid = is_ascii_digits(checked.project.clone())
+        let id = if valid { panel_parse_int(checked.project.clone(), 0) } else { 0 }
+        let usable = valid && match data.project.clone() {
+            .Some(p) => p.workspace_id == ws && !p.is_archived,
+            .None => false,
+        }
+        if !usable {
+            checked.project = "".clone()
+            checked.assignee = if assignee_id > 0 { "${assignee_id}" } else { "".clone() }
+            return .Problem(checked, "Pick a project in this workspace.".clone())
+        }
+        project_id = id
+    }
+    if checked.due_date.len() > 0 && !is_iso_date(checked.due_date.clone()) {
+        return .Problem(checked, "Enter a valid due date.".clone())
+    }
+    let recurrence_days: i64 = -1
+    if checked.recurrence_days.len() > 0 && is_ascii_digits(checked.recurrence_days.clone()) {
+        recurrence_days = panel_parse_int(checked.recurrence_days.clone(), 0)
+        if recurrence_days > 32767 {
+            return .Problem(checked, "Ensure this value is less than or equal to 32767.".clone())
+        }
+    }
+    let tags: Vec<str> = []
+    for part in checked.tags.split(",") {
+        let tag = vsuite.trim(part)
+        if tag.len() > 0 { tags.push(tag) }
+    }
+    let recurrence_from = if checked.recurrence_from == "completion" || checked.recurrence_from == "due_date" {
+        checked.recurrence_from.clone()
+    } else { "completion".clone() }
+    .Ready(PanelTaskDraft {
+        title: checked.title.clone(), notes: checked.notes.clone(),
+        due_date: if checked.due_date.len() > 0 { .Some(checked.due_date.clone()) } else { .None },
+        tags, recurrence_days: if recurrence_days >= 0 { .Some(recurrence_days) } else { .None },
+        recurrence_from,
+        project_id: if project_id > 0 { .Some(project_id) } else { .None },
+        assignee_id: if assignee_id > 0 { .Some(assignee_id) } else { .None },
+    })
+}
+
+fn panel_preview_project_id(raw: str) -> i64 {
+    if raw.len() == 0 || raw == "inbox" || raw == "null" || raw == "None" { return 0 }
+    if !is_ascii_digits(raw) { return 0 }
+    panel_parse_int(raw, 0)
+}
+
+fn panel_create_form_error(ctx: PageCtx, v: Visit, mut trip: cf.Trip, data: NewTaskData, tag_rows: Vec<PanelTagRow>, board_opt: Option<BoardRow>, form: PanelNewTaskForm, posted: PanelPostedFields, message: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let info = panel_create_info(ctx, v, data.statuses.clone(), data.fields.clone(), panel_assignable(data.people.clone(), data.members.clone()), tag_rows.clone(), board_opt)
+    let answer = panel_new_task_form(info, form, posted, true, message)
+    v.panel_form_with_session(mut trip, answer)?
+}
+
+/// POST /board/tasks/panel/create/
+pub fn panel_create_asked(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let fields = panel_fields(ctx.clone())
+    let form = panel_read_new_task_form(fields.clone())
+    let preview_pid = panel_preview_project_id(form.project.clone())
+    let preview_aid = if form.assignee.len() > 0 && is_ascii_digits(form.assignee.clone()) { panel_parse_int(form.assignee.clone(), 0) } else { 0 }
+    let ws = asked_workspace(ctx.clone())
+    let qs = ask_new_task(ws.clone(), preview_pid, preview_aid)
+    qs.push(panel_ask_known_tags(ws.clone()))
+    qs.push(ask_page_board(ws))
+    let (v, a) = visit(ctx.clone(), mut trip, qs)?
+    if !v.active.can_write() { return v.panel_page_with_session(mut trip, html_page(403, forbidden_page(), ctx.origin.clone(), true))? }
+    let data = read_new_task_answers(mut a)?
+    let tag_rows = a.rows<PanelTagRow>()?
+    let board_opt = a.first<BoardRow>()?
+    let posted = read_panel_posted_fields(fields.clone(), [row.id for row in data.fields.clone()])
+    let lane = panel_lane_choice(form.lane.clone(), data.statuses.clone())
+    let draft = match check_panel_new_task(form.clone(), data.clone(), v.active.id) {
+        .Problem(checked, message) => return panel_create_form_error(ctx.clone(), v, mut trip, data, tag_rows, board_opt, checked, posted, message)?,
+        .Ready(draft) => draft,
+    }
+    let ask = TaskNewInput {
+        actor_id: v.visitor.id, workspace_id: v.active.id, source: "web".clone(), now: request_time(ctx.req),
+        title: .Set(draft.title.clone()), notes: form.notes.clone(), status: lane.slug.clone(),
+        due_date: draft.due_date.clone() ?? "".clone(), due_time: "".clone(),
+        duration_minutes: .None, duration_bad: false,
+        recurrence_days: draft.recurrence_days, recurrence_bad: false,
+        recurrence_from: .Some(draft.recurrence_from.clone()),
+        tags: json_strings(draft.tags.clone()), is_archived: false,
+        project_id: draft.project_id ?? 0, assignee_id: draft.assignee_id ?? 0,
+        field_values: .Some(posted.values_json.clone()), field_reasons: .Some(posted.reasons_json.clone()),
+    }
+    let planned = try {
+        plan_new_task(data.clone(), ask, mut trip)?
+    } catch { Refused { status, name, message } => {
+        if name == "custom_fields" {
+            return panel_create_form_error(ctx.clone(), v, mut trip, data, tag_rows, board_opt, form, posted, message)?
+        }
+        if status == 403 { return v.panel_page_with_session(mut trip, html_page(403, forbidden_page(), ctx.origin.clone(), true))? }
+        if status == 404 { return v.panel_page_with_session(mut trip, html_page(404, not_found_page(), ctx.origin.clone(), true))? }
+        return v.panel_page_with_session(mut trip, html_page(422, "", ctx.origin.clone(), true))?
+    } }
+    let writes = planned.writes.clone()
+    let c = TaskRow.c()
+    let tid = planned.row.id
+    let raw_notes = form.notes.clone()
+    let zero: i64 = 0
+    writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.notes} = $raw_notes, ${c.order} = $zero WHERE ${c.id} = $tid")
+    writes.append_move(v.keep_session())
+    let view = panel_view_of(ctx.page_url.clone())
+    let now = request_time(ctx.req)
+    let then = panel_context_queries(tid, v.active.id, v.active.id, now)
+    for q in panel_page_queries(v, view) { then.push(q.clone()) }
+    let after = change_spaces([v.active.clone()], [], mut trip, writes, then)?
+    let context = read_panel_context(mut after)?
+    let page = panel_page_value(v, view, mut after)?
+    let info = panel_info(v)
+    v.panel_task_answer(context, info, PanelProblems {}, page)
+}

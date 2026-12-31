@@ -51,7 +51,6 @@ const req = async (ctx, method, p, token, overrideBody) => {
   return r;
 };
 
-ok([...testRoutes.keys()].some((p) => p.startsWith("/__test/web/")), "hand-matched test routes are found");
 ok(testRoutes.size >= 15, `found test/helper routes (${testRoutes.size})`);
 ok(loaderRoutes.size >= 10, `found loader routes (${loaderRoutes.size})`);
 

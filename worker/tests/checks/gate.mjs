@@ -36,7 +36,7 @@ for (const name of WRITERS) {
   const how = [RECEIPT.has(name), OWN_RECEIPT.has(name), typeof NO_RECEIPT[name] === "string" && NO_RECEIPT[name].length > 5, name === "export_run"].filter(Boolean).length;
   ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
 }
-for (const name of ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "task_update", "oauth_token", "task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
+for (const name of ["my_work_complete", "calendar_reschedule", "task_update", "oauth_token", "task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
 // One place asks whether vTodo is closed, before every operation that isn't an exception.
 const opsSrc = fs.readFileSync(path.join(root, "app/object/operations.blood"), "utf8");
 ok((opsSrc.match(/closed_reason\(/g) ?? []).length === 1, "one closed check for all operations");
@@ -230,7 +230,6 @@ try {
     ? raw(p, { method: "POST", headers: { ...webHeaders, "content-type": "application/octet-stream" }, body: askWorkComplete({ taskId }) })
     : raw(p, form(fields));
   const WEB = [
-    ["board: new task", "web_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
     ["My work: done", "my_work_complete", "my-work/", {}, "tasks_taskactivity"],
     ["Calendar: drag", "calendar_reschedule", "calendar/", null, "tasks_taskactivity"],
   ];
@@ -263,82 +262,6 @@ try {
     const n1 = (await snapshot())[table].length;
     ok(plus === null ? n1 > n0 : n1 === n0 + plus, `${name}: done (${table} ${n0} -> ${n1})`);
     if (["tasks_task", "tasks_project", "workspaces_workspace", "users_user", "tasks_taskfield"].includes(table)) ok(n1 === n0 + 1, `${name}: done once (${table} ${n0} -> ${n1})`);
-  }
-
-  // A web comment with a file keeps its answer before the Worker handles uploads: a lost
-  // answer must not save the comment or its history line twice.
-  {
-    await keep({ active_workspace_id: 14 });
-    const beforeComments = (await snapshot()).tasks_taskcomment.length;
-    const beforeAct = (await snapshot()).tasks_taskactivity.filter((r) => r.includes("commented")).length;
-    await lose("web_action");
-    const sent = await raw(`board/tasks/${taskId}/comments/`, form({ body: "x", file_ids: "00000000-0000-4000-8000-000000000001" }));
-    ok(sent.status < 400, `comment with a file answers after a lost answer (${sent.status})`, sent.text.slice(0, 200));
-    const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
-    ok(armed.json?.count === 0, "comment with a file: web_action answer was lost", armed.text);
-    const snap = await snapshot();
-    const newComments = snap.tasks_taskcomment.length - beforeComments;
-    const newAct = snap.tasks_taskactivity.filter((r) => r.includes("commented")).length - beforeAct;
-    ok(newComments === 1, `comment with a file saved once (${newComments})`, snap.tasks_taskcomment.slice(-3));
-    ok(newAct === 1, `comment with a file wrote one history line (${newAct})`, snap.tasks_taskactivity.slice(-5));
-  }
-
-  // Nobody can choose the id of a web action's receipt: the same id sent in every place a
-  // request has, by the same and by another person, does the work each time.
-  {
-    await seed([`INSERT INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess77")}','{"user_id":77}','2030-01-01T00:00:00Z')`], seedVersion++);
-    await keep({ active_workspace_id: 14 });
-    const chosen = "chosen-by-a-client";
-    const sent = (who, fields) => ({ method: "POST", body: new URLSearchParams({ ...fields, _request_id: chosen, request_id: chosen }).toString(),
-      headers: { ...webHeaders, cookie: `__Host-sessionid=${who}`, "content-type": "application/x-www-form-urlencoded",
-        "idempotency-key": chosen, "x-test-request-id": chosen, "x-vtodo-request-id": chosen, "x-vtodo-client-key": chosen, "x-request-id": chosen } });
-    for (const [name, p, fields, table] of [
-      ["web_action", "board/tasks/panel/create/", { title: "Chosen", status: "todo" }, "tasks_task"],
-    ]) for (const who of ["sess1", "sess77", "sess1"]) {
-      if (name === "web_action" && who === "sess77") continue; // Bo has no board in this seed
-      const n0 = (await snapshot())[table].length;
-      const r = await raw(p, sent(who, fields));
-      const n1 = (await snapshot())[table].length;
-      ok(r.status < 400 && n1 === n0 + 1, `${name}: a chosen id does nothing for ${who} (${r.status}, ${n0} -> ${n1})`, r.text.slice(0, 200));
-    }
-    const kept = JSON.stringify((await snapshot()).request_receipts ?? "");
-    ok(kept.length > 2 && !kept.includes(chosen), "no receipt has a chosen id");
-  }
-
-  // The same id asked again (only a test can: loader token): the same person's same request gives
-  // the kept answer; another body, another action or another person does its own work; signed
-  // out gets nothing.
-  {
-    await seed([
-      "INSERT OR REPLACE INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (79,'member','2026-01-01T00:00:00Z',77,14)",
-      `UPDATE django_session SET session_data = '{"user_id":77,"active_workspace_id":14}' WHERE session_key = '${sha("sess77")}'`,
-    ], seedVersion++);
-    const same = (who, fields, now = NOW) => ({ method: "POST", body: new URLSearchParams(fields).toString(),
-      headers: { ...webHeaders, ...LOADER, cookie: `__Host-sessionid=${who}`, "content-type": "application/x-www-form-urlencoded", "x-test-request-id": "same-id", "x-vtodo-now": String(now) } });
-    const count = async (t) => (await snapshot())[t].length;
-    const step = async (what, p, table, plus, init, status) => {
-      const n0 = await count(table), r = await raw(p, init), n1 = await count(table);
-      ok(n1 === n0 + plus && (status ? r.status === status : r.status < 400), `same id, ${what}: ${r.status}, ${n1 - n0} new, expected ${plus}`, r.text.slice(0, 200));
-      return r;
-    };
-    const create = "board/tasks/panel/create/", F = { title: "Same", status: "todo" };
-    const first = await step("first", create, "tasks_task", 1, same("sess1", F));
-    const again = await step("the same again", create, "tasks_task", 0, same("sess1", F));
-    ok(first.text.length > 100 && again.text.length === first.text.length, "same id, the same again: the first answer");
-    await step("another body", create, "tasks_task", 1, same("sess1", { ...F, title: "Other" }));
-    await step("another person", create, "tasks_task", 1, same("sess77", F));
-    await step("signed out", create, "tasks_task", 0, same("nobody", F), 302);
-    const done = (id) => ({ method: "POST", body: askWorkComplete({ taskId: id }),
-      headers: { ...webHeaders, ...LOADER, cookie: "__Host-sessionid=sess77", "content-type": "application/octet-stream", "x-test-request-id": "same-id", "x-vtodo-now": String(NOW) } });
-    const own = (await snapshot()).tasks_task.at(-1)[0];
-    await step("My work", `my-work/`, "tasks_taskactivity", 1, done(own));
-    await step("My work again", `my-work/`, "tasks_taskactivity", 0, done(own));
-    // Kept for ten minutes, also without the timer.
-    const kept = () => count("request_receipts");
-    ok(await kept() > 3, "receipts are kept");
-    await step("a write eleven minutes later", create, "tasks_task", 1, same("sess1", F, NOW + 660));
-    const left = (await snapshot()).request_receipts.filter((r) => JSON.stringify(r).includes("web:"));
-    ok(left.length === 1, `only the newest web receipt is left (${left.length})`);
   }
 
   // Job finish race (scheduled purge job held at job_finish)

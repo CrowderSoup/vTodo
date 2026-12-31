@@ -31,7 +31,7 @@ pub fn ask_workspace_dependencies(ws: sql.Query) -> sql.Query {
 }
 
 /// Every dependency touching a task of `ws`.
-fn ask_workspace_links(ws: sql.Query) -> sql.Query {
+pub fn ask_workspace_links(ws: sql.Query) -> sql.Query {
     let d = TaskLinkRow.c()
     let blocker_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws.clone()})"
     let blocked_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws})"
@@ -40,9 +40,14 @@ fn ask_workspace_links(ws: sql.Query) -> sql.Query {
         ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
 }
 
+/// The questions about one task that changing its links starts with.
+pub fn ask_link_base(task_id: i64) -> Vec<sql.Query> {
+    ask_task_json_queries(task_ref_id(task_id))
+}
+
 /// The questions of changing a task's links, in the order `link_change_in` reads them.
 pub fn ask_link_change(task_id: i64, other: Option<i64>, ws: sql.Query) -> Vec<sql.Query> {
-    let q = ask_task_json_queries(task_ref_id(task_id))
+    let q = ask_link_base(task_id)
     let other_key = other ?? 0
     q.push(ask_task_row_ref(task_ref_id(other_key)))
     q.push(ask_workspace_links(ws))
@@ -133,11 +138,16 @@ fn link_add(pk_row: TaskRow, other_row: TaskRow, extras: TaskExtras, edit: LinkE
 /// Adds or removes a link from the answers to `ask_link_change`.
 pub fn link_change_in(mut a: cf.Answers, edit: LinkEdit) -> TaskPlan fails { Refused, cf.Stop } {
     let row_opt = a.first<TaskRow>()?
-    let .Some(pk_row) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
-    if pk_row.workspace_id != edit.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
     let extras = read_task_extras(mut a)?
     let other_opt = a.first<TaskRow>()?
     let all_links = a.rows<TaskLinkRow>()?
+    let .Some(pk_row) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    plan_link_change(pk_row, extras, other_opt, all_links, edit)?
+}
+
+/// Adds or removes a link from a task already read, without touching the database.
+pub fn plan_link_change(pk_row: TaskRow, extras: TaskExtras, other_opt: Option<TaskRow>, all_links: Vec<TaskLinkRow>, edit: LinkEdit) -> TaskPlan fails { Refused } {
+    if pk_row.workspace_id != edit.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
     let .Some(other_id) = edit.other_id else {
         fail Refused { status: 400, name: "task", message: "A task id." }
     }
