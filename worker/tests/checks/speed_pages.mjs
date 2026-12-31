@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { start } from "../local.mjs";
+import { askReschedule } from "../ask.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -16,7 +17,10 @@ const cookie = `__Host-sessionid=sess1`;
 async function ask(method, path, fields) {
   const headers = { cookie, origin, "x-vtodo-now": String(NOW), "x-bench": "1" };
   let body;
-  if (method === "POST") { const json = typeof fields === "string"; headers["content-type"] = json ? "application/json" : "application/x-www-form-urlencoded"; body = json ? fields : new URLSearchParams(fields ?? {}).toString(); }
+  if (method === "POST") {
+    if (Buffer.isBuffer(fields)) { headers["content-type"] = "application/octet-stream"; body = fields; }
+    else { const json = typeof fields === "string"; headers["content-type"] = json ? "application/json" : "application/x-www-form-urlencoded"; body = json ? fields : new URLSearchParams(fields ?? {}).toString(); }
+  }
   const r = await ctx.mf.dispatchFetch(`${origin}/${path}`, { method, headers, body, redirect: "manual" });
   const bytes = Buffer.from(await r.arrayBuffer());
   const text = (bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString();
@@ -80,7 +84,7 @@ try {
   ]);
   const open = (i) => 1000 + (100 + i) * 20;
   // Reads
-  for (const p of ["", "home/", "board/", "board/?project=100", "board/?q=Task+19", "list/", "list/?group=project", "list/?sort=due", "list/?tags=t1", "my-work/", "my-work/later/", "calendar/", "calendar/?view=week", "calendar/undated/",
+  for (const p of ["", "home/", "board/", "board/?project=100", "board/?q=Task+19", "list/", "list/?group=project", "list/?sort=due", "list/?tags=t1", "my-work/", "my-work/later/", "calendar/", "calendar/?view=week",
     "projects/100/", "workspaces/15/", "workspaces/15/inbox/", "workspaces/new/",
     "settings/", "settings/board/", "settings/api/", "settings/calendar/", "settings/api-token/"]) await measure(`GET /${p}`, "GET", () => [p]);
   await measure("GET export.ics", "GET", () => ["settings/export.ics"]);
@@ -113,7 +117,7 @@ try {
   await measure("bulk complete of 200", "POST", bulk({ action: "complete" }, 0));
   await measure("bulk move of 200", "POST", bulk({ action: "move", destination: "project:105" }, 0));
   await measure("My work: done", "POST", (i) => [`my-work/tasks/${1000 + (i * 2) * 20}/complete/`]);
-  await measure("Calendar: drag", "POST", (i) => [`calendar/tasks/${open(i)}/reschedule/`, { due_date: `2027-01-2${i}`, date: `2027-01-2${i}` }]);
+  await measure("Calendar: drag", "POST", (i) => ["calendar/", askReschedule({ taskId: open(i), dueDate: `2027-01-2${i}`, view: { year: 2027, month: 1, scope: "", everyone: false } })]);
   await measure("new project", "POST", (i) => ["projects/new/", { workspace: "15", name: `P ${i}` }]);
   await measure("change project", "POST", (i) => ["projects/101/edit/", { name: `P1 ${i}`, workspace: "15" }]);
   await measure("archive project", "POST", (i) => [`projects/${102 + i}/archive/`]);

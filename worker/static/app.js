@@ -146,11 +146,10 @@
     return !!document.querySelector(".task-panel.open");
   }
 
-  // A group that's only counted until it's opened (lazy_group in
-  // app/views/my_work.blood: My work's Later, the calendar's No due date). Opening it fetches the
-  // first page; its Show more row fetches the next.
+  // A group that's only counted until it's opened (lazy_group in app/views/my_work.blood: My work's
+  // Later). Opening it fetches the first page; its Show more row fetches the next.
   function loadLazyGroup(group) {
-    if (!group.open || group.dataset.lazyLoaded || !window.htmx) {
+    if (!group.open || group.dataset.lazyLoaded || !group.dataset.lazyUrl || !window.htmx) {
       return;
     }
     group.dataset.lazyLoaded = "1";
@@ -479,7 +478,7 @@
   });
 
   document.addEventListener("dragstart", function (event) {
-    // A card, or a My work row in the calendar's No due date.
+    // A card on the Board, or a draggable row.
     var card = event.target.closest(".task-card[draggable], .task-row[draggable]");
     if (!card) {
       return;
@@ -620,58 +619,6 @@
     if (event.detail.elt.matches("form[data-reset-after]")) {
       event.detail.elt.reset();
     }
-  });
-
-  // Calendar: drag a task card onto a day cell or the no-date pane to reschedule
-  // it. Uses a distinct .calendar-drop-zone class (never .task-list) so this never
-  // double-fires alongside the board's own .task-list drag handling above.
-  document.addEventListener("dragover", function (event) {
-    var zone = event.target.closest(".calendar-drop-zone");
-    if (!zone) {
-      return;
-    }
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    document.querySelectorAll(".calendar-drop-zone.drag-over").forEach(function (candidate) {
-      if (candidate !== zone) {
-        candidate.classList.remove("drag-over");
-      }
-    });
-    zone.classList.add("drag-over");
-  });
-
-  document.addEventListener("dragleave", function (event) {
-    var zone = event.target.closest(".calendar-drop-zone");
-    if (zone && !zone.contains(event.relatedTarget)) {
-      zone.classList.remove("drag-over");
-    }
-  });
-
-  document.addEventListener("dragend", function () {
-    document.querySelectorAll(".calendar-drop-zone.drag-over").forEach(function (zone) {
-      zone.classList.remove("drag-over");
-    });
-  });
-
-  document.addEventListener("drop", function (event) {
-    var zone = event.target.closest(".calendar-drop-zone");
-    if (!zone) {
-      return;
-    }
-    event.preventDefault();
-    zone.classList.remove("drag-over");
-
-    var taskId = event.dataTransfer.getData("text/plain");
-    var card = document.getElementById("task-" + taskId);
-    if (card && card.closest(".calendar-drop-zone") === zone) {
-      return;
-    }
-
-    window.htmx.ajax("POST", "/calendar/tasks/" + taskId + "/reschedule/", {
-      target: "#task-list-content",
-      swap: "innerHTML",
-      values: { due_date: zone.dataset.date || "" },
-    });
   });
 
   document.addEventListener("htmx:confirm", function (event) {
