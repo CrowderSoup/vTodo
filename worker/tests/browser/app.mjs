@@ -133,7 +133,7 @@ export async function write(page, box, text) {
 	await page.keyboard.insertText(text);
 }
 export async function confirm(page) {
-	await page.locator("#confirm-modal-confirm:visible, .task-panel-question .btn-danger").click();
+	await page.locator('#confirm-modal-confirm:visible, .task-panel-question .btn-danger, dialog[open] button[type="submit"]').first().click();
 	await settle(page);
 }
 /** Saves the open form with a person picked and no reason given, which the server refuses. */

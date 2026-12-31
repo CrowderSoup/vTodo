@@ -66,8 +66,9 @@ fn settings_agents_json(o: cf.Durable, uid: i64) -> str needs { sql.Db, cf.Stora
     json_list(items)
 }
 
-fn api_settings_json(o: cf.Durable, w: SettingsWorkspace) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    json_obj([("agents", settings_agents_json(o, w.uid)?)])
+fn api_settings_json(o: cf.Durable, w: SettingsWorkspace, now_iso: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let token = api_token_ensure(o, w.uid, now_iso)?
+    json_obj([("agents", settings_agents_json(o, w.uid)?), ("api_token", json_str(token))])
 }
 
 fn api_token_for(uid: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
@@ -94,20 +95,32 @@ fn new_token_key() -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT lower(hex(randomblob(20))) AS k".scalar<str>()?
 }
 
+fn api_token_ensure(o: cf.Durable, uid: i64, now_iso: str) -> str needs { sql.Db } fails { sql.Error } {
+    match api_token_for(uid)? {
+        .Some(existing) => existing,
+        .None => {
+            let fresh = new_token_key()?
+            let _ = insert_api_token_ignored(fresh.clone(), now_iso, uid)?
+            match api_token_for(uid)? { .Some(stored) => stored, .None => fresh }
+        },
+    }
+}
+
 /// The operation `api_token_get`.
 pub fn api_token_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let args = args_as<ApiTokenIn>(args_json)?
     let auth = site_visitor(o, args.token, args.now_iso.clone(), "".clone())?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let key = match api_token_for(auth.uid)? {
-        .Some(existing) => existing,
-        .None => {
-            let fresh = new_token_key()?
-            let _ = insert_api_token_ignored(fresh.clone(), args.now_iso, auth.uid)?
-            match api_token_for(auth.uid)? { .Some(stored) => stored, .None => fresh }
-        },
-    }
+    let key = api_token_ensure(o, auth.uid, args.now_iso)?
     json_obj([("ok", "true"), ("auth", "true"), ("api_token", json_str(key))])
+}
+
+/// Keeps a new agent token in the session so the next settings page shows it once.
+fn remember_agent_token(o: cf.Durable, key: str, raw: str, token: str, agent: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if token.len() == 0 || key.len() == 0 { return }
+    if parse_json(raw.clone()) is .None { return }
+    let next = json_put(raw, "_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(agent))]))
+    let _ = update_session_data(key, next)?
 }
 
 /// The operation `api_token_regen`.
@@ -161,6 +174,7 @@ pub fn settings_agent_create(o: cf.Durable, args_json: str) -> str needs { sql.D
         let .Some(v) = parse_json(out) else { return json_err("agent_create_failed") }
         new_token = str_arg(v.clone(), "token", "")
         new_agent = str_arg(v, "name", name.clone())
+        remember_agent_token(o, auth.key.clone(), auth.raw.clone(), new_token.clone(), new_agent.clone())?
     }
     let agents = settings_agents_json(o, auth.uid)?
     let agent_field = if new_token.len() > 0 { json_str(new_agent) } else { "null".clone() }
@@ -201,6 +215,7 @@ pub fn settings_agent_token(o: cf.Durable, args_json: str) -> str needs { sql.Db
     let out = agent_reissue(o, pargs)?
     let .Some(v) = parse_json(out) else { return json_err("agent_token_failed") }
     let raw = str_arg(v, "token", "")
+    remember_agent_token(o, auth.key.clone(), auth.raw.clone(), raw.clone(), name.clone())?
     json_obj([
         ("ok", "true"), ("auth", "true"), ("new_token", json_str(raw)), ("new_token_agent", json_str(name)),
         ("agents", settings_agents_json(o, auth.uid)?), ("tz", json_str(user_tz(o, auth.uid)?)),

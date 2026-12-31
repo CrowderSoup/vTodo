@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { start } from "../local.mjs";
-import { askReschedule } from "../ask.mjs";
+import { askReschedule, askWorkComplete } from "../ask.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -84,9 +84,9 @@ try {
   ]);
   const open = (i) => 1000 + (100 + i) * 20;
   // Reads
-  for (const p of ["", "home/", "board/", "board/?project=100", "board/?q=Task+19", "list/", "list/?group=project", "list/?sort=due", "list/?tags=t1", "my-work/", "my-work/later/", "calendar/", "calendar/?view=week",
+  for (const p of ["", "home/", "board/", "board/?project=100", "board/?q=Task+19", "list/", "list/?group=project", "list/?sort=due", "list/?tags=t1", "my-work/", "calendar/", "calendar/?view=week",
     "projects/100/", "workspaces/15/", "workspaces/15/inbox/", "workspaces/new/",
-    "settings/", "settings/board/", "settings/api/", "settings/calendar/", "settings/api-token/"]) await measure(`GET /${p}`, "GET", () => [p]);
+    "settings/", "settings/board/", "settings/api/", "settings/calendar/"]) await measure(`GET /${p}`, "GET", () => [p]);
   await measure("GET export.ics", "GET", () => ["settings/export.ics"]);
   const ics = (await ask("GET", "settings/export.ics")).text;
   checks++;
@@ -116,7 +116,7 @@ try {
   await measure("bulk status of 200", "POST", bulk({ action: "status", status: "backlog" }, 0));
   await measure("bulk complete of 200", "POST", bulk({ action: "complete" }, 0));
   await measure("bulk move of 200", "POST", bulk({ action: "move", destination: "project:105" }, 0));
-  await measure("My work: done", "POST", (i) => [`my-work/tasks/${1000 + (i * 2) * 20}/complete/`]);
+  await measure("My work: done", "POST", (i) => ["my-work/", askWorkComplete({ taskId: 1000 + (i * 2) * 20 })]);
   await measure("Calendar: drag", "POST", (i) => ["calendar/", askReschedule({ taskId: open(i), dueDate: `2027-01-2${i}`, view: { year: 2027, month: 1, scope: "", everyone: false } })]);
   await measure("new project", "POST", (i) => ["projects/new/", { workspace: "15", name: `P ${i}` }]);
   await measure("change project", "POST", (i) => ["projects/101/edit/", { name: `P1 ${i}`, workspace: "15" }]);
@@ -136,7 +136,7 @@ try {
   await ask("POST", "board/lanes/status:151/hide/");
   await ask("POST", "list/groups/toggle/", { ...B, key: "status:todo" });
   for (const [p, fields] of [["board/", null], ["list/", null], [`board/tasks/${open(3)}/move/`, { new_status: "backlog", status: "backlog", order: "0" }], [`board/tasks/${open(3)}/panel/update/`, { title: "Big", status: "todo" }],
-    ["board/filter/", { board_id: "15" }], ["list/bulk/", { board_id: "15", action: "complete", task_ids: String(open(3)) }], [`my-work/tasks/${open(3)}/complete/`, {}], [`board/tasks/${open(4)}/delete/`, {}]]) {
+    ["board/filter/", { board_id: "15" }], ["list/bulk/", { board_id: "15", action: "complete", task_ids: String(open(3)) }], ["my-work/", askWorkComplete({ taskId: open(3) })], [`board/tasks/${open(4)}/delete/`, {}]]) {
     const r = await ask(fields ? "POST" : "GET", p, fields ?? undefined);
     checks++;
     if (r.status !== 200) broken.push(`20,000 on the board, ${p}: ${r.status} ${r.text.slice(0, 100)}`);

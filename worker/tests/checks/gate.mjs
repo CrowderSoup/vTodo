@@ -6,7 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { start, root } from "../local.mjs";
-import { askReschedule } from "../ask.mjs";
+import { askReschedule, askWorkComplete } from "../ask.mjs";
 
 let checks = 0, failed = 0;
 const ok = (cond, msg, more = "") => {
@@ -226,12 +226,14 @@ try {
   const sendWeb = (p, fields) => p === "calendar/"
     ? raw(p, { method: "POST", headers: { ...webHeaders, "content-type": "application/octet-stream" },
       body: askReschedule({ taskId, dueDate: "2027-01-20", view: { year: 2027, month: 1, scope: "", everyone: false } }) })
+    : p === "my-work/"
+    ? raw(p, { method: "POST", headers: { ...webHeaders, "content-type": "application/octet-stream" }, body: askWorkComplete({ taskId }) })
     : raw(p, form(fields));
   const WEB = [
     ["board: new task", "web_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
     ["project: new", "page_action", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
     ["workspace: new", "page_action", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
-    ["My work: done", "my_work_complete", `my-work/tasks/${taskId}/complete/`, {}, "tasks_taskactivity"],
+    ["My work: done", "my_work_complete", "my-work/", {}, "tasks_taskactivity"],
     ["Calendar: drag", "calendar_reschedule", "calendar/", null, "tasks_taskactivity"],
     ["settings: agent", "settings_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
     ["settings: field", "settings_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
@@ -355,10 +357,11 @@ try {
     await step("another body", create, "tasks_task", 1, same("sess1", { ...F, title: "Other" }));
     await step("another person", create, "tasks_task", 1, same("sess77", F));
     await step("signed out", create, "tasks_task", 0, same("nobody", F), 302);
-    const done = (id) => `my-work/tasks/${id}/complete/`;
+    const done = (id) => ({ method: "POST", body: askWorkComplete({ taskId: id }),
+      headers: { ...webHeaders, ...LOADER, cookie: "__Host-sessionid=sess77", "content-type": "application/octet-stream", "x-test-request-id": "same-id", "x-vtodo-now": String(NOW) } });
     const own = (await snapshot()).tasks_task.at(-1)[0];
-    await step("My work", done(own), "tasks_taskactivity", 1, same("sess77", {}));
-    await step("My work again", done(own), "tasks_taskactivity", 0, same("sess77", {}));
+    await step("My work", `my-work/`, "tasks_taskactivity", 1, done(own));
+    await step("My work again", `my-work/`, "tasks_taskactivity", 0, done(own));
     // Kept for ten minutes, also without the timer.
     const kept = () => count("request_receipts");
     ok(await kept() > 3, "receipts are kept");

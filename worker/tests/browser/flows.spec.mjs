@@ -534,14 +534,15 @@ test("a calendar file is looked at first and then imported", async ({ as }) => {
 	await expect(page.locator("main")).toContainText("Out of the file");
 });
 
-test("the sidebar changes the page without loading it anew", async ({ as }) => {
+test("the sidebar goes to My work as an ordinary page", async ({ as }) => {
 	const page = await as("owner");
 	await go(page, "/board/");
 	await page.evaluate(() => { window.stillHere = true; });
 	await page.locator('nav a[href="/my-work/"]:visible, aside a[href="/my-work/"]:visible').first().click();
 	await page.waitForURL(/\/my-work\//);
 	await settle(page);
-	expect(await page.evaluate(() => window.stillHere)).toBe(true);
+	// No htmx boost: a new document was loaded.
+	expect(await page.evaluate(() => window.stillHere)).toBeUndefined();
 	await openTask(page, 400);
 	await expect(page.locator(PANEL)).toContainText("Own overdue no time");
 });

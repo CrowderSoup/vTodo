@@ -14,3 +14,11 @@ export const askMonth = (v) => ask(0, view(v));
 export const askUndated = ({ scope = "", everyone = false, page = 1 } = {}) => ask(1, str(scope), bool(everyone), i64(page));
 export const askReschedule = ({ taskId, dueDate, view: v }) => ask(2, i64(taskId), str(dueDate), view(v));
 export const askComplete = ({ taskId, view: v }) => ask(3, i64(taskId), view(v));
+
+// My work island: Ask variants Later (0), Complete (1), Refresh (2).
+const WORK_SCHEMA = Buffer.from("eab2c3a6035825ee", "hex");
+const workAsk = (tag, ...fields) => Buffer.concat([WORK_SCHEMA, u64(tag), ...fields]);
+
+export const askWorkLater = (page = 1) => workAsk(0, i64(page));
+export const askWorkComplete = ({ taskId }) => workAsk(1, i64(taskId));
+export const askWorkRefresh = () => workAsk(2);

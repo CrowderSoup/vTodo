@@ -310,69 +310,69 @@ pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, n
     }
 
     let .Some(change) = settings_change(path) else { return .None }
-    let (allow, wanted) = if change.reads { ("GET, HEAD, OPTIONS", "GET") } else { ("POST, OPTIONS", "POST") }
-    let (early, token) = settings_guard(req, origin, path, method, allow, wanted)?
+    let (early, token) = settings_guard(req, origin, path, method.clone(), "POST, OPTIONS".clone(), "POST".clone())?
     if early is .Some(answer) { return .Some(answer) }
-    let form = if change.reads { "" } else { form_text(req) }
-    let args: Vec<(str, str)> = [("token", json_str(token)), ("now_iso", json_str(now_iso)), ("pk", json_num(change.id))]
-    for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form, name) ?? ""))) }
-    if change.shows is .Fields {
-        args.push(("ask_reason", json_bool((cf.form_param(form, "ask_reason") ?? "") == "1")))
-        for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form, name)))) }
+    let form = form_text(req)
+    let args: Vec<(str, str)> = [("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())), ("pk", json_num(change.id))]
+    for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form.clone(), name) ?? ""))) }
+    if change.field_form {
+        args.push(("ask_reason", json_bool((cf.form_param(form.clone(), "ask_reason") ?? "") == "1")))
+        for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form.clone(), name)))) }
     }
-    let .Some(v) = parse_json(Data.call(change.operation, json_obj(args))?) else { return .Some(html_page(500, error_page(), origin, false)) }
-    if !is_signed_in(v) { return .Some(settings_login_redirect(req, origin, path)) }
-    if value_bool(json_at(v, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
-    if value_bool(json_at(v, "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin, true)) }
-    if value_bool(json_at(v, "invalid")) ?? false { return .Some(html_page(422, "", origin, true)) }
-    let of = settings_of(v, str_arg(v, "tz", "UTC"), now_iso, now_ms)?
-    let html = web.render_html { v =>
-        match change.shows {
-            .Token => if of.api_token.len() > 0 { token_row(of.api_token, mut v) },
-            .Statuses => status_rows(of, mut v),
-            .Fields => field_rows(of, mut v),
-            .SavedViews => saved_view_rows(of, mut v),
-            .Devices => device_rows(of.devices, mut v),
-            .Apps => app_rows(of.oauth_apps, mut v),
-            .Agents => agent_rows(of, mut v),
-        }
+    let .Some(v) = parse_json(Data.call(change.operation.clone(), json_obj(args))?) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+    if !is_signed_in(v.clone()) { return .Some(settings_login_redirect(req, origin, path)) }
+    if value_bool(json_at(v.clone(), "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin.clone(), true)) }
+    if value_bool(json_at(v.clone(), "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin.clone(), true)) }
+    if value_bool(json_at(v.clone(), "invalid")) ?? false { return .Some(html_page(422, "", origin.clone(), true)) }
+    let mut_changed = value_bool(json_at(v.clone(), "session_changed")) ?? false
+    if str_arg(v.clone(), "new_token", "").len() > 0 { mut_changed = true }
+    let operation = change.operation.clone()
+    let error = if operation == "settings_agent_create" || operation == "settings_agent_rename" {
+        str_arg(v.clone(), "agent_error", "")
+    } else if operation.starts_with("settings_field_") {
+        str_arg(v.clone(), "error", "")
+    } else { "" }
+    if error.len() > 0 {
+        let msgs = json_obj([("message", json_str(error.clone())), ("level", json_num(40)), ("tags", json_str("error"))])
+        let fargs = json_obj([
+            ("token", json_str(token.clone())), ("now_iso", json_str(now_iso.clone())),
+            ("messages_json", json_str(json_list([msgs]))),
+        ])
+        let fout = Data.call("flash_message", fargs)?
+        let .Some(fv) = parse_json(fout) else { return .Some(html_page(500, error_page(), origin.clone(), false)) }
+        if !is_signed_in(fv.clone()) { return .Some(settings_login_redirect(req, origin, path)) }
+        mut_changed = true
     }
-    let res = html_page(200, html, origin, true)
+    let res = page_redirect(change.section, origin.clone())
+    if mut_changed { res.headers.add("set-cookie", session_cookie_header(origin.clone(), token.clone(), now_ms)) }
     .Some(res)
 }
 
-/// The parts of Settings that are drawn again by themselves.
-enum SettingsPart { Token, Statuses, Fields, SavedViews, Devices, Apps, Agents }
-
-/// A button or form in Settings: what it calls in the object, and the part it draws again.
+/// A form in Settings: what it calls in the object, and the section it goes back to.
 struct SettingsChange {
     pub operation: str = ""
-    pub shows: SettingsPart = .Token
+    pub section: str = ""
     pub id: i64 = 0
     /// The inputs of its form that go along.
     pub inputs: Vec<str> = []
-    pub reads: bool = false
+    pub field_form: bool = false,
 }
 
 fn settings_change(path: str) -> Option<SettingsChange> {
-    match path {
-        "/settings/api-token/" => return .Some(SettingsChange { operation: "api_token_get", shows: .Token, reads: true }),
-        "/settings/api-token/regenerate/" => return .Some(SettingsChange { operation: "api_token_regen", shows: .Token }),
-        "/settings/fields/" => return .Some(SettingsChange { operation: "settings_field_create", shows: .Fields, inputs: ["name", "kind", "options"] }),
-        "/settings/fields/preset/" => return .Some(SettingsChange { operation: "settings_field_preset", shows: .Fields, inputs: ["preset"] }),
-        "/settings/agents/create/" => return .Some(SettingsChange { operation: "settings_agent_create", shows: .Agents, inputs: ["name"] }),
-        _ => {},
-    }
-    if id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsChange { operation: "settings_status_color", shows: .Statuses, id, inputs: ["color"] }) }
-    if id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "saved_view_delete", shows: .SavedViews, id }) }
-    if id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_move", shows: .Fields, id, inputs: ["direction"] }) }
-    if id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_delete", shows: .Fields, id }) }
-    if id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_update", shows: .Fields, id, inputs: ["name", "options"] }) }
-    if id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_device_revoke", shows: .Devices, id }) }
-    if id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_oauth_revoke", shows: .Apps, id }) }
-    if id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_rename", shows: .Agents, id, inputs: ["name"] }) }
-    if id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_token", shows: .Agents, id }) }
-    if id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_delete", shows: .Agents, id }) }
+    if path == "/settings/api-token/regenerate/" { return .Some(SettingsChange { operation: "api_token_regen", section: "/settings/api/" }) }
+    if path == "/settings/fields/" { return .Some(SettingsChange { operation: "settings_field_create", section: "/settings/board/", inputs: ["name", "kind", "options"], field_form: true }) }
+    if path == "/settings/fields/preset/" { return .Some(SettingsChange { operation: "settings_field_preset", section: "/settings/board/", inputs: ["preset"], field_form: true }) }
+    if path == "/settings/agents/create/" { return .Some(SettingsChange { operation: "settings_agent_create", section: "/settings/api/", inputs: ["name"] }) }
+    if id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsChange { operation: "settings_status_color", section: "/settings/board/", id, inputs: ["color"] }) }
+    if id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "saved_view_delete", section: "/settings/board/", id }) }
+    if id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_move", section: "/settings/board/", id, inputs: ["direction"], field_form: true }) }
+    if id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_delete", section: "/settings/board/", id, field_form: true }) }
+    if id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsChange { operation: "settings_field_update", section: "/settings/board/", id, inputs: ["name", "options"], field_form: true }) }
+    if id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_device_revoke", section: "/settings/", id }) }
+    if id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsChange { operation: "settings_oauth_revoke", section: "/settings/", id }) }
+    if id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_rename", section: "/settings/api/", id, inputs: ["name"] }) }
+    if id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_token", section: "/settings/api/", id }) }
+    if id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsChange { operation: "settings_agent_delete", section: "/settings/api/", id }) }
     .None
 }
 
