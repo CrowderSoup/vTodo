@@ -1,0 +1,78 @@
+/// JSON-RPC helpers and response shapes for the MCP server.
+namespace vtodo
+
+const MCP_HANDSHAKE: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+const MCP_LATEST: str = "2025-11-25"
+const MCP_MAX_BODY: u64 = 4 * 1024 * 1024
+
+fn is_mcp_handshake(v: str) -> bool {
+    for x in MCP_HANDSHAKE { if x == v { return true } }
+    false
+}
+
+fn rpc_result(id_json: str, result_raw: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_raw}}"
+}
+
+fn rpc_error_obj(code: i64, msg: str, with_data: bool) -> str {
+    if with_data { return "{\"code\":${code},\"message\":${json_str(msg)},\"data\":\"\"}" }
+    "{\"code\":${code},\"message\":${json_str(msg)}}"
+}
+
+fn rpc_error(id_json: str, code: i64, msg: str, with_data: bool) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":${rpc_error_obj(code, msg, with_data)}}"
+}
+
+fn bare_response(status: u16, body: str) -> cf.Response {
+    let h = cf.Headers.new()
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    cf.Response { status: status, headers: h, body: b }
+}
+
+fn rpc_id_json(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(json_str(value)),
+        .Number { value: n_value } => {
+            let t = n_value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
+            match try { std.num.parse_i64(t)? } catch { _ => return .None } {
+                n => .Some("${n}"),
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn accepted_types(accept: str) -> (bool, bool) {
+    let has_json = false
+    let has_sse = false
+    for raw in accept.split(",") {
+        let semi: u64 = raw.find(";") ?? raw.len()
+        let t = vsuite.lower(vsuite.trim(raw[0..semi].clone()))
+        if t == "application/json" { has_json = true }
+        if t == "text/event-stream" { has_sse = true }
+    }
+    (has_json, has_sse)
+}
+
+fn content_type_ok(req: cf.Request) -> bool {
+    let ct = req.header("content-type") ?? ""
+    let semi: u64 = ct.find(";") ?? ct.len()
+    let head = ct[0..semi].clone()
+    for part in head.split(",") {
+        if vsuite.lower(vsuite.trim(part.clone())) == "application/json" { return true }
+    }
+    false
+}
+
+fn body_too_large(req: cf.Request) -> bool {
+    if req.body.len() > MCP_MAX_BODY { return true }
+    let cl = req.header("content-length") ?? ""
+    if cl.len() > 0 {
+        match try { std.num.parse_u64(vsuite.trim(cl))? } catch { _ => 0 } { n => if n > MCP_MAX_BODY { return true } }
+    }
+    false
+}
+
+// --- Pydantic 2.12 style validation errors -------------------------------------------
