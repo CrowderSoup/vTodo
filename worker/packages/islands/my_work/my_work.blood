@@ -9,18 +9,6 @@ pub struct LaterList {
     pub pages: i64 = 0,
 }
 
-@derive(Copy, Eq, Show, web.Wire)
-pub struct Load {
-    pub id: web.RequestId,
-    pub seq: u64 = 0,
-}
-
-@derive(Eq, Show, Default, web.Wire)
-pub struct Save {
-    pub id: u64 = 0,
-    pub seq: u64 = 0,
-}
-
 @derive(Eq, Show, Default, web.Wire)
 pub struct State {
     pub work: Work = Work {},
@@ -30,13 +18,7 @@ pub struct State {
     /// None until the first page; Some keeps the old rows while a new first page loads.
     pub later: Option<LaterList> = .None,
     pub later_asking: Option<web.RequestId> = .None,
-    /// The one refresh in flight.
-    pub load: Option<Load> = .None,
-    /// Completes are never aborted; each answer is checked against later saves and updates.
-    pub saves: Vec<Save> = [],
-    pub seq: u64 = 0,
-    pub applied: u64 = 0,
-    pub stale: bool = false,
+    pub asks: islands.asks.Asks<()> = islands.asks.Asks {},
     pub problem: str = "",
     pub toast: str = "",
 }
@@ -77,26 +59,6 @@ fn State.set_folded(mut s: State, key: str, closed: bool) {
 
 fn State.later_open(s: State) -> bool { !s.is_folded("later") }
 
-fn State.has_newer_save(s: State, seq: u64) -> bool {
-    for save in s.saves { if save.seq > seq { return true } }
-    false
-}
-
-fn State.start_save(mut s: State, task_id: i64, mut cmds: web.Cmds<Msg>) {
-    s.seq += 1
-    let seq = s.seq
-    let id = cmds.fetch(ask_request(.Complete { task_id }))
-    s.saves.push(Save { id: web.RequestId.raw(id), seq })
-}
-
-fn State.reload_shown(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.load is .Some(old) { cmds.abort(old.id) }
-    s.seq += 1
-    let seq = s.seq
-    let id = cmds.fetch(ask_request(.Refresh))
-    s.load = .Some(Load { id, seq })
-}
-
 fn State.request_later(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.later_asking is .Some(id) { cmds.abort(id) }
     let page = match s.later { .Some(list) => list.pages + 1, .None => 1 }
@@ -113,91 +75,52 @@ fn State.reset_later(mut s: State, mut cmds: web.Cmds<Msg>) {
     if s.later_open() { s.request_later(mut cmds) }
 }
 
-fn State.apply_work(mut s: State, move work: Work, seq: u64, mut cmds: web.Cmds<Msg>) {
+fn State.show_work(mut s: State, move work: Work, mut cmds: web.Cmds<Msg>) {
     s.work = work
-    s.applied = seq
-    s.stale = false
     s.reset_later(mut cmds)
 }
 
+/// The work that answers question `seq`.
 fn State.take_work(mut s: State, seq: u64, move work: Work, mut cmds: web.Cmds<Msg>) {
-    if s.has_newer_save(seq) {
-        s.stale = true
-        return
-    }
-    if seq < s.applied {
-        s.stale = true
-        s.reload_shown(mut cmds)
-        return
-    }
-    s.apply_work(move work, seq, mut cmds)
-}
-
-fn refused_text(text: str) -> str {
-    if text.len() == 0 || text.contains("<") {
-        "That didn't work. The task may have changed or be gone."
-    } else {
-        text.clone()
+    match s.asks.news(seq) {
+        .Show => s.show_work(move work, mut cmds),
+        .Wait => {},
+        .Reload => s.asks.start_load(ask_request(.Refresh), mut cmds),
     }
 }
 
-fn State.take_load(mut s: State, seq: u64, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
-    match move result {
-        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
-            .Ok(.Work(work)) => s.take_work(seq, move work, mut cmds),
-            .Ok(.Refused(message)) => { s.problem = message.clone() },
-            .Ok(_) => { s.problem = "Reload the page to go on." },
-            .Err(_) => { s.problem = "Reload the page to go on." },
-        },
-        .Err(.Aborted) => return,
-        .Err(.Status(_, text)) => { s.problem = refused_text(text) },
-        .Err(_) => { s.problem = "vTodo can't be reached. Check your connection and try again." },
-    }
+/// The next page of Later, or a new first one in the place of all the old.
+fn State.add_later(mut s: State, move page: LaterPage) {
+    let old = s.later ?? LaterList {}
+    let tasks: Vec<islands.row.Task> = if old.pages == 0 { [] } else { old.tasks.clone() }
+    for task in page.tasks { tasks.push(task.clone()) }
+    s.later = .Some(LaterList { tasks, more: page.more, pages: old.pages + 1 })
 }
 
-fn State.save_failed(mut s: State, message: str, mut cmds: web.Cmds<Msg>) {
-    s.problem = message.clone()
-    if s.stale { s.reload_shown(mut cmds) }
-}
-
-fn State.take_save(mut s: State, save: Save, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
-    match move result {
-        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
-            .Ok(.Done { work, title }) => {
-                s.toast = "Done: ${title}"
-                s.take_work(save.seq, move work, mut cmds)
-            },
-            .Ok(.Work(work)) => s.take_work(save.seq, move work, mut cmds),
-            .Ok(.Refused(message)) => s.save_failed(message, mut cmds),
-            .Ok(_) => s.save_failed("Reload the page to go on.", mut cmds),
-            .Err(_) => s.save_failed("Reload the page to go on.", mut cmds),
-        },
-        .Err(.Aborted) => s.save_failed("Reload the page to go on.", mut cmds),
-        .Err(.Status(_, text)) => s.save_failed(refused_text(text), mut cmds),
-        .Err(_) => s.save_failed("vTodo can't be reached. Check your connection and try again.", mut cmds),
-    }
-}
-
-fn State.take_later(mut s: State, move result: Result<web.Response, web.NetError>) {
-    s.later_asking = .None
-    match move result {
-        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
-            .Ok(.Later(page)) => {
-                let old = match s.later.clone() { .Some(list) => list, .None => LaterList {} }
-                let tasks = if old.pages == 0 { page.tasks.clone() } else {
-                    let merged = old.tasks.clone()
-                    for i in 0..page.tasks.len() { merged.push(page.tasks[i].clone()) }
-                    merged
-                }
-                s.later = .Some(LaterList { tasks, more: page.more, pages: old.pages + 1 })
-            },
-            .Ok(.Refused(message)) => { s.problem = message.clone() },
+fn State.take_answer(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let answer = islands.asks.answer_of<Answer>(move result)
+    if s.later_asking == .Some(id) {
+        s.later_asking = .None
+        match move answer {
+            .Ok(.Later(page)) => s.add_later(move page),
+            .Ok(.Refused(message)) | .Err(message) => { s.problem = message },
             .Ok(_) => {},
-            .Err(_) => { s.problem = "Reload the page to go on." },
+        }
+        return
+    }
+    let asked = s.asks.finish(id)
+    let seq = match asked { .Load(seq) => seq, .Save(save) => save.seq, .Nothing => return }
+    match move answer {
+        .Ok(.Work(work)) => s.take_work(seq, move work, mut cmds),
+        .Ok(.Done { work, title }) => {
+            s.toast = "Done: $title"
+            s.take_work(seq, move work, mut cmds)
         },
-        .Err(.Aborted) => return,
-        .Err(.Status(_, text)) => { s.problem = refused_text(text) },
-        .Err(_) => { s.problem = "vTodo can't be reached. Check your connection and try again." },
+        .Ok(.Refused(message)) | .Err(message) => {
+            s.problem = message
+            if asked is .Save(_) && s.asks.stale { s.asks.start_load(ask_request(.Refresh), mut cmds) }
+        },
+        .Ok(_) => {},
     }
 }
 
@@ -205,9 +128,8 @@ fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
     let .Some(bytes) = web.hex_decode(text) else { return }
     match try { web.decode<Answer>(bytes)? } {
         .Ok(.Work(work)) => {
-            s.seq += 1
-            let seq = s.seq
-            s.apply_work(move work, seq, mut cmds)
+            s.asks.show_now()
+            s.show_work(move work, mut cmds)
         },
         .Ok(.Refused(message)) => { s.problem = message.clone() },
         _ => {},
@@ -226,7 +148,7 @@ fn State.toggle_group(mut s: State, key: str, mut cmds: web.Cmds<Msg>) {
 fn State.complete(mut s: State, task_id: i64, mut cmds: web.Cmds<Msg>) {
     s.problem = ""
     s.toast = ""
-    s.start_save(task_id, mut cmds)
+    s.asks.start_save(ask_request(.Complete { task_id }), (), mut cmds)
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
@@ -239,21 +161,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         },
         .Complete(task_id) => { s.complete(task_id, mut cmds) },
         .Update(text) => { s.take_update(text, mut cmds) },
-        .Answer(id, result) => {
-            let raw = web.RequestId.raw(id)
-            if s.later_asking == .Some(id) { s.take_later(move result); return }
-            if s.load is .Some(load) && load.id == id {
-                let seq = load.seq
-                s.load = .None
-                s.take_load(seq, move result, mut cmds)
-                return
-            }
-            let found: Option<Save> = .None
-            for save in s.saves { if save.id == raw { found = .Some(save.clone()) } }
-            let .Some(save) = found else { return }
-            s.saves.retain({ one => one.id != raw })
-            s.take_save(save, move result, mut cmds)
-        },
+        .Answer(id, result) => { s.take_answer(id, move result, mut cmds) },
         .HideProblem => { s.problem = "" },
         .HideToast => { s.toast = "" },
     }

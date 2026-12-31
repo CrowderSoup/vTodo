@@ -14,31 +14,14 @@ pub enum Undo {
     Filter(Filter, str),
 }
 
-@derive(Eq, Show, web.Wire)
-pub struct Save {
-    pub id: u64 = 0
-    pub seq: u64 = 0
-    pub view: ViewKind = .List,
-    pub undo: Option<Undo> = .None,
-}
-
-@derive(Copy, Eq, Show, web.Wire)
-pub struct Load {
-    pub id: web.RequestId,
-    pub seq: u64 = 0,
-}
-
 @derive(Eq, Show, Default, web.Wire)
 pub struct State {
     pub page: Page = Page {},
     /// The Filter menu's own state: the field's pane, the typed search and whether the menu has focus.
     pub pane: str = "",
     pub typed: str = "",
-    pub load: Option<Load> = .None,
-    pub saves: Vec<Save> = [],
-    pub seq: u64 = 0,
-    pub applied: u64 = 0,
-    pub stale: bool = false,
+    /// Each save with how to undo what the page already shows of it.
+    pub asks: islands.asks.Asks<Option<Undo>> = islands.asks.Asks {},
     pub problem: str = "",
     pub toast: str = "",
     pub selecting: bool = false,
@@ -124,84 +107,29 @@ fn save_dialog_id() -> web.Id { web.Id.root().child("save-view-dialog") }
 fn filter_menu_id() -> web.Id { web.Id.root().child("filter-menu") }
 fn filter_box_id() -> web.Id { filter_menu_id().child("box") }
 
-fn refused_text(text: str) -> str {
-    if text.len() == 0 || text.contains("<") {
-        "That didn't work. The task may have changed or be gone."
-    } else {
-        text.clone()
-    }
-}
-
-fn State.has_newer_save(s: State, seq: u64) -> bool {
-    for save in s.saves { if save.seq > seq { return true } }
-    false
-}
-
-fn State.start_save(mut s: State, move ask: Ask, move undo: Option<Undo>, mut cmds: web.Cmds<Msg>) -> u64 {
-    s.seq += 1
-    let seq = s.seq
+fn State.start_save(mut s: State, move ask: Ask, move undo: Option<Undo>, mut cmds: web.Cmds<Msg>) {
     s.problem = ""
     s.toast = ""
-    let view = s.page.view
-    let id = cmds.fetch(ask_request(view, ask))
-    s.saves.push(Save { id: web.RequestId.raw(id), seq, view, undo })
-    seq
+    s.asks.start_save(ask_request(s.page.view, ask), undo, mut cmds)
 }
 
-fn State.start_load(mut s: State, mut cmds: web.Cmds<Msg>) {
-    if s.load is .Some(old) { cmds.abort(old.id) }
-    s.seq += 1
-    let seq = s.seq
-    let view = s.page.view
-    let ask = Ask.Load(s.page_ref())
-    let id = cmds.fetch(ask_request(view, ask))
-    s.load = .Some(Load { id, seq })
+fn State.reload(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.asks.start_load(ask_request(s.page.view, .Load(s.page_ref())), mut cmds)
 }
 
-fn State.apply_page(mut s: State, move page: Page, seq: u64) {
-    let toast = page.toast.clone()
-    s.page = move page
-    s.applied = seq
-    s.stale = false
+fn State.show_page(mut s: State, move page: Page) {
     s.problem = ""
-    s.toast = toast
-    if s.selecting {
-        let keep: Vec<i64> = []
-        for id in s.selected.clone() {
-            if task_index(s.page, id) is .Some(_) { keep.push(id) }
-        }
-        s.selected = keep
-    }
+    s.toast = page.toast.clone()
+    s.selected.retain({ id => task_index(page, id) is .Some(_) })
+    s.page = page
 }
 
+/// The page that answers question `seq`.
 fn State.take_page(mut s: State, seq: u64, move page: Page, mut cmds: web.Cmds<Msg>) {
-    if page.view != s.page.view {
-        s.stale = true
-        s.start_load(mut cmds)
-        return
-    }
-    if s.has_newer_save(seq) {
-        s.stale = true
-        return
-    }
-    if seq < s.applied {
-        s.stale = true
-        s.start_load(mut cmds)
-        return
-    }
-    s.apply_page(move page, seq)
-}
-
-fn State.take_load(mut s: State, seq: u64, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
-    match move result {
-        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
-            .Ok(.Page(page)) => { s.take_page(seq, move page, mut cmds) },
-            .Ok(.Refused(message)) => { s.problem = message.clone() },
-            .Err(_) => { s.problem = "Reload the page to go on." },
-        },
-        .Err(.Aborted) => return,
-        .Err(.Status(_, text)) => { s.problem = refused_text(text) },
-        .Err(_) => { s.problem = "vTodo can't be reached. Check your connection and try again." },
+    match s.asks.news(seq) {
+        .Show => s.show_page(move page),
+        .Wait => {},
+        .Reload => s.reload(mut cmds),
     }
 }
 
@@ -262,31 +190,28 @@ fn State.revert(mut s: State, move undo: Undo) {
     }
 }
 
-fn State.save_failed(mut s: State, save: Save, message: str, mut cmds: web.Cmds<Msg>) {
-    match save.undo.clone() {
-        .Some(undo) => s.revert(undo),
-        .None => {},
-    }
-    s.problem = message.clone()
-    if s.stale { s.start_load(mut cmds) }
-}
-
-fn State.take_save(mut s: State, save: Save, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
-    match move result {
-        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
+fn State.take_answer(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let answer = islands.asks.answer_of<Answer>(move result)
+    match s.asks.finish(id) {
+        .Load(seq) => match move answer {
+            .Ok(.Page(page)) => s.take_page(seq, move page, mut cmds),
+            .Ok(.Refused(message)) | .Err(message) => { s.problem = message },
+        },
+        .Save(save) => match move answer {
             .Ok(.Page(page)) => {
-                s.take_page(save.seq, move page, mut cmds);
+                s.take_page(save.seq, move page, mut cmds)
                 if save.seq == s.bulk_seq {
                     s.bulk_seq = 0
                     s.end_selecting(mut cmds)
                 }
             },
-            .Ok(.Refused(message)) => { s.save_failed(save, message, mut cmds) },
-            .Err(_) => { s.save_failed(save, "Reload the page to go on.", mut cmds) },
+            .Ok(.Refused(message)) | .Err(message) => {
+                if save.what is .Some(undo) { s.revert(undo) }
+                s.problem = message
+                if s.asks.stale { s.reload(mut cmds) }
+            },
         },
-        .Err(.Aborted) => { s.save_failed(save, "Reload the page to go on.", mut cmds) },
-        .Err(.Status(_, text)) => { s.save_failed(save, refused_text(text), mut cmds) },
-        .Err(_) => { s.save_failed(save, "vTodo can't be reached. Check your connection and try again.", mut cmds) },
+        .Nothing => {},
     }
 }
 
@@ -294,9 +219,8 @@ fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
     let .Some(bytes) = web.hex_decode(text) else { return }
     match try { web.decode<Answer>(bytes)? } {
         .Ok(.Page(page)) => {
-            s.seq += 1
-            let seq = s.seq
-            s.apply_page(move page, seq)
+            s.asks.show_now()
+            s.show_page(move page)
         },
         .Ok(.Refused(message)) => { s.problem = message.clone() },
         .Err(_) => {},
@@ -420,7 +344,7 @@ fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
         order.retain({ one => one != task_id })
         insert_id(mut order, insert_pos(order, before_id, after_id), task_id)
         s.page.lanes[source.to_u64()].task_ids = order.clone()
-        let _ = s.start_save(Ask.Reorder { page: page_ref, order }, .Some(undo), mut cmds)
+        s.start_save(Ask.Reorder { page: page_ref, order }, .Some(undo), mut cmds)
         return
     }
     let lane = s.page.lanes[target_lane.to_u64()].clone()
@@ -433,7 +357,7 @@ fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
     }
     let undo = s.move_locally(task_id, new_status, field_lane, before_id, after_id)
     let .Some(undo) = undo else { return }
-    let _ = s.start_save(Ask.Move { page: page_ref, task_id, new_status, field_lane }, .Some(undo), mut cmds)
+    s.start_save(Ask.Move { page: page_ref, task_id, new_status, field_lane }, .Some(undo), mut cmds)
 }
 
 fn parse_i64_or(text: str, fallback: i64) -> i64 {
@@ -463,7 +387,7 @@ fn pick_from(s: State, drop: str) -> FilterPick {
 
 fn State.send_filter_pick(mut s: State, move pick: FilterPick, move undo: Option<Undo>, mut cmds: web.Cmds<Msg>) {
     let page = s.page_ref()
-    let _ = s.start_save(Ask.Filter { page, pick }, undo, mut cmds)
+    s.start_save(Ask.Filter { page, pick }, undo, mut cmds)
 }
 
 fn State.send_filter(mut s: State, drop: str, mut cmds: web.Cmds<Msg>) {
@@ -543,30 +467,15 @@ fn State.layout_change(mut s: State, move change: LayoutChange, mut cmds: web.Cm
         },
     }
     let page = s.page_ref()
-    let _ = s.start_save(Ask.Layout { page, change }, .Some(Undo.Filter(old_filter, old_columns)), mut cmds)
+    s.start_save(Ask.Layout { page, change }, .Some(Undo.Filter(old_filter, old_columns)), mut cmds)
 }
 
 fn State.start_bulk(mut s: State, action: BulkAction, destination: str, due: str, due_date: str, status: str, mut cmds: web.Cmds<Msg>) {
     if s.selected.len() == 0 { return }
     let page = s.page_ref()
     let task_ids = s.selected.clone()
-    let seq = s.start_save(Ask.Bulk { page, task_ids, action, destination: destination.clone(), due: due.clone(), due_date: due_date.clone(), status: status.clone() }, .None, mut cmds)
-    s.bulk_seq = seq
-}
-
-fn State.answer_msg(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
-    let raw = web.RequestId.raw(id)
-    if s.load is .Some(load) && load.id == id {
-        let seq = load.seq
-        s.load = .None
-        s.take_load(seq, move result, mut cmds)
-        return
-    }
-    let found: Option<Save> = .None
-    for save in s.saves { if save.id == raw { found = .Some(save.clone()) } }
-    let .Some(save) = found else { return }
-    s.saves.retain({ one => one.id != raw })
-    s.take_save(save, move result, mut cmds)
+    s.start_save(Ask.Bulk { page, task_ids, action, destination: destination.clone(), due: due.clone(), due_date: due_date.clone(), status: status.clone() }, .None, mut cmds)
+    s.bulk_seq = s.asks.seq
 }
 
 /// Completes a task, or moves it back to the status that it had.
@@ -575,7 +484,7 @@ fn State.set_done(mut s: State, id: i64, done: bool, mut cmds: web.Cmds<Msg>) {
     if task.completed == done { return }
     let new_status = if done { s.page.done_slug } else if task.previous_status.len() > 0 { task.previous_status } else { s.page.active_slug }
     let .Some(undo) = s.move_locally(id, new_status, "", 0, 0) else { return }
-    let _ = s.start_save(Ask.Move { page: s.page_ref(), task_id: id, new_status, field_lane: "" }, .Some(undo), mut cmds)
+    s.start_save(Ask.Move { page: s.page_ref(), task_id: id, new_status, field_lane: "" }, .Some(undo), mut cmds)
 }
 
 fn State.question_decide(mut s: State, yes: bool, mut cmds: web.Cmds<Msg>) {
@@ -592,7 +501,7 @@ fn State.question_decide(mut s: State, yes: bool, mut cmds: web.Cmds<Msg>) {
         // Its button sends a form.
         .DeleteProject => return,
     }
-    let _ = s.start_save(ask, .None, mut cmds)
+    s.start_save(ask, .None, mut cmds)
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
@@ -644,11 +553,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         },
         .AddTag(tag) => {
             let page = s.page_ref()
-            let _ = s.start_save(Ask.AddTag { page, tag }, .None, mut cmds)
+            s.start_save(Ask.AddTag { page, tag }, .None, mut cmds)
         },
         .ExcludeTag(tag) => {
             let page = s.page_ref()
-            let _ = s.start_save(Ask.ExcludeTag { page, tag }, .None, mut cmds)
+            s.start_save(Ask.ExcludeTag { page, tag }, .None, mut cmds)
         },
         .ShowDone(on) => {
             let old_filter = s.page.filter.clone()
@@ -675,11 +584,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         },
         .GroupToggle(key) => {
             let page = s.page_ref()
-            let _ = s.start_save(Ask.GroupToggle { page, key }, .None, mut cmds)
+            s.start_save(Ask.GroupToggle { page, key }, .None, mut cmds)
         },
         .LaneHide(lane_key) => {
             let page = s.page_ref()
-            let _ = s.start_save(Ask.LaneHide { page, lane_key }, .None, mut cmds)
+            s.start_save(Ask.LaneHide { page, lane_key }, .None, mut cmds)
         },
         .SavedOpen => {
             s.save_round += 1
@@ -691,11 +600,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
             let name = form.get("name") ?? ""
             cmds.close_dialog(save_dialog_id())
             let page = s.page_ref()
-            let _ = s.start_save(Ask.SavedSave { page, name }, .None, mut cmds)
+            s.start_save(Ask.SavedSave { page, name }, .None, mut cmds)
         },
         .SavedLoad(pk) => {
             let page = s.page_ref()
-            let _ = s.start_save(Ask.SavedLoad { page, pk }, .None, mut cmds)
+            s.start_save(Ask.SavedLoad { page, pk }, .None, mut cmds)
         },
         .AskDeleteSaved(pk) => {
             let title = saved_name(s.page.saved.clone(), pk)
@@ -775,7 +684,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
             else if s.selecting { s.end_selecting(mut cmds) }
         },
         .Update(text) => { s.take_update(text, mut cmds) },
-        .Answer(id, result) => { s.answer_msg(id, move result, mut cmds) },
+        .Answer(id, result) => { s.take_answer(id, move result, mut cmds) },
         .HideToast => { s.problem = ""; s.toast = "" },
     }
 }
