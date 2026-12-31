@@ -227,3 +227,29 @@ test "a scope and a date are read the way existing links and drags write them" {
     let fallback = calendar_state("", "year=9999&month=12", "2026-11-17")
     assert fallback.year == 2026 && fallback.month == 11
 }
+
+fn c_undated_page(token: str, page: i64) -> str {
+    json_obj([
+        ("token", json_str(token)), ("what", json_str("undated")), ("page", json_num(page)),
+        ("query", json_str("")), ("now_iso", json_str("2026-11-17T12:00:00Z")),
+        ("now_sec", json_num(1794916800)), ("workspace_header", json_str("")), ("admin_emails", json_str("")),
+    ])
+}
+
+test "No due date page numbers are bounded before the offset" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens, NoIntl } {
+        c_tables()?
+        c_task(1, "No date", C_WS1, "todo", "")?
+        c_session("owner-token", C_OWNER, C_WS1)?
+        let one = c_context(calendar_page(cf.Durable {}, c_undated_page("owner-token", 1))?)
+        assert bool_of(one.clone(), "ok") && list_items(json_at(json_at(one, "data"), "tasks")).len() == 1
+        let min = -9223372036854775807 - 1
+        let pages: [i64; 4] = [0, -1, min, 9223372036854775807]
+        for page in pages {
+            let out = c_context(calendar_page(cf.Durable {}, c_undated_page("owner-token", page))?)
+            assert bool_of(out.clone(), "ok") && !bool_of(json_at(out.clone(), "data"), "more")
+            let tasks = list_items(json_at(json_at(out, "data"), "tasks"))
+            if page == 0 || page == -1 || page == min { assert tasks.len() == 1 } else { assert tasks.len() == 0 }
+        }
+    }
+}

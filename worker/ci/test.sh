@@ -5,6 +5,6 @@ cd "$(dirname "$0")/.."
 mkdir -p /tmp/opencode
 npm test
 python3 ../scripts/vsuite_theme.py --check
-for check in rules sign_in addresses jobs gate closed internal_routes access attachment_race bulk_done dump limits outbox_down calendar_import speed; do
+for check in rules sign_in addresses jobs gate closed internal_routes access attachment_race bulk_done dump limits outbox_down calendar calendar_import speed; do
   echo "== $check"; node "tests/checks/$check.mjs"
 done

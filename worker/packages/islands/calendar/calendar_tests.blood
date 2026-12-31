@@ -189,3 +189,145 @@ test "the panel's month reaches the island, and a ticked-off task comes back as 
     answer(mut t, Answer.Month(sample_month()))
     assert t.state().month.month == 11
 }
+
+fn ask_kind(ask: Ask) -> u8 {
+    match ask {
+        .Month(_) => 0u8,
+        .Undated(_) => 1u8,
+        .Reschedule { .. } => 2u8,
+        .Complete { .. } => 3u8,
+    }
+}
+
+fn pending_of_kind(t: web.TestApp<State, Msg>, kind: u8) -> Vec<(web.RequestId, web.Request)> {
+    let out: Vec<(web.RequestId, web.Request)> = []
+    for (id, req) in t.pending_fetches() {
+        match req.body {
+            .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } {
+                .Ok(ask) => if ask_kind(ask) == kind { out.push((id, req.clone())) },
+                .Err(_) => {},
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn reply_id(mut t: web.TestApp<State, Msg>, id: web.RequestId, what: Answer) {
+    t.reply(id, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn moved_month() -> Month {
+    let m = sample_month()
+    m.days[0].tasks = []
+    m.days[1].tasks = [card(106, "Task one")]
+    m
+}
+
+fn labeled_month(label: str) -> Month {
+    let m = sample_month()
+    m.month_label = label.clone()
+    m
+}
+
+test "two quick ticks are both sent, and an older month answer does not replace a newer one" {
+    let t = opened()?
+    t.send(.Complete(106))
+    t.send(.Complete(107))
+    assert t.aborted().len() == 0
+    let pending = t.pending_fetches()
+    assert pending.len() == 2
+    let older = pending[0].0
+    let newer = pending[1].0
+    reply_id(mut t, newer, Answer.Month(labeled_month("Newer 2026")))
+    assert t.state().month.month_label == "Newer 2026"
+    reply_id(mut t, older, Answer.Month(labeled_month("Older 2026")))
+    assert t.state().month.month_label != "Older 2026"
+    // The skipped older answer reloads the shown month so its change is not lost.
+    assert pending_of_kind(t, 0u8).len() == 1
+}
+
+test "a tick and a drag both finish, and the drag stays ahead until its answer" {
+    let t = opened()?
+    t.send(.Complete(107))
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    assert t.aborted().len() == 0
+    assert t.pending_fetches().len() == 2
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    let complete = pending_of_kind(t, 3u8)[0].0
+    reply_id(mut t, complete, Answer.Month(sample_month()))
+    // The older Complete answer must not put the dragged card back.
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    let drag = pending_of_kind(t, 2u8)[0].0
+    reply_id(mut t, drag, Answer.Month(moved_month()))
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    assert !t.state().moving
+}
+
+test "a drag keeps saving across a month change, and its old month never replaces the new one" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    t.emit_route("/calendar/?year=2026&month=12")
+    assert t.aborted().len() == 0
+    assert t.pending_fetches().len() == 2
+    let drag = pending_of_kind(t, 2u8)[0].0
+    let load = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, load, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+    reply_id(mut t, drag, Answer.Month(labeled_month("Stale November 2026")))
+    assert t.state().month.month == 12 && !t.state().month.month_label.contains("Stale")
+    // The old save's answer asks for the shown month again.
+    assert pending_of_kind(t, 0u8).len() == 1
+    let refresh = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, refresh, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+}
+
+test "a drag refused after a month change still says so, and does not go back to the old month" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    t.emit_route("/calendar/?year=2026&month=12")
+    let drag = pending_of_kind(t, 2u8)[0].0
+    let load = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, load, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+    reply_id(mut t, drag, Answer.Refused("Refused after month change"))
+    assert t.state().month.month == 12
+    assert t.state().problem == "Refused after month change"
+    assert t.render_html().contains("Refused after month change")
+    assert !t.state().moving
+
+    let u = opened()?
+    u.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    u.emit_route("/calendar/?year=2026&month=12")
+    let drag2 = pending_of_kind(u, 2u8)[0].0
+    let load2 = pending_of_kind(u, 0u8)[0].0
+    reply_id(mut u, drag2, Answer.Refused("Refused first"))
+    reply_id(mut u, load2, Answer.Month(next_month()))
+    assert u.state().month.month == 12 && u.state().problem == "Refused first"
+    assert u.render_html().contains("Refused first")
+}
+
+test "No due date keeps its rows while a save loads the new first page" {
+    let t = opened()?
+    t.send(.UndatedOpen)
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(200, "Loose one")], more: true }))
+    assert t.state().undated.tasks.len() == 1 && t.render_html().contains("Loose one")
+    t.send(.Complete(106))
+    answer(mut t, Answer.Month(sample_month()))
+    // The new first page is on its way: the old rows are still there, not Loading….
+    assert t.state().undated.tasks.len() == 1
+    let html = t.render_html()
+    assert html.contains("Loose one") && !html.contains("Loading…")
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(201, "Fresh page")], more: false }))
+    assert t.state().undated.tasks.len() == 1 && t.render_html().contains("Fresh page")
+    assert !t.render_html().contains("Loose one")
+}
+
+test "the JavaScript Ask encoder pins the same bytes as the contract" {
+    let view = View { year: 2026, month: 11, scope: "ws:10", everyone: true }
+    assert std.enc.hex_str(web.encode(Ask.Month(view.clone()))) == "bf09bcb4118669d00000000000000000ea070000000000000b000000000000000500000077733a313001"
+    assert std.enc.hex_str(web.encode(Ask.Undated(UndatedAsk { scope: "ws:10", everyone: true, page: 2 }))) == "bf09bcb4118669d001000000000000000500000077733a3130010200000000000000"
+    assert std.enc.hex_str(web.encode(Ask.Reschedule { task_id: 106, due_date: "2026-11-18".clone(), view: view.clone() })) == "bf09bcb4118669d002000000000000006a000000000000000a000000323032362d31312d3138ea070000000000000b000000000000000500000077733a313001"
+    assert std.enc.hex_str(web.encode(Ask.Complete { task_id: 106, view: view.clone() })) == "bf09bcb4118669d003000000000000006a00000000000000ea070000000000000b000000000000000500000077733a313001"
+}
