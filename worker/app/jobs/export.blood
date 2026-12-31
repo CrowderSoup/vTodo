@@ -1,10 +1,21 @@
-/// The nightly export into the EXPORTS R2 bucket, in NDJSON pieces, and restoring one into an empty
-/// object. A run only counts after every piece and the manifest are read back; exports/latest.json is written last.
+/// The nightly export into the EXPORTS R2 bucket, in NDJSON pieces. A run only counts after every
+/// piece and the manifest are read back; exports/latest.json is written last.
 namespace vtodo
 
 pub const EXPORT_PIECE_LIMIT: u64 = 1048576
 pub const EXPORT_PAGE: i64 = 200
 pub const EXPORT_PREFIX: str = "exports/"
+
+@derive(sql.Row)
+struct ExportTableName {
+    name: str,
+}
+
+@derive(sql.Row)
+struct ExportSequenceRow {
+    name: str,
+    seq: str,
+}
 
 fn export_file_get(key: str) -> Option<Vec<u8>> needs { cf.R2, cf.Vars } fails { cf.BindingError } {
     if (cf.Vars.get("R2_FAULT_GET") ?? "") == "1" { fail cf.BindingError { binding: "EXPORTS", reason: "injected R2 get failure" } }
@@ -29,14 +40,14 @@ fn export_files_delete_run(run: str) needs { cf.R2 } fails { cf.BindingError } {
 
 fn export_beat(o: cf.Durable, run: str, started_ms: i64, beat_base_ms: i64, real_start_ms: i64, phase: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let now_real = database_now_ms(o)?
-    let mut_elapsed = now_real - real_start_ms
-    if mut_elapsed < 0 { mut_elapsed = 0 }
-    let hb = beat_base_ms + mut_elapsed
+    let elapsed = now_real - real_start_ms
+    let bounded = if elapsed < 0 { 0 } else { elapsed }
+    let hb = beat_base_ms + bounded
     let until = hb + EXPORT_CLAIM_LEASE_MS
     o.put(export_claim_key(), export_claim_json(run, started_ms, hb, until, phase))?
 }
 
-fn export_latest_run(o: cf.Durable) -> str needs { cf.R2, cf.Vars } fails { cf.BindingError } {
+fn export_latest_run() -> str needs { cf.R2, cf.Vars } fails { cf.BindingError } {
     match export_file_get("${EXPORT_PREFIX}latest.json".clone())? {
         .Some(l) => {
             let txt = std.text.from_utf8_lossy(l)
@@ -47,22 +58,22 @@ fn export_latest_run(o: cf.Durable) -> str needs { cf.R2, cf.Vars } fails { cf.B
     }
 }
 
-fn export_delete_prefix(o: cf.Durable, run: str) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
+fn export_delete_prefix(run: str) needs { cf.Vars, cf.R2 } fails { cf.BindingError } {
     if run.len() == 0 || run.len() > 120 { return }
     for i in 0..run.len() {
         let c = run.byte(i)
         if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45) { return }
     }
-    if export_latest_run(o)? == run { return }
+    if export_latest_run()? == run { return }
     try { export_files_delete_run(run)? } catch { cf.BindingError { .. } => {} }
 }
 
-fn export_cleanup_stale(o: cf.Durable) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
+fn export_cleanup_stale(o: cf.Durable) needs { cf.Storage, cf.Vars, cf.R2 } fails { cf.BindingError } {
     let raw = o.get(EXPORT_CLEANUP_KEY)? ?? ""
     if raw.len() == 0 { return }
     for part in raw.split(",") {
         let r = vsuite.trim(part.clone())
-        if r.len() > 0 { export_delete_prefix(o, r)? }
+        if r.len() > 0 { export_delete_prefix(r)? }
     }
     o.put(EXPORT_CLEANUP_KEY, "".clone())?
 }
@@ -73,7 +84,7 @@ pub fn export_next_night(now_ms: i64) -> i64 {
     if dst <= now_ms { dst + 86400000 } else { dst }
 }
 
-fn export_iso(o: cf.Durable, now_ms: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn export_iso(o: cf.Durable, now_ms: i64) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let iso = iso_from_ms(o, now_ms)?
     "${iso[0..19]}Z"
 }
@@ -87,30 +98,32 @@ fn export_join(items: Vec<str>, sep: str) -> str {
     out
 }
 
-fn export_tables(o: cf.Durable) -> Vec<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn export_tables() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta' AND name NOT LIKE 'export_snap_%' ORDER BY name", [])?
-    for r in rows { out.push(r.text("name")) }
+    let rows = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'artery_meta' AND name NOT LIKE 'export_snap_%' ORDER BY name".query_as<ExportTableName>()?
+    for r in rows { out.push(r.name.clone()) }
     out
 }
 
 fn export_b64(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes, .Standard) }
 
-fn export_value_json(v: cf.Value) -> str {
+fn export_value_json(v: sql.Val) -> str {
     match v {
-        cf.Value.Null => "null".clone(),
-        cf.Value.Int { value } => "$value",
-        cf.Value.Real { value } => "$value",
-        cf.Value.Text { value } => json_str(value),
-        cf.Value.Blob { value } => json_obj([("__b64", json_str(export_b64(value)))]),
+        .Null => "null".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "${n}",
+        .Real(x) => "${x}",
+        .Text(s) => json_str(s),
+        .Bytes(b) => json_obj([("__b64", json_str(export_b64(b)))]),
+        .Ext { .. } => "null".clone(),
     }
 }
 
-fn export_row_json(r: cf.Row) -> str {
+fn export_row_json(columns: [str], vals: [sql.Val]) -> str {
     let parts: Vec<str> = []
-    for i in 0..r.columns.len() {
-        let v = if i < r.values.len() { r.values[i].clone() } else { cf.Value.Null }
-        parts.push("${json_str(r.columns[i].clone())}:${export_value_json(v)}")
+    for i in 0..columns.len() {
+        let v = if i < vals.len() { vals[i].clone() } else { sql.Val.Null }
+        parts.push("${json_str(columns[i].clone())}:${export_value_json(v)}")
     }
     "{${export_join(parts, ",")}}"
 }
@@ -132,27 +145,30 @@ fn export_digest_step(prev: Vec<u8>, line: str) -> Vec<u8> {
 
 fn export_sha_hex(bytes: [u8]) -> str { std.enc.hex_str(export_sha_vec(bytes)) }
 
-fn export_sequences_json(o: cf.Durable) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = o.sql("SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence", [])?
+fn export_sequences_json() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name, CAST(seq AS TEXT) AS seq FROM sqlite_sequence".query_as<ExportSequenceRow>()?
     let parts: Vec<str> = []
     for table in schema_id_tables() {
-        let mut_seq = "0".clone()
+        let seq = "0".clone()
         for r in rows.clone() {
-            if r.text("name") == table { mut_seq = r.text("seq") }
+            if r.name == table { seq = r.seq.clone() }
         }
         parts.push(json_obj([
-            ("name", json_str(table)), ("last_value", json_str(mut_seq)), ("is_called", json_bool(true)),
+            ("name", json_str(table)), ("last_value", json_str(seq)), ("is_called", json_bool(true)),
         ]))
     }
     "[${std.text.join(parts, ",")}]"
 }
 
-fn export_drop_snaps(o: cf.Durable) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap_%'", [])?
-    for r in rows { o.exec("DROP TABLE IF EXISTS \"${r.text("name")}\"", [])? }
+fn export_drop_snaps() needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'export_snap_%'".query_as<ExportTableName>()?
+    for r in rows {
+        let name_query = sql.ident(r.name.clone())
+        let _ = sql"DROP TABLE IF EXISTS ${name_query}".exec()?
+    }
 }
 
-fn export_put_piece(o: cf.Durable, key: str, content: str, rows: i64) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
+fn export_put_piece(key: str, content: str, rows: i64) -> str needs { cf.Vars, cf.R2 } fails { cf.BindingError } {
     let bytes = std.bytes.of_str(content.clone())
     let size = bytes.len().to_i64()
     let sha = export_sha_hex(bytes.clone())
@@ -170,8 +186,8 @@ fn export_put_piece(o: cf.Durable, key: str, content: str, rows: i64) -> str nee
     ])
 }
 
-fn export_cleanup_run(o: cf.Durable, run: str, old_latest: Option<Vec<u8>>) needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
-    let _ = export_drop_snaps(o)?
+fn export_cleanup_run(run: str, old_latest: Option<Vec<u8>>) needs { sql.Db, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
+    let _ = export_drop_snaps()?
     export_files_delete_run(run)?
     match old_latest {
         .Some(bytes) => { try { export_file_put("${EXPORT_PREFIX}latest.json".clone(), bytes, "application/json")? } catch { cf.BindingError { .. } => {} } },
@@ -187,7 +203,6 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
     for table in tables {
         let snap = "export_snap_${table}"
         let pk = schema_primary_key(table.clone())
-        let order = if pk.len() > 0 { "\"${pk}\"" } else { "rowid" }
         let piece = ""
         let piece_rows: i64 = 0
         let piece_idx: i64 = 0
@@ -197,15 +212,20 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
         let offset: i64 = 0
         let done = false
         while !done {
-            let rows = o.sql("SELECT * FROM \"${snap}\" ORDER BY ${order} LIMIT ? OFFSET ?", [int_value(EXPORT_PAGE), int_value(offset)])?
-            if rows.len() == 0 { break }
-            for r in rows.clone() {
-                let line = export_row_json(r.clone())
+            // rowid is SQLite's fixed name for a table's row key; it is used only when no primary key column is known.
+            let order = if pk.len() > 0 { sql.ident(pk.clone()) } else { sql.unsafe_raw("rowid") }
+            let snap_query = sql.ident(snap.clone())
+            let page = any_table_rows(sql"SELECT * FROM ${snap_query} ORDER BY ${order} LIMIT ${EXPORT_PAGE} OFFSET ${offset}")?
+            let fetched = page.items.len().to_i64()
+            if fetched == 0 { break }
+            let cols = page.columns
+            for r in page.items {
+                let line = export_row_json(cols.view_of(), r.vals.view_of())
                 let line_len = line.len()
                 if piece.len() > 0 && piece.len() + line_len + 1 > EXPORT_PIECE_LIMIT {
                     let key = "${prefix}${table}.${piece_idx}.ndjson"
                     export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
-                    let pj = export_put_piece(o, key, piece.clone(), piece_rows)?
+                    let pj = export_put_piece(key, piece.clone(), piece_rows)?
                     export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
                     pieces.push(pj)
                     piece_idx += 1
@@ -218,13 +238,13 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
                 table_rows += 1
                 digest = export_digest_step(digest, line)
             }
-            offset += rows.len().to_i64()
-            if rows.len().to_i64() < EXPORT_PAGE { done = true }
+            offset += fetched
+            if fetched < EXPORT_PAGE { done = true }
         }
         if piece.len() > 0 {
             let key = "${prefix}${table}.${piece_idx}.ndjson"
             export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
-            let pj = export_put_piece(o, key, piece.clone(), piece_rows)?
+            let pj = export_put_piece(key, piece.clone(), piece_rows)?
             export_beat(o, run.clone(), started_ms, beat_base_ms, real_start_ms, "pieces for ${table}")?
             pieces.push(pj)
         }
@@ -234,10 +254,11 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
             ("row_digest", json_str(digest_hex)), ("pieces", json_list(pieces)),
         ]))
         total_rows += table_rows
-        o.exec("DROP TABLE IF EXISTS \"${snap}\"", [])?
+        let snap_query = sql.ident(snap)
+        let _ = sql"DROP TABLE IF EXISTS ${snap_query}".exec()?
     }
     let tables_json = export_join(manifest_parts.clone(), ",")
-    let sequences_json = export_sequences_json(o)?
+    let sequences_json = export_sequences_json()?
     let manifest = "{\"version\":2,\"run\":${json_str(run.clone())},\"created_at\":${json_str(created.clone())},\"tables\":[${tables_json}],\"rows\":${total_rows},\"sequences\":${sequences_json}}"
     let mbytes = std.bytes.of_str(manifest.clone())
     let msha = export_sha_hex(mbytes.clone())
@@ -273,234 +294,50 @@ fn export_do(o: cf.Durable, run: str, created: str, tables: Vec<str>, started_ms
 
 pub fn export_run(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let mut_now = i64_arg(args.clone(), "now_ms", 0)
-    if mut_now <= 0 { mut_now = database_now_ms(o)? }
+    let now_ms = i64_arg(args.clone(), "now_ms", 0)
+    let base_now = if now_ms <= 0 { database_now_ms(o)? } else { now_ms }
     let real_start = database_now_ms(o)?
-    let created = export_iso(o, mut_now)?
+    let created = export_iso(o, base_now)?
     let claim_raw = o.get(export_claim_key())? ?? ""
     let claim = export_claim_parse(claim_raw)
-    let mut_run = claim.run.clone()
-    let mut_started = mut_now
-    if claim.present && claim.started_ms > 0 { mut_started = claim.started_ms }
-    if mut_run.len() == 0 {
-        let nonce_rows = o.sql("SELECT lower(hex(randomblob(4))) AS h", [])?
-        let nonce = if nonce_rows.len() > 0 { nonce_rows[0].text("h") } else { "00000000" }
+    let run = claim.run.clone()
+    let started = if claim.present && claim.started_ms > 0 { claim.started_ms } else { base_now }
+    let chosen = if run.len() == 0 {
+        let nonce = sql"SELECT lower(hex(randomblob(4))) AS h".scalar_opt<str>()? ?? "00000000"
         let snap_stamp = ""
         for c in created.clone().chars() {
             if c == '-' || c == ':' { continue }
             snap_stamp.push_scalar(c)
         }
-        mut_run = "${snap_stamp}-${nonce}"
-    }
-    let run = mut_run.clone()
-    export_beat(o, run.clone(), mut_started, mut_now, real_start, "preparing".clone())?
+        "${snap_stamp}-${nonce}"
+    } else { run.clone() }
+    let chosen_run = chosen
+    export_beat(o, chosen_run.clone(), started, base_now, real_start, "preparing".clone())?
     export_cleanup_stale(o)?
     let old_latest: Option<Vec<u8>> = match export_file_get("${EXPORT_PREFIX}latest.json".clone())? {
         .Some(o1) => .Some(o1),
         .None => .None,
     }
-    let tables = export_tables(o)?
+    let tables = export_tables()?
     let err_reason = ""
     try {
-        let _ = export_drop_snaps(o)?
+        let _ = export_drop_snaps()?
         for table in tables.clone() {
             // Answers kept for ten minutes, whole pages among them: 200 of those rows were 31 MB and killed
             // the object. A restored app doesn't need them, so the table is in the export without rows.
-            let some = if table == "request_receipts" { " WHERE 0" } else { "" }
-            o.exec("CREATE TABLE \"export_snap_${table}\" AS SELECT * FROM \"${table}\"${some}", [])?
-            export_beat(o, run.clone(), mut_started, mut_now, real_start, "snapshot ${table}".clone())?
+            let snap = "export_snap_${table}"
+            if table == "request_receipts" {
+                let _ = sql"CREATE TABLE ${sql.ident(snap)} AS SELECT * FROM ${ReceiptRow.table()} WHERE 0".exec()?
+            } else {
+                let _ = sql"CREATE TABLE ${sql.ident(snap)} AS SELECT * FROM ${sql.ident(table.clone())}".exec()?
+            }
+            export_beat(o, chosen_run.clone(), started, base_now, real_start, "snapshot ${table}".clone())?
         }
-        return export_do(o, run.clone(), created.clone(), tables.clone(), mut_started, mut_now, real_start)?
+        return export_do(o, chosen_run.clone(), created.clone(), tables.clone(), started, base_now, real_start)?
     } catch {
         cf.BindingError { reason, .. } => { err_reason = reason },
         _ => { err_reason = "the database refused" },
     }
-    let _ = export_cleanup_run(o, run.clone(), old_latest)?
+    let _ = export_cleanup_run(chosen_run.clone(), old_latest)?
     json_obj([("ok", "false"), ("error", json_str("export failed: ${err_reason}")), ("status", json_num(503))])
-}
-
-fn export_json_param(v: std.json.Value) -> cf.Value {
-    match v {
-        .Null => cf.Value.Null,
-        .Bool { value } => cf.Value.Int { value: if value { 1 } else { 0 } },
-        .Number { value } => {
-            let text = value.text.clone()
-            if (try std.num.parse_i64(text.clone())).ok() is .Some(i) {
-                cf.Value.Int { value: i }
-            } else {
-                let f = (try std.num.parse_f64(text)).ok() ?? 0.0
-                cf.Value.Real { value: f }
-            }
-        },
-        .Str { value } => cf.Value.Text { value: value.clone() },
-        .Object { .. } => {
-            let b64 = str_arg(v.clone(), "__b64", "")
-            if b64.len() > 0 {
-                match (try std.enc.base64_decode_vec(b64, .Standard)).ok() {
-                    .Some(bytes) => cf.Value.Blob { value: bytes },
-                    .None => cf.Value.Null,
-                }
-            } else { cf.Value.Text { value: json_encode_value(v, false) } }
-        },
-        _ => cf.Value.Text { value: json_encode_value(v, false) },
-    }
-}
-
-fn export_safe_table(o: cf.Durable, table: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if table.len() == 0 || table.len() > 128 { return false }
-    for i in 0..table.len() {
-        let c = table.byte(i)
-        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return false }
-    }
-    let rows = o.sql("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [text_value(table.clone())])?
-    rows.len() > 0
-}
-
-pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
-    if was_ever_opened(o)? {
-        return json_obj([("ok", "false"), ("error", json_str("the new app has been opened; restore is refused")), ("status", json_num(409))])
-    }
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let run_arg = str_arg(args, "run", "")
-    let mut_manifest_bytes: Vec<u8> = []
-    if run_arg.len() > 0 {
-        for i in 0..run_arg.len() {
-            let c = run_arg.byte(i)
-            let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45
-            if !okc { return json_obj([("ok", "false"), ("error", json_str("invalid run")), ("status", json_num(422))]) }
-        }
-        let key = "${EXPORT_PREFIX}${run_arg}/manifest.json"
-        match export_file_get(key.clone())? {
-            .Some(m) => { mut_manifest_bytes = m },
-            .None => { return json_obj([("ok", "false"), ("error", json_str("export manifest missing")), ("status", json_num(404))]) },
-        }
-    } else {
-        let latest_bytes = match export_file_get("${EXPORT_PREFIX}latest.json".clone())? {
-            .Some(l) => l,
-            .None => { return json_obj([("ok", "false"), ("error", json_str("export latest missing")), ("status", json_num(404))]) },
-        }
-        let .Some(lv) = json_parse_text(std.text.from_utf8_lossy(latest_bytes)) else {
-            return json_obj([("ok", "false"), ("error", json_str("invalid latest.json")), ("status", json_num(422))])
-        }
-        let mkey = str_arg(lv.clone(), "manifest", "")
-        let msha = str_arg(lv, "manifest_sha256", "")
-        if mkey.len() == 0 || msha.len() != 64 { return json_obj([("ok", "false"), ("error", json_str("invalid latest pointer")), ("status", json_num(422))]) }
-        match export_file_get(mkey.clone())? {
-            .Some(m) => { mut_manifest_bytes = m },
-            .None => { return json_obj([("ok", "false"), ("error", json_str("export manifest missing")), ("status", json_num(404))]) },
-        }
-        if export_sha_hex(mut_manifest_bytes.clone()) != msha {
-            return json_obj([("ok", "false"), ("error", json_str("manifest sha256 mismatch")), ("status", json_num(422))])
-        }
-    }
-    let .Some(manifest) = json_parse_text(std.text.from_utf8_lossy(mut_manifest_bytes.clone())) else {
-        return json_obj([("ok", "false"), ("error", json_str("invalid manifest")), ("status", json_num(422))])
-    }
-    if i64_arg(manifest.clone(), "version", 0) != 2 {
-        return json_obj([("ok", "false"), ("error", json_str("manifest version must be 2")), ("status", json_num(422))])
-    }
-    let run = str_arg(manifest.clone(), "run", "")
-    if run.len() == 0 { return json_obj([("ok", "false"), ("error", json_str("manifest run missing")), ("status", json_num(422))]) }
-    let table_items = list_items(json_at(manifest.clone(), "tables"))
-    let mut_tables: i64 = 0
-    let mut_rows: i64 = 0
-    o.exec("PRAGMA foreign_keys = OFF", [])?
-    // Clear the tables named by the manifest before loading the verified rows.
-    for tv in table_items.clone() {
-        let table = str_arg(tv.clone(), "table", "")
-        if !export_safe_table(o, table.clone())? { o.exec("PRAGMA foreign_keys = ON", [])?; return json_obj([("ok", "false"), ("error", json_str("unknown export table ${table}")), ("status", json_num(422))]) }
-    }
-    for tv in table_items.clone() {
-        let table = str_arg(tv.clone(), "table", "")
-        o.exec("DELETE FROM \"${table}\"", [])?
-    }
-    for tv in table_items {
-        let table = str_arg(tv.clone(), "table", "")
-        let rows_expect = i64_arg(tv.clone(), "rows", -1)
-        if rows_expect < 0 { o.exec("PRAGMA foreign_keys = ON", [])?; return json_obj([("ok", "false"), ("error", json_str("table rows invalid")), ("status", json_num(422))]) }
-        let row_digest_expect = str_arg(tv.clone(), "row_digest", "")
-        let cols: Vec<str> = []
-        for cr in o.sql("PRAGMA table_info(\"${table}\")", [])? { cols.push(cr.text("name")) }
-        let insert_cols: Vec<str> = []
-        for c in cols.clone() { insert_cols.push("\"${c}\"") }
-        let ph: Vec<str> = []
-        for _ in cols.clone() { ph.push("?") }
-        let sql = "INSERT OR REPLACE INTO \"${table}\" (${export_join(insert_cols, ", ")}) VALUES (${export_join(ph, ", ")})"
-        let seen_rows: i64 = 0
-        let digest = export_sha_vec(std.bytes.of_str(""))
-        for pv in list_items(json_at(tv.clone(), "pieces")) {
-            let key = str_arg(pv.clone(), "key", "")
-            let pbytes_expect = i64_arg(pv.clone(), "bytes", -1)
-            let prows_expect = i64_arg(pv.clone(), "rows", -1)
-            let psha = str_arg(pv.clone(), "file_sha256", "")
-            let obj = match export_file_get(key.clone())? {
-                .Some(x) => x,
-                .None => { o.exec("PRAGMA foreign_keys = ON", [])?; return json_obj([("ok", "false"), ("error", json_str("piece missing ${key}")), ("status", json_num(422))]) },
-            }
-            let bytes = obj
-            if bytes.len().to_i64() != pbytes_expect || export_sha_hex(bytes.clone()) != psha {
-                o.exec("PRAGMA foreign_keys = ON", [])?
-                return json_obj([("ok", "false"), ("error", json_str("piece checksum mismatch ${key}")), ("status", json_num(422))])
-            }
-            let text = std.text.from_utf8_lossy(bytes)
-            let lines = text.split("\n")
-            let count: i64 = 0
-            for line in lines {
-                if vsuite.trim(line.clone()).len() == 0 { continue }
-                let .Some(rowv) = json_parse_text(line.clone()) else {
-                    o.exec("PRAGMA foreign_keys = ON", [])?
-                    return json_obj([("ok", "false"), ("error", json_str("invalid JSON line in ${key}")), ("status", json_num(422))])
-                }
-                let params: Vec<cf.Value> = []
-                for col in cols.clone() { params.push(export_json_param(json_at(rowv.clone(), col.clone()))) }
-                o.exec(sql.clone(), params)?
-                count += 1
-                seen_rows += 1
-                mut_rows += 1
-                digest = export_digest_step(digest, line)
-            }
-            if count != prows_expect {
-                o.exec("PRAGMA foreign_keys = ON", [])?
-                return json_obj([("ok", "false"), ("error", json_str("piece row count mismatch ${key}")), ("status", json_num(422))])
-            }
-        }
-        if seen_rows != rows_expect || std.enc.hex_str(digest) != row_digest_expect {
-            o.exec("PRAGMA foreign_keys = ON", [])?
-            return json_obj([("ok", "false"), ("error", json_str("table row count or digest mismatch ${table}")), ("status", json_num(422))])
-        }
-        mut_tables += 1
-    }
-    let manifest_rows = i64_arg(manifest.clone(), "rows", -1)
-    if manifest_rows >= 0 && mut_rows != manifest_rows {
-        o.exec("PRAGMA foreign_keys = ON", [])?
-        return json_obj([("ok", "false"), ("error", json_str("manifest total rows mismatch")), ("status", json_num(422))])
-    }
-    let seq_items = list_items(json_at(manifest, "sequences"))
-    o.exec("DELETE FROM sqlite_sequence", [])?
-    for table in schema_id_tables() {
-        let mut_found: bool = false
-        let mut_floor: i64 = 0
-        for sv in seq_items.clone() {
-            if str_arg(sv.clone(), "name", "") == table {
-                mut_found = true
-                let lv_txt = str_arg(sv.clone(), "last_value", "0")
-                let lv: i64 = try { std.num.parse_i64(lv_txt.clone())? } catch { _ => -1 }
-                let called = value_bool(json_at(sv, "is_called")) ?? false
-                mut_floor = if called { lv } else { lv - 1 }
-                break
-            }
-        }
-        if !mut_found || mut_floor < 0 {
-            o.exec("PRAGMA foreign_keys = ON", [])?
-            return json_obj([("ok", "false"), ("error", json_str("manifest sequence missing or invalid ${table}")), ("status", json_num(422))])
-        }
-        if mut_floor > 0 {
-            o.exec("INSERT INTO sqlite_sequence (name, seq) VALUES ('${table}', ${mut_floor})", [])?
-        }
-    }
-    o.exec("PRAGMA foreign_keys = ON", [])?
-    o.put("load:finished", "1".clone())?
-    o.put("load:run", run.clone())?
-    ws_counts_refresh(o)?
-    json_ok([("run", json_str(run)), ("tables", json_num(mut_tables)), ("rows", json_num(mut_rows))])
 }

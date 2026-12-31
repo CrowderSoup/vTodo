@@ -1,0 +1,197 @@
+/// Restoring an export into an empty object: verified pieces into their tables, then the sequences.
+namespace vtodo
+
+@derive(sql.Row)
+struct ExportTableInfo {
+    name: str,
+}
+
+fn export_json_param(v: std.json.Value) -> sql.Val {
+    match v {
+        .Null => sql.Val.Null,
+        .Bool { value } => sql.Val.Int(if value { 1 } else { 0 }),
+        .Number { value } => {
+            let text = value.text.clone()
+            if (try std.num.parse_i64(text.clone())).ok() is .Some(i) {
+                sql.Val.Int(i)
+            } else {
+                let f = (try std.num.parse_f64(text)).ok() ?? 0.0
+                sql.Val.Real(f)
+            }
+        },
+        .Str { value } => sql.Val.Text(value.clone()),
+        .Object { .. } => {
+            let b64 = str_arg(v.clone(), "__b64", "")
+            if b64.len() > 0 {
+                match (try std.enc.base64_decode_vec(b64, .Standard)).ok() {
+                    .Some(bytes) => sql.Val.Bytes(bytes),
+                    .None => sql.Val.Null,
+                }
+            } else { sql.Val.Text(json_encode_value(v, false)) }
+        },
+        _ => sql.Val.Text(json_encode_value(v, false)),
+    }
+}
+
+fn export_safe_table(table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if table.len() == 0 || table.len() > 128 { return false }
+    for i in 0..table.len() {
+        let c = table.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return false }
+    }
+    sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = $table LIMIT 1".scalar_opt<str>()?.is_some()
+}
+
+pub fn export_restore(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Vars, cf.R2 } fails { sql.Error, cf.BindingError } {
+    if was_ever_opened(o)? {
+        return json_obj([("ok", "false"), ("error", json_str("the new app has been opened; restore is refused")), ("status", json_num(409))])
+    }
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let run_arg = str_arg(args, "run", "")
+    let manifest_bytes: Vec<u8> = []
+    if run_arg.len() > 0 {
+        for i in 0..run_arg.len() {
+            let c = run_arg.byte(i)
+            let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45
+            if !okc { return json_obj([("ok", "false"), ("error", json_str("invalid run")), ("status", json_num(422))]) }
+        }
+        let key = "${EXPORT_PREFIX}${run_arg}/manifest.json"
+        match export_file_get(key.clone())? {
+            .Some(m) => { manifest_bytes = m },
+            .None => { return json_obj([("ok", "false"), ("error", json_str("export manifest missing")), ("status", json_num(404))]) },
+        }
+    } else {
+        let latest_bytes = match export_file_get("${EXPORT_PREFIX}latest.json".clone())? {
+            .Some(l) => l,
+            .None => { return json_obj([("ok", "false"), ("error", json_str("export latest missing")), ("status", json_num(404))]) },
+        }
+        let .Some(lv) = json_parse_text(std.text.from_utf8_lossy(latest_bytes)) else {
+            return json_obj([("ok", "false"), ("error", json_str("invalid latest.json")), ("status", json_num(422))])
+        }
+        let mkey = str_arg(lv.clone(), "manifest", "")
+        let msha = str_arg(lv, "manifest_sha256", "")
+        if mkey.len() == 0 || msha.len() != 64 { return json_obj([("ok", "false"), ("error", json_str("invalid latest pointer")), ("status", json_num(422))]) }
+        match export_file_get(mkey.clone())? {
+            .Some(m) => { manifest_bytes = m },
+            .None => { return json_obj([("ok", "false"), ("error", json_str("export manifest missing")), ("status", json_num(404))]) },
+        }
+        if export_sha_hex(manifest_bytes.clone()) != msha {
+            return json_obj([("ok", "false"), ("error", json_str("manifest sha256 mismatch")), ("status", json_num(422))])
+        }
+    }
+    let .Some(manifest) = json_parse_text(std.text.from_utf8_lossy(manifest_bytes.clone())) else {
+        return json_obj([("ok", "false"), ("error", json_str("invalid manifest")), ("status", json_num(422))])
+    }
+    if i64_arg(manifest.clone(), "version", 0) != 2 {
+        return json_obj([("ok", "false"), ("error", json_str("manifest version must be 2")), ("status", json_num(422))])
+    }
+    let run = str_arg(manifest.clone(), "run", "")
+    if run.len() == 0 { return json_obj([("ok", "false"), ("error", json_str("manifest run missing")), ("status", json_num(422))]) }
+    let table_items = list_items(json_at(manifest.clone(), "tables"))
+    let tables_count: i64 = 0
+    let rows_count: i64 = 0
+    sql.exec_script("PRAGMA foreign_keys = OFF")?
+    // Clear the tables named by the manifest before loading the verified rows.
+    for tv in table_items.clone() {
+        let table = str_arg(tv.clone(), "table", "")
+        if !export_safe_table(table.clone())? {
+            sql.exec_script("PRAGMA foreign_keys = ON")?
+            return json_obj([("ok", "false"), ("error", json_str("unknown export table ${table}")), ("status", json_num(422))])
+        }
+    }
+    for tv in table_items.clone() {
+        let table = str_arg(tv.clone(), "table", "")
+        let _ = sql"DELETE FROM ${sql.ident(table)}".exec()?
+    }
+    for tv in table_items {
+        let table = str_arg(tv.clone(), "table", "")
+        let rows_expect = i64_arg(tv.clone(), "rows", -1)
+        if rows_expect < 0 {
+            sql.exec_script("PRAGMA foreign_keys = ON")?
+            return json_obj([("ok", "false"), ("error", json_str("table rows invalid")), ("status", json_num(422))])
+        }
+        let row_digest_expect = str_arg(tv.clone(), "row_digest", "")
+        let cols: Vec<str> = []
+        for cr in sql"PRAGMA table_info(${sql.ident(table.clone())})".query_as<ExportTableInfo>()? { cols.push(cr.name.clone()) }
+        let seen_rows: i64 = 0
+        let digest = export_sha_vec(std.bytes.of_str(""))
+        for pv in list_items(json_at(tv.clone(), "pieces")) {
+            let key = str_arg(pv.clone(), "key", "")
+            let pbytes_expect = i64_arg(pv.clone(), "bytes", -1)
+            let prows_expect = i64_arg(pv.clone(), "rows", -1)
+            let psha = str_arg(pv.clone(), "file_sha256", "")
+            let obj = match export_file_get(key.clone())? {
+                .Some(x) => x,
+                .None => {
+                    sql.exec_script("PRAGMA foreign_keys = ON")?
+                    return json_obj([("ok", "false"), ("error", json_str("piece missing ${key}")), ("status", json_num(422))])
+                },
+            }
+            let bytes = obj
+            if bytes.len().to_i64() != pbytes_expect || export_sha_hex(bytes.clone()) != psha {
+                sql.exec_script("PRAGMA foreign_keys = ON")?
+                return json_obj([("ok", "false"), ("error", json_str("piece checksum mismatch ${key}")), ("status", json_num(422))])
+            }
+            let text = std.text.from_utf8_lossy(bytes)
+            let lines = text.split("\n")
+            let count: i64 = 0
+            for line in lines {
+                if vsuite.trim(line.clone()).len() == 0 { continue }
+                let .Some(rowv) = json_parse_text(line.clone()) else {
+                    sql.exec_script("PRAGMA foreign_keys = ON")?
+                    return json_obj([("ok", "false"), ("error", json_str("invalid JSON line in ${key}")), ("status", json_num(422))])
+                }
+                let params: Vec<sql.Val> = []
+                for col in cols.clone() { params.push(export_json_param(json_at(rowv.clone(), col.clone()))) }
+                let _ = insert_row_query(table.clone(), cols.clone(), params, true).exec()?
+                count += 1
+                seen_rows += 1
+                rows_count += 1
+                digest = export_digest_step(digest, line.clone())
+            }
+            if count != prows_expect {
+                sql.exec_script("PRAGMA foreign_keys = ON")?
+                return json_obj([("ok", "false"), ("error", json_str("piece row count mismatch ${key}")), ("status", json_num(422))])
+            }
+        }
+        if seen_rows != rows_expect || std.enc.hex_str(digest) != row_digest_expect {
+            sql.exec_script("PRAGMA foreign_keys = ON")?
+            return json_obj([("ok", "false"), ("error", json_str("table row count or digest mismatch ${table}")), ("status", json_num(422))])
+        }
+        tables_count += 1
+    }
+    let manifest_rows = i64_arg(manifest.clone(), "rows", -1)
+    if manifest_rows >= 0 && rows_count != manifest_rows {
+        sql.exec_script("PRAGMA foreign_keys = ON")?
+        return json_obj([("ok", "false"), ("error", json_str("manifest total rows mismatch")), ("status", json_num(422))])
+    }
+    let seq_items = list_items(json_at(manifest, "sequences"))
+    let _ = sql"DELETE FROM sqlite_sequence".exec()?
+    for table in schema_id_tables() {
+        let found = false
+        let floor: i64 = 0
+        for sv in seq_items.clone() {
+            if str_arg(sv.clone(), "name", "") == table {
+                found = true
+                let lv_txt = str_arg(sv.clone(), "last_value", "0")
+                let lv: i64 = try { std.num.parse_i64(lv_txt.clone())? } catch { _ => -1 }
+                let called = value_bool(json_at(sv, "is_called")) ?? false
+                floor = if called { lv } else { lv - 1 }
+                break
+            }
+        }
+        if !found || floor < 0 {
+            sql.exec_script("PRAGMA foreign_keys = ON")?
+            return json_obj([("ok", "false"), ("error", json_str("manifest sequence missing or invalid ${table}")), ("status", json_num(422))])
+        }
+        if floor > 0 {
+            // sqlite_sequence.seq has no INTEGER affinity; CAST keeps the exact 64-bit value.
+            let _ = sql"INSERT INTO sqlite_sequence (name, seq) VALUES ($table, CAST(${floor} AS INTEGER))".exec()?
+        }
+    }
+    sql.exec_script("PRAGMA foreign_keys = ON")?
+    o.put("load:finished", "1".clone())?
+    o.put("load:run", run.clone())?
+    ws_counts_refresh(o)?
+    json_ok([("run", json_str(run)), ("tables", json_num(tables_count)), ("rows", json_num(rows_count))])
+}
