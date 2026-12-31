@@ -1,0 +1,816 @@
+/// Settings pages and their forms on D1.
+namespace vtodo
+
+@derive(sql.Row)
+struct SettingEmailRow { pub email: str }
+
+@derive(sql.Row)
+struct SettingProviderRow { pub provider: str }
+
+@derive(sql.Row)
+struct SettingDeviceRow {
+    pub id: i64
+    pub name: str
+    pub created_at: str
+    pub last_used_at: Option<str>
+}
+
+@derive(sql.Row)
+struct SettingOauthRow {
+    pub id: i64
+    pub name: str
+    pub client_id: str
+    pub created: str
+    pub updated: str
+}
+
+@derive(sql.Row)
+struct SettingAgentRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub date_joined: str
+    pub last_used_at: Option<str>
+}
+
+@derive(sql.Row)
+struct SettingMemberRow {
+    pub membership_id: i64
+    pub role: str
+    pub user_id: i64
+    pub username: str
+    pub display_name: str
+    pub email: str
+}
+
+@derive(sql.Row)
+struct SettingSavedRow {
+    pub id: i64
+    pub name: str
+    pub filter_config: str
+}
+
+@derive(sql.Row)
+struct SettingWorkspaceRow {
+    pub id: i64
+    pub name: str
+    pub kind: str
+    pub role: str
+}
+
+@derive(sql.Row)
+struct SettingCountRow { pub n: i64 }
+
+@derive(sql.Row)
+struct SettingApiTokenRow { pub key: str }
+
+struct SettingsPath {
+    pub tab: str = ""
+    pub change: str = ""
+    pub section: str = ""
+    pub id: i64 = 0
+    pub allow: Vec<str> = []
+}
+
+fn settings_id_between(path: str, prefix: str, suffix: str) -> Option<i64> {
+    if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
+    if path.len() <= prefix.len() + suffix.len() { return .None }
+    let mid = path[prefix.len()..path.len() - suffix.len()].clone()
+    if mid.len() == 0 || mid.len() > 18 { return .None }
+    for i in 0..mid.len() {
+        let c = mid.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let n: i64 = try { std.num.parse_i64(mid)? } catch { _ => return .None }
+    .Some(n)
+}
+
+fn settings_path_of(path: str) -> Option<SettingsPath> {
+    if path == "/settings/" { return .Some(SettingsPath { tab: "general", allow: ["GET", "POST"] }) }
+    if path == "/settings/board/" { return .Some(SettingsPath { tab: "board", allow: ["GET"] }) }
+    if path == "/settings/api/" { return .Some(SettingsPath { tab: "api", allow: ["GET"] }) }
+    if path == "/settings/calendar/" { return .Some(SettingsPath { tab: "calendar", allow: ["GET"] }) }
+    if path == "/settings/api-token/regenerate/" { return .Some(SettingsPath { change: "api_token_regen", section: "/settings/api/", allow: ["POST"] }) }
+    if path == "/settings/fields/" { return .Some(SettingsPath { change: "field_create", section: "/settings/board/", allow: ["POST"] }) }
+    if path == "/settings/fields/preset/" { return .Some(SettingsPath { change: "field_preset", section: "/settings/board/", allow: ["POST"] }) }
+    if path == "/settings/agents/create/" { return .Some(SettingsPath { change: "agent_create", section: "/settings/api/", allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/statuses/", "/color/") is .Some(id) { return .Some(SettingsPath { change: "status_color", section: "/settings/board/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/saved-views/", "/delete/") is .Some(id) { return .Some(SettingsPath { change: "saved_view_delete", section: "/settings/board/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/fields/", "/move/") is .Some(id) { return .Some(SettingsPath { change: "field_move", section: "/settings/board/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/fields/", "/delete/") is .Some(id) { return .Some(SettingsPath { change: "field_delete", section: "/settings/board/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/fields/", "/") is .Some(id) { return .Some(SettingsPath { change: "field_update", section: "/settings/board/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/devices/", "/revoke/") is .Some(id) { return .Some(SettingsPath { change: "device_revoke", section: "/settings/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/apps/", "/revoke/") is .Some(id) { return .Some(SettingsPath { change: "oauth_revoke", section: "/settings/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/agents/", "/rename/") is .Some(id) { return .Some(SettingsPath { change: "agent_rename", section: "/settings/api/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/agents/", "/token/") is .Some(id) { return .Some(SettingsPath { change: "agent_token", section: "/settings/api/", id: id, allow: ["POST"] }) }
+    if settings_id_between(path, "/settings/agents/", "/delete/") is .Some(id) { return .Some(SettingsPath { change: "agent_delete", section: "/settings/api/", id: id, allow: ["POST"] }) }
+    .None
+}
+
+/// The Settings addresses on D1. Import and export stay on the old route for now.
+pub fn settings_step(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if ctx.path == "/settings/export.ics" || ctx.path == "/settings/import/" { return .None }
+    let .Some(route) = settings_path_of(ctx.path.clone()) else { return .None }
+    if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
+    let method = if ctx.method == "HEAD" { "GET" } else { ctx.method.clone() }
+    if !route.allow.contains(method.clone()) {
+        let status: u16 = if method == "OPTIONS" { 200 } else { 405 }
+        let res = html_page(status, "", ctx.origin, true)
+        let allow = std.text.join(route.allow.clone(), ", ")
+        if route.allow.contains("GET") { allow = "${allow}, HEAD" }
+        allow = "${allow}, OPTIONS"
+        res.headers.set("allow", allow)
+        return .Some(res)
+    }
+    if route.tab.len() > 0 {
+        if route.tab == "general" && method == "POST" { return .Some(settings_d1_save_profile(ctx, mut trip)?) }
+        return .Some(settings_d1_page(ctx, mut trip, route.tab)?)
+    }
+    .Some(settings_d1_change(ctx, mut trip, route)?)
+}
+
+// --- The pages -------------------------------------------------------------------------------
+
+fn settings_role(space: Space) -> str {
+    if space.can_admin() { "owner" } else if space.can_write() { "member" } else { "viewer" }
+}
+
+fn settings_connected(id: i64, name: str, since: str, last_used_at: str, tz: str, today: str, now_iso: str) -> Connected {
+    let done = Connected {
+        id: id, name: name.clone(), since: since.clone(), last_used_at: last_used_at.clone(),
+        since_day: day_text(since, tz, today),
+        last_used: if last_used_at.len() > 0 { ago_text(last_used_at, now_iso) } else { "" },
+    }
+    done
+}
+
+fn settings_page_queries(tab: str, v: Visit, now_iso: str) -> Vec<sql.Query> {
+    let uid = v.visitor.id
+    let ws = v.active.id
+    if tab == "general" {
+        let e = EmailIdentityRow.c()
+        let d = DeviceKeyRow.c()
+        let app = OauthAppRow.c()
+        let rt = RefreshTokenRow.c()
+        let tok = AccessTokenRow.c()
+        let s = SocialAccountRow.c()
+        let verified = true
+        let google = "google"
+        return [
+            sql"SELECT ${e.email} AS email FROM ${EmailIdentityRow.table()} WHERE ${e.user_id} = $uid AND ${e.verified} = $verified ORDER BY ${e.created_at}, ${e.id} LIMIT 1",
+            sql"SELECT ${s.provider} AS provider FROM ${SocialAccountRow.table()} WHERE ${s.user_id} = $uid GROUP BY ${s.provider} ORDER BY ${s.provider} <> $google, ${s.provider}",
+            sql"SELECT ${d.id} AS id, ${d.name} AS name, ${d.created_at} AS created_at, ${d.last_used_at} AS last_used_at FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = $uid ORDER BY ${d.created_at} DESC, ${d.id} DESC",
+            sql"SELECT ${app.id.of("app")} AS id, ${app.name.of("app")} AS name, ${app.client_id.of("app")} AS client_id, MIN(${rt.created.of("rt")}) AS created, MAX(${rt.updated.of("rt")}) AS updated FROM ${RefreshTokenRow.table()} rt JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${rt.application_id.of("rt")} JOIN ${AccessTokenRow.table()} tok ON ${tok.id.of("tok")} = ${rt.access_token_id.of("rt")} WHERE ${rt.user_id.of("rt")} = $uid AND ${rt.revoked.of("rt")} IS NULL AND ${rt.application_id.of("rt")} IS NOT NULL AND ${rt.access_token_id.of("rt")} IS NOT NULL AND CAST(COALESCE(strftime('%s', ${tok.expires.of("tok")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now_iso), '0') AS INTEGER) - 2592000 GROUP BY ${rt.application_id.of("rt")}, ${app.name.of("app")}, ${app.client_id.of("app")} ORDER BY MAX(${rt.updated.of("rt")}) DESC",
+        ]
+    }
+    if tab == "board" {
+        let m = MembershipRow.c()
+        let u = PersonRow.c()
+        let e = EmailIdentityRow.c()
+        let p = ProjectRow.c()
+        let sf = SavedFilterRow.c()
+        let b = BoardRow.c()
+        let w = WorkspaceRow.c()
+        let mem = MembershipRow.c()
+        let verified = true
+        let no_email = ""
+        let archived = true
+        return [
+            ask_statuses_in_workspace(ws),
+            ask_fields_in_workspace(ws),
+            sql"SELECT ${sf.id.of("sf")} AS id, ${sf.name.of("sf")} AS name, ${sf.filter_config.of("sf")} AS filter_config FROM ${SavedFilterRow.table()} sf WHERE ${sf.board_id.of("sf")} = (SELECT ${b.id} FROM ${BoardRow.table()} WHERE ${b.workspace_id} = $ws ORDER BY ${b.id} LIMIT 1)",
+            sql"SELECT ${m.id.of("m")} AS membership_id, ${m.role.of("m")} AS role, ${u.id.of("u")} AS user_id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, COALESCE((SELECT ${e.email.of("e")} FROM ${EmailIdentityRow.table()} e WHERE ${e.user_id.of("e")} = ${u.id.of("u")} AND ${e.verified.of("e")} = $verified ORDER BY ${e.created_at.of("e")}, ${e.id.of("e")} LIMIT 1), $no_email) AS email FROM ${MembershipRow.table()} m JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${m.user_id.of("m")} WHERE ${m.workspace_id.of("m")} = $ws ORDER BY ${m.joined_at.of("m")}, ${m.id.of("m")}",
+            sql"SELECT ${p.id} AS id, ${p.name} AS name, ${p.color} AS color FROM ${ProjectRow.table()} WHERE ${p.workspace_id} = $ws AND ${p.is_archived} = $archived",
+            sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${mem.role.of("m")} AS role FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${mem.workspace_id.of("m")} WHERE ${mem.user_id.of("m")} = $uid",
+            sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $ws AND ${m.user_id} <> $uid",
+        ]
+    }
+    if tab == "api" {
+        let u = PersonRow.c()
+        let d = DeviceKeyRow.c()
+        let t = ApiKeyRow.c()
+        let kind = "agent"
+        return [
+            sql"SELECT ${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.date_joined.of("u")} AS date_joined, (SELECT MAX(${d.last_used_at.of("d")}) FROM ${DeviceKeyRow.table()} d WHERE ${d.user_id.of("d")} = ${u.id.of("u")}) AS last_used_at FROM ${PersonRow.table()} u WHERE ${u.parent_id.of("u")} = $uid AND ${u.kind.of("u")} = $kind",
+            sql"SELECT ${t.key} AS key FROM ${ApiKeyRow.table()} WHERE ${t.user_id} = $uid LIMIT 1",
+        ]
+    }
+    let g = GoogleConnectionRow.c()
+    [sql"SELECT ${GoogleConnectionRow.cols()} FROM ${GoogleConnectionRow.table()} WHERE ${g.user_id} = $uid LIMIT 1"]
+}
+
+fn settings_fields_view(rows: Vec<TaskFieldRow>) -> Vec<ViewField> {
+    let out: Vec<ViewField> = []
+    for r in rows {
+        let opts: Vec<ViewOption> = []
+        match parse_json(r.options.clone()) {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    opts.push(ViewOption { id: str_arg(item, "id", ""), label: str_arg(item, "label", ""), color: str_arg(item, "color", "") })
+                }
+            },
+            _ => {},
+        }
+        out.push(ViewField { id: r.id, name: r.name.clone(), kind: r.kind.clone(), options: opts, ask_reason: r.ask_reason, order: r.order })
+    }
+    out
+}
+
+fn settings_saved_words(config_json: str, statuses: Vec<StatusColor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = parse_json(config_json) ?? std.json.Value.Null
+    for tag in list_of(doc.clone(), "tags") { out.push("Tags: ${value_str(tag) ?? ""}") }
+    for tag in list_of(doc.clone(), "exclude_tags") { out.push("Not: ${value_str(tag) ?? ""}") }
+    for due in clean_due(json_at(doc.clone(), "due")) { out.push("Due: ${due.replace("_", " ")}") }
+    let .Some(doc2) = parse_json(config_json) else { return out }
+    match json_find(doc2, "hidden_lanes") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let key = match items[i].clone() { .Str { value } => value, _ => continue }
+                let parts = key.split(":")
+                if parts.len() >= 2 && parts[0] == "status" {
+                    let pk: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => 0 }
+                    let label = ""
+                    for st in statuses.clone() { if st.id == pk { label = st.name.clone() } }
+                    out.push("Hidden: $label")
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+@derive(sql.Row)
+struct SettingArchivedRow {
+    pub id: i64
+    pub name: str
+    pub color: str
+}
+
+fn settings_social_label(provider: str) -> str {
+    if provider == "google" { return "Google" }
+    if provider == "oidc" { return "SSO" }
+    provider.clone()
+}
+
+fn settings_d1_page(ctx: PageCtx, mut trip: cf.Trip, tab: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    v.shows_messages = true
+    let now_iso = request_time(ctx.req)
+    let writes: Vec<sql.Query> = []
+    if tab == "api" {
+        // The first visit makes an API token, kept once for this person.
+        let k = ApiKeyRow.c()
+        let uid = v.visitor.id
+        let raw = std.enc.hex_str(trip.random())
+        let fresh = raw[0..40].clone()
+        writes.push(sql"INSERT OR IGNORE INTO ${ApiKeyRow.table()} (${k.key}, ${k.created}, ${k.user_id}) VALUES ($fresh, $now_iso, $uid)")
+    }
+    writes.append_move(v.keep_session())
+    let queries = settings_page_queries(tab, v, now_iso)
+    let a = trip.write([], writes, queries)?
+    let of = Settings {
+        role: settings_role(v.active), can_admin: v.active.can_admin(), can_write: v.active.can_write(),
+        workspace: WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() },
+    }
+    let title = "General"
+    if tab == "general" {
+        title = "General"
+        let email = a.first<SettingEmailRow>()? ?? SettingEmailRow { email: "" }
+        let providers = a.rows<SettingProviderRow>()?
+        let devices = a.rows<SettingDeviceRow>()?
+        let apps = a.rows<SettingOauthRow>()?
+        of.signed_in_email = email.email.clone()
+        let first = ""
+        let has_google = false
+        for p in providers.clone() {
+            let label = settings_social_label(p.provider.clone())
+            if first.len() == 0 { first = label.clone() }
+            if p.provider == "google" { has_google = true }
+            of.social_accounts.push(LinkedAccount { label: label })
+        }
+        of.signed_in_provider = if !has_google && first.len() > 0 { first.clone() } else { "Google".clone() }
+        for d in devices {
+            of.devices.push(settings_connected(d.id, d.name.clone(), d.created_at.clone(), d.last_used_at ?? "", v.visitor.timezone.clone(), v.today.clone(), now_iso.clone()))
+        }
+        for app in apps {
+            let name = if app.name.len() == 0 { app.client_id.clone() } else { app.name.clone() }
+            let last = if app.updated == app.created { "" } else { app.updated.clone() }
+            of.oauth_apps.push(settings_connected(app.id, name, app.created.clone(), last, v.visitor.timezone.clone(), v.today.clone(), now_iso.clone()))
+        }
+    } else if tab == "board" {
+        title = "Workspace"
+        let statuses = a.rows<TaskStatusRow>()?
+        let fields = a.rows<TaskFieldRow>()?
+        let saved = a.rows<SettingSavedRow>()?
+        let members = a.rows<SettingMemberRow>()?
+        let archived = a.rows<SettingArchivedRow>()?
+        let workspaces = a.rows<SettingWorkspaceRow>()?
+        let other = (a.first<SettingCountRow>()? ?? SettingCountRow { n: 0 }).n
+        for s in statuses {
+            of.statuses.push(StatusColor { id: s.id, name: s.name.clone(), color: s.color.clone(), is_done: s.is_done })
+        }
+        of.fields = settings_fields_view(fields)
+        let saved_keys: Vec<Keyed> = []
+        for i in 0..saved.len() { saved_keys.push(Keyed { idx: i.to_i64(), k1: sort_key(saved[i].name.clone()), k2: "", id: saved[i].id }) }
+        for idx in keyed_order(saved_keys) {
+            let r = saved[idx.to_u64()].clone()
+            of.saved_filters.push(SavedFilter { id: r.id, name: r.name.clone(), filters: settings_saved_words(r.filter_config.clone(), of.statuses.clone()) })
+        }
+        for m in members {
+            let name = m.display_name.clone()
+            if name.len() == 0 { name = if m.email.len() > 0 { m.email.clone() } else { m.username.clone() } }
+            of.members.push(Member { membership_id: m.membership_id, name: name, email: m.email.clone(), role: m.role.clone() })
+        }
+        let archived_keys: Vec<Keyed> = []
+        for i in 0..archived.len() { archived_keys.push(Keyed { idx: i.to_i64(), k1: sort_key_lower(archived[i].name.clone()), k2: "", id: archived[i].id }) }
+        for idx in keyed_order(archived_keys) {
+            let p = archived[idx.to_u64()].clone()
+            of.archived_projects.push(NavProject { id: p.id, name: p.name.clone(), color: p.color.clone(), open_count: 0, is_current: false })
+        }
+        let ws_keys: Vec<Keyed> = []
+        for i in 0..workspaces.len() { ws_keys.push(Keyed { idx: i.to_i64(), k1: sort_key(workspaces[i].kind.clone()), k2: sort_key(workspaces[i].name.clone()), id: workspaces[i].id }) }
+        for idx in keyed_order(ws_keys) {
+            let w = workspaces[idx.to_u64()].clone()
+            of.workspaces.push(WorkspaceChoice { id: w.id, name: w.name.clone(), kind: w.kind.clone() })
+        }
+        let fold_show = v.active.can_admin() && v.active.kind == "shared"
+        of.fold_show = fold_show
+        if fold_show {
+            if other > 0 {
+                of.fold_reason = "Other people are in this workspace. Remove them first, so nobody loses access to these tasks.".clone()
+            } else {
+                let target_keys: Vec<Keyed> = []
+                for i in 0..workspaces.len() {
+                    let first = if workspaces[i].kind == "personal" { "0" } else { "1" }
+                    target_keys.push(Keyed { idx: i.to_i64(), k1: first, k2: lower_unicode(workspaces[i].name.clone()), id: workspaces[i].id })
+                }
+                for idx in keyed_order(target_keys) {
+                    let w = workspaces[idx.to_u64()].clone()
+                    if w.id == v.active.id { continue }
+                    if Role.parse(w.role) is .Some(role) && role.can_write() {
+                        of.fold_targets.push(NamedId { id: w.id, name: w.name.clone() })
+                    }
+                }
+            }
+        }
+    } else if tab == "api" {
+        title = "API & Agents"
+        let agents = a.rows<SettingAgentRow>()?
+        let token = a.first<SettingApiTokenRow>()?
+        of.api_token = match token { .Some(t) => t.key.clone(), .None => "" }
+        let keys: Vec<Keyed> = []
+        for i in 0..agents.len() { keys.push(Keyed { idx: i.to_i64(), k1: sort_key(agents[i].display_name.clone()), k2: "", id: agents[i].id }) }
+        for idx in keyed_order(keys) {
+            let r = agents[idx.to_u64()].clone()
+            let name = if r.display_name.len() > 0 { r.display_name.clone() } else { r.username.clone() }
+            of.agents.push(settings_connected(r.id, name, r.date_joined.clone(), r.last_used_at ?? "", v.visitor.timezone.clone(), v.today.clone(), now_iso.clone()))
+        }
+        if v.take_session("_agent_token") is .Some(kept) {
+            of.new_token = str_arg(kept.clone(), "token", "")
+            of.new_token_agent = str_arg(kept, "agent", "")
+        }
+    } else {
+        title = "Integrations"
+        let connection = a.first<GoogleConnectionRow>()?
+        if connection is .Some(conn) {
+            let state = if !conn.is_active { "revoked" }
+                else if conn.calendar_id.len() == 0 { "connecting" }
+                else if conn.last_sync_error.len() > 0 { "failing" }
+                else { "healthy" }
+            let synced = conn.last_synced_at ?? ""
+            if synced.len() > 0 { of.last_synced = ago_text(synced.clone(), now_iso.clone()) }
+            of.connection = .Some(GoogleConnection {
+                state: state.clone(), last_synced_at: synced,
+                last_sync_error: conn.last_sync_error.clone(),
+            })
+        }
+    }
+    let shell = v.shell()
+    let is_admin = shell.is_site_admin
+    let person = v.person()
+    let html = app_page(ctx.clone(), "${title} — vTodo", shell, person.clone(), "page-settings") { view =>
+        settings_view(tab, is_admin, mut view) { view =>
+            if tab == "board" { workspace_view(of, mut view) }
+            else if tab == "api" { api_view(of, mut view) }
+            else if tab == "calendar" { integrations_view(of, mut view) }
+            else { general_view(of, person, mut view) }
+        }
+    }
+    let res = html_page(200, html, ctx.origin, true)
+    v.renew_cookie(mut res)
+    res
+}
+
+// --- The actions -----------------------------------------------------------------------------
+
+@derive(sql.Row)
+struct SettingOwnerRow { pub workspace_id: i64 }
+
+@derive(sql.Row)
+struct SettingClientRow { pub client_id: str }
+
+fn settings_form_has(body: str, key: str) -> bool {
+    for pair in body.split("&") {
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k = web.percent_decode(pair[0..eq].clone(), true)
+        if k == key { return true }
+    }
+    false
+}
+
+fn settings_form_first(body: str, key: str) -> str {
+    cf.form_param(body, key) ?? ""
+}
+
+fn settings_is_timezone(name: str) -> bool {
+    for z in timezone_choices() { if z == name { return true } }
+    false
+}
+
+fn settings_ask_person(uid: i64) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $uid"
+}
+
+fn settings_ask_saved_view_owner(pk: i64) -> sql.Query {
+    let sf = SavedFilterRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${b.workspace_id.of("b")} AS workspace_id FROM ${SavedFilterRow.table()} sf JOIN ${BoardRow.table()} b ON ${b.id.of("b")} = ${sf.board_id.of("sf")} WHERE ${sf.id.of("sf")} = $pk"
+}
+
+fn settings_ask_client(app_id: i64) -> sql.Query {
+    let c = OauthAppRow.c()
+    sql"SELECT ${c.client_id} AS client_id FROM ${OauthAppRow.table()} WHERE ${c.id} = $app_id LIMIT 1"
+}
+
+fn settings_agent_belongs(person: Option<PersonRow>, parent_id: i64) -> bool {
+    let .Some(p) = person else { return false }
+    if p.kind != "agent" { return false }
+    match p.parent_id {
+        .Some(id) => id == parent_id,
+        .None => false,
+    }
+}
+
+fn settings_d1_problem(ctx: PageCtx, mut v: Visit, mut trip: cf.Trip, section: str, message: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    v.say(40, message)
+    let _ = trip.write([], v.keep_session(), [])?
+    let res = page_redirect(section, ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn settings_d1_go(ctx: PageCtx, v: Visit) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect("/settings/", ctx.origin)
+    res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
+    res
+}
+
+fn settings_d1_save_profile(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    let form = form_text(ctx.req)
+    let display = vsuite.trim(settings_form_first(form, "display_name"))
+    let timezone = vsuite.trim(settings_form_first(form, "timezone"))
+    if timezone.len() > 0 && !settings_is_timezone(timezone) {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/", "That's not a recognized timezone.")?
+    }
+    if std.text.char_count(display) > 255 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/", "Keep the display name under 255 characters.")?
+    }
+    let p = PersonRow.c()
+    let uid = v.visitor.id
+    let writes: Vec<sql.Query> = [sql"UPDATE ${PersonRow.table()} SET ${p.display_name} = $display WHERE ${p.id} = $uid"]
+    if timezone.len() > 0 {
+        writes.push(sql"UPDATE ${PersonRow.table()} SET ${p.timezone} = $timezone WHERE ${p.id} = $uid")
+    }
+    v.say(25, "Settings saved.")
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    settings_d1_go(ctx, v)
+}
+
+fn settings_d1_api_token_regen(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    let uid = v.visitor.id
+    let raw = std.enc.hex_str(trip.random())
+    let fresh = raw[0..40].clone()
+    let now_iso = request_time(ctx.req)
+    let k = ApiKeyRow.c()
+    let writes: Vec<sql.Query> = [
+        sql"DELETE FROM ${ApiKeyRow.table()} WHERE ${k.user_id} = $uid",
+        sql"INSERT INTO ${ApiKeyRow.table()} (${k.key}, ${k.created}, ${k.user_id}) VALUES ($fresh, $now_iso, $uid)",
+    ]
+    let _ = trip.write([], writes, [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+fn settings_d1_status_color(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [ask_status_by_id(pk)])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let .Some(status) = a.first<TaskStatusRow>()? else { return html_page(404, not_found_page(), ctx.origin, true) }
+    if status.workspace_id != v.active.id { return html_page(404, not_found_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let color = vsuite.trim(settings_form_first(form, "color"))
+    if !status_color_valid(color) { return html_page(422, "", ctx.origin, true) }
+    let _ = trip.write([], [status_update_color_query(status.id, v.active.id, color)], [])?
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_saved_view_delete(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [settings_ask_saved_view_owner(pk)])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let owner = a.first<SettingOwnerRow>()?
+    let .Some(row) = owner else { return html_page(404, not_found_page(), ctx.origin, true) }
+    if row.workspace_id != v.active.id { return html_page(404, not_found_page(), ctx.origin, true) }
+    let sf = SavedFilterRow.c()
+    let _ = trip.write([], [sql"DELETE FROM ${SavedFilterRow.table()} WHERE ${sf.id} = $pk"], [])?
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_device_revoke(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    let uid = v.visitor.id
+    let d = DeviceKeyRow.c()
+    let _ = trip.write([], [sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${d.id} = $pk AND ${d.user_id} = $uid"], [])?
+    page_redirect("/settings/", ctx.origin)
+}
+
+fn settings_d1_oauth_revoke(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [settings_ask_client(pk)])?
+    v.as_action()
+    let uid = v.visitor.id
+    let now_iso = request_time(ctx.req)
+    let rt = RefreshTokenRow.c()
+    let tok = AccessTokenRow.c()
+    let grant = DeviceGrantRow.c()
+    let writes: Vec<sql.Query> = [
+        sql"UPDATE ${RefreshTokenRow.table()} SET ${rt.revoked} = $now_iso, ${rt.updated} = $now_iso WHERE ${rt.user_id} = $uid AND ${rt.application_id} = $pk AND ${rt.revoked} IS NULL",
+        sql"DELETE FROM ${AccessTokenRow.table()} WHERE ${tok.user_id} = $uid AND ${tok.application_id} = $pk",
+    ]
+    if a.first<SettingClientRow>()? is .Some(client) {
+        writes.push(sql"DELETE FROM ${DeviceGrantRow.table()} WHERE ${grant.user_id} = $uid AND ${grant.client_id} = ${client.client_id.clone()}")
+    }
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    page_redirect("/settings/", ctx.origin)
+}
+
+fn settings_d1_agent_create(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(settings_form_first(form, "name"))
+    if v.visitor.kind == "agent" {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "An agent can't have agents of its own.")?
+    }
+    if name.len() == 0 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "Give the agent a name.")?
+    }
+    if std.text.char_count(name) > 255 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "That name is too long.")?
+    }
+    let now_iso = request_time(ctx.req)
+    let username_hex = std.enc.hex_str(trip.random())
+    let username = username_hex[0..16].clone()
+    let token_hex = std.enc.hex_str(trip.random())
+    let token = "vtd_${token_hex}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let uid = v.visitor.id
+    let p = PersonRow.c()
+    let d = DeviceKeyRow.c()
+    let timezone = v.visitor.timezone.clone()
+    let token_name = "Agent token"
+    let user_query = sql"INSERT INTO ${PersonRow.table()} (${p.password}, ${p.last_login}, ${p.is_superuser}, ${p.username}, ${p.display_name}, ${p.avatar_url}, ${p.is_active}, ${p.is_staff}, ${p.date_joined}, ${p.timezone}, ${p.kind}, ${p.parent_id}) VALUES ('!', NULL, 0, $username, $name, '', 1, 0, $now_iso, $timezone, 'agent', $uid)"
+    let device_query = sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ($token_name, $key_hash, $now_iso, NULL, (SELECT MAX(id) FROM ${PersonRow.table()}))"
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(name.clone()))]))
+    let writes: Vec<sql.Query> = [user_query, device_query]
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+fn settings_d1_agent_rename(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    v.as_action()
+    let person = a.first<PersonRow>()?
+    if !settings_agent_belongs(person.clone(), v.visitor.id) { return html_page(404, not_found_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(settings_form_first(form, "name"))
+    if name.len() == 0 { return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "Give the agent a name.")? }
+    if std.text.char_count(name) > 255 { return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "That name is too long.")? }
+    let p = PersonRow.c()
+    let _ = trip.write([], [sql"UPDATE ${PersonRow.table()} SET ${p.display_name} = $name WHERE ${p.id} = $pk"], [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+fn settings_d1_agent_token(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    v.as_action()
+    let found = a.first<PersonRow>()?
+    if !settings_agent_belongs(found.clone(), v.visitor.id) { return html_page(404, not_found_page(), ctx.origin, true) }
+    let .Some(person) = found else { return html_page(404, not_found_page(), ctx.origin, true) }
+    let agent_name = if person.display_name.len() > 0 { person.display_name.clone() } else { person.username.clone() }
+    let now_iso = request_time(ctx.req)
+    let token_hex = std.enc.hex_str(trip.random())
+    let token = "vtd_${token_hex}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let d = DeviceKeyRow.c()
+    let token_name = "Agent token"
+    let writes: Vec<sql.Query> = [
+        sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = $pk",
+        sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ($token_name, $key_hash, $now_iso, NULL, $pk)",
+    ]
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(agent_name))]))
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+fn settings_d1_agent_delete(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    v.as_action()
+    let person = a.first<PersonRow>()?
+    if settings_agent_belongs(person, v.visitor.id) {
+        let p = PersonRow.c()
+        let _ = trip.write([], [sql"DELETE FROM ${PersonRow.table()} WHERE ${p.id} = $pk"], [])?
+    }
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+fn settings_d1_field_create(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    // Three trips: the session picks the workspace, its fields decide the change, then the field is written.
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let raw_name = settings_form_first(form, "name")
+    let kind = settings_form_first(form, "kind")
+    let options_raw = settings_form_first(form, "options")
+    let ask = settings_form_first(form, "ask_reason") == "1"
+    let name_error = field_name_error(raw_name.clone())
+    if name_error.len() > 0 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error(name_error, vsuite.trim(raw_name)))?
+    }
+    if !field_kind_valid(kind.clone()) {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error("bad_kind", vsuite.trim(raw_name)))?
+    }
+    let labels: Vec<str> = if kind == "select" { field_labels(.Str { value: options_raw.clone() }) } else { [] }
+    if kind == "select" && labels.len() == 0 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error("select_needs_option", vsuite.trim(raw_name)))?
+    }
+    let fields_answer = trip.ask([ask_fields_in_workspace(v.active.id)])?
+    let fields = fields_answer.rows<TaskFieldRow>()?
+    if field_name_taken(fields.clone(), raw_name.clone(), 0) {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error("field_exists", vsuite.trim(raw_name)))?
+    }
+    let name = raw_name.trim()
+    let opts: Vec<FieldOption> = if kind == "select" { field_new_options(labels, mut trip) } else { [] }
+    let options_json = field_options_text(opts)
+    let order = fields.len().to_i64()
+    let now_iso = request_time(ctx.req)
+    let _ = trip.write([], [field_insert_query(v.active.id, name, kind, options_json, ask, order, now_iso)], [])?
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_field_update(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [ask_field_by_id(pk), ask_fields_for_field(pk), ask_tasks_for_field(pk)])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let .Some(field) = a.first<TaskFieldRow>()? else { return html_page(404, not_found_page(), ctx.origin, true) }
+    if field.workspace_id != v.active.id { return html_page(404, not_found_page(), ctx.origin, true) }
+    let siblings = a.rows<TaskFieldRow>()?
+    let tasks = a.rows<FieldTaskValue>()?
+    let form = form_text(ctx.req)
+    let has_name = settings_form_has(form, "name")
+    let has_options = settings_form_has(form, "options")
+    let name_raw = settings_form_first(form, "name")
+    let options_raw = settings_form_first(form, "options")
+    let ask = settings_form_first(form, "ask_reason") == "1"
+    let mut_name = field.name.clone()
+    if has_name {
+        let err = field_name_error(name_raw.clone())
+        if err.len() > 0 {
+            return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error(err, vsuite.trim(name_raw.clone())))?
+        }
+        if field_name_taken(siblings.clone(), name_raw.clone(), pk) {
+            return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error("field_exists", vsuite.trim(name_raw.clone())))?
+        }
+        mut_name = name_raw.trim()
+    }
+    let old_opts = field_parse_options(field.options.clone())
+    let mut_opts = old_opts.clone()
+    let mut_options_json = field.options.clone()
+    let removed: Vec<str> = []
+    if has_options && field.kind == "select" {
+        let labels = field_labels(.Str { value: options_raw.clone() })
+        if labels.len() == 0 {
+            return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", field_change_error("select_needs_option", vsuite.trim(name_raw)))?
+        }
+        let merged = field_merge_options(old_opts.clone(), labels, mut trip)
+        removed = field_removed_ids(old_opts.clone(), merged.clone())
+        mut_opts = merged.clone()
+        mut_options_json = field_options_text(merged)
+    }
+    let writes: Vec<sql.Query> = [field_update_query(pk, mut_name, mut_options_json, ask)]
+    let updates = if removed.len() > 0 { field_clear_removed(tasks, pk, removed) } else { [] }
+    if updates.len() > 0 {
+        writes.push(field_task_updates_query(updates.clone()))
+        let ats: Vec<TaskAt> = []
+        for u in updates { ats.push(TaskAt { id: u.id, revision: u.revision }) }
+        let _ = change_tasks(ats, mut trip, writes, [])?
+    } else {
+        let _ = trip.write([], writes, [])?
+    }
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_field_move(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [ask_fields_for_field(pk)])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let fields = a.rows<TaskFieldRow>()?
+    let index: i64 = -1
+    for i in 0..fields.len() { if fields[i].id == pk { index = i.to_i64() } }
+    if index < 0 { return html_page(404, not_found_page(), ctx.origin, true) }
+    if fields[index.to_u64()].workspace_id != v.active.id { return html_page(404, not_found_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let direction: i64 = if settings_form_first(form, "direction") == "up" { -1 } else { 1 }
+    let other = index + direction
+    if other < 0 || other >= fields.len().to_i64() { return page_redirect("/settings/board/", ctx.origin) }
+    let order: Vec<(i64, i64)> = []
+    for i in 0..fields.len() {
+        let id = if i.to_i64() == index { fields[other.to_u64()].id }
+            else if i.to_i64() == other { fields[index.to_u64()].id }
+            else { fields[i].id }
+        order.push((id, i.to_i64()))
+    }
+    let _ = trip.write([], [field_orders_query(order)], [])?
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_field_delete(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit_acting(ctx.clone(), mut trip, [ask_field_by_id(pk), ask_tasks_for_field(pk)])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let .Some(field) = a.first<TaskFieldRow>()? else { return html_page(404, not_found_page(), ctx.origin, true) }
+    if field.workspace_id != v.active.id { return html_page(404, not_found_page(), ctx.origin, true) }
+    let tasks = a.rows<FieldTaskValue>()?
+    let writes: Vec<sql.Query> = [field_delete_query(pk)]
+    let updates = field_clear_all(tasks, pk)
+    if updates.len() > 0 {
+        writes.push(field_task_updates_query(updates.clone()))
+        let ats: Vec<TaskAt> = []
+        for u in updates { ats.push(TaskAt { id: u.id, revision: u.revision }) }
+        let _ = change_tasks(ats, mut trip, writes, [])?
+    } else {
+        let _ = trip.write([], writes, [])?
+    }
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_field_preset(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    // Three trips: the session picks the workspace, its fields decide what is missing, then the fields are added.
+    let (v, _) = visit_acting(ctx.clone(), mut trip, [])?
+    v.as_action()
+    if !v.active.can_admin() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let preset = settings_form_first(form, "preset")
+    if field_preset_spec(preset.clone()) is .None {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", "Pick one of the presets.")?
+    }
+    let fields_answer = trip.ask([ask_fields_in_workspace(v.active.id)])?
+    let existing = fields_answer.rows<TaskFieldRow>()?
+    let .Some(adds) = field_preset_additions(existing, preset, mut trip) else { return page_redirect("/settings/board/", ctx.origin) }
+    if adds.len() == 0 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/board/", "This workspace already has every field in that preset.")?
+    }
+    let now_iso = request_time(ctx.req)
+    let _ = trip.write([], [fields_insert_many_query(v.active.id, now_iso, adds)], [])?
+    page_redirect("/settings/board/", ctx.origin)
+}
+
+fn settings_d1_change(ctx: PageCtx, mut trip: cf.Trip, route: SettingsPath) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let c = route.change.clone()
+    if c == "api_token_regen" { return settings_d1_api_token_regen(ctx, mut trip)? }
+    if c == "field_create" { return settings_d1_field_create(ctx, mut trip)? }
+    if c == "field_preset" { return settings_d1_field_preset(ctx, mut trip)? }
+    if c == "agent_create" { return settings_d1_agent_create(ctx, mut trip)? }
+    if c == "status_color" { return settings_d1_status_color(ctx, mut trip, route.id)? }
+    if c == "saved_view_delete" { return settings_d1_saved_view_delete(ctx, mut trip, route.id)? }
+    if c == "field_move" { return settings_d1_field_move(ctx, mut trip, route.id)? }
+    if c == "field_delete" { return settings_d1_field_delete(ctx, mut trip, route.id)? }
+    if c == "field_update" { return settings_d1_field_update(ctx, mut trip, route.id)? }
+    if c == "device_revoke" { return settings_d1_device_revoke(ctx, mut trip, route.id)? }
+    if c == "oauth_revoke" { return settings_d1_oauth_revoke(ctx, mut trip, route.id)? }
+    if c == "agent_rename" { return settings_d1_agent_rename(ctx, mut trip, route.id)? }
+    if c == "agent_token" { return settings_d1_agent_token(ctx, mut trip, route.id)? }
+    if c == "agent_delete" { return settings_d1_agent_delete(ctx, mut trip, route.id)? }
+    html_page(404, not_found_page(), ctx.origin, true)
+}
