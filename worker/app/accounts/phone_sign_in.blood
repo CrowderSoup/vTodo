@@ -1,79 +1,51 @@
-/// Signing in on a phone: the app shows the ID token that it got from Antigen or Google, and gets a token of vTodo's.
+/// Signing in on a phone: the app shows the ID token that it got from Antigen, and gets a token of vTodo's.
 namespace vtodo
-
-/// Who signed the ID token, and what it says.
-struct PhoneProof {
-    pub issuer: str
-    pub claims: std.json.Value
-}
 
 /// GET /api/v1/auth/antigen/: what the app needs to ask Antigen for an ID token.
 pub fn antigen_config() -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (issuer, client) = antigen_client()?
+    let (issuer, client) = antigen_phone_client()?
     json_answer(200, json_obj([("issuer", json_str(issuer)), ("client_id", json_str(client))]))
 }
 
 /// POST /api/v1/auth/antigen/
 pub fn sign_in_with_antigen(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (issuer, client) = antigen_client()?
+    let (issuer, client) = antigen_phone_client()?
     let body = parse_json(ctx.req.text()) ?? std.json.Value.Null
-    let token = shown_id_token(body, "Antigen")?
+    let token = shown_id_token(body)?
     let server = discover_server(mut trip, issuer)? ?? fail refusal(503, "Couldn't reach Antigen to check that sign-in.")
     let nonce = vsuite.trim(str_arg(body, "nonce", ""))
-    let verified = verify_token(mut trip, token, server, client, nonce, |keys: bool, code: str| token_refused("Antigen", keys, code))?
-    give_phone_token(ctx, mut trip, body, PhoneProof { issuer, claims: verified.claims }, "Antigen")?
+    let verified = verify_token(mut trip, token, server, client, nonce, |keys: bool, code: str| token_refused(keys, code))?
+    give_phone_token(ctx, mut trip, body, issuer, verified.sub, verified.claims)?
 }
 
-/// GET /api/v1/auth/google/: what the app needs to ask Google for an ID token.
-pub fn google_config() -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    json_answer(200, json_obj([("client_id", json_str(google_client()?))]))
-}
-
-/// POST /api/v1/auth/google/
-pub fn sign_in_with_google(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let client = google_client()?
-    let body = parse_json(ctx.req.text()) ?? std.json.Value.Null
-    let token = shown_id_token(body, "Google")?
-    // The token is for our website's client (`aud`). Its `azp` is the Android app's own client, so that isn't compared.
-    let claims = signed_claims(mut trip, token, "https://www.googleapis.com/oauth2/v3/certs", "https://accounts.google.com", client, |keys: bool, code: str| token_refused("Google", keys, code))?
-    give_phone_token(ctx, mut trip, body, PhoneProof { issuer: "https://accounts.google.com", claims }, "Google")?
-}
-
-priv fn antigen_client() -> (str, str) needs { cf.Vars } fails { cf.Stop } {
+/// The phone app is a client of its own in Antigen: unlike the website it can't keep a secret.
+priv fn antigen_phone_client() -> (str, str) needs { cf.Vars } fails { cf.Stop } {
     let issuer = antigen_issuer()
-    let client = cf.Vars.get("ANTIGEN_CLIENT_ID") ?? ""
+    let client = cf.Vars.get("ANTIGEN_PHONE_CLIENT_ID") ?? ""
     if issuer.len() == 0 || client.len() == 0 { fail refusal(503, "Antigen sign-in is not configured on this server.") }
     (issuer, client)
 }
 
-priv fn google_client() -> str needs { cf.Vars } fails { cf.Stop } {
-    let client = cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""
-    if client.len() == 0 { fail refusal(503, "Google sign-in is not configured on this server.") }
-    client
-}
-
-priv fn shown_id_token(body: std.json.Value, from: str) -> str fails { cf.Stop } {
+priv fn shown_id_token(body: std.json.Value) -> str fails { cf.Stop } {
     let token = vsuite.trim(str_arg(body, "id_token", ""))
-    if token.len() == 0 { fail refusal(401, "$from didn't accept that sign-in. Try again.") }
+    if token.len() == 0 { fail refusal(401, "Antigen didn't accept that sign-in. Try again.") }
     token
 }
 
 /// `keys`: it's not the token, but the keys to check it with couldn't be read.
-priv fn token_refused(from: str, keys: bool, code: str) -> cf.Response {
-    let why = if keys { "Couldn't reach $from to check that sign-in." } else { "$from didn't accept that sign-in. Try again." }
+priv fn token_refused(keys: bool, code: str) -> cf.Response {
+    let why = if keys { "Couldn't reach Antigen to check that sign-in." } else { "Antigen didn't accept that sign-in. Try again." }
     let res = json_answer(if keys { 503 } else { 401 }, json_obj([("detail", json_str(why))]))
     res.log = code.clone()
     res
 }
 
 /// Finds or makes their account, by the same rules as on the website, and gives the phone its own token.
-priv fn give_phone_token(ctx: PageCtx, mut trip: cf.Trip, body: std.json.Value, proof: PhoneProof, from: str) -> cf.Response fails { cf.Stop } {
+priv fn give_phone_token(ctx: PageCtx, mut trip: cf.Trip, body: std.json.Value, issuer: str, sub: str, claims: std.json.Value) -> cf.Response fails { cf.Stop } {
     let now = request_time(ctx.req)
-    let sub = vsuite.text_at(proof.claims, "sub") ?? ""
-    if sub.len() == 0 { fail refusal(401, "$from didn't accept that sign-in. Try again.") }
     let ask = AccountAsk {
-        issuer: proof.issuer.clone(), sub: sub.clone(), claims: phone_claims(proof.issuer, sub, proof.claims),
-        picture: vsuite.text_at(proof.claims, "picture") ?? "", now: now.clone(),
+        issuer: issuer.clone(), sub: sub.clone(), claims: phone_claims(issuer, sub, claims),
+        picture: vsuite.text_at(claims, "picture") ?? "", now: now.clone(),
     }
     let plan = account_plan(ask, mut trip, |_origin: str, _status: i64, kind: str| json_answer(403, json_obj([("detail", json_str(refusal_message(kind)))])))?
     let token = "vtd_${random_hex_of(mut trip, 32)}"

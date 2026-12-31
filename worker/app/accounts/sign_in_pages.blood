@@ -340,15 +340,16 @@ fn token_error_is_keys(code: str) -> bool {
             || code.starts_with("unsupported_"))
 }
 
-/// What an ID token says, once it's sure that `issuer` signed it for `client` and that it hasn't ended.
-fn signed_claims(
+/// What an ID token says, once it's sure that `server` signed it for `client`, that it hasn't ended, and that it answers the
+/// sign-in that `nonce` belongs to.
+fn verify_token(
     mut trip: cf.Trip,
     id_token: str,
-    keys_url: str,
-    issuer: str,
+    server: vsuite.OidcServer,
     client: str,
+    nonce: str,
     trouble: (bool, str) -> cf.Response,
-) -> std.json.Value fails { cf.Stop } {
+) -> VerifiedToken fails { cf.Stop } {
     if id_token.len() > 20000 || id_token.split(".").len() != 3 {
         fail cf.Stop.Answer { response: trouble(false, "invalid_token") }
     }
@@ -356,15 +357,15 @@ fn signed_claims(
     // names an unknown key id, so the address itself is enough.
     let options = web.worker.JwtVerifyOptions {
         token: id_token.clone(),
-        jwks_url: keys_url.clone(),
-        issuer: issuer.clone(),
+        jwks_url: server.jwks.clone(),
+        issuer: server.issuer.clone(),
         audience: client.clone(),
         skew_s: 60u32,
         max_lifetime_s: 0u32,
         jwks_ttl_ms: 3_600_000u32,
         jwks_cooldown_ms: 60_000u32,
     }
-    match trip.perform(.JwtVerifyRs256(options))? {
+    let claims: std.json.Value = match trip.perform(.JwtVerifyRs256(options))? {
         .TextResult(.Err(code)) => {
             let keys = token_error_is_keys(code)
             fail cf.Stop.Answer { response: trouble(keys, code) }
@@ -374,18 +375,6 @@ fn signed_claims(
         },
         _ => fail cf.Stop.Answer { response: trouble(false, "invalid_result") },
     }
-}
-
-/// The same for Antigen's token, which has to answer the sign-in that `nonce` belongs to.
-fn verify_token(
-    mut trip: cf.Trip,
-    id_token: str,
-    server: vsuite.OidcServer,
-    client: str,
-    nonce: str,
-    trouble: (bool, str) -> cf.Response,
-) -> VerifiedToken fails { cf.Stop } {
-    let claims = signed_claims(mut trip, id_token, server.jwks, server.issuer, client, trouble)?
     let .Some(sub) = vsuite.check_id_token_claims(claims, client, nonce) else {
         fail cf.Stop.Answer { response: trouble(false, "invalid_claims") }
     }

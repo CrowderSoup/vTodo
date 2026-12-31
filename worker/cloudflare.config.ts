@@ -38,6 +38,7 @@ export default defineConfig({
 			ANTIGEN_ISSUER: bindings.text(process.env.ANTIGEN_ISSUER || "https://id.crowder.cloud"),
 			ANTIGEN_CLIENT_ID: bindings.text(process.env.ANTIGEN_CLIENT_ID || ""),
 			ANTIGEN_CLIENT_SECRET: bindings.secret(),
+			ANTIGEN_PHONE_CLIENT_ID: bindings.text(process.env.ANTIGEN_PHONE_CLIENT_ID || ""),
 			GOOGLE_CLIENT_ID: bindings.text(process.env.GOOGLE_CLIENT_ID || ""),
 			GOOGLE_CLIENT_SECRET: bindings.secret(),
 			GOOGLE_AUTH_URL: bindings.text(process.env.GOOGLE_AUTH_URL || ""),
