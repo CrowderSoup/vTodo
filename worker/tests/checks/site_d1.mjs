@@ -32,7 +32,7 @@ const send = (path, { method = "GET", body, headers = {}, who = "" } = {}) => mf
 try {
 	// A new waitlist address gets a confirmation letter; its link adds the address once.
 	mail.length = 0;
-	const post = await send("/waitlist/", { method: "POST", body: "email=New%40Example.test", headers: { "x-forwarded-for": "203.0.113.20" } });
+	const post = await send("/waitlist/", { method: "POST", body: "email=New%40Example.test", headers: { "cf-connecting-ip": "203.0.113.20" } });
 	assert.equal(post.status, 200);
 	assert.equal(mail.length, 1);
 	assert.deepEqual(mail[0].body.to, ["new@example.test"]);
@@ -44,17 +44,17 @@ try {
 	console.log("PASS the waitlist letter carries a working link and confirms the address");
 
 	// A failed letter still counts the tries.
-	const failed = await send("/waitlist/", { method: "POST", body: "email=fail%40example.test", headers: { "x-forwarded-for": "203.0.113.21" } });
+	const failed = await send("/waitlist/", { method: "POST", body: "email=fail%40example.test", headers: { "cf-connecting-ip": "203.0.113.21" } });
 	assert.equal(failed.status, 400);
 	assert.equal((await one("SELECT count FROM tries WHERE key = 'waitlist_email:fail@example.test'")).count, 1);
 	console.log("PASS a letter that cannot be sent is refused and still counts");
 
 	// Three tries per address a day, then a polite refusal.
 	for (let i = 1; i < 4; i++) {
-		const r = await send("/waitlist/", { method: "POST", body: "email=repeat%40example.test", headers: { "x-forwarded-for": "203.0.113.22" } });
+		const r = await send("/waitlist/", { method: "POST", body: "email=repeat%40example.test", headers: { "cf-connecting-ip": "203.0.113.22" } });
 		assert.equal(r.status, 200, `try ${i} answered ${r.status}`);
 	}
-	const limited = await send("/waitlist/", { method: "POST", body: "email=repeat%40example.test", headers: { "x-forwarded-for": "203.0.113.22" } });
+	const limited = await send("/waitlist/", { method: "POST", body: "email=repeat%40example.test", headers: { "cf-connecting-ip": "203.0.113.22" } });
 	assert.equal(limited.status, 400);
 	const limitRow = await one("SELECT until, count FROM tries WHERE key = 'waitlist_email:repeat@example.test'");
 	assert.deepEqual([limitRow.count, limitRow.until], [4, NOW + 86400]);
@@ -62,7 +62,7 @@ try {
 
 	// Ten at once from one place: eight are let through, and none is lost in the counting.
 	mail.length = 0;
-	const many = await Promise.all(Array.from({ length: 10 }, (_, i) => send("/waitlist/", { method: "POST", body: `email=at-once-${i}%40example.test`, headers: { "x-forwarded-for": "203.0.113.23" } })));
+	const many = await Promise.all(Array.from({ length: 10 }, (_, i) => send("/waitlist/", { method: "POST", body: `email=at-once-${i}%40example.test`, headers: { "cf-connecting-ip": "203.0.113.23" } })));
 	assert.deepEqual([many.filter((r) => r.status === 200).length, mail.length], [8, 8]);
 	assert.equal((await one("SELECT count FROM tries WHERE key = 'waitlist_ip:203.0.113.23'")).count, 10);
 	console.log("PASS ten at once are counted one by one");
