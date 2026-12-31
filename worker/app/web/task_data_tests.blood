@@ -95,7 +95,7 @@ fn task_test_seed() needs { sql.Db } fails { sql.Error } {
 test "task json has project, assignee, claim, tags and counts" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         task_test_seed()?
-        let live = parse_json(obj_task_json(1, TD_WS, 1, "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
+        let live = parse_json(obj_task_json(1, TD_WS, "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
         assert int_of(live.clone(), "id") == 1
         assert str_arg(live.clone(), "title", "") == "Main task"
         assert str_arg(live.clone(), "due_date", "") == "2026-02-01"
@@ -109,55 +109,41 @@ test "task json has project, assignee, claim, tags and counts" {
         assert str_arg(live.clone(), "claim_holder_name", "") == "Ada"
         assert i64_arg(live.clone(), "attach_count", 0) == 2
         assert i64_arg(live.clone(), "blocker_count", 0) == 1
-        let expired = parse_json(obj_task_json(1, TD_WS, 1, "2026-12-30T13:00:00Z")?) ?? std.json.Value.Null
+        let expired = parse_json(obj_task_json(1, TD_WS, "2026-12-30T13:00:00Z")?) ?? std.json.Value.Null
         assert has_arg(expired.clone(), "claim_expires_at") == true
         assert (json_at(expired.clone(), "claim_holder_id") is .Null) == true
         assert (json_at(expired.clone(), "claim_holder_name") is .Null) == true
-        assert obj_task_json(999, TD_WS, 1, "2026-12-30T11:00:00Z")? == "null"
+        assert obj_task_json(999, TD_WS, "2026-12-30T11:00:00Z")? == "null"
 
-        let atts = parse_json(obj_attachments(1, 0)?) ?? std.json.Value.Null
-        let alist = list_items(atts)
-        assert alist.len() == 1
-        assert str_arg(alist[0].clone(), "original_name", "") == "report.txt"
-        assert (value_bool(json_at(alist[0].clone(), "is_image")) ?? true) == false
-        assert str_arg(alist[0].clone(), "uploaded_by_name", "") == "Bo"
-        let catts = parse_json(obj_attachments(1, 1)?) ?? std.json.Value.Null
-        let cal = list_items(catts)
-        assert cal.len() == 1
-        assert (value_bool(json_at(cal[0].clone(), "is_image")) ?? false) == true
-        assert str_arg(cal[0].clone(), "uploaded_by_name", "") == "Ada"
+        let files = attachments_data(1, 0)?
+        assert files.len() == 1
+        assert files[0].original_name == "report.txt" && !files[0].is_image && (files[0].uploaded_by_name ?? "") == "Bo"
+        let comment_files = attachments_data(1, 1)?
+        assert comment_files.len() == 1
+        assert comment_files[0].is_image && (comment_files[0].uploaded_by_name ?? "") == "Ada"
 
         // arrays and helpers
-        assert list_items(parse_json(obj_fields_array(TD_WS)?) ?? std.json.Value.Null).len() == 4
-        assert list_items(parse_json(obj_users_array()?) ?? std.json.Value.Null).len() == 3
-        let projs = list_items(parse_json(obj_projects_array(TD_WS)?) ?? std.json.Value.Null)
-        assert projs.len() == 2
-        let sts = list_items(parse_json(obj_statuses_array(TD_WS)?) ?? std.json.Value.Null)
-        assert sts.len() == 4
-        let (done, active) = obj_status_pair(TD_WS)?
+        assert fields_data(TD_WS)?.len() == 4
+        assert users_data()?.len() == 3
+        assert projects_of_workspace(TD_WS, true)?.len() == 2
+        assert statuses_data(TD_WS)?.len() == 4
+        let (done, active) = status_pair_from_rows(catalog_statuses(TD_WS)?)
         assert done == "done" && active == "backlog"
         assert obj_active_name(TD_WS)? == "Casa"
         assert obj_active_name(999)? == ""
-        let tags = parse_json(obj_known_tags_sorted(TD_WS)?) ?? std.json.Value.Null
-        let .List { items: tag_items } = tags else { assert false; return }
-        assert tag_items.len() == 2
-        assert value_str(tag_items[0].clone()) == Option.Some("home".clone())
-        assert value_str(tag_items[1].clone()) == Option.Some("urgent".clone())
+        assert known_tags_data(TD_WS)? == ["home", "urgent"]
         assert obj_fix_ical_uid(1)? == true
-        let fixed = parse_json(obj_task_json(1, TD_WS, 1, "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
+        let fixed = parse_json(obj_task_json(1, TD_WS, "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
         assert str_arg(fixed, "ical_uid", "") == "123456789012344678981234567890123456"
         assert obj_fix_ical_uid(999)? == false
     }
 }
 
-test "known tags map non-text values like old text" {
+test "known tags: numbers become text, any other type is empty" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         task_test_seed()?
         td_task(9, TD_WS, "Weird tags", "todo", 9, 0, 0, 0, "", "{}", "[1,null,\"x\",2.5,true]")?
-        let tags = list_items(parse_json(obj_known_tags_sorted(TD_WS)?) ?? std.json.Value.Null)
-        let got: Vec<str> = []
-        for t in tags { let one: str = match t.clone() { .Str { value } => value.clone(), _ => "<not text>".clone() }; got.push(one) }
-        assert got == ["", "", "1", "home", "urgent", "x"]
+        assert known_tags_data(TD_WS)? == ["", "", "1", "home", "urgent", "x"]
     }
 }
 
@@ -169,7 +155,7 @@ fn td_session(project: str = "") -> std.json.Value {
 test "task panel context gathers fields, comments, activity, links and people" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         task_test_seed()?
-        let ctx = parse_json(obj_task_ctx(cf.Durable {}, 1, 1, TD_WS, true, true, td_session("inbox"), "2026-12-30", "UTC", "2026-12-30T11:00:00Z", 0, true)?) ?? std.json.Value.Null
+        let ctx = parse_json(obj_task_ctx(cf.Durable {}, 1, 1, TD_WS, true, true, td_session("inbox"), "2026-12-30", "UTC", "2026-12-30T11:00:00Z", true)?) ?? std.json.Value.Null
         assert str_arg(json_at(ctx.clone(), "task"), "title", "") == "Main task"
         assert i64_arg(ctx.clone(), "board_id", 0) == 20
         assert str_arg(ctx.clone(), "project_scope", "") == "inbox"
@@ -257,7 +243,7 @@ test "task panel context gathers fields, comments, activity, links and people" {
 test "field inputs, posted fields, create form and edit errors" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         task_test_seed()?
-        let inputs = list_items(parse_json(obj_field_inputs_json(TD_WS, "{\"f1\":\"high\",\"f4\":true}", "{\"f3\":\"waiting on Bo\"}", "{\"f1\":\"changed\",\"reason_f1\":\"why\",\"f3\":2}")?) ?? std.json.Value.Null)
+        let inputs = list_items(parse_json(std.json.encode<Vec<FieldInputJson>>(field_inputs_data(TD_WS, "{\"f1\":\"high\",\"f4\":true}", "{\"f3\":\"waiting on Bo\"}", "{\"f1\":\"changed\",\"reason_f1\":\"why\",\"f3\":2}")?)) ?? std.json.Value.Null)
         assert inputs.len() == 4
         assert str_arg(inputs[0].clone(), "current", "") == "changed"
         assert str_arg(inputs[0].clone(), "reason", "") == ""
@@ -278,7 +264,7 @@ test "field inputs, posted fields, create form and edit errors" {
         let sess = parse_json("{\"board_filter\":{\"20\":{\"project\":\"100\"}}}") ?? std.json.Value.Null
         let form = parse_json("{\"title\":\"New\",\"assignee\":\"2\"}") ?? std.json.Value.Null
         let form_text = json_encode_value(form.clone(), false)
-        let create = parse_json(obj_create_ctx(1, TD_WS, true, true, sess.clone(), "status:2", form_text.clone(), "{\"f1\":\"x\"}", "bad", true, false, "2026-12-30", "UTC", "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
+        let create = parse_json(obj_create_ctx(1, TD_WS, true, true, sess.clone(), "status:2", form_text.clone(), "{\"f1\":\"x\"}", "bad", true, false, "2026-12-30", "UTC")?) ?? std.json.Value.Null
         assert str_arg(create.clone(), "selected_lane_param", "") == "status:2"
         assert str_arg(create.clone(), "selected_lane_name", "") == "To Do"
         assert str_arg(create.clone(), "selected_status", "") == "todo"
@@ -299,18 +285,11 @@ test "field inputs, posted fields, create form and edit errors" {
         assert str_arg(cinputs[0].clone(), "current", "") == "x"
 
         // a lane that no longer exists falls back to the todo status
-        let fallback = parse_json(obj_create_ctx(1, TD_WS, true, false, sess.clone(), "status:999", form_text, "{}", "", false, false, "2026-12-30", "UTC", "2026-12-30T11:00:00Z")?) ?? std.json.Value.Null
+        let fallback = parse_json(obj_create_ctx(1, TD_WS, true, false, sess.clone(), "status:999", form_text, "{}", "", false, false, "2026-12-30", "UTC")?) ?? std.json.Value.Null
         assert str_arg(fallback, "selected_status", "") == "todo"
 
-        let (fv, fr, tjson) = obj_task_fv_fr(1, TD_WS)?
-        assert fv == "{\"f1\":\"high\",\"f2\":\"o1\",\"f3\":2,\"f4\":true}"
-        assert fr == "{\"f3\":\"waiting on Bo\"}"
-        assert str_arg(parse_json(tjson) ?? std.json.Value.Null, "title", "") == "Main task"
-        let (mv, mr, mt) = obj_task_fv_fr(999, TD_WS)?
-        assert mv == "{}" && mr == "{}" && mt == "null"
-
         let patch = parse_json("{\"title\":\"New title\",\"notes\":\"New notes\",\"due_date\":\"2026-03-01\",\"tags\":\"[\\\"x\\\"]\",\"recurrence_days\":5,\"assignee_id\":1}") ?? std.json.Value.Null
-        let edit = parse_json(obj_panel_edit_error_ctx(cf.Durable {}, 1, 1, TD_WS, true, true, td_session(""), "2026-12-30", "UTC", "2026-12-30T11:00:00Z", 0, true, json_encode_value(patch, false), "{\"f1\":\"changed\"}")?) ?? std.json.Value.Null
+        let edit = parse_json(obj_panel_edit_error_ctx(cf.Durable {}, 1, 1, TD_WS, true, true, td_session(""), "2026-12-30", "UTC", "2026-12-30T11:00:00Z", true, json_encode_value(patch, false), "{\"f1\":\"changed\"}")?) ?? std.json.Value.Null
         let etask = json_at(edit.clone(), "task")
         assert str_arg(etask.clone(), "title", "") == "New title"
         assert str_arg(etask.clone(), "notes", "") == "New notes"
@@ -336,7 +315,7 @@ test "task context from another workspace and viewer role" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         task_test_seed()?
         let sess = parse_json("{\"board_filter\":{\"21\":{}}}") ?? std.json.Value.Null
-        let ctx = parse_json(obj_task_ctx_any(cf.Durable {}, 1, 1, TD_WS, TD_OTHER, true, true, sess, "2026-12-30", "UTC", "2026-12-30T11:00:00Z", 0, false)?) ?? std.json.Value.Null
+        let ctx = parse_json(obj_task_ctx_any(cf.Durable {}, 1, 1, TD_WS, TD_OTHER, true, true, sess, "2026-12-30", "UTC", "2026-12-30T11:00:00Z", false)?) ?? std.json.Value.Null
         assert i64_arg(ctx.clone(), "board_id", 0) == 21
         assert str_arg(json_at(ctx.clone(), "task"), "title", "") == "Main task"
         let statuses = list_items(json_at(ctx.clone(), "statuses"))
@@ -349,10 +328,10 @@ test "task context from another workspace and viewer role" {
         let comments = list_items(json_at(ctx.clone(), "comments"))
         assert comments.len() == 3
         assert (value_bool(json_at(ctx.clone(), "attachments_enabled")) ?? true) == false
-        let (done, active) = obj_status_pair(TD_OTHER)?
+        let (done, active) = status_pair_from_rows(catalog_statuses(TD_OTHER)?)
         assert done == "done" && active == "backlog"
         let active_scope = obj_active_scope(sess, TD_OTHER)?
         assert active_scope.0 == 21
-        assert obj_task_ctx_any(cf.Durable {}, 1, 999, TD_WS, TD_OTHER, true, true, sess, "2026-12-30", "UTC", "2026-12-30T11:00:00Z", 0, false)? == "null"
+        assert obj_task_ctx_any(cf.Durable {}, 1, 999, TD_WS, TD_OTHER, true, true, sess, "2026-12-30", "UTC", "2026-12-30T11:00:00Z", false)? == "null"
     }
 }
