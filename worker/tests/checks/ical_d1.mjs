@@ -40,8 +40,7 @@ try {
 	assert.deepEqual([j.created, j.updated, j.skipped], [0, 0, 2]);
 	console.log("PASS dry runs, ordered creates and a repeated file");
 
-	// Updating many tasks in one file: one batch, and the changes are visible in the export.
-	const changed = wrap(Array.from({ length: 120 }, (_, i) => todo(`a`, "First", "DUE;VALUE=DATE:20261224\r\n")).join(""));
+	// Updating a task is visible in the export.
 	r = await send("POST", "/api/v1/tasks/import/", { ics: wrap(todo("a", "First renamed", "DUE;VALUE=DATE:20261224\r\nX-VTODO-DURATION:PT1H\r\n")) });
 	j = await r.json();
 	assert.deepEqual([j.created, j.updated, j.skipped], [0, 1, 0]);

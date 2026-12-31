@@ -1,0 +1,88 @@
+/// Attachments and what a query about them gives: the rows that the rules and the API both read.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct AttachmentView {
+    pub id: i64
+    pub file_id: str
+    pub task_id: i64
+    pub comment_id: Option<i64>
+    pub original_name: str
+    pub content_type: str
+    pub size: i64
+    pub uploaded_by_id: Option<i64>
+    pub created_at: str
+    pub display_name: Option<str>
+    pub username: Option<str>
+    pub task_user_id: i64
+}
+
+@derive(sql.Row)
+pub struct AttachmentTaskRef {
+    pub id: i64
+    pub user_id: Option<i64>
+}
+
+@derive(sql.Row)
+pub struct AttachmentFlag {
+    pub yes: i64
+}
+
+@derive(sql.Row)
+pub struct AttachmentNextId {
+    pub id: i64
+}
+
+fn attachment_view_select() -> sql.Query {
+    let a = AttachmentRow.c()
+    let t = TaskRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${a.id.of("a")} AS id, ${a.file_id.of("a")} AS file_id, ${a.task_id.of("a")} AS task_id, ${a.comment_id.of("a")} AS comment_id, ${a.original_name.of("a")} AS original_name, ${a.content_type.of("a")} AS content_type, ${a.size.of("a")} AS size, ${a.uploaded_by_id.of("a")} AS uploaded_by_id, ${a.created_at.of("a")} AS created_at, ${u.display_name.of("u")} AS display_name, ${u.username.of("u")} AS username, COALESCE(${t.user_id.of("t")}, 0) AS task_user_id FROM ${AttachmentRow.table()} AS a JOIN ${TaskRow.table()} AS t ON ${t.id.of("t")} = ${a.task_id.of("a")} LEFT JOIN ${PersonRow.table()} AS u ON ${u.id.of("u")} = ${a.uploaded_by_id.of("a")}"
+}
+
+/// The task, when it is in the workspace.
+pub fn ask_attachment_task_in(task_id: i64, workspace: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, ${t.user_id} AS user_id FROM ${TaskRow.table()} WHERE ${t.id} = $task_id AND ${t.workspace_id} = (${workspace}) LIMIT 1"
+}
+
+/// One attachment, when its task is in the workspace.
+pub fn ask_attachment_view(att_id: i64, workspace: sql.Query) -> sql.Query {
+    let a = AttachmentRow.c()
+    let t = TaskRow.c()
+    sql"${attachment_view_select()} WHERE ${a.id.of("a")} = $att_id AND ${t.workspace_id.of("t")} = (${workspace}) LIMIT 1"
+}
+
+/// Every file on a task, its comments included, oldest first.
+pub fn ask_attachments_for_task(task_id: i64, workspace: sql.Query) -> sql.Query {
+    let a = AttachmentRow.c()
+    let t = TaskRow.c()
+    sql"${attachment_view_select()} WHERE ${a.task_id.of("a")} = $task_id AND ${t.workspace_id.of("t")} = (${workspace}) ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
+}
+
+/// The attachment already made for a file, if there is one anywhere.
+pub fn ask_attachment_by_file(file_id: str) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"${attachment_view_select()} WHERE ${a.file_id.of("a")} = $file_id LIMIT 1"
+}
+
+pub fn ask_attachment_pending(file_id: str) -> sql.Query {
+    let p = PendingDeletionRow.c()
+    sql"SELECT EXISTS (SELECT 1 FROM ${PendingDeletionRow.table()} WHERE ${p.kind} = 'file' AND ${p.target} = $file_id) AS yes"
+}
+
+pub fn ask_attachment_comment_ok(task_id: i64, comment_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    sql"SELECT EXISTS (SELECT 1 FROM ${TaskCommentRow.table()} WHERE ${c.id} = $comment_id AND ${c.task_id} = $task_id) AS yes"
+}
+
+/// The id the next attachment row gets, so its answer can be kept with its writes.
+pub fn ask_next_attachment_id() -> sql.Query {
+    sql"SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'attachments_attachment'), 0) + 1 AS id"
+}
+
+/// The same files without a workspace check, for one comment.
+pub fn ask_attachments_for_comment(comment_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"${attachment_view_select()} WHERE ${a.comment_id.of("a")} = $comment_id ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
+}
