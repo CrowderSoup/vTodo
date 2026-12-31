@@ -1,0 +1,88 @@
+/// Who may be assigned a task, who is in a workspace, and how its people are read.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct MemberRoleRow {
+    pub user_id: i64
+    pub role: str
+}
+
+/// The person's role in the workspace, following an agent to its owner. A viewer keeps an assignee when a task
+/// moves, but cannot be newly assigned one.
+pub fn workspace_role(person: Option<PersonRow>, members: Vec<MemberRoleRow>) -> Option<Role> {
+    let .Some(p) = person else { return .None }
+    if !p.is_active { return .None }
+    let account = if p.kind == "agent" { p.parent_id ?? 0 } else { p.id }
+    if account <= 0 { return .None }
+    for m in members {
+        if m.user_id == account { return Role.parse(m.role.clone()) }
+    }
+    .None
+}
+
+/// The active workspace people who can be assigned a task, or be one of its custom person values.
+pub fn assignable_people(people: Vec<PersonRow>, members: Vec<MemberRoleRow>) -> Vec<PersonRow> {
+    let out: Vec<PersonRow> = []
+    for p in people {
+        if workspace_role(.Some(p.clone()), members.clone()) is .Some(role) {
+            if role.can_write() { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// Whether a task counts as the viewer's, for the API's `is_mine`.
+pub fn task_is_mine(viewer: i64, owner_id: i64, assignee_id: i64, solo: bool) -> bool {
+    if viewer <= 0 { return false }
+    if assignee_id == viewer { return true }
+    if assignee_id != 0 { return false }
+    if owner_id == viewer { return true }
+    solo
+}
+
+pub fn ask_person_by_id(id: i64) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $id LIMIT 1"
+}
+
+/// The people a workspace may name: its members and their agents, and anyone its tasks point at, also after they left.
+pub fn ask_workspace_people(ws: sql.Query) -> sql.Query {
+    let p = PersonRow.c()
+    let m = MembershipRow.c()
+    let t = TaskRow.c()
+    let f = TaskFieldRow.c()
+    let here = sql"SELECT id FROM here"
+    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${here.clone()})"
+    let assignees = sql"SELECT ${t.assignee_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${here.clone()})"
+    let claimers = sql"SELECT ${t.claimed_by_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${here.clone()})"
+    let in_fields = sql"SELECT CAST(j.value AS INTEGER) FROM ${TaskRow.table()} t
+        JOIN json_each(${t.field_values.of("t")}) j JOIN ${TaskFieldRow.table()} f ON j.key = 'f' || ${f.id.of("f")}
+        WHERE ${t.workspace_id.of("t")} = (${here.clone()}) AND ${f.workspace_id.of("f")} = (${here}) AND ${f.kind.of("f")} = 'person'"
+    sql"WITH here AS (SELECT (${ws}) AS id) SELECT ${PersonRow.cols_as("p")} FROM ${PersonRow.table()} p
+        WHERE ${p.id.of("p")} IN (${members.clone()})
+            OR (${p.kind.of("p")} = 'agent' AND ${p.parent_id.of("p")} IN (${members}))
+            OR ${p.id.of("p")} IN (${assignees}) OR ${p.id.of("p")} IN (${claimers}) OR ${p.id.of("p")} IN (${in_fields})
+        ORDER BY ${p.id.of("p")}"
+}
+
+/// The active owners and members of `ws`, and agents of theirs: people who may change its tasks.
+pub fn ask_assignable_people(ws: sql.Query) -> sql.Query {
+    let p = PersonRow.c()
+    let m = MembershipRow.c()
+    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m
+        WHERE ${m.workspace_id.of("m")} = (${ws.clone()}) AND ${m.role.of("m")} IN ('owner', 'member')"
+    sql"SELECT ${PersonRow.cols_as("p")} FROM ${PersonRow.table()} p
+        WHERE ${p.is_active.of("p")} = 1
+            AND (${p.id.of("p")} IN (${members.clone()}) OR (${p.kind.of("p")} = 'agent' AND ${p.parent_id.of("p")} IN (${members})))
+        ORDER BY ${p.id.of("p")}"
+}
+
+pub fn ask_workspace_member_roles(ws: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT ${m.user_id} AS user_id, ${m.role} AS role FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws}) ORDER BY ${m.id}"
+}
+
+pub fn ask_workspace_member_count(ws: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws})"
+}

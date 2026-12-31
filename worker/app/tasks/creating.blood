@@ -1,0 +1,180 @@
+/// Creating a task: what its values must be and what making one writes.
+namespace vtodo
+
+/// The values that make a new task. `title` keeps the difference between missing, null and blank.
+pub struct TaskNewInput {
+    pub actor_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub notes: str = ""
+    pub status: str = ""
+    pub due_date: str = ""
+    pub due_time: str = ""
+    pub duration_minutes: Option<i64> = .None
+    pub duration_bad: bool = false
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_bad: bool = false
+    pub recurrence_from: Option<str> = .None
+    pub tags: str = "[]"
+    pub is_archived: bool = false
+    pub project_id: i64 = 0
+    pub assignee_id: i64 = 0
+    pub field_values: Option<str> = .None
+    pub field_reasons: Option<str> = .None
+}
+
+/// What a new task needs to know before it is made.
+pub fn ask_new_task(ws: sql.Query, project_id: i64, assignee_id: i64) -> Vec<sql.Query> {
+    [
+        ask_statuses_in_workspace(ws.clone()),
+        ask_project(project_id),
+        ask_workspace_people(ws.clone()),
+        ask_workspace_member_roles(ws.clone()),
+        ask_fields(ws.clone()),
+        ask_next_id("tasks_task"),
+        ask_next_id("tasks_taskcomment"),
+        ask_count_tasks_in(ws),
+        ask_person_by_id(assignee_id),
+    ]
+}
+
+fn ask_count_tasks_in(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws})"
+}
+
+fn insert_task_at(row: TaskRow, id: i64) -> sql.Query {
+    let c = TaskRow.c()
+    sql"INSERT INTO ${TaskRow.table()} (${c.id}, ${c.title}, ${c.notes}, ${c.status}, ${c.order}, ${c.due_date}, ${c.tags},
+            ${c.created_at}, ${c.updated_at}, ${c.completed_at}, ${c.user_id}, ${c.is_archived}, ${c.recurrence_days},
+            ${c.recurrence_from}, ${c.previous_status}, ${c.due_time}, ${c.duration_minutes}, ${c.workspace_id},
+            ${c.assignee_id}, ${c.claim_expires_at}, ${c.claimed_by_id}, ${c.ical_uid}, ${c.project_id},
+            ${c.field_reasons}, ${c.field_values})
+        VALUES (${id}, ${row.title}, ${row.notes}, ${row.status}, ${row.order}, ${row.due_date}, ${row.tags},
+            ${row.created_at}, ${row.updated_at}, ${row.completed_at}, ${row.user_id}, ${row.is_archived},
+            ${row.recurrence_days}, ${row.recurrence_from}, ${row.previous_status}, ${row.due_time},
+            ${row.duration_minutes}, ${row.workspace_id}, ${row.assignee_id}, ${row.claim_expires_at},
+            ${row.claimed_by_id}, ${row.ical_uid}, ${row.project_id}, ${row.field_reasons}, ${row.field_values})"
+}
+
+fn create_fields_plan(ask: TaskNewInput, fields: Vec<TaskField>, members: Vec<MemberRoleRow>, people: Vec<PersonRow>) -> Option<FieldPlan> fails { Refused } {
+    if !(ask.field_values is .Some(_) || ask.field_reasons is .Some(_)) { return .None }
+    let ctx = FieldChangeContext {
+        fields: fields.clone(), assignable: assignable_people(people.clone(), members), all_people: people.clone(),
+    }
+    match plan_field_changes(ctx, "{}", "{}", ask.field_values ?? "{}", ask.field_reasons ?? "{}") {
+        .Err(msg) => fail Refused { status: 400, name: "custom_fields", message: msg },
+        .Ok(plan) => .Some(plan),
+    }
+}
+
+fn create_task_writes(row: TaskRow, ask: TaskNewInput, plan_opt: Option<FieldPlan>, next_comment: Option<NextIdRow>) -> Vec<sql.Query> {
+    let writes: Vec<sql.Query> = [insert_task_at(row.clone(), row.id)]
+    let created = ActivityNote {
+        task_id: row.id, task_owner: ask.actor_id, workspace_id: row.workspace_id, actor_id: ask.actor_id,
+        source: ask.source.clone(), action: "created", new: row.title.clone(), now: row.updated_at.clone(),
+    }.row()
+    writes.push(add_activity(created))
+    let .Some(plan) = plan_opt else { return writes }
+    if plan.changes.len() > 0 || plan.comments.len() > 0 {
+        let c = TaskRow.c()
+        let final_fields = row.field_values.clone()
+        let final_reasons = row.field_reasons.clone()
+        let now = row.updated_at.clone()
+        let new_id = row.id
+        writes.push(sql"UPDATE ${TaskRow.table()}
+            SET ${c.field_values} = $final_fields, ${c.field_reasons} = $final_reasons, ${c.updated_at} = $now
+            WHERE ${c.id} = $new_id")
+    }
+    if plan.comments.len() > 0 {
+        let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
+        let comment_rows: Vec<CommentWrite> = []
+        let acts: Vec<TaskActivityRow> = []
+        for i in 0..plan.comments.len() {
+            let cid = next_cid + i.to_i64()
+            comment_rows.push(CommentWrite { id: cid, body: plan.comments[i].clone() })
+            acts.push(ActivityNote {
+                task_id: row.id, task_owner: ask.actor_id, workspace_id: row.workspace_id, actor_id: ask.actor_id,
+                source: ask.source.clone(), action: "commented", new: "${cid}", now: row.created_at.clone(),
+            }.row())
+        }
+        writes.push(insert_comments(row.id, ask.actor_id, row.created_at.clone(), comment_rows))
+        writes.append_move(add_activities(acts))
+    }
+    writes
+}
+
+/// Makes a new task from the answers to `ask_new_task` and the values in `ask`.
+pub fn create_task_in(mut a: cf.Answers, ask: TaskNewInput, mut trip: cf.Trip) -> TaskPlan fails { Refused, cf.Stop } {
+    let statuses = a.rows<TaskStatusRow>()?
+    let project = a.first<ProjectRow>()?
+    let people = a.rows<PersonRow>()?
+    let members = a.rows<MemberRoleRow>()?
+    let field_rows = a.rows<TaskFieldRow>()?
+    let next_task = a.first<NextIdRow>()?
+    let next_comment = a.first<NextIdRow>()?
+    let count_row = a.first<CountRow>()?
+    let person = a.first<PersonRow>()?
+    let ws = ask.workspace_id
+    let bad_numbers: Vec<str> = []
+    if ask.duration_bad { bad_numbers.push("duration_minutes") }
+    if ask.recurrence_bad { bad_numbers.push("recurrence_days") }
+    let title = checked_title(ask.title.clone(), "", true, bad_numbers)?
+    let notes = vsuite.trim(ask.notes.clone())
+    let status_raw = vsuite.trim(ask.status.clone())
+    let status = if status_raw.len() == 0 { "todo" } else { status_raw }
+    let status_done = false
+    let status_known = false
+    for s in statuses.clone() {
+        if s.slug == status { status_known = true; status_done = s.is_done }
+    }
+    if !status_known { fail Refused { status: 400, name: "status", message: "Invalid status." } }
+    let due_date = checked_due_date(.Set(ask.due_date.clone()), "")?
+    let due_time: Option<str> = .None
+    if due_date.len() > 0 && vsuite.trim(ask.due_time.clone()).len() > 0 {
+        let t = checked_due_time(.Set(ask.due_time.clone()), "")?
+        if t.len() > 0 { due_time = .Some(t) }
+    }
+    let duration_patch: std.FieldPatch<i64> = match ask.duration_minutes { .Some(d) => .Set(d), .None => .Unchanged }
+    let duration = checked_whole("duration_minutes", duration_patch, -1)?
+    let recurrence_patch: std.FieldPatch<i64> = match ask.recurrence_days { .Some(d) => .Set(d), .None => .Unchanged }
+    let recurrence_days = checked_whole("recurrence_days", recurrence_patch, -1)?
+    let recurrence_from = checked_recurrence_from(ask.recurrence_from.clone(), "completion")?
+    let project_patch: std.FieldPatch<i64> = if ask.project_id > 0 { .Set(ask.project_id) } else { .Unchanged }
+    let project_id = checked_project(project_patch, 0, project.clone(), ws)?
+    let assignee_patch: std.FieldPatch<i64> = if ask.assignee_id > 0 { .Set(ask.assignee_id) } else { .Unchanged }
+    let assignee_id = checked_assignee(assignee_patch, 0, person, members.clone())?
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let plan_opt = create_fields_plan(ask.clone(), fields.clone(), members.clone(), people.clone())?
+    let new_id = if next_task is .Some(x) { x.id } else { 1 }
+    let new_order = if count_row is .Some(c) { c.n } else { 0 }
+    let final_fields = "{}"
+    let final_reasons = "{}"
+    if plan_opt is .Some(plan) {
+        if plan.changes.len() > 0 || plan.comments.len() > 0 {
+            final_fields = plan.field_values.clone()
+            final_reasons = plan.field_reasons.clone()
+        }
+    }
+    let row = TaskRow {
+        id: new_id, title: title.clone(), notes: notes, status: status.clone(), order: new_order,
+        due_date: if due_date.len() > 0 { .Some(due_date.clone()) } else { .None },
+        tags: ask.tags.clone(), created_at: ask.now.clone(), updated_at: ask.now.clone(),
+        completed_at: if status_done { .Some(ask.now.clone()) } else { .None },
+        user_id: .Some(ask.actor_id), is_archived: ask.is_archived, recurrence_days: if recurrence_days < 0 { .None } else { .Some(recurrence_days) },
+        recurrence_from: recurrence_from.clone(), previous_status: "", due_time: due_time,
+        duration_minutes: if duration < 0 { .None } else { .Some(duration) }, workspace_id: ws,
+        assignee_id: if assignee_id > 0 { .Some(assignee_id) } else { .None },
+        claim_expires_at: .None, claimed_by_id: .None, ical_uid: random_uuid(mut trip),
+        project_id: if project_id > 0 { .Some(project_id) } else { .None },
+        field_reasons: final_reasons.clone(), field_values: final_fields.clone(),
+    }
+    let extras = TaskExtras {
+        blockers: [], blocks: [], fields: fields, project: project, people: people,
+        solo: members.len() == 1,
+    }
+    let writes = create_task_writes(row.clone(), ask.clone(), plan_opt, next_comment)
+    TaskPlan { row, extras, writes, mine: .None }
+}

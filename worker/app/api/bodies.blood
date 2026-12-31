@@ -1,0 +1,304 @@
+/// Turning API JSON bodies into the typed values that task rules take.
+namespace vtodo
+
+/// The request body as JSON; an empty or unreadable body is Null.
+pub fn request_json_value(req: cf.Request) -> std.json.Value {
+    let txt = req.text()
+    if vsuite.trim(txt).len() == 0 { return std.json.Value.Null }
+    parse_json(txt) ?? std.json.Value.Null
+}
+
+/// A JSON string or number as text; anything else is empty.
+pub fn scalar_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+fn text_in(body: std.json.Value, key: str, fallback: str) -> str {
+    match json_find(body, key) { .Some(v) => scalar_text(v), .None => fallback.clone() }
+}
+
+fn opt_text_in(body: std.json.Value, key: str) -> Option<str> {
+    match json_find(body, key) { .Some(v) => .Some(scalar_text(v)), .None => .None }
+}
+
+fn json_in(body: std.json.Value, key: str, fallback: str) -> str {
+    match json_find(body, key) { .Some(v) => json_encode_value(v, false), .None => fallback.clone() }
+}
+
+fn opt_json_in(body: std.json.Value, key: str) -> Option<str> {
+    match json_find(body, key) { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+}
+
+fn bool_in(body: std.json.Value, key: str, fallback: bool) -> bool {
+    match json_find(body, key) { .Some(v) => value_bool(v) ?? fallback, .None => fallback }
+}
+
+fn opt_bool_in(body: std.json.Value, key: str) -> Option<bool> {
+    match json_find(body, key) { .Some(v) => value_bool(v), .None => .None }
+}
+
+fn id_in(body: std.json.Value, key: str) -> i64 {
+    match json_find(body, key) { .Some(v) => value_i64(v) ?? 0, .None => 0 }
+}
+
+fn whole_in(body: std.json.Value, key: str) -> (Option<i64>, bool) {
+    let .Some(x) = json_find(body, key) else { return (.None, false) }
+    if x is .Null { return (.None, false) }
+    if x is .Str { value: text } && vsuite.trim(text).len() == 0 { return (.None, false) }
+    match value_i64(x) {
+        .Some(n) => (.Some(n), false),
+        .None => (.None, true),
+    }
+}
+
+fn whole_patch_in(body: std.json.Value, key: str) -> (std.FieldPatch<i64>, bool) {
+    let .Some(x) = json_find(body, key) else { return (.Unchanged, false) }
+    if x is .Null { return (.Clear, false) }
+    if x is .Str { value: text } && vsuite.trim(text).len() == 0 { return (.Clear, false) }
+    match value_i64(x) {
+        .Some(n) => (.Set(n), false),
+        .None => (.Unchanged, true),
+    }
+}
+
+fn body_id_patch(body: std.json.Value, key: str) -> std.FieldPatch<i64> {
+    let .Some(x) = json_find(body, key) else { return .Unchanged }
+    if x is .Null { return .Clear }
+    if x is .Str { value: text } && (text.len() == 0 || text == "null") { return .Clear }
+    .Set(value_i64(x) ?? 0)
+}
+
+fn title_patch_in(body: std.json.Value) -> std.FieldPatch<str> {
+    match json_find(body, "title") {
+        .Some(v) => if v is .Null { .Clear } else { .Set(scalar_text(v)) },
+        .None => .Unchanged,
+    }
+}
+
+/// The values of a new task from its API body; validation is the rule's job.
+pub fn task_new_from(body: std.json.Value) -> TaskNewInput {
+    let (duration_minutes, duration_bad) = whole_in(body.clone(), "duration_minutes")
+    let (recurrence_days, recurrence_bad) = whole_in(body.clone(), "recurrence_days")
+    TaskNewInput {
+        title: title_patch_in(body.clone()),
+        notes: text_in(body.clone(), "notes", ""),
+        status: text_in(body.clone(), "status", ""),
+        due_date: text_in(body.clone(), "due_date", ""),
+        due_time: text_in(body.clone(), "due_time", ""),
+        duration_minutes: duration_minutes, duration_bad: duration_bad,
+        recurrence_days: recurrence_days, recurrence_bad: recurrence_bad,
+        recurrence_from: opt_text_in(body.clone(), "recurrence_from"),
+        tags: json_in(body.clone(), "tags", "[]"),
+        is_archived: bool_in(body.clone(), "is_archived", false),
+        project_id: id_in(body.clone(), "project"),
+        assignee_id: id_in(body.clone(), "assignee"),
+        field_values: opt_json_in(body.clone(), "custom_fields"),
+        field_reasons: opt_json_in(body, "field_reasons"),
+    }
+}
+
+/// The changes of a task from its API body; validation is the rule's job.
+pub fn body_task_edit_from(body: std.json.Value) -> TaskEdit {
+    let (duration_minutes, duration_bad) = whole_patch_in(body.clone(), "duration_minutes")
+    let (recurrence_days, recurrence_days_bad) = whole_patch_in(body.clone(), "recurrence_days")
+    let title_null = match json_find(body.clone(), "title") {
+        .Some(v) => v is .Null,
+        .None => false,
+    }
+    let due_date: std.FieldPatch<str> = match json_find(body.clone(), "due_date") {
+        .Some(v) => .Set(vsuite.trim(scalar_text(v))),
+        .None => .Unchanged,
+    }
+    let due_time: std.FieldPatch<str> = match json_find(body.clone(), "due_time") {
+        .Some(v) => .Set(vsuite.trim(scalar_text(v))),
+        .None => .Unchanged,
+    }
+    TaskEdit {
+        title: opt_text_in(body.clone(), "title"),
+        title_null: title_null,
+        notes: opt_text_in(body.clone(), "notes"),
+        status: opt_text_in(body.clone(), "status"),
+        due_date: due_date, due_time: due_time,
+        duration_minutes: duration_minutes, duration_bad: duration_bad,
+        recurrence_days: recurrence_days, recurrence_days_bad: recurrence_days_bad,
+        recurrence_from: opt_text_in(body.clone(), "recurrence_from"),
+        tags: opt_json_in(body.clone(), "tags"),
+        project_id: body_id_patch(body.clone(), "project"),
+        assignee_id: body_id_patch(body.clone(), "assignee"),
+        is_archived: opt_bool_in(body.clone(), "is_archived"),
+        field_values: opt_json_in(body.clone(), "custom_fields"),
+        field_reasons: opt_json_in(body, "field_reasons"),
+    }
+}
+
+fn body_lease_number(text: str) -> Option<i64> {
+    try { return .Some(std.num.parse_i64(text)?) } catch { _ => {} }
+    try { let f = std.num.parse_f64(text)?; .Some(f.to_i64()) } catch { _ => .None }
+}
+
+fn body_clamp_lease(secs: i64) -> i64 {
+    if secs < 30 { return 30 }
+    if secs > 86400 { return 86400 }
+    secs
+}
+
+/// Reads `lease_seconds`, defaulting to 900 and clamping to 30..86400.
+pub fn lease_from(body: std.json.Value) -> i64 fails { Refused } {
+    let bad = Refused { status: 400, name: "lease_seconds", message: "lease_seconds must be a whole number of seconds." }
+    let .Some(v) = json_find(body, "lease_seconds") else { return 900 }
+    if v is .Null { return 900 }
+    let parsed: Option<i64> = match v {
+        .Number { value } => body_lease_number(value.text.clone()),
+        .Str { value } => {
+            let s = vsuite.trim(value)
+            if s.len() == 0 { return 900 }
+            if s.contains(".") || s.contains("e") || s.contains("E") { .None } else { body_lease_number(s) }
+        },
+        _ => .None,
+    }
+    let .Some(n) = parsed else { fail bad }
+    body_clamp_lease(n)
+}
+
+/// The day it is for a person's time zone at `epoch`, or the UTC day.
+pub fn local_date_for(tz: str, now: str, epoch: i64) -> str {
+    let default_date = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
+    if tz.len() > 0 && now.len() >= 10 {
+        let wall = epoch_to_wall(tz, epoch)
+        if wall.len() >= 10 { return wall[0..10].clone() }
+    }
+    default_date
+}
+
+/// A task id from a link body: a whole number or a string with optional '#'s.
+pub fn dependency_task_id(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
+            try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+        },
+        .Str { value } => {
+            let t = vsuite.trim(value)
+            let start: u64 = 0
+            while start < t.len() && t.byte(start) == 35 { start += 1 }
+            if start >= t.len() { return .None }
+            if !is_ascii_digits_at(t.clone(), start, t.len()) { return .None }
+            let digits = t[start..t.len()].clone()
+            try { .Some(std.num.parse_i64(digits)?) } catch { _ => .None }
+        },
+        _ => .None,
+    }
+}
+
+/// The new status in a move body: text or a number, else empty.
+pub fn new_status_from(body: std.json.Value) -> str {
+    text_in(body, "new_status", "")
+}
+
+/// The ids of a reorder body, and whether the order wasn't a list of whole numbers.
+pub fn reorder_ids(body: std.json.Value) -> (Vec<i64>, bool) {
+    let .List { items } = json_at(body, "order") else { return ([], true) }
+    let ids: Vec<i64> = []
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Number { value } => {
+                let t = value.text.clone()
+                if t.contains(".") || t.contains("e") || t.contains("E") { return ([], true) }
+                let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+                match parsed {
+                    .Some(n) => ids.push(n),
+                    .None => return ([], true),
+                }
+            },
+            _ => return ([], true),
+        }
+    }
+    (ids, false)
+}
+
+/// One id in a move request, and how it was written for an error.
+pub struct MoveIdValue {
+    pub id: i64 = 0
+    pub display: str = ""
+}
+
+/// A move request: the task ids, and where they go.
+pub struct MoveToInput {
+    pub ids: Vec<MoveIdValue> = []
+    pub ids_bad: bool = false
+    pub target: MoveTo
+}
+
+/// Where tasks move to. `Unclear` is refused, but only once the tasks themselves are known to be there.
+pub enum MoveTo {
+    Project(i64)
+    Workspace(i64)
+    Unclear(Refused)
+}
+
+fn move_id_value(v: std.json.Value) -> Option<MoveIdValue> {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            match plain_whole(t.clone()) {
+                .Some(id) => .Some(MoveIdValue { id: id, display: t }),
+                .None => .None,
+            }
+        },
+        .Bool { value } => .Some(MoveIdValue { id: if value { 1 } else { 0 }, display: if value { "True" } else { "False" } }),
+        _ => .None,
+    }
+}
+
+fn move_ids_from(body: std.json.Value) -> (Vec<MoveIdValue>, bool) {
+    let .List { items } = json_at(body, "ids") else { return ([], true) }
+    if items.len() == 0 { return ([], true) }
+    let ids: Vec<MoveIdValue> = []
+    let seen = std.Set.new<i64>()
+    for i in 0..items.len() {
+        let .Some(mid) = move_id_value(items[i].clone()) else { return ([], true) }
+        if seen.insert(mid.id) { ids.push(mid) }
+    }
+    (ids, false)
+}
+
+/// A whole number written without a fraction or an exponent.
+fn plain_whole(text: str) -> Option<i64> {
+    if text.contains(".") || text.contains("e") || text.contains("E") { return .None }
+    parse_signed_ascii_i64(vsuite.trim(text))
+}
+
+fn move_target_from(body: std.json.Value) -> MoveTo {
+    let bad_project = Refused { status: 400, name: "project", message: "A project id, or null for the Inbox." }
+    match json_at(body.clone(), "project") {
+        .Null => {},
+        .Bool { .. } => return .Project(0),
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .Unclear(bad_project) }
+            return .Project(plain_whole(t) ?? 0)
+        },
+        _ => return .Unclear(bad_project),
+    }
+    let id: Option<i64> = match json_at(body, "workspace") {
+        .Null => return .Unclear(Refused { status: 400, name: "workspace", message: "Send a workspace, or a project." }),
+        .Number { value } => plain_whole(value.text.clone()),
+        .Str { value } => parse_signed_ascii_i64(vsuite.trim(value)),
+        _ => .None,
+    }
+    match id {
+        .Some(n) => .Workspace(n),
+        .None => .Unclear(Refused { status: 400, message: "Pick a workspace to move to." }),
+    }
+}
+
+/// Reads a move request body into typed values.
+pub fn move_to_from(body: std.json.Value) -> MoveToInput {
+    let (ids, ids_bad) = move_ids_from(body.clone())
+    MoveToInput { ids: ids, ids_bad: ids_bad, target: move_target_from(body) }
+}

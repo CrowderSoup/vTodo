@@ -21,13 +21,27 @@ pub fn bad_value(name: str, why: str) -> cf.Stop { .Answer { response: json_answ
 /// There is no `what` with this id, or not where they may see it.
 pub fn not_found(what: str) -> cf.Stop { refusal(404, "No $what matches the given query.") }
 
-/// `why` is for apps that signed in with OAuth.
+/// `why` is "invalid" for a credential that wasn't found, "expired" or "resource" for OAuth tokens.
 pub fn unauthorized(ctx: PageCtx, why: str) -> cf.Stop {
-    let scheme = vsuite.lower(ctx.req.header("authorization") ?? "")
+    let h = vsuite.lower(ctx.req.header("authorization") ?? "")
     let is_mcp = ctx.path == "/api/v1/mcp/whoami/"
-    let res = detail(401, if scheme.starts_with("token ") && !is_mcp { "Invalid token." } else { "Authentication credentials were not provided." })
-    let bearer = "Bearer realm=\"api\"${if why.len() > 0 { ",error=\"invalid_token\",error_description=\"$why\"" } else { "" }}"
-    res.headers.set("www-authenticate", if is_mcp { bearer } else { "Token" })
+    if is_mcp {
+        let www = if why == "expired" {
+            "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token has expired.\""
+        } else if why == "resource" {
+            "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is not valid for this resource.\""
+        } else if why == "invalid" && h.starts_with("bearer ") {
+            "Bearer realm=\"api\",error=\"invalid_token\",error_description=\"The access token is invalid.\""
+        } else {
+            "Bearer realm=\"api\""
+        }
+        let res = detail(401, "Authentication credentials were not provided.")
+        res.headers.set("www-authenticate", www)
+        return .Answer { response: res }
+    }
+    let text = if why == "invalid" && h.starts_with("token ") { "Invalid token." } else { "Authentication credentials were not provided." }
+    let res = detail(401, text)
+    res.headers.set("www-authenticate", "Token")
     .Answer { response: res }
 }
 
@@ -36,4 +50,14 @@ pub fn not_allowed(ctx: PageCtx, allowed: str) -> cf.Response {
     let res = detail(405, "Method \"${ctx.req.method}\" not allowed.")
     res.headers.set("allow", allowed)
     res
+}
+
+
+/// The API's answer to a rule's refusal: a value beside its name, or a detail with that status.
+pub fn refused_response(r: Refused) -> cf.Response {
+    if r.name.len() > 0 {
+        json_answer(400, json_obj([(r.name.clone(), json_list([json_str(r.message)]))]))
+    } else {
+        detail(r.status.to_u16(), r.message)
+    }
 }

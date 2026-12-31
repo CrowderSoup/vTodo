@@ -1,0 +1,114 @@
+/// The task value checks shared by making and editing a task.
+namespace vtodo
+
+/// The title, after the reported integer type errors, in the order the API checks them.
+pub fn checked_title(patch: std.FieldPatch<str>, old_title: str, required: bool, bad_numbers: Vec<str>) -> str fails { Refused } {
+    match patch.clone() {
+        .Unchanged => if required { fail Refused { status: 400, name: "title", message: "This field is required." } },
+        .Clear => fail Refused { status: 400, name: "title", message: "This field may not be null." },
+        .Set(_) => {},
+    }
+    for name in bad_numbers {
+        fail Refused { status: 400, name: name.clone(), message: "A valid integer is required." }
+    }
+    match patch {
+        .Set(raw) => {
+            let title = vsuite.trim(raw)
+            if title.len() == 0 { fail Refused { status: 400, name: "title", message: "This field may not be blank." } }
+            if std.text.char_count(title.clone()) > 500 {
+                fail Refused { status: 400, name: "title", message: "Ensure this field has no more than 500 characters." }
+            }
+            title
+        },
+        _ => old_title.clone(),
+    }
+}
+
+pub fn checked_due_date(patch: std.FieldPatch<str>, old_date: str) -> str fails { Refused } {
+    match patch {
+        .Unchanged => old_date.clone(),
+        .Clear => "",
+        .Set(raw) => {
+            let x = vsuite.trim(raw)
+            if x.len() > 0 && !is_iso_date(x.clone()) {
+                fail Refused { status: 400, name: "due_date", message: "Date has wrong format. Use one of these formats instead: YYYY-MM-DD." }
+            }
+            x
+        },
+    }
+}
+
+pub fn checked_due_time(patch: std.FieldPatch<str>, old_time: str) -> str fails { Refused } {
+    match patch {
+        .Unchanged => old_time.clone(),
+        .Clear => "",
+        .Set(raw) => {
+            let x = vsuite.trim(raw)
+            if x.len() == 0 { return "" }
+            let .Some(norm) = clean_time(x) else {
+                fail Refused { status: 400, name: "due_time", message: "Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]]." }
+            }
+            if !is_time(norm.clone()) {
+                fail Refused { status: 400, name: "due_time", message: "Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]]." }
+            }
+            norm
+        },
+    }
+}
+
+/// A whole number from 0 to 32767; Clear leaves -1 so the caller stores NULL.
+pub fn checked_whole(name: str, patch: std.FieldPatch<i64>, old_value: i64) -> i64 fails { Refused } {
+    match patch {
+        .Unchanged => old_value,
+        .Clear => -1,
+        .Set(value) => {
+            if value < 0 { fail Refused { status: 400, name: name.clone(), message: "Ensure this value is greater than or equal to 0." } }
+            if value > 32767 { fail Refused { status: 400, name: name.clone(), message: "Ensure this value is less than or equal to 32767." } }
+            value
+        },
+    }
+}
+
+pub fn checked_recurrence_from(given: Option<str>, fallback: str) -> str fails { Refused } {
+    let .Some(x) = given else { return fallback.clone() }
+    if x != "completion" && x != "due_date" {
+        fail Refused { status: 400, name: "recurrence_from", message: "\"${x}\" is not a valid choice." }
+    }
+    x.clone()
+}
+
+pub fn checked_project(patch: std.FieldPatch<i64>, old_project: i64, project: Option<ProjectRow>, ws: i64) -> i64 fails { Refused } {
+    match patch {
+        .Unchanged => old_project,
+        .Clear => 0,
+        .Set(pid) => {
+            if pid <= 0 { fail Refused { status: 400, name: "project", message: "Invalid pk \"${pid}\" - object does not exist." } }
+            let .Some(pr) = project else {
+                fail Refused { status: 400, name: "project", message: "Invalid pk \"${pid}\" - object does not exist." }
+            }
+            if pr.workspace_id != ws { fail Refused { status: 400, name: "project", message: "Pick a project in this task's workspace." } }
+            if pr.is_archived && pid != old_project { fail Refused { status: 400, name: "project", message: "That project is archived." } }
+            pid
+        },
+    }
+}
+
+pub fn checked_assignee(patch: std.FieldPatch<i64>, old_assignee: i64, person: Option<PersonRow>, members: Vec<MemberRoleRow>) -> i64 fails { Refused } {
+    match patch {
+        .Unchanged => old_assignee,
+        .Clear => 0,
+        .Set(aid) => {
+            if aid <= 0 { fail Refused { status: 400, name: "assignee", message: "Invalid pk \"${aid}\" - object does not exist." } }
+            let .Some(p) = person.clone() else {
+                fail Refused { status: 400, name: "assignee", message: "Invalid pk \"${aid}\" - object does not exist." }
+            }
+            match workspace_role(.Some(p), members) {
+                .Some(role) => if !role.can_write() {
+                    fail Refused { status: 400, name: "assignee", message: "Assign someone who can change this workspace's tasks, or one of their agents." }
+                },
+                .None => fail Refused { status: 400, name: "assignee", message: "Assign someone who can change this workspace's tasks, or one of their agents." },
+            }
+            aid
+        },
+    }
+}

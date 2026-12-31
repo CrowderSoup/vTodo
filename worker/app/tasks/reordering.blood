@@ -1,0 +1,45 @@
+/// Reordering a workspace's tasks.
+namespace vtodo
+
+/// The order to put tasks in. `bad` is set when it wasn't a list of whole numbers.
+pub struct ReorderInput {
+    pub workspace_id: i64
+    pub ids: Vec<i64> = []
+    pub bad: bool = false
+}
+
+/// The revisions that were read and the order update.
+pub struct ReorderPlan {
+    pub revisions: Vec<TaskAt> = []
+    pub writes: Vec<sql.Query> = []
+}
+
+/// The revisions of the tasks of a workspace, for a reorder.
+pub fn ask_workspace_task_revisions(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision AS revision FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) ORDER BY ${t.id}"
+}
+
+/// Asks the revisions of the workspace's tasks.
+pub fn ask_reorder(ws: sql.Query) -> Vec<sql.Query> { [ask_workspace_task_revisions(ws)] }
+
+/// Plans an order from the revisions read before. Empty movements need no write.
+pub fn reorder_in(mut a: cf.Answers, ask: ReorderInput) -> ReorderPlan fails { Refused, cf.Stop } {
+    let revisions = a.rows<TaskAt>()?
+    if ask.bad { fail Refused { status: 400, message: "order must be a list of task IDs." } }
+    let positions = Map.new<i64, i64>()
+    for i in 0..ask.ids.len() { positions.insert(ask.ids[i], i.to_i64()) }
+    if positions.len() == 0 { return ReorderPlan {} }
+    let parts: Vec<(str, str)> = []
+    positions.for_each { id, pos => parts.push(("${id}", "${pos}")) }
+    let map_json = json_obj(parts)
+    let selected: Vec<TaskAt> = []
+    for r in revisions { if positions.lookup(r.id) is .Some(_) { selected.push(r.clone()) } }
+    if selected.len() == 0 { return ReorderPlan {} }
+    let t = TaskRow.c()
+    let ws = ask.workspace_id
+    let update = sql"UPDATE ${TaskRow.table()}
+        SET ${t.order} = (SELECT CAST(je.value AS INTEGER) FROM json_each($map_json) je WHERE je.key = CAST(${TaskRow.table()}.id AS TEXT))
+        WHERE ${t.workspace_id} = ${ws} AND CAST(${t.id} AS TEXT) IN (SELECT key FROM json_each($map_json))"
+    ReorderPlan { revisions: selected, writes: [update] }
+}
