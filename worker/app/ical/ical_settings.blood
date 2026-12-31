@@ -1,0 +1,156 @@
+/// The Settings pages for importing and exporting .ics files.
+namespace vtodo
+
+const ICAL_NOT_FILE: str = "That isn't an iCalendar (.ics) file."
+
+fn ical_add_flash(mut v: Visit, text: str, level: i64, tags: str) {
+    let items: Vec<str> = []
+    match v.take_session("_messages") {
+        .Some(.List { items: old }) => {
+            for i in 0..old.len() { items.push(json_encode_value(old[i].clone(), false)) }
+        },
+        _ => {},
+    }
+    items.push(json_obj([("message", json_str(text)), ("level", json_num(level)), ("tags", json_str(tags))]))
+    v.put_session("_messages", json_list(items))
+}
+
+fn ical_problem(ctx: PageCtx, mut trip: cf.Trip, mut v: Visit, message: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    ical_add_flash(mut v, message, 40, "error")
+    let _ = trip.write([], v.keep_session(), [])?
+    let res = page_redirect("/settings/board/", ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn ical_preview_of(work: ImportWork) -> ImportPreview {
+    let tasks: Vec<ImportedTask> = []
+    for i in 0..work.plans.len() {
+        let p = work.plans[i].clone()
+        tasks.push(ImportedTask { title: p.title.clone(), action: p.action.clone(), changes: p.changes.clone(), reason: p.reason.clone() })
+    }
+    ImportPreview {
+        summary: "${work.created} new, ${work.updated} updated, ${work.skipped} skipped",
+        created: work.created, updated: work.updated, warnings: work.warnings.clone(), tasks,
+    }
+}
+
+fn ical_preview_page(ctx: PageCtx, mut v: Visit, preview: ImportPreview, filename: str, ics: str) -> cf.Response needs { cf.Vars } {
+    v.shows_messages = true
+    let is_admin = v.visitor.is_site_admin
+    let shell = v.shell()
+    let of = Settings {}
+    of.workspace = WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() }
+    let html = app_page(ctx, "Import preview — vTodo", shell, v.person(), "page-settings") { w =>
+        settings_view("board", is_admin, mut w) { w => import_view(preview, filename, ics, of, mut w) }
+    }
+    let res = html_page(200, html, ctx.origin, true)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// What import's form sent: a multipart file, or the preview form sent again with `confirm`.
+struct IcalChosen {
+    pub name: str = ""
+    pub text: str = ""
+}
+
+fn ical_chosen_file(ctx: PageCtx, confirmed: bool, form: str) -> Result<IcalChosen, str> {
+    if confirmed {
+        return .Ok(IcalChosen { name: cf.form_param(form, "filename") ?? "", text: cf.form_param(form, "ics") ?? "" })
+    }
+    let parts = multipart_parts(ctx.req.body, ctx.req.header("content-type") ?? "")
+    let .Some(file) = form_file(parts, "file") else { return .Err("Choose an .ics file to import.") }
+    if file.data.len().to_i64() > ICAL_MAX_BYTES { return .Err("That file is too big. The limit is 2 MB.") }
+    let text = try { std.text.from_utf8(file.data)? } catch { _ => return .Err("That file isn't UTF-8 text, so it can't be an .ics file.") }
+    .Ok(IcalChosen { name: file.filename.clone(), text: if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text } })
+}
+
+fn ical_import_queries(ws: i64, parsed: IcalParsed) -> (Vec<sql.Query>, Vec<str>) {
+    let queries: Vec<sql.Query> = [ask_import_statuses(ws), ask_import_count(ws)]
+    let uid_values: Vec<str> = []
+    for item in parsed.items { if item.uid is .Some(uid) { uid_values.push(json_str(uid)) } }
+    let parts = pack_json_records(uid_values)
+    for part in parts.clone() { queries.push(ask_import_existing(ws, part.clone())) }
+    (queries, parts)
+}
+
+/// `/settings/import/`: a preview for a file, then the import of the confirmed one.
+pub fn settings_import_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ctx = ctx.clone()
+    ctx.workspace_header = ""
+    let (v, _) = visit(ctx, mut trip, [])?
+    if ctx.method != "POST" {
+        if ctx.method == "GET" || ctx.method == "HEAD" {
+            if v.session_changed() { let _ = trip.write([], v.keep_session(), [])? }
+            return page_redirect("/settings/board/", ctx.origin)
+        }
+        return other_method(ctx, "GET, POST, HEAD, OPTIONS")
+    }
+    if !v.active.can_write() { return html_page(403, forbidden_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let confirmed = (cf.form_param(form, "confirm") ?? "") == "1"
+    let chosen = match ical_chosen_file(ctx, confirmed, form) {
+        .Ok(c) => c,
+        .Err(problem) => return ical_problem(ctx, mut trip, mut v, problem)?,
+    }
+    let parsed = ical_parse_typed(chosen.text, v.visitor.timezone)
+    if !parsed.ok { return ical_problem(ctx, mut trip, mut v, ICAL_NOT_FILE)? }
+    // A page asks who they are, then which tasks the file names, before it writes anything.
+    let ws = v.active.id
+    let (queries, parts) = ical_import_queries(ws, parsed.clone())
+    let more = trip.ask(queries)?
+    let statuses = more.rows<TaskStatusRow>()?
+    let order_i = read_import_count(mut more)?
+    let existing: Vec<ImportTaskRow> = []
+    for _ in parts { existing.append_move(more.rows<ImportTaskRow>()?) }
+    let work = import_work(parsed.items, parsed.warnings, ws, v.active.name.clone(), statuses, existing, order_i, v.visitor.id, "web", request_time(ctx.req), !confirmed, mut trip)
+    if !confirmed {
+        v.shows_messages = true
+        let preview = ical_preview_of(work)
+        if v.session_changed() { let _ = trip.write([], v.keep_session(), [])? }
+        return ical_preview_page(ctx, mut v, preview, chosen.name, chosen.text)
+    }
+    let summary = "${work.created} new, ${work.updated} updated, ${work.skipped} skipped"
+    let filename = if chosen.name.len() == 0 { "the file" } else { chosen.name }
+    ical_add_flash(mut v, "Imported ${filename}: ${summary}.", 25, "success")
+    let warnings = work.warnings.clone()
+    for i in 0..warnings.len() {
+        if i >= 5 { break }
+        ical_add_flash(mut v, warnings[i].clone(), 30, "warning")
+    }
+    if warnings.len() > 5 {
+        ical_add_flash(mut v, "…and ${warnings.len() - 5} more warnings.", 30, "warning")
+    }
+    let writes = work.writes
+    writes.append_move(v.keep_session())
+    if work.changed.len() > 0 {
+        let _ = change_tasks(work.changed, mut trip, writes, [])?
+    } else if writes.len() > 0 {
+        let _ = trip.write([], writes, [])?
+    }
+    let res = page_redirect("/settings/board/", ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// `/settings/export.ics`: every task in the active workspace as an .ics file.
+pub fn settings_export_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ctx = ctx.clone()
+    ctx.workspace_header = ""
+    let (v, a) = visit(ctx, mut trip, [ask_export_tasks_in(asked_workspace(ctx))])?
+    if ctx.method != "GET" && ctx.method != "HEAD" { return other_method(ctx, "GET, HEAD, OPTIONS") }
+    let tasks = a.rows<IcalTask>()?
+    let raw_zone = v.visitor.timezone.clone()
+    let zone = if raw_zone.len() > 0 && zone_valid(raw_zone.clone()) { raw_zone } else { "UTC" }
+    let wall = epoch_to_wall(zone.clone(), ctx.now_ms / 1000)
+    let today = if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01" }
+    let body = ical_render_tasks(tasks, zone, today)
+    let raw_slug = slugify(v.active.name)
+    let slug = if raw_slug.len() == 0 { "tasks" } else { raw_slug }
+    if v.session_changed() { let _ = trip.write([], v.keep_session(), [])? }
+    let res = text_page(200, body, "text/calendar; charset=utf-8", ctx.origin, true, true, "")
+    res.headers.set("content-disposition", "attachment; filename=\"vtodo-${slug}-${today}.ics\"")
+    v.renew_cookie(mut res)
+    res
+}
