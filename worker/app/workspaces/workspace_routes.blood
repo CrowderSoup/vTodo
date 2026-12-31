@@ -6,46 +6,21 @@ fn board_of(ws: sql.Query) -> sql.Query {
     sql"SELECT ${b.id} AS id FROM ${BoardRow.table()} WHERE ${b.workspace_id} = (${ws}) ORDER BY ${b.id} LIMIT 1"
 }
 
-fn known_space_parts(root: str, p0: str, p1: str, p2: str) -> bool {
-    if root == "projects" {
-        return match (p0, p1, p2) {
-            ("new", "", "") => true,
-            (id, "", "") | (id, "edit", "") | (id, "archive", "") | (id, "delete", "") if is_ascii_digits(id) => true,
-            _ => false,
-        }
-    }
-    match (p0, p1, p2) {
-        ("new", "", "") | ("switch", "", "") | ("fold", "", "") => true,
-        ("members", "add", "") => true,
-        ("members", id, "role") | ("members", id, "remove") if is_ascii_digits(id) => true,
-        (id, "", "") | (id, "inbox", "") if is_ascii_digits(id) => true,
-        _ => false,
-    }
-}
-
 /// Every workspace and project address. None for all others.
 pub fn spaces_address(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
     let is_ws = ctx.path == "/workspaces" || ctx.path.starts_with("/workspaces/")
     let is_proj = ctx.path == "/projects" || ctx.path.starts_with("/projects/")
     if !is_ws && !is_proj { return .None }
-    let root = if is_ws { "workspaces" } else { "projects" }
-    let had_slash = ctx.path.ends_with("/")
-    let raw = if had_slash { ctx.path.clone() } else { "${ctx.path}/" }
-    let prefix = if is_ws { "/workspaces/" } else { "/projects/" }
-    let rest = raw[prefix.len()..].clone()
-    let parts = [p.clone() for p in rest.split("/") if p.len() > 0]
-    if parts.len() > 3 { fail missing(ctx) }
-    let p0 = if parts.len() > 0 { parts[0].clone() } else { "" }
-    let p1 = if parts.len() > 1 { parts[1].clone() } else { "" }
-    let p2 = if parts.len() > 2 { parts[2].clone() } else { "" }
-    if !known_space_parts(root, p0, p1, p2) { fail missing(ctx) }
-    if !had_slash {
+    if !ctx.path.ends_with("/") {
         let res = with_last_slash(ctx.req)
         set_vary(mut res, true, false, false)
         return .Some(res)
     }
+    let parts = path_segs(ctx.path)
+    if parts.len() > 4 { fail missing(ctx) }
+    while parts.len() < 4 { parts.push("") }
     let method = if ctx.method == "HEAD" { "GET" } else { ctx.method.clone() }
-    .Some(match (root, p0, p1, p2, method) {
+    .Some(match (parts[0], parts[1], parts[2], parts[3], method) {
         ("workspaces", "new", "", "", "GET") => new_workspace_form(ctx, mut trip)?,
         ("workspaces", "new", "", "", "POST") => new_workspace(ctx, mut trip)?,
         ("workspaces", "new", "", "", _) => other_method(ctx, "GET, POST, HEAD, OPTIONS"),
@@ -55,31 +30,26 @@ pub fn spaces_address(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> ne
         ("workspaces", "fold", "", "", _) => other_method(ctx, "POST, OPTIONS"),
         ("workspaces", "members", "add", "", "POST") => add_workspace_member(ctx, mut trip)?,
         ("workspaces", "members", "add", "", _) => other_method(ctx, "POST, OPTIONS"),
-        ("workspaces", "members", id, "role", "POST") => change_member_role(ctx, mut trip, page_int(ctx, id)?)?,
+        ("workspaces", "members", id, "role", "POST") => change_member_role(ctx, mut trip, page_id(ctx, id)?)?,
         ("workspaces", "members", id, "role", _) => other_method(ctx, "POST, OPTIONS"),
-        ("workspaces", "members", id, "remove", "POST") => remove_workspace_member(ctx, mut trip, page_int(ctx, id)?)?,
+        ("workspaces", "members", id, "remove", "POST") => remove_workspace_member(ctx, mut trip, page_id(ctx, id)?)?,
         ("workspaces", "members", id, "remove", _) => other_method(ctx, "POST, OPTIONS"),
-        ("workspaces", id, "", "", "GET") => open_workspace(ctx, mut trip, page_int(ctx, id)?, false)?,
+        ("workspaces", id, "", "", "GET") => open_workspace(ctx, mut trip, page_id(ctx, id)?, false)?,
         ("workspaces", id, "", "", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
-        ("workspaces", id, "inbox", "", "GET") => open_workspace(ctx, mut trip, page_int(ctx, id)?, true)?,
+        ("workspaces", id, "inbox", "", "GET") => open_workspace(ctx, mut trip, page_id(ctx, id)?, true)?,
         ("workspaces", id, "inbox", "", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
         ("projects", "new", "", "", "POST") => add_project_page(ctx, mut trip)?,
         ("projects", "new", "", "", _) => other_method(ctx, "POST, OPTIONS"),
-        ("projects", id, "edit", "", "POST") => edit_project_page(ctx, mut trip, page_int(ctx, id)?)?,
+        ("projects", id, "edit", "", "POST") => edit_project_page(ctx, mut trip, page_id(ctx, id)?)?,
         ("projects", id, "edit", "", _) => other_method(ctx, "POST, OPTIONS"),
-        ("projects", id, "archive", "", "POST") => archive_project_page(ctx, mut trip, page_int(ctx, id)?)?,
+        ("projects", id, "archive", "", "POST") => archive_project_page(ctx, mut trip, page_id(ctx, id)?)?,
         ("projects", id, "archive", "", _) => other_method(ctx, "POST, OPTIONS"),
-        ("projects", id, "delete", "", "POST") => delete_project_page(ctx, mut trip, page_int(ctx, id)?)?,
+        ("projects", id, "delete", "", "POST") => delete_project_page(ctx, mut trip, page_id(ctx, id)?)?,
         ("projects", id, "delete", "", _) => other_method(ctx, "POST, OPTIONS"),
-        ("projects", id, "", "", "GET") => open_project_page(ctx, mut trip, page_int(ctx, id)?)?,
+        ("projects", id, "", "", "GET") => open_project_page(ctx, mut trip, page_id(ctx, id)?)?,
         ("projects", id, "", "", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
         _ => fail missing(ctx),
     })
-}
-
-fn page_int(ctx: PageCtx, raw: str) -> i64 needs { cf.Vars } fails { cf.Stop } {
-    if !is_ascii_digits(raw) { fail missing(ctx) }
-    parse_ascii_i64(raw) ?? fail missing(ctx)
 }
 
 /// Puts the session's active workspace to `ws` and redirects to its board or list.

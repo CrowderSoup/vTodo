@@ -113,4 +113,17 @@ try {
 	assert.equal((await one("SELECT COUNT(*) AS n FROM workspaces_workspace WHERE id = 910")).n, 1);
 	assert.deepEqual(await one("SELECT workspace_id FROM tasks_task WHERE id = 9500"), { workspace_id: 910 });
 	console.log("PASS a task added while folding keeps its workspace and the task");
+
+	// A file attached while a workspace is folding isn't deleted with what else the workspace had.
+	await db.prepare("INSERT INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (911,'File Race','shared','2026-01-01T00:00:00Z',NULL)").run();
+	await db.prepare("INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (911,'owner','2026-01-01T00:00:00Z',1,911)").run();
+	await db.prepare("INSERT INTO tasks_task (id,title,notes,status,\"order\",tags,created_at,updated_at,is_archived,recurrence_from,previous_status,workspace_id,ical_uid,field_reasons,field_values) VALUES (9600,'Has a file','','todo',0,'[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',0,'completion','',911,'fold-race-9600','{}','{}')").run();
+	await post("/workspaces/fold/", { target: "10" }, "owner", {
+		"x-workspace-id": "911",
+		"x-meanwhile": "INSERT INTO attachments_attachment (file_id,original_name,content_type,size,created_at,task_id,workspace_id,vupload_owner) VALUES ('meanwhile','a.txt','text/plain',1,'2026-01-01T00:00:00Z',9600,911,'workspace:911')",
+	});
+	assert.equal((await one("SELECT COUNT(*) AS n FROM workspaces_workspace WHERE id = 911")).n, 0);
+	assert.deepEqual(await one("SELECT workspace_id FROM attachments_attachment WHERE file_id = 'meanwhile'"), { workspace_id: 10 });
+	assert.equal((await one("SELECT COUNT(*) AS n FROM attachments_pendingdeletion WHERE target = 'workspace:911'")).n, 0);
+	console.log("PASS a file attached while folding is kept");
 } finally { await mf.dispose(); }

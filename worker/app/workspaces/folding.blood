@@ -54,15 +54,6 @@ fn other_member_count(source: sql.Query, actor: sql.Query) -> sql.Query {
     sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${source}) AND ${m.user_id} <> (${actor})"
 }
 
-fn has_owned_attachments(source: sql.Query) -> sql.Query {
-    let a = AttachmentRow.c()
-    let t = TaskRow.c()
-    let owner = sql"('workspace:' || CAST((${source.clone()}) AS TEXT))"
-    let source_part = sql"EXISTS (SELECT 1 FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${a.task_id.of("a")} WHERE ${t.workspace_id.of("t")} = (${source.clone()}) AND ${a.vupload_owner.of("a")} = ${owner.clone()})"
-    let away_part = sql"EXISTS (SELECT 1 FROM ${AttachmentRow.table()} WHERE ${a.vupload_owner} = ${owner} AND ${a.workspace_id} <> (${source}))"
-    sql"SELECT CASE WHEN (${source_part}) OR (${away_part}) THEN 1 ELSE 0 END AS n"
-}
-
 /// Decides one task's new place, tags, carried fields, assignee and history lines.
 fn carried(task: FoldTaskRow, order: i64, plan: FoldPlan) -> Option<FoldCarried> {
     let tags = task.tags.clone()
@@ -117,7 +108,6 @@ fn fold_questions(ctx: PageCtx, target_id: i64) -> Vec<sql.Query> {
         tasks_for_fold(source, target),
         highest_task_order(target),
         other_member_count(source, actor),
-        has_owned_attachments(source),
         ask_fields(source),
         ask_fields(target),
         ask_projects(target),
@@ -136,7 +126,6 @@ pub fn fold_workspace(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf
     let tasks = a.rows<FoldTaskRow>()?
     let max_order = (a.first<FoldOrderRow>()? ?? FoldOrderRow { n: 0 }).n
     let other_members = (a.first<FoldCountRow>()? ?? FoldCountRow { n: 0 }).n
-    let moved_away = (a.first<FoldCountRow>()? ?? FoldCountRow { n: 0 }).n
     let source_fields = a.rows<TaskFieldRow>()?
     let target_fields = a.rows<TaskFieldRow>()?
     let target_projects = a.rows<ProjectRow>()?
@@ -161,25 +150,25 @@ pub fn fold_workspace(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf
         updates.push(done.update.clone())
         for c in done.changes { changes.push(c.clone()) }
     }
+    let a = AttachmentRow.c()
+    let pd = PendingDeletionRow.c()
+    let files_of = "workspace:${source.id}"
+    // Somebody may have added a task or a file since the tasks were read. Then the workspace, or its files, stay.
+    let is_empty = sql"NOT EXISTS (SELECT 1 FROM ${TaskRow.table()} WHERE ${TaskRow.c().workspace_id} = ${source.id})"
+    let no_files = sql"NOT EXISTS (SELECT 1 FROM ${AttachmentRow.table()} WHERE ${a.vupload_owner} = $files_of)"
+    v.say("${project_name} is now a project in ${target.name}.")
     let writes: Vec<sql.Query> = [
         insert_project_query(target_id, project_name, project_color, v.visitor.id, now),
         move_tasks_query(target_id, last_project_query(), now, updates),
         move_attachments_query(target_id, ids),
         move_history_query(target_id, source.id, ids),
         move_changes_query(target_id, v.visitor.id, "web", now, changes),
-        sql"DELETE FROM ${WorkspaceRow.table()} WHERE ${WorkspaceRow.c().id} = ${source.id} AND NOT EXISTS (SELECT 1 FROM ${TaskRow.table()} WHERE workspace_id = ${source.id})",
+        sql"DELETE FROM ${WorkspaceRow.table()} WHERE ${WorkspaceRow.c().id} = ${source.id} AND $is_empty",
+        sql"INSERT INTO ${PendingDeletionRow.table()} (${pd.kind}, ${pd.target}, ${pd.attempts}, ${pd.last_error}, ${pd.created_at})
+            SELECT 'owner', $files_of, 0, '', $now WHERE $is_empty AND $no_files",
     ]
-    if moved_away == 0 {
-        let pd = PendingDeletionRow.c()
-        let owner = "workspace:${source.id}"
-        writes.push(sql"INSERT INTO ${PendingDeletionRow.table()} (${pd.kind}, ${pd.target}, ${pd.attempts}, ${pd.last_error}, ${pd.created_at}) SELECT 'owner', $owner, 0, '', $now WHERE NOT EXISTS (SELECT 1 FROM ${TaskRow.table()} WHERE workspace_id = ${source.id})")
-    }
-    v.say("${project_name} is now a project in ${target.name}.")
-    let all = writes.clone()
-    all.append_move(v.keep_session())
-    let after = change_spaces([source, target.clone()], ats, mut trip, all, [last_project_query()])?
+    writes.append_move(v.keep_session())
+    let after = change_spaces([source, target], ats, mut trip, writes, [last_project_query()])?
     let id = (after.first<LastIdRow>()? ?? LastIdRow { id: 0 }).id
-    let res = v.redirect("/projects/${id}/")
-    let _ = delete_waiting_files(ctx.now_ms, mut trip)?
-    res
+    v.redirect("/projects/${id}/")
 }
