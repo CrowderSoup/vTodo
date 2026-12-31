@@ -7,8 +7,11 @@ pub fn comments_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let task_id = i64_arg(args.clone(), "task_id", 0)
     let ws = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, viewer)? }
-    if ws <= 0 || membership_role(o, viewer, ws)? == "" { return api_error_out("workspace_not_found") }
-    if !task_in_workspace(o, task_id, ws)? { return api_error_out("task_not_found") }
+    if ws <= 0 || role_in_workspace(o, viewer, ws)? is .None { return api_error_out("workspace_not_found") }
+    let _ = try { read_task(o, task_id, viewer, ws)? } catch {
+        TaskRefused { code, .. } => return api_error_out(code),
+        _ => ?,
+    }
     let rows = comments_on_task(o, task_id)?
     let items: Vec<ApiComment> = []
     for r in rows { items.push(comment_out(r)) }
@@ -22,10 +25,12 @@ pub fn comment_task_check(o: cf.Durable, args_json: str) -> str needs { sql.Db, 
     let task_id = i64_arg(args.clone(), "task_id", 0)
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
-    let role = membership_role(o, user, active)?
-    if role.len() == 0 { return api_error_out("workspace_not_found") }
-    if !role_can_write(role) { return api_error_out("forbidden") }
-    if !task_in_workspace(o, task_id, active)? { return api_error_out("task_not_found") }
+    let .Some(role) = role_in_workspace(o, user, active)? else { return api_error_out("workspace_not_found") }
+    if !role.can_write() { return api_error_out("forbidden") }
+    let _ = try { read_task(o, task_id, user, active)? } catch {
+        TaskRefused { code, .. } => return api_error_out(code),
+        _ => ?,
+    }
     std.json.encode<ApiOkWorkspace>(ApiOkWorkspace { workspace_id: active })
 }
 
@@ -37,13 +42,18 @@ pub fn comment_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let body = str_arg(args.clone(), "body", "")
     let source = str_arg(args.clone(), "source", "api")
     let now = str_arg(args.clone(), "now", "")
-    let role = membership_role(o, actor, ws)?
-    if role.len() == 0 { return api_error_out("workspace_not_found") }
-    if !role_can_write(role) { return api_error_out("forbidden") }
-    let .Some(task) = task_for_comment_create(o, task_id, ws)? else { return api_error_out("task_not_found") }
+    let .Some(role) = role_in_workspace(o, actor, ws)? else { return api_error_out("workspace_not_found") }
+    if !role.can_write() { return api_error_out("forbidden") }
+    let task = try { read_task(o, task_id, actor, ws)? } catch {
+        TaskRefused { code, .. } => return api_error_out(code),
+        _ => ?,
+    }
     let task_owner = task.user_id ?? 0
-    let cid = insert_comment(o, body, now.clone(), task_id, actor)?
-    add_activity(o, task_id, task_id, task_owner, ws, actor, source, "commented", "", "", "$cid", now.clone())?
+    let cid = insert_comment_row(body, now.clone(), task_id, actor)?
+    record_activity(ActivityNote {
+        task_id, task_owner, workspace_id: ws, actor_id: actor,
+        source, action: "commented", new: "$cid", now: now.clone(),
+    })?
     let .Some(row) = comment_by_id(o, cid)? else { return api_error_out("task_not_found") }
     let out = ApiCommentCreateOut { data: comment_create_data(row) }
     let answer = std.json.encode<ApiCommentCreateOut>(out)
@@ -60,17 +70,19 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let now = str_arg(args.clone(), "now", "")
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, actor)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
-    let role = membership_role(o, actor, active)?
-    if role.len() == 0 { return api_error_out("workspace_not_found") }
-    if !role_can_write(role) { return api_error_out("forbidden") }
+    let .Some(role) = role_in_workspace(o, actor, active)? else { return api_error_out("workspace_not_found") }
+    if !role.can_write() { return api_error_out("forbidden") }
     let .Some(row) = find_comment_for_delete(o, comment_id)? else { return api_error_out("comment_not_found") }
     if row.workspace_id != active { return api_error_out("comment_not_found") }
     let author = row.author_id ?? 0
-    if role != "owner" && author != actor { return api_error_out("comment_forbidden") }
+    if !(role is .Owner) && author != actor { return api_error_out("comment_forbidden") }
     let task_id = row.task_id
     let task_owner = row.task_user_id ?? 0
-    add_activity(o, task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now.clone())?
-    queue_comment_attachments(o, comment_id, now.clone())?
+    record_activity(ActivityNote {
+        task_id, task_owner, workspace_id: active, actor_id: actor,
+        source, action: "comment_deleted", new: "$comment_id", now: now.clone(),
+    })?
+    queue_comment_attachments(comment_id, now.clone())?
     delete_comment_row(o, comment_id)?
     let _ = live_emit(o, active, "comment".clone(), "deleted".clone(), comment_id, now.clone())?
     std.json.encode<ApiOkDeleted>(ApiOkDeleted {})

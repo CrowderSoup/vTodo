@@ -1,0 +1,87 @@
+/// Putting tasks in the order someone dragged them into.
+namespace vtodo
+
+pub struct TaskOrder {
+    pub user_id: i64
+    pub workspace_id: i64 = 0
+    pub now: str = ""
+    pub order: Vec<i64>
+}
+
+fn task_order_workspace(o: cf.Durable, user_id: i64, ws_hint: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let active = if ws_hint > 0 { ws_hint } else { personal_ws(o, user_id)? }
+    if active <= 0 { fail task_no("workspace_not_found") }
+    let role = membership_role(o, user_id, active)?
+    if role.len() == 0 { fail task_no("workspace_not_found") }
+    if !role_can_write(role) { fail task_no("forbidden") }
+    active
+}
+
+/// Sets order numbers from a list of ids; later repeats of an id take the later place.
+fn set_task_order(o: cf.Durable, active: i64, ids: Vec<i64>, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let map: Vec<(i64, i64)> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let replaced = false
+        for k in 0..map.len() {
+            if map[k].0 == id {
+                map[k] = (id, i.to_i64())
+                replaced = true
+            }
+        }
+        if !replaced { map.push((id, i.to_i64())) }
+    }
+    if map.len() == 0 { return }
+    let parts: Vec<(str, str)> = []
+    for p in map { parts.push(("${p.0}", "${p.1}")) }
+    let map_json = json_obj(parts)
+    if task_order_visible(active, map_json.clone())? {
+        set_task_order_map(active, map_json)?
+        let _ = live_emit(o, active, "task", "reordered", 0, now)?
+    }
+}
+
+/// Saves a new task order for a workspace.
+pub fn apply_task_order(o: cf.Durable, ask: TaskOrder) needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let active = task_order_workspace(o, ask.user_id, ask.workspace_id)?
+    set_task_order(o, active, ask.order, ask.now)?
+}
+
+/// The operation `reorder_tasks`.
+pub fn reorder_tasks(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user_id = i64_arg(args.clone(), "user_id", 0)
+    let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
+    try { let _ = task_order_workspace(o, user_id, workspace_id)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    let order_val = json_at(args.clone(), "order")
+    let .List { items } = order_val else { return task_refused_json(task_no("bad_reorder")) }
+    let ids: Vec<i64> = []
+    for i in 0..items.len() {
+        let iv = items[i].clone()
+        match iv {
+            .Number { value } => {
+                let txt = value.text.clone()
+                let is_float = txt.contains(".") || txt.contains("e") || txt.contains("E")
+                if is_float { return task_refused_json(task_no("bad_reorder")) }
+                match parse_i64_opt(txt) {
+                    .Some(v) => ids.push(v),
+                    .None => return task_refused_json(task_no("bad_reorder")),
+                }
+            },
+            _ => return task_refused_json(task_no("bad_reorder")),
+        }
+    }
+    let ask = TaskOrder { user_id: user_id, workspace_id: workspace_id, now: str_arg(args.clone(), "now", ""), order: ids }
+    try { apply_task_order(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    json_ok([("reordered", "true")])
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}

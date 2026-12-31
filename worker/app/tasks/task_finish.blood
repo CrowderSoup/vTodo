@@ -1,0 +1,102 @@
+/// Finishing and reopening tasks, and the next task a repeating one makes.
+namespace vtodo
+
+/// What moving to another status means for completed_at, previous_status and the claim.
+pub struct StatusEffect {
+    pub completed_at: Option<str>
+    pub previous_status: str
+    pub clear_claim: bool
+    pub complete: bool
+}
+
+fn status_effect(completed_at: Option<str>, old_status: str, previous_status: str, to_done: bool, now: str) -> StatusEffect {
+    let was_done = completed_at is .Some(_)
+    if to_done && !was_done {
+        return StatusEffect {
+            completed_at: .Some(now.clone()), previous_status: old_status.clone(), clear_claim: true, complete: true,
+        }
+    }
+    if was_done && !to_done {
+        return StatusEffect {
+            completed_at: .None, previous_status: "".clone(), clear_claim: false, complete: false,
+        }
+    }
+    StatusEffect {
+        completed_at: completed_at.clone(), previous_status: previous_status.clone(),
+        clear_claim: to_done, complete: false,
+    }
+}
+
+/// Removes the workspace's ask-reason field values from a repeating task's next copy.
+fn drop_recurrence_fields(ws: i64, fv_text: str, fr_text: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let rows = ask_reason_fields(ws)?
+    let .Some(fv_doc) = parse_json(fv_text.clone()) else { return (fv_text.clone(), fr_text.clone()) }
+    let .Object { keys, values } = fv_doc else { return (fv_text.clone(), fr_text.clone()) }
+    let drop_keys: Vec<str> = []
+    for id in rows { drop_keys.push("f${id}") }
+    let out_vals: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let drop: bool = false
+        for dk in drop_keys.clone() { if dk == keys[i] { drop = true } }
+        if !drop { out_vals.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) }
+    }
+    let new_fv = json_obj(out_vals)
+    let .Some(fr_doc) = parse_json(fr_text.clone()) else { return (new_fv, "{}".clone()) }
+    let .Object { keys: fkeys, values: fvals } = fr_doc else { return (new_fv, "{}".clone()) }
+    let fr_out: Vec<(str, str)> = []
+    for i in 0..fkeys.len() {
+        let drop: bool = false
+        for dk in drop_keys.clone() { if dk == fkeys[i] { drop = true } }
+        if !drop { fr_out.push((fkeys[i].clone(), json_encode_value(fvals[i].clone(), false))) }
+    }
+    (new_fv, json_obj(fr_out))
+}
+
+/// Makes the next copy of a repeating task when it is completed, unless one is already open.
+fn spawn_recurrence(o: cf.Durable, task_id: i64, now: str, local_date: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(t) = TaskRow.find(task_id)? else { return }
+    let .Some(days) = t.recurrence_days else { return }
+    if days <= 0 { return }
+    let ws = t.workspace_id
+    let title = t.title.clone()
+    let rfrom = t.recurrence_from.clone()
+    if open_recurrence_exists(ws, title.clone(), days, rfrom.clone(), task_id)? { return }
+    let base = local_date.clone()
+    let due_opt = t.due_date ?? ""
+    if rfrom == "due_date" && due_opt.len() > 0 { base = due_opt }
+    if base.len() == 0 { base = if now.len() >= 10 { now[0..10].clone() } else { now.clone() } }
+    let new_due = date_plus_days(base, days)?
+    let (nfv, _nfr) = drop_recurrence_fields(ws, t.field_values.clone(), t.field_reasons.clone())?
+    let uid = new_ical_uid()?
+    let row = TaskRow {
+        id: 0,
+        title: title.clone(),
+        notes: t.notes.clone(),
+        status: "backlog".clone(),
+        order: 0,
+        due_date: .Some(new_due),
+        tags: t.tags.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        completed_at: .None,
+        user_id: t.user_id,
+        is_archived: false,
+        recurrence_days: .Some(days),
+        recurrence_from: rfrom,
+        previous_status: "".clone(),
+        due_time: t.due_time,
+        duration_minutes: t.duration_minutes,
+        workspace_id: ws,
+        assignee_id: .None,
+        claim_expires_at: .None,
+        claimed_by_id: .None,
+        ical_uid: uid,
+        project_id: t.project_id,
+        field_reasons: "{}".clone(),
+        field_values: nfv,
+    }
+    let new_id = insert_task_row(row)?
+    let _ = ws_count_after_insert(o, ws)?
+    let owner = t.user_id ?? 0
+    add_activity(o, new_id, new_id, owner, ws, 0, "system", "created", "", "", title, now)?
+}

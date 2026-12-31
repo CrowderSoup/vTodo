@@ -1,0 +1,156 @@
+/// Bulk changes on the List: move, due date, status, complete, and moving to another workspace.
+namespace vtodo
+
+enum BulkKind { Move, Due, Status, Complete }
+
+fn parse_bulk_kind(name: str) -> Option<BulkKind> {
+    match name {
+        "move" => .Some(.Move),
+        "due" => .Some(.Due),
+        "status" => .Some(.Status),
+        "complete" => .Some(.Complete),
+        _ => .None,
+    }
+}
+
+struct BulkResult {
+    pub toast: str = ""
+    pub done: bool = true
+}
+
+fn bulk_task_count(n: i64) -> str {
+    if n == 1 { "1 task" } else { "${n} tasks" }
+}
+
+fn bulk_board(o: cf.Durable, who: ActionWho, board_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let .Some(board_ws) = action_board_workspace(board_id)? else {
+        fail Refused { status: 404, message: "No such board." }
+    }
+    if !raw_member(o, who.uid, board_ws)? {
+        fail Refused { status: 404, message: "No such board." }
+    }
+    board_ws
+}
+
+fn bulk_move(o: cf.Durable, who: ActionWho, board_ws: i64, ids: Vec<i64>, destination: str) -> BulkResult needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let dest = try { resolve_move_destination(o, who.uid, destination)? } catch {
+        Refused { message, .. } => return BulkResult { toast: message, done: false },
+        _ => ?,
+    }
+    let moved = web_move_tasks(o, MoveTasksAsk {
+        actor_id: who.uid, target_workspace_id: dest.ws,
+        project_id: if dest.project > 0 { .Some(dest.project) } else { .None },
+        source: "web", now: who.now.clone(), source_workspace_id: 0, task_ids: ids.clone(),
+    })?
+    if !moved.ok {
+        let err = moved.error
+        let toast = if err == "no_workspace" || err == "no_project" || err == "task_not_found" {
+            "No such workspace."
+        } else if err == "forbidden" || err == "cannot_move_out" {
+            "You can't move tasks out of that workspace."
+        } else if err == "cannot_add" {
+            "You can't add tasks to that workspace."
+        } else {
+            "Pick a workspace or project."
+        }
+        return BulkResult { toast: toast, done: false }
+    }
+    let moved_n = moved.moved.len().to_i64()
+    let target_name = action_workspace_name(dest.ws)?
+    let place = if dest.project > 0 { dest.project_name } else { "Inbox" }
+    let dest_name = if dest.ws == board_ws { place } else { "${target_name} · ${place}" }
+    let noun = if moved_n == 1 { "task" } else { "tasks" }
+    BulkResult { toast: "Moved ${moved_n} ${noun} to ${dest_name}.", done: true }
+}
+
+fn bulk_due(o: cf.Durable, who: ActionWho, ids: Vec<i64>, picked: str, picked_date: str) -> BulkResult needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let due = who.today.clone()
+    let due_none = false
+    let found = true
+    if picked == "today" { due = who.today.clone() }
+    else if picked == "tomorrow" { due = date_add_days(who.today.clone(), 1) }
+    else if picked == "next_week" { due = date_add_days(who.today.clone(), 7) }
+    else if picked == "none" { due_none = true }
+    else if picked == "pick" && action_is_iso_date(picked_date.clone()) { due = picked_date.clone() }
+    else { found = false }
+    if !found { return BulkResult { toast: "Pick a due date.", done: false } }
+    web_tasks_reschedule_many(o, who.ws, who.uid, ids, if due_none { "" } else { due }, who.now)?
+    let count = bulk_task_count(ids.len().to_i64())
+    if due_none {
+        BulkResult { toast: "Cleared the due date on ${count}.", done: true }
+    } else {
+        BulkResult { toast: "Set ${count} due ${short_date(due, who.today)}.", done: true }
+    }
+}
+
+fn bulk_status(o: cf.Durable, who: ActionWho, ids: Vec<i64>, complete: bool, status: str) -> BulkResult needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let statuses = action_statuses(who.ws)?
+    let done_slug = "done"
+    for row in statuses {
+        if row.is_done { done_slug = row.slug.clone(); break }
+    }
+    let wanted = if complete { done_slug } else { status }
+    let status_name = ""
+    for row in statuses {
+        if row.slug == wanted { status_name = row.name.clone(); break }
+    }
+    if status_name.len() == 0 { return BulkResult { toast: "Pick a status.", done: false } }
+    let moved_ok = web_tasks_move_many(o, who.ws, who.uid, ids, wanted, "web", who.now, who.now_epoch, who.local_date)?
+    let count = bulk_task_count(ids.len().to_i64())
+    if !moved_ok {
+        return BulkResult { toast: "That status isn't in this workspace.", done: false }
+    }
+    if complete {
+        BulkResult { toast: "Completed ${count}.", done: true }
+    } else {
+        BulkResult { toast: "Moved ${count} to ${status_name}.", done: true }
+    }
+}
+
+fn bulk_finish(o: cf.Durable, who: ActionWho, board_ws: i64, kind: str, result: BulkResult, select_done: bool) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let parts: Vec<(str, str)> = [("vtodoToast", json_quote(result.toast, true))]
+    if select_done && result.done { parts.push(("vtodoSelectDone", "true")) }
+    let trigger = action_json_header(parts)
+    let snapshot = who.page(o, "list", board_ws)?
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .Bulk { kind: kind.clone(), toast: result.toast.clone(), done: result.done, trigger: trigger },
+        snapshot: snapshot,
+    })
+}
+
+pub fn action_bulk(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let input = read_bulk(req.form)
+    let board_ws = bulk_board(o, who, input.board_id)?
+    let .Some(kind) = parse_bulk_kind(input.bulk_action) else {
+        return plain_error_answer(422, "Pick something to do with them.")
+    }
+    let ids: Vec<i64> = if input.task_ids.len() > 0 && board_ws == who.ws {
+        action_tasks_in_order(who.ws, input.task_ids)?
+    } else {
+        []
+    }
+    if ids.len() == 0 {
+        return bulk_finish(o, who, board_ws, "bulk", BulkResult { toast: "None of those tasks are here any more.", done: false }, true)?
+    }
+    let result = match kind {
+        .Move => bulk_move(o, who, board_ws, ids, input.destination)?,
+        .Due => bulk_due(o, who, ids, input.due, input.due_date)?,
+        .Status => bulk_status(o, who, ids, false, input.status)?,
+        .Complete => bulk_status(o, who, ids, true, input.status)?,
+    }
+    bulk_finish(o, who, board_ws, "bulk", result, true)?
+}
+
+pub fn action_list_move_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let input = read_bulk(req.form)
+    let board_ws = bulk_board(o, who, input.board_id)?
+    let ids: Vec<i64> = if input.task_ids.len() > 0 {
+        action_tasks_in_order(who.ws, input.task_ids)?
+    } else {
+        []
+    }
+    let result = bulk_move(o, who, board_ws, ids, input.destination)?
+    bulk_finish(o, who, board_ws, "list_move_workspace", result, false)?
+}

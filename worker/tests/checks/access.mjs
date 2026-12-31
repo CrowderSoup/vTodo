@@ -81,6 +81,10 @@ try {
 	eq(r.status, 404, "list nonexistent workspace 404");
 	r = await req(mf, `${base}/api/v1/tasks/`, { headers: { ...H(1), "x-workspace-id": "garbage", ...frozen } });
 	eq(r.status, 404, "garbage workspace header 404");
+	// One query may bind 100 values: many tags, with every other filter on, must stay under it.
+	const manyTags = Array.from({ length: 80 }, (_, n) => `exclude_tags=none${n}`).join("&");
+	r = await req(mf, `${base}/api/v1/tasks/?open=1&claimable=1&${manyTags}`, { headers: { ...H(1, ws), ...frozen } });
+	ok(r.status === 200 && r.json.some((t) => t.id === t1.id), `80 tag filters at once: ${r.status} ${r.text?.slice(0, 200)}`);
 	// ?format=api answers with a page: what people wrote is text in it, not HTML.
 	const odd = await create(1, ws, { title: "<script>alert(1)</script>" });
 	r = await req(mf, `${base}/api/v1/tasks/${odd.id}/?format=api`, { headers: { ...H(1, ws), ...frozen } });

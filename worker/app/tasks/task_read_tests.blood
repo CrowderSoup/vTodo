@@ -1,0 +1,372 @@
+/// Access, workspace counts, task history and the filtered task list.
+namespace vtodo
+
+test "workspace access follows accounts, roles, the header, stored choice and solo counts" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, TasksTestStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_agent(4, 1, "alice-agent", "Helper")?
+        add_row("users_user", [
+            ("id", "5"), ("username", "'off'"), ("display_name", "'Off'"), ("is_active", "0"),
+            ("kind", "'human'"), ("timezone", "'UTC'"),
+        ])?
+        assert account_of(o, 1)? == 1
+        assert account_of(o, 4)? == 1
+        assert account_of(o, 5)? == 0
+        assert account_of(o, 99)? == 0
+        assert membership_role(o, 1, 20)? == "owner"
+        assert membership_role(o, 2, 20)? == "member"
+        assert membership_role(o, 3, 20)? == "viewer"
+        // An agent acts as its parent and never holds owner powers.
+        assert membership_role(o, 4, 20)? == "member"
+        assert membership_role(o, 1, 30)? == "owner"
+        assert membership_role(o, 5, 10)? == ""
+        assert personal_ws(o, 1)? == 10
+        assert personal_ws(o, 4)? == 10
+        assert personal_ws(o, 99)? == 0
+        let spaces = workspaces_of(o, 1)?
+        assert spaces.len() == 3
+        assert spaces[0].ws_id == 10 && spaces[0].kind == "personal" && spaces[0].role == "owner"
+        assert spaces[0].can_write && spaces[0].can_admin
+        assert spaces[1].ws_id == 20 && spaces[1].role == "owner"
+        let agent_spaces = workspaces_of(o, 4)?
+        assert agent_spaces.len() == 3
+        assert agent_spaces[1].role == "member"
+        assert agent_spaces[1].can_write && !agent_spaces[1].can_admin
+        let active = resolve_active_workspace(o, 1, "20".clone(), 0)?
+        assert active.found && !active.changed && active.ws_id == 20
+        assert resolve_active_workspace(o, 1, "abc".clone(), 0)?.found == false
+        assert resolve_active_workspace(o, 1, "99".clone(), 0)?.found == false
+        let stored = resolve_active_workspace(o, 1, "".clone(), 30)?
+        assert stored.found && !stored.changed && stored.ws_id == 30
+        let fallback = resolve_active_workspace(o, 1, "".clone(), 99)?
+        assert fallback.found && fallback.changed && fallback.ws_id == 10
+        let personal = resolve_active_workspace(o, 1, "".clone(), 0)?
+        assert personal.found && personal.changed && personal.ws_id == 10
+        assert can_be_assigned(o, 20, 2)?
+        assert !can_be_assigned(o, 20, 3)?
+        assert !can_be_assigned(o, 20, 5)?
+        assert !can_be_assigned(o, 20, 99)?
+        assert can_be_assigned(o, 20, 4)?
+        // Counts come from the count key and refresh rebuilds them from the rows.
+        assert ws_count_read(o, 20)? == 0
+        assert o.get("t10:ws_task_count:20")? == .Some("0")
+        tasks_test_task(1, "A", 20, 1, "todo")?
+        assert ws_count_after_insert(o, 20)? == 1
+        assert o.get("t10:ws_task_count:20")? == .Some("1")
+        ws_count_set(o, 20, -5)?
+        assert o.get("t10:ws_task_count:20")? == .Some("0")
+        tasks_test_task(2, "B", 20, 1, "todo")?
+        tasks_test_task(3, "C", 30, 1, "todo")?
+        o.put("t10:ws_task_count:99", "7".clone())?
+        let refreshed = counts_refresh(o)?
+        assert refreshed.contains("\"ok\":true")
+        assert o.get("t10:ws_task_count:20")? == .Some("2")
+        assert o.get("t10:ws_task_count:30")? == .Some("1")
+        assert o.get("t10:ws_task_count:99")? is .None
+        // check_can_write answers with the active workspace or a refusal.
+        assert check_can_write(o, json_obj([("user_id", json_num(1)), ("workspace_id", json_num(20))]))?.contains("\"workspace_id\":20")
+        assert check_can_write(o, json_obj([("user_id", json_num(3)), ("workspace_id", json_num(20))]))?.contains("forbidden")
+        assert check_can_write(o, json_obj([("user_id", json_num(1)), ("workspace_id", json_num(99))]))?.contains("workspace_not_found")
+        assert check_can_write(o, json_obj([("user_id", json_num(1))]))?.contains("\"workspace_id\":10")
+        assert check_can_write(o, json_obj([("user_id", json_num(0))]))?.contains("workspace_not_found")
+    }
+}
+
+test "history lines keep who, what, truncated values and deleted tasks; task_activity labels fields" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_person(5, "nameless", "")?
+        tasks_test_task(1000, "History", 20, 1, "todo")?
+        add_row("tasks_taskfield", [
+            ("id", "1"), ("workspace_id", "20"), ("name", "'Waiting on'"), ("kind", "'person'"),
+            ("options", "'[]'"), ("ask_reason", "1"), ("order", "0"), ("created_at", "''"),
+        ])?
+        let long = "a".repeat(300)
+        record_activity(ActivityNote {
+            task_id: 1000, task_owner: 1, workspace_id: 20, actor_id: 0, source: "API".clone(),
+            action: "updated".clone(), field: "notes".clone(), old: long.clone(), new: "short".clone(),
+            now: "2027-01-15T08:00:00Z".clone(),
+        })?
+        add_activity(o, 1000, 1000, 1, 20, 1, "Web".clone(), "updated".clone(), "title".clone(), "a".clone(), "b".clone(), "2027-01-15T08:00:10Z".clone())?
+        record_activity(ActivityNote {
+            task_id: 1000, task_owner: 0, workspace_id: 20, actor_id: 5, source: "web".clone(),
+            action: "updated".clone(), field: "field:1".clone(), old: "first".clone(), new: "second".clone(),
+            now: "2027-01-15T08:01:00Z".clone(),
+        })?
+        record_activity(ActivityNote {
+            task_id: 1000, task_owner: 1, workspace_id: 20, actor_id: 2, source: "web".clone(),
+            action: "updated".clone(), field: "field:99".clone(), old: "x".clone(), new: "y".clone(),
+            now: "2027-01-15T08:02:00Z".clone(),
+        })?
+        let stored_rows = sql"SELECT source, action, field, old_value, new_value, actor_id, user_id FROM tasks_taskactivity WHERE task_pk = 1000 ORDER BY id".query_as<TasksTestActivity>()?
+        assert stored_rows.len() == 4
+        assert stored_rows[0].source == "api"
+        assert stored_rows[0].actor_id is .None && stored_rows[0].user_id == .Some(1)
+        assert std.text.char_count(stored_rows[0].old_value.clone()) == 255 && stored_rows[0].old_value.ends_with("…")
+        assert stored_rows[1].source == "web" && stored_rows[1].field == "title"
+        assert stored_rows[2].source == "web" && stored_rows[2].actor_id == .Some(5) && stored_rows[2].user_id is .None
+        let out = task_activity(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(20)), ("task_pk", json_num(1000))]))?
+        let list = parse_json(out) ?? std.json.Value.Null
+        let .List { items } = list else { assert false; return }
+        assert items.len() == 4
+        let a = items[0].clone()
+        assert i64_arg(a.clone(), "task", 0) == 1000
+        assert json_at(a.clone(), "actor") is .Null && json_at(a.clone(), "actor_name") is .Null
+        assert str_arg(a.clone(), "source", "") == "api"
+        assert str_arg(a.clone(), "action", "") == "updated"
+        assert str_arg(a.clone(), "field", "") == "notes"
+        assert str_arg(a.clone(), "field_label", "") == "notes"
+        assert str_arg(a.clone(), "old_value", "") == stored_rows[0].old_value
+        assert str_arg(a.clone(), "new_value", "") == "short"
+        assert str_arg(a.clone(), "created_at", "") == "2027-01-15T08:00:00Z"
+        let b = items[1].clone()
+        assert i64_arg(b.clone(), "actor", 0) == 1
+        assert str_arg(b.clone(), "actor_name", "") == "Alice"
+        assert str_arg(b, "field_label", "") == "title"
+        let c = items[2].clone()
+        assert i64_arg(c.clone(), "actor", 0) == 5
+        assert str_arg(c.clone(), "actor_name", "") == "nameless"
+        assert str_arg(c.clone(), "field", "") == "field:1"
+        assert str_arg(c.clone(), "field_label", "") == "Waiting on"
+        assert str_arg(c.clone(), "old_value", "") == "first"
+        assert str_arg(c.clone(), "new_value", "") == "second"
+        let d = items[3].clone()
+        assert i64_arg(d.clone(), "actor", 0) == 2
+        assert str_arg(d.clone(), "actor_name", "") == "Bob"
+        assert str_arg(d.clone(), "field", "") == "field:99"
+        assert str_arg(d, "field_label", "") == "a field"
+        // Deleting the task keeps its history under its old task number.
+        delete_task(o, TaskDelete { task_id: 1000, actor_id: 1, workspace_id: 20, source: "web".clone(), now: "2027-01-15T08:05:00Z".clone() })?
+        let gone = task_activity(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(20)), ("task_pk", json_num(1000))]))?
+        let gl = parse_json(gone) ?? std.json.Value.Null
+        let .List { items: gi } = gl else { assert false; return }
+        assert gi.len() == 5
+        assert str_arg(gi[4].clone(), "action", "") == "deleted"
+        // A task with no history still exists; an unknown one is not found.
+        tasks_test_task(1001, "Quiet", 20, 1, "todo")?
+        assert task_activity(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(20)), ("task_pk", json_num(1001))]))? == "[]"
+        assert task_activity(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(20)), ("task_pk", json_num(9999))]))?.contains("generic_not_found")
+        assert task_activity(o, json_obj([("viewer_id", json_num(0)), ("workspace_id", json_num(20)), ("task_pk", json_num(1001))]))?.contains("generic_not_found")
+        assert task_activity(o, json_obj([("viewer_id", json_num(99)), ("workspace_id", json_num(20)), ("task_pk", json_num(1001))]))?.contains("workspace_not_found")
+    }
+}
+
+test "the task list filters by project, assignee, claim, open state, tags and fields" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_project(50, 20, "Alpha", false)?
+        add_row("tasks_taskfield", [
+            ("id", "1"), ("workspace_id", "20"), ("name", "'Priority'"), ("kind", "'select'"),
+            ("options", "'[{\"id\":\"p1\",\"label\":\"Critical\",\"color\":\"rose\"}]'"),
+            ("ask_reason", "0"), ("order", "0"), ("created_at", "''"),
+        ])?
+        add_row("tasks_taskfield", [
+            ("id", "2"), ("workspace_id", "20"), ("name", "'Score'"), ("kind", "'number'"),
+            ("options", "'[]'"), ("ask_reason", "0"), ("order", "1"), ("created_at", "''"),
+        ])?
+        add_row("tasks_taskfield", [
+            ("id", "4"), ("workspace_id", "20"), ("name", "'Waiting'"), ("kind", "'person'"),
+            ("options", "'[]'"), ("ask_reason", "1"), ("order", "2"), ("created_at", "''"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "1100"), ("title", "'First'"), ("notes", "''"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-1100'"), ("tags", "'[\"home\",\"urgent\"]'"),
+            ("field_values", "'{\"f1\":\"p1\",\"f2\":5,\"f4\":2}'"), ("field_reasons", "'{\"f4\":\"because\"}'"),
+            ("status", "'todo'"), ("order", "0"), ("due_date", "'2026-01-02'"), ("due_time", "'09:00:00'"),
+            ("duration_minutes", "30"), ("recurrence_days", "7"), ("recurrence_from", "'due_date'"),
+            ("project_id", "50"), ("assignee_id", "2"), ("claimed_by_id", "1"), ("claim_expires_at", "'2020-01-01T00:00:00Z'"),
+            ("created_at", "'2026-01-01T00:00:00.000000Z'"), ("updated_at", "'2026-01-01T00:00:00.000000Z'"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "1101"), ("title", "'Second'"), ("notes", "''"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-1101'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'done'"), ("order", "1"), ("completed_at", "'2026-02-01T00:00:00.000000Z'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "1102"), ("title", "'Third'"), ("notes", "''"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-1102'"), ("tags", "'[\"work\"]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'todo'"), ("order", "2"), ("is_archived", "1"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "1103"), ("title", "'Fourth'"), ("notes", "''"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-1103'"), ("tags", "'[\"home\"]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'in_progress'"), ("order", "3"), ("assignee_id", "1"),
+            ("claimed_by_id", "2"), ("claim_expires_at", "'2030-01-01T00:00:00.000000Z'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        add_row("tasks_taskdependency", [
+            ("created_at", "'2026-01-02T00:00:00Z'"), ("blocker_id", "1103"), ("blocked_id", "1100"),
+        ])?
+        add_row("tasks_taskdependency", [
+            ("created_at", "'2026-01-03T00:00:00Z'"), ("blocker_id", "1102"), ("blocked_id", "1100"),
+        ])?
+        add_row("tasks_taskdependency", [
+            ("created_at", "'2026-01-04T00:00:00Z'"), ("blocker_id", "1100"), ("blocked_id", "1101"),
+        ])?
+
+        let all_out = tasks_filtered(o, tasks_test_list_args("".clone()))?
+        let all_ids = tasks_test_list_ids(all_out.clone())
+        assert all_ids.len() == 4
+        assert all_ids[0] == 1100 && all_ids[1] == 1101 && all_ids[2] == 1102 && all_ids[3] == 1103
+        let all_list = parse_json(all_out.clone()) ?? std.json.Value.Null
+        let .List { items } = all_list.clone() else { assert false; return }
+        let first = items[0].clone()
+        assert str_arg(first.clone(), "title", "") == "First"
+        assert str_arg(first.clone(), "status", "") == "todo"
+        assert i64_arg(first.clone(), "order", -1) == 0
+        assert str_arg(first.clone(), "due_date", "") == "2026-01-02"
+        assert str_arg(first.clone(), "due_time", "") == "09:00:00"
+        assert i64_arg(first.clone(), "duration_minutes", -1) == 30
+        assert json_encode_value(json_at(first.clone(), "tags"), false) == "[\"home\",\"urgent\"]"
+        assert i64_arg(first.clone(), "project", 0) == 50
+        assert str_arg(first.clone(), "project_name", "") == "Alpha"
+        assert i64_arg(first.clone(), "assignee", 0) == 2
+        assert str_arg(first.clone(), "assignee_name", "") == "Bob"
+        assert (value_bool(json_at(first.clone(), "is_mine")) ?? true) == false
+        assert json_at(first.clone(), "claimed_by") is .Null
+        assert json_at(first.clone(), "claim_expires_at") is .Null
+        assert value_bool(json_at(first.clone(), "is_blocked")) ?? false
+        let bd = json_at(first.clone(), "blocked_by")
+        let .List { items: bdi } = bd else { assert false; return }
+        assert bdi.len() == 2
+        assert i64_arg(bdi[0].clone(), "id", 0) == 1103
+        assert (value_bool(json_at(bdi[0].clone(), "is_done")) ?? true) == false
+        assert i64_arg(bdi[1].clone(), "id", 0) == 1102
+        assert (value_bool(json_at(bdi[1].clone(), "is_done")) ?? false) == true
+        let bl = json_at(first.clone(), "blocks")
+        let .List { items: bli } = bl else { assert false; return }
+        assert bli.len() == 1 && i64_arg(bli[0].clone(), "id", 0) == 1101 && (value_bool(json_at(bli[0].clone(), "is_done")) ?? false)
+        assert i64_arg(first.clone(), "recurrence_days", 0) == 7
+        assert str_arg(first.clone(), "recurrence_from", "") == "due_date"
+        assert str_arg(first.clone(), "created_at", "") == "2026-01-01T00:00:00Z"
+        assert str_arg(first.clone(), "updated_at", "") == "2026-01-01T00:00:00Z"
+        assert json_at(first.clone(), "completed_at") is .Null
+        assert json_encode_value(json_at(first.clone(), "custom_fields"), false) == "{\"Priority\":\"Critical\",\"Score\":\"5\",\"Waiting\":\"Bob\"}"
+        assert json_encode_value(json_at(first.clone(), "field_reasons"), false) == "{\"Waiting\":\"because\"}"
+        // Unassigned tasks owned by the viewer are theirs; completed_at keeps its UTC text.
+        let second = items[1].clone()
+        assert value_bool(json_at(second.clone(), "is_mine")) ?? false
+        assert str_arg(second, "completed_at", "") == "2026-02-01T00:00:00Z"
+        // Filters in the query string.
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("project=inbox".clone()))?), [1101, 1102, 1103])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("project=50".clone()))?), [1100])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("assignee=me".clone()))?), [1103])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("assignee=none".clone()))?), [1101, 1102])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("assignee=2".clone()))?), [1100])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("claimable=1".clone()))?), [1100, 1101, 1102])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("open=1".clone()))?), [1100, 1103])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("status=done".clone()))?), [1101])
+        let many_home = tasks_test_repeated_query("tags=home".clone(), 90)
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args(many_home))?), [1100, 1103])
+        let both = tasks_test_repeated_query("tags=home".clone(), 89)
+        both.push("&tags=urgent")
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args(both))?), [1100])
+        let no_home = tasks_test_repeated_query("exclude_tags=home".clone(), 90)
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args(no_home))?), [1101, 1102])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("field=Priority=Critical".clone()))?), [1100])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("field=Score=5".clone()))?), [1100])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("field=Waiting=Bob".clone()))?), [1100])
+        assert tasks_test_same_ids(tasks_test_list_ids(tasks_filtered(o, tasks_test_list_args("field=Priority=".clone()))?), [1101, 1102, 1103])
+        assert tasks_filtered(o, tasks_test_list_args("project=x".clone()))?.contains("bad_filter_project")
+        assert tasks_filtered(o, tasks_test_list_args("assignee=x".clone()))?.contains("bad_filter_assignee")
+        assert tasks_filtered(o, tasks_test_list_args("field=Priority".clone()))?.contains("Use \\\"Name=Value\\\"")
+        assert tasks_filtered(o, tasks_test_list_args("field=Nope=x".clone()))?.contains("No field called Nope")
+        assert tasks_filtered(o, tasks_test_list_args("field=Priority=Nope".clone()))?.contains("Priority is one of: Critical.")
+        // Counts of queries are reported for the caller who traces them.
+        let trace = json_obj([
+            ("viewer_id", json_num(1)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:00:00Z")), ("query", json_str("")), ("trace_queries", "true"),
+        ])
+        let traced = tasks_filtered(o, trace)?
+        let tv = parse_json(traced) ?? std.json.Value.Null
+        assert (value_bool(json_at(tv.clone(), "ok")) ?? false) && i64_arg(tv.clone(), "tasks", -1) == 4
+        assert i64_arg(tv, "queries", -1) == 9
+        let trace_person = json_obj([
+            ("viewer_id", json_num(1)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:00:00Z")), ("query", json_str("field=Waiting=Bob")), ("trace_queries", "true"),
+        ])
+        assert i64_arg(parse_json(tasks_filtered(o, trace_person)?) ?? std.json.Value.Null, "queries", -1) == 10
+        // Who may see the list.
+        assert tasks_filtered(o, json_obj([("viewer_id", json_num(0)), ("workspace_id", json_num(20))]))?.contains("workspace_not_found")
+        assert tasks_filtered(o, json_obj([("viewer_id", json_num(99)), ("workspace_id", json_num(20))]))?.contains("workspace_not_found")
+        assert tasks_filtered(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(99))]))?.contains("workspace_not_found")
+        assert tasks_test_list_ids(tasks_filtered(o, json_obj([("viewer_id", json_num(3)), ("workspace_id", json_num(20))]))?).len() == 4
+    }
+}
+
+fn tasks_test_list_ids(text: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let v = parse_json(text) ?? std.json.Value.Null
+    let .List { items } = v else { return out }
+    for i in 0..items.len() { out.push(i64_arg(items[i].clone(), "id", -1)) }
+    out
+}
+
+fn tasks_test_repeated_query(part: str, times: i64) -> str {
+    let out = ""
+    for i in 0..times {
+        if i > 0 { out.push("&") }
+        out.push(part.clone())
+    }
+    out
+}
+
+fn tasks_test_list_args(query: str) -> str {
+    json_obj([
+        ("viewer_id", json_num(1)), ("workspace_id", json_num(20)),
+        ("now", json_str("2027-01-15T08:00:00Z")), ("query", json_str(query)),
+    ])
+}
+
+fn tasks_test_same_ids(got: Vec<i64>, want: [i64]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+test "task_get answers only for a task in the active workspace and shows a live claim" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_task(1200, "Read me", 20, 1, "todo")?
+        add_row("tasks_task", [
+            ("id", "1201"), ("title", "'Claimed'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-1201'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'todo'"), ("claimed_by_id", "2"), ("claim_expires_at", "'2030-01-01T00:00:00.000000Z'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let ok = task_get(o, json_obj([
+            ("task_id", json_num(1200)), ("viewer_id", json_num(1)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:00:00Z")),
+        ]))?
+        assert ok.contains("\"ok\":true")
+        let claimed = task_get(o, json_obj([
+            ("task_id", json_num(1201)), ("viewer_id", json_num(1)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:00:00Z")),
+        ]))?
+        let cv = parse_json(claimed) ?? std.json.Value.Null
+        let task = json_at(cv, "task")
+        assert i64_arg(task.clone(), "claimed_by", 0) == 2
+        assert str_arg(task.clone(), "claimed_by_name", "") == "Bob"
+        assert str_arg(task.clone(), "claim_expires_at", "") == "2030-01-01T00:00:00Z"
+        assert task_get(o, json_obj([("task_id", json_num(99)), ("viewer_id", json_num(1)), ("workspace_id", json_num(20))]))?.contains("task_not_found")
+        assert task_get(o, json_obj([("task_id", json_num(1200)), ("viewer_id", json_num(0)), ("workspace_id", json_num(20))]))?.contains("task_not_found")
+        assert task_get(o, json_obj([("task_id", json_num(1200)), ("viewer_id", json_num(1)), ("workspace_id", json_num(99))]))?.contains("workspace_not_found")
+        assert task_get(o, json_obj([("task_id", json_num(1200)), ("viewer_id", json_num(1)), ("workspace_id", json_num(30))]))?.contains("task_not_found")
+        // In a solo workspace even someone else's unassigned task reads as mine.
+        tasks_test_task(1202, "Solo", 10, 2, "todo")?
+        let solo_out = task_get(o, json_obj([
+            ("task_id", json_num(1202)), ("viewer_id", json_num(1)), ("workspace_id", json_num(10)),
+            ("now", json_str("2027-01-15T08:00:00Z")),
+        ]))?
+        let sv = parse_json(solo_out) ?? std.json.Value.Null
+        assert value_bool(json_at(json_at(sv, "task"), "is_mine")) ?? false
+        // The tasks_all operation goes through the same list.
+        assert tasks_test_list_ids(tasks_all(o, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(20))]))?).len() == 2
+    }
+}

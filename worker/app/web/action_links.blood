@@ -1,0 +1,83 @@
+/// "Blocked by" and "Blocks" from the task panel. Links are a typed rule, called directly.
+namespace vtodo
+
+pub fn action_dependency(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let form = req.form
+    let input = read_dependency(form)
+    let task_id = input.task_id
+    let ws = who.ws
+    if action_task_in_active(task_id, ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let other = dependency_other(task_id, input.task, ws)?
+    let problem = if other <= 0 {
+        "Pick a task in this workspace, by its # or title."
+    } else if input.direction != "blocked_by" && input.direction != "blocks" {
+        "Say \"blocked_by\" or \"blocks\"."
+    } else {
+        let blocker = if input.direction == "blocked_by" { other } else { task_id }
+        let blocked = if input.direction == "blocked_by" { task_id } else { other }
+        let ask = LinkIn {
+            blocker_id: blocker, blocked_id: blocked, actor_id: who.uid, workspace_id: ws,
+            source: "web", now: who.now.clone(),
+        }
+        try {
+            if input.op == "remove" { unlink_tasks(o, ask)? } else { let _ = link_tasks(o, ask)? }
+            ""
+        } catch {
+            LinkRefused { why } => {
+                if why == .Forbidden { fail Refused { status: 403, message: why.in_words() } }
+                why.in_words()
+            },
+            _ => ?,
+        }
+    }
+    let context = who.task_panel(o, task_id)?
+    if problem.len() > 0 {
+        let reply = PanelReply {
+            kind: "dependency", mode: .Some("error"), task_id: task_id,
+            context: .Some(json_text(context)), link_error: .Some(problem),
+            view: .Some(who.view.clone()), http_status: .Some(200), session_changed: false,
+        }
+        return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    }
+    let pr = PanelReply {
+        kind: "dependency", mode: .Some("success"), task_id: task_id,
+        context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
+        touched_pks: .Some([task_id, other]), session_changed: false,
+    }
+    let snapshot = who.add_page(o, mut pr)?
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+}
+
+/// The task a typed reference names in this workspace: `#12` or a title that matches once.
+fn dependency_other(task_id: i64, raw: str, ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let start = if raw.starts_with("#") { 1 } else { 0 }
+    let end = start
+    while end < raw.len() {
+        let c = raw.byte(end)
+        if c >= 48 && c <= 57 { end += 1 } else { break }
+    }
+    if end > start {
+        let boundary = true
+        if end < raw.len() {
+            let c = raw.byte(end)
+            let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+            if word { boundary = false }
+        }
+        if boundary {
+            let want = parse_int(raw[start..end], 0)
+            if action_task_in_workspace(want, ws)? { return want }
+            return 0
+        }
+    }
+    if raw.len() == 0 { return 0 }
+    let title = lower_unicode(raw)
+    let found: i64 = 0
+    for cand in action_open_task_titles(ws, task_id)? {
+        if lower_unicode(vsuite.trim(cand.title)) == title {
+            if found != 0 { return 0 }
+            found = cand.id
+        }
+    }
+    found
+}

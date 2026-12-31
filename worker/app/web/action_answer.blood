@@ -1,0 +1,230 @@
+/// The typed answer of a web action, the refusal rules raise, and the one place they become JSON.
+namespace vtodo
+
+/// JSON made elsewhere, passed on as it is.
+pub struct JsonText {
+    pub text: str = "null"
+}
+
+pub fn json_text(text: str) -> JsonText { JsonText { text: text.clone() } }
+
+/// A rule turned the request away. `status` as the Worker shows it; 0 is a bare error code.
+pub struct Refused {
+    pub status: i64 = 0
+    pub message: str = ""
+}
+
+/// What an action refused with, or what it did.
+pub enum ActionAnswer {
+    /// A 401/403/404/422 and the like, not kept as a receipt.
+    Failed { status: i64, message: str }
+    /// `{"ok":false,"error":code}`, not kept as a receipt.
+    RawFailed { code: str }
+    /// The answer to OPTIONS, not kept as a receipt.
+    Options { allow: str }
+    /// A method the view doesn't have, not kept as a receipt.
+    NotAllowed { allow: str }
+    /// Something was done; kept as a receipt.
+    Done(ActionReply)
+    /// An answer already made JSON: a kept receipt given again, or saved for a repeat.
+    Replay(JsonText)
+}
+
+pub struct ActionReply {
+    pub status: i64 = 200
+    pub body: ReplyBody
+    pub snapshot: JsonText = JsonText {}
+}
+
+pub enum ReplyBody {
+    /// A change to the filter, layout, a saved view or a lane.
+    View { kind: str, in_menu: Option<bool>, view: str, session_changed: bool }
+    /// A task, its panel or a comment.
+    Panel(PanelReply)
+    /// A comment whose files still have to go to vUpload.
+    CommentFiles(CommentFilesReply)
+    /// A bulk change on the List.
+    Bulk { kind: str, toast: str, done: bool, trigger: str }
+    /// A sentence in a page of its own.
+    PlainError { http_status: i64, body: str }
+    /// A toast over an empty answer.
+    EmptyWithTrigger { trigger: str }
+    /// The 204 that ends a reorder.
+    Reorder
+}
+
+/// The action object of everything that answers about a task or a comment.
+pub struct PanelReply {
+    pub kind: str = ""
+    pub mode: Option<str> = .None
+    pub task_id: i64 = 0
+    pub context: Option<JsonText> = .None
+    pub comment_error: Option<str> = .None
+    pub form_error: Option<str> = .None
+    pub link_error: Option<str> = .None
+    pub toast: Option<str> = .None
+    pub task: Option<JsonText> = .None
+    pub view: Option<str> = .None
+    pub http_status: Option<i64> = .None
+    pub include_panel: bool = false
+    pub session_changed: bool = false
+    pub comment_id: Option<i64> = .None
+    pub touched_pks: Option<Vec<i64>> = .None
+    pub mywork: Option<JsonText> = .None
+    pub calendar: Option<JsonText> = .None
+    pub before_snapshot: Option<JsonText> = .None
+    pub target_name: Option<str> = .None
+    pub target_id: Option<i64> = .None
+    pub project_id: Option<i64> = .None
+    pub project_name: Option<str> = .None
+}
+
+pub struct CommentFilesReply {
+    pub task_id: i64 = 0
+    pub comment_id: i64 = 0
+    pub body: str = ""
+    pub file_ids: Vec<str> = []
+    pub pre_errors: Vec<str> = []
+    pub user_id: i64 = 0
+    pub workspace_id: i64 = 0
+}
+
+/// Whether this answer is kept, so a lost answer can be given again.
+pub fn action_answer_kept(a: ActionAnswer) -> bool {
+    match a {
+        .Done(_) => true,
+        _ => false,
+    }
+}
+
+fn paired_ints(xs: Vec<i64>) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push(json_num(x)) }
+    json_list(parts)
+}
+
+fn push_text_field(mut pairs: Vec<(str, str)>, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), json_str(v))),
+        .None => {},
+    }
+}
+
+fn push_num_field(mut pairs: Vec<(str, str)>, key: str, value: Option<i64>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), json_num(v))),
+        .None => {},
+    }
+}
+
+fn push_raw_field(mut pairs: Vec<(str, str)>, key: str, value: Option<JsonText>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), v.text.clone())),
+        .None => {},
+    }
+}
+
+fn panel_reply_json(move p: PanelReply) -> str {
+    let pairs: Vec<(str, str)> = [("kind", json_str(p.kind)), ("task_id", json_num(p.task_id))]
+    push_text_field(mut pairs, "mode", p.mode)
+    push_raw_field(mut pairs, "context", p.context)
+    push_text_field(mut pairs, "comment_error", p.comment_error)
+    push_text_field(mut pairs, "form_error", p.form_error)
+    push_text_field(mut pairs, "link_error", p.link_error)
+    push_text_field(mut pairs, "toast", p.toast)
+    push_raw_field(mut pairs, "task", p.task)
+    push_text_field(mut pairs, "view", p.view)
+    push_num_field(mut pairs, "http_status", p.http_status)
+    if p.include_panel { pairs.push(("include_panel", "true")) }
+    pairs.push(("session_changed", json_bool(p.session_changed)))
+    push_num_field(mut pairs, "comment_id", p.comment_id)
+    match p.touched_pks {
+        .Some(v) => pairs.push(("touched_pks", paired_ints(v))),
+        .None => {},
+    }
+    push_raw_field(mut pairs, "mywork", p.mywork)
+    push_raw_field(mut pairs, "calendar", p.calendar)
+    push_raw_field(mut pairs, "before_snapshot", p.before_snapshot)
+    push_text_field(mut pairs, "target_name", p.target_name)
+    push_num_field(mut pairs, "target_id", p.target_id)
+    push_num_field(mut pairs, "project_id", p.project_id)
+    push_text_field(mut pairs, "project_name", p.project_name)
+    json_obj(pairs)
+}
+
+fn comment_files_json(c: CommentFilesReply) -> str {
+    json_obj([
+        ("kind", json_str("comment_files_pending")),
+        ("task_id", json_num(c.task_id)),
+        ("comment_id", json_num(c.comment_id)),
+        ("body", json_str(c.body)),
+        ("file_ids", json_strings(c.file_ids)),
+        ("pre_errors", json_strings(c.pre_errors)),
+        ("user_id", json_num(c.user_id)),
+        ("workspace_id", json_num(c.workspace_id)),
+        ("http_status", json_num(200)),
+        ("session_changed", json_bool(false)),
+    ])
+}
+
+fn reply_body_json(move b: ReplyBody) -> str {
+    match b {
+        .View { kind, in_menu, view, session_changed } => {
+            let pairs: Vec<(str, str)> = [("kind", json_str(kind))]
+            match in_menu {
+                .Some(v) => pairs.push(("in_menu", json_bool(v))),
+                .None => {},
+            }
+            pairs.push(("view", json_str(view)))
+            pairs.push(("session_changed", json_bool(session_changed)))
+            json_obj(pairs)
+        },
+        .Panel(p) => panel_reply_json(p),
+        .CommentFiles(c) => comment_files_json(c),
+        .Bulk { kind, toast, done, trigger } => json_obj([
+            ("kind", json_str(kind)),
+            ("toast", json_str(toast)),
+            ("done", json_bool(done)),
+            ("trigger", json_str(trigger)),
+            ("view", json_str("list")),
+            ("session_changed", json_bool(false)),
+        ]),
+        .PlainError { http_status, body } => json_obj([
+            ("kind", json_str("__plain_error")),
+            ("http_status", json_num(http_status)),
+            ("body", json_str(body)),
+            ("session_changed", json_bool(false)),
+        ]),
+        .EmptyWithTrigger { trigger } => json_obj([
+            ("kind", json_str("__empty_with_trigger")),
+            ("trigger", json_str(trigger)),
+            ("http_status", json_num(200)),
+            ("session_changed", json_bool(false)),
+        ]),
+        .Reorder => json_obj([("kind", json_str("reorder"))]),
+    }
+}
+
+/// The only place an action's answer is turned into JSON.
+pub fn action_answer_text(move a: ActionAnswer) -> str {
+    match a {
+        .Failed { status, message } => json_obj([("ok", "false"), ("status", json_num(status)), ("error", json_str(message))]),
+        .RawFailed { code } => json_err(code),
+        .Options { allow } => json_obj([
+            ("ok", "true"), ("status", json_num(200)),
+            ("action", json_obj([("kind", json_str("__options")), ("allow", json_str(allow))])),
+            ("snapshot", "null"),
+        ]),
+        .NotAllowed { allow } => json_obj([
+            ("ok", "true"), ("status", json_num(405)),
+            ("action", json_obj([("kind", json_str("__not_allowed")), ("allow", json_str(allow))])),
+            ("snapshot", "null"),
+        ]),
+        .Done(r) => json_obj([
+            ("ok", "true"), ("status", json_num(r.status)),
+            ("action", reply_body_json(r.body)),
+            ("snapshot", r.snapshot.text),
+        ]),
+        .Replay(t) => t.text,
+    }
+}

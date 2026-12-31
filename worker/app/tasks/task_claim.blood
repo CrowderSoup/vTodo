@@ -1,0 +1,209 @@
+/// Claiming tasks, releasing them, and taking the next one assigned to someone.
+namespace vtodo
+
+/// Who claims a task, and for how long.
+pub struct TaskClaim {
+    pub task_id: i64
+    pub actor_id: i64
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+    pub lease_seconds: i64 = 900
+}
+
+/// Who releases a task's claim.
+pub struct TaskRelease {
+    pub task_id: i64
+    pub actor_id: i64
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+}
+
+/// Who takes the next claimable task.
+pub struct TaskClaimNext {
+    pub actor_id: i64
+    pub workspace_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+    pub lease_seconds: i64 = 900
+}
+
+fn clamp_lease(secs: i64) -> i64 {
+    if secs < 30 { return 30 }
+    if secs > 86400 { return 86400 }
+    secs
+}
+
+fn lease_number(text: str) -> Option<i64> {
+    match try { std.num.parse_i64(text.clone())? } catch { _ => {
+        match try { std.num.parse_f64(text.clone())? } catch { _ => return .None } {
+            fv => return .Some(fv.to_i64()),
+        }
+    } } {
+        iv => return .Some(iv),
+    }
+}
+
+fn requested_lease(args: std.json.Value) -> Option<i64> {
+    if !has_arg(args.clone(), "lease_seconds") { return .Some(900) }
+    let v = json_at(args.clone(), "lease_seconds")
+    if v is .Null { return .Some(900) }
+    let secs: i64 = match v.clone() {
+        .Number { value } => match lease_number(value.text.clone()) {
+            .Some(x) => x,
+            .None => return .None,
+        },
+        .Str { value } => {
+            let s = vsuite.trim(value.clone())
+            if s.len() == 0 { return .Some(900) }
+            let is_float: bool = false
+            for i in 0..s.len() {
+                let c = s.byte(i)
+                if c == 46 || c == 101 || c == 69 { is_float = true }
+            }
+            if is_float { return .None }
+            match lease_number(s) {
+                .Some(x) => x,
+                .None => return .None,
+            }
+        },
+        _ => return .None,
+    }
+    .Some(clamp_lease(secs))
+}
+
+/// Claims a task for the actor, refusing while another live claim holds it.
+pub fn claim_task_by(o: cf.Durable, ask: TaskClaim) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let lease = clamp_lease(ask.lease_seconds)
+    let t = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
+    let ws = t.workspace_id
+    let holder = t.claimed_by_id ?? 0
+    let exp = t.claim_expires_at ?? ""
+    let held = holder > 0 && exp.len() > 0 && epoch_of(o, exp.clone())? > epoch_of(o, ask.now.clone())?
+    let renewing = held && holder == ask.actor_id
+    if held && holder != ask.actor_id {
+        let name = person_display_name(holder)?
+        fail TaskRefused { code: "claimed", detail: "Claimed by ${name} until ${exp}." }
+    }
+    let until = match epoch_stamp(ask.now_epoch + lease)? {
+        .Some(t) => t,
+        .None => ask.now.clone(),
+    }
+    save_task_claim(ask.task_id, ask.actor_id, until)?
+    if !renewing {
+        let owner = t.user_id ?? 0
+        add_activity(o, ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "claimed", "", "", "", ask.now.clone())?
+    }
+    let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now.clone())?
+    let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
+    saved
+}
+
+/// Clears a task's claim; an agent can't release someone else's live claim.
+pub fn release_task_by(o: cf.Durable, ask: TaskRelease) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let t = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
+    let ws = t.workspace_id
+    let holder = t.claimed_by_id ?? 0
+    let exp = t.claim_expires_at ?? ""
+    let held = holder > 0 && exp.len() > 0 && epoch_of(o, exp.clone())? > epoch_of(o, ask.now.clone())?
+    if held && holder != ask.actor_id {
+        if PersonRow.find(ask.actor_id)? is .Some(p) {
+            if p.kind == "agent" { fail task_no("claimed") }
+        }
+    }
+    clear_task_claim(ask.task_id)?
+    if held {
+        let owner = t.user_id ?? 0
+        add_activity(o, ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "released", "", "", "", ask.now.clone())?
+        let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now.clone())?
+    }
+    let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
+    saved
+}
+
+/// Takes the first claimable task assigned to the actor, or nothing when none is.
+pub fn claim_next_for(o: cf.Durable, ask: TaskClaimNext) -> Option<TaskRow> needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let lease = clamp_lease(ask.lease_seconds)
+    let ws = if ask.workspace_id > 0 { ask.workspace_id } else { personal_ws(o, ask.actor_id)? }
+    if ws <= 0 { fail task_no("workspace_not_found") }
+    let role = membership_role(o, ask.actor_id, ws)?
+    if role.len() == 0 { fail task_no("workspace_not_found") }
+    if !role_can_write(role) { fail task_no("forbidden") }
+    for tid in claim_candidates(ws, ask.actor_id, ask.now.clone())? {
+        let claim = TaskClaim {
+            task_id: tid, actor_id: ask.actor_id, workspace_id: ws,
+            source: ask.source.clone(), now: ask.now.clone(), now_epoch: ask.now_epoch, lease_seconds: lease,
+        }
+        try {
+            let saved = claim_task_by(o, claim)?
+            return .Some(saved)
+        } catch {
+            TaskRefused { .. } => {},
+            _ => ?,
+        }
+    }
+    .None
+}
+
+/// The operation `claim_task`.
+pub fn claim_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let task_id = i64_arg(args.clone(), "task_id", 0)
+    let user_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
+    let source = str_arg(args.clone(), "source", "api")
+    let now = str_arg(args.clone(), "now", "")
+    let now_epoch = i64_arg(args.clone(), "now_epoch", 0)
+    let .Some(lease) = requested_lease(args.clone()) else { return json_err("bad_lease") }
+    let ask = TaskClaim {
+        task_id: task_id, actor_id: user_id, workspace_id: i64_arg(args.clone(), "workspace_id", 0),
+        source: source, now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
+    }
+    let row = try { claim_task_by(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    json_ok([("task", task_json_mine(o, row, user_id, now, .None)?)])
+}
+
+/// The operation `release_task`.
+pub fn release_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let task_id = i64_arg(args.clone(), "task_id", 0)
+    let user_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
+    let source = str_arg(args.clone(), "source", "api")
+    let now = str_arg(args.clone(), "now", "")
+    let ask = TaskRelease {
+        task_id: task_id, actor_id: user_id, workspace_id: i64_arg(args.clone(), "workspace_id", 0),
+        source: source, now: now.clone(),
+    }
+    let row = try { release_task_by(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    json_ok([("task", task_json_mine(o, row, user_id, now, .None)?)])
+}
+
+/// The operation `claim_next_task`.
+pub fn claim_next_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
+    let source = str_arg(args.clone(), "source", "api")
+    let now = str_arg(args.clone(), "now", "")
+    let now_epoch = i64_arg(args.clone(), "now_epoch", 0)
+    let .Some(lease) = requested_lease(args.clone()) else { return json_err("bad_lease") }
+    let ask = TaskClaimNext {
+        actor_id: user_id, workspace_id: i64_arg(args.clone(), "workspace_id", 0),
+        source: source, now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
+    }
+    let found = try { claim_next_for(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    match found {
+        .Some(row) => json_ok([("task", task_json_mine(o, row, user_id, now, .Some(false))?)]),
+        .None => json_ok([("task", json_null()), ("none", "true")]),
+    }
+}
