@@ -54,7 +54,7 @@ priv fn route(req: cf.Request, method: str) -> cf.Response needs { Data, cf.Vars
 pub fn closed_gate() -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
     let out = Data.call("open_state", "{}")?
     let .Some(v) = parse_json(out) else { return .None }
-    if value_bool(json_at(v.clone(), "open")) ?? false { return .None }
+    if value_bool(json_at(v, "open")) ?? false { return .None }
     let msg = str_arg(v, "error", "loading; try again")
     let r = cf.Response.text(503, json_obj([("error", json_str(msg))]))
     r.headers.set("content-type", "application/json")
@@ -65,15 +65,16 @@ pub fn closed_gate() -> Option<cf.Response> needs { Data } fails { cf.BindingErr
 
 fn closed_gate_allowing_load() -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
     let active_raw = Data.call("load_active", "{}")?
-    let active = if parse_json(active_raw.clone()) is .Some(av) { value_bool(json_at(av, "active")) ?? false } else { false }
+    let active = if parse_json(active_raw) is .Some(av) { value_bool(json_at(av, "active")) ?? false } else { false }
     if active { return .None }
     closed_gate()?
 }
 
 priv fn json_status(body: str) -> cf.Response {
-    let status: u16 = if parse_json(body.clone()) is .Some(v) {
+    let status: u16 = if parse_json(body) is .Some(v) {
         let st = i64_arg(v, "status", 200)
-        if st > 0 && st <= 599 && (value_bool(json_at(parse_json(body.clone()) ?? std.json.Value.Null, "ok")) ?? false) == false { st.to_u16() } else { 200 }
+        let failed = !(value_bool(json_at(v, "ok")) ?? false)
+        if st > 0 && st <= 599 && failed { st.to_u16() } else { 200 }
     } else { 200 }
     let res = cf.Response.text(status, body)
     res.headers.set("content-type", "application/json; charset=utf-8")
@@ -143,7 +144,7 @@ priv fn load_export_now(req: cf.Request, method: str) -> cf.Response needs { Dat
     if action == "ask" {
         let now_ms = now_i64(req.clone()) * 1000
         let out = Data.call("export_ask", json_obj([("now_ms", json_num(now_ms))]))?
-        let v = parse_json(out.clone()) ?? std.json.Value.Null
+        let v = parse_json(out) ?? std.json.Value.Null
         let ok = value_bool(json_at(v, "ok")) ?? false
         if !ok { return json_status(out) }
         let res = cf.Response.text(202, out)
@@ -166,9 +167,9 @@ priv fn admin_runjobs(req: cf.Request) -> cf.Response needs { Data, cf.Vars, cf.
     if guard(req.clone(), false)? is .Some(res) { return res }
     if closed_gate()? is .Some(res) { return res }
     let body_val = given_json(req)?
-    let mut_now = i64_arg(body_val.clone(), "nowMs", 0)
-    if mut_now <= 0 { mut_now = now_i64(req.clone()) * 1000 }
-    scheduled_response(body_val, mut_now)?
+    let body_now = i64_arg(body_val, "nowMs", 0)
+    let now_ms = if body_now > 0 { body_now } else { now_i64(req.clone()) * 1000 }
+    scheduled_response(body_val, now_ms)?
 }
 
 /// The same as `load`, for the checks.
