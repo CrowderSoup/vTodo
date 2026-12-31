@@ -1,0 +1,148 @@
+/// Changing what the Board or List shows: filters, layout, grouping, and the session's copy.
+namespace vtodo
+
+pub fn filter_from_session(sess: std.json.Value, board_id: i64) -> TaskFilter {
+    let raw = ""
+    match json_find(sess.clone(), "board_filter") {
+        .Some(bf) => match json_find(bf, "${board_id}") {
+            .Some(cfg) => raw = json_encode_value(cfg, false),
+            .None => {},
+        },
+        .None => {},
+    }
+    filter_from_text(raw)
+}
+
+pub fn save_filter_to_session(sess: std.json.Value, board_id: i64, f: TaskFilter) -> str {
+    let old = json_encode_value(sess, false)
+    session_save_filter(old, board_id, filter_to_config(f))
+}
+
+/// The filter as one of the filter menu's edits leaves it.
+pub fn filter_after_edit(action: str, current: TaskFilter, form: PostedForm) -> Result<TaskFilter, ActionAnswer> {
+    let input = read_filter_input(form.clone())
+    let changed = current.clone()
+    if action == "filter" {
+        let field_pairs: Vec<(str, str)> = []
+        for pair in input.fields.clone() { field_pairs.push((pair.0.clone(), json_strings(pair.1.clone()))) }
+        let posted_cfg = json_obj([
+            ("tags", json_strings(input.tags.clone())),
+            ("exclude_tags", json_strings(input.exclude_tags.clone())),
+            ("due", json_strings(input.due.clone())),
+            ("q", json_str(input.q.clone())),
+            ("show_done", json_bool(input.show_done)),
+            ("fields", json_obj(field_pairs)),
+        ])
+        let posted = filter_from_text(posted_cfg)
+        changed.tags = posted.tags.clone()
+        changed.exclude_tags = posted.exclude_tags.clone()
+        changed.due = posted.due.clone()
+        changed.q = posted.q.clone()
+        changed.show_done = posted.show_done
+        changed.fields = posted.fields.clone()
+    } else if action == "filter_add_tag" || action == "filter_exclude_tag" {
+        let tag = form.trimmed("tag")
+        if tag.len() > 0 {
+            if action == "filter_add_tag" {
+                let found = false
+                for x in changed.tags.clone() { if x == tag { found = true } }
+                if !found { changed.tags.push(tag.clone()) }
+                let kept: Vec<str> = []
+                for x in changed.exclude_tags.clone() { if x != tag { kept.push(x.clone()) } }
+                changed.exclude_tags = kept
+            } else {
+                let tags: Vec<str> = []
+                for x in changed.tags.clone() { if x != tag { tags.push(x.clone()) } }
+                changed.tags = tags
+                let seen = false
+                for x in changed.exclude_tags.clone() { if x == tag { seen = true } }
+                if !seen { changed.exclude_tags.push(tag.clone()) }
+            }
+        }
+    } else if action == "layout" {
+        let to_cfg = filter_to_config(changed.clone())
+        let .Some(cv) = parse_json(to_cfg.clone()) else { return .Err(ActionAnswer.RawFailed { code: "bad_cfg".clone() }) }
+        let .Object { keys, values } = cv else { return .Err(ActionAnswer.RawFailed { code: "bad_cfg".clone() }) }
+        let pairs: Vec<(str, str)> = []
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let val = values[i].clone()
+            if k == "sort" || k == "sort_dir" || k == "group" || k == "columns" {
+                if form.has(k.clone()) { val = .Str { value: form.text(k.clone()) } }
+            }
+            if k == "hidden_props" && form.has("props_form") {
+                let shown = form.list("shown_props")
+                let hp: Vec<str> = []
+                for keyp in ["id", "tags", "fields", "due", "assignee", "files"] {
+                    let on = false
+                    for s in shown.clone() { if s == keyp { on = true } }
+                    if !on { hp.push(json_str(keyp.clone())) }
+                }
+                pairs.push((k.clone(), "[${std.text.join(hp, ",")}]".clone()))
+                continue
+            }
+            pairs.push((k.clone(), json_encode_value(val, false)))
+        }
+        let p2: Vec<str> = []
+        for p in pairs { p2.push("${json_quote(p.0, false)}:${p.1}") }
+        let new_cfg = "{${std.text.join(p2, ",")}}"
+        let updated = filter_from_text(new_cfg)
+        let collapsed = updated.collapsed_groups.clone()
+        let group_changed = updated.group != changed.group
+        let next = updated
+        if group_changed { next.collapsed_groups = [] } else { next.collapsed_groups = collapsed }
+        return .Ok(next)
+    } else if action == "group_toggle" {
+        let k = form.text("key")
+        if !k.contains(":") || std.text.char_count(k.clone()) > 300 {
+            return .Err(ActionAnswer.Failed { status: 404, message: "No such group.".clone() })
+        }
+        let found = false
+        let kept: Vec<str> = []
+        for x in changed.collapsed_groups.clone() {
+            if x == k { found = true } else { kept.push(x.clone()) }
+        }
+        if found { changed.collapsed_groups = kept } else { changed.collapsed_groups.push(k.clone()) }
+    }
+    .Ok(changed)
+}
+
+pub struct FilterKept {
+    pub session_changed: bool = false
+}
+
+/// Applies a filter edit and keeps the result in the session's row.
+fn filter_keep(o: cf.Durable, mut who: ActionWho, board_id: i64, action: str, form: PostedForm) -> Result<FilterKept, ActionAnswer> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let current = filter_from_session(who.session_doc.clone(), board_id)
+    let changed = match filter_after_edit(action, current, form) {
+        .Ok(f) => f,
+        .Err(a) => return .Err(a),
+    }
+    let new_sess = save_filter_to_session(who.session_doc.clone(), board_id, changed)
+    let session_changed = save_who_session(o, mut who, new_sess)?
+    .Ok(FilterKept { session_changed: session_changed })
+}
+
+pub fn action_filter(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let action = req.action.clone()
+    let form = req.form.clone()
+    let board_id = form.int("board_id", 0)
+    let .Some(bws) = action_board_workspace(board_id)? else {
+        return ActionAnswer.Failed { status: 404, message: "No such board.".clone() }
+    }
+    if !raw_member(o, who.uid, bws)? {
+        return ActionAnswer.Failed { status: 404, message: "No such board.".clone() }
+    }
+    let kept = match filter_keep(o, mut who, board_id, action.clone(), form.clone())? {
+        .Ok(k) => k,
+        .Err(a) => return a,
+    }
+    let rview = if action == "group_toggle" { "list".clone() } else { who.view.clone() }
+    let in_menu = action == "layout" || (form.has("from_menu") && !form.has("drop"))
+    let snapshot = page_snapshot(o, who.token.clone(), rview.clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), bws)?
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .View { kind: action, in_menu: .Some(in_menu), view: rview, session_changed: kept.session_changed },
+        snapshot: snapshot,
+    })
+}

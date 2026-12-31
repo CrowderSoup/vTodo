@@ -1,0 +1,34 @@
+/// Hiding and showing a lane on the Board.
+namespace vtodo
+
+pub fn action_lane_hide(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let form = req.form.clone()
+    let lane_key = form.text("lane_key")
+    let (kind, pk, _value) = parse_lane_key(lane_key.clone())
+    if kind.len() == 0 {
+        return ActionAnswer.Failed { status: 404, message: "No such lane." }
+    }
+    let found = if kind == "status" { action_status_lane_board(pk)? } else { action_field_lane_board(pk)? }
+    let .Some(lane) = found else {
+        return ActionAnswer.Failed { status: 404, message: "No such lane." }
+    }
+    if !raw_member(o, who.uid, lane.ws)? {
+        return ActionAnswer.Failed { status: 404, message: "No such lane." }
+    }
+    let filter = filter_from_session(who.session_doc.clone(), lane.bid)
+    let kept: Vec<str> = []
+    let was_hidden = false
+    for x in filter.hidden_lanes.clone() {
+        if x == lane_key { was_hidden = true } else { kept.push(x.clone()) }
+    }
+    if was_hidden { filter.hidden_lanes = kept } else { filter.hidden_lanes.push(lane_key.clone()) }
+    let new_sess = save_filter_to_session(who.session_doc.clone(), lane.bid, filter)
+    let changed = save_who_session(o, mut who, new_sess)?
+    let rview = if who.view == "list" { "list".clone() } else { "board".clone() }
+    let snapshot = page_snapshot(o, who.token.clone(), rview.clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), lane.ws)?
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .View { kind: "lane_hide".clone(), in_menu: .None, view: rview, session_changed: changed },
+        snapshot: snapshot,
+    })
+}

@@ -1,0 +1,58 @@
+/// Saved filter views: saving the current filter, loading one, and deleting one.
+namespace vtodo
+
+pub fn action_saved_view(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let action = req.action.clone()
+    let form = req.form.clone()
+    let input = read_saved_view(form)
+    let board_id = input.board_id
+    if action != "saved_filter_save" {
+        let .Some(found_board) = action_saved_filter_board(input.pk)? else {
+            return ActionAnswer.Failed { status: 404, message: "No such saved view." }
+        }
+        board_id = found_board
+    }
+    let .Some(ws) = action_board_workspace(board_id)? else {
+        return ActionAnswer.Failed { status: 404, message: "No such saved view." }
+    }
+    if !raw_member(o, who.uid, ws)? {
+        return ActionAnswer.Failed { status: 404, message: "No such saved view." }
+    }
+    if (action == "saved_filter_save" || action == "saved_filter_delete") && !role_can_admin(membership_role(o, who.uid, ws)?) {
+        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+    }
+    let changed_flag = false
+    if action == "saved_filter_save" {
+        if input.name.len() > 0 {
+            let cur = filter_from_session(who.session_doc.clone(), board_id)
+            let stored = cur.clone()
+            stored.project = ""
+            stored.hidden_props = []
+            let cfg = filter_to_config(stored)
+            match action_saved_filter_id(board_id, input.name.clone())? {
+                .Some(id) => action_saved_filter_update(id, cfg)?,
+                .None => action_saved_filter_insert(input.name.clone(), cfg, who.now.clone(), board_id)?,
+            }
+        }
+    } else if action == "saved_filter_delete" {
+        action_saved_filter_delete(input.pk)?
+    } else {
+        let .Some(cfg) = action_saved_filter_config(input.pk)? else {
+            return ActionAnswer.Failed { status: 404, message: "No such saved view." }
+        }
+        let cur = filter_from_session(who.session_doc.clone(), board_id)
+        let loaded = filter_from_text(cfg)
+        loaded.project = cur.project.clone()
+        loaded.hidden_props = cur.hidden_props.clone()
+        let new_sess = save_filter_to_session(who.session_doc.clone(), board_id, loaded)
+        changed_flag = save_who_session(o, mut who, new_sess)?
+    }
+    let session_changed = if action == "saved_filter_load" { changed_flag } else { who.session != who.original_session }
+    let rview = if who.view == "list" { "list".clone() } else { "board".clone() }
+    let snapshot = page_snapshot(o, who.token.clone(), rview.clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), ws)?
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .View { kind: action, in_menu: .None, view: rview, session_changed: session_changed },
+        snapshot: snapshot,
+    })
+}

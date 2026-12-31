@@ -1,0 +1,299 @@
+/// Opening the task panel, making a task in it and saving changes to a task.
+namespace vtodo
+
+pub fn action_panel_view(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let action = req.action.clone()
+    let form = req.form.clone()
+    let task_id = form.task_id()
+    let on_my_work = who.view == "my-work"
+    let on_calendar = who.view == "calendar"
+    if action == "view_panel_create" || (action == "panel_create" && (req.method == "GET" || req.method == "HEAD")) {
+        let lane = form.trimmed("lane")
+        let due = form.trimmed("due_date")
+        let fv = json_obj([("due_date", json_str(due))])
+        let ctx = obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), lane, fv, "{}".clone(), "", on_my_work, on_calendar, who.today.clone(), who.tz.clone(), who.now_iso.clone())?
+        let reply = PanelReply { kind: "view_panel_create".clone(), task_id: 0, context: .Some(json_text(ctx)), session_changed: false }
+        return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    }
+    let .Some(_t) = action_task_in_active(task_id, who.ws)? else {
+        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+    }
+    let ctx = obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let kind = if action == "view_panel_edit" { "view_panel_edit".clone() } else { "view_panel".clone() }
+    let reply = PanelReply { kind: kind, task_id: task_id, context: .Some(json_text(ctx)), session_changed: false }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+}
+
+pub fn action_panel_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if !who.can_write {
+        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+    }
+    let input = read_panel_create(req.form.clone())
+    let on_my_work = who.view == "my-work"
+    let on_calendar = who.view == "calendar"
+    let (field_values, field_reasons, posted_fields) = obj_posted_fields(o, who.ws, req.params.clone())?
+    let fv_obj = json_obj([
+        ("title", json_str(input.title.clone())), ("notes", json_str(input.notes.clone())),
+        ("due_date", json_str(input.due_date.clone())), ("tags", json_str(input.tags.clone())),
+        ("recurrence_days", json_str(input.recurrence_days.clone())), ("recurrence_from", json_str(input.recurrence_from.clone())),
+        ("assignee", json_str(input.assignee.clone())), ("project", json_str(input.project.clone())),
+    ])
+    let ctx0 = obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), input.lane.clone(), fv_obj.clone(), posted_fields.clone(), "", on_my_work, on_calendar, who.today.clone(), who.tz.clone(), who.now_iso.clone())?
+    let ctx0_doc = parse_json(ctx0.clone()) ?? std.json.Value.Null
+    let selected_status = str_arg(ctx0_doc, "selected_status", "todo")
+    let fail_form = false
+    let fail_status: i64 = 200
+    let fail_error = "".clone()
+    let form_values = fv_obj.clone()
+    let assignee_id: i64 = 0
+    if input.title.len() == 0 {
+        fail_form = true; fail_status = 422; fail_error = "Add a title before creating the task.".clone()
+    }
+    if !fail_form && input.assignee.len() > 0 {
+        let bad = false
+        if !is_digits(input.assignee.clone()) { bad = true } else {
+            assignee_id = parse_int(input.assignee.clone(), 0)
+            if !action_assignable_person(who.ws, assignee_id)? { bad = true }
+        }
+        if bad {
+            fail_form = true; fail_status = 422; fail_error = "Pick someone who can work in this workspace.".clone()
+            form_values = json_obj([
+                ("title", json_str(input.title.clone())), ("notes", json_str(input.notes.clone())),
+                ("due_date", json_str(input.due_date.clone())), ("tags", json_str(input.tags.clone())),
+                ("recurrence_days", json_str(input.recurrence_days.clone())), ("recurrence_from", json_str(input.recurrence_from.clone())),
+                ("assignee", json_str("")), ("project", json_str(input.project.clone())),
+            ])
+        }
+    }
+    let project_id: i64 = 0
+    if !fail_form && input.has_project {
+        let bad = false
+        if input.project.len() > 0 && input.project != "inbox" && input.project != "null" && input.project != "None" {
+            if !is_digits(input.project.clone()) { bad = true } else {
+                project_id = parse_int(input.project.clone(), 0)
+                let found_project = action_workspace_project(who.ws, project_id)?
+                match found_project {
+                    .Some(pr) => { if pr.is_archived { bad = true } },
+                    .None => { bad = true },
+                }
+            }
+        }
+        if bad {
+            fail_form = true; fail_status = 422; fail_error = "Pick a project in this workspace.".clone()
+            form_values = json_obj([
+                ("title", json_str(input.title.clone())), ("notes", json_str(input.notes.clone())),
+                ("due_date", json_str(input.due_date.clone())), ("tags", json_str(input.tags.clone())),
+                ("recurrence_days", json_str(input.recurrence_days.clone())), ("recurrence_from", json_str(input.recurrence_from.clone())),
+                ("assignee", json_str(if assignee_id > 0 { "${assignee_id}" } else { "" })),
+                ("project", json_str("")),
+            ])
+        }
+    }
+    if !fail_form && input.due_date.len() > 0 && !action_is_iso_date(input.due_date.clone()) {
+        fail_form = true; fail_status = 422; fail_error = "Enter a valid due date.".clone()
+    }
+    let rec_num: i64 = -1
+    if !fail_form && input.recurrence_days.len() > 0 && is_digits(input.recurrence_days.clone()) {
+        rec_num = parse_int(input.recurrence_days.clone(), 0)
+        if rec_num > 32767 {
+            fail_form = true; fail_status = 422; fail_error = "Ensure this value is less than or equal to 32767.".clone()
+        }
+    }
+    if fail_form {
+        let cctx = obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), input.lane.clone(), form_values.clone(), posted_fields.clone(), fail_error.clone(), on_my_work, on_calendar, who.today.clone(), who.tz.clone(), who.now_iso.clone())?
+        let reply = PanelReply {
+            kind: "panel_create".clone(), mode: .Some("form".clone()), task_id: 0,
+            context: .Some(json_text(cctx)), http_status: .Some(fail_status), session_changed: false,
+        }
+        return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    }
+    let tags: Vec<str> = []
+    for part in input.tags.split(",") {
+        let x = vsuite.trim(part.clone())
+        if x.len() > 0 { tags.push(x) }
+    }
+    let rec_from = if input.recurrence_from == "completion" || input.recurrence_from == "due_date" {
+        input.recurrence_from.clone()
+    } else {
+        "completion".clone()
+    }
+    let created = web_task_create(o, TaskCreateAsk {
+        user_id: who.uid, workspace_id: who.ws, title: input.title.clone(),
+        status: selected_status, notes: input.notes.clone(),
+        due_date: if input.due_date.len() > 0 { .Some(input.due_date.clone()) } else { .None },
+        tags: tags,
+        recurrence_days: if rec_num >= 0 { .Some(rec_num) } else { .None },
+        recurrence_from: rec_from,
+        project_id: if project_id > 0 { .Some(project_id) } else { .None },
+        assignee_id: if assignee_id > 0 { .Some(assignee_id) } else { .None },
+        custom_fields: json_text(field_values.clone()), field_reasons: json_text(field_reasons.clone()),
+        source: "web".clone(), now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+    })?
+    if !created.ok {
+        let err = created.error.clone()
+        if err == "field_error" {
+            let msg = created.message.clone()
+            let cctx = obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), input.lane.clone(), fv_obj.clone(), posted_fields.clone(), msg, on_my_work, on_calendar, who.today.clone(), who.tz.clone(), who.now_iso.clone())?
+            let reply = PanelReply {
+                kind: "panel_create".clone(), mode: .Some("form".clone()), task_id: 0,
+                context: .Some(json_text(cctx)), http_status: .Some(200), session_changed: false,
+            }
+            return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+        }
+        if err == "forbidden" {
+            return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+        }
+        return ActionAnswer.Failed { status: 422, message: "" }
+    }
+    let tid = created.task.id
+    let raw_uid = action_task_ical_uid(tid)? ?? "00000000-0000-4000-8000-000000000000".clone()
+    let fixed_uid = raw_uid.clone()
+    if fixed_uid.len() == 36 {
+        let n = parse_int(fixed_uid[19..20].clone(), 0) % 4
+        let idx = n.to_u64()
+        let variant = "89ab"[idx..idx + 1].clone()
+        fixed_uid = "${fixed_uid[0..14]}4${fixed_uid[15..19]}${variant}${fixed_uid[20..36]}"
+    }
+    action_set_created_task(tid, input.notes.clone(), fixed_uid)?
+    let panel_ctx = obj_task_ctx(o, who.uid, tid, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let pr = PanelReply {
+        kind: "panel_create".clone(), mode: .Some("success".clone()), task_id: tid,
+        context: .Some(json_text(panel_ctx)), view: .Some(who.view.clone()), http_status: .Some(200),
+        include_panel: true, session_changed: false,
+    }
+    let beside = beside_of(who)
+    let snapshot = add_page(o, beside, mut pr)?
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+}
+
+pub fn action_panel_update(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if !who.can_write {
+        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+    }
+    let edits = only_changed(req.params.clone())
+    let input = read_panel_update(PostedForm { doc: edits.clone() })
+    let task_id = input.task_id
+    let .Some(task) = action_task_in_active(task_id, who.ws)? else {
+        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+    }
+    let old_notes = task.notes.clone()
+    let notes_raw = if input.has_notes { input.notes.clone() } else { old_notes.clone() }
+    let old_owner: i64 = match task.user_id { .Some(v) => v, .None => 0 }
+    let due_raw = input.due_date.clone()
+    if due_raw.len() > 0 && !action_is_iso_date(due_raw.clone()) {
+        return ActionAnswer.Failed { status: 422, message: "" }
+    }
+    let tags: Vec<str> = []
+    for part in input.tags.split(",") {
+        let x = vsuite.trim(part.clone())
+        if x.len() > 0 { tags.push(x) }
+    }
+    let tags_json = json_strings(tags.clone())
+    let rec_num: i64 = -1
+    if input.recurrence_days.len() > 0 && is_digits(input.recurrence_days.clone()) {
+        rec_num = parse_int(input.recurrence_days.clone(), 0)
+        if rec_num > 32767 { return ActionAnswer.Failed { status: 422, message: "" } }
+    }
+    let rec_from = if input.recurrence_from == "completion" || input.recurrence_from == "due_date" {
+        input.recurrence_from.clone()
+    } else {
+        "completion".clone()
+    }
+    let old_project: i64 = match task.project_id { .Some(v) => v, .None => 0 }
+    let assignee_set = input.has_assignee
+    let assignee_id: i64 = 0
+    if assignee_set && input.assignee.len() > 0 {
+        if !is_digits(input.assignee.clone()) { return ActionAnswer.Failed { status: 422, message: "" } }
+        assignee_id = parse_int(input.assignee.clone(), 0)
+        if !action_assignable_person(who.ws, assignee_id)? { return ActionAnswer.Failed { status: 422, message: "" } }
+    }
+    let project_set = input.has_project
+    let project_id: i64 = 0
+    if project_set && input.project.len() > 0 && input.project != "inbox" && input.project != "null" && input.project != "None" {
+        if !is_digits(input.project.clone()) { return ActionAnswer.Failed { status: 422, message: "" } }
+        let pid = parse_int(input.project.clone(), 0)
+        let found_project = action_workspace_project(who.ws, pid)?
+        match found_project {
+            .Some(pr) => {
+                if pr.is_archived && pid != old_project { return ActionAnswer.Failed { status: 422, message: "" } }
+                project_id = pid
+            },
+            .None => { return ActionAnswer.Failed { status: 422, message: "" } },
+        }
+    }
+    let (vals_json, reasons_json, posted_json) = obj_posted_fields(o, who.ws, edits.clone())?
+    let before_max = action_task_activity_max()?
+    let before_snap = JsonText {}
+    if who.view == "board" {
+        before_snap = page_snapshot(o, who.token.clone(), "board".clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), who.ws, task_id)?
+    }
+    let note_change: Option<str> = if notes_raw != old_notes {
+        if vsuite.trim(notes_raw.clone()) == old_notes {
+            .Some("${notes_raw}x".clone())
+        } else {
+            .Some(notes_raw.clone())
+        }
+    } else {
+        .None
+    }
+    let send_tags = input.has_tags && !obj_tags_equal(task.tags.clone(), tags_json.clone())
+    let has_fields = obj_posted_count(vals_json.clone()) > 0 || obj_posted_count(reasons_json.clone()) > 0
+    let has_reasons = obj_posted_count(reasons_json.clone()) > 0
+    let updated = web_task_update(o, TaskUpdateAsk {
+        task_id: task_id, actor_id: who.uid, workspace_id: who.ws,
+        title: if input.title.len() > 0 { .Some(input.title.clone()) } else { .None },
+        notes: note_change,
+        set_due_date: input.has_due_date,
+        due_date: if due_raw.len() > 0 { .Some(due_raw.clone()) } else { .None },
+        set_recurrence_days: input.has_recurrence_days,
+        recurrence_days: if rec_num >= 0 { .Some(rec_num) } else { .None },
+        recurrence_from: if input.has_recurrence_from { .Some(rec_from.clone()) } else { .None },
+        tags: if send_tags { .Some(tags.clone()) } else { .None },
+        set_assignee: assignee_set,
+        assignee_id: if assignee_id > 0 { .Some(assignee_id) } else { .None },
+        set_project: project_set,
+        project_id: if project_id > 0 { .Some(project_id) } else { .None },
+        custom_fields: if has_fields { .Some(json_text(vals_json.clone())) } else { .None },
+        field_reasons: if has_reasons { .Some(json_text(reasons_json.clone())) } else { .None },
+        source: "web".clone(), now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+    })?
+    if !updated.ok {
+        let err = updated.error.clone()
+        if err == "forbidden" { return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." } }
+        if err == "task_not_found" { return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." } }
+        if err == "field_error" {
+            let msg = updated.message.clone()
+            let patch: Vec<(str, str)> = []
+            if input.title.len() > 0 { patch.push(("title", json_str(input.title.clone()))) }
+            patch.push(("notes", json_str(notes_raw.clone())))
+            if input.has_due_date { patch.push(("due_date", if due_raw.len() > 0 { json_str(due_raw.clone()) } else { "null".clone() })) }
+            if input.has_tags { patch.push(("tags", json_str(tags_json.clone()))) }
+            if input.has_recurrence_days { patch.push(("recurrence_days", if rec_num >= 0 { json_num(rec_num) } else { "null".clone() })) }
+            if input.has_recurrence_from { patch.push(("recurrence_from", json_str(rec_from.clone()))) }
+            if assignee_set { patch.push(("assignee_id", if assignee_id > 0 { json_num(assignee_id) } else { "null".clone() })) }
+            let ectx = obj_panel_edit_error_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled, json_obj(patch), posted_json.clone())?
+            let reply = PanelReply {
+                kind: "panel_update".clone(), mode: .Some("edit_error".clone()), task_id: task_id,
+                context: .Some(json_text(ectx)), form_error: .Some(msg), http_status: .Some(200),
+                session_changed: false,
+            }
+            return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+        }
+        return ActionAnswer.Failed { status: 422, message: "" }
+    }
+    if notes_raw != old_notes { action_set_task_notes(task_id, notes_raw.clone())? }
+    if old_owner != who.uid { action_reassign_activity(before_max, old_owner, who.uid)? }
+    let panel_ctx = obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let pr = PanelReply {
+        kind: "panel_update".clone(), mode: .Some("success".clone()), task_id: task_id,
+        context: .Some(json_text(panel_ctx)), view: .Some(who.view.clone()), http_status: .Some(200),
+        include_panel: true, session_changed: false,
+    }
+    let beside = beside_of(who)
+    let snapshot = add_page(o, beside, mut pr)?
+    if who.view == "board" {
+        pr.before_snapshot = .Some(before_snap)
+        pr.touched_pks = .Some([task_id])
+    }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+}
