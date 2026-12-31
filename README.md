@@ -14,12 +14,12 @@ A personal kanban-style task manager, written in [Blood](https://github.com/anom
 - **Fields** — each workspace has its own task fields (Settings → Workspace → Fields): Priority (Critical / Normal / Low), Size (S / M / L) and Waiting on to start, plus presets (Planning, Household, Reading list) and your own choice, person, number, text, date and yes/no fields. A field can ask why when it's set (Waiting on does): the reason shows on the task and is posted as a comment. Filter, sort and group the board and list by them; set them over the API (`custom_fields`, `field_reasons`, `GET /api/v1/fields/`) and MCP.
 - **Agents** — sub-accounts that work for you through the API (Settings → API → Agents). Assign them tasks; they poll `POST /api/v1/tasks/claim-next/` and hold each task with a renewable lease (`claim` / `release`), so two workers never pick up the same task. An agent acts in its owner's workspaces as a member at most. Your own token or OAuth sign-in can also act as one of your agents: send its id as `X-Vtodo-Act-As` (`GET /api/v1/agents/` lists them), or pass `act_as` to the MCP tools. Several Claude sessions can then share one connector, each recorded as its own agent.
 - **Sign-in** — with [Antigen](https://id.crowder.cloud), an OpenID Connect provider (authorization code with PKCE)
-- **HTMX-powered UI** — fast partial-page updates without a full JS framework
+- **Fast pages** — the server draws each page, and small parts written in Blood react in the browser, without a JavaScript framework
 - **Landing page and waitlist** — signed out, `/` is the landing page. Joining the waitlist emails a signed link that works for two days, and opening it adds the address to the list. Admins see the list under Admin → Waitlist and invite people from there. Set the signup mode to invite-only for it to mean anything: while signups are open, anyone can just sign in
 
 ## How it's put together
 
-- `worker/` — the app: website, REST API, OAuth and MCP server in one Worker, with all data in one SQLite Durable Object. See [worker/README.md](worker/README.md) for its layout, checks, settings and deploys
+- `worker/` — the app: website, REST API, OAuth and MCP server in one Worker, with its data in D1. See [worker/README.md](worker/README.md) for its layout, checks, settings and deploys
 - `android/` — the Android app and its widget
 - `assets/telemetry/` — the source of `worker/static/telemetry.js`, the browser's error reporting. `npm ci && npm run build` there rebuilds it
 - `scripts/vsuite_theme.py` — copies the theme and editor vTodo shares with vJournal, or checks the copy (`--check`)
@@ -47,7 +47,7 @@ The Android app signs in through Antigen too, in the browser, as a client of its
 
 ### Native apps (OAuth 2.0 Device Authorization Grant)
 
-Native apps such as vChat can sign in with the OAuth 2.0 Device Authorization Grant (RFC 8628) without asking users to paste API tokens. Only allowlisted first-party clients (`VTODO_DEVICE_FLOW_CLIENT_IDS`, by default `vchat`) may use this grant, and `device_code` is blocked in dynamic client registration. A public OAuth client (`client_id`: `vchat`, no secret, scope `tasks`) is already in the database.
+Native apps such as vChat can sign in with the OAuth 2.0 Device Authorization Grant (RFC 8628) without asking users to paste API tokens. Only allowlisted first-party clients (vChat) may use this grant, and `device_code` is blocked in dynamic client registration. A public OAuth client (`client_id`: `vchat`, no secret, scope `tasks`) is already in the database.
 
 1. **Request a device code** — `POST /o/device-authorization/` (`application/x-www-form-urlencoded`, rate-limited by IP):
    - Form fields: `client_id=vchat&scope=tasks`
@@ -84,10 +84,10 @@ Release builds use a key that is never committed. Create one once and keep a bac
 ```bash
 keytool -genkeypair -v -keystore vtodo-release.jks -alias vtodo \
   -keyalg RSA -keysize 4096 -validity 10000
-keytool -list -v -keystore vtodo-release.jks -alias vtodo   # prints the SHA-1
+keytool -list -v -keystore vtodo-release.jks -alias vtodo
 ```
 
-Register that SHA-1 on the Android OAuth client. To build a release locally, put the key in `~/.gradle/gradle.properties`:
+To build a release locally, put the key in `~/.gradle/gradle.properties`:
 
 ```properties
 VTODO_RELEASE_KEYSTORE=/path/to/vtodo-release.jks

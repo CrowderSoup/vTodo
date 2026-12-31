@@ -14,5 +14,17 @@ The tools use `vSuite-blood/common/backup`, which has to be next to this reposit
   2. Run `from_d1.py`. It copies and compares every row, and then opens it.
 - `vtodo.py` is what the shared tools have to know about vTodo.
 
+## The day of the move
+
+vTodo is closed from step 3 to step 4. Merging to `main` deploys, so that comes last.
+
+1. Make the database and its tables: `cf d1 create vtodo --location wnam`, then `cf d1 migrations apply ID`. Put `VTODO_D1_ID` in the
+   Forgejo secret `PRODUCTION_EXTRA`. Look where the database is, and set `VTODO_PLACEMENT` if that isn't near Los Angeles.
+2. Check out this version, with all settings for `ci/deploy.sh` in the environment, so that it can go out at once.
+3. `LOADER_TOKEN=... python3 move/to_d1.py --url https://todo.crowder.cloud --d1 ID`. When it finds a difference, `--reopen` and stop.
+4. `ci/deploy.sh`. Sign in, and look at the List, a task with a file, and the calendar.
+5. Change the tables of `vtodo` in `common/backup/apps.json`, ask for an export (below), and run the backup.
+6. Merge.
+
 The app exports every table to its bucket each night (`app/jobs/nightly_export.blood`). To have that right away:
 `UPDATE jobs SET due = 0 WHERE name = 'export'` in its database. It starts within a minute.
