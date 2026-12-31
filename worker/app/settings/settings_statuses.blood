@@ -1,0 +1,57 @@
+/// The statuses of a workspace and their colors.
+namespace vtodo
+
+@derive(std.Json)
+struct StatusColorIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+    pub color: str = ""
+}
+
+fn settings_statuses_json(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let c = TaskStatusRow.c()
+    let rows = sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}".query_as<TaskStatusRow>()?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(json_obj([
+            ("id", json_num(r.id)), ("name", json_str(r.name)),
+            ("slug", json_str(r.slug)), ("order", json_num(r.order)),
+            ("color", json_str(r.color)), ("is_done", json_bool(r.is_done)),
+        ]))
+    }
+    json_list(items)
+}
+
+fn status_in_workspace(status_id: i64, ws: i64) -> Option<TaskStatusRow> needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.id} = $status_id AND ${c.workspace_id} = $ws LIMIT 1".query_opt<TaskStatusRow>()?
+}
+
+fn update_status_color(status_id: i64, ws: i64, color: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"UPDATE ${TaskStatusRow.table()} SET ${c.color} = $color WHERE ${c.id} = $status_id AND ${c.workspace_id} = $ws".exec()?
+}
+
+/// The operation `settings_status_color`.
+pub fn settings_status_color(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<StatusColorIn>(args_json)?
+    let color = vsuite.trim(args.color)
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    if status_in_workspace(args.pk, w.ws)? is .None { return json_obj([("ok", "false"), ("auth", "true"), ("not_found", "true")]) }
+    let valid = true
+    if color.len() > 0 {
+        if color.len() != 7 || color.byte(0) != '#' { valid = false } else {
+            for i in 1..7 {
+                let c = color.byte(i)
+                let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                if !hex { valid = false }
+            }
+        }
+    }
+    if !valid { return json_obj([("ok", "false"), ("auth", "true"), ("invalid", "true")]) }
+    let _ = update_status_color(args.pk, w.ws, color)?
+    json_obj([("ok", "true"), ("auth", "true"), ("statuses", settings_statuses_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}

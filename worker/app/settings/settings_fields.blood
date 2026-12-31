@@ -1,0 +1,177 @@
+/// A workspace's own fields: what they are, their order, and presets.
+namespace vtodo
+
+@derive(std.Json)
+struct FieldCreateIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub options: str = ""
+    pub ask_reason: Option<bool> = .None
+}
+
+@derive(std.Json)
+struct FieldUpdateIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+    pub has_name: Option<bool> = .None
+    pub name: str = ""
+    pub has_options: Option<bool> = .None
+    pub options: str = ""
+    pub ask_reason: Option<bool> = .None
+}
+
+@derive(std.Json)
+struct FieldMoveIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+    pub direction: str = ""
+}
+
+@derive(std.Json)
+struct FieldDeleteIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+}
+
+@derive(std.Json)
+struct FieldPresetIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub preset: str = ""
+}
+
+fn settings_fields_json(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let c = TaskFieldRow.c()
+    let rows = sql"SELECT ${TaskFieldRow.cols()} FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}".query_as<TaskFieldRow>()?
+    let items: Vec<str> = []
+    for r in rows {
+        items.push(json_obj([
+            ("id", json_num(r.id)), ("name", json_str(r.name)),
+            ("kind", json_str(r.kind)), ("options", json_encode_value(parsed_or_null(r.options), false)),
+            ("ask_reason", json_bool(r.ask_reason)), ("order", json_num(r.order)),
+        ]))
+    }
+    json_list(items)
+}
+
+fn field_kind_in_workspace(field_id: i64, ws: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${c.kind} FROM ${TaskFieldRow.table()} WHERE ${c.id} = $field_id AND ${c.workspace_id} = $ws LIMIT 1".scalar_opt<str>()?
+}
+
+fn field_exists_in_workspace(field_id: i64, ws: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${c.id} FROM ${TaskFieldRow.table()} WHERE ${c.id} = $field_id AND ${c.workspace_id} = $ws LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn field_count_in_workspace(ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT count(*) FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $ws".scalar<i64>()?
+}
+
+fn field_error_message(code: str, name: str) -> str {
+    if code == "name_required" { "Give the field a name.".clone() }
+    else if code == "name_too_long" { "Keep the name under 60 characters.".clone() }
+    else if code == "field_exists" { "There's already a field called ${name}.".clone() }
+    else if code == "bad_kind" { "Pick a kind of field.".clone() }
+    else if code == "select_needs_option" { "A choice field needs at least one option.".clone() }
+    else if code == "not_found" { "".clone() }
+    else { code.clone() }
+}
+
+/// The operation `settings_field_create`.
+pub fn settings_field_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<FieldCreateIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso.clone())?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let ask = args.ask_reason ?? false
+    let a = json_obj([
+        ("workspace_id", json_num(w.ws)), ("name", json_str(args.name.clone())), ("kind", json_str(args.kind)),
+        ("options", json_str(args.options)), ("ask_reason", json_bool(ask)), ("now", json_str(args.now_iso)),
+    ])
+    let out = create_field(o, a)?
+    let .Some(v) = parse_json(out) else { return json_err("field_failed") }
+    let error = ""
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        error = field_error_message(str_arg(v, "error", ""), vsuite.trim(args.name))
+    }
+    json_obj([("ok", "true"), ("auth", "true"), ("error", json_str(error)), ("fields", settings_fields_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}
+
+/// The operation `settings_field_update`.
+pub fn settings_field_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<FieldUpdateIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso.clone())?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let .Some(kind) = field_kind_in_workspace(args.pk, w.ws)? else {
+        return json_obj([("ok", "false"), ("auth", "true"), ("not_found", "true")])
+    }
+    let has_name = args.has_name ?? false
+    let has_options = args.has_options ?? false
+    let ask = args.ask_reason ?? false
+    let pairs: Vec<(str, str)> = [("field_id", json_num(args.pk)), ("workspace_id", json_num(w.ws))]
+    if has_name { pairs.push(("name", json_str(args.name.clone()))) }
+    if has_options && kind == "select" { pairs.push(("options", json_str(args.options.clone()))) }
+    pairs.push(("ask_reason", json_bool(ask)))
+    let out = update_field(o, json_obj(pairs))?
+    let .Some(v) = parse_json(out) else { return json_err("field_failed") }
+    let error = ""
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        error = field_error_message(str_arg(v, "error", ""), vsuite.trim(args.name))
+    }
+    json_obj([("ok", "true"), ("auth", "true"), ("error", json_str(error)), ("fields", settings_fields_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}
+
+/// The operation `settings_field_move`.
+pub fn settings_field_move(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<FieldMoveIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    if !field_exists_in_workspace(args.pk, w.ws)? { return json_obj([("ok", "false"), ("auth", "true"), ("not_found", "true")]) }
+    let direction: i64 = if args.direction == "up" { -1 } else { 1 }
+    let a = json_obj([("field_id", json_num(args.pk)), ("direction", json_num(direction))])
+    let _ = move_field(o, a)?
+    json_obj([("ok", "true"), ("auth", "true"), ("error", json_str("")), ("fields", settings_fields_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}
+
+/// The operation `settings_field_delete`.
+pub fn settings_field_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<FieldDeleteIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    if !field_exists_in_workspace(args.pk, w.ws)? { return json_obj([("ok", "false"), ("auth", "true"), ("not_found", "true")]) }
+    let a = json_obj([("field_id", json_num(args.pk))])
+    let _ = delete_field(o, a)?
+    json_obj([("ok", "true"), ("auth", "true"), ("error", json_str("")), ("fields", settings_fields_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}
+
+/// The operation `settings_field_preset`.
+pub fn settings_field_preset(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<FieldPresetIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso.clone())?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let before = field_count_in_workspace(w.ws)?
+    let a = json_obj([("workspace_id", json_num(w.ws)), ("preset", json_str(args.preset.clone())), ("now", json_str(args.now_iso))])
+    let out = apply_preset(o, a)?
+    let .Some(v) = parse_json(out) else { return json_err("field_failed") }
+    let error = ""
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
+        let code = str_arg(v, "error", "")
+        if code == "bad_preset" { error = "Pick one of the presets.".clone() }
+        else { error = field_error_message(code, "".clone()) }
+    } else {
+        let after = field_count_in_workspace(w.ws)?
+        if after == before { error = "This workspace already has every field in that preset.".clone() }
+    }
+    json_obj([("ok", "true"), ("auth", "true"), ("error", json_str(error)), ("fields", settings_fields_json(o, w.ws)?), ("can_admin", json_bool(w.can_admin))])
+}

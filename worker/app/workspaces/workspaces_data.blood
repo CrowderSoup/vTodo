@@ -1,0 +1,257 @@
+/// The tables behind workspaces, their members, and the attachment files they own.
+namespace vtodo
+
+@derive(sql.Row)
+struct WorkspaceRoleRow {
+    role: str
+    kind: str
+}
+
+@derive(sql.Row)
+struct WorkspaceAttachmentFile {
+    file_id: str
+    vupload_owner: str
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotMember {
+    user_id: i64
+    role: str
+    joined_at: str
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotProject {
+    id: i64
+    name: str
+    color: str
+    is_archived: bool
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotStatus {
+    slug: str
+    name: str
+    order: i64
+    is_done: bool
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotField {
+    id: i64
+    name: str
+    kind: str
+    options: str
+    ask_reason: bool
+    order: i64
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotTask {
+    id: i64
+    title: str
+    assignee_id: Option<i64>
+    claimed_by_id: Option<i64>
+    claim_expires_at: Option<str>
+    project_id: Option<i64>
+}
+
+@derive(sql.Row)
+struct WorkspaceSnapshotSavedFilter {
+    id: i64
+    name: str
+}
+
+@derive(sql.Row)
+struct WorkspacePendingDeletion {
+    kind: str
+    target: str
+    attempts: i64
+}
+
+fn workspace_user_exists(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.id} = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn workspace_user_taken(user_id: i64, username: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.id} = $user_id OR ${c.username} = $username LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn insert_workspace_board(name: str, created_at: str, workspace_id: i64, user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = BoardRow.c()
+    sql"INSERT INTO ${BoardRow.table()} (${c.name}, ${c.created_at}, ${c.workspace_id}, ${c.user_id}) VALUES ($name, $created_at, $workspace_id, $user_id)".exec()?
+}
+
+fn insert_workspace_status(workspace_id: i64, creator_id: i64, name: str, slug: str, order: i64, is_done: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    let color = ""
+    sql"INSERT INTO ${TaskStatusRow.table()} (${c.name}, ${c.slug}, ${c.order}, ${c.color}, ${c.is_done}, ${c.workspace_id}, ${c.user_id}) VALUES ($name, $slug, $order, $color, $is_done, $workspace_id, $creator_id)".exec()?
+}
+
+fn insert_workspace(name: str, kind: str, created_at: str, owner_id: Option<i64>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = WorkspaceRow.c()
+    sql"INSERT INTO ${WorkspaceRow.table()} (${c.name}, ${c.kind}, ${c.created_at}, ${c.owner_id}) VALUES ($name, $kind, $created_at, $owner_id) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn insert_membership(role: Role, joined_at: str, user_id: i64, workspace_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let role_name = Role.as_str(role)
+    sql"INSERT INTO ${MembershipRow.table()} (${c.role}, ${c.joined_at}, ${c.user_id}, ${c.workspace_id}) VALUES ($role_name, $joined_at, $user_id, $workspace_id) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn memberships_of_workspace_user(workspace_id: i64, user_id: i64) -> Option<MembershipRow> needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    sql"SELECT ${MembershipRow.cols()} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id AND ${c.user_id} = $user_id LIMIT 1".query_opt<MembershipRow>()?
+}
+
+fn update_membership_role(membership_id: i64, role: Role) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let role_name = Role.as_str(role)
+    sql"UPDATE ${MembershipRow.table()} SET ${c.role} = $role_name WHERE ${c.id} = $membership_id".exec()?
+}
+
+fn workspace_has_other_owner(workspace_id: i64, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let owner = Role.Owner.as_str()
+    sql"SELECT ${c.id} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id AND ${c.role} = $owner AND ${c.user_id} <> $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn workspaces_membership_role_row(account_id: i64, person_id: i64, workspace_id: i64) -> Option<WorkspaceRoleRow> needs { sql.Db } fails { sql.Error } {
+    let m = MembershipRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${m.role.of("m")} AS role, ${u.kind.of("u")} AS kind FROM ${MembershipRow.table()} m JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = $person_id WHERE ${m.workspace_id.of("m")} = $workspace_id AND ${m.user_id.of("m")} = $account_id LIMIT 1".query_opt<WorkspaceRoleRow>()?
+}
+
+fn role_of_account_in_workspace(account_id: i64, workspace_id: i64) -> Option<Role> needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let stored = sql"SELECT ${c.role} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id AND ${c.user_id} = $account_id LIMIT 1".scalar_opt<str>()?
+    match stored {
+        .Some(name) => Role.parse(name),
+        .None => .None,
+    }
+}
+
+fn workspace_membership_exists(workspace_id: i64, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    sql"SELECT ${c.id} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id AND ${c.user_id} = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn personal_workspace_id_of(owner_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let c = WorkspaceRow.c()
+    let personal = "personal"
+    sql"SELECT ${c.id} FROM ${WorkspaceRow.table()} WHERE ${c.owner_id} = $owner_id AND ${c.kind} = $personal LIMIT 1".scalar_opt<i64>()?
+}
+
+fn first_board_id_of_workspace(workspace_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let c = BoardRow.c()
+    sql"SELECT ${c.id} FROM ${BoardRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.id} LIMIT 1".scalar_opt<i64>()?
+}
+
+fn insert_saved_filter_test(board_id: i64, name: str, filter_config: str, created_at: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = SavedFilterRow.c()
+    sql"INSERT INTO ${SavedFilterRow.table()} (${c.board_id}, ${c.name}, ${c.filter_config}, ${c.created_at}) VALUES ($board_id, $name, $filter_config, $created_at) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn insert_attachment_test(file_id: str, task_id: i64, workspace_id: i64, vupload_owner: str, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = AttachmentRow.c()
+    let original_name = "probe.txt"
+    let content_type = "text/plain"
+    let size: i64 = 5
+    let comment_id: Option<i64> = .None
+    let uploaded_by_id: Option<i64> = .None
+    sql"INSERT INTO ${AttachmentRow.table()} (${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES ($file_id, $original_name, $content_type, $size, $now, $comment_id, $task_id, $uploaded_by_id, $workspace_id, $vupload_owner) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn workspace_attachment_moved_away(owner: str, workspace_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = AttachmentRow.c()
+    sql"SELECT ${c.id} FROM ${AttachmentRow.table()} WHERE ${c.vupload_owner} = $owner AND ${c.workspace_id} <> $workspace_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn workspace_attachment_files(workspace_id: i64) -> Vec<WorkspaceAttachmentFile> needs { sql.Db } fails { sql.Error } {
+    let c = AttachmentRow.c()
+    sql"SELECT ${c.file_id}, ${c.vupload_owner} FROM ${AttachmentRow.table()} WHERE ${c.workspace_id} = $workspace_id".query_as<WorkspaceAttachmentFile>()?
+}
+
+fn insert_pending_deletion(kind: str, target: str, created_at: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = PendingDeletionRow.c()
+    let attempts: i64 = 0
+    let last_error = ""
+    sql"INSERT INTO ${PendingDeletionRow.table()} (${c.kind}, ${c.target}, ${c.attempts}, ${c.last_error}, ${c.created_at}) VALUES ($kind, $target, $attempts, $last_error, $created_at)".exec()?
+}
+
+fn shared_workspaces_owned_alone(user_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let shared = "shared"
+    let owner = Role.Owner.as_str()
+    sql.column<i64>(sql"SELECT ${w.id.of("w")} FROM ${WorkspaceRow.table()} w WHERE ${w.kind.of("w")} = $shared AND EXISTS (SELECT 1 FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = ${w.id.of("w")} AND ${m.user_id.of("m")} = $user_id AND ${m.role.of("m")} = $owner) AND NOT EXISTS (SELECT 1 FROM ${MembershipRow.table()} o2 WHERE ${m.workspace_id.of("o2")} = ${w.id.of("w")} AND ${m.user_id.of("o2")} <> $user_id AND ${m.role.of("o2")} = $owner) ORDER BY ${w.id.of("w")}")?
+}
+
+fn workspace_heir(workspace_id: i64, user_id: i64) -> Option<MembershipRow> needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let member = Role.Member.as_str()
+    sql"SELECT ${MembershipRow.cols()} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id AND ${c.user_id} <> $user_id ORDER BY CASE ${c.role} WHEN $member THEN 0 ELSE 1 END, ${c.joined_at}, ${c.id} LIMIT 1".query_opt<MembershipRow>()?
+}
+
+fn membership_user_in_workspace(membership_id: i64, workspace_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    sql"SELECT ${c.user_id} FROM ${MembershipRow.table()} WHERE ${c.id} = $membership_id AND ${c.workspace_id} = $workspace_id".scalar_opt<i64>()?
+}
+
+fn identity_user_for_email(email: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let c = EmailIdentityRow.c()
+    let verified = true
+    sql"SELECT ${c.user_id} FROM ${EmailIdentityRow.table()} WHERE ${c.verified} = $verified AND lower(${c.email}) = lower($email) ORDER BY ${c.id} LIMIT 1".scalar_opt<i64>()?
+}
+
+fn workspace_snapshot_members(workspace_id: i64) -> Vec<WorkspaceSnapshotMember> needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    sql"SELECT ${c.user_id}, ${c.role}, ${c.joined_at} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.joined_at}, ${c.id}".query_as<WorkspaceSnapshotMember>()?
+}
+
+fn workspace_snapshot_projects(workspace_id: i64) -> Vec<WorkspaceSnapshotProject> needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    sql"SELECT ${c.id}, ${c.name}, ${c.color}, ${c.is_archived} FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.id}".query_as<WorkspaceSnapshotProject>()?
+}
+
+fn workspace_snapshot_statuses(workspace_id: i64) -> Vec<WorkspaceSnapshotStatus> needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${c.slug}, ${c.name}, ${c.order}, ${c.is_done} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.order}, ${c.id}".query_as<WorkspaceSnapshotStatus>()?
+}
+
+fn workspace_snapshot_fields(workspace_id: i64) -> Vec<WorkspaceSnapshotField> needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${c.id}, ${c.name}, ${c.kind}, ${c.options}, ${c.ask_reason}, ${c.order} FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.order}, ${c.id}".query_as<WorkspaceSnapshotField>()?
+}
+
+fn workspace_snapshot_tasks(workspace_id: i64) -> Vec<WorkspaceSnapshotTask> needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    sql"SELECT ${c.id}, ${c.title}, ${c.assignee_id}, ${c.claimed_by_id}, ${c.claim_expires_at}, ${c.project_id} FROM ${TaskRow.table()} WHERE ${c.workspace_id} = $workspace_id ORDER BY ${c.id}".query_as<WorkspaceSnapshotTask>()?
+}
+
+fn workspace_snapshot_saved_filters(workspace_id: i64) -> Vec<WorkspaceSnapshotSavedFilter> needs { sql.Db } fails { sql.Error } {
+    let sf = SavedFilterRow.c()
+    let b = BoardRow.c()
+    sql"SELECT ${sf.id.of("sf")} AS id, ${sf.name.of("sf")} AS name FROM ${SavedFilterRow.table()} sf JOIN ${BoardRow.table()} b ON ${b.id.of("b")} = ${sf.board_id.of("sf")} WHERE ${b.workspace_id.of("b")} = $workspace_id ORDER BY ${sf.id.of("sf")}".query_as<WorkspaceSnapshotSavedFilter>()?
+}
+
+fn pending_deletions_list() -> Vec<WorkspacePendingDeletion> needs { sql.Db } fails { sql.Error } {
+    let c = PendingDeletionRow.c()
+    sql"SELECT ${c.kind}, ${c.target}, ${c.attempts} FROM ${PendingDeletionRow.table()} ORDER BY ${c.id}".query_as<WorkspacePendingDeletion>()?
+}
+
+fn insert_test_task(workspace_id: i64, title: str, user_id: i64, project_id: Option<i64>, assignee_id: Option<i64>, claimed_by_id: Option<i64>, claim_expires_at: Option<str>, now: str, ical_uid: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let notes = ""
+    let status = "todo"
+    let order: i64 = 0
+    let tags = "[]"
+    let is_archived = false
+    let recurrence_from = "completion"
+    let previous_status = ""
+    let field_reasons = "{}"
+    let field_values = "{}"
+    sql"INSERT INTO ${TaskRow.table()} (${c.title}, ${c.notes}, ${c.status}, ${c.order}, ${c.tags}, ${c.created_at}, ${c.updated_at}, ${c.user_id}, ${c.is_archived}, ${c.recurrence_from}, ${c.previous_status}, ${c.workspace_id}, ${c.ical_uid}, ${c.project_id}, ${c.field_reasons}, ${c.field_values}, ${c.assignee_id}, ${c.claimed_by_id}, ${c.claim_expires_at}) VALUES ($title, $notes, $status, $order, $tags, $now, $now, $user_id, $is_archived, $recurrence_from, $previous_status, $workspace_id, $ical_uid, $project_id, $field_reasons, $field_values, $assignee_id, $claimed_by_id, $claim_expires_at) RETURNING ${c.id}".scalar<i64>()?
+}

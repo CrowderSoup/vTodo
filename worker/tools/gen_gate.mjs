@@ -55,6 +55,8 @@ function writes(name) {
   let w = false;
   if (f) {
     w = /\bo\.(exec|put|delete)\(/.test(f.body.replace(/o\.exec\("PRAGMA/g, ""));
+    if (!w) w = /sql"{1,3}\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(f.body);
+    if (!w) w = /\b[A-Z]\w*\.(?:insert|update|delete)\s*\(/.test(f.body);
     if (!w) for (const m of f.body.matchAll(/(?<![.\w])(\w+)\(/g)) if (m[1] !== name && writes(m[1])) { w = true; break; }
   }
   known.set(name, w);
