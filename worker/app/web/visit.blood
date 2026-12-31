@@ -12,6 +12,8 @@ pub struct Space {
     pub is_own: bool
     /// With only one member, every unassigned task is theirs.
     pub is_solo: bool
+    /// Raised by every change of its members, projects and fields (app/tasks/changing.blood).
+    pub revision: i64
 }
 
 pub fn Space.can_write(s: Space) -> bool { if Role.parse(s.role) is .Some(role) { role.can_write() } else { false } }
@@ -63,7 +65,7 @@ pub fn visit_enter(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> Ent
     for q in more { questions.push(q.clone()) }
     let answers = trip.ask(questions)?
     let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
-    let of = answers.rows<Space>()?
+    let of = limited(answers.rows<Space>()?, visitor.kind)
     let projects = answers.rows<SidebarProjectRow>()?
     let counts = answers.rows<SidebarCountRow>()?
     let active = active_space(of, vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
@@ -118,7 +120,13 @@ pub fn workspaces_of_account(account: sql.Query) -> sql.Query {
     let m = MembershipRow.c()
     let solo = sql"(SELECT COUNT(*) FROM ${MembershipRow.table()} o WHERE ${m.workspace_id.of("o")} = ${w.id.of("w")}) = 1"
     let own = sql"(${w.kind.of("w")} = 'personal' AND COALESCE(${w.owner_id.of("w")} = ${m.user_id.of("m")}, 0))"
-    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role, ${own} AS is_own, ${solo} AS is_solo FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = ${account}"
+    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role, ${own} AS is_own, ${solo} AS is_solo, w.revision AS revision FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = ${account}"
+}
+
+/// An agent works in its person's workspaces, but never has more rights there than a member.
+pub fn limited(move spaces: Vec<Space>, kind: str) -> Vec<Space> {
+    if kind == "agent" { for i in 0..spaces.len() { if spaces[i].role == "owner" { spaces[i].role = "member" } } }
+    spaces
 }
 
 /// The workspace a request is about: the one it names, then the session's, then the person's own.
