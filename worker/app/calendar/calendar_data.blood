@@ -368,35 +368,28 @@ pub fn calendar_reschedule(o: cf.Durable, args_json: str) -> str needs { sql.Db,
     if !who.ok && who.status == 401 { return my_work_refusal(401) }
     let receipt = web_receipt_key("calendar_reschedule", session_user_id(o, args.clone())?, args_json.clone())
     if receipt.len() > 0 {
-        if receipt_get(o, receipt.clone())? is .Some(prior) { return prior }
+        if receipt_get(receipt.clone())? is .Some(prior) { return prior }
     }
     let task_id = i64_arg(args.clone(), "task_id", 0)
-    let .Some(ws) = task_workspace_id(o, task_id)? else { return my_work_refusal(404) }
-    let mine = my_work_scope(o, session_user_id(o, args.clone())?)?
-    let member = false
-    let writes = false
-    for i in 0..mine.spaces.len() {
-        if mine.spaces[i].ws_id == ws { member = true; writes = mine.spaces[i].can_write }
-    }
-    if !member { return my_work_refusal(404) }
-    if !writes { return my_work_refusal(403) }
-    let .Some(due) = date_text(str_arg(args.clone(), "due_date", "")) else { return my_work_refusal(422) }
-    // A workspace header that isn't the task's workspace is refused before anything changes.
     if !who.ok { return my_work_refusal(who.status) }
-    let out = task_reschedule(o, json_obj([
-        ("task_id", json_num(task_id)), ("actor_id", json_num(who.uid)), ("workspace_id", json_num(ws)),
-        ("due_date", json_str(due)), ("source", json_str("web")), ("now", json_str(str_arg(args.clone(), "now_iso", ""))),
-        ("now_epoch", json_num(i64_arg(args.clone(), "now_sec", 0))), ("local_date", json_str(who.today.clone())),
-    ]))?
-    let v = parse_json(out) ?? std.json.Value.Null
-    if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-        o.rollback()?
-        return my_work_refusal(500)
+    let .Some(due) = date_text(str_arg(args.clone(), "due_date", "")) else { return my_work_refusal(422) }
+    let .Some(ws) = task_workspace_id(o, task_id)? else { return my_work_refusal(404) }
+    let ask = TaskSchedule {
+        task_id: task_id, actor_id: who.uid, due_date: due, workspace_id: ws,
+        now: str_arg(args.clone(), "now_iso", ""),
+    }
+    let _ = try { reschedule_task(o, ask)? } catch {
+        TaskRefused { code, .. } => {
+            if code == "forbidden" { return my_work_refusal(403) }
+            if code == "bad_due_date" || code == "bad_due_time" { return my_work_refusal(422) }
+            return my_work_refusal(404)
+        },
+        _ => ?,
     }
     keep_session(o, who.clone())?
     let state = calendar_state(str_arg(args.clone(), "page_url", ""), str_arg(args.clone(), "query", ""), who.today.clone())
     let cal = calendar_context(o, who.uid, who.ws, who.can_write, who.today.clone(), state)?
     let answer = my_work_answer(who.clone(), json_obj([("calendar", cal)]))
-    if receipt.len() > 0 { receipt_put(o, receipt, answer.clone(), str_arg(args, "now_iso", ""))? }
+    if receipt.len() > 0 { receipt_put(receipt, answer.clone(), str_arg(args, "now_iso", ""))? }
     answer
 }

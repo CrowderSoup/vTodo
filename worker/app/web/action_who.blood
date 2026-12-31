@@ -1,0 +1,117 @@
+/// Who is asking a web action: their person, workspace, role, session, today and time zone,
+/// and the panel contexts they see.
+namespace vtodo
+
+pub struct ActionCaller {
+    pub uid: i64 = 0
+    pub session_key: str = ""
+    pub session_data: str = ""
+    pub session_doc: std.json.Value = .Null
+    pub timezone: str = ""
+}
+
+pub struct ActionWho {
+    pub uid: i64 = 0
+    pub ws: i64 = 0
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+    pub session_key: str = ""
+    pub original_session: str = ""
+    pub session: str = ""
+    pub session_doc: std.json.Value = .Null
+    pub tz: str = "UTC"
+    pub now: str = ""
+    pub now_iso: str = ""
+    pub now_epoch: i64 = 0
+    pub local_date: str = ""
+    pub today: str = ""
+    pub token: str = ""
+    pub view: str = "board"
+    pub query: str = ""
+    pub ws_header: str = ""
+    pub admin: str = ""
+    pub page_url: str = ""
+    pub att_enabled: bool = false
+}
+
+/// Checks the session cookie and the person behind it.
+pub fn action_caller(o: cf.Durable, req: ActionRequest) -> Option<ActionCaller> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(req.token.clone())))
+    let .Some(row) = action_session(key.clone(), req.now_iso.clone())? else { return .None }
+    if row.expired { return .None }
+    let .Some(sess_doc) = parse_json(row.session_data.clone()) else { return .None }
+    let uid = i64_arg(sess_doc.clone(), "user_id", 0)
+    if uid <= 0 { return .None }
+    let .Some(person) = action_person(uid)? else { return .None }
+    if !person.is_active { return .None }
+    .Some(ActionCaller {
+        uid: uid, session_key: key, session_data: row.session_data.clone(),
+        session_doc: sess_doc, timezone: person.timezone.clone(),
+    })
+}
+
+/// Resolves the active workspace and the local day, and keeps a fallen-back workspace in the session.
+pub fn action_who(o: cf.Durable, caller: ActionCaller, req: ActionRequest) -> Option<ActionWho> needs { sql.Db, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
+    let stored_raw = str_arg(caller.session_doc.clone(), "active_workspace_id", "")
+    let stored = if stored_raw.len() > 0 { parse_int(stored_raw, 0) } else { 0 }
+    let active = resolve_active_workspace(o, caller.uid, req.workspace_header.clone(), stored)?
+    if !active.found || active.ws_id <= 0 { return .None }
+    let sess_text = caller.session_data.clone()
+    if active.changed && req.workspace_header.len() == 0 {
+        sess_text = json_put(sess_text, "active_workspace_id", json_num(active.ws_id))
+        action_update_session(caller.session_key.clone(), sess_text.clone())?
+    }
+    let sess_doc = parse_json(sess_text.clone()) ?? caller.session_doc.clone()
+    let now_epoch = if req.now_epoch > 0 { req.now_epoch } else { iso_to_epoch(req.now_iso.clone()) }
+    let tz = if caller.timezone.len() > 0 && zone_valid(caller.timezone.clone()) { caller.timezone.clone() } else { "UTC" }
+    let wall = try { epoch_to_wall(tz.clone(), now_epoch)? } catch { cf.BindingError { .. } => req.now_iso.clone() }
+    let local_date = if wall.len() >= 10 { wall[0..10].clone() } else { req.now_iso[0..10].clone() }
+    .Some(ActionWho {
+        uid: caller.uid, ws: active.ws_id, role: active.role.clone(),
+        can_write: active.can_write, can_admin: active.can_admin,
+        session_key: caller.session_key.clone(), original_session: caller.session_data.clone(),
+        session: sess_text, session_doc: sess_doc, tz: tz, now: req.now.clone(),
+        now_iso: req.now_iso.clone(), now_epoch: now_epoch, local_date: local_date.clone(), today: local_date,
+        token: req.token.clone(), view: req.view.clone(), query: req.query.clone(), ws_header: req.workspace_header.clone(),
+        admin: req.admin.clone(), page_url: req.page_url.clone(), att_enabled: req.attachments_enabled,
+    })
+}
+
+pub fn action_method_allowed(allowed: str, method: str) -> bool {
+    for part in allowed.split(",") {
+        if vsuite.trim(part.clone()) == method { return true }
+    }
+    false
+}
+
+/// Saves the session if it differs from the one the request came with; says whether it did.
+pub fn save_who_session(o: cf.Durable, mut who: ActionWho, text: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let changed = text != who.original_session
+    who.session = text.clone()
+    who.session_doc = parse_json(text.clone()) ?? who.session_doc
+    if changed { action_update_session(who.session_key.clone(), text)? }
+    changed
+}
+
+/// The task panel's context for a task in the active workspace.
+pub fn ActionWho.task_panel(who: ActionWho, o: cf.Durable, task_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled)?
+}
+
+/// The task panel's context for a task in another workspace, with the active one's lists.
+pub fn ActionWho.task_panel_any(who: ActionWho, o: cf.Durable, task_id: i64, task_ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_task_ctx_any(o, who.uid, task_id, task_ws, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled)?
+}
+
+/// The context of the new-task form, with what was posted and an error to show.
+pub fn ActionWho.new_task_panel(who: ActionWho, o: cf.Durable, lane: str, form_values_json: str, posted_fields_json: str, error: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let on_my_work = who.view == "my-work"
+    let on_calendar = who.view == "calendar"
+    obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc, lane, form_values_json, posted_fields_json, error, on_my_work, on_calendar, who.today, who.tz, who.now_iso)?
+}
+
+/// The task panel's edit form after the task operation refused a field.
+pub fn ActionWho.edit_error_panel(who: ActionWho, o: cf.Durable, task_id: i64, patch_json: str, posted_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_panel_edit_error_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled, patch_json, posted_json)?
+}

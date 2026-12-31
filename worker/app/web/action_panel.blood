@@ -1,0 +1,160 @@
+/// Opening the task panel, making a task in it and saving changes to a task.
+namespace vtodo
+
+fn show_task_panel(o: cf.Durable, who: ActionWho, task_id: i64, kind: str) -> ActionAnswer needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if action_task_in_active(task_id, who.ws)? is .None {
+        fail Refused { status: 404, message: "No Task matches the given query." }
+    }
+    let context = who.task_panel(o, task_id)?
+    let reply = PanelReply { kind: kind.clone(), task_id: task_id, context: .Some(json_text(context)), session_changed: false }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+}
+
+pub fn action_view_panel(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    show_task_panel(o, who, req.form.task_id(), "view_panel")?
+}
+
+pub fn action_view_panel_edit(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    show_task_panel(o, who, req.form.task_id(), "view_panel_edit")?
+}
+
+pub fn action_view_panel_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let lane = req.form.trimmed("lane")
+    let due = req.form.trimmed("due_date")
+    let form_values = json_obj([("due_date", json_str(due))])
+    let context = who.new_task_panel(o, lane, form_values, "{}", "")?
+    let reply = PanelReply { kind: "view_panel_create", task_id: 0, context: .Some(json_text(context)), session_changed: false }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+}
+
+fn panel_create_form_answer(o: cf.Durable, who: ActionWho, form: NewTaskForm, posted_fields: str, error: str, http_status: i64) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let context = who.new_task_panel(o, form.lane.clone(), form.json(), posted_fields, error)?
+    let reply = PanelReply {
+        kind: "panel_create", mode: .Some("form"), task_id: 0,
+        context: .Some(json_text(context)), http_status: .Some(http_status), session_changed: false,
+    }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+}
+
+fn new_task_uid(o: cf.Durable, task_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let raw = action_task_ical_uid(task_id)? ?? "00000000-0000-4000-8000-000000000000"
+    if raw.len() != 36 { return raw }
+    let n = parse_int(raw[19..20], 0) % 4
+    let idx = n.to_u64()
+    let variant = "89ab"[idx..idx + 1]
+    "${raw[0..14]}4${raw[15..19]}${variant}${raw[20..36]}"
+}
+
+fn create_panel_task(o: cf.Durable, who: ActionWho, form: NewTaskForm, task: TaskDraft, selected_status: str, field_values: str, field_reasons: str, posted_fields: str) -> ActionAnswer needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
+    let created = web_task_create(o, TaskCreateAsk {
+        user_id: who.uid, workspace_id: who.ws, title: task.title.clone(), status: selected_status.clone(),
+        notes: form.notes.clone(),
+        due_date: task.due_date.clone(),
+        tags: task.tags.clone(),
+        recurrence_days: task.recurrence_days,
+        recurrence_from: task.recurrence_from.clone(),
+        project_id: task.project_id,
+        assignee_id: task.assignee_id,
+        custom_fields: json_text(field_values), field_reasons: json_text(field_reasons),
+        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+    })?
+    if !created.ok {
+        let err = created.error
+        if err == "field_error" {
+            return panel_create_form_answer(o, who, form, posted_fields, created.message, 200)?
+        }
+        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+        fail Refused { status: 422, message: "" }
+    }
+    let task_id = created.task.id
+    action_set_created_task(task_id, form.notes.clone(), new_task_uid(o, task_id)?)?
+    let context = who.task_panel(o, task_id)?
+    let pr = PanelReply {
+        kind: "panel_create", mode: .Some("success"), task_id: task_id,
+        context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
+        include_panel: true, session_changed: false,
+    }
+    let snapshot = who.add_page(o, mut pr)?
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+}
+
+pub fn action_panel_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let form = read_new_task_form(req.form)
+    let (field_values, field_reasons, posted_fields) = obj_posted_fields(o, who.ws, req.params)?
+    let initial = who.new_task_panel(o, form.lane.clone(), form.json(), posted_fields.clone(), "")?
+    let selected_status = str_arg(parse_json(initial) ?? std.json.Value.Null, "selected_status", "todo")
+    let check = check_new_task(o, who, form)?
+    match check {
+        .Problems { form: bad_form, problems } => panel_create_form_answer(o, who, bad_form, posted_fields.clone(), problems[0].words.clone(), 422)?,
+        .Ready(task) => create_panel_task(o, who, form, task, selected_status, field_values, field_reasons, posted_fields)?,
+    }
+}
+
+fn panel_update_edit_error(o: cf.Durable, who: ActionWho, edit: CheckedTaskEdit, msg: str, posted_json: str) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let context = who.edit_error_panel(o, edit.task_id, edit.error_patch_json(), posted_json)?
+    let reply = PanelReply {
+        kind: "panel_update", mode: .Some("edit_error"), task_id: edit.task_id,
+        context: .Some(json_text(context)), form_error: .Some(msg.clone()), http_status: .Some(200),
+        session_changed: false,
+    }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+}
+
+fn task_update_ask(who: ActionWho, edit: CheckedTaskEdit, vals_json: str, reasons_json: str) -> TaskUpdateAsk {
+    let has_fields = obj_posted_count(vals_json) > 0 || obj_posted_count(reasons_json) > 0
+    let has_reasons = obj_posted_count(reasons_json) > 0
+    TaskUpdateAsk {
+        task_id: edit.task_id, actor_id: who.uid, workspace_id: who.ws,
+        title: if edit.title.len() > 0 { .Set { value: edit.title.clone() } } else { .Unchanged },
+        notes: edit.notes_patch.clone(),
+        due_date: edit.due_date.clone(),
+        recurrence_days: edit.recurrence_days.clone(),
+        recurrence_from: edit.recurrence_from.clone(),
+        tags: edit.tags.clone(),
+        assignee_id: edit.assignee_id.clone(),
+        project_id: edit.project_id.clone(),
+        custom_fields: if has_fields { .Set { value: json_text(vals_json) } } else { .Unchanged },
+        field_reasons: if has_reasons { .Set { value: json_text(reasons_json) } } else { .Unchanged },
+        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+    }
+}
+
+pub fn action_panel_update(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let edits = only_changed(req.params)
+    let form = read_task_edit_form(PostedForm { doc: edits.clone() })
+    let task_id = form.task_id
+    let .Some(task) = action_task_in_active(task_id, who.ws)? else {
+        fail Refused { status: 404, message: "No Task matches the given query." }
+    }
+    let edit = match check_task_edit(o, who, form, task)? {
+        .Ready(e) => e,
+        .Problems(_) => fail Refused { status: 422, message: "" },
+    }
+    let (vals_json, reasons_json, posted_json) = obj_posted_fields(o, who.ws, edits)?
+    let before_max = action_task_activity_max()?
+    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
+    let updated = web_task_update(o, task_update_ask(who, edit, vals_json, reasons_json))?
+    if !updated.ok {
+        let err = updated.error
+        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+        if err == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
+        if err == "field_error" { return panel_update_edit_error(o, who, edit, updated.message, posted_json)? }
+        fail Refused { status: 422, message: "" }
+    }
+    if edit.notes_raw != edit.old_notes { action_set_task_notes(task_id, edit.notes_raw)? }
+    if edit.old_owner != who.uid { action_reassign_activity(before_max, edit.old_owner, who.uid)? }
+    let context = who.task_panel(o, task_id)?
+    let pr = PanelReply {
+        kind: "panel_update", mode: .Some("success"), task_id: task_id,
+        context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
+        include_panel: true, session_changed: false,
+    }
+    let snapshot = who.add_page(o, mut pr)?
+    if who.view == "board" {
+        pr.before_snapshot = .Some(before_snap)
+        pr.touched_pks = .Some([task_id])
+    }
+    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+}

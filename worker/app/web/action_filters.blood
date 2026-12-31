@@ -1,0 +1,209 @@
+/// Changing what the Board or List shows: filters, layout, grouping, and the session's copy.
+namespace vtodo
+
+pub fn filter_from_session(sess: std.json.Value, board_id: i64) -> TaskFilter {
+    let raw = ""
+    match json_find(sess, "board_filter") {
+        .Some(bf) => match json_find(bf, "${board_id}") {
+            .Some(cfg) => raw = json_encode_value(cfg, false),
+            .None => {},
+        },
+        .None => {},
+    }
+    filter_from_text(raw)
+}
+
+pub fn save_filter_to_session(sess: std.json.Value, board_id: i64, f: TaskFilter) -> str {
+    let old = json_encode_value(sess, false)
+    session_save_filter(old, board_id, filter_to_config(f))
+}
+
+struct FilterBoard {
+    pub board_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub filter: TaskFilter = TaskFilter {}
+}
+
+fn filter_board(o: cf.Durable, who: ActionWho, form: PostedForm) -> FilterBoard needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let board_id = form.int("board_id", 0)
+    let .Some(workspace_id) = action_board_workspace(board_id)? else {
+        fail Refused { status: 404, message: "No such board." }
+    }
+    if !raw_member(o, who.uid, workspace_id)? {
+        fail Refused { status: 404, message: "No such board." }
+    }
+    FilterBoard {
+        board_id: board_id, workspace_id: workspace_id,
+        filter: filter_from_session(who.session_doc, board_id),
+    }
+}
+
+fn keep_filter(o: cf.Durable, mut who: ActionWho, board: FilterBoard, next: TaskFilter) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let sess = save_filter_to_session(who.session_doc, board.board_id, next)
+    save_who_session(o, mut who, sess)?
+}
+
+fn filter_reply(o: cf.Durable, who: ActionWho, board_ws: i64, kind: str, view: str, in_menu: bool, session_changed: bool) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let snapshot = who.page(o, view, board_ws)?
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .View { kind: kind.clone(), in_menu: .Some(in_menu), view: view.clone(), session_changed: session_changed },
+        snapshot: snapshot,
+    })
+}
+
+fn from_menu(form: PostedForm) -> bool {
+    form.has("from_menu") && !form.has("drop")
+}
+
+/// The filter as the menu's checked boxes and search leave it.
+fn filter_set(current: TaskFilter, form: PostedForm) -> TaskFilter {
+    let drop = form.text("drop")
+    let tags = if drop == "tags" { [] } else { form.list("tags") }
+    let excluded: Vec<str> = []
+    for x in form.list("exclude_tags") {
+        if drop != "exclude_tags:${x}" { excluded.push(x.clone()) }
+    }
+    let due = if drop == "due" { [] } else { form.list("due") }
+    let q = if drop == "q" { "" } else { form.text("q") }
+    let show_values = form.list("show_done")
+    let show_done = if show_values.len() == 0 || drop == "show_done" { true } else { show_values[show_values.len() - 1] != "0" }
+    let fields: Vec<(str, str)> = []
+    match form.doc {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key != drop && key.starts_with("field_f") && is_digits(key[7..key.len()].clone()) {
+                    let values = form.list(key.clone())
+                    fields.push((key[6..key.len()].clone(), json_strings(values)))
+                }
+            }
+        },
+        _ => {},
+    }
+    let posted_cfg = json_obj([
+        ("tags", json_strings(tags)),
+        ("exclude_tags", json_strings(excluded)),
+        ("due", json_strings(due)),
+        ("q", json_str(q)),
+        ("show_done", json_bool(show_done)),
+        ("fields", json_obj(fields)),
+    ])
+    let posted = filter_from_text(posted_cfg)
+    let changed = current.clone()
+    changed.tags = posted.tags
+    changed.exclude_tags = posted.exclude_tags
+    changed.due = posted.due
+    changed.q = posted.q
+    changed.show_done = posted.show_done
+    changed.fields = posted.fields
+    changed
+}
+
+fn filter_add_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    if !changed.tags.contains(tag.clone()) { changed.tags.push(tag.clone()) }
+    changed.exclude_tags = filter_without(changed.exclude_tags, tag)
+    changed
+}
+
+fn filter_exclude_tag(current: TaskFilter, tag: str) -> TaskFilter {
+    let changed = current.clone()
+    if tag.len() == 0 { return changed }
+    changed.tags = filter_without(changed.tags, tag)
+    if !changed.exclude_tags.contains(tag.clone()) { changed.exclude_tags.push(tag.clone()) }
+    changed
+}
+
+fn filter_without(items: Vec<str>, value: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for item in items { if item != value { kept.push(item.clone()) } }
+    kept
+}
+
+/// The filter as the Display menu leaves it.
+fn filter_layout(current: TaskFilter, form: PostedForm) -> TaskFilter fails { Refused } {
+    let .Some(layout) = parse_json(filter_to_config(current)) else {
+        fail Refused { status: 0, message: "bad_cfg" }
+    }
+    let .Object { keys, values } = layout else {
+        fail Refused { status: 0, message: "bad_cfg" }
+    }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key == "sort" || key == "sort_dir" || key == "group" || key == "columns" {
+            if form.has(key.clone()) { value = .Str { value: form.text(key.clone()) } }
+        }
+        if key == "hidden_props" && form.has("props_form") {
+            let shown = form.list("shown_props")
+            let hidden: Vec<str> = []
+            for prop in ["id", "tags", "fields", "due", "assignee", "files"] {
+                if !shown.contains(prop) { hidden.push(json_str(prop)) }
+            }
+            pairs.push((key, json_list(hidden)))
+            continue
+        }
+        pairs.push((key, json_encode_value(value, false)))
+    }
+    let updated = filter_from_text(json_obj(pairs))
+    let group_changed = updated.group != current.group
+    if group_changed { updated.collapsed_groups = [] }
+    updated
+}
+
+/// The filter with one group folded or opened.
+fn filter_toggle_group(current: TaskFilter, key: str) -> TaskFilter fails { Refused } {
+    if !key.contains(":") || std.text.char_count(key) > 300 {
+        fail Refused { status: 404, message: "No such group." }
+    }
+    let changed = current.clone()
+    if changed.collapsed_groups.contains(key.clone()) {
+        changed.collapsed_groups = filter_without(changed.collapsed_groups, key)
+    } else {
+        changed.collapsed_groups.push(key.clone())
+    }
+    changed
+}
+
+pub fn action_filter(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let form = req.form
+    let board = filter_board(o, who, form)?
+    let next = filter_set(board.filter, form)
+    let changed = keep_filter(o, mut who, board, next)?
+    filter_reply(o, who, board.workspace_id, "filter", who.view, from_menu(form), changed)?
+}
+
+pub fn action_filter_add_tag(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let form = req.form
+    let board = filter_board(o, who, form)?
+    let next = filter_add_tag(board.filter, form.trimmed("tag"))
+    let changed = keep_filter(o, mut who, board, next)?
+    filter_reply(o, who, board.workspace_id, "filter_add_tag", who.view, from_menu(form), changed)?
+}
+
+pub fn action_filter_exclude_tag(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let form = req.form
+    let board = filter_board(o, who, form)?
+    let next = filter_exclude_tag(board.filter, form.trimmed("tag"))
+    let changed = keep_filter(o, mut who, board, next)?
+    filter_reply(o, who, board.workspace_id, "filter_exclude_tag", who.view, from_menu(form), changed)?
+}
+
+pub fn action_layout(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let form = req.form
+    let board = filter_board(o, who, form)?
+    let next = filter_layout(board.filter, form)?
+    let changed = keep_filter(o, mut who, board, next)?
+    filter_reply(o, who, board.workspace_id, "layout", who.view, true, changed)?
+}
+
+pub fn action_group_toggle(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let form = req.form
+    let board = filter_board(o, who, form)?
+    let next = filter_toggle_group(board.filter, form.text("key"))?
+    let changed = keep_filter(o, mut who, board, next)?
+    filter_reply(o, who, board.workspace_id, "group_toggle", "list", from_menu(form), changed)?
+}

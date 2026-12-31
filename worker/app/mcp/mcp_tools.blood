@@ -851,20 +851,21 @@ fn tool_delete_attachment(req: cf.Request, token: str, args: std.json.Value) -> 
     .Ok("Attachment ${id} deleted.".clone())
 }
 
-pub fn account_tz(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn account_tz(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
     let uid = i64_arg(args, "user_id", 0)
-    let rows = o.sql("SELECT kind, parent_id, timezone FROM users_user WHERE id = ?", [int_value(uid)])?
-    if rows.len() == 0 { return json_ok([("timezone", json_str("UTC"))]) }
-    if rows[0].text("kind") == "agent" && !rows[0].is_null("parent_id") {
-        let pid = rows[0].int("parent_id")
-        let prow = o.sql("SELECT timezone FROM users_user WHERE id = ?", [int_value(pid)])?
-        if prow.len() > 0 { return json_ok([("timezone", json_str(prow[0].text("timezone")))]) }
+    let .Some(user) = PersonRow.find(uid)? else { return json_ok([("timezone", json_str("UTC"))]) }
+    if user.kind == "agent" {
+        if user.parent_id is .Some(pid) {
+            if PersonRow.find(pid)? is .Some(parent) {
+                return json_ok([("timezone", json_str(parent.timezone))])
+            }
+        }
     }
-    json_ok([("timezone", json_str(rows[0].text("timezone")))])
+    json_ok([("timezone", json_str(user.timezone))])
 }
 
-fn today_for(req: cf.Request, token: str, actor_id: i64) -> str needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+fn today_for(req: cf.Request, actor_id: i64) -> str needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let out = Data.call("account_tz", json_obj([("user_id", json_num(actor_id))]))?
     let v = parse_json(out) ?? std.json.Value.Null
     let mut_tz = str_arg(v, "timezone", "UTC")
@@ -881,7 +882,7 @@ pub fn resource_statuses(req: cf.Request, token: str) -> Result<str, McpErr> nee
 }
 
 fn resource_tasks(req: cf.Request, token: str, actor_id: i64, overdue: bool) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let today = today_for(req.clone(), token.clone(), actor_id)?;
+    let today = today_for(req.clone(), actor_id)?;
     let data = match mcp_api_json(req, token, "GET", "/api/v1/tasks/", "", 0, 0)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     let kept: Vec<str> = []
     if data is .List { items } {

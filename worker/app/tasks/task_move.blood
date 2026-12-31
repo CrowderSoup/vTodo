@@ -1,0 +1,97 @@
+/// Moving a task to another status, by itself or many at once.
+namespace vtodo
+
+/// Moving a task to another status.
+pub struct TaskStatusMove {
+    pub task_id: i64
+    pub actor_id: i64
+    pub new_status: str
+    pub workspace_id: i64 = 0
+    pub source: str = "web"
+    pub now: str = ""
+    pub local_date: str = ""
+}
+
+/// Applies a status move's completion, history and repeat, without telling the pages.
+fn move_task_apply(o: cf.Durable, task_id: i64, actor_id: i64, slug: str, source: str, now: str, local_date: str) needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
+    let ws = t.workspace_id
+    let .Some(to_done) = is_done_status(ws, slug.clone())? else { fail task_no("invalid_status") }
+    let old = t.status.clone()
+    let effect = status_effect(t.completed_at.clone(), old.clone(), t.previous_status.clone(), to_done, now.clone())
+    save_task_status(task_id, slug.clone(), effect.completed_at, effect.previous_status, now.clone(), effect.clear_claim)?
+    if old != slug {
+        let owner = t.user_id ?? 0
+        add_activity(o, task_id, task_id, owner, ws, actor_id, source.clone(), "moved", "status", old, slug.clone(), now.clone())?
+    }
+    if effect.complete { spawn_recurrence(o, task_id, now.clone(), local_date.clone())? }
+}
+
+/// Moves a task to another status and tells the open pages. Gives the task as it is now.
+pub fn move_task_status(o: cf.Durable, ask: TaskStatusMove) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let t = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
+    if ask.new_status.len() == 0 { fail task_no("invalid_status") }
+    move_task_apply(o, ask.task_id, ask.actor_id, ask.new_status.clone(), ask.source.clone(), ask.now.clone(), ask.local_date.clone())?
+    let _ = live_emit(o, t.workspace_id, "task", "moved", ask.task_id, ask.now.clone())?
+    let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
+    saved
+}
+
+/// The operation `task_move`.
+pub fn task_move(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let task_id = i64_arg(args.clone(), "task_id", 0)
+    let actor_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
+    let source = str_arg(args.clone(), "source", "web")
+    let now = str_arg(args.clone(), "now", "")
+    let local_default = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
+    let local_date = str_arg(args.clone(), "local_date", local_default)
+    let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
+    let new_status = str_arg(args.clone(), "status", str_arg(args.clone(), "new_status", ""))
+    let ask = TaskStatusMove {
+        task_id: task_id, actor_id: actor_id, new_status: new_status, workspace_id: workspace_id,
+        source: source, now: now.clone(), local_date: local_date,
+    }
+    let row = try { move_task_status(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    json_ok([("task", task_json_mine(o, row, actor_id, now, .None)?)])
+}
+
+/// Bulk status changes from the list: the same rows as one `task_move` after another, in one call.
+/// False: that status isn't in this workspace.
+pub fn tasks_move_many(o: cf.Durable, ws: i64, actor: i64, ids: Vec<i64>, slug: str, source: str, now: str, now_epoch: i64, local_date: str) -> bool needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let _ = now_epoch
+    let .Some(to_done) = is_done_status(ws, slug.clone())? else { return false }
+    let all: Vec<str> = []
+    for id in ids { all.push(json_num(id)) }
+    let rows = list_move_targets(ws, slug.clone(), json_list(all))?
+    let moved: Vec<i64> = []
+    let list: Vec<str> = []
+    let one_by_one = false
+    for r in rows {
+        moved.push(r.id)
+        list.push(json_num(r.id))
+        if to_done && r.completed_at is .None && (r.recurrence_days ?? 0) > 0 { one_by_one = true }
+    }
+    if moved.len() == 0 { return true }
+    if one_by_one {
+        // Completing a repeating task makes its next one, between the others' history.
+        for id in moved {
+            let before = max_task_id()?
+            try { move_task_apply(o, id, actor, slug.clone(), source.clone(), now.clone(), local_date.clone())? } catch {
+                TaskRefused { .. } => {},
+                _ => ?,
+            }
+            let after = max_task_id()?
+            if after > before { let _ = obj_fix_ical_uid(o, after)? }
+        }
+    } else {
+        let picked = json_list(list)
+        record_moved_many(picked.clone(), slug.clone(), source.clone(), now.clone(), actor)?
+        set_many_status(picked, slug, now.clone(), to_done)?
+    }
+    let _ = live_emit_many(o, ws, "task", "moved", moved, now)?
+    true
+}

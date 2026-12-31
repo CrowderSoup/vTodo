@@ -1,0 +1,103 @@
+/// Folding a shared workspace into a project of another workspace.
+namespace vtodo
+
+/// Turns a shared workspace into a project of another workspace, moving all its tasks.
+pub fn fold_workspace(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let actor_id = i64_arg(args.clone(), "actor_id", i64_arg(args.clone(), "user_id", 0))
+    let source_ws = i64_arg(args.clone(), "source_workspace_id", 0)
+    let target_ws = i64_arg(args.clone(), "target_workspace_id", 0)
+    let source_label = str_arg(args.clone(), "source", "web")
+    let now = str_arg(args.clone(), "now", "")
+    let folded: Option<FoldDone> = try { Option.Some(fold_workspace_in(o, actor_id, source_ws, target_ws, source_label, now)?) } catch {
+        TaskRefused { code, message, detail } => { return task_refused_json(TaskRefused { code: code, message: message, detail: detail }) },
+        _ => ?,
+    }
+    let .Some(done) = folded else { return json_err("fold_failed") }
+    json_ok([("project_id", json_num(done.project_id)), ("project_name", json_str(done.project_name)), ("workspace_id", json_num(source_ws))])
+}
+
+struct FoldDone {
+    project_id: i64
+    project_name: str
+}
+
+/// Folds the workspace, giving the new project's id and name.
+fn fold_workspace_in(o: cf.Durable, actor_id: i64, source_ws: i64, target_ws: i64, source_label: str, now: str) -> FoldDone needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    if source_ws <= 0 || target_ws <= 0 { fail task_no("workspace_not_found") }
+    if source_ws == target_ws { fail task_no("same_workspace") }
+    let .Some(srow) = WorkspaceRow.find(source_ws)? else { fail task_no("workspace_not_found") }
+    let .Some(trow) = WorkspaceRow.find(target_ws)? else { fail task_no("workspace_not_found") }
+    let _ = trow
+    if srow.kind != "shared" { fail task_no("personal_cannot_fold") }
+    let srole = membership_role(o, actor_id, source_ws)?
+    if srole != "owner" { fail task_no("owner_required") }
+    if workspace_has_other_member(source_ws, actor_id)? { fail task_no("members_remain") }
+    let trole = membership_role(o, actor_id, target_ws)?
+    if !(trole == "owner" || trole == "member") { fail task_no("target_forbidden") }
+    let source_name = srow.name.clone()
+    let tasks = fold_tasks(source_ws)?
+    for t in tasks.clone() {
+        if t.pid is .Some(_) {
+            let pn = t.pname ?? ""
+            let slug = slugify(pn)
+            if slug.len() > 0 {
+                let tag_json = t.tags ?? "[]"
+                let .Some(tv) = parse_json(tag_json) else { fail task_no("bad_tags") }
+                let .List { .. } = tv else { fail task_no("bad_tags") }
+            }
+        }
+    }
+    let project_name = source_name.clone()
+    let taken: Vec<str> = []
+    for project in active_project_names(target_ws, 0)? { taken.push(fold_case(project.name)) }
+    if has_text(taken.clone(), fold_case(project_name.clone())) {
+        let suffix: i64 = 2
+        while suffix < 10000 {
+            let cand = "${source_name} ${suffix}"
+            if !has_text(taken.clone(), fold_case(cand.clone())) { project_name = cand; break }
+            suffix += 1
+        }
+    }
+    project_name = head_chars(project_name, 100)
+    let prow = create_project(o, json_obj([("workspace_id", json_num(target_ws)), ("name", json_str(project_name.clone())), ("created_by_id", json_num(actor_id)), ("now", json_str(now.clone()))]))?
+    let .Some(pv) = parse_json(prow) else { fail task_no("project_create_failed") }
+    if !(value_bool(json_at(pv.clone(), "ok")) ?? false) { fail task_no(str_arg(pv, "error", "project_create_failed")) }
+    let project_id = i64_arg(pv, "project_id", 0)
+    for t in tasks {
+        let tid = t.id
+        if t.pid is .Some(_) {
+            let pn = t.pname ?? ""
+            let slug = slugify(pn)
+            if slug.len() > 0 {
+                let tag_json = t.tags ?? "[]"
+                let .Some(tv) = parse_json(tag_json.clone()) else { fail task_no("bad_tags") }
+                let .List { items } = tv else { fail task_no("bad_tags") }
+                let present = false
+                let items_json: Vec<str> = []
+                for i in 0..items.len() {
+                    if items[i] is .Str { value } {
+                        if value == slug { present = true }
+                        items_json.push(json_str(value.clone()))
+                    }
+                }
+                if !present { items_json.push(json_str(slug)) }
+                set_task_tags(json_list(items_json), tid)?
+            }
+        }
+        try { move_one(o, tid, actor_id, target_ws, project_id, source_label.clone(), now.clone())? } catch {
+            TaskRefused { code, message, detail } => {
+                o.rollback()?
+                fail TaskRefused { code: code, message: message, detail: detail }
+            },
+            _ => ?,
+        }
+    }
+    let del = delete_workspace(o, json_obj([("workspace_id", json_num(source_ws)), ("now", json_str(now.clone()))]))?
+    let deleted = match parse_json(del) { .Some(dv) => value_bool(json_at(dv, "ok")) ?? false, .None => false }
+    if !deleted {
+        o.rollback()?
+        fail task_no("delete_failed")
+    }
+    FoldDone { project_id: project_id, project_name: project_name }
+}

@@ -1,0 +1,85 @@
+namespace vtodo
+
+@derive(sql.Row)
+struct LoadKvRow {
+    key: str,
+    value: str,
+}
+
+/// The object's key-value storage in memory, with listing for load_finish.
+layer LoadTestStorage: cf.Storage needs { sql.Db } {
+    fn get(key: str) -> Option<str> fails { cf.BindingError } { stored(try { sql"SELECT value FROM test_kv WHERE key = $key".scalar_opt<str>()? })? }
+    fn put(key: str, value: str) fails { cf.BindingError } { let _ = stored(try { sql"INSERT OR REPLACE INTO test_kv (key, value) VALUES ($key, $value)".exec()? })? }
+    fn delete(key: str) fails { cf.BindingError } { let _ = stored(try { sql"DELETE FROM test_kv WHERE key = $key".exec()? })? }
+    fn list(prefix: str, limit: u32) -> Vec<cf.Stored> fails { cf.BindingError } {
+        let pattern = "${prefix}%"
+        let rows = if limit == 0u32 {
+            stored(try { sql"SELECT key, value FROM test_kv WHERE key LIKE $pattern ORDER BY key".query_as<LoadKvRow>()? })?
+        } else {
+            stored(try { sql"SELECT key, value FROM test_kv WHERE key LIKE $pattern ORDER BY key LIMIT ${limit}".query_as<LoadKvRow>()? })?
+        }
+        let out: Vec<cf.Stored> = []
+        for r in rows { out.push(cf.Stored { key: r.key.clone(), value: r.value.clone() }) }
+        out
+    }
+    fn sql(query: str, params: Vec<cf.Value>) -> Vec<cf.Row> fails { cf.BindingError } { memory_rows(query, params)? }
+    fn exec(query: str, params: Vec<cf.Value>) fails { cf.BindingError } { let _ = memory_rows(query, params)? }
+    fn rollback() fails { cf.BindingError } { fail not_in_memory() }
+    fn set_alarm(_at_ms: u64) fails { cf.BindingError } { fail not_in_memory() }
+    fn cancel_alarm() fails { cf.BindingError } { fail not_in_memory() }
+}
+
+test "a load keeps the access token's refresh token link and finishes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, LoadTestStorage } {
+        make_tables()?
+        let o = cf.Durable {}
+        let begin = load_begin(o, "run-1", "manifest")?
+        assert begin.ok
+        let user_row = json_list([
+            json_num(1), json_str("!"), json_null(), json_num(0), json_str("alice"), json_str("Alice"),
+            json_str(""), json_num(1), json_num(0), json_str("2026-01-01T00:00:00Z"), json_str("UTC"),
+            json_str("human"), json_null(),
+        ])
+        let app_row = json_list([
+            json_num(1), json_str("[]"), json_str("confidential"), json_str("authorization-code"),
+            json_str("secret"), json_str("App"), json_num(1), json_num(0), json_str("2026-01-01T00:00:00Z"),
+            json_str("2026-01-01T00:00:00Z"), json_str(""), json_str(""), json_num(0), json_str(""),
+            json_str(""), json_null(), json_str("client-1"),
+        ])
+        let refresh_row = json_list([
+            json_num(5), json_str("rt-1"), json_null(), json_num(1), json_num(1),
+            json_str("2026-01-01T00:00:00Z"), json_str("2026-01-01T00:00:00Z"), json_null(), json_null(),
+            json_str("rt-check"), json_str("[]"),
+        ])
+        let access_row = json_list([
+            json_num(7), json_str("at-1"), json_str("2030-01-01T00:00:00Z"), json_str("tasks"),
+            json_num(1), json_num(1), json_str("2026-01-01T00:00:00Z"), json_str("2026-01-01T00:00:00Z"),
+            json_num(5), json_null(), json_str("at-check"), json_str("[]"),
+        ])
+        let saved = load_step(o, "run-1", "users_user", 0, json_list([user_row]))?
+        assert saved.ok && saved.inserted == 1
+        let saved = load_step(o, "run-1", "oauth2_provider_application", 0, json_list([app_row]))?
+        assert saved.ok && saved.inserted == 1
+        let saved = load_step(o, "run-1", "oauth2_provider_refreshtoken", 0, json_list([refresh_row]))?
+        assert saved.ok && saved.inserted == 1
+        let saved = load_step(o, "run-1", "oauth2_provider_accesstoken", 0, json_list([access_row]))?
+        assert saved.ok && saved.inserted == 1
+        let counts: Vec<(str, str)> = []
+        for table in schema_tables() {
+            let n = if table == "users_user" || table == "oauth2_provider_application" || table == "oauth2_provider_refreshtoken" || table == "oauth2_provider_accesstoken" { "1" } else { "0" }
+            counts.push((table.clone(), n.clone()))
+        }
+        let seq_pairs: Vec<(str, str)> = []
+        for table in schema_id_tables() {
+            seq_pairs.push((table.clone(), json_obj([("last_value", json_str("10")), ("is_called", "true")])))
+        }
+        let finish = load_finish(o, "run-1", json_obj(counts), json_obj(seq_pairs))?
+        if !finish.ok { fail cf.BindingError { binding: "finish", reason: finish.error } }
+        assert finish.tables == 45
+        assert finish.rows == 4
+        assert finish.sequences == 42
+        let token = AccessTokenRow.find(7)?
+        let .Some(row) = token else { fail cf.BindingError { binding: "test", reason: "missing access token" } }
+        assert row.source_refresh_token_id == .Some(5)
+    }
+}

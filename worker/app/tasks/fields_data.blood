@@ -1,0 +1,108 @@
+/// Queries over a workspace's custom fields and the values tasks keep for them.
+namespace vtodo
+
+@derive(sql.Row)
+struct FieldTaskText {
+    id: i64
+    field_values: str
+    field_reasons: str
+}
+
+@derive(sql.Row)
+struct AssignablePerson {
+    id: i64
+    display_name: str
+    username: str
+    kind: str
+}
+
+fn new_option_id() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT lower(hex(randomblob(4))) AS id".scalar<str>()?
+}
+
+fn field_rows_of(ws: i64) -> Vec<TaskFieldRow> needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${TaskFieldRow.cols()} FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}".query_as<TaskFieldRow>()?
+}
+
+fn field_row_by_id(id: i64) -> Option<TaskFieldRow> needs { sql.Db } fails { sql.Error } {
+    TaskFieldRow.find(id)?
+}
+
+fn count_fields_in(ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT count(*) FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $ws".scalar<i64>()?
+}
+
+fn insert_field_row(ws: i64, name: str, kind: str, options_json: str, ask_reason: bool, order: i64, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"INSERT INTO ${TaskFieldRow.table()} (${c.workspace_id}, ${c.name}, ${c.kind}, ${c.options}, ${c.ask_reason}, ${c.order}, ${c.created_at}) VALUES ($ws, $name, $kind, $options_json, $ask_reason, $order, $now) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn save_field_row(id: i64, name: str, options_json: str, ask_reason: bool) needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    let _ = sql"UPDATE ${TaskFieldRow.table()} SET ${c.name} = $name, ${c.options} = $options_json, ${c.ask_reason} = $ask_reason WHERE ${c.id} = $id".exec()?
+}
+
+fn set_field_order(id: i64, order: i64) needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    let _ = sql"UPDATE ${TaskFieldRow.table()} SET ${c.order} = $order WHERE ${c.id} = $id".exec()?
+}
+
+fn delete_field_row(id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    let _ = sql"DELETE FROM ${TaskFieldRow.table()} WHERE ${c.id} = $id".exec()?
+}
+
+fn workspace_of_field(field_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskFieldRow.c()
+    sql"SELECT ${c.workspace_id} FROM ${TaskFieldRow.table()} WHERE ${c.id} = $field_id".scalar_opt<i64>()? ?? 0
+}
+
+fn workspace_exists(ws: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    WorkspaceRow.find(ws)? is .Some(_)
+}
+
+fn field_tasks(ws: i64) -> Vec<FieldTaskText> needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    sql"SELECT ${c.id} AS id, ${c.field_values} AS field_values, ${c.field_reasons} AS field_reasons FROM ${TaskRow.table()} WHERE ${c.workspace_id} = $ws".query_as<FieldTaskText>()?
+}
+
+fn save_task_field_texts(task_id: i64, field_values: str, field_reasons: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $field_values, ${c.field_reasons} = $field_reasons WHERE ${c.id} = $task_id".exec()?
+}
+
+/// Saves field values and reasons from a field edit, touching the task's updated_at.
+fn save_task_field_values(task_id: i64, field_values: str, field_reasons: str, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $field_values, ${c.field_reasons} = $field_reasons, ${c.updated_at} = $now WHERE ${c.id} = $task_id".exec()?
+}
+
+/// People who can be given a person field: active members of the workspace and their agents.
+fn assignable_people(ws: i64) -> Vec<AssignablePerson> needs { sql.Db } fails { sql.Error } {
+    let u = PersonRow.c()
+    let m = MembershipRow.c()
+    let active = true
+    let owner = "owner"
+    let member = "member"
+    let agent = "agent"
+    sql"SELECT ${sql.Col.of(u.id, "u")} AS id, ${sql.Col.of(u.display_name, "u")} AS display_name, ${sql.Col.of(u.username, "u")} AS username, ${sql.Col.of(u.kind, "u")} AS kind FROM ${PersonRow.table()} u WHERE ${sql.Col.of(u.is_active, "u")} = $active AND (${sql.Col.of(u.id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND (${sql.Col.of(m.role, "m")} = $owner OR ${sql.Col.of(m.role, "m")} = $member)) OR (${sql.Col.of(u.kind, "u")} = $agent AND ${sql.Col.of(u.parent_id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND (${sql.Col.of(m.role, "m")} = $owner OR ${sql.Col.of(m.role, "m")} = $member))))".query_as<AssignablePerson>()?
+}
+
+fn insert_comment_row(body: str, now: str, task_id: i64, author: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskCommentRow.c()
+    sql"INSERT INTO ${TaskCommentRow.table()} (${c.body}, ${c.created_at}, ${c.task_id}, ${c.author_id}) VALUES ($body, $now, $task_id, $author) RETURNING ${c.id}".scalar<i64>()?
+}
+
+fn comment_count(task_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskCommentRow.c()
+    sql"SELECT count(*) FROM ${TaskCommentRow.table()} WHERE ${c.task_id} = $task_id".scalar<i64>()?
+}
+
+fn field_update_count(task_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = TaskActivityRow.c()
+    let action = "updated"
+    let prefix = "field:%"
+    sql"SELECT count(*) FROM ${TaskActivityRow.table()} WHERE ${c.task_pk} = $task_id AND ${c.action} = $action AND ${c.field} LIKE $prefix".scalar<i64>()?
+}
