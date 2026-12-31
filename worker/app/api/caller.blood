@@ -1,0 +1,166 @@
+/// Who asks the API: found with their token or session, in the same trip as what they ask for.
+namespace vtodo
+
+/// What someone showed, and who acts with it.
+@derive(sql.Row)
+pub struct Shown {
+    /// "session", "device" (signed in on a phone), "token" (from the settings) or "oauth" (another app).
+    pub how: str
+    pub owner_id: i64
+    pub device_id: i64
+    pub grant_type: str
+    pub scope: str
+    /// The addresses that an app's token is for, as JSON. Empty for all.
+    pub resource: str
+    /// In seconds. Nothing for one that doesn't end.
+    pub ends: Option<i64>
+    /// Who acts: the owner, or their agent.
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub kind: str
+    pub parent_id: Option<i64>
+    pub timezone: str
+    /// The workspace that this is about, when they are in it.
+    pub workspace_id: Option<i64>
+}
+
+pub struct Caller {
+    pub ctx: PageCtx
+    pub shown: Shown
+    pub spaces: Vec<Space>
+}
+
+/// Who asks, and the answers to `more`. Whoever may not ask gets their refusal here, and a request that was answered
+/// before gets the same answer again.
+pub fn caller(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Caller, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+    let token = bearer_token(ctx.req)
+    if token.len() == 0 && ctx.session_token.len() == 0 { fail unauthorized(ctx, "") }
+    if token.len() == 0 && !from_this_site(ctx.req, ctx.origin) { fail refusal(403, "A browser's request has to come from a page of vTodo.") }
+    let agent = agent_asked(ctx)?
+    let spaces = workspaces_of_account(account(ctx))
+    let questions: Vec<sql.Query> = [note_device_use(token, request_time(ctx.req)), ask_shown(ctx, agent ?? 0), sql"$spaces ORDER BY id", ask_receipt(ctx)]
+    for q in more { questions.push(q.clone()) }
+    let a = trip.ask(questions)?
+    let _ = a.text()?
+    let shown = a.first<Shown>()? ?? fail unauthorized(ctx, "The access token is invalid.")
+    if shown.ends is .Some(end) && end <= ctx.now_ms / 1000 { fail unauthorized(ctx, "The access token has expired.") }
+    if !is_for_address(shown.resource, ctx.path) { fail unauthorized(ctx, "The access token is not valid for this resource.") }
+    if agent is .Some(id) && shown.id != id {
+        if shown.grant_type == DEVICE_GRANT { fail refusal(403, "Device-authorized apps can't act as an agent.") }
+        if shown.kind == "agent" { fail refusal(403, "An agent can't act as another agent.") }
+        fail refusal(403, "You have no agent with id $id.")
+    }
+    if shown.how == "oauth" && !has_space_word(shown.scope, "tasks") { fail refusal(403, "You do not have permission to perform this action.") }
+    let of = a.rows<Space>()?
+    // An agent never has more rights than a member.
+    if shown.kind == "agent" { for i in 0..of.len() { if of[i].role == "owner" { of[i].role = "member" } } }
+    let c = Caller { ctx: ctx.clone(), shown, spaces: of }
+    if a.first<ReceiptRow>()? is .Some(before) { fail cf.Stop.Answer { response: answer_again(before.answer) } }
+    (c, a)
+}
+
+/// The workspace that this is about.
+pub fn Caller.space(c: Caller) -> Space fails { cf.Stop } {
+    for s in c.spaces { if c.shown.workspace_id == .Some(s.id) { return s.clone() } }
+    fail refusal(404, "No such workspace.")
+}
+
+/// The workspace that this is about, for a change.
+pub fn Caller.space_to_change(c: Caller) -> Space fails { cf.Stop } {
+    let space = c.space()?
+    if !space.can_write() { fail refusal(403, "You can't change this workspace.") }
+    space
+}
+
+/// What the history says a change was made with.
+pub fn Caller.source(c: Caller) -> str {
+    if c.shown.how == "session" { return "web" }
+    if c.shown.how == "oauth" { return if c.shown.grant_type == DEVICE_GRANT { "api" } else { "mcp" } }
+    if vsuite.lower(c.ctx.req.header("x-vtodo-client") ?? "") == "mcp" { "mcp" } else { "api" }
+}
+
+/// A browser gets times in the person's own time zone, a program in UTC.
+pub fn Caller.json(c: Caller, status: u16, body: str) -> cf.Response {
+    let zone = c.shown.timezone
+    if c.shown.how != "session" || zone.len() == 0 || zone == "UTC" { return json_answer(status, body) }
+    json_answer(status, localize_any(parse_json(body) ?? std.json.Value.Null, zone))
+}
+
+/// The id of the agent that they act as, if any.
+priv fn agent_asked(ctx: PageCtx) -> Option<i64> fails { cf.Stop } {
+    let raw = vsuite.trim(ctx.req.header("x-vtodo-act-as") ?? "")
+    if raw.len() == 0 || bearer_token(ctx.req).len() == 0 || ctx.path == "/api/v1/mcp/whoami/" { return .None }
+    if !is_ascii_digits(raw) { fail refusal(400, "X-Vtodo-Act-As must be an agent's id.") }
+    .Some(parse_ascii_i64(raw) ?? 0)
+}
+
+/// The token or session that came with the request, as a query with the first columns of `Shown`.
+priv fn ask_credential(ctx: PageCtx) -> sql.Query {
+    let token = bearer_token(ctx.req)
+    if token.len() == 0 {
+        let s = SessionRow.c()
+        let key = sha256_hex(ctx.session_token)
+        let owner = sql"CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.user_id') END"
+        return sql"SELECT 'session' AS how, $owner AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource, unixepoch(${s.expire_date}) AS ends FROM ${SessionRow.table()} WHERE ${s.session_key} = $key"
+    }
+    if token.starts_with("vtd_") {
+        let d = DeviceKeyRow.c()
+        return sql"SELECT 'device' AS how, ${d.user_id} AS owner_id, ${d.id} AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends FROM ${DeviceKeyRow.table()} WHERE ${d.key_hash} = ${sha256_hex(token)}"
+    }
+    let k = ApiKeyRow.c()
+    let t = AccessTokenRow.c()
+    let app = OauthAppRow.c()
+    sql"SELECT 'token' AS how, ${k.user_id} AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends FROM ${ApiKeyRow.table()} WHERE ${k.key} = $token
+        UNION ALL SELECT 'oauth', ${t.user_id.of("t")}, 0, COALESCE(${app.authorization_grant_type.of("app")}, ''), ${t.scope.of("t")}, COALESCE(${t.resource.of("t")}, ''), unixepoch(${t.expires.of("t")})
+        FROM ${AccessTokenRow.table()} t LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${t.application_id.of("t")} WHERE ${t.token.of("t")} = $token"
+}
+
+/// Whose workspaces these are: the owner's of what was shown, or of the agent that it belongs to.
+pub fn account(ctx: PageCtx) -> sql.Query {
+    sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()} WHERE id = (SELECT owner_id FROM (${ask_credential(ctx)}) LIMIT 1))"
+}
+
+/// The workspace that a request is about, as a query: the one it names, or else the one that is open in the browser, or
+/// else the person's own. Nothing when they aren't in it.
+pub fn asked_workspace(ctx: PageCtx) -> sql.Query {
+    let spaces = workspaces_of_account(account(ctx))
+    let named = vsuite.trim(ctx.workspace_header)
+    if named.len() > 0 {
+        let id = if is_ascii_digits(named) { parse_ascii_i64(named) ?? 0 } else { 0 }
+        return sql"(SELECT id FROM ($spaces) WHERE id = $id)"
+    }
+    let s = SessionRow.c()
+    let key = if bearer_token(ctx.req).len() == 0 { sha256_hex(ctx.session_token) } else { "" }
+    let open = sql"(SELECT CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.active_workspace_id') END FROM ${SessionRow.table()} WHERE ${s.session_key} = $key)"
+    sql"(SELECT id FROM ($spaces) WHERE id = $open OR (kind = 'personal' AND is_own = 1) ORDER BY id = $open DESC LIMIT 1)"
+}
+
+/// `agent` is who they want to act as, or 0. Without such an agent of theirs, it finds the owner.
+priv fn ask_shown(ctx: PageCtx, agent: i64) -> sql.Query {
+    let p = PersonRow.c()
+    let theirs = sql"(SELECT id FROM ${PersonRow.table()} WHERE id = $agent AND kind = 'agent' AND parent_id = s.owner_id AND is_active = 1 AND s.grant_type <> $DEVICE_GRANT)"
+    sql"SELECT s.how, s.owner_id, s.device_id, s.grant_type, s.scope, s.resource, s.ends,
+            ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.kind.of("p")} AS kind, ${p.parent_id.of("p")} AS parent_id,
+            ${p.timezone.of("p")} AS timezone, ${asked_workspace(ctx)} AS workspace_id
+        FROM (${ask_credential(ctx)}) s JOIN ${PersonRow.table()} o ON o.id = s.owner_id AND o.is_active = 1 JOIN ${PersonRow.table()} p ON ${p.id.of("p")} = COALESCE($theirs, s.owner_id) LIMIT 1"
+}
+
+/// Notes once an hour that a phone is still in use. Other tokens are in no such row.
+priv fn note_device_use(token: str, now: str) -> sql.Query {
+    let d = DeviceKeyRow.c()
+    sql"UPDATE ${DeviceKeyRow.table()} SET ${d.last_used_at} = $now WHERE ${d.key_hash} = ${sha256_hex(token)} AND substr(COALESCE(${d.last_used_at}, ''), 1, 13) <> substr($now, 1, 13)"
+}
+
+/// Whether a token for `resource` may be used at this address. One for MCP may, since MCP asks the API.
+priv fn is_for_address(resource: str, path: str) -> bool needs { cf.Vars } {
+    if resource.len() == 0 { return true }
+    let (now, old) = (new_main(), old_main())
+    for item in list_items(parse_json(resource) ?? std.json.Value.Null) {
+        let at = value_str(item) ?? ""
+        let is_mcp = at == "$now/mcp" || at == "${old_mcp()}/mcp"
+        let is_api = at == "$now/api/v1/" || at == "$old/api/v1/"
+        if !is_mcp && (!is_api || path.starts_with("/api/v1/mcp/")) { return false }
+    }
+    true
+}
