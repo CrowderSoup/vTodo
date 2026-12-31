@@ -203,6 +203,7 @@ fn oauth_auth_validate(inp: OAuthD1AuthIn, app_opt: Option<OauthAppRow>, auto_ro
     if inp.auto && inp.user_id > 0 && inp.now.len() > 0 {
         let now_ep = now_epoch
         for row in auto_rows.clone() {
+            if row.user_id != .Some(inp.user_id) { continue }
             if row.expires_epoch <= now_ep { continue }
             let wants = scope.split(" ")
             let ok = true
@@ -357,38 +358,6 @@ pub fn oauth_authorize_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf
 
 // --- Device sign-in ----------------------------------------------------------------------------
 
-struct OAuthRateCheck {
-    pub allowed: bool = false
-    pub write: Option<sql.Query> = Option.None
-    pub sure: Option<sql.Query> = Option.None
-}
-
-fn oauth_rate_check(row_opt: Option<OAuthRateRow>, key: str, limit: i64, window: i64, now_epoch: i64) -> OAuthRateCheck {
-    if limit <= 0 || window <= 0 { return OAuthRateCheck { allowed: true } }
-    match row_opt {
-        .Some(row) => {
-            if row.expires_at > now_epoch {
-                if row.count >= limit { return OAuthRateCheck { allowed: false } }
-                return OAuthRateCheck {
-                    allowed: true,
-                    write: .Some(write_rate_row(key.clone(), row.count + 1, row.expires_at)),
-                    sure: .Some(sure_rate_same(key, row.count, row.expires_at)),
-                }
-            }
-            return OAuthRateCheck {
-                allowed: true,
-                write: .Some(write_rate_row(key.clone(), 1, now_epoch + window)),
-                sure: .Some(sure_rate_same(key, row.count, row.expires_at)),
-            }
-        },
-        .None => OAuthRateCheck {
-            allowed: true,
-            write: .Some(write_rate_row(key.clone(), 1, now_epoch + window)),
-            sure: .Some(sure_rate_absent(key)),
-        },
-    }
-}
-
 fn oauth_device_apps(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     if raw.len() == 0 { out.push("vchat"); return out }
@@ -478,49 +447,43 @@ pub fn oauth_device_page_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> 
     let vwin: i64 = try { std.num.parse_i64(cf.Vars.get("DEVICE_VERIFY_RATE_WINDOW") ?? "900")? } catch { _ => 900 }
     let norm = normalize_code(raw.clone())
     let queries: Vec<sql.Query> = [ask_signin_session_user(session_key.clone(), now_iso.clone())]
-    if is_post {
-        queries.push(ask_rate_limit_for_session_user(session_key.clone(), now_iso.clone()))
-        queries.push(ask_rate_limit("rate:device_verify_ip:${ip}"))
-    }
     queries.push(ask_oauth_device_by_user_code(norm.clone()))
     let need_trim = raw.len() > 0 && raw != norm
     if need_trim { queries.push(ask_oauth_device_by_user_code(raw.clone())) }
     let a = trip.ask(queries)?
     let session_row = a.first<SignInSessionRow>()?
     if session_row is .None { return oauth_login_redirect(ctx.req.clone()) }
-    let user_rate_row: Option<OAuthRateRow> = if is_post { a.first<OAuthRateRow>()? } else { Option.None }
-    let ip_rate_row: Option<OAuthRateRow> = if is_post { a.first<OAuthRateRow>()? } else { Option.None }
     let norm_grant = a.first<OAuthDeviceGrantAppRow>()?
     let trim_grant: Option<OAuthDeviceGrantAppRow> = if need_trim { a.first<OAuthDeviceGrantAppRow>()? } else { Option.None }
     let grant_opt = if norm_grant is .Some(_) { norm_grant } else { trim_grant }
-    let person = oauth_shown_name(session_row)
+    let person = oauth_shown_name(session_row.clone())
     if !is_post {
         let at = oauth_device_check_answer(raw, grant_opt, allowed, now_epoch)
         return cf.Response.html(200, device_view(at, person))
     }
     let uid = match session_row { .Some(s) => s.id, .None => 0 }
-    let user_key = "rate:device_verify_user:${uid}"
-    let ip_key = "rate:device_verify_ip:${ip}"
-    let user_check = oauth_rate_check(user_rate_row, user_key, ulim, vwin, now_epoch)
-    let ip_check = oauth_rate_check(ip_rate_row, ip_key, ilim, vwin, now_epoch)
-    let writes: Vec<sql.Query> = []
-    let sure: Vec<sql.Query> = []
-    match user_check.write { .Some(q) => writes.push(q), .None => {} }
-    match user_check.sure { .Some(q) => sure.push(q), .None => {} }
-    match ip_check.write { .Some(q) => writes.push(q), .None => {} }
-    match ip_check.sure { .Some(q) => sure.push(q), .None => {} }
-    if !user_check.allowed || !ip_check.allowed {
-        if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
+    // The person's id decides one rate key, so the count is taken after the session is read.
+    let user_lim_on = ulim > 0 && vwin > 0
+    let ip_lim_on = ilim > 0 && vwin > 0
+    let count_queries: Vec<sql.Query> = []
+    if user_lim_on { count_queries.push(count_try("device_verify_user:${uid}", now_epoch, vwin)) }
+    if ip_lim_on { count_queries.push(count_try("device_verify_ip:${ip}", now_epoch, vwin)) }
+    let user_count: i64 = 0
+    let ip_count: i64 = 0
+    if count_queries.len() > 0 {
+        let counted = trip.ask(count_queries)?
+        if user_lim_on { user_count = tries_in(mut counted)? }
+        if ip_lim_on { ip_count = tries_in(mut counted)? }
+    }
+    if (user_lim_on && user_count > ulim) || (ip_lim_on && ip_count > ilim) {
         let at = DeviceStep { step: "enter_code", user_code: raw, error: "Too many attempts. Please wait a few minutes and try again.", app_name: "", is_verified: false, scope_description: "", approved: false }
         return cf.Response.html(429, device_view(at, person))
     }
     if raw.len() == 0 {
-        if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
         let at = DeviceStep { step: "enter_code", user_code: "", error: "Enter the code shown in the app.", app_name: "", is_verified: false, scope_description: "", approved: false }
         return cf.Response.html(200, device_view(at, person))
     }
     if action.len() > 0 && action != "approve" && action != "accept" && action != "deny" {
-        if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
         let r = cf.Response.text(400, "Invalid action.")
         r.headers.set("content-type", "text/html; charset=utf-8")
         return r
@@ -530,19 +493,17 @@ pub fn oauth_device_page_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> 
         .None => false,
     }
     if !grant_ok {
-        if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
         let at = DeviceStep { step: "enter_code", user_code: raw, error: INVALID_USER_CODE, app_name: "", is_verified: false, scope_description: "", approved: false }
         return cf.Response.html(200, device_view(at, person))
     }
     let .Some(grant) = grant_opt else { return cf.Response.html(200, device_view(DeviceStep { step: "enter_code", user_code: raw, error: INVALID_USER_CODE }, person)) }
     if action.len() == 0 {
-        if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
         return vsuite.go("/o/device/?user_code=${grant.user_code}")
     }
     let approved = action == "approve" || action == "accept"
     let status = if approved { "authorized" } else { "denied" }
-    writes.push(write_device_decide(grant.id, uid, status))
-    sure.push(sure_oauth_device_pending(grant.id))
+    let writes: Vec<sql.Query> = [write_device_decide(grant.id, uid, status)]
+    let sure: Vec<sql.Query> = [sure_oauth_device_pending(grant.id)]
     let _ = trip.write(sure, writes, [])?
     let at = DeviceStep {
         step: "done", user_code: grant.user_code, error: "", app_name: grant.app_name ?? "",
@@ -607,21 +568,20 @@ pub fn oauth_device_authorization_route(ctx: PageCtx, mut trip: cf.Trip, method:
     let client_id_trim = vsuite.trim(client_id_raw.clone())
     let now = request_time(ctx.req.clone())
     let now_epoch = ctx.now_ms / 1000
-    let rate_key = "rate:device_auth_ip:${ip}"
-    let queries: Vec<sql.Query> = [ask_rate_limit(rate_key.clone()), ask_oauth_app(client_id_trim.clone())]
+    let rate_on = lim > 0 && win > 0
+    let queries: Vec<sql.Query> = []
+    if rate_on { queries.push(count_try("device_auth_ip:${ip}", now_epoch, win)) }
+    queries.push(ask_oauth_app(client_id_trim.clone()))
     let a = trip.ask(queries)?
-    let rate_row = a.first<OAuthRateRow>()?
+    let rate_ok = true
+    if rate_on { rate_ok = tries_in(mut a)? <= lim }
     let app_opt = a.first<OauthAppRow>()?
-    let rate = oauth_rate_check(rate_row, rate_key, lim, win, now_epoch)
-    if !rate.allowed {
+    if !rate_ok {
         let e = oauth_result_error(429, "slow_down", "Too many authorization requests. Try again later.", true)
         if win > 0 { e.headers.set("retry-after", "$win") }
         return e
     }
     let writes: Vec<sql.Query> = []
-    let sure: Vec<sql.Query> = []
-    match rate.write { .Some(q) => writes.push(q), .None => {} }
-    match rate.sure { .Some(q) => sure.push(q), .None => {} }
     let ensure_opt: Option<sql.Query> = if client_id_trim == "vchat" && app_opt is .None { .Some(write_ensure_vchat_app(now.clone())) } else { Option.None }
     match ensure_opt {
         .Some(q) => writes.push(q),
@@ -630,7 +590,7 @@ pub fn oauth_device_authorization_route(ctx: PageCtx, mut trip: cf.Trip, method:
     let scope = match oauth_device_start_scope(client_id_raw, form, app_opt, allowed) {
         .Ok(ready) => ready.scope,
         .Err(e) => {
-            if writes.len() > 0 { let _ = trip.write(sure, writes, [])? }
+            if writes.len() > 0 { let _ = trip.write([], writes, [])? }
             return oauth_result_error(e.status, e.code, e.desc, true)
         },
     }
@@ -644,7 +604,7 @@ pub fn oauth_device_authorization_route(ctx: PageCtx, mut trip: cf.Trip, method:
         status: "authorization-pending", client_id: client_id_trim, last_checked: last_checked,
         user_id: Option.None, scope: scope.clone(),
     }))
-    let _ = trip.write(sure, writes, [])?
+    let _ = trip.write([], writes, [])?
     let verification = "${ctx.origin}/o/device/"
     let complete = "${verification}?user_code=${user_code}"
     let body = json_obj([

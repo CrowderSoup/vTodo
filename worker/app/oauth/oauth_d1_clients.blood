@@ -211,43 +211,58 @@ fn oauth_dcr_plan(body: std.json.Value, app: OauthAppRow, read_only: bool) -> Re
     .Ok(OAuthUpdatePlan { grant_types: grant_types, grant_dot: grant_dot, client_type: client_type, auth_method: auth_method, redirects: redirects, name: name })
 }
 
-fn oauth_dcr_update_checked(ctx: PageCtx, mut trip: cf.Trip, cid: str, reg_token: str, checksum: str, body_opt: Option<std.json.Value>, read_only: bool) -> cf.Response fails { cf.Stop } {
+struct OAuthDcrAuth {
+    pub app: OauthAppRow
+    pub token_id: i64
+}
+
+fn oauth_dcr_auth(ctx: PageCtx, mut trip: cf.Trip, cid: str, reg_token: str, checksum: str) -> Result<OAuthDcrAuth, OAuthError> fails { cf.Stop } {
+    if reg_token.len() == 0 {
+        return .Err(oauth_refused(401, "invalid_token", "Registration access token required"))
+    }
     let queries: Vec<sql.Query> = [
-        ask_oauth_registration_token(checksum.clone(), reg_token.clone()),
-        ask_oauth_app(cid.clone()),
+        ask_oauth_registration_token(checksum, reg_token),
+        ask_oauth_app(cid),
     ]
     let a = trip.ask(queries)?
     let token_row = a.first<OAuthRegistrationTokenRow>()?
     let app_opt = a.first<OauthAppRow>()?
-    if reg_token.len() == 0 {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Registration access token required"))
-    }
     let .Some(token) = token_row else {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Invalid registration access token"))
+        return .Err(oauth_refused(401, "invalid_token", "Invalid registration access token"))
     }
     if token.scope != REGISTRATION_SCOPE || token.expires_epoch <= ctx.now_ms / 1000 {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Registration access token is expired or invalid"))
+        return .Err(oauth_refused(401, "invalid_token", "Registration access token is expired or invalid"))
     }
     let .Some(app) = app_opt else {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+        return .Err(oauth_refused(401, "invalid_token", "Token does not match client_id"))
     }
     if token.application_id != .Some(app.id) {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token does not match client_id"))
+        return .Err(oauth_refused(401, "invalid_token", "Token does not match client_id"))
     }
     if app.registration_source != "dcr" {
-        return oauth_dcr_error(oauth_refused(401, "invalid_token", "Token was not issued by the registration endpoint"))
+        return .Err(oauth_refused(401, "invalid_token", "Token was not issued by the registration endpoint"))
     }
-    let body = body_opt ?? std.json.Value.Null
-    let plan = match oauth_dcr_plan(body, app.clone(), read_only) {
-        .Ok(p) => p,
-        .Err(e) => return oauth_dcr_error(e),
+    .Ok(OAuthDcrAuth { app: app, token_id: token.id })
+}
+
+fn oauth_dcr_plan_or_error(body: std.json.Value, app: OauthAppRow, read_only: bool) -> Result<OAuthUpdatePlan, cf.Response> {
+    match oauth_dcr_plan(body, app, read_only) {
+        .Ok(plan) => .Ok(plan),
+        .Err(e) => .Err(oauth_dcr_error(e)),
     }
-    let now = request_time(ctx.req)
+}
+
+fn oauth_dcr_update_success(ctx: PageCtx, mut trip: cf.Trip, cid: str, auth: OAuthDcrAuth, token_checksum: str, reg_token: str, body: std.json.Value, read_only: bool) -> cf.Response fails { cf.Stop } {
+    let plan = match oauth_dcr_plan_or_error(body, auth.app.clone(), read_only) {
+        .Ok(plan) => plan,
+        .Err(res) => return res,
+    }
+    let now = request_time(ctx.req.clone())
     let new_token = if read_only { reg_token.clone() } else { random_hex_of(mut trip, 32) }
     if !read_only {
         let writes: Vec<sql.Query> = [
-            write_update_oauth_app(app.id, plan.name.clone(), plan.redirects.clone(), plan.grant_dot.clone(), plan.client_type.clone(), now.clone()),
-            write_delete_registration_tokens(app.id),
+            write_update_oauth_app(auth.app.id, plan.name.clone(), plan.redirects.clone(), plan.grant_dot.clone(), plan.client_type.clone(), now.clone()),
+            write_delete_registration_tokens(auth.app.id),
             write_access_token(AccessTokenRow {
                 id: 0, token: new_token.clone(), expires: "9999-12-31T23:59:59Z", scope: REGISTRATION_SCOPE.clone(),
                 application_id: Option.None, user_id: Option.None, created: now.clone(), updated: now.clone(),
@@ -255,7 +270,7 @@ fn oauth_dcr_update_checked(ctx: PageCtx, mut trip: cf.Trip, cid: str, reg_token
                 resource: "[]",
             }, cid.clone()),
         ]
-        let sure: Vec<sql.Query> = [sure_oauth_registration_token(token.id, checksum)]
+        let sure: Vec<sql.Query> = [sure_oauth_registration_token(auth.token_id, token_checksum)]
         let _ = trip.write(sure, writes, [])?
     }
     let redirect_list: Vec<str> = []
@@ -276,20 +291,31 @@ pub fn oauth_register_route(ctx: PageCtx, mut trip: cf.Trip, path: str, method: 
     let rest = path["/o/register/".len()..path.len()].clone()
     let cid = if rest.ends_with("/") { rest[0..rest.len() - 1].clone() } else { rest }
     let reg_token = bearer_token(ctx.req.clone())
+    let checksum = token_sha256_hex(reg_token.clone())
     if method == "GET" {
-        return oauth_dcr_update_checked(ctx, mut trip, cid, reg_token.clone(), token_sha256_hex(reg_token), Option.None, true)?
+        let auth = match oauth_dcr_auth(ctx.clone(), mut trip, cid, reg_token.clone(), checksum)? {
+            .Ok(auth) => auth,
+            .Err(e) => return oauth_dcr_error(e),
+        }
+        return oauth_dcr_update_success(ctx, mut trip, cid, auth, checksum, reg_token, std.json.Value.Null, true)?
     }
     if method == "PUT" {
-        // Authenticate the registration token before looking at the body.
-        let pre = oauth_dcr_update_checked(ctx.clone(), mut trip, cid.clone(), reg_token.clone(), token_sha256_hex(reg_token.clone()), Option.None, true)?
-        if pre.status != 200 { return pre }
+        let auth = match oauth_dcr_auth(ctx.clone(), mut trip, cid.clone(), reg_token.clone(), checksum.clone())? {
+            .Ok(auth) => auth,
+            .Err(e) => return oauth_dcr_error(e),
+        }
+        // The old endpoint checks the client it already has before it reads the new metadata.
+        match oauth_dcr_plan_or_error(std.json.Value.Null, auth.app.clone(), true) {
+            .Ok(_) => {},
+            .Err(res) => return res,
+        }
         let .Some(body) = parse_json(ctx.req.text()) else {
             return oauth_result_error(400, "invalid_client_metadata", "Request body must be valid JSON", false)
         }
         if !(body is .Object { .. }) {
             return oauth_result_error(400, "invalid_client_metadata", "Request body must be a JSON object", false)
         }
-        return oauth_dcr_update_checked(ctx, mut trip, cid, reg_token.clone(), token_sha256_hex(reg_token), .Some(body), false)?
+        return oauth_dcr_update_success(ctx, mut trip, cid, auth, checksum, reg_token, body, false)?
     }
     oauth_405("GET, PUT, DELETE, HEAD, OPTIONS")
 }

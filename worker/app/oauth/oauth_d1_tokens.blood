@@ -141,8 +141,7 @@ fn oauth_check_code_redirect(grant: OauthGrantRow, app: OauthAppRow, ask: OAuthT
     Option.None
 }
 
-fn oauth_token_authorization_code(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
-    let _ = ctx
+fn oauth_token_authorization_code(mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
     if !ask.code_present { return .Refused(oauth_refused(400, "invalid_request", "Missing code parameter.")) }
     let queries: Vec<sql.Query> = [
         ask_oauth_app(ask.client_id.clone()),
@@ -155,109 +154,52 @@ fn oauth_token_authorization_code(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTok
     let grant_opt = a.first<OauthGrantRow>()?
     let active = match a.first<OAuthCountRow>()? { .Some(r) => r.n, .None => 0 }
     let expires_epoch = match a.first<OAuthEpochRow>()? { .Some(r) => r.e, .None => 0 }
-    let app: OauthAppRow = match oauth_client_auth(app_opt, ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, ask.body_client_id.clone(), true) {
-        .Allowed(found) => {
-            let rehash: Option<sql.Query> = Option.None
-            let .Some(grant) = grant_opt else { return .Refused(oauth_refused(400, "invalid_grant", "")) }
-            if grant.application_id != found.id { return .Refused(oauth_refused(400, "invalid_grant", "")) }
-            if expires_epoch <= ask.now_epoch { return .Refused(oauth_refused(400, "invalid_grant", "")) }
-            if active == 0 { return .Refused(oauth_refused(400, "invalid_grant", "")) }
-            if oauth_verify_verifier(grant.clone(), ask.clone()) is .Some(e) { return .Refused(e) }
-            if oauth_check_code_redirect(grant.clone(), found.clone(), ask.clone()) is .Some(e) { return .Refused(e) }
-            let requested = oauth_resource_words(ask.resource.clone())
-            let granted = oauth_resources_of(parse_json(grant.resource.clone()) ?? std.json.Value.Null)
-            let use_rs = match choose_resources(requested, granted, "Token request cannot escalate resource permissions beyond the original authorization grant") {
-                .Ok(rs) => rs,
-                .Err(desc) => return .Refused(oauth_refused(400, "invalid_target", desc)),
-            }
-            let resource_json = resources_json(use_rs)
-            let access = random_hex_of(mut trip, 32)
-            let refresh = random_hex_of(mut trip, 32)
-            let fam = random_hex_of(mut trip, 16)
-            let expires = iso_from_epoch(ask.now_epoch + 3600)
-            let writes: Vec<sql.Query> = []
-            match rehash.clone() {
-                .Some(q) => writes.push(q),
-                .None => {},
-            }
-            writes.push(write_delete_grant(grant.id))
-            writes.push(write_access_token(AccessTokenRow {
-                id: 0, token: access.clone(), expires: expires.clone(), scope: grant.scope.clone(),
-                application_id: .Some(found.id), user_id: .Some(grant.user_id), created: ask.now.clone(),
-                updated: ask.now.clone(), source_refresh_token_id: Option.None, id_token_id: Option.None,
-                token_checksum: token_sha256_hex(access.clone()), resource: resource_json.clone(),
-            }, found.client_id.clone()))
-            writes.push(write_refresh_token_token(RefreshTokenRow {
-                id: 0, token: refresh.clone(), access_token_id: Option.None, application_id: found.id,
-                user_id: grant.user_id, created: ask.now.clone(), updated: ask.now.clone(), revoked: Option.None,
-                token_family: .Some(fam), token_checksum: token_sha256_hex(refresh.clone()), resource: resource_json,
-            }, found.client_id.clone()))
-            let sure: Vec<sql.Query> = [sure_oauth_grant_exists(grant.id)]
-            let _ = trip.write(sure, writes, [])?
-            return .Ok(OAuthPairOut { access: access, refresh: refresh, scope: grant.scope.clone(), expires_in: 3600 })
-        },
+    let (app, rehash): (OauthAppRow, Option<sql.Query>) = match oauth_client_auth(app_opt, ask.client_id.clone(), ask.client_secret.clone(), ask.basic_used, ask.body_client_id.clone(), true) {
+        .Allowed(found) => (found, Option.None),
         .NeedsRehash(found) => {
-            let rehash = oauth_rehash_write(found.clone(), ask.client_secret.clone(), mut trip, ask.now.clone())
-            let .Some(grant) = grant_opt else {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(oauth_refused(400, "invalid_grant", ""))
-            }
-            if grant.application_id != found.id {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(oauth_refused(400, "invalid_grant", ""))
-            }
-            if expires_epoch <= ask.now_epoch {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(oauth_refused(400, "invalid_grant", ""))
-            }
-            if active == 0 {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(oauth_refused(400, "invalid_grant", ""))
-            }
-            if oauth_verify_verifier(grant.clone(), ask.clone()) is .Some(e) {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(e)
-            }
-            if oauth_check_code_redirect(grant.clone(), found.clone(), ask.clone()) is .Some(e) {
-                oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                return .Refused(e)
-            }
-            let requested = oauth_resource_words(ask.resource.clone())
-            let granted = oauth_resources_of(parse_json(grant.resource.clone()) ?? std.json.Value.Null)
-            let use_rs = match choose_resources(requested, granted, "Token request cannot escalate resource permissions beyond the original authorization grant") {
-                .Ok(rs) => rs,
-                .Err(desc) => {
-                    oauth_flush_rehash(mut trip, .Some(rehash.clone()))?
-                    return .Refused(oauth_refused(400, "invalid_target", desc))
-                },
-            }
-            let resource_json = resources_json(use_rs)
-            let access = random_hex_of(mut trip, 32)
-            let refresh = random_hex_of(mut trip, 32)
-            let fam = random_hex_of(mut trip, 16)
-            let expires = iso_from_epoch(ask.now_epoch + 3600)
-            let writes: Vec<sql.Query> = [rehash]
-            writes.push(write_delete_grant(grant.id))
-            writes.push(write_access_token(AccessTokenRow {
-                id: 0, token: access.clone(), expires: expires.clone(), scope: grant.scope.clone(),
-                application_id: .Some(found.id), user_id: .Some(grant.user_id), created: ask.now.clone(),
-                updated: ask.now.clone(), source_refresh_token_id: Option.None, id_token_id: Option.None,
-                token_checksum: token_sha256_hex(access.clone()), resource: resource_json.clone(),
-            }, found.client_id.clone()))
-            writes.push(write_refresh_token_token(RefreshTokenRow {
-                id: 0, token: refresh.clone(), access_token_id: Option.None, application_id: found.id,
-                user_id: grant.user_id, created: ask.now.clone(), updated: ask.now.clone(), revoked: Option.None,
-                token_family: .Some(fam), token_checksum: token_sha256_hex(refresh.clone()), resource: resource_json,
-            }, found.client_id.clone()))
-            let sure: Vec<sql.Query> = [sure_oauth_grant_exists(grant.id)]
-            let _ = trip.write(sure, writes, [])?
-            return .Ok(OAuthPairOut { access: access, refresh: refresh, scope: grant.scope.clone(), expires_in: 3600 })
+            let q = oauth_rehash_write(found.clone(), ask.client_secret.clone(), mut trip, ask.now.clone())
+            (found, .Some(q))
         },
         .Invalid => return .Refused(oauth_refused(401, "invalid_client", "")),
         .Mismatch => return .Refused(oauth_refused(400, "server_error", "Discrepency found between client identifier")),
     }
-    let _ = app
-    .Refused(oauth_refused(400, "invalid_grant", ""))
+    let .Some(grant) = grant_opt else { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if grant.application_id != app.id { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if expires_epoch <= ask.now_epoch { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if active == 0 { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if oauth_verify_verifier(grant.clone(), ask.clone()) is .Some(e) { return oauth_error_with_rehash(mut trip, rehash, e)? }
+    if oauth_check_code_redirect(grant.clone(), app.clone(), ask.clone()) is .Some(e) { return oauth_error_with_rehash(mut trip, rehash, e)? }
+    let requested = oauth_resource_words(ask.resource.clone())
+    let granted = oauth_resources_of(parse_json(grant.resource.clone()) ?? std.json.Value.Null)
+    let use_rs = match choose_resources(requested, granted, "Token request cannot escalate resource permissions beyond the original authorization grant") {
+        .Ok(rs) => rs,
+        .Err(desc) => return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_target", desc))?,
+    }
+    let resource_json = resources_json(use_rs)
+    let access = random_hex_of(mut trip, 32)
+    let refresh = random_hex_of(mut trip, 32)
+    let fam = random_hex_of(mut trip, 16)
+    let expires = iso_from_epoch(ask.now_epoch + 3600)
+    let writes: Vec<sql.Query> = []
+    match rehash {
+        .Some(q) => writes.push(q),
+        .None => {},
+    }
+    writes.push(write_delete_grant(grant.id))
+    writes.push(write_access_token(AccessTokenRow {
+        id: 0, token: access.clone(), expires: expires.clone(), scope: grant.scope.clone(),
+        application_id: .Some(app.id), user_id: .Some(grant.user_id), created: ask.now.clone(),
+        updated: ask.now.clone(), source_refresh_token_id: Option.None, id_token_id: Option.None,
+        token_checksum: token_sha256_hex(access.clone()), resource: resource_json.clone(),
+    }, app.client_id.clone()))
+    writes.push(write_refresh_token_token(RefreshTokenRow {
+        id: 0, token: refresh.clone(), access_token_id: Option.None, application_id: app.id,
+        user_id: grant.user_id, created: ask.now.clone(), updated: ask.now.clone(), revoked: Option.None,
+        token_family: .Some(fam), token_checksum: token_sha256_hex(refresh.clone()), resource: resource_json,
+    }, app.client_id.clone()))
+    let sure: Vec<sql.Query> = [sure_oauth_grant_exists(grant.id)]
+    let _ = trip.write(sure, writes, [])?
+    .Ok(OAuthPairOut { access: access, refresh: refresh, scope: grant.scope.clone(), expires_in: 3600 })
 }
 
 fn oauth_refresh_success_with_rehash(mut trip: cf.Trip, rehash: Option<sql.Query>, move out: OAuthPairOut) -> TokenGrantAnswer fails { cf.Stop } {
@@ -265,13 +207,12 @@ fn oauth_refresh_success_with_rehash(mut trip: cf.Trip, rehash: Option<sql.Query
     .Ok(out)
 }
 
-fn oauth_refresh_error_with_rehash(mut trip: cf.Trip, rehash: Option<sql.Query>, move err: OAuthError) -> TokenGrantAnswer fails { cf.Stop } {
+fn oauth_error_with_rehash(mut trip: cf.Trip, rehash: Option<sql.Query>, move err: OAuthError) -> TokenGrantAnswer fails { cf.Stop } {
     oauth_flush_rehash(mut trip, rehash)?
     .Refused(err)
 }
 
-fn oauth_token_refresh(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
-    let _ = ctx
+fn oauth_token_refresh(mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
     if !ask.refresh_token_present { return .Refused(oauth_refused(400, "invalid_request", "Missing refresh token parameter.")) }
     let checksum = token_sha256_hex(ask.refresh_token.clone())
     let queries: Vec<sql.Query> = [
@@ -297,9 +238,9 @@ fn oauth_token_refresh(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> T
         .Invalid => return .Refused(oauth_refused(401, "invalid_client", "")),
         .Mismatch => return .Refused(oauth_refused(400, "server_error", "Discrepency found between client identifier")),
     }
-    let .Some(rt) = rt_opt else { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
-    if rt.application_id != app.id { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
-    if !rt.person_active { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    let .Some(rt) = rt_opt else { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if rt.application_id != app.id { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if !rt.person_active { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
     let revoked_at = rt.revoked ?? ""
     if revoked_at.len() > 0 {
         let grace_expired = rt.revoked_epoch <= ask.now_epoch - 120
@@ -326,9 +267,9 @@ fn oauth_token_refresh(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> T
         let exp_in = if left < 1 { 1 } else { left }
         return oauth_refresh_success_with_rehash(mut trip, rehash, OAuthPairOut { access: prev.token, refresh: next_refresh, scope: prev.scope, expires_in: exp_in })?
     }
-    if rt.access_token_id is .None { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
-    let .Some(cur) = cur_opt else { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
-    if cur.expires_epoch + 2592000 <= ask.now_epoch { return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if rt.access_token_id is .None { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    let .Some(cur) = cur_opt else { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
+    if cur.expires_epoch + 2592000 <= ask.now_epoch { return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_grant", ""))? }
     let rotate = app.authorization_grant_type == DEVICE_GRANT
     if !rotate {
         if cur.expires_epoch > ask.now_epoch && cur.updated_epoch >= ask.now_epoch - 120 {
@@ -341,7 +282,7 @@ fn oauth_token_refresh(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> T
     let granted = oauth_resources_of(parse_json(rt.resource.clone()) ?? std.json.Value.Null)
     let use_rs = match choose_resources(requested, granted, "Token refresh cannot request resources beyond the original refresh token scope") {
         .Ok(rs) => rs,
-        .Err(desc) => return oauth_refresh_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_target", desc))?,
+        .Err(desc) => return oauth_error_with_rehash(mut trip, rehash, oauth_refused(400, "invalid_target", desc))?,
     }
     let resource_json = resources_json(use_rs)
     let expires = iso_from_epoch(ask.now_epoch + 3600)
@@ -401,8 +342,7 @@ fn oauth_flush_ensure(mut trip: cf.Trip, ensure: Option<sql.Query>) -> Result<()
     .Ok(())
 }
 
-fn oauth_token_device(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
-    let _ = ctx
+fn oauth_token_device(mut trip: cf.Trip, ask: OAuthTokenAsk) -> TokenGrantAnswer fails { cf.Stop } {
     let device_code = vsuite.trim(ask.device_code.clone())
     if device_code.len() == 0 { return .Refused(oauth_refused(400, "invalid_request", "Missing device_code.")) }
     let client_id = vsuite.trim(ask.client_id.clone())
@@ -430,7 +370,7 @@ fn oauth_token_device(ctx: PageCtx, mut trip: cf.Trip, ask: OAuthTokenAsk) -> To
             return .Refused(oauth_refused(401, "invalid_client", ""))
         },
     }
-    if !device_app_allowed(client_id.clone(), ask.allowed_clients.clone()) || app.authorization_grant_type != DEVICE_GRANT {
+    if !oauth_device_app_allowed(client_id.clone(), ask.allowed_clients.clone()) || app.authorization_grant_type != DEVICE_GRANT {
         oauth_flush_ensure(mut trip, ensure_opt)?
         return .Refused(oauth_refused(400, "unauthorized_client", ""))
     }
@@ -549,9 +489,9 @@ pub fn oauth_token_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Res
     let ask = oauth_token_ask(ctx.clone(), allowed)
     let grant_type = ask.grant_type.clone()
     let answer: TokenGrantAnswer = if grant_type == GRANT_TYPE_AUTHORIZATION_CODE {
-        oauth_token_authorization_code(ctx, mut trip, ask)?
+        oauth_token_authorization_code(mut trip, ask)?
     } else if grant_type == GRANT_TYPE_REFRESH_TOKEN {
-        oauth_token_refresh(ctx, mut trip, ask)?
+        oauth_token_refresh(mut trip, ask)?
     } else if grant_type == GRANT_TYPE_PASSWORD || grant_type == GRANT_TYPE_CLIENT_CREDENTIALS {
         let a = trip.ask([ask_oauth_app(ask.client_id.clone())])?
         let app_opt = a.first<OauthAppRow>()?
@@ -566,7 +506,7 @@ pub fn oauth_token_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Res
             .Mismatch => TokenGrantAnswer.Refused(oauth_refused(400, "server_error", "Discrepency found between client identifier")),
         }
     } else if grant_type == DEVICE_GRANT {
-        oauth_token_device(ctx, mut trip, ask)?
+        oauth_token_device(mut trip, ask)?
     } else {
         TokenGrantAnswer.Refused(oauth_refused(400, "unsupported_grant_type", ""))
     }
@@ -599,11 +539,10 @@ pub fn oauth_revoke_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Re
     let app_opt = a.first<OauthAppRow>()?
     let refresh_rows = a.rows<OAuthRefreshRevokeRow>()?
     let access_rows = a.rows<OAuthAccessRevokeRow>()?
-    let (app, rehash): (OauthAppRow, Option<sql.Query>) = match oauth_client_auth(app_opt, client_id, client_secret.clone(), basic_used, "", false) {
-        .Allowed(found) => (found, Option.None),
+    let rehash: Option<sql.Query> = match oauth_client_auth(app_opt, client_id, client_secret.clone(), basic_used, "", false) {
+        .Allowed(_) => Option.None,
         .NeedsRehash(found) => {
-            let q = oauth_rehash_write(found.clone(), client_secret.clone(), mut trip, now.clone())
-            (found, .Some(q))
+            .Some(oauth_rehash_write(found.clone(), client_secret.clone(), mut trip, now.clone()))
         },
         .Invalid => {
             let r = oauth_result_error(401, "invalid_client", "", true)
@@ -612,7 +551,6 @@ pub fn oauth_revoke_route(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Re
         },
         .Mismatch => return oauth_result_error(400, "server_error", "Discrepency found between client identifier", true),
     }
-    let _ = app
     let writes: Vec<sql.Query> = []
     match rehash.clone() {
         .Some(q) => writes.push(q),

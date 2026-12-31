@@ -1,24 +1,6 @@
 /// OAuth metadata and how OAuth addresses are picked before or after the same-site check.
 namespace vtodo
 
-fn oauth_request_host(url: str) -> str {
-    let from: u64 = url.find("://") ?? 0
-    let end: u64 = url.find_from("/", from + 3) ?? url.len()
-    let h: str = if from > 0 && from + 3 < end { url[from + 3..end].clone() } else { "" }
-    let lower_h = std.text.ascii_lower_str(h)
-    let colon = lower_h.len()
-    for i in 0..lower_h.len() { if lower_h.byte(i) == 58 { colon = i } }
-    if colon > 0 && colon < lower_h.len() {
-        let digits: bool = true
-        for i in colon + 1..lower_h.len() {
-            let c = lower_h.byte(i)
-            if c < 48 || c > 57 { digits = false }
-        }
-        if digits { return lower_h[0..colon].clone() }
-    }
-    lower_h
-}
-
 fn oauth_mcp_cors(res: cf.Response) -> cf.Response {
     let out = res.clone()
     out.headers.set("access-control-allow-origin", "*")
@@ -37,18 +19,6 @@ fn oauth_mcp_preflight() -> cf.Response {
 
 fn oauth_is_mcp_meta(path: str) -> bool {
     path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
-}
-
-fn oauth_meta_json(body: str) -> cf.Response {
-    let res = cf.Response.text(200, body)
-    res.headers.set("content-type", "application/json")
-    res
-}
-
-fn oauth_plain_text(status: u16, body: str) -> cf.Response {
-    let res = cf.Response.text(status, body.clone())
-    res.headers.set("content-type", "text/plain; charset=utf-8")
-    res
 }
 
 fn oauth_meta_auth(origin: str) -> str {
@@ -80,7 +50,7 @@ fn oauth_meta_resource(path: str, origin: str, host: str) -> str needs { cf.Vars
         let suffix = path[prefix_o.len()..path.len()].clone()
         "${origin}/o${suffix}"
     } else {
-        let old_mcp_host = oauth_request_host(old_mcp())
+        let old_mcp_host = request_host(old_mcp())
         let old_res = "${old_mcp()}/mcp"
         if host == old_mcp_host || origin == old_main() { old_res } else { "${origin}/mcp" }
     }
@@ -93,46 +63,17 @@ fn oauth_meta_resource(path: str, origin: str, host: str) -> str needs { cf.Vars
     ])
 }
 
-fn oauth_assetlinks_json() -> str needs { cf.Vars } {
-    let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
-    let fps: Vec<str> = []
-    for p in raw.split(",") {
-        let t = upper_ascii(p.trim())
-        if t.len() > 0 { fps.push(json_str(t)) }
-    }
-    json_list([json_obj([
-        ("relation", json_list([json_str("delegate_permission/common.handle_all_urls")])),
-        ("target", json_obj([
-            ("namespace", json_str("android_app")),
-            ("package_name", json_str("com.crowdersoup.vtodo")),
-            ("sha256_cert_fingerprints", json_list(fps)),
-        ])),
-    ])])
-}
-
 fn oauth_metadata_steps(ctx: PageCtx, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } {
-    if path == "/.well-known/assetlinks.json" {
-        if method != "GET" && method != "HEAD" {
-            let r = oauth_plain_text(405, "Method Not Allowed\n")
-            r.headers.set("allow", "GET")
-            return .Some(r)
-        }
-        let raw = cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? ""
-        if raw.trim().len() == 0 {
-            return .Some(oauth_plain_text(404, "App Links aren't set up on this server."))
-        }
-        let r = oauth_meta_json(oauth_assetlinks_json())
-        r.headers.set("cache-control", "public, max-age=3600")
-        return .Some(r)
-    }
     let auth_meta = path == "/.well-known/oauth-authorization-server" || path == "/o/.well-known/oauth-authorization-server" || path.starts_with("/.well-known/oauth-authorization-server/") || path.starts_with("/o/.well-known/oauth-authorization-server/")
     if auth_meta {
         if method != "GET" && method != "HEAD" {
-            let r = oauth_plain_text(405, "Method Not Allowed\n")
+            let r = plain_text(405, "Method Not Allowed\n")
             r.headers.set("allow", "GET")
             return .Some(r)
         }
-        let r = oauth_meta_json(oauth_meta_auth(ctx.origin.clone()))
+        let body = oauth_meta_auth(ctx.origin.clone())
+        let r = meta_json(body.clone())
+        if body.len() >= 500 && (ctx.req.header("accept-encoding") ?? "").contains("gzip") { r.headers.set("vary", "Accept-Encoding") }
         r.headers.set("access-control-allow-origin", "*")
         return .Some(r)
     }
@@ -142,13 +83,13 @@ fn oauth_metadata_steps(ctx: PageCtx, path: str, method: str) -> Option<cf.Respo
             return .Some(oauth_mcp_preflight())
         }
         if method != "GET" && method != "HEAD" {
-            let r = oauth_plain_text(405, "Method Not Allowed")
+            let r = plain_text(405, "Method Not Allowed")
             r.headers.set("allow", if oauth_is_mcp_meta(path) { "HEAD, OPTIONS, GET" } else { "OPTIONS, GET, HEAD" })
             if oauth_is_mcp_meta(path) { return .Some(oauth_mcp_cors(r)) }
             return .Some(r)
         }
-        let host = oauth_request_host(ctx.req.url.clone())
-        let r = oauth_meta_json(oauth_meta_resource(path, ctx.origin.clone(), host))
+        let host = request_host(ctx.req.url.clone())
+        let r = meta_json(oauth_meta_resource(path, ctx.origin.clone(), host))
         r.headers.set("access-control-allow-origin", "*")
         if oauth_is_mcp_meta(path) {
             r.headers.set("cache-control", "public, max-age=3600")
@@ -213,6 +154,27 @@ pub fn oauth_late_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str)
     }
     if (path == "/o/authorized_tokens/" || (path.starts_with("/o/authorized_tokens/") && path.ends_with("/delete/"))) && method != "GET" && method != "HEAD" && method != "OPTIONS" {
         return .Some(oauth_authorized_tokens_route(ctx, mut trip, path, method)?)
+    }
+    Option.None
+}
+
+/// Every sign-in and OAuth address on D1, after the Worker's address and same-site checks.
+pub fn signin_oauth_steps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    match signin_early_steps(ctx.clone(), mut trip, path.clone(), method.clone())? {
+        .Some(res) => return .Some(res),
+        .None => {},
+    }
+    match oauth_early_steps(ctx.clone(), mut trip, path.clone(), method.clone())? {
+        .Some(res) => return .Some(res),
+        .None => {},
+    }
+    match signin_late_steps(ctx.clone(), mut trip, path.clone(), method.clone())? {
+        .Some(res) => return .Some(res),
+        .None => {},
+    }
+    match oauth_late_steps(ctx, mut trip, path, method)? {
+        .Some(res) => return .Some(res),
+        .None => {},
     }
     Option.None
 }
