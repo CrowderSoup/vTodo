@@ -12,7 +12,7 @@ pub fn comments_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
         TaskRefused { code, .. } => return api_error_out(code),
         _ => ?,
     }
-    let rows = comments_on_task(o, task_id)?
+    let rows = comments_on_task(task_id)?
     let items: Vec<ApiComment> = []
     for r in rows { items.push(comment_out(r)) }
     std.json.encode<Vec<ApiComment>>(items)
@@ -54,7 +54,7 @@ pub fn comment_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
         task_id, task_owner, workspace_id: ws, actor_id: actor,
         source, action: "commented", new: "$cid", now: now.clone(),
     })?
-    let .Some(row) = comment_by_id(o, cid)? else { return api_error_out("task_not_found") }
+    let .Some(row) = comment_by_id(cid)? else { return api_error_out("task_not_found") }
     let out = ApiCommentCreateOut { data: comment_create_data(row) }
     let answer = std.json.encode<ApiCommentCreateOut>(out)
     let _ = live_emit(o, ws, "comment".clone(), "created".clone(), cid, now.clone())?
@@ -72,7 +72,7 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     if active <= 0 { return api_error_out("workspace_not_found") }
     let .Some(role) = role_in_workspace(o, actor, active)? else { return api_error_out("workspace_not_found") }
     if !role.can_write() { return api_error_out("forbidden") }
-    let .Some(row) = find_comment_for_delete(o, comment_id)? else { return api_error_out("comment_not_found") }
+    let .Some(row) = find_comment_for_delete(comment_id)? else { return api_error_out("comment_not_found") }
     if row.workspace_id != active { return api_error_out("comment_not_found") }
     let author = row.author_id ?? 0
     if !(role is .Owner) && author != actor { return api_error_out("comment_forbidden") }
@@ -83,7 +83,7 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
         source, action: "comment_deleted", new: "$comment_id", now: now.clone(),
     })?
     queue_comment_attachments(comment_id, now.clone())?
-    delete_comment_row(o, comment_id)?
+    delete_comment_row(comment_id)?
     let _ = live_emit(o, active, "comment".clone(), "deleted".clone(), comment_id, now.clone())?
     std.json.encode<ApiOkDeleted>(ApiOkDeleted {})
 }
@@ -120,6 +120,11 @@ fn add_ids_from_json(v: std.json.Value, mut out: Vec<str>) {
             add_ids_from_str(s, mut out)
         },
     }
+}
+
+fn drop_empty_comment(origin: str, comment_id: i64) needs { Data } fails { cf.BindingError } {
+    let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin.clone()))]))?
+    if atts == "[]" { let _ = Data.call("comment_drop_empty", json_obj([("comment_id", json_num(comment_id))]))? }
 }
 
 pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
@@ -180,7 +185,7 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
             add_ids_from_json(fv, mut upload_ids)
             if upload_ids.len() > before { has_attachments = true }
         } else {
-            // A non-object body has no fields to read.
+            // A non-object JSON body has no fields to read; reading .get from it was an AttributeError, answered as 500.
             return .Some(cf.Response.html(500, error_page()))
         }
     } else if ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
@@ -231,27 +236,18 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
         let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload".clone() }
         let (ok, res) = upload_bytes(req.clone(), auth.clone(), ws_hdr, task_id, fname, fpart.content_type.clone(), fpart.data.clone(), comment_id, origin.clone())?
         if !ok {
-            if trimmed.len() == 0 {
-                let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.call("comment_drop_empty", json_obj([("comment_id", json_num(comment_id))]))? }
-            }
+            if trimmed.len() == 0 { drop_empty_comment(origin.clone(), comment_id)? }
             return .Some(res)
         }
     }
     for raw_id in upload_ids {
         let canonical = match uuid_canon(raw_id) { .Some(c) => c, .None => {
-            if trimmed.len() == 0 {
-                let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.call("comment_drop_empty", json_obj([("comment_id", json_num(comment_id))]))? }
-            }
+            if trimmed.len() == 0 { drop_empty_comment(origin.clone(), comment_id)? }
             return .Some(api_detail(404, "That upload wasn't found."))
         } }
         let (ok, res) = finish_upload(req.clone(), auth.clone(), ws_hdr, task_id, canonical, comment_id, origin.clone())?
         if !ok {
-            if trimmed.len() == 0 {
-                let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin.clone()))]))?
-                if atts == "[]" { let _ = Data.call("comment_drop_empty", json_obj([("comment_id", json_num(comment_id))]))? }
-            }
+            if trimmed.len() == 0 { drop_empty_comment(origin.clone(), comment_id)? }
             return .Some(res)
         }
     }

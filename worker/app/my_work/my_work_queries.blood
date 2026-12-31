@@ -50,48 +50,30 @@ struct MyWorkGroupRow {
 }
 
 @derive(sql.Row)
-struct ProjectCountBySpaceRow {
-    pub ws_id: i64
-    pub project_id: i64
-    pub n: i64
-}
-
-@derive(sql.Row)
-struct MyWorkProjectRow {
-    pub id: i64
-    pub workspace_id: i64
-    pub name: str
-    pub color: str
-}
-
-@derive(sql.Row)
 struct CompleteTaskRow {
     pub workspace_id: i64
     pub title: str
 }
 
-fn my_work_session(o: cf.Durable, key: str, now_iso: str) -> Option<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn my_work_session(key: str, now_iso: str) -> Option<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SessionRow.c()
     sql"SELECT ${c.session_data} FROM ${SessionRow.table()} WHERE ${c.session_key} = $key AND CAST(COALESCE(strftime('%s', ${c.expire_date}), '0') AS INTEGER) > CAST(strftime('%s', $now_iso) AS INTEGER)".scalar_opt<str>()?
 }
 
-fn my_work_user(o: cf.Durable, uid: i64) -> Option<MyWorkUserRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn my_work_user(uid: i64) -> Option<MyWorkUserRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = PersonRow.c()
     sql"SELECT ${c.is_active} AS is_active, ${c.timezone} AS timezone FROM ${PersonRow.table()} WHERE ${c.id} = $uid".query_opt<MyWorkUserRow>()?
 }
 
-fn update_session_data(o: cf.Durable, key: str, data: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn update_session_data(key: str, data: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SessionRow.c()
     let _ = sql"UPDATE ${SessionRow.table()} SET ${c.session_data} = $data WHERE ${c.session_key} = $key".exec()?
 }
 
-fn solo_workspace_ids(o: cf.Durable, ws_ids: Vec<i64>) -> Vec<i64> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn solo_workspace_ids(ws_ids: Vec<i64>) -> Vec<i64> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = MembershipRow.c()
-    let rows = sql"SELECT ${c.workspace_id} AS workspace_id FROM ${MembershipRow.table()} WHERE ${sql.in_list(c.workspace_id, ws_ids)} GROUP BY ${c.workspace_id} HAVING COUNT(*) = 1".query_as<WorkspaceIdRow>()?
+    let ids = std.json.encode<Vec<i64>>(ws_ids)
+    let rows = sql"SELECT ${c.workspace_id} AS workspace_id FROM ${MembershipRow.table()} WHERE ${c.workspace_id} IN (SELECT value FROM json_each($ids)) GROUP BY ${c.workspace_id} HAVING COUNT(*) = 1".query_as<WorkspaceIdRow>()?
     let out: Vec<i64> = []
     for r in rows { out.push(r.workspace_id) }
     out
@@ -107,84 +89,71 @@ fn my_work_later_sql(soon: str) -> sql.Query {
     sql"((t.due_date IS NULL OR t.due_date > $soon) AND t.status <> 'in_progress')"
 }
 
-fn my_work_group_rows(o: cf.Durable, uid: i64, mine: MyWorkScope, today: str, soon: str) -> Vec<MyWorkGroupRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn my_work_row_cols() -> sql.Query {
     let t = TaskRow.c()
     let w = WorkspaceRow.c()
     let p = ProjectRow.c()
     let d = TaskLinkRow.c()
     let b = TaskRow.c()
+    let cols = sql"${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.status.of("t")} AS status, ${t.due_date.of("t")} AS due_date, ${t.due_time.of("t")} AS due_time, ${t.tags.of("t")} AS tags, ${t.completed_at.of("t")} AS completed_at, ${t.project_id.of("t")} AS project_id, ${p.name.of("p")} AS p_name, ${p.color.of("p")} AS p_color, ${t.workspace_id.of("t")} AS ws_id, ${w.name.of("w")} AS ws_name, ${w.kind.of("w")} AS ws_kind"
+    let blockers = sql"(SELECT COUNT(*) FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${b.id.of("b")} = ${d.blocker_id.of("d")} WHERE ${d.blocked_id.of("d")} = ${t.id.of("t")} AND ${b.is_archived.of("b")} = 0 AND ${b.completed_at.of("b")} IS NULL) AS blocker_count"
+    sql"${cols}, ${blockers}"
+}
+
+fn my_work_row_from() -> sql.Query {
+    let t = TaskRow.c()
+    let w = WorkspaceRow.c()
+    let p = ProjectRow.c()
+    sql"FROM ${TaskRow.table()} t JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${t.workspace_id.of("t")} LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")}"
+}
+
+fn my_work_group_rows(uid: i64, mine: MyWorkScope, today: str, soon: str) -> Vec<MyWorkGroupRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let t = TaskRow.c()
     let base = my_work_mine_sql(uid, mine)
     let later = my_work_later_sql(soon.clone())
-    let inner = sql"SELECT ${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.title, "t")} AS title, ${sql.Col.of(t.status, "t")} AS status, ${sql.Col.of(t.due_date, "t")} AS due_date, ${sql.Col.of(t.due_time, "t")} AS due_time, ${sql.Col.of(t.tags, "t")} AS tags, ${sql.Col.of(t.completed_at, "t")} AS completed_at, ${sql.Col.of(t.project_id, "t")} AS project_id, ${sql.Col.of(p.name, "p")} AS p_name, ${sql.Col.of(p.color, "p")} AS p_color, ${sql.Col.of(t.workspace_id, "t")} AS ws_id, ${sql.Col.of(w.name, "w")} AS ws_name, ${sql.Col.of(w.kind, "w")} AS ws_kind, (SELECT COUNT(*) FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${sql.Col.of(b.id, "b")} = ${sql.Col.of(d.blocker_id, "d")} WHERE ${sql.Col.of(d.blocked_id, "d")} = ${sql.Col.of(t.id, "t")} AND ${sql.Col.of(b.is_archived, "b")} = 0 AND ${sql.Col.of(b.completed_at, "b")} IS NULL) AS blocker_count, (CASE WHEN ${sql.Col.of(t.due_date, "t")} < $today THEN 0 WHEN ${sql.Col.of(t.due_date, "t")} = $today THEN 1 WHEN ${sql.Col.of(t.due_date, "t")} <= $soon THEN 3 ELSE 2 END) AS grp, ${sql.Col.of(t.order, "t")} AS ord, ${sql.Col.of(t.created_at, "t")} AS created FROM ${TaskRow.table()} t JOIN ${WorkspaceRow.table()} w ON ${sql.Col.of(w.id, "w")} = ${sql.Col.of(t.workspace_id, "t")} LEFT JOIN ${ProjectRow.table()} p ON ${sql.Col.of(p.id, "p")} = ${sql.Col.of(t.project_id, "t")} WHERE ${base} AND NOT ${later}"
+    let grp = sql"${t.due_date.of("t")} = $today THEN 1 WHEN ${t.due_date.of("t")} <= $soon THEN 3 ELSE 2 END) AS grp"
+    let group = sql"(CASE WHEN ${t.due_date.of("t")} < $today THEN 0 WHEN ${grp}, ${t.order.of("t")} AS ord, ${t.created_at.of("t")} AS created"
+    let inner = sql"SELECT ${my_work_row_cols()}, ${group} ${my_work_row_from()} WHERE ${base} AND NOT ${later}"
     sql"SELECT * FROM (${inner}) x ORDER BY x.grp, x.due_date IS NULL, x.due_date, CASE WHEN x.grp <> 2 THEN x.due_time IS NULL END, CASE WHEN x.grp <> 2 THEN x.due_time END, x.ord, x.created, x.id".query_as<MyWorkGroupRow>()?
 }
 
-fn my_work_later_count(o: cf.Durable, uid: i64, mine: MyWorkScope, soon: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn my_work_later_count(uid: i64, mine: MyWorkScope, soon: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let base = my_work_mine_sql(uid, mine)
     let later = my_work_later_sql(soon)
     sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} t WHERE ${base} AND ${later}".scalar<i64>()?
 }
 
-fn my_work_later_rows(o: cf.Durable, uid: i64, mine: MyWorkScope, soon: str, page: i64) -> Vec<MyWorkDbRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn my_work_later_rows(uid: i64, mine: MyWorkScope, soon: str, page: i64) -> Vec<MyWorkDbRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let t = TaskRow.c()
-    let w = WorkspaceRow.c()
-    let p = ProjectRow.c()
-    let d = TaskLinkRow.c()
-    let b = TaskRow.c()
     let base = my_work_mine_sql(uid, mine.clone())
     let ranks = mine.ranks.clone()
     let offset = (page - 1) * 25
-    let q = sql"SELECT ${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.title, "t")} AS title, ${sql.Col.of(t.status, "t")} AS status, ${sql.Col.of(t.due_date, "t")} AS due_date, ${sql.Col.of(t.due_time, "t")} AS due_time, ${sql.Col.of(t.tags, "t")} AS tags, ${sql.Col.of(t.completed_at, "t")} AS completed_at, ${sql.Col.of(t.project_id, "t")} AS project_id, ${sql.Col.of(p.name, "p")} AS p_name, ${sql.Col.of(p.color, "p")} AS p_color, ${sql.Col.of(t.workspace_id, "t")} AS ws_id, ${sql.Col.of(w.name, "w")} AS ws_name, ${sql.Col.of(w.kind, "w")} AS ws_kind, (SELECT COUNT(*) FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${sql.Col.of(b.id, "b")} = ${sql.Col.of(d.blocker_id, "d")} WHERE ${sql.Col.of(d.blocked_id, "d")} = ${sql.Col.of(t.id, "t")} AND ${sql.Col.of(b.is_archived, "b")} = 0 AND ${sql.Col.of(b.completed_at, "b")} IS NULL) AS blocker_count FROM ${TaskRow.table()} t JOIN ${WorkspaceRow.table()} w ON ${sql.Col.of(w.id, "w")} = ${sql.Col.of(t.workspace_id, "t")} LEFT JOIN ${ProjectRow.table()} p ON ${sql.Col.of(p.id, "p")} = ${sql.Col.of(t.project_id, "t")} WHERE ${base} AND (${sql.Col.of(t.due_date, "t")} IS NULL OR ${sql.Col.of(t.due_date, "t")} > $soon) AND ${sql.Col.of(t.status, "t")} <> 'in_progress' ORDER BY ${sql.Col.of(t.due_date, "t")} IS NULL, ${sql.Col.of(t.due_date, "t")}, json_extract($ranks, '$.\"' || ${sql.Col.of(t.workspace_id, "t")} || '\"'), ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.id, "t")} LIMIT 26 OFFSET $offset"
+    let where_more = sql"(${t.due_date.of("t")} IS NULL OR ${t.due_date.of("t")} > $soon) AND ${t.status.of("t")} <> 'in_progress'"
+    let order = sql"ORDER BY ${t.due_date.of("t")} IS NULL, ${t.due_date.of("t")}, json_extract($ranks, '$.\"' || ${t.workspace_id.of("t")} || '\"'), ${t.order.of("t")}, ${t.id.of("t")} LIMIT 26 OFFSET $offset"
+    let q = sql"SELECT ${my_work_row_cols()} ${my_work_row_from()} WHERE ${base} AND ${where_more} ${order}"
     q.query_as<MyWorkDbRow>()?
 }
 
-fn my_work_frame_user(o: cf.Durable, uid: i64) -> Option<PersonRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let c = PersonRow.c()
-    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $uid".query_opt<PersonRow>()?
-}
-
-fn my_work_open_counts(o: cf.Durable, ids: str) -> Vec<ProjectCountBySpaceRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    sql"SELECT ${sql.Col.of(t.workspace_id, "t")} AS ws_id, COALESCE(${sql.Col.of(t.project_id, "t")}, 0) AS project_id, COUNT(*) AS n FROM ${TaskRow.table()} t WHERE ${sql.Col.of(t.workspace_id, "t")} IN (SELECT value FROM json_each($ids)) AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(t.completed_at, "t")} IS NULL AND ${sql.Col.of(t.id, "t")} NOT IN (SELECT t2.id FROM ${TaskRow.table()} t2 JOIN ${TaskStatusRow.table()} s ON ${sql.Col.of(s.workspace_id, "s")} = ${sql.Col.of(t.workspace_id, "t2")} AND ${sql.Col.of(s.slug, "s")} = ${sql.Col.of(t.status, "t2")} WHERE ${sql.Col.of(s.is_done, "s")} = 1) GROUP BY ${sql.Col.of(t.workspace_id, "t")}, COALESCE(${sql.Col.of(t.project_id, "t")}, 0)".query_as<ProjectCountBySpaceRow>()?
-}
-
-fn my_work_project_rows(o: cf.Durable, ids: str) -> Vec<MyWorkProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let c = ProjectRow.c()
-    sql"SELECT ${c.id} AS id, ${c.workspace_id} AS workspace_id, ${c.name} AS name, ${c.color} AS color FROM ${ProjectRow.table()} WHERE ${c.is_archived} = 0 AND ${c.workspace_id} IN (SELECT value FROM json_each($ids)) ORDER BY ${c.id}".query_as<MyWorkProjectRow>()?
-}
-
-fn verified_email_identities(o: cf.Durable, uid: i64) -> Vec<EmailIdentityRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn verified_email_identities(uid: i64) -> Vec<EmailIdentityRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = EmailIdentityRow.c()
     sql"SELECT ${EmailIdentityRow.cols()} FROM ${EmailIdentityRow.table()} WHERE ${c.user_id} = $uid AND ${c.verified} = 1".query_as<EmailIdentityRow>()?
 }
 
-fn complete_task_row(o: cf.Durable, task_id: i64) -> Option<CompleteTaskRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn complete_task_row(task_id: i64) -> Option<CompleteTaskRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskRow.c()
     sql"SELECT ${c.workspace_id} AS workspace_id, ${c.title} AS title FROM ${TaskRow.table()} WHERE ${c.id} = $task_id".query_opt<CompleteTaskRow>()?
 }
 
-fn workspace_has_done_status(o: cf.Durable, ws: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn workspace_has_done_status(ws: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskStatusRow.c()
     sql"SELECT ${c.id} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.slug} = 'done' LIMIT 1".scalar_opt<i64>()? is .Some(_)
 }
 
-pub fn highest_id(o: cf.Durable, table: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+pub fn highest_id(table: str) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     sql"SELECT COALESCE(MAX(id), 0) AS m FROM ${sql.ident(table)}".scalar<i64>()?
 }
 
-fn session_data_by_key(o: cf.Durable, key: str) -> Option<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn session_data_by_key(key: str) -> Option<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SessionRow.c()
     sql"SELECT ${c.session_data} FROM ${SessionRow.table()} WHERE ${c.session_key} = $key".scalar_opt<str>()?
 }

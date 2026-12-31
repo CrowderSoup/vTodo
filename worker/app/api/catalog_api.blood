@@ -12,7 +12,7 @@ fn api_workspace_cmp(a: WorkspaceAccess, b: WorkspaceAccess) -> std.Ordering {
 pub fn api_workspaces(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return api_error_out("bad_json") }
     let user = i64_arg(args, "user_id", 0)
-    if !api_user_exists(o, user)? { return api_error_out("no_user") }
+    if !api_user_exists(user)? { return api_error_out("no_user") }
     let rows = workspaces_of(o, user)?
     rows.sort_by { (a: WorkspaceAccess, b: WorkspaceAccess) -> std.Ordering => api_workspace_cmp(a, b) }
     let items: Vec<ApiWorkspaceOut> = []
@@ -32,7 +32,7 @@ pub fn api_assignees(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
-    let rows = assignable_rows(o, active)?
+    let rows = assignable_rows(active)?
     let items: Vec<ApiAssigneeOut> = []
     for r in rows { items.push(assignee_out(r)) }
     std.json.encode<Vec<ApiAssigneeOut>>(items)
@@ -46,7 +46,7 @@ pub fn api_fields(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
     let fields = fields_of(o, active)?
-    let people = assignable_rows(o, active)?
+    let people = assignable_rows(active)?
     let items: Vec<ApiFieldOut> = []
     for f in fields {
         let opt_parts: Vec<ApiFieldOptionOut> = []
@@ -75,8 +75,8 @@ pub fn projects_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
-    let rows = projects_of_workspace(o, active, archived)?
-    let counts = project_open_counts(o, active)?
+    let rows = projects_of_workspace(active, archived)?
+    let counts = project_open_counts(active)?
     let sorted_rows = sort_projects_lower_name(rows)
     let items: Vec<ApiProject> = []
     for r in sorted_rows {
@@ -94,8 +94,8 @@ pub fn project_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
-    let .Some(row) = project_by_workspace(o, pid, active)? else { return api_error_out("project_not_found") }
-    let project = project_json_exact(o, row)?
+    let .Some(row) = project_by_workspace(pid, active)? else { return api_error_out("project_not_found") }
+    let project = project_json_exact(row)?
     std.json.encode<ApiOkProject>(ApiOkProject { project: project })
 }
 
@@ -118,8 +118,8 @@ pub fn project_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let .Some(v) = parse_json(out.clone()) else { return out.clone() }
     if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return out.clone() }
     let pid = i64_arg(v, "project_id", 0)
-    let .Some(row) = project_by_id(o, pid)? else { return api_error_out("project_not_found") }
-    let project = project_json_exact(o, row)?
+    let .Some(row) = project_by_id(pid)? else { return api_error_out("project_not_found") }
+    let project = project_json_exact(row)?
     std.json.encode<ApiOkProject>(ApiOkProject { project: project })
 }
 
@@ -132,7 +132,7 @@ pub fn project_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     if active <= 0 { return api_error_out("workspace_not_found") }
     let .Some(role) = role_in_workspace(o, user, active)? else { return api_error_out("workspace_not_found") }
     if !role.can_write() { return api_error_out("forbidden") }
-    if project_by_workspace(o, pid, active)? is .None { return api_error_out("project_not_found") }
+    if project_by_workspace(pid, active)? is .None { return api_error_out("project_not_found") }
     let uargs_pairs: Vec<(str, str)> = [("project_id", json_num(pid))]
     if has_arg(args.clone(), "name") { uargs_pairs.push(("name", json_str(str_arg(args.clone(), "name", "")))) }
     if has_arg(args.clone(), "color") { uargs_pairs.push(("color", json_str(str_arg(args.clone(), "color", "")))) }
@@ -140,8 +140,8 @@ pub fn project_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let out = update_project(o, json_obj(uargs_pairs))?
     let .Some(v) = parse_json(out.clone()) else { return out.clone() }
     if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return out.clone() }
-    let .Some(row) = project_by_id(o, pid)? else { return api_error_out("project_not_found") }
-    let project = project_json_exact(o, row)?
+    let .Some(row) = project_by_id(pid)? else { return api_error_out("project_not_found") }
+    let project = project_json_exact(row)?
     std.json.encode<ApiOkProject>(ApiOkProject { project: project })
 }
 
@@ -154,7 +154,7 @@ pub fn project_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     if active <= 0 { return api_error_out("workspace_not_found") }
     let .Some(role) = role_in_workspace(o, user, active)? else { return api_error_out("workspace_not_found") }
     if !role.can_write() { return api_error_out("forbidden") }
-    if project_by_workspace(o, pid, active)? is .None { return api_error_out("project_not_found") }
+    if project_by_workspace(pid, active)? is .None { return api_error_out("project_not_found") }
     delete_project(o, json_obj([("project_id", json_num(pid))]))?
 }
 
@@ -165,7 +165,7 @@ pub fn statuses_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
-    let rows = catalog_statuses(o, active)?
+    let rows = catalog_statuses(active)?
     let items: Vec<ViewStatus> = []
     for r in rows { items.push(status_out(r)) }
     std.json.encode<Vec<ViewStatus>>(items)
@@ -179,7 +179,7 @@ pub fn status_read(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
     let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
     if active <= 0 { return api_error_out("workspace_not_found") }
     if role_in_workspace(o, user, active)? is .None { return api_error_out("workspace_not_found") }
-    let .Some(row) = catalog_status_by_slug(o, active, slug)? else { return api_error_out("status_not_found") }
+    let .Some(row) = catalog_status_by_slug(active, slug)? else { return api_error_out("status_not_found") }
     std.json.encode<ApiOkStatus>(ApiOkStatus { status: status_out(row) })
 }
 
@@ -203,8 +203,8 @@ pub fn status_patch(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sto
     let has_color = value_bool(json_at(args.clone(), "has_color")) ?? true
     let .Some(role) = role_in_workspace(o, user, ws)? else { return api_error_out("workspace_not_found") }
     if !role.can_admin() { return api_error_out("forbidden") }
-    let .Some(row) = catalog_status_by_slug(o, ws, slug)? else { return api_error_out("status_not_found") }
-    if has_color { set_status_color(o, row.id, color)? }
-    let after = catalog_status_by_id(o, row.id)?
+    let .Some(row) = catalog_status_by_slug(ws, slug)? else { return api_error_out("status_not_found") }
+    if has_color { set_status_color(row.id, color)? }
+    let after = catalog_status_by_id(row.id)?
     std.json.encode<ApiOkStatus>(ApiOkStatus { status: status_out(after) })
 }

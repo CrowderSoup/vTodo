@@ -96,11 +96,14 @@ fn sort_assignee_rows(rows: Vec<AssigneeRow>) -> Vec<AssigneeRow> {
 }
 
 /// Active people who are members of `ws`, or agents of members, by kind and display name.
-fn assignable_rows(o: cf.Durable, ws: i64) -> Vec<AssigneeRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let p = PersonRow.c()
+fn assignable_rows(ws: i64) -> Vec<AssigneeRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let u = PersonRow.c()
     let m = MembershipRow.c()
-    let rows = sql"SELECT ${sql.Col.of(p.id, "u")} AS id, ${sql.Col.of(p.username, "u")} AS username, ${sql.Col.of(p.display_name, "u")} AS display_name, ${sql.Col.of(p.kind, "u")} AS kind, ${sql.Col.of(p.parent_id, "u")} AS parent_id FROM ${PersonRow.table()} u WHERE ${sql.Col.of(p.is_active, "u")} = 1 AND (${sql.Col.of(p.id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.role, "m")} IN ('owner', 'member')) OR (${sql.Col.of(p.kind, "u")} = 'agent' AND ${sql.Col.of(p.parent_id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.role, "m")} IN ('owner', 'member'))))".query_as<AssigneeRow>()?
+    let member_ids = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = $ws AND ${m.role.of("m")} IN ('owner', 'member')"
+    let is_member = sql"${u.id.of("u")} IN (${member_ids.clone()})"
+    let is_agent = sql"${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${member_ids})"
+    let cols = sql"${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.kind.of("u")} AS kind, ${u.parent_id.of("u")} AS parent_id"
+    let rows = sql"SELECT ${cols} FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${is_member} OR (${is_agent}))".query_as<AssigneeRow>()?
     sort_assignee_rows(rows)
 }
 
@@ -109,31 +112,27 @@ fn assignee_out(r: AssigneeRow) -> ApiAssigneeOut {
     ApiAssigneeOut { id: r.id, name: name, kind: r.kind.clone(), parent: r.parent_id }
 }
 
-fn api_user_exists(o: cf.Durable, user_id: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn api_user_exists(user_id: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = PersonRow.c()
     sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.id} = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
 }
 
-fn project_by_workspace(o: cf.Durable, pid: i64, ws: i64) -> Option<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn project_by_workspace(pid: i64, ws: i64) -> Option<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = ProjectRow.c()
     sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.id} = $pid AND ${c.workspace_id} = $ws".query_opt<ProjectRow>()?
 }
 
-fn project_by_id(o: cf.Durable, pid: i64) -> Option<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn project_by_id(pid: i64) -> Option<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = ProjectRow.c()
     sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.id} = $pid".query_opt<ProjectRow>()?
 }
 
-fn projects_of_workspace(o: cf.Durable, ws: i64, archived: bool) -> Vec<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn projects_of_workspace(ws: i64, archived: bool) -> Vec<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = ProjectRow.c()
     if archived {
-        return sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${sql.Col.of(c.workspace_id, "p")} = $ws".query_as<ProjectRow>()?
+        return sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${c.workspace_id.of("p")} = $ws ORDER BY ${c.id.of("p")}".query_as<ProjectRow>()?
     }
-    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${sql.Col.of(c.workspace_id, "p")} = $ws AND ${sql.Col.of(c.is_archived, "p")} = 0".query_as<ProjectRow>()?
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${c.workspace_id.of("p")} = $ws AND ${c.is_archived.of("p")} = 0 ORDER BY ${c.id.of("p")}".query_as<ProjectRow>()?
 }
 
 fn sort_projects_lower_name(rows: Vec<ProjectRow>) -> Vec<ProjectRow> {
@@ -147,11 +146,15 @@ fn sort_projects_lower_name(rows: Vec<ProjectRow>) -> Vec<ProjectRow> {
     out
 }
 
-fn project_open_counts(o: cf.Durable, ws: i64) -> Vec<ProjectCountRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    sql"SELECT ${sql.Col.of(t.project_id, "t")} AS pid, count(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${sql.Col.of(s.workspace_id, "s")} = ${sql.Col.of(t.workspace_id, "t")} AND ${sql.Col.of(s.slug, "s")} = ${sql.Col.of(t.status, "t")} WHERE ${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(t.completed_at, "t")} IS NULL AND COALESCE(${sql.Col.of(s.is_done, "s")}, 0) = 0 AND ${sql.Col.of(t.project_id, "t")} IS NOT NULL GROUP BY ${sql.Col.of(t.project_id, "t")}".query_as<ProjectCountRow>()?
+fn project_open_counts(ws: i64) -> Vec<ProjectCountRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let out: Vec<ProjectCountRow> = []
+    for r in sidebar_open_counts(std.json.encode<Vec<i64>>([ws]))? {
+        match r.project_id {
+            .Some(pid) => out.push(ProjectCountRow { pid: pid, n: r.n }),
+            .None => {},
+        }
+    }
+    out
 }
 
 fn project_open_count_of(counts: Vec<ProjectCountRow>, pid: i64) -> i64 {
@@ -159,11 +162,10 @@ fn project_open_count_of(counts: Vec<ProjectCountRow>, pid: i64) -> i64 {
     0
 }
 
-fn project_open_count(o: cf.Durable, ws: i64, pid: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn project_open_count(ws: i64, pid: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let t = TaskRow.c()
     let s = TaskStatusRow.c()
-    sql"SELECT count(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${sql.Col.of(s.workspace_id, "s")} = ${sql.Col.of(t.workspace_id, "t")} AND ${sql.Col.of(s.slug, "s")} = ${sql.Col.of(t.status, "t")} WHERE ${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.project_id, "t")} = $pid AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(t.completed_at, "t")} IS NULL AND COALESCE(${sql.Col.of(s.is_done, "s")}, 0) = 0".scalar<i64>()?
+    sql"SELECT count(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = $ws AND ${t.project_id.of("t")} = $pid AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0".scalar<i64>()?
 }
 
 fn api_project_out(r: ProjectRow, open_tasks: i64) -> ApiProject {
@@ -173,30 +175,26 @@ fn api_project_out(r: ProjectRow, open_tasks: i64) -> ApiProject {
     }
 }
 
-fn project_json_exact(o: cf.Durable, r: ProjectRow) -> ApiProject needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    api_project_out(r.clone(), project_open_count(o, r.workspace_id, r.id)?)
+fn project_json_exact(r: ProjectRow) -> ApiProject needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    api_project_out(r.clone(), project_open_count(r.workspace_id, r.id)?)
 }
 
-fn catalog_statuses(o: cf.Durable, ws: i64) -> Vec<TaskStatusRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn catalog_statuses(ws: i64) -> Vec<TaskStatusRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskStatusRow.c()
     sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}".query_as<TaskStatusRow>()?
 }
 
-fn catalog_status_by_slug(o: cf.Durable, ws: i64, slug: str) -> Option<TaskStatusRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn catalog_status_by_slug(ws: i64, slug: str) -> Option<TaskStatusRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskStatusRow.c()
     sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.slug} = $slug".query_opt<TaskStatusRow>()?
 }
 
-fn catalog_status_by_id(o: cf.Durable, id: i64) -> TaskStatusRow needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn catalog_status_by_id(id: i64) -> TaskStatusRow needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskStatusRow.c()
     sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.id} = $id".query_one<TaskStatusRow>()?
 }
 
-fn set_status_color(o: cf.Durable, id: i64, color: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn set_status_color(id: i64, color: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = TaskStatusRow.c()
     let _ = sql"UPDATE ${TaskStatusRow.table()} SET ${c.color} = $color WHERE ${c.id} = $id".exec()?
 }

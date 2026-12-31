@@ -38,11 +38,6 @@ struct PageScopeCount {
 }
 
 @derive(sql.Row)
-struct PageTagRow {
-    pub tag: str
-}
-
-@derive(sql.Row)
 struct PageTaskRow {
     pub id: i64
     pub title: str
@@ -158,160 +153,119 @@ pub struct PageTasksResult {
     pub tasks: Vec<PageTaskRow> = []
 }
 
-fn page_session(o: cf.Durable, key: str) -> Option<SessionRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_session(key: str) -> Option<SessionRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SessionRow.c()
     sql"SELECT ${SessionRow.cols()} FROM ${SessionRow.table()} WHERE ${c.session_key} = $key".query_opt<SessionRow>()?
 }
 
-fn page_session_expired(o: cf.Durable, expire_date: str, now_iso: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_session_expired(expire_date: str, now_iso: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let row = sql"SELECT CAST(COALESCE(strftime('%s', $expire_date), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now_iso), '0') AS INTEGER) AS old".query_one<SessionOldRow>()?
     row.old
 }
 
-fn page_user(o: cf.Durable, uid: i64) -> Option<PersonRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_user(uid: i64) -> Option<PersonRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = PersonRow.c()
     sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $uid".query_opt<PersonRow>()?
 }
 
-fn page_board(o: cf.Durable, ws: i64) -> Option<BoardRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_board(ws: i64) -> Option<BoardRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = BoardRow.c()
     sql"SELECT ${BoardRow.cols()} FROM ${BoardRow.table()} WHERE ${c.workspace_id} = $ws LIMIT 1".query_opt<BoardRow>()?
 }
 
-fn sidebar_projects(o: cf.Durable, ws_ids: Vec<i64>) -> Vec<SidebarProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let c = ProjectRow.c()
-    sql"SELECT ${sql.Col.of(c.workspace_id, "p")} AS workspace_id, ${sql.Col.of(c.id, "p")} AS id, ${sql.Col.of(c.name, "p")} AS name, ${sql.Col.of(c.color, "p")} AS color, ${sql.Col.of(c.is_archived, "p")} AS is_archived FROM ${ProjectRow.table()} p WHERE ${sql.Col.of(c.is_archived, "p")} = 0 AND ${sql.in_list(sql.Col.of(c.workspace_id, "p"), ws_ids)} ORDER BY ${sql.Col.of(c.workspace_id, "p")}, ${sql.Col.of(c.id, "p")}".query_as<SidebarProjectRow>()?
+/// Projects that aren't archived in these workspaces, by workspace and id.
+fn sidebar_projects(ids: str) -> Vec<SidebarProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let p = ProjectRow.c()
+    sql"SELECT ${p.workspace_id.of("p")} AS workspace_id, ${p.id.of("p")} AS id, ${p.name.of("p")} AS name, ${p.color.of("p")} AS color, ${p.is_archived.of("p")} AS is_archived FROM ${ProjectRow.table()} p WHERE ${p.is_archived.of("p")} = 0 AND ${p.workspace_id.of("p")} IN (SELECT value FROM json_each($ids)) ORDER BY ${p.workspace_id.of("p")}, ${p.id.of("p")}".query_as<SidebarProjectRow>()?
 }
 
-fn sidebar_open_counts(o: cf.Durable, ws_ids: Vec<i64>) -> Vec<SidebarCountRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+/// Open tasks per workspace and project, for every workspace in the JSON list.
+fn sidebar_open_counts(ids: str) -> Vec<SidebarCountRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let t = TaskRow.c()
     let s = TaskStatusRow.c()
-    sql"SELECT ${sql.Col.of(t.workspace_id, "t")} AS ws_id, ${sql.Col.of(t.project_id, "t")} AS project_id, COUNT(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${sql.Col.of(s.workspace_id, "s")} = ${sql.Col.of(t.workspace_id, "t")} AND ${sql.Col.of(s.slug, "s")} = ${sql.Col.of(t.status, "t")} WHERE ${sql.in_list(sql.Col.of(t.workspace_id, "t"), ws_ids)} AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(t.completed_at, "t")} IS NULL AND COALESCE(${sql.Col.of(s.is_done, "s")}, 0) = 0 GROUP BY ${sql.Col.of(t.workspace_id, "t")}, ${sql.Col.of(t.project_id, "t")}".query_as<SidebarCountRow>()?
+    let cols = sql"${t.workspace_id.of("t")} AS ws_id, ${t.project_id.of("t")} AS project_id, COUNT(*) AS n"
+    let joins = sql"FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")}"
+    let open = sql"${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0"
+    sql"SELECT ${cols} ${joins} WHERE ${t.workspace_id.of("t")} IN (SELECT value FROM json_each($ids)) AND ${open} GROUP BY ${t.workspace_id.of("t")}, ${t.project_id.of("t")}".query_as<SidebarCountRow>()?
 }
 
-fn page_saved_filters(o: cf.Durable, board_id: i64) -> Vec<SavedFilterRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_saved_filters(board_id: i64) -> Vec<SavedFilterRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SavedFilterRow.c()
     sql"SELECT ${SavedFilterRow.cols()} FROM ${SavedFilterRow.table()} WHERE ${c.board_id} = $board_id".query_as<SavedFilterRow>()?
 }
 
-fn page_users(o: cf.Durable, ws: i64) -> Vec<PageUserRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn page_users(ws: i64) -> Vec<PageUserRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let u = PersonRow.c()
     let m = MembershipRow.c()
     let t = TaskRow.c()
     let tf = TaskFieldRow.c()
-    sql"SELECT DISTINCT ${sql.Col.of(u.id, "u")} AS id, ${sql.Col.of(u.username, "u")} AS username, ${sql.Col.of(u.display_name, "u")} AS display_name, ${sql.Col.of(u.kind, "u")} AS kind, CASE WHEN (${sql.Col.of(u.kind, "u")} = 'human' AND EXISTS (SELECT 1 FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.user_id, "m")} = ${sql.Col.of(u.id, "u")} AND ${sql.Col.of(m.role, "m")} IN ('owner','member'))) OR (${sql.Col.of(u.kind, "u")} = 'agent' AND EXISTS (SELECT 1 FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.user_id, "m")} = ${sql.Col.of(u.parent_id, "u")} AND ${sql.Col.of(m.role, "m")} IN ('owner','member'))) THEN 1 ELSE 0 END AS assignable FROM ${PersonRow.table()} u WHERE ${sql.Col.of(u.is_active, "u")} = 1 AND (${sql.Col.of(u.id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.role, "m")} IN ('owner','member')) OR (${sql.Col.of(u.kind, "u")} = 'agent' AND ${sql.Col.of(u.parent_id, "u")} IN (SELECT ${sql.Col.of(m.user_id, "m")} FROM ${MembershipRow.table()} m WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.role, "m")} IN ('owner','member'))) OR ${sql.Col.of(u.id, "u")} IN (SELECT ${sql.Col.of(t.assignee_id, "t")} FROM ${TaskRow.table()} t WHERE ${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(t.assignee_id, "t")} IS NOT NULL) OR ${sql.Col.of(u.id, "u")} IN (SELECT CAST(je.value AS INTEGER) FROM ${TaskRow.table()} t JOIN json_each(${sql.Col.of(t.field_values, "t")}) je JOIN ${TaskFieldRow.table()} tf ON ${sql.Col.of(tf.workspace_id, "tf")} = ${sql.Col.of(t.workspace_id, "t")} AND ('f' || ${sql.Col.of(tf.id, "tf")}) = je.key WHERE ${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.is_archived, "t")} = 0 AND ${sql.Col.of(tf.kind, "tf")} = 'person' AND CAST(je.value AS INTEGER) > 0))".query_as<PageUserRow>()?
-}
-
-fn page_active_projects(o: cf.Durable, ws: i64) -> Vec<ProjectRow> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
-    let c = ProjectRow.c()
-    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = $ws".query_as<ProjectRow>()?
+    let member_role = sql"${m.role.of("m")} IN ('owner','member')"
+    let member_user_ids = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = $ws AND ${member_role.clone()}"
+    let member_ids = sql"${u.id.of("u")} IN (${member_user_ids.clone()})"
+    let parent_member = sql"${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${member_user_ids.clone()})"
+    let human_member = sql"${u.kind.of("u")} = 'human' AND ${member_ids.clone()}"
+    let assignable = sql"${human_member.clone()} OR ${parent_member.clone()}"
+    let assigned_user = sql"${u.id.of("u")} IN (SELECT ${t.assignee_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = $ws AND ${t.is_archived.of("t")} = 0 AND ${t.assignee_id.of("t")} IS NOT NULL)"
+    let field_person = sql"${u.id.of("u")} IN (SELECT CAST(je.value AS INTEGER) FROM ${TaskRow.table()} t JOIN json_each(${t.field_values.of("t")}) je JOIN ${TaskFieldRow.table()} tf ON ${tf.workspace_id.of("tf")} = ${t.workspace_id.of("t")} AND ('f' || ${tf.id.of("tf")}) = je.key WHERE ${t.workspace_id.of("t")} = $ws AND ${t.is_archived.of("t")} = 0 AND ${tf.kind.of("tf")} = 'person' AND CAST(je.value AS INTEGER) > 0)"
+    sql"SELECT DISTINCT ${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.kind.of("u")} AS kind, CASE WHEN (${assignable}) THEN 1 ELSE 0 END AS assignable FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${member_ids} OR ${parent_member} OR ${assigned_user} OR ${field_person})".query_as<PageUserRow>()?
 }
 
 fn page_scope_filter(ws: i64, project: str, only_task: i64) -> sql.Query {
     let t = TaskRow.c()
     if only_task > 0 {
-        let base = sql"${sql.Col.of(t.id, "t")} = $only_task AND +${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.is_archived, "t")} = 0"
+        let base = sql"${t.id.of("t")} = $only_task AND +${t.workspace_id.of("t")} = $ws AND ${t.is_archived.of("t")} = 0"
         return page_project_filter(base, project)
     }
-    let base = sql"${sql.Col.of(t.workspace_id, "t")} = $ws AND ${sql.Col.of(t.is_archived, "t")} = 0"
+    let base = sql"${t.workspace_id.of("t")} = $ws AND ${t.is_archived.of("t")} = 0"
     page_project_filter(base, project)
 }
 
 fn page_project_filter(base: sql.Query, project: str) -> sql.Query {
     let t = TaskRow.c()
     if project == "inbox" {
-        return sql"${base.clone()} AND ${sql.Col.of(t.project_id, "t")} IS NULL"
+        return sql"${base.clone()} AND ${t.project_id.of("t")} IS NULL"
     }
     if project.len() > 0 {
         let pid: i64 = try { std.num.parse_i64(project)? } catch { _ => 0 }
-        return sql"${base.clone()} AND ${sql.Col.of(t.project_id, "t")} = $pid"
+        return sql"${base.clone()} AND ${t.project_id.of("t")} = $pid"
     }
     base.clone()
 }
 
-fn page_scope_param_count(project: str, only_task: i64) -> i64 {
-    let base: i64 = if only_task > 0 { 2 } else { 1 }
-    if project.len() > 0 && project != "inbox" { return base + 1 }
-    base
-}
-
-fn page_field_filter(key: str, wanted: Vec<str>) -> sql.Query {
-    let t = TaskRow.c()
-    sql"${sql.Col.of(t.id, "t")} IN (SELECT t2.id FROM ${TaskRow.table()} t2, json_each(${sql.Col.of(t.field_values, "t2")}) je WHERE je.key = $key AND (CASE je.type WHEN 'true' THEN 'yes' WHEN 'false' THEN 'False' WHEN 'integer' THEN CAST(je.value AS TEXT) WHEN 'real' THEN CAST(je.value AS TEXT) WHEN 'text' THEN je.value ELSE '' END) IN ${sql.list(wanted)})"
-}
-
-fn query_page_tasks(o: cf.Durable, ws: i64, filter: TaskFilter, today: str, is_list: bool, only_task: i64 = 0) -> PageTasksResult needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let _ = o
+fn query_page_tasks(ws: i64, filter: TaskFilter, today: str, is_list: bool, only_task: i64 = 0) -> PageTasksResult needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let t = TaskRow.c()
     let scope = page_scope_filter(ws, filter.project.clone(), only_task)
-    let counts = sql"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN ${sql.Col.of(t.completed_at, "t")} IS NOT NULL THEN 1 ELSE 0 END),0) AS done FROM ${TaskRow.table()} t WHERE ${scope}".query_one<PageScopeCount>()?
-    let scope_tags_rows = sql"SELECT CASE typeof(v) WHEN 'text' THEN v WHEN 'integer' THEN CAST(v AS TEXT) ELSE '' END AS tag FROM (SELECT DISTINCT je.value AS v FROM ${TaskRow.table()} t, json_each(${sql.Col.of(t.tags, "t")}) je WHERE ${scope} ORDER BY je.value) ORDER BY v".query_as<PageTagRow>()?
+    let counts = sql"SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN ${t.completed_at.of("t")} IS NOT NULL THEN 1 ELSE 0 END),0) AS done FROM ${TaskRow.table()} t WHERE ${scope}".query_one<PageScopeCount>()?
     let scope_tags: Vec<str> = []
-    for r in scope_tags_rows { scope_tags.push(r.tag.clone()) }
+    for r in tag_names_in_scope(scope.clone())? { scope_tags.push(r.tag.clone()) }
 
     let parts: Vec<sql.Query> = [page_scope_filter(ws, filter.project.clone(), only_task)]
-    let param_count = page_scope_param_count(filter.project.clone(), only_task)
     if is_list && !filter.show_done {
-        parts.push(sql"${sql.Col.of(t.completed_at, "t")} IS NULL")
-    }
-    if filter.tags.len() > 0 && param_count + filter.tags.len().to_i64() < 90 {
-        for tag in filter.tags.clone() {
-            parts.push(sql"${sql.Col.of(t.id, "t")} IN (SELECT t2.id FROM ${TaskRow.table()} t2, json_each(${sql.Col.of(t.tags, "t2")}) je WHERE je.value = $tag)")
-            param_count += 1
-        }
-    }
-    if filter.exclude_tags.len() > 0 && param_count + filter.exclude_tags.len().to_i64() < 90 {
-        for tag in filter.exclude_tags.clone() {
-            parts.push(sql"${sql.Col.of(t.id, "t")} NOT IN (SELECT t2.id FROM ${TaskRow.table()} t2, json_each(${sql.Col.of(t.tags, "t2")}) je WHERE je.value = $tag)")
-            param_count += 1
-        }
+        parts.push(sql"${t.completed_at.of("t")} IS NULL")
     }
     if filter.due.len() > 0 {
         let due_parts: Vec<sql.Query> = []
         let week_end = date_add_days(today.clone(), 7)
         for d in filter.due.clone() {
             if d == "overdue" {
-                due_parts.push(sql"(${sql.Col.of(t.due_date, "t")} IS NOT NULL AND ${sql.Col.of(t.due_date, "t")} < $today)")
-                param_count += 1
+                due_parts.push(sql"(${t.due_date.of("t")} IS NOT NULL AND ${t.due_date.of("t")} < $today)")
             } else if d == "today" {
-                due_parts.push(sql"${sql.Col.of(t.due_date, "t")} = $today")
-                param_count += 1
+                due_parts.push(sql"${t.due_date.of("t")} = $today")
             } else if d == "this_week" {
-                due_parts.push(sql"(${sql.Col.of(t.due_date, "t")} IS NOT NULL AND ${sql.Col.of(t.due_date, "t")} >= $today AND ${sql.Col.of(t.due_date, "t")} <= $week_end)")
-                param_count += 2
+                due_parts.push(sql"(${t.due_date.of("t")} IS NOT NULL AND ${t.due_date.of("t")} >= $today AND ${t.due_date.of("t")} <= $week_end)")
             }
         }
         if due_parts.len() > 0 { parts.push(sql.or_all(due_parts)) }
-    }
-    for pair in filter.fields.clone() {
-        if pair.1.len() == 0 { continue }
-        if param_count + pair.1.len().to_i64() + 1 >= 90 { continue }
-        parts.push(page_field_filter(pair.0.clone(), pair.1.clone()))
-        param_count += pair.1.len().to_i64() + 1
-    }
-    if filter.q.len() > 0 && param_count + 2 < 95 {
-        let ascii_only = true
-        for b in std.bytes.of_str(filter.q.clone()) { if b >= 128 { ascii_only = false } }
-        if ascii_only {
-            let pat = "%${lower_unicode(filter.q.clone())}%"
-            parts.push(sql"(LOWER(${sql.Col.of(t.title, "t")}) LIKE $pat OR LOWER(${sql.Col.of(t.notes, "t")}) LIKE $pat)")
-            param_count += 2
-        }
     }
     let pred = sql.and_all(parts)
     let d = TaskLinkRow.c()
     let b = TaskRow.c()
     let a = AttachmentRow.c()
     let ta = TaskRow.c()
-    let rows = sql"SELECT ${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.title, "t")} AS title, ${sql.Col.of(t.notes, "t")} AS notes, ${sql.Col.of(t.status, "t")} AS status, ${sql.Col.of(t.order, "t")} AS ord, ${sql.Col.of(t.due_date, "t")} AS due_date, ${sql.Col.of(t.due_time, "t")} AS due_time, ${sql.Col.of(t.tags, "t")} AS tags, ${sql.Col.of(t.created_at, "t")} AS created_at, ${sql.Col.of(t.updated_at, "t")} AS updated_at, ${sql.Col.of(t.completed_at, "t")} AS completed_at, ${sql.Col.of(t.previous_status, "t")} AS previous_status, ${sql.Col.of(t.recurrence_days, "t")} AS recurrence_days, ${sql.Col.of(t.recurrence_from, "t")} AS recurrence_from, ${sql.Col.of(t.project_id, "t")} AS project_id, ${sql.Col.of(t.assignee_id, "t")} AS assignee_id, ${sql.Col.of(t.field_values, "t")} AS field_values, ${sql.Col.of(t.field_reasons, "t")} AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM ${TaskRow.table()} t LEFT JOIN (SELECT ${sql.Col.of(d.blocked_id, "d")} AS id, COUNT(*) AS c FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${sql.Col.of(b.id, "b")} = ${sql.Col.of(d.blocker_id, "d")} WHERE ${sql.Col.of(b.workspace_id, "b")} = $ws AND ${sql.Col.of(b.is_archived, "b")} = 0 AND ${sql.Col.of(b.completed_at, "b")} IS NULL GROUP BY ${sql.Col.of(d.blocked_id, "d")}) dep ON dep.id = ${sql.Col.of(t.id, "t")} LEFT JOIN (SELECT ${sql.Col.of(a.task_id, "a")} AS id, COUNT(*) AS c FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} ta ON ${sql.Col.of(ta.id, "ta")} = ${sql.Col.of(a.task_id, "a")} WHERE ${sql.Col.of(ta.workspace_id, "ta")} = $ws GROUP BY ${sql.Col.of(a.task_id, "a")}) att ON att.id = ${sql.Col.of(t.id, "t")} WHERE ${pred} ORDER BY ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.created_at, "t")}, ${sql.Col.of(t.id, "t")}".query_as<PageTaskRow>()?
+    let task_cols = sql"${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.notes.of("t")} AS notes, ${t.status.of("t")} AS status, ${t.order.of("t")} AS ord, ${t.due_date.of("t")} AS due_date, ${t.due_time.of("t")} AS due_time, ${t.tags.of("t")} AS tags, ${t.created_at.of("t")} AS created_at"
+    let task_cols2 = sql"${t.updated_at.of("t")} AS updated_at, ${t.completed_at.of("t")} AS completed_at, ${t.previous_status.of("t")} AS previous_status, ${t.recurrence_days.of("t")} AS recurrence_days, ${t.recurrence_from.of("t")} AS recurrence_from, ${t.project_id.of("t")} AS project_id, ${t.assignee_id.of("t")} AS assignee_id, ${t.field_values.of("t")} AS field_values, ${t.field_reasons.of("t")} AS field_reasons"
+    let blockers = sql"SELECT ${d.blocked_id.of("d")} AS id, COUNT(*) AS c FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} b ON ${b.id.of("b")} = ${d.blocker_id.of("d")} WHERE ${b.workspace_id.of("b")} = $ws AND ${b.is_archived.of("b")} = 0 AND ${b.completed_at.of("b")} IS NULL GROUP BY ${d.blocked_id.of("d")}"
+    let attachments = sql"SELECT ${a.task_id.of("a")} AS id, COUNT(*) AS c FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} ta ON ${ta.id.of("ta")} = ${a.task_id.of("a")} WHERE ${ta.workspace_id.of("ta")} = $ws GROUP BY ${a.task_id.of("a")}"
+    let rows = sql"SELECT ${task_cols}, ${task_cols2}, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM ${TaskRow.table()} t LEFT JOIN (${blockers}) dep ON dep.id = ${t.id.of("t")} LEFT JOIN (${attachments}) att ON att.id = ${t.id.of("t")} WHERE ${pred} ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}".query_as<PageTaskRow>()?
     PageTasksResult { total: counts.n, done: counts.done, tags: scope_tags, tasks: rows }
 }

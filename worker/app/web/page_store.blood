@@ -25,7 +25,8 @@ pub fn json_put(text: str, key: str, value_json: str) -> str {
 }
 
 /// Set one board's filter config in the session's board_filter map, keeping every other
-/// board and every unknown key. Returns the session text unchanged when nothing differs.
+/// board and every unknown key. Compares the normalized JSON first, so the same filter
+/// writes nothing.
 pub fn session_board_config(session_text: str, board_id: i64, config_json: str) -> str {
     let .Some(doc) = parse_json(session_text.clone()) else { return session_text.clone() }
     let is_obj = match doc.clone() { .Object { .. } => true, _ => false }
@@ -51,12 +52,14 @@ pub fn session_board_config(session_text: str, board_id: i64, config_json: str) 
     json_put(session_text, "board_filter", new_all)
 }
 
-/// Saves a board’s filter config, writing nothing when the normalized config is identical.
+/// Saves a board’s filter config; compares the whole normalized config and writes nothing
+/// when it is identical.
 pub fn session_save_filter(session_text: str, board_id: i64, config_json: str) -> str {
     session_board_config(session_text, board_id, config_json)
 }
 
-/// Remove a key from a JSON object, keeping the other keys.
+/// Remove a key from a JSON object, keeping the other keys. Drawing a page removes
+/// `_messages` this way once they have been shown.
 pub fn json_without(text: str, key: str) -> str {
     let .Some(.Object { keys, values }) = parse_json(text.clone()) else { return text.clone() }
     let out: Vec<str> = []
@@ -88,6 +91,7 @@ fn new_count(rows: Vec<SidebarCountRow>, pid: i64) -> i64 {
     0
 }
 
+/// Project order: by lowercased name in the same collation as my_work_projects.
 fn sort_projects(items: Vec<NavProject>) -> Vec<NavProject> {
     let keys: Vec<MyWorkName> = []
     for i in 0..items.len() { keys.push(MyWorkName { id: i.to_i64(), key: collate_key(items[i].name.clone()) }) }
@@ -150,6 +154,9 @@ fn task_from_row(r: PageTaskRow) -> ViewTask {
     }
 }
 
+/// Task JSON sent to the Worker. Notes are left out of every Board/List payload
+/// (they are never rendered there and can be very large); the object applies q
+/// against notes itself before returning rows.
 fn page_task_from_view(t: ViewTask) -> PageTask {
     PageTask {
         id: t.id, title: t.title.clone(), notes: "".clone(), status: t.status.clone(), order: t.order,
@@ -166,20 +173,6 @@ fn page_task_from_view(t: ViewTask) -> PageTask {
     }
 }
 
-/// Kept for actions.blood, which still puts the result in its own SQL text.
-pub fn project_sql(project: str, where: str, params: Vec<cf.Value>) -> (str, Vec<cf.Value>) {
-    let out = where.clone()
-    let ps = params.clone()
-    if project == "inbox" {
-        out = "${out} AND t.project_id IS NULL"
-    } else if project.len() > 0 {
-        let pid: i64 = try { std.num.parse_i64(project.clone())? } catch { _ => 0 }
-        out = "${out} AND t.project_id = ?"
-        ps.push(int_value(pid))
-    }
-    (out, ps)
-}
-
 fn page_auth_false() -> str {
     std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, auth: .Some(false) })
 }
@@ -188,27 +181,41 @@ fn page_not_found() -> str {
     std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, status: .Some(404) })
 }
 
-pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else {
-        return std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, error: .Some("bad_json".clone()) })
-    }
-    let token = str_arg(args.clone(), "token", "")
-    let page = str_arg(args.clone(), "page", "")
-    let query = str_arg(args.clone(), "query", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let ws_header = vsuite.trim(str_arg(args.clone(), "workspace_header", ""))
-    if token.len() == 0 { return page_auth_false() }
-    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    let .Some(srow) = page_session(o, key.clone())? else { return page_auth_false() }
-    let sess_raw = srow.session_data
-    if page_session_expired(o, srow.expire_date.clone(), now_iso.clone())? { return page_auth_false() }
-    let .Some(sess_doc) = parse_json(sess_raw.clone()) else { return page_auth_false() }
-    let uid = i64_arg(sess_doc.clone(), "user_id", 0)
-    if uid <= 0 { return page_auth_false() }
-    let .Some(u) = page_user(o, uid)? else { return page_auth_false() }
-    if !u.is_active { return page_auth_false() }
-    let is_agent = u.kind == "agent"
+struct PageViewer {
+    pub key: str = ""
+    pub sess_raw: str = ""
+    pub sess_doc: std.json.Value = .Null
+    pub uid: i64 = 0
+    pub username: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub timezone: str = ""
+    pub kind: str = ""
+    pub is_agent: bool = false
+}
 
+fn load_page_viewer(o: cf.Durable, args: std.json.Value) -> Option<PageViewer> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let token = str_arg(args.clone(), "token", "")
+    if token.len() == 0 { return .None }
+    let now_iso = str_arg(args.clone(), "now_iso", "")
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let .Some(srow) = page_session(key.clone())? else { return .None }
+    let sess_raw = srow.session_data
+    if page_session_expired(srow.expire_date.clone(), now_iso)? { return .None }
+    let .Some(sess_doc) = parse_json(sess_raw.clone()) else { return .None }
+    let uid = i64_arg(sess_doc.clone(), "user_id", 0)
+    if uid <= 0 { return .None }
+    let .Some(u) = page_user(uid)? else { return .None }
+    if !u.is_active { return .None }
+    .Some(PageViewer {
+        key: key, sess_raw: sess_raw, sess_doc: sess_doc, uid: uid,
+        username: u.username.clone(), display_name: u.display_name.clone(),
+        avatar_url: u.avatar_url.clone(), timezone: u.timezone.clone(),
+        kind: u.kind.clone(), is_agent: u.kind == "agent",
+    })
+}
+
+fn page_spaces_for(o: cf.Durable, uid: i64) -> Vec<ViewWorkspace> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     // Memberships: an agent acts in its parent's workspaces, at most as member.
     // The rules themselves live only in workspaces_of / resolve_active_workspace.
     let shared_spaces = workspaces_of(o, uid)?
@@ -217,70 +224,97 @@ pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
         let s = shared_spaces[i].clone()
         spaces.push(ViewWorkspace { ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write })
     }
-    let sorted_spaces = sort_spaces(spaces)
-    if sorted_spaces.len() == 0 { return page_not_found() }
+    sort_spaces(spaces)
+}
 
-    let session_text = sess_raw.clone()
-    let stored_raw = str_arg(sess_doc.clone(), "active_workspace_id", "")
+fn page_board_filter(sess_doc: std.json.Value, board_id: i64) -> str {
+    // Session board filter config for this board.
+    let cfg_text = "{}".clone()
+    match json_find(sess_doc.clone(), "board_filter") {
+        .Some(bf) => match json_find(bf, "${board_id}") {
+            .Some(cfg) => { cfg_text = json_encode_value(cfg, false) },
+            .None => {},
+        },
+        .None => {},
+    }
+    cfg_text
+}
+
+/// ?q= searches this workspace's list and is saved in this board's session filter.
+/// Other boards' filters and unknown keys stay untouched; identical config writes nothing.
+fn page_list_query(session_text: str, filter_cfg: str, board_id: i64, query: str) -> (str, str) {
+    let pairs = query_pairs(query)
+    let has_q = false
+    let query_text = ""
+    for p in pairs {
+        if p.key == "q" { has_q = true; query_text = vsuite.trim(p.val.clone()) }
+    }
+    if !has_q { return (session_text.clone(), filter_cfg.clone()) }
+    let old_filter = filter_from_text(filter_cfg.clone())
+    let new_filter = filter_with_q(old_filter, query_text)
+    let new_cfg = filter_to_config(new_filter)
+    let old_sess = session_text.clone()
+    // Saves the whole normalized config, not just q; the filter only changes when it differs.
+    let next_sess = session_board_config(session_text, board_id, new_cfg.clone())
+    if next_sess != old_sess { return (next_sess, new_cfg) }
+    (next_sess, filter_cfg.clone())
+}
+
+struct PageOpen {
+    pub spaces: Vec<ViewWorkspace> = []
+    pub active: ActiveWorkspace = ActiveWorkspace {}
+    pub board_ws: i64 = 0
+    pub board_id: i64 = 0
+    pub board_name: str = ""
+    pub session_changed: bool = false
+    pub filter_cfg: str = ""
+    pub on_page: bool = false
+    pub shown_scope: str = ""
+    pub current_project: Option<ViewProject> = .None
+    pub messages: Vec<str> = []
+}
+
+fn open_page(o: cf.Durable, args: std.json.Value, viewer: PageViewer) -> Option<PageOpen> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let spaces = page_spaces_for(o, viewer.uid)?
+    if spaces.len() == 0 { return .None }
+    let page = str_arg(args.clone(), "page", "")
+    let query = str_arg(args.clone(), "query", "")
+    let ws_header = vsuite.trim(str_arg(args.clone(), "workspace_header", ""))
+    let stored_raw = str_arg(viewer.sess_doc.clone(), "active_workspace_id", "")
     let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
-    let active = resolve_active_workspace(o, uid, ws_header.clone(), stored)?
-    if !active.found || active.ws_id <= 0 { return page_not_found() }
+    let active = resolve_active_workspace(o, viewer.uid, ws_header.clone(), stored)?
+    if !active.found || active.ws_id <= 0 { return .None }
     let snapshot = value_bool(json_at(args.clone(), "snapshot")) ?? false
     let target_ws = i64_arg(args.clone(), "target_workspace_id", 0)
     let board_ws = active.ws_id
     if target_ws > 0 && target_ws != active.ws_id {
-        for sp in sorted_spaces.clone() {
+        for sp in spaces.clone() {
             if sp.ws_id == target_ws { board_ws = sp.ws_id }
         }
     }
+    let mut_sess_text = viewer.sess_raw.clone()
     if active.changed && ws_header.len() == 0 {
-        session_text = json_put(session_text, "active_workspace_id", json_num(active.ws_id))
+        mut_sess_text = json_put(mut_sess_text, "active_workspace_id", json_num(active.ws_id))
     }
-
-    let .Some(board) = page_board(o, board_ws)? else { return page_not_found() }
+    let .Some(board) = page_board(board_ws)? else { return .None }
     let board_id = board.id
     let board_name = board.name
-
-    // Session board filter config for this board.
-    let bf_raw = {
-        let cfg_text = "{}".clone()
-        match json_find(sess_doc.clone(), "board_filter") {
-            .Some(bf) => match json_find(bf, "${board_id}") {
-                .Some(cfg) => { cfg_text = json_encode_value(cfg, false) },
-                .None => {},
-            },
-            .None => {},
-        }
-        cfg_text
-    }
-    let filter_cfg = bf_raw.clone()
-    if page == "list" && query.len() >= 0 {
-        let pairs = query_pairs(query.clone())
-        let has_q = false
-        let query_text = ""
-        for p in pairs {
-            if p.key == "q" { has_q = true; query_text = vsuite.trim(p.val.clone()) }
-        }
-        if has_q {
-            let old_filter = filter_from_text(filter_cfg.clone())
-            let new_filter = filter_with_q(old_filter, query_text)
-            let new_cfg = filter_to_config(new_filter)
-            let old_sess = session_text.clone()
-            session_text = session_board_config(session_text, board_id, new_cfg.clone())
-            if session_text != old_sess { filter_cfg = new_cfg }
-        }
+    let mut_filter_cfg = page_board_filter(viewer.sess_doc.clone(), board_id)
+    if page == "list" {
+        let (sess_after_q, cfg_after_q) = page_list_query(mut_sess_text, mut_filter_cfg.clone(), board_id, query.clone())
+        mut_sess_text = sess_after_q
+        mut_filter_cfg = cfg_after_q
     }
     // Board/List call remember_view; set when changed.
-    let last_view = str_arg(sess_doc.clone(), "vtodo_last_view", "")
+    let last_view = str_arg(viewer.sess_doc.clone(), "vtodo_last_view", "")
     if !snapshot && (page == "board" || page == "list") {
         if last_view != page {
-            session_text = json_put(session_text, "vtodo_last_view", json_str(page.clone()))
+            mut_sess_text = json_put(mut_sess_text, "vtodo_last_view", json_str(page.clone()))
         }
     }
-
     // Messages are shown once: drawing a page uses them up.
     let flash_messages: Vec<str> = []
-    match json_find(sess_doc.clone(), "_messages") {
+    match json_find(viewer.sess_doc.clone(), "_messages") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let txt = str_arg(items[i].clone(), "message", "")
@@ -289,34 +323,42 @@ pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
         },
         _ => {},
     }
-    if !snapshot && flash_messages.len() > 0 { session_text = json_without(session_text.clone(), "_messages") }
-
+    if !snapshot && flash_messages.len() > 0 { mut_sess_text = json_without(mut_sess_text.clone(), "_messages") }
     // Persist session only if changed.
-    let session_changed = session_text != sess_raw
-    if session_changed { update_session_data(o, key.clone(), session_text.clone())? }
+    let session_changed = mut_sess_text != viewer.sess_raw
+    if session_changed { update_session_data(viewer.key.clone(), mut_sess_text.clone())? }
 
     // Current project scope (from the filter we will render with).
-    let scope = session_scope(filter_cfg.clone())
+    let scope = session_scope(mut_filter_cfg.clone())
     let on_page = page == "board" || page == "list"
+    let mut_shown_scope = if on_page { scope.clone() } else { "".clone() }
     let shown_project: Option<ViewProject> = .None
-    let shown_scope = if on_page { scope.clone() } else { "" }
-    if shown_scope.len() > 0 && shown_scope != "inbox" {
-        let pid: i64 = try { std.num.parse_i64(shown_scope.clone())? } catch { _ => 0 }
-        match project_by_workspace(o, pid, board_ws)? {
+    if mut_shown_scope.len() > 0 && mut_shown_scope != "inbox" {
+        let pid: i64 = try { std.num.parse_i64(mut_shown_scope.clone())? } catch { _ => 0 }
+        match project_by_workspace(pid, board_ws)? {
             .Some(p) => {
                 shown_project = .Some(ViewProject { id: p.id, name: p.name.clone(), color: p.color.clone(), is_archived: p.is_archived })
             },
-            .None => { shown_scope = "" },
+            .None => { mut_shown_scope = "".clone() },
         }
     }
+    .Some(PageOpen {
+        spaces: spaces, active: active, board_ws: board_ws, board_id: board_id, board_name: board_name,
+        session_changed: session_changed, filter_cfg: mut_filter_cfg, on_page: on_page,
+        shown_scope: mut_shown_scope, current_project: shown_project, messages: flash_messages,
+    })
+}
 
-    // Sidebar project nav per workspace in two aggregate reads total.
+/// Sidebar project nav per workspace in two aggregate reads total
+/// (projects and open-task counts), instead of two queries per workspace.
+fn page_nav_parts(spaces: Vec<ViewWorkspace>, board_ws: i64, on_page: bool, shown_scope: str) -> Vec<PageNavSpace> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let ws_ids: Vec<i64> = []
-    for sp in sorted_spaces.clone() { ws_ids.push(sp.ws_id) }
-    let all_projects = sidebar_projects(o, ws_ids.clone())?
-    let all_counts = sidebar_open_counts(o, ws_ids)?
+    for sp in spaces.clone() { ws_ids.push(sp.ws_id) }
+    let ids_json = std.json.encode<Vec<i64>>(ws_ids)
+    let all_projects = sidebar_projects(ids_json.clone())?
+    let all_counts = sidebar_open_counts(ids_json)?
     let nav_parts: Vec<PageNavSpace> = []
-    for s in sorted_spaces.clone() {
+    for s in spaces {
         let prows: Vec<SidebarProjectRow> = []
         for i in 0..all_projects.len() { let r = all_projects[i].clone(); if r.workspace_id == s.ws_id { prows.push(r) } }
         let counts: Vec<SidebarCountRow> = []
@@ -337,49 +379,65 @@ pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
             all_current: here && shown_scope == "", inbox_current: here && shown_scope == "inbox",
         })
     }
+    nav_parts
+}
 
-    // Saved views for this board.
-    let sfrows = sort_saved_filters(page_saved_filters(o, board_id)?)
-    let saved_parts: Vec<PageSavedFilter> = []
+fn page_saved_parts(board_id: i64) -> Vec<PageSavedFilter> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let sfrows = sort_saved_filters(page_saved_filters(board_id)?)
+    let out: Vec<PageSavedFilter> = []
     for r in sfrows {
-        saved_parts.push(PageSavedFilter { id: r.id, name: r.name.clone(), filter_config: r.filter_config.clone() })
+        out.push(PageSavedFilter { id: r.id, name: r.name.clone(), filter_config: r.filter_config.clone() })
     }
+    out
+}
 
-    // Statuses, custom fields and people.
-    let strows = catalog_statuses(o, active.ws_id)?
+struct PageLists {
+    pub statuses: Vec<ViewStatus> = []
+    pub fields_json: Vec<FieldJson> = []
+    pub fields: Vec<ViewField> = []
+    pub users_json: Vec<UserJson> = []
+    pub users: Vec<ViewUser> = []
+    pub projects: Vec<ViewProject> = []
+}
+
+fn page_lists(active_ws: i64, board_ws: i64) -> PageLists needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let st_typed: Vec<ViewStatus> = []
-    for r in strows.clone() { st_typed.push(status_out(r)) }
-    let frows = field_rows_of(board_ws)?
+    for r in catalog_statuses(active_ws)? { st_typed.push(status_out(r)) }
     let f_parts: Vec<FieldJson> = []
     let f_typed: Vec<ViewField> = []
-    for r in frows {
+    for r in field_rows_of(board_ws)? {
         f_parts.push(FieldJson { id: r.id, name: r.name.clone(), kind: r.kind.clone(), options: r.options.clone(), ask_reason: r.ask_reason, order: r.order })
         f_typed.push(ViewField { id: r.id, name: r.name.clone(), kind: r.kind.clone(), options: view_options(r.options.clone()), ask_reason: r.ask_reason, order: r.order })
     }
-    let urows2 = sort_page_users(page_users(o, board_ws)?)
     let u_parts: Vec<UserJson> = []
     let u_typed: Vec<ViewUser> = []
-    for r in urows2 {
+    for r in sort_page_users(page_users(board_ws)?) {
         u_parts.push(UserJson { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: r.assignable })
         u_typed.push(ViewUser { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: r.assignable })
     }
-
     // Active workspace's projects (including archived for task chips).
-    let aprops = page_active_projects(o, board_ws)?
     let aprops_parts: Vec<ViewProject> = []
-    for r in aprops {
+    for r in projects_of_workspace(board_ws, true)? {
         aprops_parts.push(ViewProject { id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived })
     }
+    PageLists {
+        statuses: st_typed, fields_json: f_parts, fields: f_typed,
+        users_json: u_parts, users: u_typed, projects: aprops_parts,
+    }
+}
 
-    // The Worker's filter: the object filters and orders rows (SQL narrows on
-    // JSON tags/fields/due/project/q; Blood applies the exact final predicate),
-    // leaves notes out, and returns scope counts/tags as aggregate rows.
-    let today = str_arg(args.clone(), "today", now_iso[0..10].clone())
-    let app_filter = filter_from_text(filter_cfg.clone())
-    let found = query_page_tasks(o, board_ws, app_filter.clone(), today.clone(), page == "list", i64_arg(args.clone(), "only_task", 0))?
-    let total_tasks = found.total
-    let done_tasks = found.done
-    let scope_tags = found.tags
+struct PageTaskListing {
+    pub total: i64 = 0
+    pub done: i64 = 0
+    pub scope_tags: Vec<str> = []
+    pub tasks: Vec<PageTask> = []
+}
+
+fn page_task_list(board_ws: i64, app_filter: TaskFilter, today: str, page: str, only_task: i64, lists: PageLists) -> PageTaskListing needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    // Filter and order in the object: scope stats and menu tags are small aggregate
+    // queries; only tasks in scope cross, filtered and sorted here. q reads notes, which
+    // are then left out of the Board/List payload.
+    let found = query_page_tasks(board_ws, app_filter.clone(), today.clone(), page == "list", only_task)?
     let tasks_final: Vec<ViewTask> = []
     for i in 0..found.tasks.len() {
         let t = task_from_row(found.tasks[i].clone())
@@ -388,45 +446,63 @@ pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage
         tasks_final.push(t)
     }
     if page == "list" || app_filter.sort != "manual" {
-        tasks_final = sort_tasks(tasks_final, app_filter.sort.clone(), app_filter.sort_dir.clone(), st_typed.clone(), u_typed.clone(), f_typed.clone())
+        tasks_final = sort_tasks(tasks_final, app_filter.sort.clone(), app_filter.sort_dir.clone(), lists.statuses, lists.users, lists.fields)
     }
     let t_parts: Vec<PageTask> = []
     for i in 0..tasks_final.len() { t_parts.push(page_task_from_view(tasks_final[i].clone())) }
+    PageTaskListing { total: found.total, done: found.done, scope_tags: found.tags, tasks: t_parts }
+}
 
+fn page_is_admin(uid: i64, admin_emails: str) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     // Site admin: a verified EmailIdentity whose email is in ADMIN_EMAILS.
-    let admin_raw = str_arg(args.clone(), "admin_emails", "")
     let admins: Vec<str> = []
-    for part in admin_raw.split(",") { let t = std.text.ascii_lower_str(vsuite.trim(part.clone())); if t.len() > 0 { admins.push(t.clone()) } }
-    let is_admin = false
-    if admins.len() > 0 {
-        let erows = verified_email_identities(o, uid)?
-        for r in erows {
-            let e = std.text.ascii_lower_str(r.email.clone())
-            for a in admins.clone() { if a == e { is_admin = true } }
-        }
+    for part in admin_emails.split(",") {
+        let t = std.text.ascii_lower_str(vsuite.trim(part.clone()))
+        if t.len() > 0 { admins.push(t.clone()) }
     }
+    if admins.len() == 0 { return false }
+    let is_admin = false
+    for r in verified_email_identities(uid)? {
+        let e = std.text.ascii_lower_str(r.email.clone())
+        for a in admins.clone() { if a == e { is_admin = true } }
+    }
+    is_admin
+}
 
+pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else {
+        return std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, error: .Some("bad_json".clone()) })
+    }
+    let .Some(viewer) = load_page_viewer(o, args.clone())? else { return page_auth_false() }
+    let .Some(open) = open_page(o, args.clone(), viewer.clone())? else { return page_not_found() }
+    let lists = page_lists(open.active.ws_id, open.board_ws)?
+    let nav_parts = page_nav_parts(open.spaces, open.board_ws, open.on_page, open.shown_scope.clone())?
+    let saved_parts = page_saved_parts(open.board_id)?
+    let today = str_arg(args.clone(), "today", str_arg(args.clone(), "now_iso", "")[0..10].clone())
+    let app_filter = filter_from_text(open.filter_cfg.clone())
+    let listing = page_task_list(open.board_ws, app_filter, today, str_arg(args.clone(), "page", ""), i64_arg(args.clone(), "only_task", 0), lists.clone())?
+    let is_admin = page_is_admin(viewer.uid, str_arg(args.clone(), "admin_emails", ""))?
     let user_out = PageUserOut {
-        id: uid, username: u.username.clone(), display_name: u.display_name.clone(),
-        avatar_url: u.avatar_url.clone(), timezone: u.timezone.clone(), kind: u.kind.clone(),
-        is_agent: is_agent,
+        id: viewer.uid, username: viewer.username.clone(), display_name: viewer.display_name.clone(),
+        avatar_url: viewer.avatar_url.clone(), timezone: viewer.timezone.clone(), kind: viewer.kind.clone(),
+        is_agent: viewer.is_agent,
     }
     let shell = PageShellOut {
         project_nav: nav_parts,
-        active_workspace: PageWorkspaceRef { id: board_ws, name: active.name.clone(), kind: active.kind.clone() },
-        project_scope: shown_scope.clone(), current_project: shown_project,
+        active_workspace: PageWorkspaceRef { id: open.board_ws, name: open.active.name.clone(), kind: open.active.kind.clone() },
+        project_scope: open.shown_scope.clone(), current_project: open.current_project,
         saved_filters: saved_parts,
-        can_write_workspace: active.can_write, can_admin_workspace: active.can_admin,
-        is_site_admin: is_admin, messages: flash_messages,
+        can_write_workspace: open.active.can_write, can_admin_workspace: open.active.can_admin,
+        is_site_admin: is_admin, messages: open.messages,
     }
     let page_out = PageDataOut {
-        kind: page.clone(), board_id: board_id, board_name: board_name.clone(),
-        filter_config: filter_cfg.clone(), statuses: st_typed, fields: f_parts, users: u_parts,
-        projects: aprops_parts, tasks: t_parts, precomputed: true,
-        total_tasks: total_tasks, done_tasks: done_tasks, scope_tags: scope_tags,
+        kind: str_arg(args, "page", ""), board_id: open.board_id, board_name: open.board_name,
+        filter_config: open.filter_cfg, statuses: lists.statuses, fields: lists.fields_json, users: lists.users_json,
+        projects: lists.projects, tasks: listing.tasks, precomputed: true,
+        total_tasks: listing.total, done_tasks: listing.done, scope_tags: listing.scope_tags,
     }
     std.json.encode<PageAnswerOut>(PageAnswerOut {
-        ok: true, auth: .Some(true), session_changed: .Some(session_changed),
+        ok: true, auth: .Some(true), session_changed: .Some(open.session_changed),
         user: .Some(user_out), shell: .Some(shell), page: .Some(page_out),
     })
 }

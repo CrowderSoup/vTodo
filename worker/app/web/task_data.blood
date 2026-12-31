@@ -45,6 +45,7 @@ fn task_json_from_row(r: TaskDetailRow) -> TaskJson {
             username: str_or_empty(r.assignee_username.clone()),
         })
     } else { .None }
+    // The claim holder is shown only while the claim is live.
     let claim_name = if r.claim_live && r.claimed_by_id is .Some(_) {
         user_name_opt(r.claim_display.clone(), r.claim_username.clone())
     } else { "".clone() }
@@ -67,9 +68,9 @@ fn task_json_from_row(r: TaskDetailRow) -> TaskJson {
     }
 }
 
-pub fn obj_task_json(o: cf.Durable, task_id: i64, ws: i64, viewer_id: i64, now_iso: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn obj_task_json(task_id: i64, ws: i64, viewer_id: i64, now_iso: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let _ = viewer_id
-    let .Some(row) = task_detail(o, task_id, ws, now_iso)? else { return "null".clone() }
+    let .Some(row) = task_detail(task_id, ws, now_iso)? else { return "null".clone() }
     std.json.encode<TaskJson>(task_json_from_row(row))
 }
 
@@ -86,18 +87,18 @@ fn attachment_from_row(r: AttachmentDbRow) -> AttachmentJson {
     }
 }
 
-fn attachments_data(o: cf.Durable, task_id: i64, comment_id: i64) -> Vec<AttachmentJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = if comment_id > 0 { task_attachment_rows(o, task_id, .Some(comment_id))? } else { task_attachment_rows(o, task_id, .None)? }
+fn attachments_data(task_id: i64, comment_id: i64) -> Vec<AttachmentJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let rows = if comment_id > 0 { task_attachment_rows(task_id, .Some(comment_id))? } else { task_attachment_rows(task_id, .None)? }
     let items: Vec<AttachmentJson> = []
     for r in rows { items.push(attachment_from_row(r)) }
     items
 }
 
-pub fn obj_attachments(o: cf.Durable, task_id: i64, comment_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<AttachmentJson>>(attachments_data(o, task_id, comment_id)?)
+pub fn obj_attachments(task_id: i64, comment_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<AttachmentJson>>(attachments_data(task_id, comment_id)?)
 }
 
-fn fields_data(o: cf.Durable, ws: i64) -> Vec<FieldJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn fields_data(ws: i64) -> Vec<FieldJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let out: Vec<FieldJson> = []
     for r in field_rows_of(ws)? {
         out.push(FieldJson {
@@ -108,34 +109,34 @@ fn fields_data(o: cf.Durable, ws: i64) -> Vec<FieldJson> needs { sql.Db, cf.Stor
     out
 }
 
-pub fn obj_fields_array(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<FieldJson>>(fields_data(o, ws)?)
+pub fn obj_fields_array(ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<FieldJson>>(fields_data(ws)?)
 }
 
-pub fn obj_users_array(o: cf.Durable) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn obj_users_array() -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let out: Vec<UserJson> = []
-    for r in all_people(o)? {
+    for r in all_people()? {
         out.push(UserJson { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: false })
     }
     std.json.encode<Vec<UserJson>>(out)
 }
 
-pub fn obj_projects_array(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn obj_projects_array(ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let out: Vec<ViewProject> = []
-    for r in task_projects_ordered(o, ws)? {
+    for r in projects_of_workspace(ws, true)? {
         out.push(ViewProject { id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived })
     }
     std.json.encode<Vec<ViewProject>>(out)
 }
 
-fn statuses_data(o: cf.Durable, ws: i64) -> Vec<ViewStatus> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn statuses_data(ws: i64) -> Vec<ViewStatus> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let out: Vec<ViewStatus> = []
-    for r in catalog_statuses(o, ws)? { out.push(status_out(r)) }
+    for r in catalog_statuses(ws)? { out.push(status_out(r)) }
     out
 }
 
-pub fn obj_statuses_array(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<ViewStatus>>(statuses_data(o, ws)?)
+pub fn obj_statuses_array(ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<ViewStatus>>(statuses_data(ws)?)
 }
 
 fn status_pair_from_rows(rows: Vec<TaskStatusRow>) -> (str, str) {
@@ -150,12 +151,12 @@ fn status_pair_from_rows(rows: Vec<TaskStatusRow>) -> (str, str) {
     (done, active)
 }
 
-pub fn obj_status_pair(o: cf.Durable, ws: i64) -> (str, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    status_pair_from_rows(catalog_statuses(o, ws)?)
+pub fn obj_status_pair(ws: i64) -> (str, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    status_pair_from_rows(catalog_statuses(ws)?)
 }
 
-pub fn obj_active_scope(o: cf.Durable, sess: std.json.Value, active_ws: i64) -> (i64, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(board) = page_board(o, active_ws)? else { return (0, "".clone()) }
+pub fn obj_active_scope(sess: std.json.Value, active_ws: i64) -> (i64, str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(board) = page_board(active_ws)? else { return (0, "".clone()) }
     let bid = board.id
     let raw = ""
     match json_find(sess.clone(), "board_filter") {
@@ -172,6 +173,7 @@ pub fn obj_active_scope(o: cf.Durable, sess: std.json.Value, active_ws: i64) -> 
 fn project_nav_data(o: cf.Durable, uid: i64, active_ws: i64) -> Vec<ProjectNavOut> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let _ = active_ws
     let spaces = workspaces_of(o, uid)?
+    // Personal workspaces first, then the rest, by name in code-point order; id breaks ties.
     let keys: Vec<Keyed> = []
     for i in 0..spaces.len() {
         let first = if spaces[i].kind == "personal" { "0".clone() } else { "1".clone() }
@@ -180,7 +182,7 @@ fn project_nav_data(o: cf.Durable, uid: i64, active_ws: i64) -> Vec<ProjectNavOu
     let out: Vec<ProjectNavOut> = []
     for ki in keyed_order(keys) {
         let s = spaces[ki.to_u64()].clone()
-        let prows = my_work_projects(o, json_list([json_num(s.ws_id)]))?
+        let prows = my_work_projects(json_list([json_num(s.ws_id)]))?
         let pj: Vec<DestinationProject> = []
         for j in 0..prows.len() {
             let r = prows[j].clone()
@@ -198,9 +200,9 @@ pub fn obj_project_nav(o: cf.Durable, uid: i64, active_ws: i64) -> str needs { s
     std.json.encode<Vec<ProjectNavOut>>(project_nav_data(o, uid, active_ws)?)
 }
 
-fn known_tags_data(o: cf.Durable, ws: i64) -> Vec<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn known_tags_data(ws: i64) -> Vec<str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let raw: Vec<str> = []
-    for r in task_known_tag_rows(o, ws)? { raw.push(r.tag.clone()) }
+    for r in task_known_tag_rows(ws)? { raw.push(r.tag.clone()) }
     let sorted: Vec<str> = []
     for i in 0..raw.len() {
         let item = raw[i].clone()
@@ -216,15 +218,15 @@ fn known_tags_data(o: cf.Durable, ws: i64) -> Vec<str> needs { sql.Db, cf.Storag
     sorted
 }
 
-pub fn obj_known_tags_sorted(o: cf.Durable, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<str>>(known_tags_data(o, ws)?)
+pub fn obj_known_tags_sorted(ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<str>>(known_tags_data(ws)?)
 }
 
-fn comments_data(o: cf.Durable, task_id: i64) -> Vec<CommentJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = task_comments(o, task_id)?
+fn comments_data(task_id: i64) -> Vec<CommentJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let rows = task_comments(task_id)?
     let items: Vec<CommentJson> = []
     if rows.len() == 0 { return items }
-    let all_atts = task_comment_attachment_rows(o, task_id)?
+    let all_atts = task_comment_attachment_rows(task_id)?
     for r in rows {
         let aname = if r.author_id is .Some(_) { user_name_opt(r.ad.clone(), r.au.clone()) } else { "".clone() }
         let atts: Vec<AttachmentJson> = []
@@ -257,8 +259,8 @@ fn activity_source_label(src: str) -> str {
     "Web".clone()
 }
 
-fn activity_data(o: cf.Durable, task_id: i64, ws: i64) -> Vec<ActivityJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = task_activity_rows(o, task_id, ws)?
+fn activity_data(task_id: i64, ws: i64) -> Vec<ActivityJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let rows = task_activity_rows(task_id, ws)?
     let field_ids: Vec<i64> = []
     for i in 0..rows.len() {
         let fld = rows[i].field.clone()
@@ -272,7 +274,7 @@ fn activity_data(o: cf.Durable, task_id: i64, ws: i64) -> Vec<ActivityJson> need
             }
         }
     }
-    let names = task_field_names(o, field_ids)?
+    let names = task_field_names(field_ids)?
     let items: Vec<ActivityJson> = []
     for r in rows {
         let fld = r.field.clone()
@@ -304,8 +306,8 @@ fn activity_data(o: cf.Durable, task_id: i64, ws: i64) -> Vec<ActivityJson> need
     items
 }
 
-pub fn obj_activity_ctx(o: cf.Durable, task_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<ActivityJson>>(activity_data(o, task_id, ws)?)
+pub fn obj_activity_ctx(task_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<ActivityJson>>(activity_data(task_id, ws)?)
 }
 
 fn dependency_task_from_row(r: DependencyTaskRow) -> Option<DepTaskJson> {
@@ -318,11 +320,11 @@ fn dependency_task_from_row(r: DependencyTaskRow) -> Option<DepTaskJson> {
     }
 }
 
-fn dependencies_data(o: cf.Durable, task_id: i64, ws: i64) -> DepsOut needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let bb_rows = dependency_rows(o, task_id, true)?
+fn dependencies_data(task_id: i64, ws: i64) -> DepsOut needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let bb_rows = dependency_rows(task_id, true)?
     let bb: Vec<Option<DepTaskJson>> = []
     for r in bb_rows { bb.push(dependency_task_from_row(r)) }
-    let bl_rows = dependency_rows(o, task_id, false)?
+    let bl_rows = dependency_rows(task_id, false)?
     let bl: Vec<Option<DepTaskJson>> = []
     for r in bl_rows { bl.push(dependency_task_from_row(r)) }
     let groups: Vec<LinkGroupOut> = [
@@ -330,14 +332,14 @@ fn dependencies_data(o: cf.Durable, task_id: i64, ws: i64) -> DepsOut needs { sq
         LinkGroupOut { direction: "blocks".clone(), label: "Blocks".clone(), tasks: bl },
     ]
     let cands: Vec<CandidateJson> = []
-    for r in dependency_candidates(o, ws, task_id)? {
+    for r in dependency_candidates(ws, task_id)? {
         cands.push(CandidateJson { id: r.id, title: r.title.clone() })
     }
     DepsOut { groups, candidates: cands }
 }
 
-fn assignees_data(o: cf.Durable, viewer_id: i64, ws: i64) -> Vec<AssigneeOptionJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let rows = assignable_rows(o, ws)?
+fn assignees_data(viewer_id: i64, ws: i64) -> Vec<AssigneeOptionJson> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let rows = assignable_rows(ws)?
     let items: Vec<AssigneeOptionJson> = []
     let me_items: Vec<AssigneeOptionJson> = []
     for r in rows {
@@ -352,6 +354,6 @@ fn assignees_data(o: cf.Durable, viewer_id: i64, ws: i64) -> Vec<AssigneeOptionJ
     out
 }
 
-pub fn obj_assignees_ctx(o: cf.Durable, viewer_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    std.json.encode<Vec<AssigneeOptionJson>>(assignees_data(o, viewer_id, ws)?)
+pub fn obj_assignees_ctx(viewer_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    std.json.encode<Vec<AssigneeOptionJson>>(assignees_data(viewer_id, ws)?)
 }
