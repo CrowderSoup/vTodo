@@ -1,5 +1,4 @@
-/// Projects, workspaces, members and task files inside the object. One request is one
-/// atomic call: receipt, who is asking, the change and the session together.
+/// A task's files inside the object: one atomic call with the receipt, who is asking, the change and the session.
 namespace vtodo
 
 /// What a request knows about its person, and the session as it will be saved.
@@ -10,8 +9,6 @@ struct ProjectVisitor {
     /// Django saves a session (and renews its cookie) once anything was assigned to it.
     pub touched: bool = false
     pub ws: i64 = 0
-    pub ws_name: str = ""
-    pub ws_kind: str = ""
     pub can_write: bool = false
     pub can_admin: bool = false
 }
@@ -21,7 +18,6 @@ pub struct ProjectAsk {
     pub pk: i64 = 0
     pub pk2: i64 = 0
     pub params: std.json.Value = .Null
-    pub query: str = ""
     pub ws_header: str = ""
     pub admin_emails: str = ""
     pub now: str = ""
@@ -39,7 +35,6 @@ struct PageActionIn {
     pub pk: i64 = 0
     pub pk2: i64 = 0
     pub params: std.json.Value = .Null
-    pub query: str = ""
     pub workspace_header: str = ""
     pub admin_emails: str = ""
     pub now: str = ""
@@ -49,7 +44,6 @@ struct PageActionIn {
 }
 
 fn answer_status(code: i64) -> str { json_obj([("kind", json_str("status")), ("status", json_num(code))]) }
-fn answer_redirect(url: str) -> str { json_obj([("kind", json_str("redirect")), ("location", json_str(url))]) }
 
 fn session_put(mut who: ProjectVisitor, key: str, value_json: str) {
     who.sess = json_put(who.sess, key, value_json)
@@ -62,15 +56,6 @@ fn session_drop(mut who: ProjectVisitor, key: str) {
     for i in 0..keys.len() { if keys[i] != key { pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) } }
     who.sess = json_obj(pairs)
     who.touched = true
-}
-
-/// messages.error / messages.success: after the ones not shown yet.
-fn session_say(mut who: ProjectVisitor, level: i64, text: str) {
-    let items: Vec<str> = []
-    for m in list_items(json_at(parse_json(who.sess) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(m, false)) }
-    let tag = if level == 40 { "error" } else { "success" }
-    items.push(json_obj([("message", json_str(text)), ("level", json_num(level)), ("tags", json_str(tag))]))
-    session_put(mut who, "_messages", json_list(items))
 }
 
 /// Binds the header's workspace, else the session's, else the personal one (and remembers it).
@@ -86,8 +71,6 @@ fn bind_workspace(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> bo
     if !active.found { return false }
     if active.changed && header.len() == 0 { session_put(mut who, "active_workspace_id", json_num(active.ws_id)) }
     who.ws = active.ws_id
-    who.ws_name = active.name.clone()
-    who.ws_kind = active.kind.clone()
     who.can_write = active.can_write
     who.can_admin = active.can_admin
     true
@@ -96,97 +79,12 @@ fn bind_workspace(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> bo
 fn parsed_or_null(out: str) -> std.json.Value { parse_json(out) ?? std.json.Value.Null }
 fn answer_is_ok(v: std.json.Value) -> bool { value_bool(json_at(v, "ok")) ?? false }
 
-/// The sentence shown for a project or fold rule.
-fn project_message(v: std.json.Value) -> str {
-    let err = str_arg(v, "error", "")
-    if err == "name_required" { return "Give the project a name." }
-    if err == "name_too_long" { return "Keep the name under 100 characters." }
-    if err == "bad_color" { return "Pick one of: ${std.text.join(color_names(), ", ")}." }
-    if err == "same_workspace" { return "Pick another workspace." }
-    if err == "personal_cannot_fold" { return "Your personal workspace can't be turned into a project." }
-    if err == "owner_required" { return "Only an owner can do that." }
-    if err == "members_remain" { return "Other people are in this workspace. Remove them first, so nobody loses access to these tasks." }
-    if err == "target_forbidden" { return "You can't add tasks to that workspace." }
-    str_arg(v, "message", "")
-}
-
-/// Makes a workspace active, looks at all of it, its Inbox or one project, and goes to the
-/// view used last (?view= and ?task= choose otherwise).
-fn open_project_scope(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk, ws: i64, project: str) -> str needs { sql.Db } fails { sql.Error } {
-    if role_in_workspace(who.uid, ws)? is .None { return answer_status(404) }
-    session_put(mut who, "active_workspace_id", json_num(ws))
-    if first_board_id_of_workspace(ws)? is .Some(bid) {
-        let doc = parse_json(who.sess) ?? std.json.Value.Null
-        let f = filter_with_project(filter_from_session(doc, bid), project)
-        who.sess = save_filter_to_session(doc, bid, f)
-    }
-    let pairs = query_pairs(ask.query)
-    let view = query_get(pairs, "view") ?? ""
-    if view.len() == 0 { view = str_arg(parse_json(who.sess) ?? std.json.Value.Null, "vtodo_last_view", "list") }
-    let url: str = if view == "board" { "/board/" } else { "/list/" }
-    let task = query_get(pairs, "task") ?? ""
-    if python_isdigit(task) { url = "${url}?task=${task}" }
-    answer_redirect(url)
-}
-
-fn project_action(o: cf.Durable, mut who: ProjectVisitor, ask: ProjectAsk) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
-    let act = ask.action.clone()
-    if act == "project_create" {
-        let .Some(ws) = python_digits(param_get(ask.params, "workspace")) else { return answer_status(404) }
-        let .Some(role) = role_in_workspace(who.uid, ws)? else { return answer_status(404) }
-        if !role.can_write() { return answer_status(403) }
-        let v = parsed_or_null(create_project(o, json_obj([
-            ("workspace_id", json_num(ws)), ("name", json_str(python_collapse(param_get(ask.params, "name")))),
-            ("color", json_str(python_strip(param_get(ask.params, "color")))),
-            ("created_by_id", json_num(who.uid)), ("now", json_str(ask.now)),
-        ]))?)
-        if !answer_is_ok(v) {
-            session_say(mut who, 40, project_message(v))
-            let back = str_arg(ask.extra, "referer", "")
-            return answer_redirect(if back.len() > 0 { back } else { "/home/" })
-        }
-        return answer_redirect("/projects/${i64_arg(v, "project_id", 0)}/")
-    }
-    let .Some(row) = ProjectRow.find(ask.pk)? else { return answer_status(404) }
-    let ws = row.workspace_id
-    let name = row.name
-    let .Some(role) = role_in_workspace(who.uid, ws)? else { return answer_status(404) }
-    if act == "project_open" { return open_project_scope(o, mut who, ask, ws, "${ask.pk}")? }
-    if !role.can_write() { return answer_status(403) }
-    if act == "project_edit" {
-        let args: Vec<(str, str)> = [("project_id", json_num(ask.pk))]
-        if param_has(ask.params, "name") { args.push(("name", json_str(python_collapse(param_get(ask.params, "name"))))) }
-        if param_has(ask.params, "color") { args.push(("color", json_str(python_strip(param_get(ask.params, "color"))))) }
-        let v = parsed_or_null(update_project(o, json_obj(args))?)
-        if !answer_is_ok(v) { session_say(mut who, 40, project_message(v)) }
-        return answer_redirect("/projects/${ask.pk}/")
-    }
-    if act == "project_archive" {
-        let archive = !(param_has(ask.params, "archived") && param_get(ask.params, "archived") == "0")
-        let v = parsed_or_null(update_project(o, json_obj([("project_id", json_num(ask.pk)), ("is_archived", json_bool(archive))]))?)
-        if !answer_is_ok(v) {
-            session_say(mut who, 40, project_message(v))
-            return answer_redirect("/settings/board/")
-        }
-        if archive {
-            session_say(mut who, 25, "Archived ${name}. Restore it from Settings → Workspace.")
-            return answer_redirect("/workspaces/${ws}/")
-        }
-        session_say(mut who, 25, "Restored ${name}.")
-        return answer_redirect("/projects/${ask.pk}/")
-    }
-    let v = parsed_or_null(delete_project(o, json_obj([("project_id", json_num(ask.pk))]))?)
-    if !answer_is_ok(v) { return answer_status(404) }
-    session_say(mut who, 25, "Deleted ${name}. Its tasks are in the Inbox.")
-    answer_redirect("/workspaces/${ws}/inbox/")
-}
-
 /// The one entry for every address of this package. The answer is
 /// {"ok":true,"session_changed":bool,"answer":{"kind":...}}.
 pub fn page_action(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
     let args = args_as<PageActionIn>(args_json.clone())?
     let ask = ProjectAsk {
-        action: args.action, pk: args.pk, pk2: args.pk2, params: args.params, query: args.query,
+        action: args.action, pk: args.pk, pk2: args.pk2, params: args.params,
         ws_header: args.workspace_header, admin_emails: args.admin_emails, now: args.now.clone(),
         att_enabled: args.attachments_enabled, token: args.token.clone(), extra: args.extra,
     }
@@ -209,9 +107,7 @@ pub fn page_action(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sock
     let method = args.method
     let answer: str = if method == "OPTIONS" || !has_text(split_words(args.allow), method) {
         json_obj([("kind", json_str("allow")), ("status", json_num(if method == "OPTIONS" { 200 } else { 405 })), ("allow", json_str(args.allow))])
-    } else if ask.action.starts_with("project_") { project_action(o, mut who, ask)? }
-    else if ask.action.starts_with("att_") { attachment_action(o, mut who, ask)? }
-    else { workspace_action(o, mut who, ask)? }
+    } else { attachment_action(o, mut who, ask)? }
 
     // Django keeps a changed session on every answer below 500, and gives none back above it.
     let kind = str_arg(parsed_or_null(answer), "kind", "")
