@@ -52,7 +52,7 @@ pub fn my_work_gate(ctx: PageCtx, reads: bool) -> Option<cf.Response> needs { Da
     let out = my_work_call(ctx, "check", json_obj([]))?
     if out is .None { return .Some(busy_page(ctx)) }
     let v = out ?? std.json.Value.Null
-    if i64_arg(v, "status", 200) == 401 { return .Some(page_login_redirect(ctx)) }
+    if !(value_bool(json_at(v, "ok")) ?? false) { return .Some(page_login_redirect(ctx)) }
     let status: u16 = if method == "OPTIONS" { 200 } else { 405 }
     let res = html_page(status, "", ctx.origin, true)
     res.headers.set("allow", if reads { "GET, HEAD, OPTIONS" } else { "POST, OPTIONS" })
@@ -95,32 +95,16 @@ pub fn my_work_call(ctx: PageCtx, op: str, extra: str) -> Option<std.json.Value>
     .None
 }
 
-fn my_work_operation(op: str, args: str) -> str needs { Data } fails { cf.BindingError } {
-    if op == "calendar" { return Data.call("calendar_page", args)? }
-    if op == "reschedule" { return Data.call("calendar_reschedule", args)? }
-    Data.call("calendar_page", args)?
-}
-
-/// What to answer when the object refused.
-pub fn my_work_refused(ctx: PageCtx, v: std.json.Value) -> cf.Response needs { cf.Vars } {
-    let status = i64_arg(v, "status", 500)
-    if status == 401 { return page_login_redirect(ctx) }
-    if status == 403 { return html_page(403, "", ctx.origin, true) }
-    if status == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
-    if status == 422 { return html_page(422, "", ctx.origin, true) }
-    html_page(500, error_page(), ctx.origin, true)
+fn my_work_operation(_op: str, args: str) -> str needs { Data } fails { cf.BindingError } {
+    let a = parse_json(args) ?? std.json.Value.Null
+    Data.call("session_user", json_obj([
+        ("token", json_str(str_arg(a, "token", ""))), ("now", json_str(str_arg(a, "now_iso", ""))),
+    ]))?
 }
 
 pub fn renew_session_cookie(ctx: PageCtx, v: std.json.Value, mut res: cf.Response) {
     if value_bool(json_at(v, "session_changed")) ?? false {
         res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
     }
-}
-
-/// A whole page.
-pub fn my_work_full_page(ctx: PageCtx, html: str, v: std.json.Value) -> cf.Response needs { cf.Vars } {
-    let res = html_page(200, html, ctx.origin, true)
-    renew_session_cookie(ctx, v, mut res)
-    res
 }
 

@@ -1,133 +1,11 @@
-/// My work, inside the object: who is asking, the frame's
-/// sidebar, the groups, a page of Later and ticking a task off. The Calendar uses the same
-/// viewer, frame and row.
+/// My work's names, scopes and groups. The task panel still asks the old way.
 namespace vtodo
-
-pub struct MyWorkVisitor {
-    pub ok: bool = false
-    pub status: i64 = 401
-    pub uid: i64 = 0
-    pub key: str = ""
-    pub tz: str = "UTC"
-    pub today: str = ""
-    pub ws: i64 = 0
-    pub ws_name: str = ""
-    pub ws_kind: str = ""
-    pub can_write: bool = false
-    pub can_admin: bool = false
-    pub sess: str = ""
-    pub sess_changed: bool = false
-}
 
 @derive(std.Json)
 pub struct MyWorkLaterData {
     pub tasks: Vec<MyWorkTask> = []
     pub more: bool = false
     pub today: str = ""
-}
-
-@derive(std.Json)
-pub struct MyWorkPageData {
-    pub frame: MyWorkFrameOut = MyWorkFrameOut {}
-    pub mywork: MyWork = MyWork {}
-}
-
-@derive(std.Json)
-pub struct MyWorkCompleteData {
-    pub mywork: MyWork = MyWork {}
-    pub title: str = ""
-}
-
-@derive(std.Json)
-pub struct MyWorkEmptyData {}
-
-@derive(std.Json)
-pub struct MyWorkPageAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    pub data: MyWorkPageData = MyWorkPageData {}
-}
-
-@derive(std.Json)
-pub struct MyWorkLaterAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    pub data: MyWorkLaterData = MyWorkLaterData {}
-}
-
-@derive(std.Json)
-pub struct MyWorkCheckAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    pub data: MyWorkEmptyData = MyWorkEmptyData {}
-}
-
-@derive(std.Json)
-pub struct MyWorkCompleteAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    pub data: MyWorkCompleteData = MyWorkCompleteData {}
-}
-
-@derive(std.Json)
-pub struct MyWorkGroupsAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    pub data: MyWork = MyWork {}
-}
-
-@derive(std.Json)
-pub struct MyWorkRawAnswer {
-    pub ok: bool = true
-    pub session_changed: bool = false,
-    @std.Json(raw: true)
-    pub data: str = "{}"
-}
-
-@derive(std.Json)
-pub struct MyWorkRefusalOut {
-    pub ok: bool = false
-    pub status: i64 = 500
-}
-
-/// Session, account, time zone and active workspace for a request.
-/// status 401: not signed in. status 404: an X-Workspace-Id that isn't one of theirs.
-/// Writes nothing: keep_session does, after the caller's own checks.
-pub fn my_work_visitor(o: cf.Durable, args: std.json.Value) -> MyWorkVisitor needs { sql.Db } fails { sql.Error } {
-    let token = str_arg(args, "token", "")
-    if token.len() == 0 { return MyWorkVisitor {} }
-    let now_iso = str_arg(args, "now_iso", "")
-    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    let .Some(sess) = my_work_session(key, now_iso)? else { return MyWorkVisitor {} }
-    let .Some(doc) = parse_json(sess) else { return MyWorkVisitor {} }
-    let uid = i64_arg(doc, "user_id", 0)
-    if uid <= 0 { return MyWorkVisitor {} }
-    let .Some(urow) = my_work_user(uid)? else { return MyWorkVisitor {} }
-    if !urow.is_active { return MyWorkVisitor {} }
-    let zone = urow.timezone.clone()
-    let tz = if zone.len() > 0 && zone_valid(zone) { zone } else { "UTC" }
-    let now_sec = i64_arg(args, "now_sec", 0)
-    let wall = epoch_to_wall(tz, now_sec)
-    let today = if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01" }
-    let header = vsuite.trim(str_arg(args, "workspace_header", ""))
-    let stored = parse_int(str_arg(doc, "active_workspace_id", ""), i64_arg(doc, "active_workspace_id", 0))
-    let active = resolve_active_workspace(uid, header, stored)?
-    if !active.found || active.ws_id <= 0 { return MyWorkVisitor { status: 404 } }
-    let out_sess = sess.clone()
-    let changed = false
-    if active.changed && header.len() == 0 {
-        out_sess = json_put(sess, "active_workspace_id", json_num(active.ws_id))
-        changed = true
-    }
-    MyWorkVisitor {
-        ok: true, status: 200, uid, key, tz, today, ws: active.ws_id, ws_name: active.name.clone(),
-        ws_kind: active.kind.clone(), can_write: active.can_write, can_admin: active.can_admin,
-        sess: out_sess, sess_changed: changed,
-    }
-}
-
-pub fn keep_session(who: MyWorkVisitor) needs { sql.Db } fails { sql.Error } {
-    if who.sess_changed { update_session_data(who.key, who.sess)? }
 }
 
 /// The key Postgres' en_US collation orders Lower(name) by: vendored shared vsuite.en_us_key.
@@ -242,34 +120,6 @@ fn my_work_of(rows: Vec<MyWorkRow>, later_count: i64, writable: Vec<i64>, today:
 /// my_work_context: what is due within a week or in progress, and Later only counted.
 pub fn my_work_groups(o: cf.Durable, uid: i64, today: str) -> str needs { sql.Db } fails { sql.Error } {
     std.json.encode<MyWork>(my_work_groups_out(o, uid, today)?)
-}
-
-/// One page of Later: dated first, soonest first, then by workspace.
-fn my_work_later_page_data(o: cf.Durable, uid: i64, today: str, page: i64) -> (Vec<MyWorkTask>, bool) needs { sql.Db } fails { sql.Error } {
-    let mine = my_work_scope(o, uid)?
-    let soon = date_add_days(today, 7)
-    let rows = my_work_later_rows(uid, mine, soon, page)?
-    let out: Vec<MyWorkTask> = []
-    for i in 0..rows.len() {
-        if i < 25 { out.push(my_work_task(rows[i].clone(), mine.writable.clone())) }
-    }
-    (out, rows.len() > 25)
-}
-
-fn my_work_answer(who: MyWorkVisitor, data: str) -> str {
-    std.json.encode<MyWorkRawAnswer>(MyWorkRawAnswer { session_changed: who.sess_changed, data: data.clone() })
-}
-
-fn my_work_refusal(status: i64) -> str {
-    std.json.encode<MyWorkRefusalOut>(MyWorkRefusalOut { status })
-}
-
-/// The signed-in account even when the workspace header was refused.
-pub fn session_user_id(args: std.json.Value) -> i64 needs { sql.Db } fails { sql.Error } {
-    let token = str_arg(args, "token", "")
-    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    let .Some(sess) = session_data_by_key(key)? else { return 0 }
-    i64_arg(parse_json(sess) ?? std.json.Value.Null, "user_id", 0)
 }
 
 test "names sort like Postgres en_US" {
