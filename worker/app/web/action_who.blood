@@ -1,4 +1,5 @@
-/// Who is asking a web action: their person, workspace, role, session, today and time zone.
+/// Who is asking a web action: their person, workspace, role, session, today and time zone,
+/// and the panel contexts they see.
 namespace vtodo
 
 pub struct ActionCaller {
@@ -32,7 +33,6 @@ pub struct ActionWho {
     pub admin: str = ""
     pub page_url: str = ""
     pub att_enabled: bool = false
-    pub receipt: str = ""
 }
 
 /// Checks the session cookie and the person behind it.
@@ -64,8 +64,7 @@ pub fn action_who(o: cf.Durable, caller: ActionCaller, req: ActionRequest) -> Op
     }
     let sess_doc = parse_json(sess_text.clone()) ?? caller.session_doc.clone()
     let now_epoch = if req.now_epoch > 0 { req.now_epoch } else { iso_to_epoch(req.now_iso.clone()) }
-    let tz_raw = caller.timezone.clone()
-    let tz = if tz_raw.len() > 0 && zone_valid(tz_raw.clone()) { tz_raw } else { "UTC".clone() }
+    let tz = if caller.timezone.len() > 0 && zone_valid(caller.timezone.clone()) { caller.timezone.clone() } else { "UTC" }
     let wall = try { epoch_to_wall(tz.clone(), now_epoch)? } catch { cf.BindingError { .. } => req.now_iso.clone() }
     let local_date = if wall.len() >= 10 { wall[0..10].clone() } else { req.now_iso[0..10].clone() }
     .Some(ActionWho {
@@ -93,4 +92,26 @@ pub fn save_who_session(o: cf.Durable, mut who: ActionWho, text: str) -> bool ne
     who.session_doc = parse_json(text.clone()) ?? who.session_doc
     if changed { action_update_session(who.session_key.clone(), text)? }
     changed
+}
+
+/// The task panel's context for a task in the active workspace.
+pub fn ActionWho.task_panel(who: ActionWho, o: cf.Durable, task_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled)?
+}
+
+/// The task panel's context for a task in another workspace, with the active one's lists.
+pub fn ActionWho.task_panel_any(who: ActionWho, o: cf.Durable, task_id: i64, task_ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_task_ctx_any(o, who.uid, task_id, task_ws, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled)?
+}
+
+/// The context of the new-task form, with what was posted and an error to show.
+pub fn ActionWho.new_task_panel(who: ActionWho, o: cf.Durable, lane: str, form_values_json: str, posted_fields_json: str, error: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let on_my_work = who.view == "my-work"
+    let on_calendar = who.view == "calendar"
+    obj_create_ctx(o, who.uid, who.ws, who.can_write, who.can_admin, who.session_doc, lane, form_values_json, posted_fields_json, error, on_my_work, on_calendar, who.today, who.tz, who.now_iso)?
+}
+
+/// The task panel's edit form after the task operation refused a field.
+pub fn ActionWho.edit_error_panel(who: ActionWho, o: cf.Durable, task_id: i64, patch_json: str, posted_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    obj_panel_edit_error_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc, who.today, who.tz, who.now_iso, who.now_epoch, who.att_enabled, patch_json, posted_json)?
 }

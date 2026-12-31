@@ -1,124 +1,100 @@
 /// Comments on a task: writing one (with files), finishing its files, and deleting one.
 namespace vtodo
 
-pub fn action_comments(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let action = req.action.clone()
-    if action == "comment_after_files" { return action_comment_after_files(o, who, req)? }
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
-    }
-    let form = req.form.clone()
-    let task_id = form.task_id()
-    let .Some(_t) = action_task_in_active(task_id, who.ws)? else {
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
-    }
-    if action == "comment_create" { return action_comment_create(o, who, form)? }
-    action_comment_delete(o, who, form)?
-}
-
-fn action_comment_after_files(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn action_comment_after_files(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let after = req.comment_after.clone()
     let task_id = after.task_id
-    let comment_id = after.comment_id
-    let cid = comment_id
-    if after.error.len() > 0 && after.body.len() == 0 {
-        let n = action_comment_attachment_count(comment_id)?
-        if n == 0 {
-            action_delete_comment(comment_id)?
-            cid = 0
-        }
+    let cid = if after.error.len() > 0 && after.body.len() == 0 && action_comment_attachment_count(after.comment_id)? == 0 {
+        action_delete_comment(after.comment_id)?
+        0
+    } else {
+        after.comment_id
     }
-    let panel_ctx = obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let context = who.task_panel(o, task_id)?
     let reply = PanelReply {
-        kind: "comment_create".clone(), task_id: task_id, context: .Some(json_text(panel_ctx)),
-        comment_error: .Some(after.error.clone()), comment_id: .Some(cid), http_status: .Some(200),
+        kind: "comment_create", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(after.error), comment_id: .Some(cid), http_status: .Some(200),
         session_changed: false,
     }
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
 }
 
-fn action_comment_create(o: cf.Durable, who: ActionWho, form: PostedForm) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let input = read_comment_create(form)
+pub fn action_comment_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_comment_create(req.form)
     let task_id = input.task_id
+    if action_task_in_active(task_id, who.ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
     if input.body.len() > 0 || input.file_ids.len() > 0 {
         let created = web_comment_create(o, CommentCreateAsk {
             user_id: who.uid, workspace_id: who.ws, task_id: task_id, body: input.body.clone(),
-            source: "web".clone(), now: who.now.clone(),
+            source: "web", now: who.now.clone(),
         })?
         if !created.ok {
-            let err = created.error.clone()
+            let err = created.error
             if err == "task_not_found" || err == "workspace_not_found" {
-                return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+                fail Refused { status: 404, message: "No Task matches the given query." }
             }
-            return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+            fail Refused { status: 403, message: "You can't change this workspace." }
         }
-        let cid = created.data.id
         if input.file_ids.len() > 0 {
             let valid_ids: Vec<str> = []
-            let pre_errors: Vec<str> = []
-            for x in input.file_ids.clone() {
-                let existing = action_attachment_task_ids(x.clone())?
-                if existing.len() > 0 {
-                    if existing[0] != task_id {
-                        let seen = false
-                        for e in pre_errors.clone() { if e == "That upload wasn't found." { seen = true } }
-                        if !seen { pre_errors.push("That upload wasn't found.".clone()) }
-                    }
-                } else {
+            let has_missing = false
+            for x in input.file_ids {
+                let existing = action_attachment_task_ids(x)?
+                if existing.len() == 0 {
                     valid_ids.push(x.clone())
+                } else if existing[0] != task_id {
+                    has_missing = true
                 }
             }
+            let pre_errors: Vec<str> = if has_missing { ["That upload wasn't found."] } else { [] }
             let reply = CommentFilesReply {
-                task_id: task_id, comment_id: cid, body: input.body.clone(), file_ids: valid_ids,
-                pre_errors: pre_errors, user_id: who.uid, workspace_id: who.ws,
+                task_id: task_id, comment_id: created.data.id, body: input.body.clone(),
+                file_ids: valid_ids, pre_errors: pre_errors, user_id: who.uid, workspace_id: who.ws,
             }
             return ActionAnswer.Done(ActionReply { status: 200, body: .CommentFiles(reply), snapshot: JsonText {} })
         }
     }
-    let panel_ctx = obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let context = who.task_panel(o, task_id)?
     let reply = PanelReply {
-        kind: "comment_create".clone(), task_id: task_id, context: .Some(json_text(panel_ctx)),
-        comment_error: .Some("".clone()), http_status: .Some(200), session_changed: false,
+        kind: "comment_create", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(""), http_status: .Some(200), session_changed: false,
     }
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
 }
 
-fn action_comment_delete(o: cf.Durable, who: ActionWho, form: PostedForm) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let input = read_comment_delete(form)
+pub fn action_comment_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_comment_delete(req.form)
     let task_id = input.task_id
-    let comment_id = input.comment_id
-    let .Some(comment) = action_comment_row(comment_id)? else {
-        return ActionAnswer.Failed { status: 404, message: "No TaskComment matches the given query." }
+    if action_task_in_active(task_id, who.ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let .Some(comment) = action_comment_row(input.comment_id)? else {
+        fail Refused { status: 404, message: "No TaskComment matches the given query." }
     }
-    if comment.task_id != task_id {
-        return ActionAnswer.Failed { status: 404, message: "No TaskComment matches the given query." }
-    }
-    let author: i64 = match comment.author_id {
-        .Some(v) => v,
-        .None => 0,
-    }
+    if comment.task_id != task_id { fail Refused { status: 404, message: "No TaskComment matches the given query." } }
+    let author: i64 = match comment.author_id { .Some(v) => v, .None => 0 }
     if !who.can_admin && author != who.uid {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+        fail Refused { status: 403, message: "You can't change this workspace." }
     }
-    let files_before = action_attachment_file_ids_for_comment(comment_id)?
+    let files_before = action_attachment_file_ids_for_comment(input.comment_id)?
     let max_pending = action_pending_deletion_max()?
     let deleted = web_comment_delete(o, CommentDeleteAsk {
-        user_id: who.uid, workspace_id: who.ws, comment_id: comment_id,
-        source: "web".clone(), now: who.now.clone(),
+        user_id: who.uid, workspace_id: who.ws, comment_id: input.comment_id,
+        source: "web", now: who.now.clone(),
     })?
     if !deleted.ok {
-        let err = deleted.error.clone()
-        if err == "comment_not_found" { return ActionAnswer.Failed { status: 404, message: "No TaskComment matches the given query." } }
+        let err = deleted.error
+        if err == "comment_not_found" { fail Refused { status: 404, message: "No TaskComment matches the given query." } }
         if err == "comment_forbidden" || err == "forbidden" {
-            return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+            fail Refused { status: 403, message: "You can't change this workspace." }
         }
-        return ActionAnswer.Failed { status: 403, message: "Only its author or an owner can delete this comment." }
+        fail Refused { status: 403, message: "Only its author or an owner can delete this comment." }
     }
     action_queue_file_targets(files_before, max_pending)?
-    let panel_ctx = obj_task_ctx(o, who.uid, task_id, who.ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
+    let context = who.task_panel(o, task_id)?
     let reply = PanelReply {
-        kind: "comment_delete".clone(), task_id: task_id, context: .Some(json_text(panel_ctx)),
-        comment_error: .Some("".clone()), http_status: .Some(200), session_changed: false,
+        kind: "comment_delete", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(""), http_status: .Some(200), session_changed: false,
     }
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
 }

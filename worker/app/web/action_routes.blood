@@ -1,16 +1,14 @@
 /// Worker-side handling of web actions: form parsing, route matching, partial and full HTML answers.
 namespace vtodo
 
-// ── Worker side: form parsing, route matching, partial/full HTML answers ─────
-
 /// The form as url-encoded text, whichever way it was sent: a script's FormData comes as
 /// multipart. Files in it are left out, as in request.POST.
 pub fn form_text(req: cf.Request) -> str {
     let ct = req.header("content-type") ?? ""
-    if !std.text.ascii_lower_str(ct.clone()).starts_with("multipart/form-data") { return req.text() }
+    if !std.text.ascii_lower_str(ct).starts_with("multipart/form-data") { return req.text() }
     let out: Vec<str> = []
-    for part in multipart_parts(req.body.clone(), ct) {
-        if !part.is_file { out.push("${cf.url_encode(part.name.clone())}=${cf.url_encode(part.text.clone())}") }
+    for part in multipart_parts(req.body, ct) {
+        if !part.is_file { out.push("${cf.url_encode(part.name)}=${cf.url_encode(part.text)}") }
     }
     std.text.join(out, "&")
 }
@@ -33,148 +31,302 @@ fn form_params(body: str) -> str {
     let parts: Vec<str> = []
     for i in 0..keys.len() {
         let arr: Vec<str> = []
-        for v in vals[i].clone() { arr.push(json_str(v.clone())) }
-        parts.push("${json_str(keys[i].clone())}:[${std.text.join(arr, ",")}]")
+        for v in vals[i] { arr.push(json_str(v)) }
+        parts.push("${json_str(keys[i])}:[${std.text.join(arr, ",")}]")
     }
     "{${std.text.join(parts, ",")}}"
-}
-
-fn seg_int(s: str) -> i64 {
-    if !is_digits(s.clone()) { return -1 }
-    parse_int(s, -1)
 }
 
 fn path_segs(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let trimmed = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
-    let t2 = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed }
+    let t2 = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
     if t2.len() == 0 { return out }
     for part in t2.split("/") { out.push(part.clone()) }
     out
 }
 
-fn json_error_answer(out: str) -> std.json.Value { parse_json(out.clone()) ?? std.json.Value.Null }
+fn json_error_answer(out: str) -> std.json.Value { parse_json(out) ?? std.json.Value.Null }
 
 fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value, token: str) {
-    if value_bool(json_at(act.clone(), "session_changed")) ?? false {
-        res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), token, ctx.now_ms))
+    if value_bool(json_at(act, "session_changed")) ?? false {
+        res.headers.add("set-cookie", session_cookie_header(ctx.origin, token, ctx.now_ms))
     }
+}
+
+fn lane_has_task(lane: BoardLane, pks: Vec<i64>) -> bool {
+    for task in lane.tasks {
+        if pks.contains(task.id) { return true }
+    }
+    false
 }
 
 fn changed_element_ids(v: TaskView, pks: Vec<i64>) -> Vec<str> {
     let out: Vec<str> = []
-    for lane in v.lanes.clone() {
-        let hit = false
-        for t in lane.tasks.clone() {
-            for pk in pks.clone() { if t.id == pk { hit = true } }
-        }
-        if hit {
-            let seen = false
-            for x in out.clone() { if x == lane.dom_id { seen = true } }
-            if !seen { out.push(lane.dom_id.clone()) }
+    for lane in v.lanes {
+        if lane_has_task(lane.clone(), pks.clone()) && !out.contains(lane.dom_id.clone()) {
+            out.push(lane.dom_id.clone())
         }
     }
     out
 }
 
-fn action_response(ctx: PageCtx, req: cf.Request, origin: str, path: str, method: str, action: str, params_json: str, view: str, allowed: str, raw_body: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
-    let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
-    let now_sec = now_i64(req.clone())
-    let now_iso = request_time(req.clone())
-    let request_id_value = new_request_id()?
-    if loader_testing() {
-        let want_tok = loader_token()
-        if want_tok.len() > 0 && req.header("x-loader-token") == .Some(want_tok.clone()) {
-            let give = req.header("x-test-request-id") ?? ""
-            if give.len() > 0 { request_id_value = give }
+/// How a route chooses the page view it says it is on.
+@derive(Copy, Eq)
+enum RouteView { PageOrList, Page, List, Board }
+
+struct WebRoute {
+    pub address: str
+    pub action: ActionKind
+    pub methods: str
+    pub view: RouteView
+}
+
+fn web_routes() -> Vec<WebRoute> {
+    [
+        WebRoute { address: "/board/filter/", action: .Filter, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/filter/add-tag/", action: .FilterAddTag, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/filter/exclude-tag/", action: .FilterExcludeTag, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/filters/save/", action: .SavedFilterSave, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/filters/{pk}/load/", action: .SavedFilterLoad, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/filters/{pk}/delete/", action: .SavedFilterDelete, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/lanes/{lane_key}/hide/", action: .LaneHide, methods: "POST, OPTIONS", view: .Board },
+        WebRoute { address: "/board/archive-done/", action: .ArchiveDone, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/board/tasks/reorder/", action: .Reorder, methods: "POST, OPTIONS", view: .Board },
+        WebRoute { address: "/board/tasks/{task_id}/move/", action: .TaskMove, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/delete/", action: .TaskDelete, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/workspace/", action: .TaskWorkspace, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/dependencies/", action: .Dependency, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/comments/", action: .CommentCreate, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/comments/{comment_id}/delete/", action: .CommentDelete, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/panel/", action: .ViewPanel, methods: "GET, HEAD, OPTIONS", view: .Board },
+        WebRoute { address: "/board/tasks/panel/create/", action: .PanelCreate, methods: "GET, POST, HEAD, OPTIONS", view: .Page },
+        WebRoute { address: "/board/tasks/{task_id}/panel/edit/", action: .ViewPanelEdit, methods: "GET, HEAD, OPTIONS", view: .Board },
+        WebRoute { address: "/board/tasks/{task_id}/panel/update/", action: .PanelUpdate, methods: "POST, OPTIONS", view: .Page },
+        WebRoute { address: "/list/layout/", action: .Layout, methods: "POST, OPTIONS", view: .PageOrList },
+        WebRoute { address: "/list/groups/toggle/", action: .GroupToggle, methods: "POST, OPTIONS", view: .List },
+        WebRoute { address: "/list/bulk/", action: .Bulk, methods: "POST, OPTIONS", view: .List },
+        WebRoute { address: "/list/move-workspace/", action: .ListMoveWorkspace, methods: "POST, OPTIONS", view: .List },
+    ]
+}
+
+struct WebAddress {
+    pub action: ActionKind = .Filter
+    pub methods: str = ""
+    pub view: RouteView = .Board
+    pub addr: str = "{}"
+}
+
+fn route_capture(name: str, raw: str) -> Option<str> {
+    if name == "lane_key" {
+        if raw.len() == 0 { return .None }
+        return .Some(json_str(web.percent_decode(raw, true)))
+    }
+    if !is_digits(raw) { return .None }
+    let n: i64 = try { std.num.parse_i64(raw)? } catch { _ => return .None }
+    .Some(json_num(n))
+}
+
+fn route_match(route: WebRoute, segs: Vec<str>) -> Option<WebAddress> {
+    let pattern = path_segs(route.address)
+    if pattern.len() != segs.len() { return .None }
+    let params: Vec<(str, str)> = []
+    for i in 0..pattern.len() {
+        let want = pattern[i].clone()
+        let got = segs[i].clone()
+        if want.starts_with("{") {
+            let name = want[1..want.len() - 1].clone()
+            let .Some(value) = route_capture(name.clone(), got) else { return .None }
+            params.push((name, value))
+        } else if want != got {
+            return .None
         }
     }
-    let request_id = request_id_value
-    let q = cf.Request.query_string(req.clone())
+    .Some(WebAddress { action: route.action, methods: route.methods.clone(), view: route.view, addr: json_obj(params) })
+}
+
+fn match_web_route(path: str) -> Option<WebAddress> {
+    let segs = path_segs(path)
+    for route in web_routes() {
+        match route_match(route, segs) {
+            .Some(found) => return .Some(found),
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn route_view(rule: RouteView, page_path: str) -> str {
+    match rule {
+        .List => "list",
+        .Board => "board",
+        .PageOrList => if page_path == "/list/" { "list" } else { "board" },
+        .Page => if page_path == "/list/" { "list" }
+            else if page_path == "/my-work/" { "my-work" }
+            else if page_path == "/calendar/" { "calendar" }
+            else { "board" },
+    }
+}
+
+struct ActionCall {
+    pub token: str = ""
+    pub action: ActionKind = .Filter
+    pub method: str = "POST"
+    pub allowed: str = "POST, OPTIONS"
+    pub params: str = "{}"
+    pub view: str = "board"
+    pub query: str = ""
+    pub raw_body: str = ""
+    pub request_id: str = ""
+    pub now_iso: str = ""
+    pub now_epoch: i64 = 0
+    pub workspace_header: str = ""
+    pub admin_emails: str = ""
+    pub page_url: str = ""
+    pub attachments_enabled: bool = false
+    pub extra: Vec<(str, str)> = []
+}
+
+fn action_call_for(ctx: PageCtx, req: cf.Request, token: str, action: ActionKind, method: str, allowed: str, request_id: str) -> ActionCall needs { cf.Vars } {
+    let now_iso = request_time(req)
+    ActionCall {
+        token: token.clone(), action: action, method: method.clone(), allowed: allowed.clone(), request_id: request_id.clone(),
+        now_iso: now_iso, now_epoch: now_i64(req),
+        workspace_header: req.header("x-workspace-id") ?? "",
+        admin_emails: cf.Vars.get("ADMIN_EMAILS") ?? "",
+        page_url: page_url(req), attachments_enabled: uploads_enabled(),
+    }
+}
+
+fn action_call_json(move c: ActionCall) -> str {
     let pairs: Vec<(str, str)> = [
-        ("token", json_str(token.clone())), ("action", json_str(action.clone())),
-        ("method", json_str(method.clone())), ("allowed", json_str(allowed.clone())),
-        ("params", params_json.clone()), ("view", json_str(view.clone())), ("query", json_str(q)),
-        ("now_iso", json_str(now_iso.clone())), ("now", json_str(now_iso.clone())),
-        ("now_epoch", json_num(now_sec)), ("local_date", json_str(now_iso.clone())), ("today", json_str(now_iso.clone())),
-        ("workspace_header", json_str(req.header("x-workspace-id") ?? "")),
-        ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-        ("request_id", json_str(request_id.clone())),
-        ("raw_body", json_str(raw_body.clone())),
-        ("page_url", json_str(page_url(req))),
-        ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
+        ("token", json_str(c.token)),
+        ("action", json_str(c.action.name())),
+        ("method", json_str(c.method)),
+        ("allowed", json_str(c.allowed)),
+        ("params", c.params),
+        ("view", json_str(c.view)),
+        ("query", json_str(c.query)),
+        ("now_iso", json_str(c.now_iso)),
+        ("now", json_str(c.now_iso)),
+        ("now_epoch", json_num(c.now_epoch)),
+        ("local_date", json_str(c.now_iso)),
+        ("today", json_str(c.now_iso)),
+        ("workspace_header", json_str(c.workspace_header)),
+        ("admin_emails", json_str(c.admin_emails)),
+        ("request_id", json_str(c.request_id)),
+        ("raw_body", json_str(c.raw_body)),
+        ("page_url", json_str(c.page_url)),
+        ("attachments_enabled", json_bool(c.attachments_enabled)),
     ]
-    let args = json_obj(pairs)
-    let out_text = ""
-    for attempt in 0..3 {
-        let got = try { Data.call("web_action", args.clone())? } catch { cf.BindingError { binding, reason } => {
+    for pair in c.extra { pairs.push(pair.clone()) }
+    json_obj(pairs)
+}
+
+/// Calls `web_action`, trying three times while the object can't be reached.
+fn call_web_action(args: str) -> str needs { Data } fails { cf.BindingError } {
+    for _ in 0..3 {
+        let got = try { Data.call("web_action", args)? } catch { cf.BindingError { binding, reason } => {
             // Closed for a move: dispatch gives the one closed answer.
             if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
-            "".clone()
+            ""
         } }
-        if got.len() > 0 { out_text = got; break }
+        if got.len() > 0 { return got }
     }
-    if out_text.len() == 0 {
-        let res = cf.Response.text(503, "Service temporarily unavailable\n")
-        res.headers.set("content-type", "text/plain; charset=utf-8")
-        res.headers.set("retry-after", "30")
-        res.headers.set("cache-control", "no-store")
-        res.headers.set("content-length", "30")
-        security_headers(mut res, origin.clone(), true)
-        return .Some(res)
-    }
-    let data = json_error_answer(out_text.clone())
-    if !(value_bool(json_at(data.clone(), "ok")) ?? false) {
-        let st = i64_arg(data.clone(), "status", 500)
-        if st == 401 { return .Some(page_login_redirect(ctx.clone())) }
-        if st == 404 { return .Some(html_page(404, not_found_page(), origin.clone(), true)) }
-        if st == 403 { return .Some(html_page(403, forbidden_page(), origin.clone(), true)) }
-        if st == 422 { return .Some(html_page(422, "".clone(), origin.clone(), true)) }
-        let msg = str_arg(data.clone(), "error", "")
-        if st == 400 && msg.len() == 0 { return .Some(html_page(400, "".clone(), origin.clone(), true)) }
-        let msg2 = if msg.len() > 0 { msg } else { "Bad request".clone() }
-        return .Some(plain_response(ctx.clone(), 400, msg2))
-    }
-    let status = i64_arg(data.clone(), "status", 200)
-    let act = json_at(data.clone(), "action")
-    let kind = str_arg(act.clone(), "kind", action.clone())
+    ""
+}
+
+fn busy_action_response(origin: str) -> cf.Response needs { cf.Vars } {
+    let res = cf.Response.text(503, "Service temporarily unavailable\n")
+    res.headers.set("content-type", "text/plain; charset=utf-8")
+    res.headers.set("retry-after", "30")
+    res.headers.set("cache-control", "no-store")
+    res.headers.set("content-length", "30")
+    security_headers(mut res, origin, true)
+    res
+}
+
+fn action_refused_response(ctx: PageCtx, data: std.json.Value, origin: str) -> Option<cf.Response> needs { cf.Vars } {
+    let status = i64_arg(data, "status", 500)
+    if status == 401 { return .Some(page_login_redirect(ctx)) }
+    if status == 404 { return .Some(html_page(404, not_found_page(), origin, true)) }
+    if status == 403 { return .Some(html_page(403, forbidden_page(), origin, true)) }
+    if status == 422 { return .Some(html_page(422, "", origin, true)) }
+    let message = str_arg(data, "error", "")
+    if status == 400 && message.len() == 0 { return .Some(html_page(400, "", origin, true)) }
+    let message = if message.len() > 0 { message } else { "Bad request" }
+    .Some(plain_response(ctx, 400, message))
+}
+
+fn action_ok_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, action: ActionKind, params_json: str, view: str, data: std.json.Value) -> Option<cf.Response> needs { cf.Vars, cf.Crypto, cf.Intl, cf.Fetch, Data } fails { cf.BindingError } {
+    let status = i64_arg(data, "status", 200)
+    let act = json_at(data, "action")
+    let kind = str_arg(act, "kind", action.name())
     if kind == "__options" || kind == "__not_allowed" {
-        let st: u16 = if kind == "__options" { 200 } else { 405 }
-        let res = html_page(st, "".clone(), origin.clone(), true)
+        let code: u16 = if kind == "__options" { 200 } else { 405 }
+        let res = html_page(code, "", origin, true)
         res.headers.set("allow", str_arg(act, "allow", ""))
         return .Some(res)
     }
     if status == 204 {
-        let res = hx_no_content(ctx.clone(), 204)
+        let res = hx_no_content(ctx, 204)
         res.headers.set("content-type", "text/html; charset=utf-8")
         return .Some(res)
     }
     if kind == "__plain_error" { return .Some(html_page(i64_arg(act, "http_status", 400).to_u16(), str_arg(act, "body", ""), origin, true)) }
-    if kind == "comment_files_pending" {
+    let data = if kind == "comment_files_pending" {
         let .Some(done) = finish_comment_files(ctx, req, origin, act)? else { return .Some(busy_page(ctx)) }
-        data = done
-        act = json_at(data, "action")
-        kind = "comment_create"
-    }
+        done
+    } else {
+        data
+    };
+    let act = json_at(data, "action")
+    let kind = if kind == "comment_files_pending" { "comment_create" } else { kind }
     let snap = json_at(data, "snapshot")
     let shown_view = str_arg(act, "view", view)
     let asked_by_panel = param_get(parse_json(params_json) ?? std.json.Value.Null, "panel").len() > 0
-    let res = if for_panel(ctx, kind, act, snap, shown_view, asked_by_panel)? is .Some(answer) { panel_answer(answer, origin) } else { html_page(200, action_html(ctx, kind, act, snap, shown_view)?, origin, true) }
+    let res = if for_panel(ctx, kind, act, snap, shown_view, asked_by_panel)? is .Some(answer) {
+        panel_answer(answer, origin)
+    } else {
+        html_page(200, action_html(ctx, kind, act, snap, shown_view)?, origin, true)
+    }
     let trigger = str_arg(act, "trigger", "")
     if trigger.len() > 0 { hx_trigger(mut res, trigger) }
+    let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
     action_finish_cookies(ctx, mut res, act, token)
     .Some(res)
 }
 
-/// What changes which tasks are shown, or how. The Board or the List is drawn again.
-const FILTER_ACTIONS: [str; 10] = [
-    "filter", "filter_add_tag", "filter_exclude_tag", "layout", "group_toggle", "lane_hide", "archive_done",
-    "saved_filter_save", "saved_filter_load", "saved_filter_delete",
-]
+fn action_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, action: ActionKind, params_json: str, view: str, allowed: str, raw_body: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+    let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
+    let request_id = new_request_id()?
+    let want_token = loader_token()
+    let request_id = if loader_testing() && want_token.len() > 0 && req.header("x-loader-token") == .Some(want_token) {
+        let give = req.header("x-test-request-id") ?? ""
+        if give.len() > 0 { give } else { request_id }
+    } else {
+        request_id
+    }
+    let query = cf.Request.query_string(req)
+    let call = action_call_for(ctx, req, token, action, method, allowed, request_id)
+    call.params = params_json.clone()
+    call.view = view.clone()
+    call.query = query
+    call.raw_body = raw_body.clone()
+    let out = call_web_action(action_call_json(move call))?
+    if out.len() == 0 { return .Some(busy_action_response(origin)) }
+    let data = json_error_answer(out)
+    if !(value_bool(json_at(data, "ok")) ?? false) {
+        return action_refused_response(ctx, data, origin)
+    }
+    action_ok_response(ctx, req, origin, method, action, params_json, view, data)?
+}
 
 fn is_filter_action(kind: str) -> bool {
-    for x in FILTER_ACTIONS { if x == kind { return true } }
-    false
+    match ActionKind.parse(kind) {
+        .Some(parsed) => parsed.is_filter(),
+        .None => false,
+    }
 }
 
 /// The HTML for an action that worked. `act` is the object's answer, `snap` the Board or the List after it, and
@@ -239,197 +391,144 @@ fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: s
     let lanes = changed_element_ids(v, changed)
     let before = json_at(act, "before_snapshot")
     if !(before is .Null) {
-        for lane in changed_element_ids(build_view(ctx, before, "board", ctx.now_ms)?, changed) { if !lanes.contains(lane) { lanes.push(lane.clone()) } }
+        for lane in changed_element_ids(build_view(ctx, before, "board", ctx.now_ms)?, changed) { if !lanes.contains(lane.clone()) { lanes.push(lane.clone()) } }
     }
     lane_updates(v, lanes)
+}
+
+fn is_file_id(file_id: str) -> bool {
+    if file_id.len() != 36 { return false }
+    if file_id.byte(8) != 45 || file_id.byte(13) != 45 || file_id.byte(18) != 45 || file_id.byte(23) != 45 { return false }
+    for i in 0..file_id.len() {
+        let c = file_id.byte(i)
+        let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
+        if !hex { return false }
+    }
+    true
+}
+
+fn comment_file_problem(ftxt: str) -> str {
+    let fdoc = parse_json(ftxt) ?? std.json.Value.Null
+    let detail = str_arg(fdoc, "detail", "")
+    if detail == "Attachments aren't available on this server." { return "Attachments aren't available right now." }
+    if detail.len() > 0 { return detail }
+    if ftxt.contains("Must be a valid UUID") { return "That upload wasn't found." }
+    if ftxt.contains("comment") { return "That comment isn't on this task." }
+    if ftxt.contains("not found") { return "That upload wasn't found." }
+    "Attachments aren't available right now."
+}
+
+fn finish_comment_file(req: cf.Request, origin: str, task_id: i64, comment_id: i64, ws: i64, auth_val: std.json.Value, fid: str) -> str needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+    if !is_file_id(fid) { return "That upload wasn't found." }
+    let fh = cf.Headers.new()
+    fh.set("content-type", "application/json")
+    let nowh = req.header("x-vtodo-now") ?? ""
+    if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
+    let nowih = req.header("x-vtodo-now-iso") ?? ""
+    if nowih.len() > 0 { fh.set("x-vtodo-now-iso", nowih) }
+    // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
+    fh.set("x-vtodo-request-id", new_request_id()?)
+    let fbody = json_obj([("file_id", json_str(fid)), ("comment", json_num(comment_id))])
+    let fq = cf.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/", headers: fh, body: std.bytes.of_str(fbody) }
+    let fres_opt = try { handle_task_attachments(fq, auth_val, ws, "POST", task_id, "finish", origin)? } catch { cf.BindingError { .. } => .Some(api_detail(503, "Attachments aren't available right now.")) }
+    let fres = fres_opt ?? api_detail(503, "Attachments aren't available right now.")
+    if fres.status == 201 { return "" }
+    comment_file_problem(std.text.from_utf8_lossy(fres.body.view_of()))
 }
 
 /// A comment came with files: each is finished at vUpload, and then the object answers with the comments.
 /// .None when the object can't be reached.
 fn finish_comment_files(ctx: PageCtx, req: cf.Request, origin: str, act: std.json.Value) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
-    let task_id = i64_arg(act.clone(), "task_id", 0)
-    let comment_id = i64_arg(act.clone(), "comment_id", 0)
-    let uid = i64_arg(act.clone(), "user_id", 0)
-    let ws = i64_arg(act.clone(), "workspace_id", 0)
-    let body_raw = str_arg(act.clone(), "body", "")
-    let fids = list_items(json_at(act.clone(), "file_ids"))
+    let task_id = i64_arg(act, "task_id", 0)
+    let comment_id = i64_arg(act, "comment_id", 0)
+    let uid = i64_arg(act, "user_id", 0)
+    let ws = i64_arg(act, "workspace_id", 0)
+    let body_raw = str_arg(act, "body", "")
+    let fids = list_items(json_at(act, "file_ids"))
     let errors: Vec<str> = []
-    for pe in list_items(json_at(act.clone(), "pre_errors")) {
+    for pe in list_items(json_at(act, "pre_errors")) {
         match pe { .Str { value } => errors.push(value.clone()), _ => {} }
     }
     let auth_raw = json_obj([("id", json_num(uid)), ("auth_type", json_str("session"))])
-    let auth_val = parse_json(auth_raw.clone()) ?? std.json.Value.Null
+    let auth_val = parse_json(auth_raw) ?? std.json.Value.Null
     for fi in 0..fids.len() {
-        let fid = match fids[fi].clone() { .Str { value } => value, _ => "".clone() }
-        let uuid_ok = fid.len() == 36
-        if uuid_ok {
-            if fid.byte(8) != 45 || fid.byte(13) != 45 || fid.byte(18) != 45 || fid.byte(23) != 45 { uuid_ok = false }
-            for ci in 0..fid.len() {
-                let c = fid.byte(ci)
-                let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) || c == 45
-                if !hex { uuid_ok = false }
-            }
+        let fid = match fids[fi] { .Str { value } => value, _ => "" }
+        let msg = finish_comment_file(req, origin, task_id, comment_id, ws, auth_val, fid)?
+        if msg.len() > 0 && !errors.contains(msg) { errors.push(msg) }
+    }
+    let joined = std.text.join(errors, " ")
+    // It can delete the comment, so it has a request id: a repeat gets the first answer.
+    let call = action_call_for(ctx, req, ctx.session_token, ActionKind.CommentAfterFiles, "POST", "POST, OPTIONS", new_request_id()?)
+    call.extra = [
+        ("task_id", json_num(task_id)),
+        ("comment_id", json_num(comment_id)),
+        ("body", json_str(body_raw)),
+        ("comment_error", json_str(joined)),
+    ]
+    let out = call_web_action(action_call_json(move call))?
+    if out.len() == 0 { return .None }
+    .Some(json_error_answer(out))
+}
+
+fn logout_route(req: cf.Request, origin: str, actual_method: str) -> Option<cf.Response> needs { Data, cf.Vars } fails { cf.BindingError } {
+    if actual_method == "POST" {
+        if !from_this_site(req, origin) { return .Some(refused_page(origin)?) }
+        let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
+        if token.len() > 0 {
+            let _ = Data.call("logout", json_obj([("token", json_str(token))]))?
         }
-        let msg = ""
-        if !uuid_ok {
-            msg = "That upload wasn't found.".clone()
-        } else {
-            let fh = cf.Headers.new()
-            fh.set("content-type", "application/json")
-            let nowh = req.header("x-vtodo-now") ?? ""
-            if nowh.len() > 0 { fh.set("x-vtodo-now", nowh) }
-            let nowih = req.header("x-vtodo-now-iso") ?? ""
-            if nowih.len() > 0 { fh.set("x-vtodo-now-iso", nowih) }
-            // Each file has its own receipt, so a lost answer doesn't report a file that is there as failed.
-            fh.set("x-vtodo-request-id", new_request_id()?)
-            let fbody = json_obj([("file_id", json_str(fid.clone())), ("comment", json_num(comment_id))])
-            let fq = cf.Request { method: "POST", url: "http://internal/tasks/${task_id}/attachments/finish/".clone(), headers: fh, body: std.bytes.of_str(fbody) }
-            let fres_opt = try { handle_task_attachments(fq, auth_val.clone(), ws, "POST", task_id, "finish", origin.clone())? } catch { cf.BindingError { .. } => .Some(api_detail(503, "Attachments aren't available right now.".clone())) }
-            let fres = fres_opt ?? api_detail(503, "Attachments aren't available right now.".clone())
-            if fres.status != 201 {
-                let ftxt = std.text.from_utf8_lossy(fres.body.view_of())
-                let fdoc = parse_json(ftxt.clone()) ?? std.json.Value.Null
-                let detail = str_arg(fdoc.clone(), "detail", "")
-                if detail == "Attachments aren't available on this server." { msg = "Attachments aren't available right now.".clone() }
-                else if detail.len() > 0 { msg = detail.clone() }
-                else if ftxt.contains("Must be a valid UUID") { msg = "That upload wasn't found.".clone() }
-                else if ftxt.contains("comment") { msg = "That comment isn't on this task.".clone() }
-                else if ftxt.contains("not found") { msg = "That upload wasn't found.".clone() }
-                else { msg = "Attachments aren't available right now.".clone() }
-            }
+        let res = page_redirect("/login/", origin)
+        if token.len() > 0 {
+            let cname = vsuite.session_cookie_name(origin)
+            let secure = if origin.starts_with("https://") { "; Secure" } else { "" }
+            res.headers.add("set-cookie", "${cname}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; SameSite=Lax${secure}")
         }
-        if msg.len() > 0 {
-            let seen = false
-            for e in errors.clone() { if e == msg { seen = true } }
-            if !seen { errors.push(msg.clone()) }
+        return .Some(res)
+    }
+    let allow = "POST, OPTIONS"
+    if actual_method == "OPTIONS" {
+        let res = html_page(200, "", origin, true)
+        res.headers.set("allow", allow)
+        return .Some(res)
+    }
+    let res = html_page(405, "", origin, true)
+    res.headers.set("allow", allow)
+    .Some(res)
+}
+
+fn request_form_json(req: cf.Request, actual_method: str) -> str {
+    if actual_method == "GET" || actual_method == "HEAD" {
+        return form_params(cf.Request.query_string(req))
+    }
+    if actual_method == "POST" {
+        let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
+        if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") {
+            return form_params(form_text(req))
         }
     }
-    let joined_err = ""
-    let sep = ""
-    for e in errors.clone() { joined_err = "${joined_err}${sep}${e}"; sep = " " }
-    let token_s = ctx.session_token.clone()
-    let now_sec2 = now_i64(req.clone())
-    let now_iso2 = request_time(req.clone())
-    let next_args = json_obj([
-        ("token", json_str(token_s.clone())), ("action", json_str("comment_after_files")),
-        ("method", json_str("POST")), ("allowed", json_str("POST, OPTIONS")),
-        // It can delete the comment, so a repeat has to give the first answer.
-        ("request_id", json_str(new_request_id()?)),
-        ("task_id", json_num(task_id)), ("comment_id", json_num(comment_id)),
-        ("body", json_str(body_raw.clone())), ("comment_error", json_str(joined_err.clone())),
-        ("now_iso", json_str(now_iso2.clone())), ("now", json_str(now_iso2.clone())),
-        ("now_epoch", json_num(now_sec2)), ("local_date", json_str(now_iso2.clone())), ("today", json_str(now_iso2.clone())),
-        ("workspace_header", json_str(req.header("x-workspace-id") ?? "")),
-        ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-        ("page_url", json_str(page_url(req))),
-        ("attachments_enabled", if (cf.Vars.get("VUPLOAD_URL") ?? "").len() > 0 && (cf.Vars.get("VUPLOAD_APP_KEY") ?? "").len() > 0 { "true".clone() } else { "false".clone() }),
-    ])
-    let out2_text = ""
-    for attempt in 0..3 {
-        let got = try { Data.call("web_action", next_args.clone())? } catch { cf.BindingError { binding, reason } => {
-            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
-            "".clone()
-        } }
-        if got.len() > 0 { out2_text = got; break }
-    }
-    if out2_text.len() == 0 { return .None }
-    .Some(json_error_answer(out2_text))
+    "{}"
 }
 
 pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
     let actual_method = {
-        let m = std.text.ascii_lower_str(req.method.clone())
-        if m == "head" { "HEAD".clone() } else if m == "options" { "OPTIONS".clone() } else { method.clone() }
+        let m = std.text.ascii_lower_str(req.method)
+        if m == "head" { "HEAD" } else if m == "options" { "OPTIONS" } else { method }
     }
-    if path == "/login/logout/" {
-        if actual_method == "POST" {
-            if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
-            let token = req.cookie(vsuite.session_cookie_name(origin.clone())) ?? ""
-            if token.len() > 0 {
-                let _ = Data.call("logout", json_obj([("token", json_str(token.clone()))]))?
-            }
-            let res = page_redirect("/login/".clone(), origin.clone())
-            if token.len() > 0 {
-                let cname = vsuite.session_cookie_name(origin.clone())
-                let secure = if origin.starts_with("https://") { "; Secure" } else { "" }
-                res.headers.add("set-cookie", "${cname}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; SameSite=Lax${secure}")
-            }
-            return .Some(res)
-        }
-        if actual_method == "OPTIONS" {
-            let res = html_page(200, "".clone(), origin.clone(), true)
-            res.headers.set("allow", "POST, OPTIONS")
-            return .Some(res)
-        }
-        let res = html_page(405, "".clone(), origin.clone(), true)
-        res.headers.set("allow", "POST, OPTIONS")
-        return .Some(res)
-    }
-    let segs = path_segs(path.clone())
-    let action = ""
-    let addr = "{}".clone()
-    let allowed = "POST, OPTIONS".clone()
-    let view = "board".clone()
-    let raw_body = if actual_method == "POST" && path == "/board/tasks/reorder/" { req.text() } else { "".clone() }
-    // Only POST form actions or GET task partials; page GETs are handled by board_route.
-    if segs.len() >= 2 && segs[0] == "board" {
-        if segs.len() == 2 && segs[1] == "filter" { action = "filter".clone() }
-        else if segs.len() == 3 && segs[1] == "filter" && segs[2] == "add-tag" { action = "filter_add_tag".clone() }
-        else if segs.len() == 3 && segs[1] == "filter" && segs[2] == "exclude-tag" { action = "filter_exclude_tag".clone() }
-        else if segs.len() == 3 && segs[1] == "filters" && segs[2] == "save" { action = "saved_filter_save".clone() }
-        else if segs.len() == 4 && segs[1] == "filters" && segs[3] == "load" && seg_int(segs[2].clone()) >= 0 { action = "saved_filter_load".clone(); addr = json_obj([("pk", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "filters" && segs[3] == "delete" && seg_int(segs[2].clone()) >= 0 { action = "saved_filter_delete".clone(); addr = json_obj([("pk", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "lanes" && segs[3] == "hide" && segs[2].len() > 0 { action = "lane_hide".clone(); addr = json_obj([("lane_key", json_str(web.percent_decode(segs[2].clone(), true)))]) }
-        else if segs.len() == 2 && segs[1] == "archive-done" { action = "archive_done".clone() }
-        else if segs.len() == 3 && segs[1] == "tasks" && segs[2] == "reorder" { action = "reorder".clone(); view = "board".clone() }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "move" && seg_int(segs[2].clone()) >= 0 { action = "task_move".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "delete" && seg_int(segs[2].clone()) >= 0 { action = "task_delete".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "workspace" && seg_int(segs[2].clone()) >= 0 { action = "task_workspace".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "dependencies" && seg_int(segs[2].clone()) >= 0 { action = "dependency".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "comments" && seg_int(segs[2].clone()) >= 0 { action = "comment_create".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 6 && segs[1] == "tasks" && segs[3] == "comments" && segs[5] == "delete" && seg_int(segs[2].clone()) >= 0 && seg_int(segs[4].clone()) >= 0 { action = "comment_delete".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone()))), ("comment_id", json_num(seg_int(segs[4].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[3] == "panel" && seg_int(segs[2].clone()) >= 0 { action = "view_panel".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 4 && segs[1] == "tasks" && segs[2] == "panel" && segs[3] == "create" { action = "panel_create".clone(); allowed = "GET, POST, HEAD, OPTIONS".clone(); addr = json_obj([]) }
-        else if segs.len() == 5 && segs[1] == "tasks" && segs[3] == "panel" && segs[4] == "edit" && seg_int(segs[2].clone()) >= 0 { action = "view_panel_edit".clone(); allowed = "GET, HEAD, OPTIONS".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-        else if segs.len() == 5 && segs[1] == "tasks" && segs[3] == "panel" && segs[4] == "update" && seg_int(segs[2].clone()) >= 0 { action = "panel_update".clone(); addr = json_obj([("task_id", json_num(seg_int(segs[2].clone())))]) }
-    } else if segs.len() >= 2 && segs[0] == "list" {
-        if segs.len() == 2 && segs[1] == "layout" { action = "layout".clone() }
-        else if segs.len() == 3 && segs[1] == "groups" && segs[2] == "toggle" { action = "group_toggle".clone() }
-        else if segs.len() == 2 && segs[1] == "bulk" { action = "bulk".clone() }
-        else if segs.len() == 2 && segs[1] == "move-workspace" { action = "list_move_workspace".clone() }
-    }
-    if action.len() == 0 { return .None }
+    if path == "/login/logout/" { return logout_route(req, origin, actual_method)? }
+    let .Some(route) = match_web_route(path) else { return .None }
     // Before the login check.
     if actual_method != "GET" && actual_method != "HEAD" && actual_method != "OPTIONS" && actual_method != "TRACE" {
-        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin)?) }
     }
-    // View selection for shared board/list/task actions.
     let page_path = path_of_url(page_url(req))
-    if action == "filter" || action == "filter_add_tag" || action == "filter_exclude_tag" || action == "layout" || action == "archive_done" || action == "saved_filter_save" || action == "saved_filter_load" || action == "saved_filter_delete" {
-        view = if page_path == "/list/" { "list".clone() } else { "board".clone() }
-    } else if action == "group_toggle" || action == "bulk" || action == "list_move_workspace" {
-        view = "list".clone()
-    } else if action == "task_move" || action == "task_delete" || action == "task_workspace" || action == "dependency" || action == "comment_create" || action == "comment_delete" || action == "panel_create" || action == "panel_update" {
-        if page_path == "/list/" { view = "list".clone() }
-        else if page_path == "/my-work/" { view = "my-work".clone() }
-        else if page_path == "/calendar/" { view = "calendar".clone() }
-        else { view = "board".clone() }
-    }
-    let q = cf.Request.query_string(req.clone())
-    let form_json = "{}".clone()
-    if actual_method == "GET" || actual_method == "HEAD" {
-        form_json = form_params(q.clone())
-    } else if actual_method == "POST" {
-        let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
-        if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") {
-            form_json = form_params(form_text(req.clone()))
-        }
-    }
-    let params = merge_params(form_json, addr.clone())
+    let view = route_view(route.view, page_path)
+    let form_json = request_form_json(req, actual_method)
+    let params = merge_params(form_json, route.addr)
+    let raw_body = if actual_method == "POST" && path == "/board/tasks/reorder/" { req.text() } else { "" }
     let ctx = page_ctx(req, origin, path, actual_method)?
-    let out = action_response(ctx, req.clone(), origin.clone(), path.clone(), actual_method.clone(), action.clone(), params, view.clone(), allowed.clone(), raw_body)?
-    if (action == "comment_delete" || action == "task_delete") && actual_method == "POST" {
-        match out.clone() {
+    let out = action_response(ctx, req, origin, actual_method, route.action, params, view, route.methods, raw_body)?
+    if (route.action == .CommentDelete || route.action == .TaskDelete) && actual_method == "POST" {
+        match out {
             // The delete is done; files vUpload can't drop now stay queued for the timer.
             .Some(r) => { if r.status == 200 { let _ = try { process_outbox()? } catch { _ => 0 } } },
             _ => {},

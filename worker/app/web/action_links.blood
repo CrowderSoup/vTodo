@@ -1,97 +1,83 @@
 /// "Blocked by" and "Blocks" from the task panel. Links are a typed rule, called directly.
 namespace vtodo
 
-pub fn action_dependency(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
-    }
-    let form = req.form.clone()
+pub fn action_dependency(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let form = req.form
     let input = read_dependency(form)
     let task_id = input.task_id
     let ws = who.ws
-    let .Some(_t) = action_task_in_active(task_id, ws)? else {
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
-    }
-    let raw = input.task.clone()
-    let other = dependency_other(task_id, raw.clone(), ws)?
-    let link_error = ""
-    let do_link = false
-    if other <= 0 {
-        link_error = "Pick a task in this workspace, by its # or title.".clone()
+    if action_task_in_active(task_id, ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let other = dependency_other(task_id, input.task, ws)?
+    let problem = if other <= 0 {
+        "Pick a task in this workspace, by its # or title."
     } else if input.direction != "blocked_by" && input.direction != "blocks" {
-        link_error = "Say \"blocked_by\" or \"blocks\".".clone()
+        "Say \"blocked_by\" or \"blocks\"."
     } else {
         let blocker = if input.direction == "blocked_by" { other } else { task_id }
         let blocked = if input.direction == "blocked_by" { task_id } else { other }
         let ask = LinkIn {
             blocker_id: blocker, blocked_id: blocked, actor_id: who.uid, workspace_id: ws,
-            source: "web".clone(), now: who.now.clone(),
+            source: "web", now: who.now.clone(),
         }
         try {
             if input.op == "remove" { unlink_tasks(o, ask)? } else { let _ = link_tasks(o, ask)? }
-            do_link = true
+            ""
         } catch {
             LinkRefused { why } => {
-                if why == .Forbidden { return ActionAnswer.Failed { status: 403, message: why.in_words() } }
-                link_error = why.in_words()
+                if why == .Forbidden { fail Refused { status: 403, message: why.in_words() } }
+                why.in_words()
             },
             _ => ?,
         }
     }
-    let context = obj_task_ctx(o, who.uid, task_id, ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
-    if !do_link {
+    let context = who.task_panel(o, task_id)?
+    if problem.len() > 0 {
         let reply = PanelReply {
-            kind: "dependency".clone(), mode: .Some("error".clone()), task_id: task_id,
-            context: .Some(json_text(context)), link_error: .Some(link_error),
+            kind: "dependency", mode: .Some("error"), task_id: task_id,
+            context: .Some(json_text(context)), link_error: .Some(problem),
             view: .Some(who.view.clone()), http_status: .Some(200), session_changed: false,
         }
         return ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
     }
-    let touched: Vec<i64> = [task_id, other]
     let pr = PanelReply {
-        kind: "dependency".clone(), mode: .Some("success".clone()), task_id: task_id,
+        kind: "dependency", mode: .Some("success"), task_id: task_id,
         context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
-        touched_pks: .Some(touched), session_changed: false,
+        touched_pks: .Some([task_id, other]), session_changed: false,
     }
-    let beside = beside_of(who)
-    let snapshot = add_page(o, beside, mut pr)?
+    let snapshot = who.add_page(o, mut pr)?
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
 }
 
 /// The task a typed reference names in this workspace: `#12` or a title that matches once.
 fn dependency_other(task_id: i64, raw: str, ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    let found_id: i64 = 0
-    let matched = false
-    let start: u64 = 0
-    if raw.starts_with("#") { start = 1 }
-    let digits = ""
-    let i = start
-    while i < raw.len() {
-        let c = raw.byte(i)
-        if c >= 48 && c <= 57 { digits.push(raw[i..i + 1].clone()); i += 1 } else { break }
+    let start = if raw.starts_with("#") { 1 } else { 0 }
+    let end = start
+    while end < raw.len() {
+        let c = raw.byte(end)
+        if c >= 48 && c <= 57 { end += 1 } else { break }
     }
-    if digits.len() > 0 {
+    if end > start {
         let boundary = true
-        if i < raw.len() {
-            let c = raw.byte(i)
+        if end < raw.len() {
+            let c = raw.byte(end)
             let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
             if word { boundary = false }
         }
         if boundary {
-            matched = true
-            let want = parse_int(digits.clone(), 0)
-            if action_task_in_workspace(want, ws)? { found_id = want }
+            let want = parse_int(raw[start..end], 0)
+            if action_task_in_workspace(want, ws)? { return want }
+            return 0
         }
     }
-    if !matched && raw.len() > 0 {
-        let want = lower_unicode(raw.clone())
-        let cands = action_open_task_titles(ws, task_id)?
-        let matches: Vec<i64> = []
-        for cand in cands {
-            let title = lower_unicode(vsuite.trim(cand.title.clone()))
-            if title == want { matches.push(cand.id) }
+    if raw.len() == 0 { return 0 }
+    let title = lower_unicode(raw)
+    let found: i64 = 0
+    for cand in action_open_task_titles(ws, task_id)? {
+        if lower_unicode(vsuite.trim(cand.title)) == title {
+            if found != 0 { return 0 }
+            found = cand.id
         }
-        if matches.len() == 1 { found_id = matches[0] }
     }
-    found_id
+    found
 }

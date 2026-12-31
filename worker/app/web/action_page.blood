@@ -1,56 +1,40 @@
 /// The page snapshot an action answers with, and the page beside a changed task.
 namespace vtodo
 
-pub struct PageBeside {
-    pub view: str = "board"
-    pub uid: i64 = 0
-    pub ws: i64 = 0
-    pub can_write: bool = false
-    pub token: str = ""
-    pub query: str = ""
-    pub now_iso: str = ""
-    pub ws_header: str = ""
-    pub today: str = ""
-    pub admin: str = ""
-    pub url: str = ""
+/// The Board or List as JSON text: it goes on as it is, reading and writing it again would double the time.
+pub fn ActionWho.page(who: ActionWho, o: cf.Durable, view: str, ws: i64) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    who.page_of(o, view, ws, 0)?
 }
 
-pub fn beside_of(who: ActionWho) -> PageBeside {
-    PageBeside {
-        view: who.view.clone(), uid: who.uid, ws: who.ws, can_write: who.can_write, token: who.token.clone(),
-        query: who.query.clone(), now_iso: who.now_iso.clone(), ws_header: who.ws_header.clone(), today: who.today.clone(),
-        admin: who.admin.clone(), url: who.page_url.clone(),
-    }
+/// The Board before a change, only as far as it shows `task_id`.
+pub fn ActionWho.lane_before(who: ActionWho, o: cf.Durable, task_id: i64) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    who.page_of(o, "board", who.ws, task_id)?
 }
 
-/// The page as JSON text: it goes on as it is, reading and writing it again would double the time.
-pub fn page_snapshot(o: cf.Durable, token: str, view: str, query: str, now_iso: str, ws_header: str, today: str, admin: str, target_ws: i64 = 0, only_task: i64 = 0) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let page = if view == "list" { "list".clone() } else if view == "board" { "board".clone() } else { "other".clone() }
-    if page == "board" || page == "list" {
-        let args = json_obj([
-            ("token", json_str(token)), ("page", json_str(page.clone())), ("query", json_str(query)),
-            ("now_iso", json_str(now_iso.clone())), ("workspace_header", json_str(ws_header.clone())),
-            ("admin_emails", json_str(admin.clone())), ("today", json_str(today.clone())),
-            ("snapshot", "true".clone()), ("target_workspace_id", json_num(target_ws)),
-            ("only_task", json_num(only_task)),
-        ])
-        return JsonText { text: web_page(o, args)? }
-    }
-    JsonText {}
+fn ActionWho.page_of(who: ActionWho, o: cf.Durable, view: str, ws: i64, only_task: i64) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let page = if view == "list" { "list" } else if view == "board" { "board" } else { "other" }
+    if page == "other" { return JsonText {} }
+    let args = json_obj([
+        ("token", json_str(who.token)), ("page", json_str(page)), ("query", json_str(who.query)),
+        ("now_iso", json_str(who.now_iso)), ("workspace_header", json_str(who.ws_header)),
+        ("admin_emails", json_str(who.admin)), ("today", json_str(who.today)),
+        ("snapshot", "true"), ("target_workspace_id", json_num(ws)),
+        ("only_task", json_num(only_task)),
+    ])
+    json_text(web_page(o, args)?)
 }
 
-/// Adds what the page beside a changed task needs to draw it again. Returns the snapshot of the
-/// List or the Board, or null.
-pub fn add_page(o: cf.Durable, p: PageBeside, mut reply: PanelReply) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if p.view == "my-work" {
-        reply.mywork = .Some(JsonText { text: my_work_groups(o, p.uid, p.today)? })
+/// Adds what the page beside a changed task needs to draw it again. Returns the snapshot of
+/// the List or the Board, or null.
+pub fn ActionWho.add_page(who: ActionWho, o: cf.Durable, mut reply: PanelReply) -> JsonText needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if who.view == "my-work" {
+        reply.mywork = .Some(json_text(my_work_groups(o, who.uid, who.today)?))
         return JsonText {}
     }
-    if p.view == "calendar" {
-        let state = calendar_state(p.url.clone(), p.query.clone(), p.today.clone())
-        reply.calendar = .Some(JsonText { text: calendar_context(o, p.uid, p.ws, p.can_write, p.today.clone(), state)? })
+    if who.view == "calendar" {
+        let state = calendar_state(who.page_url, who.query, who.today)
+        reply.calendar = .Some(json_text(calendar_context(o, who.uid, who.ws, who.can_write, who.today, state)?))
         return JsonText {}
     }
-    let page = if p.view == "list" { "list".clone() } else { "board".clone() }
-    page_snapshot(o, p.token, page, p.query, p.now_iso, p.ws_header, p.today, p.admin, p.ws)?
+    who.page(o, if who.view == "list" { "list" } else { "board" }, who.ws)?
 }
