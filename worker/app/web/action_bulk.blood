@@ -38,23 +38,26 @@ fn bulk_move(o: cf.Durable, who: ActionWho, board_ws: i64, ids: Vec<i64>, destin
         Refused { message, .. } => return BulkResult { toast: message, done: false },
         _ => ?,
     }
-    let moved = web_move_tasks(o, MoveTasksAsk {
-        actor_id: who.uid, target_workspace_id: dest.ws,
-        project_id: if dest.project > 0 { .Some(dest.project) } else { .None },
-        source: "web", now: who.now.clone(), source_workspace_id: 0, task_ids: ids.clone(),
-    })?
-    if !moved.ok {
-        let err = moved.error
-        let toast = if err == "no_workspace" || err == "no_project" || err == "task_not_found" {
-            "No such workspace."
-        } else if err == "forbidden" || err == "cannot_move_out" {
-            "You can't move tasks out of that workspace."
-        } else if err == "cannot_add" {
-            "You can't add tasks to that workspace."
-        } else {
-            "Pick a workspace or project."
-        }
-        return BulkResult { toast: toast, done: false }
+    let moved = try {
+        move_tasks_to(o, TaskMoveRequest {
+            actor_id: who.uid, task_ids: ids.clone(), target_workspace_id: dest.ws,
+            project_id: if dest.project > 0 { dest.project } else { -1 },
+            source: "web", now: who.now.clone(), source_workspace_id: 0,
+        })?
+    } catch {
+        TaskRefused { code, .. } => {
+            let toast = if code == "no_workspace" || code == "no_project" || code == "task_not_found" {
+                "No such workspace."
+            } else if code == "forbidden" || code == "cannot_move_out" {
+                "You can't move tasks out of that workspace."
+            } else if code == "cannot_add" {
+                "You can't add tasks to that workspace."
+            } else {
+                "Pick a workspace or project."
+            }
+            return BulkResult { toast: toast, done: false }
+        },
+        _ => ?,
     }
     let moved_n = moved.moved.len().to_i64()
     let target_name = action_workspace_name(dest.ws)?
@@ -75,7 +78,7 @@ fn bulk_due(o: cf.Durable, who: ActionWho, ids: Vec<i64>, picked: str, picked_da
     else if picked == "pick" && action_is_iso_date(picked_date.clone()) { due = picked_date.clone() }
     else { found = false }
     if !found { return BulkResult { toast: "Pick a due date.", done: false } }
-    web_tasks_reschedule_many(o, who.ws, who.uid, ids, if due_none { "" } else { due }, who.now)?
+    tasks_reschedule_many(o, who.ws, who.uid, ids, if due_none { "" } else { due }, who.now)?
     let count = bulk_task_count(ids.len().to_i64())
     if due_none {
         BulkResult { toast: "Cleared the due date on ${count}.", done: true }
@@ -96,7 +99,7 @@ fn bulk_status(o: cf.Durable, who: ActionWho, ids: Vec<i64>, complete: bool, sta
         if row.slug == wanted { status_name = row.name.clone(); break }
     }
     if status_name.len() == 0 { return BulkResult { toast: "Pick a status.", done: false } }
-    let moved_ok = web_tasks_move_many(o, who.ws, who.uid, ids, wanted, "web", who.now, who.now_epoch, who.local_date)?
+    let moved_ok = tasks_move_many(o, who.ws, who.uid, ids, wanted, "web", who.now, who.now_epoch, who.local_date)?
     let count = bulk_task_count(ids.len().to_i64())
     if !moved_ok {
         return BulkResult { toast: "That status isn't in this workspace.", done: false }

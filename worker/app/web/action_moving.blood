@@ -28,7 +28,7 @@ fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> MoveDestina
         }
         if !ok { fail Refused { status: 400, message: "Pick a workspace to move to." } }
         let wid = parse_int(pt, 0)
-        let role = membership_role(o, uid, wid)?
+        let role = membership_role(uid, wid)?
         if role == "" { fail Refused { status: 404, message: "No such workspace." } }
         if !role_can_write(role) { fail Refused { status: 403, message: "You can't add tasks to that workspace." } }
         return MoveDestination { ws: wid, project: 0, project_name: "" }
@@ -38,7 +38,7 @@ fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> MoveDestina
         let .Some(pr) = action_destination_project(pid)? else {
             fail Refused { status: 404, message: "No such project." }
         }
-        let role = membership_role(o, uid, pr.workspace_id)?
+        let role = membership_role(uid, pr.workspace_id)?
         if role == "" { fail Refused { status: 404, message: "No such workspace." } }
         if !role_can_write(role) { fail Refused { status: 403, message: "You can't add tasks to that workspace." } }
         return MoveDestination { ws: pr.workspace_id, project: pid, project_name: pr.name }
@@ -65,12 +65,14 @@ fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, fi
         fail Refused { status: 404, message: "No TaskField matches the given query." }
     }
     let max_act = action_task_activity_max()?
-    let res = web_set_task_fields(o, SetFieldAsk {
-        task_id: task_id, field_id: pk, value: value, actor_id: who.uid,
-        source: "web", now: who.now.clone(),
-    })?
-    if !res.ok {
-        return TaskMoveResult { spawned: 0, field_problem: .Some(res.message) }
+    try {
+        let _ = write_task_fields(TaskFieldSet {
+            task_id: task_id, values: json_obj([("f${pk}", json_str(value))]),
+            reasons: "{}", actor_id: who.uid, source: "web", now: who.now.clone(),
+        })?
+    } catch {
+        TaskRefused { message, .. } => return TaskMoveResult { spawned: 0, field_problem: .Some(message) },
+        _ => ?,
     }
     if old_owner != who.uid { action_reassign_activity(max_act, old_owner, who.uid)? }
     TaskMoveResult {}
@@ -78,15 +80,18 @@ fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, fi
 
 fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) -> TaskMoveResult needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
     let max_t = action_task_max_id()?
-    let res = web_task_move(o, TaskMoveAsk {
-        task_id: task_id, user_id: who.uid, workspace_id: who.ws, new_status: new_status.clone(),
-        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
-    })?
-    if !res.ok {
-        let err = res.error
-        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-        if err == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
-        fail Refused { status: 422, message: "" }
+    try {
+        let _ = move_task_status(o, TaskStatusMove {
+            task_id: task_id, actor_id: who.uid, new_status: new_status.clone(), workspace_id: who.ws,
+            source: "web", now: who.now.clone(), local_date: who.local_date.clone(),
+        })?
+    } catch {
+        TaskRefused { code, .. } => {
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            if code == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
+            fail Refused { status: 422, message: "" }
+        },
+        _ => ?,
     }
     let max_t2 = action_task_max_id()?
     if max_t2 > max_t {
@@ -143,12 +148,16 @@ pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> 
     let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
     let files_before = action_attachment_file_ids_for_task(task_id)?
     let max_pending = action_pending_deletion_max()?
-    let res = web_task_delete(o, TaskDeleteAsk {
-        task_id: task_id, actor_id: who.uid, workspace_id: who.ws, source: "web", now: who.now.clone(),
-    })?
-    if !res.ok {
-        if res.error == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-        fail Refused { status: 404, message: "No Task matches the given query." }
+    try {
+        delete_task(o, TaskDelete {
+            task_id: task_id, actor_id: who.uid, workspace_id: who.ws, source: "web", now: who.now.clone(),
+        })?
+    } catch {
+        TaskRefused { code, .. } => {
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            fail Refused { status: 404, message: "No Task matches the given query." }
+        },
+        _ => ?,
     }
     action_queue_file_targets(files_before, max_pending)?
     let pr = PanelReply {
@@ -206,12 +215,16 @@ pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) 
         Refused { status, message } => return plain_error_answer(status, message),
         _ => ?,
     }
-    let moved = web_move_tasks(o, MoveTasksAsk {
-        actor_id: who.uid, target_workspace_id: dest.ws,
-        project_id: if dest.project > 0 { .Some(dest.project) } else { .None },
-        source: "web", now: who.now.clone(), source_workspace_id: who.ws, task_ids: [task_id],
-    })?
-    if !moved.ok { return move_error_answer(moved.error) }
+    try {
+        let _ = move_tasks_to(o, TaskMoveRequest {
+            actor_id: who.uid, task_ids: [task_id], target_workspace_id: dest.ws,
+            project_id: if dest.project > 0 { dest.project } else { -1 },
+            source: "web", now: who.now.clone(), source_workspace_id: who.ws,
+        })?
+    } catch {
+        TaskRefused { code, .. } => return move_error_answer(code),
+        _ => ?,
+    }
     task_workspace_reply(o, who, task_id, dest)?
 }
 
@@ -221,7 +234,7 @@ pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
         fail Refused { status: 404, message: "No such board." }
     }
     if !raw_member(o, who.uid, bws)? { fail Refused { status: 404, message: "No such board." } }
-    if !role_can_write(membership_role(o, who.uid, bws)?) {
+    if !role_can_write(membership_role(who.uid, bws)?) {
         fail Refused { status: 403, message: "You can't change this workspace." }
     }
     let filter = filter_from_session(who.session_doc, board_id)
@@ -245,7 +258,7 @@ pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Acti
     let .Object { .. } = doc else { fail Refused { status: 400, message: "" } }
     let has_order = json_find(doc, "order") is .Some(_)
     let order_val = if has_order { json_at(doc, "order") } else { std.json.Value.Null }
-    let entries: Vec<OrderEntry> = []
+    let ids: Vec<i64> = []
     if has_order {
         let .List { items } = order_val else { fail Refused { status: 400, message: "" } }
         for i in 0..items.len() {
@@ -253,19 +266,28 @@ pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Acti
                 .Number { value } => {
                     let text = value.text
                     if text.contains(".") || text.contains("e") || text.contains("E") {
-                        entries.push(OrderEntry.Invalid)
+                        ids.push(-999999999)
                     } else {
-                        entries.push(OrderEntry.Number { text: text })
+                        let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(text.clone())?) } catch { _ => Option.None }
+                        match parsed {
+                            .Some(id) => ids.push(id),
+                            .None => fail Refused { status: 400, message: "" },
+                        }
                     }
                 },
-                _ => entries.push(OrderEntry.Invalid),
+                _ => ids.push(-999999999),
             }
         }
     }
-    let res = web_reorder_tasks(o, ReorderAsk { user_id: who.uid, workspace_id: who.ws, order: entries })?
-    if !res.ok {
-        if res.error == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
-        fail Refused { status: 400, message: "" }
+    // Reorders have never recorded a time, so the operation still gets an empty now.
+    try {
+        apply_task_order(o, TaskOrder { user_id: who.uid, workspace_id: who.ws, now: "", order: ids })?
+    } catch {
+        TaskRefused { code, .. } => {
+            if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+            fail Refused { status: 400, message: "" }
+        },
+        _ => ?,
     }
     ActionAnswer.Done(ActionReply { status: 204, body: .Reorder, snapshot: JsonText {} })
 }

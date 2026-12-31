@@ -26,26 +26,22 @@ pub struct TaskNew {
     pub field_reasons: Option<str> = .None
 }
 
-fn new_task_workspace(o: cf.Durable, user_id: i64, ws_hint: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let ws = if ws_hint > 0 { ws_hint } else { personal_ws(o, user_id)? }
-    if ws <= 0 { fail task_no("workspace_not_found") }
-    let role = membership_role(o, user_id, ws)?
-    if role.len() == 0 { fail task_no("workspace_not_found") }
-    if !role_can_write(role) { fail task_no("forbidden") }
-    ws
+struct NewTaskBasics {
+    title: str
+    notes: str
+    status: str
+    status_done: bool
+    due_date: str
+    due_time: Option<str>
 }
 
-/// Makes a task, writes its history and field values, and tells the open pages. Gives the new id.
-pub fn create_task(o: cf.Durable, ask: TaskNew) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let ws = new_task_workspace(o, ask.user_id, ask.workspace_id)?
+fn new_task_basics(ws: i64, ask: TaskNew) -> NewTaskBasics needs { sql.Db } fails { TaskRefused, sql.Error } {
     let title = vsuite.trim(ask.title.clone())
     if title.len() == 0 { fail task_no("title_blank") }
     if std.text.char_count(title.clone()) > 500 { fail task_no("title_too_long") }
     let notes = vsuite.trim(ask.notes.clone())
-    let status = {
-        let s = vsuite.trim(ask.status.clone())
-        if s.len() == 0 { "todo".clone() } else { s }
-    }
+    let raw_status = vsuite.trim(ask.status.clone())
+    let status = if raw_status.len() == 0 { "todo".clone() } else { raw_status }
     let .Some(status_done) = is_done_status(ws, status.clone())? else { fail task_no("invalid_status") }
     let due_raw = match ask.due_date { .Some(s) => vsuite.trim(s), .None => "".clone() }
     if due_raw.len() > 0 && !is_iso_date(due_raw.clone()) { fail task_no("bad_due_date") }
@@ -57,6 +53,10 @@ pub fn create_task(o: cf.Durable, ask: TaskNew) -> i64 needs { sql.Db, cf.Storag
     } else {
         .None
     }
+    NewTaskBasics { title: title, notes: notes, status: status, status_done: status_done, due_date: due_raw, due_time: due_time }
+}
+
+fn new_task_recurrence(ask: TaskNew) -> str fails { TaskRefused } {
     if ask.duration_minutes is .Some(d) {
         if d < 0 { fail task_no("bad_duration_low") }
         if d > 32767 { fail task_no("bad_duration") }
@@ -69,65 +69,83 @@ pub fn create_task(o: cf.Durable, ask: TaskNew) -> i64 needs { sql.Db, cf.Storag
     if rec_from != "completion" && rec_from != "due_date" {
         fail TaskRefused { code: "bad_recurrence_from", message: "\"${rec_from}\" is not a valid choice." }
     }
+    rec_from
+}
+
+fn check_new_task_links(ws: i64, ask: TaskNew) needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
     if ask.project_id > 0 {
-        let .Some(p) = ProjectRow.find(ask.project_id)? else {
-            fail TaskRefused { code: "project_missing", message: "Invalid pk \"${ask.project_id}\" - object does not exist." }
-        }
+        let .Some(p) = ProjectRow.find(ask.project_id)? else { fail project_missing(ask.project_id) }
         if p.workspace_id != ws { fail task_no("bad_project") }
         if p.is_archived { fail task_no("project_archived") }
     }
     if ask.assignee_id > 0 {
-        let .Some(_) = PersonRow.find(ask.assignee_id)? else {
-            fail TaskRefused { code: "assignee_missing", message: "Invalid pk \"${ask.assignee_id}\" - object does not exist." }
-        }
-        if !can_be_assigned(o, ws, ask.assignee_id)? { fail task_no("bad_assignee") }
+        let .Some(_) = PersonRow.find(ask.assignee_id)? else { fail assignee_missing(ask.assignee_id) }
+        if !can_be_assigned(ws, ask.assignee_id)? { fail task_no("bad_assignee") }
     }
-    let completed: Option<str> = if status_done { .Some(ask.now.clone()) } else { .None }
-    let uid = new_ical_uid()?
-    let new_order = ws_count_read(o, ws)?
-    let row = TaskRow {
+}
+
+fn new_task_row(ws: i64, ask: TaskNew, basics: NewTaskBasics, rec_from: str, new_order: i64, uid: str) -> TaskRow {
+    TaskRow {
         id: 0,
-        title: title.clone(),
-        notes: notes,
-        status: status,
+        title: basics.title.clone(),
+        notes: basics.notes.clone(),
+        status: basics.status.clone(),
         order: new_order,
-        due_date: if due_raw.len() > 0 { .Some(due_raw) } else { .None },
+        due_date: if basics.due_date.len() > 0 { .Some(basics.due_date.clone()) } else { .None },
         tags: ask.tags.clone(),
         created_at: ask.now.clone(),
         updated_at: ask.now.clone(),
-        completed_at: completed,
+        completed_at: if basics.status_done { .Some(ask.now.clone()) } else { .None },
         user_id: .Some(ask.user_id),
         is_archived: ask.is_archived,
         recurrence_days: ask.recurrence_days,
-        recurrence_from: rec_from,
+        recurrence_from: rec_from.clone(),
         previous_status: "".clone(),
-        due_time: due_time,
+        due_time: basics.due_time.clone(),
         duration_minutes: ask.duration_minutes,
         workspace_id: ws,
         assignee_id: if ask.assignee_id > 0 { .Some(ask.assignee_id) } else { .None },
         claim_expires_at: .None,
         claimed_by_id: .None,
-        ical_uid: uid,
+        ical_uid: uid.clone(),
         project_id: if ask.project_id > 0 { .Some(ask.project_id) } else { .None },
         field_reasons: "{}".clone(),
         field_values: "{}".clone(),
     }
-    let id = insert_task_row(row)?
-    add_activity(o, id, id, ask.user_id, ws, ask.actor_id, ask.source.clone(), "created", "", "", title, ask.now.clone())?
-    let created_act_id = last_row_id()?
-    if ask.field_values is .Some(_) || ask.field_reasons is .Some(_) {
-        let values: str = (ask.field_values ?? "{}").clone()
-        let reasons: str = (ask.field_reasons ?? "{}").clone()
-        let field_ask = TaskFieldSet { task_id: id, values: values, reasons: reasons, actor_id: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), history: false }
-        try { let _ = write_task_fields(o, field_ask)? } catch {
-            TaskRefused { message: msg, .. } => {
-                delete_activity_row(created_act_id)?
-                delete_task_row(id)?
-                fail TaskRefused { code: "field_error", message: msg }
-            },
-            _ => ?,
-        }
+}
+
+fn write_new_task_fields(task_id: i64, created_act_id: i64, ask: TaskNew) needs { sql.Db } fails { TaskRefused, sql.Error } {
+    if ask.field_values is .None && ask.field_reasons is .None { return }
+    let values = (ask.field_values ?? "{}").clone()
+    let reasons = (ask.field_reasons ?? "{}").clone()
+    let field_ask = TaskFieldSet {
+        task_id: task_id, values: values, reasons: reasons,
+        actor_id: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), history: false,
     }
+    try { let _ = write_task_fields(field_ask)? } catch {
+        TaskRefused { message: msg, .. } => {
+            // Take the task back: a refused field value makes nothing.
+            delete_activity_row(created_act_id)?
+            delete_task_row(task_id)?
+            fail TaskRefused { code: "field_error", message: msg }
+        },
+        _ => ?,
+    }
+}
+
+/// Makes a task, writes its history and field values, and tells the open pages. Gives the new id.
+pub fn create_task(o: cf.Durable, ask: TaskNew) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let ws = active_workspace_for_write(ask.user_id, ask.workspace_id)?
+    let basics = new_task_basics(ws, ask)?
+    let rec_from = new_task_recurrence(ask)?
+    check_new_task_links(ws, ask)?
+    let uid = new_ical_uid()?
+    let new_order = ws_count_read(o, ws)?
+    let row = new_task_row(ws, ask, basics, rec_from, new_order, uid)
+    let id = insert_task_row(row)?
+    add_activity(id, id, ask.user_id, ws, ask.actor_id, ask.source.clone(), "created", "", "", basics.title.clone(), ask.now.clone())?
+    let created_act_id = last_row_id()?
+    write_new_task_fields(id, created_act_id, ask)?
     ws_count_set(o, ws, new_order + 1)?
     let _ = live_emit(o, ws, "task", "created", id, ask.now.clone())?
     id
@@ -141,8 +159,8 @@ pub fn task_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
     let source = str_arg(args.clone(), "source", "web")
     let now = str_arg(args.clone(), "now", "")
     let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
-    try { let _ = new_task_workspace(o, user_id, workspace_id)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+    try { let _ = active_workspace_for_write(user_id, workspace_id)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     if !has_arg(args.clone(), "title") { return json_err("title_required") }
@@ -189,7 +207,7 @@ pub fn task_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
         field_values: field_values, field_reasons: field_reasons,
     }
     let id = try { create_task(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     json_ok([("task", task_json_for(o, id, actor_id, now)?)])
