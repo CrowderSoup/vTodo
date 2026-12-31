@@ -1,16 +1,17 @@
 package com.crowdersoup.vtodo.ui
 
-import android.app.Activity as HostActivity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.crowdersoup.vtodo.MainActivity
 import com.crowdersoup.vtodo.VtodoApp
+import com.crowdersoup.vtodo.data.ANTIGEN_RETURN
 import com.crowdersoup.vtodo.data.AppLink
 import com.crowdersoup.vtodo.data.AttachmentDto
 import com.crowdersoup.vtodo.data.parseAppLink
-import com.crowdersoup.vtodo.data.GoogleSignIn
 import com.crowdersoup.vtodo.data.TaskWrite
 import com.crowdersoup.vtodo.today.FieldRecord
 import com.crowdersoup.vtodo.today.fieldsFor
@@ -256,16 +257,40 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun signInWithGoogle(baseUrl: String, activity: HostActivity) {
+    /** Opens Antigen in the browser. It returns through [openFromIntent]. */
+    fun signInWithAntigen(baseUrl: String) {
         if (refreshing.value) return
         viewModelScope.launch {
             refreshing.value = true
             message.value = null
             try {
-                val result = graph.repository.signInWithGoogle(baseUrl) { clientId ->
-                    GoogleSignIn.requestIdToken(activity, clientId)
-                }
-                finishSignIn(result)
+                graph.repository.startSignIn(baseUrl)
+                    .onSuccess(::openInBrowser)
+                    .onFailure { message.value = it.message }
+            } finally {
+                refreshing.value = false
+            }
+        }
+    }
+
+    private fun openInBrowser(page: String) {
+        try {
+            getApplication<Application>().startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(page)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (_: ActivityNotFoundException) {
+            message.value = "Signing in needs a browser on this phone."
+        }
+    }
+
+    /** Back from Antigen. Somebody who is signed in already stays as they are. */
+    private fun returnFromAntigen(returned: String) {
+        viewModelScope.launch {
+            if (refreshing.value || session() != null) return@launch
+            refreshing.value = true
+            message.value = null
+            try {
+                finishSignIn(graph.repository.finishSignIn(returned))
             } finally {
                 refreshing.value = false
             }
@@ -413,12 +438,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (id > 0) showTask(id)
     }
 
-    /** A https link to the website (App Links), from a browser, vJournal or a chat. */
+    /** A https link to the website (App Links), from a browser, vJournal or a chat, or the way back from Antigen. */
     private fun openLink(intent: Intent) {
         val link = intent.dataString
         // Process death delivers the same intent again. Drop the link so it
         // doesn't reopen the task over whatever the person had open.
         intent.data = null
+        if (link != null && link.startsWith(ANTIGEN_RETURN)) {
+            returnFromAntigen(link)
+            return
+        }
         viewModelScope.launch {
             when (val target = parseAppLink(link, session()?.baseUrl)) {
                 is AppLink.Task -> showTask(target.id)

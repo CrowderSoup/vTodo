@@ -6,6 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.Json
 import kotlin.concurrent.thread
 
 data class Session(val baseUrl: String, val token: String)
@@ -69,6 +70,18 @@ class SessionStore(context: Context) {
         state.value = session
     }
 
+    /** Remembers a sign-in while the browser is in front. */
+    fun savePending(pending: PendingSignIn) {
+        open().edit().putString(KEY_PENDING, Json.encodeToString(pending)).apply()
+    }
+
+    /** The sign-in that is open in the browser, once: a code can't be used twice either. */
+    fun takePending(): PendingSignIn? {
+        val text = open().getString(KEY_PENDING, null) ?: return null
+        open().edit().remove(KEY_PENDING).apply()
+        return runCatching { Json.decodeFromString<PendingSignIn>(text) }.getOrNull()
+    }
+
     fun clear(signedOutReason: String? = null) {
         prefs.edit()
             .remove(KEY_URL)
@@ -102,6 +115,7 @@ class SessionStore(context: Context) {
         const val FILE_NAME = "vtodo_session"
         const val KEY_URL = "base_url"
         const val KEY_TOKEN = "token"
+        const val KEY_PENDING = "pending_sign_in"
         const val KEY_SIGNED_OUT_REASON = "signed_out_reason"
     }
 }

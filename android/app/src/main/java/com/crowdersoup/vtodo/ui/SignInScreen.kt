@@ -1,8 +1,5 @@
 package com.crowdersoup.vtodo.ui
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,7 +43,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
@@ -58,8 +54,8 @@ import androidx.compose.ui.unit.dp
 import com.crowdersoup.vtodo.R
 
 /**
- * Sign in: the vTodo mark, your server, and Google. An API token is still
- * there for servers without Google sign-in, folded away under a link.
+ * Sign in: the vTodo mark, your server, and Antigen. An API token works
+ * too, folded away under a link.
  */
 @Composable
 fun SignInScreen(state: AppUiState, viewModel: AppViewModel) {
@@ -67,10 +63,9 @@ fun SignInScreen(state: AppUiState, viewModel: AppViewModel) {
     var token by rememberSaveable { mutableStateOf("") }
     var showToken by rememberSaveable { mutableStateOf(false) }
     var useToken by rememberSaveable { mutableStateOf(false) }
-    var googleBusy by remember { mutableStateOf(false) }
-    val activity = LocalContext.current.findActivity()
+    var antigenBusy by remember { mutableStateOf(false) }
     LaunchedEffect(state.refreshing) {
-        if (!state.refreshing) googleBusy = false
+        if (!state.refreshing) antigenBusy = false
     }
     val colors = Vtodo.colors
 
@@ -133,14 +128,13 @@ fun SignInScreen(state: AppUiState, viewModel: AppViewModel) {
             }
 
             BigButton(
-                label = stringResource(R.string.sign_in_with_google),
+                label = stringResource(R.string.sign_in_with_antigen),
                 filled = true,
-                busy = googleBusy && state.refreshing,
-                enabled = !state.refreshing && activity != null && baseUrl.isNotBlank(),
+                busy = antigenBusy && state.refreshing,
+                enabled = !state.refreshing && baseUrl.isNotBlank(),
                 onClick = {
-                    val host = activity ?: return@BigButton
-                    googleBusy = true
-                    viewModel.signInWithGoogle(baseUrl, host)
+                    antigenBusy = true
+                    viewModel.signInWithAntigen(baseUrl)
                 },
             )
 
@@ -185,7 +179,7 @@ fun SignInScreen(state: AppUiState, viewModel: AppViewModel) {
                     BigButton(
                         label = stringResource(R.string.sign_in_with_token),
                         filled = false,
-                        busy = state.refreshing && !googleBusy,
+                        busy = state.refreshing && !antigenBusy,
                         enabled = !state.refreshing && baseUrl.isNotBlank() && token.isNotBlank(),
                         onClick = { viewModel.signIn(baseUrl, token) },
                     )
@@ -298,10 +292,4 @@ private fun BigButton(
             Text(label, style = MaterialTheme.typography.titleMedium, color = fg)
         }
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }

@@ -14,6 +14,8 @@ import com.crowdersoup.vtodo.today.normalizeRecurrenceFrom
 import com.crowdersoup.vtodo.today.normalizeTags
 import java.time.LocalDate
 import java.time.LocalTime
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.sync.Mutex
@@ -142,21 +144,25 @@ class VtodoRepository(
         }
     }
 
-    suspend fun signInWithGoogle(
-        baseUrl: String,
-        requestIdToken: suspend (serverClientId: String) -> String,
-    ): Result<Unit> {
-        val normalized = try {
-            normalizeBaseUrl(baseUrl)
-        } catch (e: IllegalArgumentException) {
-            return Result.failure(e)
-        }
+    /** Starts signing in with Antigen. Gives the page to open in the browser. */
+    suspend fun startSignIn(baseUrl: String): Result<String> = try {
+        val (pending, page) = api.startSignIn(normalizeBaseUrl(baseUrl))
+        withContext(Dispatchers.Default) { sessionStore.savePending(pending) }
+        Result.success(page)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
+    /** Antigen sent the browser back to the app, at the address [returned]. */
+    suspend fun finishSignIn(returned: String): Result<Unit> {
         var issued: Session? = null
         return try {
-            val clientId = api.fetchGoogleClientId(normalized)
-            val idToken = requestIdToken(clientId)
-            val token = api.exchangeGoogleIdToken(normalized, idToken, deviceName)
-            val session = Session(normalized, token)
+            val pending = withContext(Dispatchers.Default) { sessionStore.takePending() }
+                ?: throw VtodoApiException(null, "That sign-in is out of date. Try again.")
+            val token = api.finishSignIn(pending, codeFrom(returned, pending), deviceName)
+            val session = Session(pending.baseUrl, token)
             issued = session
             api.fetchStatuses(session)
             sessionStore.save(session)
