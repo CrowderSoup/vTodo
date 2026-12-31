@@ -41,8 +41,14 @@ pub struct Visit {
     priv counts: Vec<SidebarCountRow>
 }
 
+/// The answer to `visit`: who is asking, or no workspace to be in.
+pub enum Entered {
+    Ready(Visit, cf.Answers)
+    NoWorkspace
+}
+
 /// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
-pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+pub fn visit_enter(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> Entered needs { cf.Vars } fails { cf.Stop } {
     let to_sign_in = page_login_redirect(ctx)
     if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: to_sign_in } }
     let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
@@ -56,10 +62,18 @@ pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, c
     let projects = answers.rows<SidebarProjectRow>()?
     let counts = answers.rows<SidebarCountRow>()?
     let active = active_space(of, vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
-    let active = active ?? fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) }
+    let .Some(active) = active else { return .NoWorkspace }
     let zone = if zone_valid(visitor.timezone) { visitor.timezone.clone() } else { "UTC" }
     let today = epoch_to_wall(zone, ctx.now_ms / 1000)[0..10].clone()
-    (Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts }, answers)
+    .Ready(Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts }, answers)
+}
+
+/// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
+pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+    match visit_enter(ctx, mut trip, more)? {
+        .Ready(v, a) => (v, a),
+        .NoWorkspace => fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) },
+    }
 }
 
 priv fn session_key_of(ctx: PageCtx) -> str { sha256_hex(ctx.session_token) }
@@ -95,7 +109,9 @@ priv fn workspaces_of_account(account: sql.Query) -> sql.Query {
 /// The workspace a request is about: the one it names, then the session's, then the person's own.
 priv fn active_space(spaces: Vec<Space>, named: str, stored: i64) -> Option<Space> {
     if named.len() > 0 {
-        for s in spaces { if named == "${s.id}" { return .Some(s.clone()) } }
+        if !is_ascii_digits(named) { return .None }
+        let .Some(wanted) = parse_ascii_i64(named) else { return .None }
+        for s in spaces { if s.id == wanted { return .Some(s.clone()) } }
         return .None
     }
     let own: Option<Space> = .None
@@ -119,10 +135,13 @@ pub fn Visit.space(v: Visit, id: i64) -> Option<Space> {
 /// The session as it is after this, when that is different.
 priv fn Visit.session_after(v: Visit) -> Option<str> {
     let data = v.visitor.session_data.clone()
-    if v.ctx.workspace_header.len() == 0 && stored_space(data) != v.active.id { data = json_put(data, "active_workspace_id", json_num(v.active.id)) }
+    if vsuite.trim(v.ctx.workspace_header).len() == 0 && stored_space(data) != v.active.id { data = json_put(data, "active_workspace_id", json_num(v.active.id)) }
     if v.shows_messages && has_arg(parse_json(data) ?? std.json.Value.Null, "_messages") { data = json_without(data, "_messages") }
     if data == v.visitor.session_data { .None } else { .Some(data) }
 }
+
+/// Whether this request changes the session.
+pub fn Visit.session_changed(v: Visit) -> bool { v.session_after() is .Some(_) }
 
 /// What to write of the session.
 pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
@@ -152,13 +171,19 @@ pub fn Visit.shell(v: Visit) -> Shell {
     }
 }
 
-/// Their own workspace first, and the others by name. Projects go by name, like Postgres sorted them.
-priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
-    let spaces: Vec<ViewWorkspace> = []
-    for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
+/// The projects of their workspaces, by name, like Postgres sorted them.
+pub fn Visit.sorted_projects(v: Visit) -> Vec<MyWorkProject> {
     let projects: Vec<MyWorkProject> = []
     for p in v.projects { projects.push(MyWorkProject { id: p.id, ws_id: p.workspace_id, name: p.name.clone(), color: p.color.clone(), key: collate_key(p.name) }) }
     projects.sort_by { (a: MyWorkProject, b: MyWorkProject) -> std.Ordering => name_order(a.key, a.id, b.key, b.id) }
+    projects
+}
+
+/// Their own workspace first, and the others by name.
+priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
+    let spaces: Vec<ViewWorkspace> = []
+    for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
+    let projects = v.sorted_projects()
     let out: Vec<NavSpace> = []
     for s in sort_spaces(spaces) {
         let items: Vec<NavProject> = []

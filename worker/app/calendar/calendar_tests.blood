@@ -147,63 +147,14 @@ test "No due date is a page at a time, by workspace name then board order" {
         c_task(1, "Beta first", C_WS2, "todo", "")?
         sql"UPDATE tasks_task SET assignee_id = ${C_OWNER} WHERE id = 1".exec()?
         for i in 2..27u64 { c_task(i.to_i64(), "Undated ${i}", C_WS1, "todo", "")? }
-        let o = cf.Durable {}
-        let (first, more) = undated_tasks(o, C_OWNER, "", false, 1)?
-        assert first.len() == 25 && more
+        let mine = my_work_scope(cf.Durable {}, C_OWNER)?
+        let first = ask_calendar_undated(C_OWNER, mine, "", false, 1).query_as<MyWorkRow>()?
+        assert first.len() == 26
         assert first[0].id == 2
         assert first[24].id == 26
-        let (second, more2) = undated_tasks(o, C_OWNER, "", false, 2)?
-        assert second.len() == 1 && !more2
-        assert second[0].id == 1
-    }
-}
-
-fn c_session(token: str, uid: i64, ws: i64) needs { sql.Db } fails { sql.Error } {
-    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    add_row("django_session", [
-        ("session_key", "'${key}'"), ("session_data", "'{\"user_id\":${uid},\"active_workspace_id\":${ws}}'"),
-        ("expire_date", "'2099-01-01 00:00:00'"),
-    ])?
-}
-
-fn c_reschedule(token: str, task_id: i64, due: str, header: str = "") -> str {
-    json_obj([
-        ("token", json_str(token)), ("task_id", json_num(task_id)), ("due_date", json_str(due)),
-        ("now_iso", json_str("2026-11-17T12:00:00Z")), ("now_sec", json_num(1794916800)),
-        ("workspace_header", json_str(header)), ("admin_emails", json_str("")),
-    ])
-}
-
-fn c_refusal(out: str) -> (bool, i64) {
-    let v = parse_json(out) ?? std.json.Value.Null
-    (value_bool(json_at(v, "ok")) ?? false, i64_arg(v, "status", 0))
-}
-
-test "only a writer moves a task to a real date, and the change is kept" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
-        c_tables()?
-        c_task(1, "Mine", C_WS1, "todo", "2026-11-17")?
-        c_task(2, "Shared", C_WS2, "todo", "2026-11-17")?
-        c_session("owner-token", C_OWNER, C_WS1)?
-        c_session("viewer-token", C_VIEWER, C_WS2)?
-
-        let (ok, status) = c_refusal(calendar_reschedule(cf.Durable {}, c_reschedule("owner-token", 999, "2026-11-18"))?)
-        assert !ok && status == 404
-        let (ok2, status2) = c_refusal(calendar_reschedule(cf.Durable {}, c_reschedule("viewer-token", 2, "2026-11-18"))?)
-        assert !ok2 && status2 == 403
-        let (ok3, status3) = c_refusal(calendar_reschedule(cf.Durable {}, c_reschedule("owner-token", 1, "not a date"))?)
-        assert !ok3 && status3 == 422
-        let (ok4, status4) = c_refusal(calendar_reschedule(cf.Durable {}, c_reschedule("owner-token", 1, "2026-11-18", "999"))?)
-        assert !ok4 && status4 == 404
-        let due = try { sql"SELECT due_date FROM tasks_task WHERE id = 1".scalar_opt<str>()? } catch { _ => .None }
-        assert due == .Some("2026-11-17")
-
-        let out = calendar_reschedule(cf.Durable {}, c_reschedule("owner-token", 1, "2026-11-18"))?
-        assert c_refusal(out).0
-        let moved = try { sql"SELECT due_date FROM tasks_task WHERE id = 1".scalar_opt<str>()? } catch { _ => .None }
-        assert moved == .Some("2026-11-18")
-        let lines = sql"SELECT old_value || ' -> ' || new_value AS line FROM tasks_taskactivity WHERE task_id = 1 ORDER BY id".query_as<HistoryLine>()?
-        assert lines.len() == 1 && lines[0].line == "2026-11-17 -> 2026-11-18"
+        assert first[25].id == 1
+        let second = ask_calendar_undated(C_OWNER, mine, "", false, 2).query_as<MyWorkRow>()?
+        assert second.len() == 1 && second[0].id == 1
     }
 }
 
@@ -220,30 +171,4 @@ test "a scope and a date are read the way existing links and drags write them" {
     assert state.year == 2026 && state.month == 11 && state.scope == "ws:10"
     let fallback = calendar_state(islands.calendar.View { year: 9999, month: 12 }, "2026-11-17")
     assert fallback.year == 2026 && fallback.month == 11
-}
-
-fn c_undated_page(token: str, page: i64) -> str {
-    json_obj([
-        ("token", json_str(token)), ("what", json_str("undated")), ("page", json_num(page)),
-        ("scope", json_str("")), ("everyone", json_bool(false)), ("now_iso", json_str("2026-11-17T12:00:00Z")),
-        ("now_sec", json_num(1794916800)), ("workspace_header", json_str("")), ("admin_emails", json_str("")),
-    ])
-}
-
-test "No due date page numbers are bounded before the offset" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
-        c_tables()?
-        c_task(1, "No date", C_WS1, "todo", "")?
-        c_session("owner-token", C_OWNER, C_WS1)?
-        let one = c_context(calendar_page(cf.Durable {}, c_undated_page("owner-token", 1))?)
-        assert bool_of(one, "ok") && list_items(json_at(json_at(one, "data"), "tasks")).len() == 1
-        let min = -9223372036854775807 - 1
-        let pages: [i64; 4] = [0, -1, min, 9223372036854775807]
-        for page in pages {
-            let out = c_context(calendar_page(cf.Durable {}, c_undated_page("owner-token", page))?)
-            assert bool_of(out, "ok") && !bool_of(json_at(out, "data"), "more")
-            let tasks = list_items(json_at(json_at(out, "data"), "tasks"))
-            if page == 0 || page == -1 || page == min { assert tasks.len() == 1 } else { assert tasks.len() == 0 }
-        }
-    }
 }

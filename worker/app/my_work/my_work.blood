@@ -16,18 +16,23 @@ priv fn Visit.my_work_in(v: Visit, mut a: cf.Answers) -> MyWork fails { cf.Stop 
     my_work_of(rows, later, v.my_work_scope().writable, v.today)
 }
 
-priv fn Visit.my_work_scope(v: Visit) -> MyWorkScope {
+pub fn Visit.my_work_scope(v: Visit) -> MyWorkScope {
     let ids: Vec<i64> = []
     let solo: Vec<i64> = []
     let writable: Vec<i64> = []
     let names: Vec<MyWorkName> = []
+    let spaces: Vec<WorkspaceAccess> = []
     for s in v.spaces {
         ids.push(s.id)
         if s.is_solo { solo.push(s.id) }
         if s.can_write() { writable.push(s.id) }
         names.push(MyWorkName { id: s.id, key: collate_key(s.name) })
+        spaces.push(WorkspaceAccess {
+            ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(),
+            can_write: s.can_write(), can_admin: false,
+        })
     }
-    MyWorkScope { ids: std.json.encode<Vec<i64>>(ids), solo: std.json.encode<Vec<i64>>(solo), writable, ranks: name_ranks(mut names) }
+    MyWorkScope { ids: std.json.encode<Vec<i64>>(ids), solo: std.json.encode<Vec<i64>>(solo), writable, ranks: name_ranks(mut names), spaces }
 }
 
 /// GET /my-work/
@@ -53,7 +58,7 @@ pub fn my_work_asked(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.
             v.my_work_answer(.Work(my_work_work(v.my_work_in(mut a)?)))
         }
         .Later(later) => later_page(ctx, mut trip, std.num.clamp(later.page, 1, 100_000_000))?,
-        .Complete { task_id } => complete_task(ctx, mut trip, task_id)?,
+        .Complete { task_id } => my_work_complete(ctx, mut trip, task_id)?,
     }
 }
 
@@ -78,14 +83,11 @@ priv fn later_page(ctx: PageCtx, mut trip: cf.Trip, page: i64) -> cf.Response ne
 }
 
 /// Ticks a task off, whichever of their workspaces it is in.
-priv fn complete_task(ctx: PageCtx, mut trip: cf.Trip, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+priv fn my_work_complete(ctx: PageCtx, mut trip: cf.Trip, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let (v, a) = visit(ctx, mut trip, ask_move(id, "done"))?
-    let move_ = move_in(mut a)? ?? return v.my_work_refused(404)
-    let space = v.space(move_.task.workspace_id) ?? return v.my_work_refused(404)
-    if !space.can_write() { return v.my_work_refused(403) }
-    let by = Mover { person: v.visitor.id, now: request_time(ctx.req), today: v.today.clone() }
-    let writes = move_.writes("done", by, mut trip) ?? return v.my_work_refused(500)
-    writes.append_move(v.keep_session())
-    let after = change_tasks([move_.at], mut trip, writes, v.ask_my_work())?
-    v.my_work_answer(.Done { work: my_work_work(v.my_work_in(mut after)?), title: move_.task.title.clone() })
+    let then = v.ask_my_work()
+    match complete_task(ctx, mut trip, v, mut a, then)? {
+        .Refused(status) => v.my_work_refused(status),
+        .Done { title, answers } => v.my_work_answer(.Done { work: my_work_work(v.my_work_in(mut answers)?), title }),
+    }
 }
