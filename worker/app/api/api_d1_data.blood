@@ -1,0 +1,208 @@
+/// Queries for the API on D1.
+namespace vtodo
+
+@derive(sql.Row)
+struct ApiProjectCountRow {
+    pub project_id: Option<i64>
+    pub n: i64
+}
+
+@derive(sql.Row)
+struct ApiSoloRow {
+    pub n: i64
+}
+
+/// The agents of a person, by id.
+pub fn ask_api_agents(account: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.parent_id.of("u")} = (${account}) AND ${u.kind.of("u")} = 'agent' ORDER BY ${u.id.of("u")}"
+}
+
+/// People who can work in `ws`, or agents of theirs.
+pub fn ask_api_assignees(ws: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    let m = MembershipRow.c()
+    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${ws}) AND ${m.role.of("m")} IN ('owner', 'member')"
+    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${u.id.of("u")} IN (${members.clone()}) OR (${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${members}))) ORDER BY ${u.id.of("u")}"
+}
+
+/// The custom fields of `ws`, in their order.
+pub fn ask_api_fields(ws: sql.Query) -> sql.Query {
+    let f = TaskFieldRow.c()
+    sql"SELECT ${TaskFieldRow.cols_as("f")} FROM ${TaskFieldRow.table()} f WHERE ${f.workspace_id.of("f")} = (${ws}) ORDER BY ${f.order.of("f")}, ${f.id.of("f")}"
+}
+
+/// The statuses of `ws`, in their order.
+pub fn ask_api_statuses(ws: sql.Query) -> sql.Query {
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) ORDER BY ${s.order.of("s")}, ${s.id.of("s")}"
+}
+
+/// One status of `ws` by its slug.
+pub fn ask_api_status_by_slug(ws: sql.Query, slug: str) -> sql.Query {
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) AND ${s.slug.of("s")} = $slug LIMIT 1"
+}
+
+/// The projects of `ws`, by id, optionally with the archived ones.
+pub fn ask_api_projects(ws: sql.Query, archived: bool) -> sql.Query {
+    let p = ProjectRow.c()
+    if archived {
+        return sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) ORDER BY ${p.id.of("p")}"
+    }
+    let no = false
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) AND ${p.is_archived.of("p")} = $no ORDER BY ${p.id.of("p")}"
+}
+
+/// Open tasks per project of `ws`.
+pub fn ask_api_project_counts(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT ${t.project_id.of("t")} AS project_id, COUNT(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 AND ${t.project_id.of("t")} IS NOT NULL GROUP BY ${t.project_id.of("t")}"
+}
+
+/// One project by its id.
+pub fn ask_api_project(id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${p.id} = $id LIMIT 1"
+}
+
+/// One project of `ws` by its id.
+pub fn ask_api_project_in(ws: sql.Query, id: i64) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.id.of("p")} = $id AND ${p.workspace_id.of("p")} = (${ws}) LIMIT 1"
+}
+
+/// How many people are members of `ws`.
+pub fn ask_api_member_count(ws: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws})"
+}
+
+/// The names of all people, for task JSON.
+pub fn ask_api_people() -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${u.id} AS id, ${u.username} AS username, ${u.display_name} AS display_name FROM ${PersonRow.table()} ORDER BY ${u.id}"
+}
+
+/// One person by id.
+pub fn ask_api_person(id: i64) -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${u.id} = $id LIMIT 1"
+}
+
+
+@derive(sql.Row)
+pub struct AskIdRow {
+    pub id: i64
+}
+
+@derive(sql.Row)
+pub struct ActivityJoinRow {
+    pub id: i64
+    pub task_pk: i64
+    pub task_id: Option<i64>
+    pub actor_id: Option<i64>
+    pub source: str
+    pub action: str
+    pub field: str
+    pub old_value: str
+    pub new_value: str
+    pub created_at: str
+    pub dn: Option<str>
+    pub un: Option<str>
+    pub field_name: Option<str>
+}
+
+/// Whether task `id` exists in `ws`.
+pub fn ask_task_exists_in(ws: sql.Query, id: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id FROM ${TaskRow.table()} WHERE ${t.id} = $id AND ${t.workspace_id} = (${ws}) LIMIT 1"
+}
+
+/// One task's history in `ws`, with the actor's names and the field's name when the field is known.
+pub fn ask_task_activity(ws: sql.Query, id: i64) -> sql.Query {
+    let a = TaskActivityRow.c()
+    let u = PersonRow.c()
+    let f = TaskFieldRow.c()
+    let field_id = sql"CASE WHEN ${a.field.of("a")} LIKE 'field:%' THEN CAST(substr(${a.field.of("a")}, 7) AS INTEGER) ELSE NULL END"
+    sql"SELECT ${a.id.of("a")} AS id, ${a.task_pk.of("a")} AS task_pk, ${a.task_id.of("a")} AS task_id, ${a.actor_id.of("a")} AS actor_id, ${a.source.of("a")} AS source, ${a.action.of("a")} AS action, ${a.field.of("a")} AS field, ${a.old_value.of("a")} AS old_value, ${a.new_value.of("a")} AS new_value, ${a.created_at.of("a")} AS created_at, ${u.display_name.of("u")} AS dn, ${u.username.of("u")} AS un, ${f.name.of("f")} AS field_name FROM ${TaskActivityRow.table()} a LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.actor_id.of("a")} LEFT JOIN ${TaskFieldRow.table()} f ON ${f.id.of("f")} = ${field_id} WHERE ${a.workspace_id.of("a")} = (${ws}) AND (${a.task_id.of("a")} = $id OR ${a.task_pk.of("a")} = $id) ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
+}
+
+/// The comments of a task, oldest first.
+pub fn ask_task_comments(task_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    sql"SELECT ${TaskCommentRow.cols()} FROM ${TaskCommentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.created_at}, ${c.id}"
+}
+
+
+@derive(sql.Row)
+pub struct NextIdRow {
+    pub id: i64
+}
+
+/// The next id the table's AUTOINCREMENT would give.
+pub fn ask_next_id(table_name: str) -> sql.Query {
+    sql"SELECT COALESCE((SELECT MAX(seq) FROM sqlite_sequence WHERE name = $table_name), 0) + 1 AS id"
+}
+
+/// The active projects of `ws`, by id.
+pub fn ask_active_projects(ws: sql.Query) -> sql.Query {
+    let p = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.workspace_id.of("p")} = (${ws}) AND ${p.is_archived.of("p")} = 0 ORDER BY ${p.id.of("p")}"
+}
+
+/// The revisions of the tasks in one project, for a project delete.
+pub fn ask_project_tasks(pid: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision FROM ${TaskRow.table()} WHERE ${t.project_id} = $pid ORDER BY ${t.id}"
+}
+
+
+@derive(sql.Row)
+pub struct AskFileRow {
+    pub file_id: str
+}
+
+/// A comment with the task it is on, for deleting it.
+pub fn ask_comment_delete_row(comment_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    let t = TaskRow.c()
+    let cols = sql"${c.id.of("c")} AS id, ${c.task_id.of("c")} AS task_id, ${c.author_id.of("c")} AS author_id, ${t.workspace_id.of("t")} AS workspace_id, ${t.user_id.of("t")} AS task_user_id"
+    sql"SELECT ${cols} FROM ${TaskCommentRow.table()} c JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${c.task_id.of("c")} WHERE ${c.id.of("c")} = $comment_id LIMIT 1"
+}
+
+/// The files attached to a comment, in order.
+pub fn ask_comment_attachment_files(comment_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.comment_id} = $comment_id ORDER BY ${a.id}"
+}
+
+/// Every dependency touching a task of `ws`.
+pub fn ask_workspace_links(ws: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let blocker_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws.clone()})"
+    let blocked_ids = sql"SELECT id FROM ${TaskRow.table()} WHERE workspace_id = (${ws.clone()})"
+    sql"SELECT ${TaskLinkRow.cols_as("d")} FROM ${TaskLinkRow.table()} d WHERE ${d.blocker_id.of("d")} IN (${blocker_ids}) OR ${d.blocked_id.of("d")} IN (${blocked_ids}) ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+/// The files on a task, in order.
+pub fn ask_task_attachment_files(task_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.task_id} = $task_id ORDER BY ${a.id}"
+}
+
+/// The revisions of the tasks of a workspace, for a reorder.
+pub fn ask_workspace_task_revisions(ws: sql.Query) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id} AS id, revision FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) ORDER BY ${t.id}"
+}
+
+
+/// The open copy a repeating task already has waiting, if any.
+pub fn ask_open_copy(pk: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let me = sql"SELECT title, recurrence_days, recurrence_from, workspace_id FROM ${TaskRow.table()} WHERE id = $pk"
+    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = (SELECT title FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_days.of("t")} = (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_from.of("t")} = (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
+}
