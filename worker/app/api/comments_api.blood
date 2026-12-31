@@ -15,8 +15,8 @@ pub fn comments_list(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
     let viewer = i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let task_id = i64_arg(args.clone(), "task_id", 0)
-    let mut_ws = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, viewer)? }
-    if mut_ws <= 0 || membership_role(o, viewer, mut_ws)? == "" { return json_err("workspace_not_found") }
+    let mut_ws = if ws_hdr > 0 { ws_hdr } else { personal_ws(viewer)? }
+    if mut_ws <= 0 || membership_role(viewer, mut_ws)? == "" { return json_err("workspace_not_found") }
     let tr = o.sql("SELECT id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [int_value(task_id), int_value(mut_ws)])?
     if tr.len() == 0 { return json_err("task_not_found") }
     let rows = o.sql("SELECT id, task_id, author_id, body, created_at FROM tasks_taskcomment WHERE task_id = ? ORDER BY created_at, id", [int_value(task_id)])?
@@ -30,9 +30,9 @@ pub fn comment_task_check(o: cf.Durable, args_json: str) -> str needs { sql.Db, 
     let user = i64_arg(args.clone(), "user_id", 0)
     let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
     let task_id = i64_arg(args.clone(), "task_id", 0)
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(user)? }
     if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
+    let role = membership_role(user, active)?
     if role.len() == 0 { return json_err("workspace_not_found") }
     if !role_can_write(role) { return json_err("forbidden") }
     let tr = o.sql("SELECT id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [int_value(task_id), int_value(active)])?
@@ -48,7 +48,7 @@ pub fn comment_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let body = str_arg(args.clone(), "body", "")
     let source = str_arg(args.clone(), "source", "api")
     let now = str_arg(args.clone(), "now", "")
-    let role = membership_role(o, actor, ws)?
+    let role = membership_role(actor, ws)?
     if role.len() == 0 { return json_err("workspace_not_found") }
     if !role_can_write(role) { return json_err("forbidden") }
     let tr = o.sql("SELECT id, user_id, workspace_id FROM tasks_task WHERE id = ? AND workspace_id = ? LIMIT 1", [int_value(task_id), int_value(ws)])?
@@ -56,7 +56,7 @@ pub fn comment_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let task_owner = if tr[0].is_null("user_id") { 0 } else { tr[0].int("user_id") }
     o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [text_value(body.clone()), text_value(now.clone()), int_value(task_id), int_value(actor)])?
     let cid = last_row_id()?
-    add_activity(o, task_id, task_id, task_owner, ws, actor, source, "commented", "", "", "$cid", now.clone())?
+    add_activity(task_id, task_id, task_owner, ws, actor, source, "commented", "", "", "$cid", now.clone())?
     let row = o.sql("SELECT id, task_id, author_id, body, created_at FROM tasks_taskcomment WHERE id = ?", [int_value(cid)])?
     let comment = if row.len() > 0 { comment_json(o, row[0].clone()) } else { "{}".clone() }
     let data = "${comment[0..comment.len() - 1]},\"attachments\":[]}"
@@ -72,9 +72,9 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     let comment_id = i64_arg(args.clone(), "comment_id", 0)
     let source = str_arg(args.clone(), "source", "api")
     let now = str_arg(args.clone(), "now", "")
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, actor)? }
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(actor)? }
     if active <= 0 { return json_err("workspace_not_found") }
-    let role = membership_role(o, actor, active)?
+    let role = membership_role(actor, active)?
     if role.len() == 0 { return json_err("workspace_not_found") }
     if !role_can_write(role) { return json_err("forbidden") }
     let rows = o.sql("SELECT c.id AS id, c.task_id AS task_id, c.author_id AS author_id, t.workspace_id AS workspace_id, t.user_id AS task_user_id FROM tasks_taskcomment c JOIN tasks_task t ON t.id = c.task_id WHERE c.id = ?", [int_value(comment_id)])?
@@ -84,7 +84,7 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     if role != "owner" && author != actor { return json_err("comment_forbidden") }
     let task_id = row.int("task_id")
     let task_owner = if row.is_null("task_user_id") { 0 } else { row.int("task_user_id") }
-    add_activity(o, task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now.clone())?
+    add_activity(task_id, task_id, task_owner, active, actor, source, "comment_deleted", "", "", "$comment_id", now.clone())?
     queue_comment_attachments(comment_id, now.clone())?
     o.exec("DELETE FROM tasks_taskcomment WHERE id = ?", [int_value(comment_id)])?
     let _ = live_emit(o, active, "comment".clone(), "deleted".clone(), comment_id, now.clone())?

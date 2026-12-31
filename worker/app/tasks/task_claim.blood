@@ -51,7 +51,7 @@ fn requested_lease(args: std.json.Value) -> Option<i64> {
     if !has_arg(args.clone(), "lease_seconds") { return .Some(900) }
     let v = json_at(args.clone(), "lease_seconds")
     if v is .Null { return .Some(900) }
-    let secs: i64 = match v.clone() {
+    let secs = match v.clone() {
         .Number { value } => match lease_number(value.text.clone()) {
             .Some(x) => x,
             .None => return .None,
@@ -59,7 +59,7 @@ fn requested_lease(args: std.json.Value) -> Option<i64> {
         .Str { value } => {
             let s = vsuite.trim(value.clone())
             if s.len() == 0 { return .Some(900) }
-            let is_float: bool = false
+            let is_float = false
             for i in 0..s.len() {
                 let c = s.byte(i)
                 if c == 46 || c == 101 || c == 69 { is_float = true }
@@ -78,7 +78,7 @@ fn requested_lease(args: std.json.Value) -> Option<i64> {
 /// Claims a task for the actor, refusing while another live claim holds it.
 pub fn claim_task_by(o: cf.Durable, ask: TaskClaim) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
     let lease = clamp_lease(ask.lease_seconds)
-    let t = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
+    let t = task_for_write(ask.task_id, ask.actor_id, ask.workspace_id)?
     let ws = t.workspace_id
     let holder = t.claimed_by_id ?? 0
     let exp = t.claim_expires_at ?? ""
@@ -95,7 +95,7 @@ pub fn claim_task_by(o: cf.Durable, ask: TaskClaim) -> TaskRow needs { sql.Db, c
     save_task_claim(ask.task_id, ask.actor_id, until)?
     if !renewing {
         let owner = t.user_id ?? 0
-        add_activity(o, ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "claimed", "", "", "", ask.now.clone())?
+        add_activity(ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "claimed", "", "", "", ask.now.clone())?
     }
     let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now.clone())?
     let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
@@ -104,7 +104,7 @@ pub fn claim_task_by(o: cf.Durable, ask: TaskClaim) -> TaskRow needs { sql.Db, c
 
 /// Clears a task's claim; an agent can't release someone else's live claim.
 pub fn release_task_by(o: cf.Durable, ask: TaskRelease) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let t = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
+    let t = task_for_write(ask.task_id, ask.actor_id, ask.workspace_id)?
     let ws = t.workspace_id
     let holder = t.claimed_by_id ?? 0
     let exp = t.claim_expires_at ?? ""
@@ -117,7 +117,7 @@ pub fn release_task_by(o: cf.Durable, ask: TaskRelease) -> TaskRow needs { sql.D
     clear_task_claim(ask.task_id)?
     if held {
         let owner = t.user_id ?? 0
-        add_activity(o, ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "released", "", "", "", ask.now.clone())?
+        add_activity(ask.task_id, ask.task_id, owner, ws, ask.actor_id, ask.source.clone(), "released", "", "", "", ask.now.clone())?
         let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now.clone())?
     }
     let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
@@ -127,11 +127,7 @@ pub fn release_task_by(o: cf.Durable, ask: TaskRelease) -> TaskRow needs { sql.D
 /// Takes the first claimable task assigned to the actor, or nothing when none is.
 pub fn claim_next_for(o: cf.Durable, ask: TaskClaimNext) -> Option<TaskRow> needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
     let lease = clamp_lease(ask.lease_seconds)
-    let ws = if ask.workspace_id > 0 { ask.workspace_id } else { personal_ws(o, ask.actor_id)? }
-    if ws <= 0 { fail task_no("workspace_not_found") }
-    let role = membership_role(o, ask.actor_id, ws)?
-    if role.len() == 0 { fail task_no("workspace_not_found") }
-    if !role_can_write(role) { fail task_no("forbidden") }
+    let ws = active_workspace_for_write(ask.actor_id, ask.workspace_id)?
     for tid in claim_candidates(ws, ask.actor_id, ask.now.clone())? {
         let claim = TaskClaim {
             task_id: tid, actor_id: ask.actor_id, workspace_id: ws,
@@ -162,7 +158,7 @@ pub fn claim_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stora
         source: source, now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
     }
     let row = try { claim_task_by(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     json_ok([("task", task_json_mine(o, row, user_id, now, .None)?)])
@@ -180,7 +176,7 @@ pub fn release_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sto
         source: source, now: now.clone(),
     }
     let row = try { release_task_by(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     json_ok([("task", task_json_mine(o, row, user_id, now, .None)?)])
@@ -199,7 +195,7 @@ pub fn claim_next_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.
         source: source, now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
     }
     let found = try { claim_next_for(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     match found {

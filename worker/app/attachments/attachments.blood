@@ -83,9 +83,9 @@ struct AttachmentAccess {
 }
 
 fn attachment_access(o: cf.Durable, user: i64, ws_hdr: i64, require_write: bool) -> Result<AttachmentAccess, str> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user)? }
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(user)? }
     if active <= 0 { return .Err("workspace_not_found") }
-    let role = membership_role(o, user, active)?
+    let role = membership_role(user, active)?
     if role.len() == 0 { return .Err("workspace_not_found") }
     if require_write && !role_can_write(role) { return .Err("forbidden") }
     .Ok(AttachmentAccess { active: active, role: role })
@@ -135,7 +135,7 @@ fn attachment_save(o: cf.Durable, item: NewAttachment) -> i64 needs { sql.Db, cf
     let comment_arg: Option<i64> = if comment_id > 0 { .Some(comment_id) } else { .None }
     let uploader_arg: Option<i64> = if actor > 0 { .Some(actor) } else { .None }
     let aid = sql"INSERT INTO ${AttachmentRow.table()} (${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES (${file_id}, ${original_name}, ${content_type}, ${size}, ${now}, ${comment_arg}, ${task_id}, ${uploader_arg}, ${workspace_id}, ${vupload_owner}) RETURNING ${c.id}".returning_one<AttachmentNewId>()?.id
-    add_activity(o, task_id, task_id, owner_id, workspace_id, actor, source, "attached", "", "", original_name, now.clone())?
+    add_activity(task_id, task_id, owner_id, workspace_id, actor, source, "attached", "", "", original_name, now.clone())?
     let _ = live_emit(o, workspace_id, "attachment", "created", aid, now)?
     aid
 }
@@ -322,7 +322,7 @@ pub fn attachment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, c
     let .Some(task) = attachment_task_row(row.task_id, active)? else { return json_err("attachment_not_found") }
     let uploader = row.uploaded_by_id ?? 0
     if !role_can_admin(access.role) && uploader != user { return json_err("attachment_forbidden") }
-    add_activity(o, row.task_id, row.task_id, task.user_id ?? 0, active, user, source, "attachment_deleted", "", row.original_name, "", now.clone())?
+    add_activity(row.task_id, row.task_id, task.user_id ?? 0, active, user, source, "attachment_deleted", "", row.original_name, "", now.clone())?
     queue_file_deletion(row.file_id, now.clone())?
     let _ = AttachmentRow.delete(att_id)?
     let _ = live_emit(o, active, "attachment", "deleted", att_id, now)?

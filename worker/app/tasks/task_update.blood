@@ -43,191 +43,294 @@ fn assignee_missing(id: i64) -> TaskRefused {
     TaskRefused { code: "assignee_missing", message: "Invalid pk \"${id}\" - object does not exist." }
 }
 
-/// Saves an edit, its history, field values and status move, and tells the open pages.
-pub fn update_task(o: cf.Durable, ask: TaskEdit) -> TaskEditResult needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
-    let task = task_for_write(o, ask.task_id, ask.actor_id, ask.workspace_id)?
-    let task_id = task.id
-    let ws = task.workspace_id
-    let old_title = task.title.clone()
-    let old_notes = task.notes.clone()
-    let old_due_date = task.due_date ?? ""
-    let old_due_time = task.due_time ?? ""
-    let old_dur = task.duration_minutes ?? -1
-    let old_rec = task.recurrence_days ?? -1
-    let old_rec_from = task.recurrence_from.clone()
-    let old_tags = task.tags.clone()
-    let old_tags_text = tags_text(old_tags.clone())
-    let old_project = task.project_id ?? 0
-    let old_assignee = task.assignee_id ?? 0
-    let old_arch = task.is_archived
-    let old_owner = task.user_id ?? 0
+struct TaskEditBefore {
+    title: str
+    notes: str
+    due_date: str
+    due_time: str
+    duration: i64
+    recurrence_days: i64
+    recurrence_from: str
+    tags: str
+    project_id: i64
+    assignee_id: i64
+    is_archived: bool
+    owner_id: i64
+}
 
-    let title = old_title.clone()
+struct TaskEditAfter {
+    title: str
+    notes: str
+    due_date: str
+    due_time: str
+    duration: i64
+    recurrence_days: i64
+    recurrence_from: str
+    tags: str
+    project_id: i64
+    assignee_id: i64
+    is_archived: bool
+    move_to: str
+}
+
+fn task_edit_before(task: TaskRow) -> TaskEditBefore {
+    let due_date = match task.due_date { .Some(d) => d.clone(), .None => "".clone() }
+    let due_time = match task.due_time { .Some(t) => t.clone(), .None => "".clone() }
+    TaskEditBefore {
+        title: task.title.clone(), notes: task.notes.clone(),
+        due_date: due_date, due_time: due_time,
+        duration: task.duration_minutes ?? -1, recurrence_days: task.recurrence_days ?? -1,
+        recurrence_from: task.recurrence_from.clone(), tags: task.tags.clone(),
+        project_id: task.project_id ?? 0, assignee_id: task.assignee_id ?? 0,
+        is_archived: task.is_archived, owner_id: task.user_id ?? 0,
+    }
+}
+
+fn edited_title(ask: TaskEdit, old_title: str) -> str fails { TaskRefused } {
     match ask.title {
         .Some(raw) => {
             let x = vsuite.trim(raw)
             if x.len() == 0 { fail task_no("title_blank") }
             if std.text.char_count(x.clone()) > 500 { fail task_no("title_too_long") }
-            title = x
+            x
         },
-        .None => {},
+        .None => old_title.clone(),
     }
-    let notes = old_notes.clone()
-    match ask.notes { .Some(raw) => { notes = vsuite.trim(raw) }, .None => {} }
+}
 
-    let due_date = old_due_date.clone()
-    match ask.due_date {
-        .Unchanged => {},
-        .Clear => { due_date = "".clone() },
+fn edited_notes(ask: TaskEdit, old_notes: str) -> str {
+    match ask.notes { .Some(raw) => vsuite.trim(raw), .None => old_notes.clone() }
+}
+
+fn edited_due(ask: TaskEdit, old_date: str, old_time: str) -> (str, str) fails { TaskRefused } {
+    let due_date = match ask.due_date {
+        .Unchanged => old_date.clone(),
+        .Clear => "".clone(),
         .Set(v) => {
             let x = vsuite.trim(v)
             if x.len() > 0 && !is_iso_date(x.clone()) { fail task_no("bad_due_date") }
-            due_date = x
+            x
         },
     }
-    let due_time = old_due_time.clone()
-    match ask.due_time {
-        .Unchanged => {},
-        .Clear => { due_time = "".clone() },
+    let due_time = match ask.due_time {
+        .Unchanged => old_time.clone(),
+        .Clear => "".clone(),
         .Set(v) => {
             let raw = vsuite.trim(v)
-            if raw.len() == 0 { due_time = "".clone() } else {
+            if raw.len() == 0 { "".clone() } else {
                 let .Some(norm) = clean_time(raw.clone()) else { fail task_no("bad_due_time") }
                 if !is_time(norm.clone()) { fail task_no("bad_due_time") }
-                due_time = norm
+                norm
             }
         },
     }
-    if due_date.len() == 0 { due_time = "".clone() }
+    if due_date.len() == 0 { (due_date, "".clone()) } else { (due_date, due_time) }
+}
 
-    let duration = old_dur
+fn edited_duration(ask: TaskEdit, old_duration: i64) -> i64 fails { TaskRefused } {
     match ask.duration_minutes {
-        .Unchanged => {},
-        .Clear => { duration = -1 },
+        .Unchanged => old_duration,
+        .Clear => -1,
         .Set(d) => {
             if d < 0 { fail task_no("bad_duration_low") }
             if d > 32767 { fail task_no("bad_duration") }
-            duration = d
+            d
         },
     }
-    let rec = old_rec
+}
+
+fn edited_recurrence_days(ask: TaskEdit, old_days: i64) -> i64 fails { TaskRefused } {
     match ask.recurrence_days {
-        .Unchanged => {},
-        .Clear => { rec = -1 },
+        .Unchanged => old_days,
+        .Clear => -1,
         .Set(d) => {
             if d < 0 { fail task_no("bad_recurrence_days_low") }
             if d > 32767 { fail task_no("bad_recurrence_days") }
-            rec = d
+            d
         },
     }
-    let rec_from = old_rec_from.clone()
+}
+
+fn edited_recurrence_from(ask: TaskEdit, old_from: str) -> str fails { TaskRefused } {
     match ask.recurrence_from {
         .Some(x) => {
             if x != "completion" && x != "due_date" {
                 fail TaskRefused { code: "bad_recurrence_from", message: "\"${x}\" is not a valid choice." }
             }
-            rec_from = x.clone()
+            x.clone()
         },
-        .None => {},
+        .None => old_from.clone(),
     }
-    let tags = old_tags.clone()
-    match ask.tags { .Some(x) => { tags = x.clone() }, .None => {} }
+}
 
-    let project = old_project
+fn edited_tags(ask: TaskEdit, old_tags: str) -> str {
+    match ask.tags { .Some(x) => x.clone(), .None => old_tags.clone() }
+}
+
+fn edited_project(ws: i64, ask: TaskEdit, old_project: i64) -> i64 needs { sql.Db } fails { TaskRefused, sql.Error } {
     match ask.project_id {
-        .Unchanged => {},
-        .Clear => { project = 0 },
+        .Unchanged => old_project,
+        .Clear => 0,
         .Set(pid) => {
             if pid <= 0 { fail project_missing(pid) }
             let .Some(pr) = ProjectRow.find(pid)? else { fail project_missing(pid) }
             if pr.workspace_id != ws { fail task_no("bad_project") }
             if pr.is_archived && pid != old_project { fail task_no("project_archived") }
-            project = pid
+            pid
         },
     }
-    let assignee = old_assignee
+}
+
+fn edited_assignee(ws: i64, ask: TaskEdit, old_assignee: i64) -> i64 needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
     match ask.assignee_id {
-        .Unchanged => {},
-        .Clear => { assignee = 0 },
+        .Unchanged => old_assignee,
+        .Clear => 0,
         .Set(aid) => {
             if aid <= 0 { fail assignee_missing(aid) }
             let .Some(_) = PersonRow.find(aid)? else { fail assignee_missing(aid) }
-            if !can_be_assigned(o, ws, aid)? { fail task_no("bad_assignee") }
-            assignee = aid
+            if !can_be_assigned(ws, aid)? { fail task_no("bad_assignee") }
+            aid
         },
     }
-    let arch = old_arch
-    match ask.is_archived { .Some(b) => { arch = b }, .None => {} }
+}
 
-    let move_to = ""
-    let status = task.status.clone()
+fn edited_archived(ask: TaskEdit, old_archived: bool) -> bool {
+    match ask.is_archived { .Some(b) => b, .None => old_archived }
+}
+
+fn edited_move_status(ws: i64, ask: TaskEdit, old_status: str) -> str needs { sql.Db } fails { TaskRefused, sql.Error } {
     match ask.status {
         .Some(raw) => {
             let x = vsuite.trim(raw)
             if x.len() == 0 || is_done_status(ws, x.clone())? is .None {
                 fail TaskRefused { code: "invalid_status", message: "'${x}' is not a valid status for this task." }
             }
-            if x != status { move_to = x.clone() }
+            if x != old_status { x } else { "".clone() }
         },
-        .None => {},
+        .None => "".clone(),
     }
+}
 
-    let max_act = max_activity_id()?
-    let edited = TaskRow {
-        title: title.clone(),
-        notes: notes.clone(),
-        due_date: if due_date.len() > 0 { .Some(due_date.clone()) } else { .None },
-        due_time: if due_time.len() > 0 { .Some(due_time.clone()) } else { .None },
-        duration_minutes: if duration < 0 { .None } else { .Some(duration) },
-        tags: tags.clone(),
-        project_id: if project > 0 { .Some(project) } else { .None },
-        assignee_id: if assignee > 0 { .Some(assignee) } else { .None },
-        recurrence_days: if rec < 0 { .None } else { .Some(rec) },
-        recurrence_from: rec_from.clone(),
-        is_archived: arch,
-        updated_at: ask.now.clone(),
+fn task_edit_after(ws: i64, task: TaskRow, ask: TaskEdit) -> TaskEditAfter needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let title = edited_title(ask, task.title.clone())?
+    let notes = edited_notes(ask, task.notes.clone())
+    let (due_date, due_time) = edited_due(ask, task.due_date ?? "", task.due_time ?? "")?
+    let duration = edited_duration(ask, task.duration_minutes ?? -1)?
+    let recurrence_days = edited_recurrence_days(ask, task.recurrence_days ?? -1)?
+    let recurrence_from = edited_recurrence_from(ask, task.recurrence_from.clone())?
+    let tags = edited_tags(ask, task.tags.clone())
+    let project_id = edited_project(ws, ask, task.project_id ?? 0)?
+    let assignee_id = edited_assignee(ws, ask, task.assignee_id ?? 0)?
+    let is_archived = edited_archived(ask, task.is_archived)
+    let move_to = edited_move_status(ws, ask, task.status.clone())?
+    TaskEditAfter {
+        title: title, notes: notes, due_date: due_date, due_time: due_time, duration: duration,
+        recurrence_days: recurrence_days, recurrence_from: recurrence_from, tags: tags,
+        project_id: project_id, assignee_id: assignee_id, is_archived: is_archived, move_to: move_to,
+    }
+}
+
+fn task_edit_row(task: TaskRow, after: TaskEditAfter, now: str) -> TaskRow {
+    TaskRow {
+        title: after.title.clone(),
+        notes: after.notes.clone(),
+        due_date: if after.due_date.len() > 0 { .Some(after.due_date.clone()) } else { .None },
+        due_time: if after.due_time.len() > 0 { .Some(after.due_time.clone()) } else { .None },
+        duration_minutes: if after.duration < 0 { .None } else { .Some(after.duration) },
+        tags: after.tags.clone(),
+        project_id: if after.project_id > 0 { .Some(after.project_id) } else { .None },
+        assignee_id: if after.assignee_id > 0 { .Some(after.assignee_id) } else { .None },
+        recurrence_days: if after.recurrence_days < 0 { .None } else { .Some(after.recurrence_days) },
+        recurrence_from: after.recurrence_from.clone(),
+        is_archived: after.is_archived,
+        updated_at: now.clone(),
         ..task.clone()
     }
-    save_task_edit(edited)?
+}
 
-    if old_title != title { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "title", old_title, title.clone(), ask.now.clone())? }
-    if old_notes != notes { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "notes", "", "", ask.now.clone())? }
-    if old_due_date != due_date { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "due_date", old_due_date, due_date.clone(), ask.now.clone())? }
-    if old_due_time != due_time { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "due_time", old_due_time, due_time.clone(), ask.now.clone())? }
-    if old_dur != duration { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "duration_minutes", if old_dur < 0 { "" } else { "$old_dur" }, if duration < 0 { "" } else { "$duration" }, ask.now.clone())? }
-    if old_tags != tags { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "tags", old_tags_text, tags_text(tags.clone()), ask.now.clone())? }
-    if old_project != project { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "project", project_name_of(old_project)?, project_name_of(project)?, ask.now.clone())? }
-    if old_assignee != assignee { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "assignee", person_display_name(old_assignee)?, person_display_name(assignee)?, ask.now.clone())? }
-    if old_rec != rec { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "recurrence_days", if old_rec < 0 { "" } else { "$old_rec" }, if rec < 0 { "" } else { "$rec" }, ask.now.clone())? }
-    if old_rec_from != rec_from { add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), "updated", "recurrence_from", old_rec_from, rec_from.clone(), ask.now.clone())? }
-    if old_arch != arch {
-        let act = if arch { "archived" } else { "unarchived" }
-        add_activity(o, task_id, task_id, old_owner, ws, ask.actor_id, ask.source.clone(), act, "", "", "", ask.now.clone())?
+fn add_edit_activity(task: TaskRow, before: TaskEditBefore, ask: TaskEdit, action: str, field: str, old: str, new: str) needs { sql.Db } fails { sql.Error } {
+    add_activity(task.id, task.id, before.owner_id, task.workspace_id, ask.actor_id, ask.source.clone(), action, field, old, new, ask.now.clone())?
+}
+
+fn record_edit_history(task: TaskRow, before: TaskEditBefore, after: TaskEditAfter, ask: TaskEdit) needs { sql.Db } fails { sql.Error } {
+    if before.title != after.title {
+        add_edit_activity(task, before, ask, "updated", "title", before.title.clone(), after.title.clone())?
     }
-
-    if ask.field_values is .Some(_) || ask.field_reasons is .Some(_) {
-        let values: str = (ask.field_values ?? "{}").clone()
-        let reasons: str = (ask.field_reasons ?? "{}").clone()
-        let field_ask = TaskFieldSet { task_id: task_id, values: values, reasons: reasons, actor_id: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), history: true }
-        try { let _ = write_task_fields(o, field_ask)? } catch {
-            TaskRefused { message: msg, .. } => {
-                delete_activity_after(max_act)?
-                save_task_edit(task.clone())?
-                fail TaskRefused { code: "field_error", message: msg }
-            },
-            _ => ?,
-        }
+    if before.notes != after.notes {
+        add_edit_activity(task, before, ask, "updated", "notes", "", "")?
     }
+    if before.due_date != after.due_date {
+        add_edit_activity(task, before, ask, "updated", "due_date", before.due_date.clone(), after.due_date.clone())?
+    }
+    if before.due_time != after.due_time {
+        add_edit_activity(task, before, ask, "updated", "due_time", before.due_time.clone(), after.due_time.clone())?
+    }
+    if before.duration != after.duration {
+        let old = if before.duration < 0 { "".clone() } else { "${before.duration}" }
+        let new = if after.duration < 0 { "".clone() } else { "${after.duration}" }
+        add_edit_activity(task, before, ask, "updated", "duration_minutes", old, new)?
+    }
+    if before.tags != after.tags {
+        add_edit_activity(task, before, ask, "updated", "tags", tags_text(before.tags.clone()), tags_text(after.tags.clone()))?
+    }
+    if before.project_id != after.project_id {
+        add_edit_activity(task, before, ask, "updated", "project", project_name_of(before.project_id)?, project_name_of(after.project_id)?)?
+    }
+    if before.assignee_id != after.assignee_id {
+        add_edit_activity(task, before, ask, "updated", "assignee", person_display_name(before.assignee_id)?, person_display_name(after.assignee_id)?)?
+    }
+    if before.recurrence_days != after.recurrence_days {
+        let old = if before.recurrence_days < 0 { "".clone() } else { "${before.recurrence_days}" }
+        let new = if after.recurrence_days < 0 { "".clone() } else { "${after.recurrence_days}" }
+        add_edit_activity(task, before, ask, "updated", "recurrence_days", old, new)?
+    }
+    if before.recurrence_from != after.recurrence_from {
+        add_edit_activity(task, before, ask, "updated", "recurrence_from", before.recurrence_from.clone(), after.recurrence_from.clone())?
+    }
+    if before.is_archived != after.is_archived {
+        let action = if after.is_archived { "archived" } else { "unarchived" }
+        add_edit_activity(task, before, ask, action, "", "", "")?
+    }
+}
 
-    if move_to.len() > 0 {
-        try { move_task_apply(o, task_id, ask.actor_id, move_to.clone(), ask.source.clone(), ask.now.clone(), ask.local_date.clone())? } catch {
+fn apply_edit_fields(task: TaskRow, ask: TaskEdit, max_activity: i64) needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    if ask.field_values is .None && ask.field_reasons is .None { return }
+    let field_ask = TaskFieldSet {
+        task_id: task.id,
+        values: (ask.field_values ?? "{}").clone(),
+        reasons: (ask.field_reasons ?? "{}").clone(),
+        actor_id: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), history: true,
+    }
+    try { let _ = write_task_fields(field_ask)? } catch {
+        TaskRefused { message: msg, .. } => {
+            // Undo the row update and the activity rows (keeping Postgres' sequence gaps).
+            delete_activity_after(max_activity)?
+            save_task_edit(task.clone())?
+            fail TaskRefused { code: "field_error", message: msg }
+        },
+        _ => ?,
+    }
+}
+
+/// Saves an edit, its history, field values and status move, and tells the open pages.
+pub fn update_task(o: cf.Durable, ask: TaskEdit) -> TaskEditResult needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let task = task_for_write(ask.task_id, ask.actor_id, ask.workspace_id)?
+    let task_id = task.id
+    let ws = task.workspace_id
+    let before = task_edit_before(task.clone())
+    let after = task_edit_after(ws, task.clone(), ask)?
+    let max_activity = max_activity_id()?
+    save_task_edit(task_edit_row(task.clone(), after, ask.now.clone()))?
+    record_edit_history(task.clone(), before, after, ask)?
+    apply_edit_fields(task.clone(), ask, max_activity)?
+    if after.move_to.len() > 0 {
+        try { move_task_apply(o, task_id, ask.actor_id, after.move_to.clone(), ask.source.clone(), ask.now.clone(), ask.local_date.clone())? } catch {
             TaskRefused { .. } => {},
             _ => ?,
         }
     }
-
-    let mine: Option<bool> = if old_assignee != assignee {
-        .Some(is_task_mine(o, ask.actor_id, old_owner, old_assignee, ws)?)
+    let mine: Option<bool> = if before.assignee_id != after.assignee_id {
+        .Some(is_task_mine(ask.actor_id, before.owner_id, before.assignee_id, ws)?)
     } else { .None }
     let .Some(saved) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
     let _ = live_emit(o, ws, "task", "updated", task_id, ask.now.clone())?
@@ -245,8 +348,8 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
     let local_default = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
     let local_date = str_arg(args.clone(), "local_date", local_default)
     let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
-    try { let _ = task_for_write(o, task_id, actor_id, workspace_id)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+    try { let _ = task_for_write(task_id, actor_id, workspace_id)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     let title: Option<str> = if has_arg(args.clone(), "title") {
@@ -308,7 +411,7 @@ pub fn task_update(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Stor
         is_archived: is_archived, field_values: field_values, field_reasons: field_reasons,
     }
     let done = try { update_task(o, ask)? } catch {
-        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
         _ => ?,
     }
     json_ok([("task", task_json_mine(o, done.task, actor_id, now, done.mine)?)])
