@@ -4,54 +4,84 @@
 namespace vtodo
 
 pub fn web_action(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
-    let .Some(req) = read_action_request(args_json.clone()) else {
-        return action_answer_text(ActionAnswer.RawFailed { code: "bad_json".clone() })
+    let .Some(req) = read_action_request(args_json) else {
+        return action_answer_text(ActionAnswer.RawFailed { code: "bad_json" })
     }
-    match web_test_action(o, req.clone())? {
+    match web_test_action(o, req)? {
         .Some(out) => return out,
         .None => {},
     }
-    let .Some(caller) = action_caller(o, req.clone())? else {
-        return action_answer_text(ActionAnswer.Failed { status: 401, message: "login".clone() })
+    let answer = try { run_web_action(o, move req, args_json)? } catch {
+        Refused { status, message } => {
+            if status == 0 {
+                ActionAnswer.RawFailed { code: message }
+            } else {
+                ActionAnswer.Failed { status: status, message: message }
+            }
+        },
+        _ => ?,
     }
-    let receipt = web_receipt_key("web_action", caller.uid, args_json.clone())
+    action_answer_text(move answer)
+}
+
+fn run_web_action(o: cf.Durable, move req: ActionRequest, args_json: str) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { Refused, sql.Error, cf.BindingError } {
+    let .Some(caller) = action_caller(o, req)? else {
+        fail Refused { status: 401, message: "login" }
+    }
+    let receipt = web_receipt_key("web_action", caller.uid, args_json)
     if receipt.len() > 0 {
-        match receipt_get(o, receipt.clone())? {
-            .Some(prior) => return prior,
+        match receipt_get(o, receipt)? {
+            .Some(prior) => return ActionAnswer.Replay(json_text(prior)),
             .None => {},
         }
     }
     if req.method == "OPTIONS" {
-        return action_answer_text(ActionAnswer.Options { allow: req.allowed.clone() })
+        return ActionAnswer.Options { allow: req.allowed }
     }
-    if !action_method_allowed(req.allowed.clone(), req.method.clone()) {
-        return action_answer_text(ActionAnswer.NotAllowed { allow: req.allowed.clone() })
+    if !action_method_allowed(req.allowed, req.method) {
+        return ActionAnswer.NotAllowed { allow: req.allowed }
     }
-    let .Some(who) = action_who(o, caller, req.clone())? else {
-        return action_answer_text(ActionAnswer.Failed { status: 404, message: "No such workspace.".clone() })
+    let .Some(who) = action_who(o, caller, req)? else {
+        fail Refused { status: 404, message: "No such workspace." }
     }
-    who.receipt = receipt.clone()
-    let answer = match req.action.clone() {
-        "comment_after_files" | "comment_create" | "comment_delete" => action_comments(o, who, req)?,
-        "filter" | "filter_add_tag" | "filter_exclude_tag" | "layout" | "group_toggle" => action_filter(o, mut who, req)?,
-        "saved_filter_save" | "saved_filter_load" | "saved_filter_delete" => action_saved_view(o, mut who, req)?,
-        "lane_hide" => action_lane_hide(o, mut who, req)?,
-        "panel_create" => if req.method == "GET" || req.method == "HEAD" { action_panel_view(o, who, req)? } else { action_panel_create(o, who, req)? },
-        "panel_update" => action_panel_update(o, who, req)?,
-        "view_panel" | "view_panel_edit" | "view_panel_create" => action_panel_view(o, who, req)?,
-        "task_move" => action_task_move(o, who, req)?,
-        "task_delete" => action_task_delete(o, who, req)?,
-        "task_workspace" => action_task_workspace(o, who, req)?,
-        "archive_done" => action_archive_done(o, who, req)?,
-        "dependency" => action_dependency(o, who, req)?,
-        "bulk" | "list_move_workspace" => action_bulk_change(o, who, req)?,
-        "reorder" => action_reorder(o, who, req)?,
-        _ => ActionAnswer.Failed { status: 404, message: "Not found.".clone() },
+    let .Some(kind) = req.action else {
+        fail Refused { status: 404, message: "Not found." }
     }
-    let kept = action_answer_kept(answer)
-    let out = action_answer_text(move answer)
-    if kept && receipt.len() > 0 {
-        receipt_put(o, receipt, out.clone(), req.now_iso.clone())?
+    let answer = dispatch_action(o, mut who, kind, req)?
+    if receipt.len() > 0 && action_answer_kept(answer) {
+        let out = action_answer_text(answer)
+        receipt_put(o, receipt, out, req.now_iso)?
+        return ActionAnswer.Replay(json_text(out))
     }
-    out
+    answer
+}
+
+fn dispatch_action(o: cf.Durable, mut who: ActionWho, kind: ActionKind, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    match kind {
+        .Filter => action_filter(o, mut who, req)?,
+        .FilterAddTag => action_filter_add_tag(o, mut who, req)?,
+        .FilterExcludeTag => action_filter_exclude_tag(o, mut who, req)?,
+        .Layout => action_layout(o, mut who, req)?,
+        .GroupToggle => action_group_toggle(o, mut who, req)?,
+        .SavedFilterSave => action_saved_view_save(o, who, req)?,
+        .SavedFilterLoad => action_saved_view_load(o, mut who, req)?,
+        .SavedFilterDelete => action_saved_view_delete(o, who, req)?,
+        .LaneHide => action_lane_hide(o, mut who, req)?,
+        .ArchiveDone => action_archive_done(o, who, req)?,
+        .PanelCreate => if req.method == "GET" || req.method == "HEAD" { action_view_panel_create(o, who, req)? } else { action_panel_create(o, who, req)? },
+        .PanelUpdate => action_panel_update(o, who, req)?,
+        .ViewPanel => action_view_panel(o, who, req)?,
+        .ViewPanelEdit => action_view_panel_edit(o, who, req)?,
+        .ViewPanelCreate => action_view_panel_create(o, who, req)?,
+        .TaskMove => action_task_move(o, who, req)?,
+        .TaskDelete => action_task_delete(o, who, req)?,
+        .TaskWorkspace => action_task_workspace(o, who, req)?,
+        .Dependency => action_dependency(o, who, req)?,
+        .CommentCreate => action_comment_create(o, who, req)?,
+        .CommentDelete => action_comment_delete(o, who, req)?,
+        .CommentAfterFiles => action_comment_after_files(o, who, req)?,
+        .Bulk => action_bulk(o, who, req)?,
+        .ListMoveWorkspace => action_list_move_workspace(o, who, req)?,
+        .Reorder => action_reorder(o, who, req)?,
+    }
 }

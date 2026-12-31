@@ -65,20 +65,16 @@ pub struct TaskUpdateAsk {
     pub task_id: i64 = 0
     pub actor_id: i64 = 0
     pub workspace_id: i64 = 0
-    pub title: Option<str> = .None
-    pub notes: Option<str> = .None
-    pub set_due_date: bool = false
-    pub due_date: Option<str> = .None
-    pub set_recurrence_days: bool = false
-    pub recurrence_days: Option<i64> = .None
-    pub recurrence_from: Option<str> = .None
-    pub tags: Option<Vec<str>> = .None
-    pub set_assignee: bool = false
-    pub assignee_id: Option<i64> = .None
-    pub set_project: bool = false
-    pub project_id: Option<i64> = .None
-    pub custom_fields: Option<JsonText> = .None
-    pub field_reasons: Option<JsonText> = .None
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub notes: std.FieldPatch<str> = .Unchanged
+    pub due_date: std.FieldPatch<str> = .Unchanged
+    pub recurrence_days: std.FieldPatch<i64> = .Unchanged
+    pub recurrence_from: std.FieldPatch<str> = .Unchanged
+    pub tags: std.FieldPatch<Vec<str>> = .Unchanged
+    pub assignee_id: std.FieldPatch<i64> = .Unchanged
+    pub project_id: std.FieldPatch<i64> = .Unchanged
+    pub custom_fields: std.FieldPatch<JsonText> = .Unchanged
+    pub field_reasons: std.FieldPatch<JsonText> = .Unchanged
     pub source: str = "web"
     pub now: str = ""
     pub now_epoch: i64 = 0
@@ -159,20 +155,20 @@ pub struct ReorderResult {
 }
 
 fn decode_call<T: std.Json>(out: str) -> T fails { cf.BindingError } {
-    read_as<T>(parse_json(out.clone()) ?? std.json.Value.Null)?
+    read_as<T>(parse_json(out) ?? std.json.Value.Null)?
 }
 
 fn opt_str_json(v: Option<str>) -> str {
     match v {
         .Some(x) => json_str(x),
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
 fn opt_num_json(v: Option<i64>) -> str {
     match v {
         .Some(x) => json_num(x),
-        .None => "null".clone(),
+        .None => "null",
     }
 }
 
@@ -190,6 +186,30 @@ pub fn web_task_create(o: cf.Durable, ask: TaskCreateAsk) -> TaskCreateResult ne
     decode_call<TaskCreateResult>(task_create(o, cargs)?)?
 }
 
+fn push_text_patch(mut pairs: Vec<(str, str)>, key: str, patch: std.FieldPatch<str>, clear: str) {
+    match patch {
+        .Unchanged => {},
+        .Clear => pairs.push((key.clone(), clear.clone())),
+        .Set { value } => pairs.push((key.clone(), json_str(value))),
+    }
+}
+
+fn push_num_patch(mut pairs: Vec<(str, str)>, key: str, patch: std.FieldPatch<i64>, clear: str) {
+    match patch {
+        .Unchanged => {},
+        .Clear => pairs.push((key.clone(), clear.clone())),
+        .Set { value } => pairs.push((key.clone(), json_num(value))),
+    }
+}
+
+fn push_raw_patch(mut pairs: Vec<(str, str)>, key: str, patch: std.FieldPatch<JsonText>, clear: str) {
+    match patch {
+        .Unchanged => {},
+        .Clear => pairs.push((key.clone(), clear.clone())),
+        .Set { value } => pairs.push((key.clone(), value.text.clone())),
+    }
+}
+
 pub fn web_task_update(o: cf.Durable, ask: TaskUpdateAsk) -> TaskWriteResult needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let pairs: Vec<(str, str)> = [
         ("user_id", json_num(ask.actor_id)), ("actor_id", json_num(ask.actor_id)),
@@ -197,34 +217,21 @@ pub fn web_task_update(o: cf.Durable, ask: TaskUpdateAsk) -> TaskWriteResult nee
         ("source", json_str(ask.source)), ("now", json_str(ask.now)),
         ("now_epoch", json_num(ask.now_epoch)), ("local_date", json_str(ask.local_date)),
     ]
-    if ask.set_due_date { pairs.push(("due_date", opt_str_json(ask.due_date))) }
-    if ask.set_recurrence_days { pairs.push(("recurrence_days", opt_num_json(ask.recurrence_days))) }
-    match ask.recurrence_from.clone() {
-        .Some(v) => pairs.push(("recurrence_from", json_str(v))),
-        .None => {},
+    let null = "null"
+    push_text_patch(mut pairs, "due_date", ask.due_date, null)
+    push_num_patch(mut pairs, "recurrence_days", ask.recurrence_days, null)
+    push_text_patch(mut pairs, "recurrence_from", ask.recurrence_from, null)
+    match ask.tags {
+        .Unchanged => {},
+        .Clear => pairs.push(("tags", "[]")),
+        .Set { value } => pairs.push(("tags", json_strings(value))),
     }
-    match ask.tags.clone() {
-        .Some(v) => pairs.push(("tags", json_strings(v))),
-        .None => {},
-    }
-    match ask.title.clone() {
-        .Some(v) => pairs.push(("title", json_str(v))),
-        .None => {},
-    }
-    match ask.notes.clone() {
-        .Some(v) => pairs.push(("notes", json_str(v))),
-        .None => {},
-    }
-    if ask.set_assignee { pairs.push(("assignee_id", opt_num_json(ask.assignee_id))) }
-    if ask.set_project { pairs.push(("project_id", opt_num_json(ask.project_id))) }
-    match ask.custom_fields.clone() {
-        .Some(v) => pairs.push(("custom_fields", v.text)),
-        .None => {},
-    }
-    match ask.field_reasons.clone() {
-        .Some(v) => pairs.push(("field_reasons", v.text)),
-        .None => {},
-    }
+    push_text_patch(mut pairs, "title", ask.title, null)
+    push_text_patch(mut pairs, "notes", ask.notes, null)
+    push_num_patch(mut pairs, "assignee_id", ask.assignee_id, null)
+    push_num_patch(mut pairs, "project_id", ask.project_id, null)
+    push_raw_patch(mut pairs, "custom_fields", ask.custom_fields, null)
+    push_raw_patch(mut pairs, "field_reasons", ask.field_reasons, null)
     decode_call<TaskWriteResult>(task_update(o, json_obj(pairs))?)?
 }
 
@@ -248,7 +255,7 @@ pub fn web_task_delete(o: cf.Durable, ask: TaskDeleteAsk) -> TaskWriteResult nee
 
 pub fn web_move_tasks(o: cf.Durable, ask: MoveTasksAsk) -> MoveManyResult needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let id_parts: Vec<str> = []
-    for id in ask.task_ids.clone() { id_parts.push(json_num(id)) }
+    for id in ask.task_ids { id_parts.push(json_num(id)) }
     let pairs: Vec<(str, str)> = [
         ("actor_id", json_num(ask.actor_id)), ("target_workspace_id", json_num(ask.target_workspace_id)),
         ("source", json_str(ask.source)), ("now", json_str(ask.now)),
@@ -263,11 +270,11 @@ pub fn web_move_tasks(o: cf.Durable, ask: MoveTasksAsk) -> MoveManyResult needs 
 
 pub fn web_set_task_fields(o: cf.Durable, ask: SetFieldAsk) -> TaskWriteResult needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let key = "f${ask.field_id}"
-    let vals = json_obj([(key.clone(), json_str(ask.value.clone()))])
+    let vals = json_obj([(key, json_str(ask.value))])
     let args = json_obj([
-        ("task_id", json_num(ask.task_id)), ("values", vals), ("reasons", "{}".clone()),
+        ("task_id", json_num(ask.task_id)), ("values", vals), ("reasons", "{}"),
         ("actor_id", json_num(ask.actor_id)), ("source", json_str(ask.source)),
-        ("now", json_str(ask.now)), ("history", "true".clone()),
+        ("now", json_str(ask.now)), ("history", "true"),
     ])
     decode_call<TaskWriteResult>(set_task_fields(o, args)?)?
 }
@@ -285,7 +292,7 @@ pub fn web_reorder_tasks(o: cf.Durable, ask: ReorderAsk) -> ReorderResult needs 
     for entry in ask.order {
         match entry {
             .Number { text } => parts.push(text.clone()),
-            .Invalid => parts.push("-999999999".clone()),
+            .Invalid => parts.push("-999999999"),
         }
     }
     let args = json_obj([

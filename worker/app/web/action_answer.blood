@@ -1,4 +1,4 @@
-/// The typed answer of a web action, and the one place it becomes JSON for the Worker.
+/// The typed answer of a web action, the refusal rules raise, and the one place they become JSON.
 namespace vtodo
 
 /// JSON made elsewhere, passed on as it is.
@@ -7,6 +7,12 @@ pub struct JsonText {
 }
 
 pub fn json_text(text: str) -> JsonText { JsonText { text: text.clone() } }
+
+/// A rule turned the request away. `status` as the Worker shows it; 0 is a bare error code.
+pub struct Refused {
+    pub status: i64 = 0
+    pub message: str = ""
+}
 
 /// What an action refused with, or what it did.
 pub enum ActionAnswer {
@@ -20,6 +26,8 @@ pub enum ActionAnswer {
     NotAllowed { allow: str }
     /// Something was done; kept as a receipt.
     Done(ActionReply)
+    /// An answer already made JSON: a kept receipt given again, or saved for a repeat.
+    Replay(JsonText)
 }
 
 pub struct ActionReply {
@@ -89,90 +97,74 @@ pub fn action_answer_kept(a: ActionAnswer) -> bool {
     }
 }
 
-fn int_list(xs: Vec<i64>) -> str {
+fn paired_ints(xs: Vec<i64>) -> str {
     let parts: Vec<str> = []
     for x in xs { parts.push(json_num(x)) }
     json_list(parts)
 }
 
+fn push_text_field(mut pairs: Vec<(str, str)>, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), json_str(v))),
+        .None => {},
+    }
+}
+
+fn push_num_field(mut pairs: Vec<(str, str)>, key: str, value: Option<i64>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), json_num(v))),
+        .None => {},
+    }
+}
+
+fn push_raw_field(mut pairs: Vec<(str, str)>, key: str, value: Option<JsonText>) {
+    match value {
+        .Some(v) => pairs.push((key.clone(), v.text.clone())),
+        .None => {},
+    }
+}
+
 fn panel_reply_json(move p: PanelReply) -> str {
-    let pairs: Vec<(str, str)> = [("kind", json_str(p.kind.clone()))]
-    match p.mode {
-        .Some(v) => pairs.push(("mode", json_str(v))),
-        .None => {},
-    }
-    pairs.push(("task_id", json_num(p.task_id)))
-    match p.context {
-        .Some(v) => pairs.push(("context", v.text.clone())),
-        .None => {},
-    }
-    match p.comment_error {
-        .Some(v) => pairs.push(("comment_error", json_str(v))),
-        .None => {},
-    }
-    match p.form_error {
-        .Some(v) => pairs.push(("form_error", json_str(v))),
-        .None => {},
-    }
-    match p.link_error {
-        .Some(v) => pairs.push(("link_error", json_str(v))),
-        .None => {},
-    }
-    match p.toast {
-        .Some(v) => pairs.push(("toast", json_str(v))),
-        .None => {},
-    }
-    match p.task {
-        .Some(v) => pairs.push(("task", v.text.clone())),
-        .None => {},
-    }
-    match p.view {
-        .Some(v) => pairs.push(("view", json_str(v))),
-        .None => {},
-    }
-    match p.http_status {
-        .Some(v) => pairs.push(("http_status", json_num(v))),
-        .None => {},
-    }
+    let pairs: Vec<(str, str)> = [("kind", json_str(p.kind)), ("task_id", json_num(p.task_id))]
+    push_text_field(mut pairs, "mode", p.mode)
+    push_raw_field(mut pairs, "context", p.context)
+    push_text_field(mut pairs, "comment_error", p.comment_error)
+    push_text_field(mut pairs, "form_error", p.form_error)
+    push_text_field(mut pairs, "link_error", p.link_error)
+    push_text_field(mut pairs, "toast", p.toast)
+    push_raw_field(mut pairs, "task", p.task)
+    push_text_field(mut pairs, "view", p.view)
+    push_num_field(mut pairs, "http_status", p.http_status)
     if p.include_panel { pairs.push(("include_panel", "true")) }
     pairs.push(("session_changed", json_bool(p.session_changed)))
-    match p.comment_id {
-        .Some(v) => pairs.push(("comment_id", json_num(v))),
-        .None => {},
-    }
+    push_num_field(mut pairs, "comment_id", p.comment_id)
     match p.touched_pks {
-        .Some(v) => pairs.push(("touched_pks", int_list(v))),
+        .Some(v) => pairs.push(("touched_pks", paired_ints(v))),
         .None => {},
     }
-    match p.mywork {
-        .Some(v) => pairs.push(("mywork", v.text.clone())),
-        .None => {},
-    }
-    match p.calendar {
-        .Some(v) => pairs.push(("calendar", v.text.clone())),
-        .None => {},
-    }
-    match p.before_snapshot {
-        .Some(v) => pairs.push(("before_snapshot", v.text.clone())),
-        .None => {},
-    }
-    match p.target_name {
-        .Some(v) => pairs.push(("target_name", json_str(v))),
-        .None => {},
-    }
-    match p.target_id {
-        .Some(v) => pairs.push(("target_id", json_num(v))),
-        .None => {},
-    }
-    match p.project_id {
-        .Some(v) => pairs.push(("project_id", json_num(v))),
-        .None => {},
-    }
-    match p.project_name {
-        .Some(v) => pairs.push(("project_name", json_str(v))),
-        .None => {},
-    }
+    push_raw_field(mut pairs, "mywork", p.mywork)
+    push_raw_field(mut pairs, "calendar", p.calendar)
+    push_raw_field(mut pairs, "before_snapshot", p.before_snapshot)
+    push_text_field(mut pairs, "target_name", p.target_name)
+    push_num_field(mut pairs, "target_id", p.target_id)
+    push_num_field(mut pairs, "project_id", p.project_id)
+    push_text_field(mut pairs, "project_name", p.project_name)
     json_obj(pairs)
+}
+
+fn comment_files_json(c: CommentFilesReply) -> str {
+    json_obj([
+        ("kind", json_str("comment_files_pending")),
+        ("task_id", json_num(c.task_id)),
+        ("comment_id", json_num(c.comment_id)),
+        ("body", json_str(c.body)),
+        ("file_ids", json_strings(c.file_ids)),
+        ("pre_errors", json_strings(c.pre_errors)),
+        ("user_id", json_num(c.user_id)),
+        ("workspace_id", json_num(c.workspace_id)),
+        ("http_status", json_num(200)),
+        ("session_changed", json_bool(false)),
+    ])
 }
 
 fn reply_body_json(move b: ReplyBody) -> str {
@@ -188,18 +180,7 @@ fn reply_body_json(move b: ReplyBody) -> str {
             json_obj(pairs)
         },
         .Panel(p) => panel_reply_json(p),
-        .CommentFiles(c) => json_obj([
-            ("kind", json_str("comment_files_pending")),
-            ("task_id", json_num(c.task_id)),
-            ("comment_id", json_num(c.comment_id)),
-            ("body", json_str(c.body)),
-            ("file_ids", json_strings(c.file_ids)),
-            ("pre_errors", json_strings(c.pre_errors)),
-            ("user_id", json_num(c.user_id)),
-            ("workspace_id", json_num(c.workspace_id)),
-            ("http_status", json_num(200)),
-            ("session_changed", json_bool(false)),
-        ]),
+        .CommentFiles(c) => comment_files_json(c),
         .Bulk { kind, toast, done, trigger } => json_obj([
             ("kind", json_str(kind)),
             ("toast", json_str(toast)),
@@ -244,5 +225,6 @@ pub fn action_answer_text(move a: ActionAnswer) -> str {
             ("action", reply_body_json(r.body)),
             ("snapshot", r.snapshot.text),
         ]),
+        .Replay(t) => t.text,
     }
 }

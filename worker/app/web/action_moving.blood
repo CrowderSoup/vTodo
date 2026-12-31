@@ -7,22 +7,17 @@ pub struct MoveDestination {
     pub project_name: str = ""
 }
 
-pub enum DestinationOutcome {
-    Found(MoveDestination)
-    Refused { status: i64, message: str }
-}
-
-fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> DestinationOutcome needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let raw = vsuite.trim(raw_in.clone())
-    let dest_kind = "inbox".clone()
-    let dest_pk = raw.clone()
+fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> MoveDestination needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let raw = vsuite.trim(raw_in)
+    let kind = "inbox"
+    let pk = raw
     let colon = raw.find(":") ?? raw.len()
     if colon < raw.len() {
-        dest_kind = raw[0..colon].clone()
-        dest_pk = raw[colon + 1..raw.len()].clone()
+        kind = raw[0..colon]
+        pk = raw[colon + 1..raw.len()]
     }
-    if dest_kind == "inbox" {
-        let pt = vsuite.trim(dest_pk.clone())
+    if kind == "inbox" {
+        let pt = vsuite.trim(pk)
         let ok = pt.len() > 0
         if ok {
             for i in 0..pt.len() {
@@ -31,256 +26,233 @@ fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> Destination
                 if !allowed { ok = false }
             }
         }
-        if !ok { return DestinationOutcome.Refused { status: 400, message: "Pick a workspace to move to.".clone() } }
+        if !ok { fail Refused { status: 400, message: "Pick a workspace to move to." } }
         let wid = parse_int(pt, 0)
         let role = membership_role(o, uid, wid)?
-        if role == "" { return DestinationOutcome.Refused { status: 404, message: "No such workspace.".clone() } }
-        if !role_can_write(role) { return DestinationOutcome.Refused { status: 403, message: "You can't add tasks to that workspace.".clone() } }
-        return DestinationOutcome.Found(MoveDestination { ws: wid, project: 0, project_name: "" })
+        if role == "" { fail Refused { status: 404, message: "No such workspace." } }
+        if !role_can_write(role) { fail Refused { status: 403, message: "You can't add tasks to that workspace." } }
+        return MoveDestination { ws: wid, project: 0, project_name: "" }
     }
-    if dest_kind == "project" && is_digits(dest_pk.clone()) {
-        let pid = parse_int(dest_pk, 0)
-        let found_project = action_destination_project(pid)?
-        let .Some(pr) = found_project else { return DestinationOutcome.Refused { status: 404, message: "No such project.".clone() } }
+    if kind == "project" && is_digits(pk) {
+        let pid = parse_int(pk, 0)
+        let .Some(pr) = action_destination_project(pid)? else {
+            fail Refused { status: 404, message: "No such project." }
+        }
         let role = membership_role(o, uid, pr.workspace_id)?
-        if role == "" { return DestinationOutcome.Refused { status: 404, message: "No such workspace.".clone() } }
-        if !role_can_write(role) { return DestinationOutcome.Refused { status: 403, message: "You can't add tasks to that workspace.".clone() } }
-        return DestinationOutcome.Found(MoveDestination { ws: pr.workspace_id, project: pid, project_name: pr.name.clone() })
+        if role == "" { fail Refused { status: 404, message: "No such workspace." } }
+        if !role_can_write(role) { fail Refused { status: 403, message: "You can't add tasks to that workspace." } }
+        return MoveDestination { ws: pr.workspace_id, project: pid, project_name: pr.name }
     }
-    DestinationOutcome.Refused { status: 404, message: "No such project.".clone() }
+    fail Refused { status: 404, message: "No such project." }
 }
 
-pub fn action_task_move(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+fn plain_error_answer(status: i64, body: str) -> ActionAnswer {
+    ActionAnswer.Done(ActionReply {
+        status: 200,
+        body: .PlainError { http_status: status, body: body.clone() },
+        snapshot: JsonText {},
+    })
+}
+
+struct TaskMoveResult {
+    pub spawned: i64 = 0
+    pub field_problem: Option<str> = .None
+}
+
+fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, field_lane: str) -> TaskMoveResult needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let (kind, pk, value) = parse_lane_key(field_lane)
+    if !action_task_field_exists(who.ws, pk)? {
+        fail Refused { status: 404, message: "No TaskField matches the given query." }
     }
-    let form = req.form.clone()
-    let input = read_task_move(form)
+    let max_act = action_task_activity_max()?
+    let res = web_set_task_fields(o, SetFieldAsk {
+        task_id: task_id, field_id: pk, value: value, actor_id: who.uid,
+        source: "web", now: who.now.clone(),
+    })?
+    let _ = kind
+    if !res.ok {
+        return TaskMoveResult { spawned: 0, field_problem: .Some(res.message) }
+    }
+    if old_owner != who.uid { action_reassign_activity(max_act, old_owner, who.uid)? }
+    TaskMoveResult {}
+}
+
+fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) -> TaskMoveResult needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
+    let max_t = action_task_max_id()?
+    let res = web_task_move(o, TaskMoveAsk {
+        task_id: task_id, user_id: who.uid, workspace_id: who.ws, new_status: new_status.clone(),
+        source: "web", now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
+    })?
+    if !res.ok {
+        let err = res.error
+        if err == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+        if err == "task_not_found" { fail Refused { status: 404, message: "No Task matches the given query." } }
+        fail Refused { status: 422, message: "" }
+    }
+    let max_t2 = action_task_max_id()?
+    if max_t2 > max_t {
+        let _ = obj_fix_ical_uid(o, max_t2)?
+        return TaskMoveResult { spawned: max_t2, field_problem: .None }
+    }
+    TaskMoveResult {}
+}
+
+pub fn action_task_move(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_task_move(req.form)
     let task_id = input.task_id
-    let ws = who.ws
-    let .Some(task) = action_task_in_active(task_id, ws)? else {
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+    let .Some(task) = action_task_in_active(task_id, who.ws)? else {
+        fail Refused { status: 404, message: "No Task matches the given query." }
     }
     let old_owner: i64 = match task.user_id { .Some(v) => v, .None => 0 }
-    let stays_in_panel = input.stays_in_panel
-    let before_snap = JsonText {}
-    if who.view == "board" {
-        before_snap = page_snapshot(o, who.token.clone(), "board".clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), ws, task_id)?
-    }
-    let spawned: i64 = 0
-    let field_error = false
-    let field_err_msg = "".clone()
-    let (fl_kind, fl_pk, fl_val) = parse_lane_key(input.field_lane.clone())
-    if fl_kind == "field" && (who.view == "board" || who.view == "calendar") {
-        if !action_task_field_exists(ws, fl_pk)? {
-            return ActionAnswer.Failed { status: 404, message: "No TaskField matches the given query." }
-        }
-        let max_act = action_task_activity_max()?
-        let res = web_set_task_fields(o, SetFieldAsk {
-            task_id: task_id, field_id: fl_pk, value: fl_val, actor_id: who.uid,
-            source: "web".clone(), now: who.now.clone(),
-        })?
-        if !res.ok {
-            field_error = true
-            field_err_msg = res.message.clone()
-        } else if old_owner != who.uid {
-            action_reassign_activity(max_act, old_owner, who.uid)?
-        }
+    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
+    let (fl_kind, _, _) = parse_lane_key(input.field_lane)
+    let on_lane = fl_kind == "field" && (who.view == "board" || who.view == "calendar")
+    let moved = if on_lane {
+        move_by_field(o, who, task_id, old_owner, input.field_lane)?
     } else {
-        let max_t = action_task_max_id()?
-        let res = web_task_move(o, TaskMoveAsk {
-            task_id: task_id, user_id: who.uid, workspace_id: ws, new_status: input.new_status.clone(),
-            source: "web".clone(), now: who.now.clone(), now_epoch: who.now_epoch, local_date: who.local_date.clone(),
-        })?
-        if !res.ok {
-            let err = res.error.clone()
-            if err == "forbidden" { return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." } }
-            if err == "task_not_found" { return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." } }
-            return ActionAnswer.Failed { status: 422, message: "" }
-        }
-        let max_t2 = action_task_max_id()?
-        if max_t2 > max_t {
-            spawned = max_t2
-            let _ = obj_fix_ical_uid(o, spawned)?
-        }
+        move_by_status(o, who, task_id, input.new_status)?
     }
-    if field_error {
-        let msg = "${field_err_msg} Open the task to set it."
-        let trigger = action_json_header([("vtodoToast", json_quote(msg, true))])
-        return ActionAnswer.Done(ActionReply {
-            status: 200, body: .EmptyWithTrigger { trigger: trigger }, snapshot: JsonText {},
-        })
+    match moved.field_problem {
+        .Some(problem) => {
+            let trigger = action_json_header([("vtodoToast", json_quote("${problem} Open the task to set it.", true))])
+            return ActionAnswer.Done(ActionReply { status: 200, body: .EmptyWithTrigger { trigger: trigger }, snapshot: JsonText {} })
+        },
+        .None => {},
     }
     let pr = PanelReply {
-        kind: "task_move".clone(), task_id: task_id, view: .Some(who.view.clone()),
+        kind: "task_move", task_id: task_id, view: .Some(who.view.clone()),
         http_status: .Some(200), session_changed: false,
     }
-    if stays_in_panel {
-        let ctx = obj_task_ctx(o, who.uid, task_id, ws, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
-        pr.context = .Some(json_text(ctx))
-    }
-    let beside = beside_of(who)
-    let snapshot = add_page(o, beside, mut pr)?
+    if input.stays_in_panel { pr.context = .Some(json_text(who.task_panel(o, task_id)?)) }
+    let snapshot = who.add_page(o, mut pr)?
     if who.view == "board" {
         pr.before_snapshot = .Some(before_snap)
-        let pks: Vec<i64> = [task_id]
-        if spawned > 0 { pks.push(spawned) }
-        pr.touched_pks = .Some(pks)
+        let touched: Vec<i64> = [task_id]
+        if moved.spawned > 0 { touched.push(moved.spawned) }
+        pr.touched_pks = .Some(touched)
     }
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
 }
 
-pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
-    }
+pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let task_id = req.form.task_id()
-    let ws = who.ws
-    let .Some(_t) = action_task_in_active(task_id, ws)? else {
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+    if action_task_in_active(task_id, who.ws)? is .None {
+        fail Refused { status: 404, message: "No Task matches the given query." }
     }
-    let before_snap = JsonText {}
-    if who.view == "board" {
-        before_snap = page_snapshot(o, who.token.clone(), "board".clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), ws, task_id)?
-    }
+    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
     let files_before = action_attachment_file_ids_for_task(task_id)?
     let max_pending = action_pending_deletion_max()?
     let res = web_task_delete(o, TaskDeleteAsk {
-        task_id: task_id, actor_id: who.uid, workspace_id: ws, source: "web".clone(), now: who.now.clone(),
+        task_id: task_id, actor_id: who.uid, workspace_id: who.ws, source: "web", now: who.now.clone(),
     })?
     if !res.ok {
-        if res.error == "forbidden" { return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." } }
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
+        if res.error == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+        fail Refused { status: 404, message: "No Task matches the given query." }
     }
     action_queue_file_targets(files_before, max_pending)?
     let pr = PanelReply {
-        kind: "task_delete".clone(), task_id: task_id, view: .Some(who.view.clone()),
+        kind: "task_delete", task_id: task_id, view: .Some(who.view.clone()),
         http_status: .Some(200), session_changed: false,
     }
-    let beside = beside_of(who)
-    let snapshot = add_page(o, beside, mut pr)?
+    let snapshot = who.add_page(o, mut pr)?
     if who.view == "board" { pr.before_snapshot = .Some(before_snap) }
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
 }
 
-pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
-    }
-    let input = read_task_workspace(req.form.clone())
-    let task_id = input.task_id
+fn move_error_answer(err: str) -> ActionAnswer {
+    let body = "Pick a workspace to move to."
+    let status: i64 = 400
+    if err == "no_workspace" { body = "No such workspace."; status = 404 }
+    else if err == "no_project" { body = "No such project."; status = 404 }
+    else if err == "cannot_add" { body = "You can't add tasks to that workspace."; status = 403 }
+    else if err == "cannot_move_out" || err == "forbidden" { body = "You can't move tasks out of that workspace."; status = 403 }
+    plain_error_answer(status, body)
+}
+
+fn task_workspace_reply(o: cf.Durable, who: ActionWho, task_id: i64, dest: MoveDestination) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let here = who.ws
-    let .Some(_t) = action_task_in_active(task_id, here)? else {
-        return ActionAnswer.Failed { status: 404, message: "No Task matches the given query." }
-    }
-    let dest = match resolve_move_destination(o, who.uid, input.destination.clone())? {
-        .Found(d) => d,
-        .Refused { status, message } => {
-            return ActionAnswer.Done(ActionReply {
-                status: 200,
-                body: .PlainError { http_status: status, body: message },
-                snapshot: JsonText {},
-            })
-        },
-    }
-    let moved = web_move_tasks(o, MoveTasksAsk {
-        actor_id: who.uid, target_workspace_id: dest.ws,
-        project_id: if dest.project > 0 { .Some(dest.project) } else { .None },
-        source: "web".clone(), now: who.now.clone(), source_workspace_id: here, task_ids: [task_id],
-    })?
-    if !moved.ok {
-        let err = moved.error.clone()
-        let body = "Pick a workspace to move to.".clone()
-        let status: i64 = 400
-        if err == "no_workspace" { body = "No such workspace.".clone(); status = 404 }
-        else if err == "no_project" { body = "No such project.".clone(); status = 404 }
-        else if err == "cannot_add" { body = "You can't add tasks to that workspace.".clone(); status = 403 }
-        else if err == "cannot_move_out" || err == "forbidden" { body = "You can't move tasks out of that workspace.".clone(); status = 403 }
-        return ActionAnswer.Done(ActionReply {
-            status: 200,
-            body: .PlainError { http_status: status, body: body },
-            snapshot: JsonText {},
-        })
-    }
     let target_name = action_workspace_name(dest.ws)?
-    let place = if dest.project > 0 { dest.project_name.clone() } else { "Inbox".clone() }
-    let dest_name = if dest.ws == here { place.clone() } else { "${target_name} · ${place}" }
+    let place = if dest.project > 0 { dest.project_name } else { "Inbox" }
+    let dest_name = if dest.ws == here { place } else { "${target_name} · ${place}" }
     let msg = "Moved 1 task to ${dest_name}."
     let pr = PanelReply {
-        kind: "task_workspace".clone(), task_id: task_id, toast: .Some(msg),
+        kind: "task_workspace", task_id: task_id, toast: .Some(msg),
         http_status: .Some(200), session_changed: false,
     }
     if who.view == "my-work" || dest.ws == here {
-        let ctx = if dest.ws == here {
-            obj_task_ctx(o, who.uid, task_id, here, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
-        } else {
-            obj_task_ctx_any(o, who.uid, task_id, dest.ws, here, who.can_write, who.can_admin, who.session_doc.clone(), who.today.clone(), who.tz.clone(), who.now_iso.clone(), who.now_epoch, who.att_enabled)?
-        }
-        pr.context = .Some(json_text(ctx))
+        let context = if dest.ws == here { who.task_panel(o, task_id)? } else { who.task_panel_any(o, task_id, dest.ws)? }
+        pr.context = .Some(json_text(context))
     } else {
-        pr.mode = .Some("moved".clone())
-        pr.task = .Some(json_text(obj_task_json(o, task_id, dest.ws, who.uid, who.now_iso.clone())?))
-        pr.target_name = .Some(target_name.clone())
+        pr.mode = .Some("moved")
+        pr.task = .Some(json_text(obj_task_json(o, task_id, dest.ws, who.uid, who.now_iso)?))
+        pr.target_name = .Some(target_name)
         pr.target_id = .Some(dest.ws)
         pr.project_id = .Some(dest.project)
         pr.project_name = .Some(dest.project_name.clone())
     }
-    let beside = beside_of(who)
-    let snapshot = add_page(o, beside, mut pr)?
+    let snapshot = who.add_page(o, mut pr)?
     ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
 }
 
-pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
+pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_task_workspace(req.form)
+    let task_id = input.task_id
+    if action_task_in_active(task_id, who.ws)? is .None {
+        fail Refused { status: 404, message: "No Task matches the given query." }
+    }
+    let dest = try { resolve_move_destination(o, who.uid, input.destination)? } catch {
+        Refused { status, message } => return plain_error_answer(status, message),
+        _ => ?,
+    }
+    let moved = web_move_tasks(o, MoveTasksAsk {
+        actor_id: who.uid, target_workspace_id: dest.ws,
+        project_id: if dest.project > 0 { .Some(dest.project) } else { .None },
+        source: "web", now: who.now.clone(), source_workspace_id: who.ws, task_ids: [task_id],
+    })?
+    if !moved.ok { return move_error_answer(moved.error) }
+    task_workspace_reply(o, who, task_id, dest)?
+}
+
+pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let board_id = req.form.int("board_id", 0)
     let .Some(bws) = action_board_workspace(board_id)? else {
-        return ActionAnswer.Failed { status: 404, message: "No such board." }
+        fail Refused { status: 404, message: "No such board." }
     }
-    if !raw_member(o, who.uid, bws)? {
-        return ActionAnswer.Failed { status: 404, message: "No such board." }
-    }
+    if !raw_member(o, who.uid, bws)? { fail Refused { status: 404, message: "No such board." } }
     if !role_can_write(membership_role(o, who.uid, bws)?) {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
+        fail Refused { status: 403, message: "You can't change this workspace." }
     }
-    let filter = filter_from_session(who.session_doc.clone(), board_id)
-    let rows = action_done_tasks(bws, filter.project.clone())?
-    for r in rows {
-        action_archive_task(r.id)?
-        let owner: i64 = match r.user_id { .Some(v) => v, .None => 0 }
-        action_archive_activity(r.id, owner, bws, who.uid, who.now.clone())?
+    let filter = filter_from_session(who.session_doc, board_id)
+    for task in action_done_tasks(bws, filter.project)? {
+        action_archive_task(task.id)?
+        let owner: i64 = match task.user_id { .Some(v) => v, .None => 0 }
+        action_archive_activity(task.id, owner, bws, who.uid, who.now)?
     }
-    let rview = if who.view == "list" { "list".clone() } else { "board".clone() }
-    let snapshot = page_snapshot(o, who.token.clone(), rview.clone(), who.query.clone(), who.now_iso.clone(), who.ws_header.clone(), who.today.clone(), who.admin.clone(), bws)?
+    let rview = if who.view == "list" { "list" } else { "board" }
+    let snapshot = who.page(o, rview, bws)?
     ActionAnswer.Done(ActionReply {
         status: 200,
-        body: .View { kind: "archive_done".clone(), in_menu: .None, view: rview, session_changed: false },
+        body: .View { kind: "archive_done", in_menu: .None, view: rview, session_changed: false },
         snapshot: snapshot,
     })
 }
 
-pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if !who.can_write {
-        return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." }
-    }
-    let .Some(doc) = parse_json(req.raw_body.clone()) else {
-        return ActionAnswer.Failed { status: 400, message: "" }
-    }
-    let .Object { keys, values } = doc else {
-        return ActionAnswer.Failed { status: 400, message: "" }
-    }
-    let has_order = false
-    let order_val = std.json.Value.Null
-    for i in 0..keys.len() {
-        if keys[i] == "order" { has_order = true; order_val = values[i].clone() }
-    }
+pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let .Some(doc) = parse_json(req.raw_body) else { fail Refused { status: 400, message: "" } }
+    let .Object { .. } = doc else { fail Refused { status: 400, message: "" } }
+    let has_order = json_find(doc, "order") is .Some(_)
+    let order_val = if has_order { json_at(doc, "order") } else { std.json.Value.Null }
     let entries: Vec<OrderEntry> = []
     if has_order {
-        let .List { items } = order_val else {
-            return ActionAnswer.Failed { status: 400, message: "" }
-        }
+        let .List { items } = order_val else { fail Refused { status: 400, message: "" } }
         for i in 0..items.len() {
             match items[i].clone() {
                 .Number { value } => {
-                    let text = value.text.clone()
+                    let text = value.text
                     if text.contains(".") || text.contains("e") || text.contains("E") {
                         entries.push(OrderEntry.Invalid)
                     } else {
@@ -293,8 +265,8 @@ pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Acti
     }
     let res = web_reorder_tasks(o, ReorderAsk { user_id: who.uid, workspace_id: who.ws, order: entries })?
     if !res.ok {
-        if res.error == "forbidden" { return ActionAnswer.Failed { status: 403, message: "You can't change this workspace." } }
-        return ActionAnswer.Failed { status: 400, message: "" }
+        if res.error == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
+        fail Refused { status: 400, message: "" }
     }
     ActionAnswer.Done(ActionReply { status: 204, body: .Reorder, snapshot: JsonText {} })
 }
