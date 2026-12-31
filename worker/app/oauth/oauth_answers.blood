@@ -1,45 +1,120 @@
 /// JSON, form and redirect answers for OAuth and sign-in.
 namespace vtodo
+
 fn oauth_json(status: u16, body: str, no_store: bool) -> cf.Response {
     let r = cf.Response.text(status, body)
     r.headers.set("content-type", "application/json")
-    if no_store { r.headers.set("cache-control", "no-store"); r.headers.set("pragma", "no-cache") }
+    if no_store {
+        r.headers.set("cache-control", "no-store")
+        r.headers.set("pragma", "no-cache")
+    }
     r
 }
-fn form_field(form: str, name: str) -> str { cf.form_param(form, name) ?? "" }
-fn param_values(raw: str, name: str) -> Vec<str> { [p.1.clone() for p in form_pairs(raw) if p.0 == name] }
-fn param_last(raw: str, name: str) -> Option<str> { let vals = param_values(raw, name); if vals.len() == 0 { return .None }; .Some(vals[vals.len() - 1].clone()) }
-fn remove_param(raw: str, name: str) -> str { std.text.join(["${query_encode(p.0)}=${query_encode(p.1)}" for p in form_pairs(raw) if p.0 != name], "&") }
-fn prompt_has(req: cf.Request, value: str) -> bool { split_spaces(req.query("prompt") ?? "").contains(value) }
+
+fn form_field(form: str, name: str) -> str {
+    cf.form_param(form, name) ?? ""
+}
+
+fn param_values(raw: str, name: str) -> Vec<str> {
+    [p.1.clone() for p in form_pairs(raw) if p.0 == name]
+}
+
+fn param_last(raw: str, name: str) -> Option<str> {
+    let vals = param_values(raw, name)
+    if vals.len() == 0 { return .None }
+    .Some(vals[vals.len() - 1].clone())
+}
+
+fn remove_param(raw: str, name: str) -> str {
+    let parts = [
+        "${query_encode(p.0)}=${query_encode(p.1)}"
+        for p in form_pairs(raw) if p.0 != name
+    ]
+    std.text.join(parts, "&")
+}
+
+fn prompt_has(req: cf.Request, value: str) -> bool {
+    split_spaces(req.query("prompt") ?? "").contains(value)
+}
+
 fn basic_credentials(req: cf.Request) -> (str, str) {
     let h = req.header("authorization") ?? ""
     if !vsuite.lower(h).starts_with("basic ") { return ("", "") }
-    let dec = try { std.enc.base64_decode_vec(vsuite.trim(h[6..h.len()]), .Standard)? } catch { _ => return ("", "") }
+    let dec = try {
+        std.enc.base64_decode_vec(vsuite.trim(h[6..h.len()]), .Standard)?
+    } catch {
+        _ => return ("", ""),
+    }
     let text = std.text.from_utf8_lossy(dec)
     let colon = text.find(":") ?? text.len()
     if colon >= text.len() { return (text.clone(), "") }
     (text[0..colon].clone(), text[colon + 1..text.len()].clone())
 }
+
 fn oauth_result_error(status_in: i64, err: str, desc: str, no_store: bool) -> cf.Response {
     let pairs: Vec<(str, str)> = [("error", json_str(err))]
     if desc.len() > 0 { pairs.push(("error_description", json_str(desc))) }
     let status: u16 = if status_in <= 0 { 400 } else { status_in.to_u16() }
     oauth_json(status, json_obj(pairs), no_store)
 }
-fn oauth_404() -> cf.Response { let r = cf.Response.text(404, ""); r.headers.set("content-type", "text/html; charset=utf-8"); r }
-fn oauth_405(allow: str) -> cf.Response { let r = cf.Response.text(405, ""); r.headers.set("content-type", "text/html; charset=utf-8"); r.headers.set("allow", allow); r }
-fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response { let q = q_override ?? cf.Request.query_string(req); let path = cf.Request.path(req); let full = if q.len() > 0 { "${path}?${q}" } else { path }; vsuite.go("/login/?next=${cf.url_encode(full).replace("%2F", "/")}") }
-fn oauth_login_redirect(req: cf.Request) -> cf.Response { oauth_login_redirect_with(req, .None) }
+
+/// The one OAuth error answer for token, revoke and client checks. `header` adds the
+/// invalid_client challenge where the endpoint asks for it. `invalid_target` is HTML and
+/// is not stored.
+fn oauth_error(status: i64, err: str, desc: str, header: bool) -> cf.Response {
+    if err == "invalid_target" {
+        let r = oauth_result_error(status, err, desc, false)
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        return r
+    }
+    let r = oauth_result_error(status, err, desc, true)
+    if header && status == 401 && err == "invalid_client" {
+        r.headers.set("www-authenticate", "Bearer error=\"invalid_client\"")
+    }
+    r
+}
+
+fn oauth_refuse(status: i64, err: str, desc: str) -> cf.Stop {
+    cf.Stop.Answer { response: oauth_error(status, err, desc, true) }
+}
+
+fn oauth_404() -> cf.Response {
+    let r = cf.Response.text(404, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r
+}
+
+fn oauth_405(allow: str) -> cf.Response {
+    let r = cf.Response.text(405, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r.headers.set("allow", allow)
+    r
+}
+
+fn oauth_login_redirect_with(req: cf.Request, q_override: Option<str>) -> cf.Response {
+    let q = q_override ?? cf.Request.query_string(req)
+    let path = cf.Request.path(req)
+    let full = if q.len() > 0 { "${path}?${q}" } else { path }
+    vsuite.go("/login/?next=${cf.url_encode(full).replace("%2F", "/")}")
+}
+
+fn oauth_login_redirect(req: cf.Request) -> cf.Response {
+    oauth_login_redirect_with(req, .None)
+}
+
 fn auth_error_response(base: str, error: str, desc: str, state: str, iss: str) -> cf.Response {
     let q = "error=${query_encode(error)}"
     if desc.len() > 0 { q.push("&error_description=${query_encode(desc)}") }
     if state.len() > 0 { q.push("&state=${query_encode(state)}") }
     if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
-    vsuite.go("${base}${if base.contains("?") { "&" } else { "?" }}${q}")
+    let mark = if base.contains("?") { "&" } else { "?" }
+    vsuite.go("${base}${mark}${q}")
 }
+
 fn auth_success_response(base: str, code: str, state: str, iss: str) -> cf.Response {
     let q = "code=${query_encode(code)}"
     if state.len() > 0 { q.push("&state=${query_encode(state)}") }
     if iss.len() > 0 { q.push("&iss=${query_encode(iss)}") }
-    vsuite.go("${base}${if base.contains("?") { "&" } else { "?" }}${q}")
+    let mark = if base.contains("?") { "&" } else { "?" }
+    vsuite.go("${base}${mark}${q}")
 }
