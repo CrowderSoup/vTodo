@@ -1,0 +1,103 @@
+/// Checking one tool's arguments and filling in defaults.
+namespace vtodo
+
+pub struct BadArgs { pub lines: Vec<str> = [] }
+
+fn preparse_arg(s: str) -> std.json.Value {
+    let .Some(v) = parse_json(s) else { return .Str { value: s.clone() } }
+    if v is .List { .. } || v is .Object { .. } || v is .Null { v } else { .Str { value: s.clone() } }
+}
+
+fn whole_arg(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) { return mcp_plain_whole(t) }
+            let f = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => return .None }
+            if f.is_finite() && f == f.trunc() && f >= -9007199254740991.0 && f <= 9007199254740991.0 { return .Some(f.to_i64()) }
+            .None
+        },
+        .Str { value } => if vsuite.trim(value).len() == 0 { .None } else { mcp_plain_whole(vsuite.trim(value)) },
+        _ => .None,
+    }
+}
+
+fn yes_arg(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Number { value } => {
+            let t = vsuite.trim(value.text)
+            if t == "1" || t == "1.0" { return .Some(true) }
+            if t == "0" || t == "0.0" { return .Some(false) }
+            .None
+        },
+        .Str { value } => {
+            let t = vsuite.lower(vsuite.trim(value))
+            if t == "1" || t == "true" || t == "t" || t == "yes" || t == "y" || t == "on" { return .Some(true) }
+            if t == "0" || t == "false" || t == "f" || t == "no" || t == "n" || t == "off" { return .Some(false) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn validate_tool_args(spec: McpToolSpec, raw_args: std.json.Value) -> std.json.Value fails { BadArgs } {
+    if !(raw_args is .Object { .. }) { fail BadArgs { lines: ["arguments have to be an object"] } }
+    let lines: Vec<str> = []
+    let pairs: Vec<(str, str)> = []
+    for arg in spec.args {
+        let name = arg.name.clone()
+        if json_find(raw_args, name) is .None {
+            if arg.required { lines.push("${name} is required"); continue }
+            pairs.push((name.clone(), arg.default.clone()))
+            continue
+        }
+        let raw = json_at(raw_args, name)
+        let value: std.json.Value = if arg.kind != .Text && raw is .Str { value } { preparse_arg(value) } else { raw }
+        let nullable = !arg.required && arg.default == "null"
+        if value is .Null && nullable { pairs.push((name.clone(), "null")); continue }
+        match arg.kind {
+            .Text => if value is .Str { value } { pairs.push((name.clone(), json_str(value))) } else { lines.push("${name} has to be text") },
+            .Whole => if whole_arg(value) is .Some(n) { pairs.push((name.clone(), "${n}")) } else { lines.push("${name} has to be a whole number") },
+            .YesNo => if yes_arg(value) is .Some(b) { pairs.push((name.clone(), given_bool(b))) } else { lines.push("${name} has to be true or false") },
+            .IdOrName => if whole_arg(value) is .Some(n) { pairs.push((name.clone(), "${n}")) } else if value is .Str { value } { pairs.push((name.clone(), json_str(value))) } else { lines.push("${name} has to be an id or a name") },
+            .Texts | .Wholes => {
+                let texts = arg.kind == .Texts
+                if value is .List { items } {
+                    let out: Vec<str> = []
+                    for idx in 0..items.len() {
+                        let it = items[idx].clone()
+                        if texts {
+                            if it is .Str { value } { out.push(json_str(value)) } else { lines.push("${name}[${idx}] has to be text") }
+                        } else if whole_arg(it) is .Some(n) { out.push("${n}") } else { lines.push("${name}[${idx}] has to be a whole number") }
+                    }
+                    if out.len() == items.len() { pairs.push((name.clone(), json_list(out))) }
+                } else { lines.push(if texts { "${name} has to be a list of text" } else { "${name} has to be a list of whole numbers" }) }
+            },
+            .Fields | .TextFields => {
+                if value is .Object { keys, values } {
+                    if arg.kind != .TextFields { pairs.push((name.clone(), json_encode_value(value, false))) }
+                    else {
+                        let out: Vec<(str, str)> = []
+                        for i in 0..keys.len() {
+                            if values[i] is .Str { value } { out.push((keys[i].clone(), json_str(value))) } else { lines.push("${name}.${keys[i]} has to be text") }
+                        }
+                        if out.len() == keys.len() { pairs.push((name.clone(), json_pairs_to_obj(out))) }
+                    }
+                } else { lines.push("${name} has to be an object") }
+            },
+        }
+    }
+    if lines.len() > 0 { fail BadArgs { lines: lines.clone() } }
+    parse_json(json_pairs_to_obj(pairs)) ?? std.json.Value.Null
+}
+
+pub fn find_tool(name: str) -> Option<McpToolSpec> {
+    for t in mcp_tools() { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+pub fn tool_result(result_text: str, is_error: bool) -> str {
+    if is_error { return "{\"content\":[{\"type\":\"text\",\"text\":${json_str(result_text)}}],\"isError\":true}" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${json_str(result_text)}}],\"structuredContent\":{\"result\":${json_str(result_text)}},\"isError\":false}"
+}

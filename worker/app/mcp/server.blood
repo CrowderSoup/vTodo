@@ -1,0 +1,89 @@
+/// The MCP server's address, sign-in challenge and HTTP handling.
+namespace vtodo
+
+pub fn mcp_cors_headers(res: cf.Response) -> cf.Response {
+    let out = res.clone()
+    out.headers.set("access-control-allow-origin", "*")
+    out.headers.set("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+    out.headers.set("access-control-allow-headers", "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID")
+    out.headers.set("access-control-expose-headers", "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version")
+    out
+}
+fn mcp_preflight_answer() -> cf.Response {
+    let h = cf.Headers.new()
+    h.set("content-length", "0")
+    mcp_cors_headers(cf.Response { status: 200, headers: h, body: std.bytes.Bytes.new() })
+}
+fn mcp_token(req: cf.Request) -> Option<str> {
+    let h = req.header("authorization") ?? ""
+    if h.len() <= 7 || vsuite.lower(h[0..7].clone()) != "bearer " { return .None }
+    if h.len() == 7 { return .None }
+    .Some(h[7..h.len()].clone())
+}
+fn mcp_unauthorized(origin: str) -> cf.Response {
+    let r = json_answer(401, "{\"error\": \"invalid_token\", \"error_description\": \"Authentication required\"}")
+    r.headers.set("www-authenticate", "Bearer error=\"invalid_token\", error_description=\"Authentication required\", resource_metadata=\"${origin}/.well-known/oauth-protected-resource/mcp\"")
+    r
+}
+fn mcp_origin(ctx: PageCtx) -> str needs { cf.Vars } {
+    let host = request_host(ctx.req.url)
+    if host == request_host(old_mcp()) { return old_mcp() }
+    if host == "localhost" || host == "127.0.0.1" { return new_main() }
+    ctx.origin.clone()
+}
+fn mcp_authenticate(req: cf.Request, token: str, mut trip: cf.Trip) -> Option<i64> needs { cf.Vars } fails { cf.Stop } {
+    let b = McpBridge.new(req, token)
+    let resp = b.raw(mut trip, "GET", "/api/v1/mcp/whoami/", "")?
+    if resp.status != 200 { return .None }
+    let uid = i64_arg(parse_json(resp.text) ?? std.json.Value.Null, "user_id", 0)
+    if uid <= 0 { return .None }
+    .Some(uid)
+}
+
+pub fn mcp_address(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    let path = ctx.path.clone()
+    if path != "/mcp" && path != "/mcp/" { return .None }
+    if method == "OPTIONS" { return .Some(mcp_preflight_answer()) }
+    let origin = mcp_origin(ctx.clone())
+    let res: cf.Response = if path == "/mcp/" {
+        let qs = cf.Request.query_string(ctx.req.clone())
+        let h = cf.Headers.new()
+        h.set("location", "${origin}/mcp${if qs.len() > 0 { "?${qs}" } else { "" }}")
+        h.set("content-length", "0")
+        cf.Response { status: 307, headers: h, body: std.bytes.Bytes.new() }
+    } else {
+        let .Some(token) = mcp_token(ctx.req.clone()) else { return .Some(mcp_cors_headers(mcp_unauthorized(origin))) }
+        let actor_id = match mcp_authenticate(ctx.req.clone(), token.clone(), mut trip)? { .Some(a) => a, .None => return .Some(mcp_cors_headers(mcp_unauthorized(origin))) }
+        if method == "GET" {
+            let (_, has_sse) = accepted_types(ctx.req.header("accept") ?? "")
+            if !has_sse { json_answer(406, rpc_error("\"server-error\"", -32600, "Client must accept text/event-stream.", false)) } else {
+                let r = json_answer(405, rpc_error("\"server-error\"", -32600, "No event stream here.", false))
+                r.headers.set("allow", "POST, DELETE")
+                r
+            }
+        } else if method == "DELETE" {
+            json_answer(405, rpc_error("\"server-error\"", -32600, "Session termination is not supported.", false))
+        } else if method != "POST" {
+            let r = json_answer(405, rpc_error("\"server-error\"", -32600, "Method not allowed.", false))
+            r.headers.set("allow", "GET, POST, DELETE")
+            r
+        } else { mcp_post(ctx, token, actor_id, mut trip)? }
+    }
+    .Some(mcp_cors_headers(res))
+}
+
+fn mcp_post(ctx: PageCtx, token: str, actor_id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if body_too_large(ctx.req.clone()) { return bare_response(413, "Request body too large") }
+    if !content_type_ok(ctx.req.clone()) { return bare_response(400, "Invalid Content-Type header") }
+    let (has_json, _) = accepted_types(ctx.req.header("accept") ?? "")
+    if !has_json { return json_answer(406, rpc_error("\"server-error\"", -32600, "Client must accept application/json.", false)) }
+    if ctx.req.header("mcp-protocol-version") is .Some(pv) {
+        if pv.len() > 0 && !is_mcp_handshake(pv) { return json_answer(400, rpc_error("\"server-error\"", -32600, "Unsupported protocol version ${pv}.", false)) }
+    }
+    let .Some(parsed) = parse_json(ctx.req.text()) else { return json_answer(400, rpc_error("\"server-error\"", -32700, "The body is not valid JSON.", false)) }
+    match read_mcp_message(parsed) {
+        .Request { id, method, params } => json_answer(200, mcp_answer_method(ctx, token, actor_id, McpRpc { id_json: id, method: method, params: params }, mut trip)?),
+        .Notification | .Response => json_answer(202, ""),
+        .Invalid => json_answer(400, rpc_error("\"server-error\"", -32602, "Invalid JSON-RPC message.", false)),
+    }
+}

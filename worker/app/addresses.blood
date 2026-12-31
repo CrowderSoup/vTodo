@@ -93,10 +93,6 @@ fn mcp_preflight() -> cf.Response {
     mcp_cors(res)
 }
 
-fn is_mcp_path(path: str) -> bool {
-    path == "/mcp" || path == "/mcp/" || path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
-}
-
 fn is_mcp_meta(path: str) -> bool {
     path == "/.well-known/oauth-protected-resource" || path.starts_with("/.well-known/oauth-protected-resource/")
 }
@@ -203,7 +199,6 @@ pub fn handle_request(req: cf.Request, unused_path: str, method: str) -> cf.Resp
     let dev_host = host == "localhost" || host == "127.0.0.1"
     let origin = if dev_host { new_main() } else { vsuite.origin_for(url, trusted_apps()) }
     let old_main_host = request_host(old_main())
-    let old_mcp_host = request_host(old_mcp())
 
     // Dev health on the local Miniflare host.
     if dev_host && (path == "/up" || path == "/up/") {
@@ -231,57 +226,6 @@ pub fn handle_request(req: cf.Request, unused_path: str, method: str) -> cf.Resp
         h.set("content-length", "0")
         return cf.Response { status: 204, headers: h, body: std.bytes.Bytes.new() }
     }
-    // The old MCP hostname only serves a small program surface; all else is a plain 404.
-    if host == old_mcp_host {
-        if method == "OPTIONS" && is_mcp_path(path) {
-            let mut_r = mcp_preflight()
-            secure_headers(mut mut_r, url)
-            return mut_r
-        }
-        if path == "/up" || path == "/up/" {
-            let r = plain_text(200, "OK")
-            secure_headers(mut r, url)
-            return r
-        }
-        if path == "/mcp" || path == "/mcp/" {
-            let ep = mcp_endpoint(req, method, old_mcp(), path)?; let mut_r = mcp_cors(ep)
-            secure_headers(mut mut_r, url)
-            return mut_r
-        }
-        if is_mcp_meta(path) {
-            if method == "GET" || method == "HEAD" {
-                let body = if method == "HEAD" { "" } else { meta_resource(path, old_main(), host) }
-                let r = meta_json(body)
-                r.headers.set("cache-control", "public, max-age=3600")
-                let mut_r = mcp_cors(r)
-                secure_headers(mut mut_r, url)
-                return mut_r
-            }
-            let r = cf.Response.text(405, "Method Not Allowed")
-            r.headers.set("content-type", "text/plain; charset=utf-8")
-            r.headers.set("allow", "HEAD, OPTIONS, GET")
-            let mut_r = mcp_cors(r)
-            secure_headers(mut mut_r, url)
-            return mut_r
-        }
-        let r = plain_text(404, "Not Found\n")
-        secure_headers(mut r, url)
-        return r
-    }
-
-    // MCP path on the new main host (and local dev host).
-    if host != old_main_host && (path == "/mcp" || path == "/mcp/") {
-        if method == "OPTIONS" {
-            let mut_r = mcp_preflight()
-            secure_headers(mut mut_r, url)
-            return mut_r
-        }
-        let mcp_origin = if dev_host { new_main() } else { origin.clone() }
-        let ep = mcp_endpoint(req, method, mcp_origin, path)?; let mut_r = mcp_cors(ep)
-        secure_headers(mut mut_r, url)
-        return mut_r
-    }
-
     // Removed allauth/web sign-in and Django admin routes are 404 at both addresses.
     if path.starts_with("/accounts/") || path == "/accounts" || path == "/admin" || path.starts_with("/admin/") {
         let r = html_page(404, not_found_page(), origin, true)
