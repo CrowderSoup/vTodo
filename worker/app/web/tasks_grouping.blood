@@ -1,0 +1,246 @@
+/// Grouping the tasks a page shows into the List's groups and the Board's lanes.
+namespace vtodo
+
+fn page_field_token(task: islands.tasks.Task, key: str) -> str {
+    islands.tasks.field_token(islands.tasks.field_value_of(task, key))
+}
+
+fn page_tok_id(tok: str) -> i64 {
+    try { std.num.parse_i64(tok)? } catch { _ => 0 }
+}
+
+fn page_groups_kept(groups: Vec<islands.tasks.Group>) -> Vec<islands.tasks.Group> {
+    let out: Vec<islands.tasks.Group> = []
+    for g in groups { if g.task_ids.len() > 0 { out.push(g.clone()) } }
+    out
+}
+
+fn page_sort_strs_casefold(vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in vals {
+        let next: Vec<str> = []
+        let inserted = false
+        for j in 0..out.len() {
+            if !inserted && fold_case(item.clone()) < fold_case(out[j].clone()) {
+                next.push(item.clone()); inserted = true
+            }
+            next.push(out[j].clone())
+        }
+        if !inserted { next.push(item.clone()) }
+        out = next
+    }
+    out
+}
+
+fn page_put_before(people: Vec<islands.tasks.Person>, viewer: i64, list: Vec<i64>, id: i64) -> Vec<i64> {
+    let next: Vec<i64> = []
+    let inserted = false
+    for j in 0..list.len() {
+        if !inserted {
+            let af: i64 = if id != viewer { 1 } else { 0 }
+            let bf: i64 = if list[j] != viewer { 1 } else { 0 }
+            let mut_before = false
+            if af != bf { mut_before = af < bf }
+            else {
+                mut_before = fold_case(islands.tasks.person_name(people.clone(), id)) < fold_case(islands.tasks.person_name(people.clone(), list[j]))
+            }
+            if mut_before { next.push(id); inserted = true }
+        }
+        next.push(list[j])
+    }
+    if !inserted { next.push(id) }
+    next
+}
+
+fn page_group_field(group_key: str, f: islands.tasks.Field, tasks: Vec<islands.tasks.Task>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Group> {
+    let key = "f${f.id}"
+    let out: Vec<islands.tasks.Group> = []
+    if f.kind == "select" {
+        for o in f.options.clone() {
+            let ids: Vec<i64> = []
+            for t in tasks.clone() { if page_field_token(t.clone(), key.clone()) == o.id { ids.push(t.id) } }
+            out.push(islands.tasks.Group { key: "${group_key}:${o.id}", label: o.label.clone(), color: o.color.clone(), task_ids: ids })
+        }
+    } else {
+        let seen: Vec<str> = []
+        for t in tasks.clone() {
+            let tok = page_field_token(t.clone(), key.clone())
+            if tok.len() > 0 && !seen.contains(tok.clone()) { seen.push(tok) }
+        }
+        if f.kind == "person" {
+            let mut_ids: Vec<i64> = []
+            for tok in seen { mut_ids.push(page_tok_id(tok)) }
+            let sorted: Vec<i64> = []
+            for id in mut_ids { sorted = page_put_before(people.clone(), viewer, sorted, id) }
+            for id in sorted {
+                let tok = "${id}"
+                let mut_label = islands.tasks.person_name(people.clone(), id)
+                if id == viewer { mut_label = "Me".clone() }
+                let ids: Vec<i64> = []
+                for t in tasks.clone() { if page_field_token(t.clone(), key.clone()) == tok { ids.push(t.id) } }
+                out.push(islands.tasks.Group { key: "${group_key}:${tok}", label: mut_label, color: "", task_ids: ids })
+            }
+        } else {
+            let sorted = page_sort_strs_casefold(seen)
+            for tok in sorted {
+                let mut_label = tok.clone()
+                if f.kind == "checkbox" { mut_label = f.name.clone() }
+                else {
+                    let raw: std.json.Value = .Str { value: tok.clone() }
+                    mut_label = islands.tasks.field_text(f.clone(), raw, people.clone())
+                    if mut_label.len() == 0 { mut_label = tok.clone() }
+                }
+                let ids: Vec<i64> = []
+                for t in tasks.clone() { if page_field_token(t.clone(), key.clone()) == tok { ids.push(t.id) } }
+                out.push(islands.tasks.Group { key: "${group_key}:${tok}", label: mut_label, color: "", task_ids: ids })
+            }
+        }
+    }
+    let none: Vec<i64> = []
+    for t in tasks.clone() { if page_field_token(t, key.clone()) == "" { none.push(t.id) } }
+    out.push(islands.tasks.Group { key: "${group_key}:", label: "No ${lower_unicode(f.name.clone())}", color: "", task_ids: none })
+    page_groups_kept(out)
+}
+
+fn page_due_bucket(task: islands.tasks.Task, today: str, week_end: str) -> str {
+    if task.completed { return "done".clone() }
+    if task.due_date.len() == 0 { return "none".clone() }
+    if task.due_date < today { return "overdue".clone() }
+    if task.due_date == today { return "today".clone() }
+    if task.due_date <= week_end { return "this_week".clone() }
+    "later".clone()
+}
+
+pub fn group_page_tasks(tasks: Vec<islands.tasks.Task>, group: str, statuses: Vec<islands.tasks.Status>, people: Vec<islands.tasks.Person>, viewer: i64, today: str, fields: Vec<islands.tasks.Field>) -> Vec<islands.tasks.Group> {
+    let out: Vec<islands.tasks.Group> = []
+    if group == "status" {
+        let known: Vec<str> = []
+        for s in statuses.clone() {
+            let ids: Vec<i64> = []
+            for t in tasks.clone() { if t.status == s.slug { ids.push(t.id) } }
+            out.push(islands.tasks.Group { key: "status:${s.slug}", label: s.name.clone(), color: s.color.clone(), task_ids: ids })
+            known.push(s.slug.clone())
+        }
+        let other: Vec<i64> = []
+        for t in tasks.clone() { if !known.contains(t.status.clone()) { other.push(t.id) } }
+        out.push(islands.tasks.Group { key: "status:", label: "No status", color: "", task_ids: other })
+        return page_groups_kept(out)
+    }
+    if group == "assignee" {
+        let ids: Vec<i64> = []
+        for t in tasks.clone() { if t.assignee_id > 0 && !ids.contains(t.assignee_id) { ids.push(t.assignee_id) } }
+        let sorted: Vec<i64> = []
+        for id in ids { sorted = page_put_before(people.clone(), viewer, sorted, id) }
+        for id in sorted {
+            let label = if id == viewer { "Me".clone() } else { islands.tasks.person_name(people.clone(), id) }
+            let bucket: Vec<i64> = []
+            for t in tasks.clone() { if t.assignee_id == id { bucket.push(t.id) } }
+            out.push(islands.tasks.Group { key: "assignee:${id}", label, color: "", task_ids: bucket })
+        }
+        let none: Vec<i64> = []
+        for t in tasks.clone() { if t.assignee_id <= 0 { none.push(t.id) } }
+        out.push(islands.tasks.Group { key: "assignee:", label: "Unassigned", color: "", task_ids: none })
+        return page_groups_kept(out)
+    }
+    if group == "due" {
+        let keys: Vec<(str, str)> = [
+            ("overdue".clone(), "Overdue".clone()), ("today".clone(), "Today".clone()),
+            ("this_week".clone(), "Next 7 days".clone()), ("later".clone(), "Later".clone()),
+            ("none".clone(), "No due date".clone()), ("done".clone(), "Done".clone()),
+        ]
+        let week_end = date_add_days(today.clone(), 7)
+        for raw in keys {
+            let item = raw.clone()
+            let bucket: Vec<i64> = []
+            for t in tasks.clone() { if page_due_bucket(t.clone(), today.clone(), week_end.clone()) == item.0 { bucket.push(t.id) } }
+            out.push(islands.tasks.Group { key: "due:${item.0}", label: item.1.clone(), color: "", task_ids: bucket })
+        }
+        return page_groups_kept(out)
+    }
+    if group == "tag" {
+        let seen: Vec<str> = []
+        for t in tasks.clone() { for tag in t.tags.clone() { if !seen.contains(tag.clone()) { seen.push(tag.clone()) } } }
+        for tag in page_sort_strs_casefold(seen) {
+            let bucket: Vec<i64> = []
+            for t in tasks.clone() { if t.tags.contains(tag.clone()) { bucket.push(t.id) } }
+            out.push(islands.tasks.Group { key: "tag:${tag}", label: tag.clone(), color: "", task_ids: bucket })
+        }
+        let none: Vec<i64> = []
+        for t in tasks.clone() { if t.tags.len() == 0 { none.push(t.id) } }
+        out.push(islands.tasks.Group { key: "tag:", label: "Untagged", color: "", task_ids: none })
+        return page_groups_kept(out)
+    }
+    if group.starts_with("field:") {
+        let pk_txt = group["field:".len()..group.len()].clone()
+        if is_digits(pk_txt.clone()) {
+            let pk: i64 = try { std.num.parse_i64(pk_txt)? } catch { _ => 0 }
+            for f in fields { if f.id == pk { return page_group_field(group, f, tasks, people, viewer) } }
+        }
+    }
+    let ids: Vec<i64> = []
+    for t in tasks { ids.push(t.id) }
+    [islands.tasks.Group { key: "none:", label: "", color: "", task_ids: ids }]
+}
+
+/// The Board's lanes when it is laid out by one of the workspace's own fields.
+pub fn page_field_lanes(f: islands.tasks.Field, tasks: Vec<islands.tasks.Task>, hidden_keys: Vec<str>, people: Vec<islands.tasks.Person>, viewer: i64) -> Vec<islands.tasks.Lane> {
+    let lanes: Vec<islands.tasks.Lane> = []
+    let key_f = "f${f.id}"
+    let values: Vec<(str, str, str)> = []
+    if f.kind == "select" {
+        for o in f.options.clone() { values.push((o.id.clone(), o.label.clone(), o.color.clone())) }
+    } else if f.kind == "person" {
+        let held: Vec<str> = []
+        for t in tasks.clone() {
+            let tok = page_field_token(t, key_f.clone())
+            if !held.contains(tok.clone()) { held.push(tok) }
+        }
+        let mut_ids: Vec<i64> = []
+        for u in people.clone() {
+            if !u.assignable { continue }
+            let take = u.id == viewer || held.contains("${u.id}")
+            if take { mut_ids.push(u.id) }
+        }
+        let sorted: Vec<i64> = []
+        for id in mut_ids { sorted = page_put_before(people.clone(), viewer, sorted, id) }
+        for id in sorted {
+            let label = if id == viewer { "Me".clone() } else { islands.tasks.person_name(people.clone(), id) }
+            values.push(("${id}".clone(), label, "".clone()))
+        }
+    } else {
+        values.push(("yes".clone(), "Yes".clone(), "".clone()))
+    }
+    values.push(("".clone(), "No ${lower_unicode(f.name.clone())}".clone(), "".clone()))
+    for raw in values {
+        let item = raw.clone()
+        let value = item.0.clone()
+        let dom_id = "field:${f.id}:${value}"
+        let mut_collapsed = false
+        for k in hidden_keys.clone() { if k == dom_id { mut_collapsed = true } }
+        let ids: Vec<i64> = []
+        for t in tasks.clone() { if page_field_token(t.clone(), key_f.clone()) == value { ids.push(t.id) } }
+        let color = if item.2.len() > 0 { "var(--proj-${item.2})" } else { "".clone() }
+        lanes.push(islands.tasks.Lane {
+            kind: "field".clone(), pk: "${f.id}-${if value.len() > 0 { value.clone() } else { "none".clone() }}",
+            dom_id, label: item.1.clone(), color, task_ids: ids, default_status: "".clone(),
+            field_id: f.id, field_value: value, collapsed: mut_collapsed,
+        })
+    }
+    lanes
+}
+
+pub fn page_status_lanes(statuses: Vec<islands.tasks.Status>, tasks: Vec<islands.tasks.Task>, hidden_keys: Vec<str>) -> Vec<islands.tasks.Lane> {
+    let lanes: Vec<islands.tasks.Lane> = []
+    for s in statuses {
+        let key = "status:${s.id}"
+        let mut_collapsed = false
+        for k in hidden_keys.clone() { if k == key { mut_collapsed = true } }
+        let ids: Vec<i64> = []
+        for t in tasks.clone() { if t.status == s.slug { ids.push(t.id) } }
+        lanes.push(islands.tasks.Lane {
+            kind: "status".clone(), pk: "${s.id}", dom_id: key, label: s.name.clone(), color: s.color.clone(),
+            task_ids: ids, default_status: s.slug.clone(), collapsed: mut_collapsed,
+        })
+    }
+    lanes
+}

@@ -1,0 +1,830 @@
+/// The List and Board: one island with the filters, the layout, the task actions and both ways to draw the tasks.
+namespace islands.tasks
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct Place {
+    pub at: i64 = 0
+    pub pos: i64 = 0
+}
+
+@derive(Eq, Show, web.Wire)
+pub enum Undo {
+    Task(Task, Vec<Place>),
+    Option(i64, i64, bool),
+    Filter(Filter, str),
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct Save {
+    pub id: u64 = 0
+    pub seq: u64 = 0
+    pub view: ViewKind = .List,
+    pub undo: Option<Undo> = .None,
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+pub struct Load {
+    pub id: web.RequestId,
+    pub seq: u64 = 0,
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub page: Page = Page {},
+    /// The Filter menu's own state: the field's pane, the typed search and whether the menu has focus.
+    pub pane: str = "",
+    pub typed: str = "",
+    pub load: Option<Load> = .None,
+    pub saves: Vec<Save> = [],
+    pub seq: u64 = 0,
+    pub applied: u64 = 0,
+    pub stale: bool = false,
+    pub problem: str = "",
+    pub toast: str = "",
+    pub selecting: bool = false,
+    pub selected: Vec<i64> = [],
+    pub question: Option<Question> = .None,
+    pub save_round: u64 = 0,
+    /// The row that a finger is held on. A long press starts selecting with it.
+    pub press_task: i64 = 0,
+    /// The click that ends a long press mustn't untick its row.
+    pub suppress_click: bool = false,
+    pub bulk_seq: u64 = 0,
+    pub bulk_round: u64 = 0,
+}
+
+pub enum Msg {
+    FilterOpen,
+    FilterClosed,
+    FilterType(str),
+    FilterShow(str),
+    FilterBack,
+    FilterToggle(i64, i64, bool),
+    FilterSearch,
+    FilterEditSearch,
+    FilterBoxKey(str),
+    FilterKey(str),
+    ChipOpen(str),
+    DropFilter(str),
+    ClearFilters,
+    AddTag(str),
+    ExcludeTag(str),
+    ShowDone(bool),
+    LayoutChoice(str, str),
+    LayoutSort(str),
+    LayoutDirection(str),
+    LayoutProp(str, bool),
+    GroupToggle(str),
+    LaneHide(str),
+    SavedOpen,
+    SavedCancel,
+    SavedSave(web.Form),
+    SavedLoad(i64),
+    AskDeleteSaved(i64),
+    AskArchiveDone,
+    AskDeleteTask(i64),
+    AskDeleteProject(i64),
+    DecideQuestion(bool),
+    DismissQuestion,
+    Complete(i64),
+    Reopen(i64),
+    Dropped(str),
+    BulkMove(str),
+    BulkDue(str),
+    BulkDate(str),
+    BulkStatus(str),
+    BulkComplete,
+    SelectStart,
+    SelectEnd,
+    RowClick(i64),
+    SelectSet(i64, bool),
+    SelectAll,
+    PressStart(i64),
+    PressCancel,
+    LongPress,
+    Escape,
+    Update(str),
+    Answer(web.RequestId, Result<web.Response, web.NetError>),
+    HideToast,
+}
+
+pub fn app() -> web.App<State, Msg, Page> { web.App.from("tasks", init, draw, on).listen(listen) }
+
+fn init(move page: Page) -> State { State { page } }
+
+fn State.page_ref(s: State) -> PageRef { PageRef { view: s.page.view, board_id: s.page.board_id } }
+
+fn ask_request(view: ViewKind, ask: Ask) -> web.Request {
+    let path = if view is .List { "/list/" } else { "/board/" }
+    web.Request.post(path, .Bytes(web.encode(ask)))
+}
+
+fn question_dialog_id() -> web.Id { web.Id.root().child("question-dialog") }
+fn save_dialog_id() -> web.Id { web.Id.root().child("save-view-dialog") }
+fn filter_menu_id() -> web.Id { web.Id.root().child("filter-menu") }
+fn filter_box_id() -> web.Id { filter_menu_id().child("box") }
+
+fn refused_text(text: str) -> str {
+    if text.len() == 0 || text.contains("<") {
+        "That didn't work. The task may have changed or be gone.".clone()
+    } else {
+        text.clone()
+    }
+}
+
+fn State.has_newer_save(s: State, seq: u64) -> bool {
+    for save in s.saves { if save.seq > seq { return true } }
+    false
+}
+
+fn State.start_save(mut s: State, move ask: Ask, move undo: Option<Undo>, mut cmds: web.Cmds<Msg>) -> u64 {
+    s.seq += 1
+    let seq = s.seq
+    s.problem = ""
+    s.toast = ""
+    let view = s.page.view
+    let id = cmds.fetch(ask_request(view, ask))
+    s.saves.push(Save { id: web.RequestId.raw(id), seq, view, undo })
+    seq
+}
+
+fn State.start_load(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.load is .Some(old) { cmds.abort(old.id) }
+    s.seq += 1
+    let seq = s.seq
+    let view = s.page.view
+    let ask = Ask.Load(s.page_ref())
+    let id = cmds.fetch(ask_request(view, ask))
+    s.load = .Some(Load { id, seq })
+}
+
+fn State.apply_page(mut s: State, move page: Page, seq: u64) {
+    let toast = page.toast.clone()
+    s.page = move page
+    s.applied = seq
+    s.stale = false
+    s.problem = ""
+    s.toast = toast
+    if s.selecting {
+        let keep: Vec<i64> = []
+        for id in s.selected.clone() {
+            if task_index(s.page, id) is .Some(_) { keep.push(id) }
+        }
+        s.selected = keep
+    }
+}
+
+fn State.take_page(mut s: State, seq: u64, move page: Page, mut cmds: web.Cmds<Msg>) {
+    if page.view != s.page.view {
+        s.stale = true
+        s.start_load(mut cmds)
+        return
+    }
+    if s.has_newer_save(seq) {
+        s.stale = true
+        return
+    }
+    if seq < s.applied {
+        s.stale = true
+        s.start_load(mut cmds)
+        return
+    }
+    s.apply_page(move page, seq)
+}
+
+fn State.take_load(mut s: State, seq: u64, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    match move result {
+        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
+            .Ok(.Page(page)) => { s.take_page(seq, move page, mut cmds) },
+            .Ok(.Refused(message)) => { s.problem = message.clone() },
+            .Err(_) => { s.problem = "Reload the page to go on.".clone() },
+        },
+        .Err(.Aborted) => return,
+        .Err(.Status(_, text)) => { s.problem = refused_text(text) },
+        .Err(_) => { s.problem = "vTodo can't be reached. Check your connection and try again.".clone() },
+    }
+}
+
+fn State.end_selecting(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.selecting = false
+    s.selected = []
+    s.press_task = 0
+    s.suppress_click = false
+    s.bulk_round += 1
+    cmds.remove_doc_attr("data-selecting")
+}
+
+fn State.start_selecting(mut s: State, id: i64, mut cmds: web.Cmds<Msg>) {
+    s.selecting = true
+    s.selected = []
+    if id > 0 { s.selected.push(id) }
+    cmds.set_doc_attr("data-selecting", "1")
+}
+
+fn State.toggle_selected(mut s: State, id: i64) {
+    if s.selected.contains(id) {
+        s.selected.retain({ one => one != id })
+    } else {
+        s.selected.push(id)
+    }
+}
+
+fn State.revert(mut s: State, move undo: Undo) {
+    match move undo {
+        .Option(field, option, checked) => {
+            if field >= 0 && field.to_u64() < s.page.menu.len() && option >= 0 && option.to_u64() < s.page.menu[field.to_u64()].field.options.len() {
+                s.page.menu[field.to_u64()].field.options[option.to_u64()].checked = checked
+            }
+        },
+        .Filter(filter, layout_columns) => {
+            s.page.filter = filter
+            s.page.layout_columns = layout_columns
+        },
+        .Task(task, places) => {
+            let id = task.id
+            if task_index(s.page, id) is .Some(at) { s.page.tasks[at] = task.clone() }
+            if s.page.view is .List {
+                for i in 0..s.page.groups.len() { s.page.groups[i].task_ids.retain({ one => one != id }) }
+                for p in places {
+                    if p.at >= 0 && p.at.to_u64() < s.page.groups.len() {
+                        insert_id(mut s.page.groups[p.at.to_u64()].task_ids, p.pos, id)
+                    }
+                }
+            } else {
+                for i in 0..s.page.lanes.len() { s.page.lanes[i].task_ids.retain({ one => one != id }) }
+                for p in places {
+                    if p.at >= 0 && p.at.to_u64() < s.page.lanes.len() {
+                        insert_id(mut s.page.lanes[p.at.to_u64()].task_ids, p.pos, id)
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn State.save_failed(mut s: State, save: Save, message: str, mut cmds: web.Cmds<Msg>) {
+    match save.undo.clone() {
+        .Some(undo) => s.revert(undo),
+        .None => {},
+    }
+    s.problem = message.clone()
+    if s.stale { s.start_load(mut cmds) }
+}
+
+fn State.take_save(mut s: State, save: Save, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    match move result {
+        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
+            .Ok(.Page(page)) => {
+                s.take_page(save.seq, move page, mut cmds);
+                if save.seq == s.bulk_seq {
+                    s.bulk_seq = 0
+                    s.end_selecting(mut cmds)
+                }
+            },
+            .Ok(.Refused(message)) => { s.save_failed(save, message.clone(), mut cmds) },
+            .Err(_) => { s.save_failed(save, "Reload the page to go on.".clone(), mut cmds) },
+        },
+        .Err(.Aborted) => { s.save_failed(save, "Reload the page to go on.".clone(), mut cmds) },
+        .Err(.Status(_, text)) => { s.save_failed(save, refused_text(text), mut cmds) },
+        .Err(_) => { s.save_failed(save, "vTodo can't be reached. Check your connection and try again.".clone(), mut cmds) },
+    }
+}
+
+fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    let .Some(bytes) = web.hex_decode(text.clone()) else { return }
+    match try { web.decode<Answer>(bytes)? } {
+        .Ok(.Page(page)) => {
+            s.seq += 1
+            let seq = s.seq
+            s.apply_page(move page, seq)
+        },
+        .Ok(.Refused(message)) => { s.problem = message.clone() },
+        .Err(_) => {},
+    }
+}
+
+fn State.places_of(s: State, id: i64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if s.page.view is .List {
+        for gi in 0..s.page.groups.len() {
+            for pi in 0..s.page.groups[gi].task_ids.len() {
+                if s.page.groups[gi].task_ids[pi] == id { out.push(Place { at: gi.to_i64(), pos: pi.to_i64() }) }
+            }
+        }
+    } else {
+        for li in 0..s.page.lanes.len() {
+            for pi in 0..s.page.lanes[li].task_ids.len() {
+                if s.page.lanes[li].task_ids[pi] == id { out.push(Place { at: li.to_i64(), pos: pi.to_i64() }) }
+            }
+        }
+    }
+    out
+}
+
+fn insert_id(mut ids: Vec<i64>, pos: i64, id: i64) {
+    let at: u64 = if pos <= 0 { 0 } else { pos.to_u64() }
+    if at < ids.len() {
+        try { ids.insert(at, id)? } catch { _ => ids.push(id) }
+    } else {
+        ids.push(id)
+    }
+}
+
+fn insert_pos(ids: Vec<i64>, before_id: i64, after_id: i64) -> i64 {
+    if before_id > 0 {
+        for i in 0..ids.len() { if ids[i] == before_id { return i.to_i64() } }
+    }
+    if after_id > 0 {
+        for i in 0..ids.len() { if ids[i] == after_id { return (i + 1).to_i64() } }
+    }
+    ids.len().to_i64()
+}
+
+/// Move a task in the page as the server will, keeping what it was to undo it.
+fn State.move_locally(mut s: State, id: i64, new_status: str, field_lane: str, before_id: i64, after_id: i64) -> Option<Undo> {
+    let .Some(at) = task_index(s.page, id) else { return .None }
+    let old_task = s.page.tasks[at].clone()
+    let places = s.places_of(id)
+    if s.page.view is .Board {
+        let target = -1
+        if field_lane.len() > 0 {
+            for i in 0..s.page.lanes.len() {
+                if s.page.lanes[i].dom_id == field_lane { target = i.to_i64() }
+            }
+        } else {
+            for i in 0..s.page.lanes.len() {
+                if s.page.lanes[i].kind == "status" && s.page.lanes[i].default_status == new_status { target = i.to_i64() }
+            }
+        }
+        if target < 0 { return .None }
+        if field_lane.len() == 0 {
+            let status = match status_of(s.page.statuses.clone(), new_status.clone()) { .Some(st) => st, .None => return .None }
+            if !old_task.completed && status.is_done { s.page.tasks[at].previous_status = old_task.status.clone() }
+            s.page.tasks[at].status = new_status.clone()
+            s.page.tasks[at].completed = status.is_done
+        }
+        for i in 0..s.page.lanes.len() { s.page.lanes[i].task_ids.retain({ one => one != id }) }
+        let ids = s.page.lanes[target.to_u64()].task_ids.clone()
+        let pos = insert_pos(ids, before_id, after_id)
+        insert_id(mut s.page.lanes[target.to_u64()].task_ids, pos, id)
+    } else {
+        let status = match status_of(s.page.statuses.clone(), new_status.clone()) { .Some(st) => st, .None => return .None }
+        if !old_task.completed && status.is_done { s.page.tasks[at].previous_status = old_task.status.clone() }
+        s.page.tasks[at].status = new_status.clone()
+        s.page.tasks[at].completed = status.is_done
+        if !s.page.filter.show_done && status.is_done {
+            for i in 0..s.page.groups.len() { s.page.groups[i].task_ids.retain({ one => one != id }) }
+        } else if s.page.filter.group == "status" {
+            for i in 0..s.page.groups.len() { s.page.groups[i].task_ids.retain({ one => one != id }) }
+            for i in 0..s.page.groups.len() {
+                if s.page.groups[i].key == "status:${new_status}" {
+                    s.page.groups[i].task_ids.push(id)
+                    break
+                }
+            }
+        }
+    }
+    .Some(Undo.Task(old_task, places))
+}
+
+fn json_text_of(v: std.json.Value, key: str) -> str {
+    match json_find(v, key) {
+        .Some(.Str { value }) => value,
+        .Some(.Number { value }) => value.text,
+        _ => "".clone(),
+    }
+}
+
+fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    if s.page.view is .List { return }
+    let .Ok(doc) = try { std.json.Value.parse(text)? } else { return }
+    let task_id = parse_i64_or(json_text_of(doc.clone(), "task"), 0)
+    let target = json_text_of(doc.clone(), "target")
+    let before_id = parse_i64_or(json_text_of(doc.clone(), "before"), 0)
+    let after_id = parse_i64_or(json_text_of(doc.clone(), "after"), 0)
+    if task_id <= 0 || target.len() == 0 { return }
+    let source = -1
+    let target_lane = -1
+    for i in 0..s.page.lanes.len() {
+        if s.page.lanes[i].dom_id == target { target_lane = i.to_i64() }
+        if s.page.lanes[i].task_ids.contains(task_id) { source = i.to_i64() }
+    }
+    if source < 0 || target_lane < 0 { return }
+    let page_ref = s.page_ref()
+    if source == target_lane {
+        let lane = s.page.lanes[source.to_u64()].clone()
+        let .Some(task) = task_at(s.page, task_id) else { return }
+        if lane.sorted || (before_id <= 0 && after_id <= 0) { return }
+        let undo = Undo.Task(task, s.places_of(task_id))
+        let order = lane.task_ids
+        order.retain({ one => one != task_id })
+        insert_id(mut order, insert_pos(order, before_id, after_id), task_id)
+        s.page.lanes[source.to_u64()].task_ids = order.clone()
+        let _ = s.start_save(Ask.Reorder { page: page_ref, order }, .Some(undo), mut cmds)
+        return
+    }
+    let lane = s.page.lanes[target_lane.to_u64()].clone()
+    let new_status = "".clone()
+    let field_lane = "".clone()
+    if lane.kind == "status" {
+        new_status = lane.default_status.clone()
+    } else {
+        field_lane = lane.dom_id.clone()
+    }
+    let undo = s.move_locally(task_id, new_status.clone(), field_lane.clone(), before_id, after_id)
+    let .Some(undo) = undo else { return }
+    let _ = s.start_save(Ask.Move { page: page_ref, task_id, new_status, field_lane }, .Some(undo), mut cmds)
+}
+
+fn parse_i64_or(text: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(text)? } catch { _ => fallback }
+}
+
+fn pick_from(s: State, drop: str) -> FilterPick {
+    let tags: Vec<str> = []
+    let due: Vec<str> = []
+    let fields: Vec<FieldValues> = []
+    for entry in s.page.menu.clone() {
+        let values: Vec<str> = []
+        for o in entry.field.options.clone() { if o.checked { values.push(o.value.clone()) } }
+        if entry.field.key == "tags" {
+            tags = values.clone()
+        } else if entry.field.key == "due" {
+            due = values.clone()
+        } else if values.len() > 0 {
+            fields.push(FieldValues { key: entry.field.key.clone(), values })
+        }
+    }
+    FilterPick {
+        tags, exclude_tags: s.page.filter.exclude_tags.clone(), due, q: s.page.filter.q.clone(),
+        show_done: s.page.filter.show_done, fields, drop: drop.clone(),
+    }
+}
+
+fn State.send_filter_pick(mut s: State, move pick: FilterPick, move undo: Option<Undo>, mut cmds: web.Cmds<Msg>) {
+    let page = s.page_ref()
+    let _ = s.start_save(Ask.Filter { page, pick }, undo, mut cmds)
+}
+
+fn State.send_filter(mut s: State, drop: str, mut cmds: web.Cmds<Msg>) {
+    let pick = pick_from(s.clone(), drop)
+    s.send_filter_pick(pick, .None, mut cmds)
+}
+
+fn State.first_filter_id(s: State) -> web.Id {
+    if s.typed.trim().len() > 0 { return filter_menu_id().child("search") }
+    if s.pane.len() == 0 {
+        if s.page.menu.len() > 0 { return filter_menu_id().child("open-0") }
+        return filter_menu_id().child("open-saved")
+    }
+    if s.pane == "saved" { return filter_menu_id().child("saved-0") }
+    for i in 0..s.page.menu.len() {
+        if s.page.menu[i].field.key == s.pane && s.page.menu[i].field.options.len() > 0 {
+            return filter_menu_id().child("option-$i-0")
+        }
+    }
+    filter_box_id()
+}
+
+fn State.filter_back(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.pane = ""
+    s.typed = ""
+    cmds.focus(filter_box_id())
+}
+
+fn State.open_filter_at(mut s: State, key: str, mut cmds: web.Cmds<Msg>) {
+    if key.len() == 0 {
+        s.pane = ""
+        s.typed = ""
+        cmds.show_popover(filter_menu_id())
+        cmds.focus(filter_box_id())
+    } else if key == "filter-by-title" {
+        s.pane = ""
+        s.typed = s.page.filter.q.clone()
+        cmds.show_popover(filter_menu_id())
+        cmds.focus(filter_box_id())
+    } else if key.starts_with("filter-by-") {
+        s.pane = key["filter-by-".len()..key.len()].clone()
+        s.typed = ""
+        cmds.show_popover(filter_menu_id())
+        let id = s.first_filter_id()
+        cmds.focus(id)
+    }
+}
+
+fn State.ask_question(mut s: State, move q: Question, mut cmds: web.Cmds<Msg>) {
+    s.question = .Some(q)
+    cmds.show_modal(question_dialog_id())
+    cmds.focus(question_dialog_id().child("question-yes"))
+}
+
+fn State.layout_change(mut s: State, move change: LayoutChange, mut cmds: web.Cmds<Msg>) {
+    let old_filter = s.page.filter.clone()
+    let old_columns = s.page.layout_columns.clone()
+    match change.clone() {
+        .Group(value) => {
+            if value != s.page.filter.group {
+                s.page.filter.group = value.clone()
+                s.page.filter.collapsed_groups = []
+            }
+        },
+        .Columns(value) => {
+            s.page.filter.columns = value.clone()
+            s.page.layout_columns = value.clone()
+        },
+        .Sort(value) => { s.page.filter.sort = value.clone() },
+        .Direction(value) => { s.page.filter.sort_dir = value.clone() },
+        .Properties(shown) => {
+            let hidden: Vec<str> = []
+            for prop in ["id", "tags", "fields", "due", "assignee", "files"] {
+                if !shown.contains(prop.clone()) { hidden.push(prop.clone()) }
+            }
+            s.page.filter.hidden_props = hidden
+        },
+    }
+    let page = s.page_ref()
+    let _ = s.start_save(Ask.Layout { page, change }, .Some(Undo.Filter(old_filter, old_columns)), mut cmds)
+}
+
+fn State.start_bulk(mut s: State, action: BulkAction, destination: str, due: str, due_date: str, status: str, mut cmds: web.Cmds<Msg>) {
+    if s.selected.len() == 0 { return }
+    let page = s.page_ref()
+    let task_ids = s.selected.clone()
+    let seq = s.start_save(Ask.Bulk { page, task_ids, action, destination: destination.clone(), due: due.clone(), due_date: due_date.clone(), status: status.clone() }, .None, mut cmds)
+    s.bulk_seq = seq
+}
+
+fn State.answer_msg(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let raw = web.RequestId.raw(id)
+    if s.load is .Some(load) && load.id == id {
+        let seq = load.seq
+        s.load = .None
+        s.take_load(seq, move result, mut cmds)
+        return
+    }
+    let found: Option<Save> = .None
+    for save in s.saves { if save.id == raw { found = .Some(save.clone()) } }
+    let .Some(save) = found else { return }
+    s.saves.retain({ one => one.id != raw })
+    s.take_save(save, move result, mut cmds)
+}
+
+/// Completes a task, or moves it back to the status that it had.
+fn State.set_done(mut s: State, id: i64, done: bool, mut cmds: web.Cmds<Msg>) {
+    let .Some(task) = task_at(s.page, id) else { return }
+    if task.completed == done { return }
+    let new_status = if done { s.page.done_slug } else if task.previous_status.len() > 0 { task.previous_status } else { s.page.active_slug }
+    let .Some(undo) = s.move_locally(id, new_status, "", 0, 0) else { return }
+    let _ = s.start_save(Ask.Move { page: s.page_ref(), task_id: id, new_status, field_lane: "" }, .Some(undo), mut cmds)
+}
+
+fn State.question_decide(mut s: State, yes: bool, mut cmds: web.Cmds<Msg>) {
+    let .Some(q) = s.question.clone() else { return }
+    cmds.close_dialog(question_dialog_id())
+    s.question = .None
+    if !yes { cmds.skip_draw(); return }
+    let page = s.page_ref()
+    cmds.skip_draw()
+    let ask = match q.kind {
+        .DeleteTask => Ask.Delete { page, task_id: q.task_id },
+        .ArchiveDone => Ask.ArchiveDone { page },
+        .DeleteSaved => Ask.SavedDelete { page, pk: q.pk },
+        // Its button sends a form.
+        .DeleteProject => return,
+    }
+    let _ = s.start_save(ask, .None, mut cmds)
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .FilterOpen => {
+            if s.pane.len() == 0 && s.typed.len() == 0 { cmds.skip_draw() } else { s.pane = ""; s.typed = "" }
+        },
+        .FilterClosed => {
+            if s.pane.len() == 0 && s.typed.len() == 0 { cmds.skip_draw() } else { s.pane = ""; s.typed = "" }
+        },
+        .FilterType(text) => { s.pane = ""; s.typed = text },
+        .FilterShow(key) => {
+            s.pane = key
+            s.typed = ""
+            let id = s.first_filter_id()
+            cmds.focus(id)
+        },
+        .FilterBack => { s.filter_back(mut cmds) },
+        .FilterToggle(field, option, checked) => {
+            if field >= 0 && field.to_u64() < s.page.menu.len() && option >= 0 && option.to_u64() < s.page.menu[field.to_u64()].field.options.len() {
+                let old = s.page.menu[field.to_u64()].field.options[option.to_u64()].checked
+                s.page.menu[field.to_u64()].field.options[option.to_u64()].checked = checked
+                let pick = pick_from(s.clone(), "")
+                s.send_filter_pick(pick, .Some(Undo.Option(field, option, old)), mut cmds)
+            }
+        },
+        .FilterSearch => {
+            let pick = pick_from(s.clone(), "")
+            pick.q = s.typed.trim().clone()
+            s.pane = ""
+            s.send_filter_pick(pick, .None, mut cmds)
+        },
+        .FilterEditSearch => {
+            s.pane = ""
+            s.typed = s.page.filter.q.clone()
+            cmds.focus(filter_box_id())
+        },
+        .FilterBoxKey(key) => {
+            if key == "ArrowDown" { let id = s.first_filter_id(); cmds.focus(id) }
+        },
+        .FilterKey(key) => {
+            if s.pane.len() > 0 && (key == "Escape" || key == "Backspace") { s.filter_back(mut cmds) }
+        },
+        .ChipOpen(key) => { s.open_filter_at(key, mut cmds) },
+        .DropFilter(name) => { s.send_filter(name, mut cmds) },
+        .ClearFilters => {
+            let pick = FilterPick { drop: "".clone() }
+            s.send_filter_pick(pick, .None, mut cmds)
+        },
+        .AddTag(tag) => {
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.AddTag { page, tag }, .None, mut cmds)
+        },
+        .ExcludeTag(tag) => {
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.ExcludeTag { page, tag }, .None, mut cmds)
+        },
+        .ShowDone(on) => {
+            let old_filter = s.page.filter.clone()
+            let old_columns = s.page.layout_columns.clone()
+            s.page.filter.show_done = on
+            let pick = pick_from(s.clone(), "")
+            s.send_filter_pick(pick, .Some(Undo.Filter(old_filter, old_columns)), mut cmds)
+        },
+        .LayoutChoice(name, value) => {
+            if name == "group" { s.layout_change(.Group(value), mut cmds) }
+            else if name == "columns" { s.layout_change(.Columns(value), mut cmds) }
+        },
+        .LayoutSort(value) => { s.layout_change(.Sort(value), mut cmds) },
+        .LayoutDirection(value) => { s.layout_change(.Direction(value), mut cmds) },
+        .LayoutProp(key, checked) => {
+            let hidden = s.page.filter.hidden_props.clone()
+            let shown: Vec<str> = []
+            for prop in ["id", "tags", "fields", "due", "assignee", "files"] {
+                let on = !hidden.contains(prop.clone())
+                if prop == key { on = checked }
+                if on { shown.push(prop.clone()) }
+            }
+            s.layout_change(.Properties(shown), mut cmds)
+        },
+        .GroupToggle(key) => {
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.GroupToggle { page, key }, .None, mut cmds)
+        },
+        .LaneHide(lane_key) => {
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.LaneHide { page, lane_key }, .None, mut cmds)
+        },
+        .SavedOpen => {
+            s.save_round += 1
+            cmds.show_modal(save_dialog_id())
+            cmds.focus(save_dialog_id().child("save-name-${s.save_round}"))
+        },
+        .SavedCancel => { cmds.close_dialog(save_dialog_id()); cmds.skip_draw() },
+        .SavedSave(form) => {
+            let name = form.get("name") ?? ""
+            cmds.close_dialog(save_dialog_id())
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.SavedSave { page, name }, .None, mut cmds)
+        },
+        .SavedLoad(pk) => {
+            let page = s.page_ref()
+            let _ = s.start_save(Ask.SavedLoad { page, pk }, .None, mut cmds)
+        },
+        .AskDeleteSaved(pk) => {
+            let title = saved_name(s.page.saved.clone(), pk)
+            s.ask_question(Question { kind: .DeleteSaved, pk, text: "Delete saved view “${title}”?" }, mut cmds)
+        },
+        .AskArchiveDone => {
+            let count = s.page.done_tasks
+            s.ask_question(Question { kind: .ArchiveDone, count, text: "Archive ${count} done task${s_if(count)}?" }, mut cmds)
+        },
+        .AskDeleteTask(id) => {
+            let .Some(task) = task_at(s.page, id) else { return }
+            s.ask_question(Question { kind: .DeleteTask, task_id: id, text: "Delete “${task.title}”?" }, mut cmds)
+        },
+        .AskDeleteProject(id) => {
+            let title = project_name(s.page.projects.clone(), id)
+            s.ask_question(Question { kind: .DeleteProject, project_id: id, text: "Delete ${title}? Its tasks move to the Inbox." }, mut cmds)
+        },
+        .DecideQuestion(yes) => { s.question_decide(yes, mut cmds) },
+        .DismissQuestion => {
+            cmds.close_dialog(question_dialog_id())
+            if s.question is .Some(_) { s.question = .None; cmds.skip_draw() }
+        },
+        .Complete(id) => { s.set_done(id, true, mut cmds) },
+        .Reopen(id) => { s.set_done(id, false, mut cmds) },
+        .Dropped(text) => { s.drop(text, mut cmds) },
+        .BulkMove(destination) => { if destination.len() > 0 { s.start_bulk(.Move, destination, "".clone(), "".clone(), "".clone(), mut cmds) } },
+        .BulkDue(due) => {
+            if due == "pick" { cmds.focus(web.Id.root().child("bulk-date")) }
+            else if due.len() > 0 { s.start_bulk(.Due, "".clone(), due, "".clone(), "".clone(), mut cmds) }
+        },
+        .BulkDate(value) => { if value.len() > 0 { s.start_bulk(.Due, "".clone(), "pick".clone(), value, "".clone(), mut cmds) } },
+        .BulkStatus(status) => { if status.len() > 0 { s.start_bulk(.Status, "".clone(), "".clone(), "".clone(), status, mut cmds) } },
+        .BulkComplete => { s.start_bulk(.Complete, "".clone(), "".clone(), "".clone(), "".clone(), mut cmds) },
+        .SelectStart => { if s.page.can_write { s.start_selecting(0, mut cmds) } },
+        .SelectEnd => { s.end_selecting(mut cmds) },
+        .RowClick(id) => {
+            if s.suppress_click {
+                s.suppress_click = false
+                cmds.skip_draw()
+            } else if s.selecting {
+                s.toggle_selected(id)
+            } else {
+                s.start_selecting(id, mut cmds)
+            }
+        },
+        .SelectSet(id, on) => {
+            if on {
+                if !s.selected.contains(id) { s.selected.push(id) }
+            } else {
+                s.selected.retain({ one => one != id })
+            }
+        },
+        .SelectAll => {
+            let visible = visible_ids(s.page.clone())
+            let all = visible.len() > 0
+            for id in visible.clone() { if !s.selected.contains(id) { all = false } }
+            if all { s.selected.retain({ id => !visible.contains(id) }) } else {
+                for id in visible { if !s.selected.contains(id) { s.selected.push(id) } }
+            }
+        },
+        .PressStart(id) => {
+            s.suppress_click = false
+            if !s.selecting { s.press_task = id }
+            cmds.skip_draw()
+        },
+        .PressCancel => {
+            s.press_task = 0
+                    cmds.skip_draw()
+        },
+        .LongPress => {
+            s.suppress_click = true
+            s.start_selecting(s.press_task, mut cmds)
+            s.press_task = 0
+        },
+        .Escape => {
+            if s.pane.len() > 0 { s.filter_back(mut cmds) }
+            else if s.selecting { s.end_selecting(mut cmds) }
+        },
+        .Update(text) => { s.take_update(text, mut cmds) },
+        .Answer(id, result) => { s.answer_msg(id, move result, mut cmds) },
+        .HideToast => { s.problem = ""; s.toast = "" },
+    }
+}
+
+fn visible_ids(page: Page) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if page.view is .List {
+        for group in page.groups { if !group.collapsed { for id in group.task_ids { if !out.contains(id) { out.push(id) } } } }
+    } else {
+        for lane in page.lanes { if !lane.collapsed { for id in lane.task_ids { if !out.contains(id) { out.push(id) } } } }
+    }
+    out
+}
+
+fn saved_name(saved: Vec<Saved>, id: i64) -> str {
+    for one in saved { if one.id == id { return one.name.clone() } }
+    "".clone()
+}
+
+fn project_name(projects: Vec<Project>, id: i64) -> str {
+    for p in projects { if p.id == id { return p.name.clone() } }
+    "".clone()
+}
+
+fn listen(s: State, mut subs: web.Subs<Msg>) {
+    subs.responses({ id, move result => .Answer(id, result) })
+    if s.problem.len() > 0 || s.toast.len() > 0 { subs.after("toast", std.time.millis(4000), .HideToast) }
+    if s.pane.len() > 0 || s.selecting { subs.shortcut("Escape", .Escape, ignore_inputs: false) }
+    if s.press_task > 0 { subs.after("press", std.time.millis(450), .LongPress) }
+}
+
+fn draw(s: State, mut v: web.View<Msg>) {
+    let text = if s.problem.len() > 0 { s.problem.clone() } else { s.toast.clone() }
+    v.div(class: "toast", role: "status") { v =>
+        if text.len() == 0 { v.attr("hidden", "") }
+        v.text(text)
+    }
+    v.el("input") { v =>
+        v.attr("type", "hidden")
+        v.attr("data-page-changes", "")
+        v.on(web.CHANGE) { e => .Some(.Update(e.value.clone())) }
+    }
+    v.el("drag-tasks") { v =>
+        v.attr("hidden", "")
+        v.on(web.CHANGE) { e => .Some(.Dropped(e.value.clone())) }
+    }
+    match s.page.view {
+        .List => draw_list(s, mut v),
+        .Board => draw_board(s, mut v),
+    }
+    question_dialog(s, mut v)
+}

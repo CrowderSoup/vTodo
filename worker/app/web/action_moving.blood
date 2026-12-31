@@ -48,18 +48,12 @@ fn resolve_move_destination(o: cf.Durable, uid: i64, raw_in: str) -> MoveDestina
 
 fn plain_error_answer(status: i64, body: str) -> ActionAnswer {
     ActionAnswer.Done(ActionReply {
-        status: 200,
         body: .PlainError { http_status: status, body: body.clone() },
         snapshot: JsonText {},
     })
 }
 
-struct TaskMoveResult {
-    pub spawned: i64 = 0
-    pub field_problem: Option<str> = .None
-}
-
-fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, field_lane: str) -> TaskMoveResult needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, field_lane: str) needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let (_, pk, value) = parse_lane_key(field_lane)
     if !action_task_field_exists(who.ws, pk)? {
         fail Refused { status: 404, message: "No TaskField matches the given query." }
@@ -71,14 +65,13 @@ fn move_by_field(o: cf.Durable, who: ActionWho, task_id: i64, old_owner: i64, fi
             reasons: "{}", actor_id: who.uid, source: "web", now: who.now.clone(),
         })?
     } catch {
-        TaskRefused { message, .. } => return TaskMoveResult { spawned: 0, field_problem: .Some(message) },
+        TaskRefused { message, .. } => fail Refused { status: 422, message: "${message} Open the task to set it." },
         _ => ?,
     }
     if old_owner != who.uid { action_reassign_activity(max_act, old_owner, who.uid)? }
-    TaskMoveResult {}
 }
 
-fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) -> TaskMoveResult needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
+fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { Refused, sql.Error, cf.BindingError } {
     let max_t = action_task_max_id()?
     try {
         let _ = move_task_status(o, TaskStatusMove {
@@ -93,59 +86,47 @@ fn move_by_status(o: cf.Durable, who: ActionWho, task_id: i64, new_status: str) 
         },
         _ => ?,
     }
-    let max_t2 = action_task_max_id()?
-    if max_t2 > max_t {
-        let _ = obj_fix_ical_uid(max_t2)?
-        return TaskMoveResult { spawned: max_t2, field_problem: .None }
-    }
-    TaskMoveResult {}
+    // A repeating task makes its next one.
+    let next = action_task_max_id()?
+    if next > max_t { let _ = obj_fix_ical_uid(next)? }
 }
 
 pub fn action_task_move(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let input = read_task_move(req.form)
+    action_task_move_typed(o, who, input)?
+}
+
+pub fn action_task_move_typed(o: cf.Durable, who: ActionWho, input: TaskMoveInput) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
     let task_id = input.task_id
     let .Some(task) = action_task_in_active(task_id, who.ws)? else {
         fail Refused { status: 404, message: "No Task matches the given query." }
     }
     let old_owner: i64 = match task.user_id { .Some(v) => v, .None => 0 }
-    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
     let (fl_kind, _, _) = parse_lane_key(input.field_lane)
     let on_lane = fl_kind == "field" && (who.view == "board" || who.view == "calendar")
-    let moved = if on_lane {
+    if on_lane {
         move_by_field(o, who, task_id, old_owner, input.field_lane)?
     } else {
         move_by_status(o, who, task_id, input.new_status)?
     }
-    match moved.field_problem {
-        .Some(problem) => {
-            let trigger = action_json_header([("vtodoToast", json_quote("${problem} Open the task to set it.", true))])
-            return ActionAnswer.Done(ActionReply { status: 200, body: .EmptyWithTrigger { trigger: trigger }, snapshot: JsonText {} })
-        },
-        .None => {},
-    }
     let pr = PanelReply {
-        kind: "task_move", task_id: task_id, view: .Some(who.view.clone()),
-        http_status: .Some(200), session_changed: false,
+        kind: "task_move", task_id: task_id,
     }
     if input.stays_in_panel { pr.context = .Some(json_text(who.task_panel(o, task_id)?)) }
     let snapshot = who.add_page(o, mut pr)?
-    if who.view == "board" {
-        pr.before_snapshot = .Some(before_snap)
-        let touched: Vec<i64> = [task_id]
-        if moved.spawned > 0 { touched.push(moved.spawned) }
-        pr.touched_pks = .Some(touched)
-    }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+    ActionAnswer.Done(ActionReply { body: .Panel(pr), snapshot: snapshot })
 }
 
 pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    action_task_delete_id(o, who, req.form.task_id())?
+}
+
+pub fn action_task_delete_id(o: cf.Durable, who: ActionWho, task_id: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
-    let task_id = req.form.task_id()
     if action_task_in_active(task_id, who.ws)? is .None {
         fail Refused { status: 404, message: "No Task matches the given query." }
     }
-    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
     let files_before = action_attachment_file_ids_for_task(task_id)?
     let max_pending = action_pending_deletion_max()?
     try {
@@ -161,12 +142,10 @@ pub fn action_task_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> 
     }
     action_queue_file_targets(files_before, max_pending)?
     let pr = PanelReply {
-        kind: "task_delete", task_id: task_id, view: .Some(who.view.clone()),
-        http_status: .Some(200), session_changed: false,
+        kind: "task_delete", task_id: task_id,
     }
     let snapshot = who.add_page(o, mut pr)?
-    if who.view == "board" { pr.before_snapshot = .Some(before_snap) }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+    ActionAnswer.Done(ActionReply { body: .Panel(pr), snapshot: snapshot })
 }
 
 fn move_error_answer(err: str) -> ActionAnswer {
@@ -187,7 +166,6 @@ fn task_workspace_reply(o: cf.Durable, who: ActionWho, task_id: i64, dest: MoveD
     let msg = "Moved 1 task to ${dest_name}."
     let pr = PanelReply {
         kind: "task_workspace", task_id: task_id, toast: .Some(msg),
-        http_status: .Some(200), session_changed: false,
     }
     if who.view == "my-work" || dest.ws == here {
         let context = if dest.ws == here { who.task_panel(o, task_id)? } else { who.task_panel_any(o, task_id, dest.ws)? }
@@ -201,7 +179,7 @@ fn task_workspace_reply(o: cf.Durable, who: ActionWho, task_id: i64, dest: MoveD
         pr.project_name = .Some(dest.project_name.clone())
     }
     let snapshot = who.add_page(o, mut pr)?
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+    ActionAnswer.Done(ActionReply { body: .Panel(pr), snapshot: snapshot })
 }
 
 pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
@@ -228,8 +206,7 @@ pub fn action_task_workspace(o: cf.Durable, who: ActionWho, req: ActionRequest) 
     task_workspace_reply(o, who, task_id, dest)?
 }
 
-pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let board_id = req.form.int("board_id", 0)
+pub fn action_archive_done(o: cf.Durable, who: ActionWho, board_id: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     let .Some(bws) = action_board_workspace(board_id)? else {
         fail Refused { status: 404, message: "No such board." }
     }
@@ -246,42 +223,16 @@ pub fn action_archive_done(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     let rview = if who.view == "list" { "list" } else { "board" }
     let snapshot = who.page(o, rview, bws)?
     ActionAnswer.Done(ActionReply {
-        status: 200,
-        body: .View { kind: "archive_done", in_menu: .None, view: rview, session_changed: false },
+        body: .Page { toast: "", session_changed: false },
         snapshot: snapshot,
     })
 }
 
-pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+pub fn action_reorder(o: cf.Durable, who: ActionWho, order_ids: Vec<i64>) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
     if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
-    let .Some(doc) = parse_json(req.raw_body) else { fail Refused { status: 400, message: "" } }
-    let .Object { .. } = doc else { fail Refused { status: 400, message: "" } }
-    let has_order = json_find(doc, "order") is .Some(_)
-    let order_val = if has_order { json_at(doc, "order") } else { std.json.Value.Null }
-    let ids: Vec<i64> = []
-    if has_order {
-        let .List { items } = order_val else { fail Refused { status: 400, message: "" } }
-        for i in 0..items.len() {
-            match items[i].clone() {
-                .Number { value } => {
-                    let text = value.text
-                    if text.contains(".") || text.contains("e") || text.contains("E") {
-                        ids.push(-999999999)
-                    } else {
-                        let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(text.clone())?) } catch { _ => Option.None }
-                        match parsed {
-                            .Some(id) => ids.push(id),
-                            .None => fail Refused { status: 400, message: "" },
-                        }
-                    }
-                },
-                _ => ids.push(-999999999),
-            }
-        }
-    }
     // Reorders have never recorded a time, so the operation still gets an empty now.
     try {
-        apply_task_order(o, TaskOrder { user_id: who.uid, workspace_id: who.ws, now: "", order: ids })?
+        apply_task_order(o, TaskOrder { user_id: who.uid, workspace_id: who.ws, now: "", order: order_ids.clone() })? 
     } catch {
         TaskRefused { code, .. } => {
             if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
@@ -289,5 +240,7 @@ pub fn action_reorder(o: cf.Durable, who: ActionWho, req: ActionRequest) -> Acti
         },
         _ => ?,
     }
-    ActionAnswer.Done(ActionReply { status: 204, body: .Reorder, snapshot: JsonText {} })
+    let snapshot = who.page(o, "board", who.ws)?
+    ActionAnswer.Done(ActionReply { body: .Page { toast: "", session_changed: false }, snapshot: snapshot })
 }
+

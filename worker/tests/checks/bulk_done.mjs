@@ -1,6 +1,7 @@
 // Bulk Complete uses the status the workspace marks as done, also when its slug isn't "done".
 import crypto from "node:crypto";
 import { start } from "../local.mjs";
+import { askBulk } from "../tasks_ask.mjs";
 
 let checks = 0;
 const ok = (cond, msg, more = "") => {
@@ -25,15 +26,14 @@ try {
   const h = {
     cookie: `__Host-sessionid=sessL3`,
     origin: "https://todo.crowder.cloud", "x-vtodo-now": "1800000000",
-    "content-type": "application/x-www-form-urlencoded",
+    "content-type": "application/octet-stream",
   };
-  const body = new URLSearchParams({ board_id: "20", action: "complete", task_ids: "500" }).toString();
-  const res = await ctx.mf.dispatchFetch("http://localhost/list/bulk/", { method: "POST", headers: h, body, redirect: "manual" });
-  const text = await res.text();
-  const trigger = res.headers.get("hx-trigger") ?? "";
-  r = { status: res.status, text, trigger };
-  ok(r.status === 200 && trigger.includes("Completed 1 task") && !trigger.includes("Pick a status."),
-    "bulk Complete uses the workspace's is_done status", { status: r.status, trigger, text: r.text.slice(0, 300) });
+  const body = askBulk({ view: "list", board_id: 20 }, [500], "complete");
+  const res = await ctx.mf.dispatchFetch("http://localhost/list/", { method: "POST", headers: h, body, redirect: "manual" });
+  const bytes = Buffer.from(await res.arrayBuffer());
+  r = { status: res.status, text: bytes.toString("latin1") };
+  ok(r.status === 200 && r.text.includes("Completed 1 task") && !r.text.includes("Pick a status."),
+    "bulk Complete uses the workspace's is_done status", { status: r.status, len: bytes.length, text: r.text.slice(-300) });
   const dump = await ctx.call("POST", "_load/dump", { table: "tasks_task", after: "", limit: 20 }, { "x-loader-token": "test-loader-secret" });
   const cols = dump.json.columns;
   const row = Object.fromEntries(cols.map((c, i) => [c, dump.json.rows.find((x) => x[cols.indexOf("id")] === 500)[i]]));

@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { start } from "../local.mjs";
 import { askReschedule, askWorkComplete } from "../ask.mjs";
+import { askAddTag, askArchiveDone, askBulk, askDelete, askFilter, askGroupToggle, askLaneHide, askLayout, askMove, askReorder, askSavedLoad, askSavedSave } from "../tasks_ask.mjs";
 
 const NOW = 1800000000, N = 20000, LIMIT = 100, show = process.argv.includes("--show");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -24,7 +25,7 @@ async function ask(method, path, fields) {
   const r = await ctx.mf.dispatchFetch(`${origin}/${path}`, { method, headers, body, redirect: "manual" });
   const bytes = Buffer.from(await r.arrayBuffer());
   const text = (bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString();
-  return { status: r.status, text, trigger: r.headers.get("hx-trigger"), ops: (r.headers.get("x-bench-ops") ?? "").split(" ").filter(Boolean).map((x) => { const [op, ms] = x.split("="); return [op, Number(ms)]; }) };
+  return { status: r.status, text, ops: (r.headers.get("x-bench-ops") ?? "").split(" ").filter(Boolean).map((x) => { const [op, ms] = x.split("="); return [op, Number(ms)]; }) };
 }
 // `make(i)` gives the address and fields of call i, so a write always has something to change.
 async function measure(name, method, make, want = [200, 204, 302]) {
@@ -34,7 +35,6 @@ async function measure(name, method, make, want = [200, 204, 302]) {
     const [path, fields] = make(i);
     r = await ask(method, path, fields);
     checks++;
-    if (show && /vtodoToast/.test(r.trigger ?? "") && i === 4) console.log(`  ${r.trigger.slice(0, 100)}`);
     if (!want.includes(r.status)) { broken.push(`${name}: ${r.status} ${r.text.replace(/\s+/g, " ").slice(0, 160)}`); return; }
     if (i > 0) r.ops.forEach(([op, ms], k) => { const key = `${k}:${op}`; per.set(key, [...(per.get(key) ?? []), ms]); });
   }
@@ -94,6 +94,7 @@ try {
   for (const tail of ["panel/", "panel/edit/"]) await measure(`GET task ${tail}`, "GET", (i) => [`board/tasks/${open(i)}/${tail}`]);
   // Writes
   const B = { board_id: "15" };
+  const LIST = { view: "list", board_id: 15 }, BOARD = { view: "board", board_id: 15 };
   await measure("new task (panel)", "POST", (i) => ["board/tasks/panel/create/", { title: `New ${i}`, status: "todo" }]);
   await measure("change task", "POST", (i) => [`board/tasks/${open(i)}/panel/update/`, { title: `Changed ${i}`, status: "todo", notes: "n", tags: "t1, t9" }]);
   await measure("move task", "POST", (i) => [`board/tasks/${open(i)}/move/`, { new_status: i % 2 ? "backlog" : "done", status: i % 2 ? "backlog" : "done", order: "0" }]);
@@ -101,21 +102,21 @@ try {
   await measure("dependency", "POST", (i) => [`board/tasks/${open(i)}/dependencies/`, { action: "add", blocker: String(open(i + 20)), blocker_id: String(open(i + 20)) }]);
   await measure("task to workspace", "POST", (i) => [`board/tasks/${open(i + 40)}/workspace/`, { workspace: "14", workspace_id: "14" }]);
   await measure("delete task", "POST", (i) => [`board/tasks/${open(i + 50)}/delete/`]);
-  await measure("tag filter", "POST", (i) => ["board/filter/add-tag/", { ...B, tag: `t${i}` }]);
-  await measure("whole filter", "POST", (i) => ["board/filter/", { ...B, q: i % 2 ? "Task" : "" }]);
-  await measure("save view", "POST", (i) => ["board/filters/save/", { ...B, name: `View ${i}` }]);
-  await measure("open view", "POST", () => ["board/filters/1/load/", B]);
-  await measure("filter off", "POST", () => ["board/filter/", B]);
-  await measure("hide lane", "POST", () => ["board/lanes/status:151/hide/"]);
-  await measure("list layout", "POST", (i) => ["list/layout/", { ...B, group: i % 2 ? "project" : "status", sort: "due" }]);
-  await measure("list group", "POST", () => ["list/groups/toggle/", { ...B, key: "status:todo" }]);
-  await measure("reorder of 300", "POST", (i) => ["board/tasks/reorder/", JSON.stringify({ order: Array.from({ length: 300 }, (_, k) => 1000 + (i % 2 ? k : 299 - k) * 60 + 20) })]);
+  await measure("tag filter", "POST", (i) => ["board/", askAddTag(BOARD, `t${i}`)]);
+  await measure("whole filter", "POST", (i) => ["board/", askFilter(BOARD, { q: i % 2 ? "Task" : "", show_done: true })]);
+  await measure("save view", "POST", (i) => ["board/", askSavedSave(BOARD, `View ${i}`)]);
+  await measure("open view", "POST", () => ["board/", askSavedLoad(BOARD, 1)]);
+  await measure("filter off", "POST", () => ["board/", askFilter(BOARD, {})]);
+  await measure("hide lane", "POST", () => ["board/", askLaneHide(BOARD, "status:151")]);
+  await measure("list layout", "POST", (i) => ["list/", askLayout(LIST, i % 2 ? "group" : "sort", i % 2 ? "project" : "due")]);
+  await measure("list group", "POST", () => ["list/", askGroupToggle(LIST, "status:todo")]);
+  await measure("reorder of 300", "POST", (i) => ["board/", askReorder(BOARD, Array.from({ length: 300 }, (_, k) => 1000 + (i % 2 ? k : 299 - k) * 60 + 20))]);
   // 200 picked tasks, all open; every call takes others.
-  const bulk = (fields, first) => (i) => ["list/bulk/", [["board_id", "15"], ...Array.from({ length: 200 }, (_, k) => ["task_ids", String(1000 + (200 + ((first + i) % 4) * 200 + k) * 20)]), ...Object.entries(fields)]];
-  await measure("bulk due of 200", "POST", bulk({ action: "due", due: "tomorrow" }, 0));
-  await measure("bulk status of 200", "POST", bulk({ action: "status", status: "backlog" }, 0));
-  await measure("bulk complete of 200", "POST", bulk({ action: "complete" }, 0));
-  await measure("bulk move of 200", "POST", bulk({ action: "move", destination: "project:105" }, 0));
+  const bulk = (action, options) => (i) => ["list/", askBulk(LIST, Array.from({ length: 200 }, (_, k) => 1000 + (200 + (i % 4) * 200 + k) * 20), action, options)];
+  await measure("bulk due of 200", "POST", bulk("due", { due: "tomorrow" }));
+  await measure("bulk status of 200", "POST", bulk("status", { status: "backlog" }));
+  await measure("bulk complete of 200", "POST", bulk("complete", {}));
+  await measure("bulk move of 200", "POST", bulk("move", { destination: "project:105" }));
   await measure("My work: done", "POST", (i) => ["my-work/", askWorkComplete({ taskId: 1000 + (i * 2) * 20 })]);
   await measure("Calendar: drag", "POST", (i) => ["calendar/", askReschedule({ taskId: open(i), dueDate: `2027-01-2${i}`, view: { year: 2027, month: 1, scope: "", everyone: false } })]);
   await measure("new project", "POST", (i) => ["projects/new/", { workspace: "15", name: `P ${i}` }]);
@@ -127,20 +128,20 @@ try {
   await measure("new field", "POST", (i) => ["settings/fields/", { name: `F ${i}`, kind: "text", type: "text" }]);
   await measure("move field", "POST", (i) => ["settings/fields/1/move/", { direction: i % 2 ? "up" : "down" }]);
   await measure("new agent", "POST", (i) => ["settings/agents/create/", { name: `Agent ${i}` }]);
-  await measure("archive done", "POST", () => ["board/archive-done/", B]);
+  await measure("archive done", "POST", () => ["board/", askArchiveDone(BOARD)]);
   await measure("fold workspace", "POST", (i) => ["workspaces/fold/", { target: "14" }]);
   // All 20,000 on the board: too much for 100 ms, but every action has to work. Its answer is
   // far over the 2 MB that one value in the object's SQLite can be.
   await seed([`UPDATE tasks_task SET is_archived = 0, completed_at = NULL, status = 'todo' WHERE workspace_id = 15`]);
   // Folded five times above, so folded now: once more opens them.
-  await ask("POST", "board/lanes/status:151/hide/");
-  await ask("POST", "list/groups/toggle/", { ...B, key: "status:todo" });
-  for (const [p, fields] of [["board/", null], ["list/", null], [`board/tasks/${open(3)}/move/`, { new_status: "backlog", status: "backlog", order: "0" }], [`board/tasks/${open(3)}/panel/update/`, { title: "Big", status: "todo" }],
-    ["board/filter/", { board_id: "15" }], ["list/bulk/", { board_id: "15", action: "complete", task_ids: String(open(3)) }], ["my-work/", askWorkComplete({ taskId: open(3) })], [`board/tasks/${open(4)}/delete/`, {}]]) {
+  await ask("POST", "board/", askLaneHide(BOARD, "status:151"));
+  await ask("POST", "list/", askGroupToggle(LIST, "status:todo"));
+  for (const [p, fields] of [["board/", null], ["list/", null], ["board/", askMove(BOARD, open(3), "backlog")], [`board/tasks/${open(3)}/panel/update/`, { title: "Big", status: "todo" }],
+    ["board/", askFilter(BOARD, {})], ["list/", askBulk(LIST, [open(3)], "complete")], ["my-work/", askWorkComplete({ taskId: open(3) })], ["board/", askDelete(BOARD, open(4))]]) {
     const r = await ask(fields ? "POST" : "GET", p, fields ?? undefined);
     checks++;
     if (r.status !== 200) broken.push(`20,000 on the board, ${p}: ${r.status} ${r.text.slice(0, 100)}`);
-    else if (/^(board|list)\/$/.test(p) && r.text.length < 5e6) broken.push(`20,000 on the board, ${p}: only ${r.text.length} bytes`);
+    else if (fields === null && /^(board|list)\/$/.test(p) && r.text.length < 5e6) broken.push(`20,000 on the board, ${p}: only ${r.text.length} bytes`);
     if (show) console.log(`20,000 on the board, ${p}: ${r.ops.map((x) => x.join(" ")).join(", ")} (${r.text.length} bytes)`);
   }
 } finally {

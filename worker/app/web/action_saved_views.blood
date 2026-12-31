@@ -21,7 +21,7 @@ fn saved_view_target(o: cf.Durable, who: ActionWho, pk: i64) -> SavedViewTarget 
         fail Refused { status: 404, message: "No such saved view." }
     }
     let ws = saved_view_board(o, who, board_id)?
-    SavedViewTarget { board_id: board_id, ws: ws }
+    SavedViewTarget { board_id, ws }
 }
 
 fn require_saved_view_admin(o: cf.Durable, who: ActionWho, ws: i64) needs { sql.Db, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
@@ -30,39 +30,37 @@ fn require_saved_view_admin(o: cf.Durable, who: ActionWho, ws: i64) needs { sql.
     }
 }
 
-fn saved_view_reply(o: cf.Durable, who: ActionWho, ws: i64, kind: str, session_changed: bool) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn saved_view_reply(o: cf.Durable, who: ActionWho, ws: i64, session_changed: bool) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let view = if who.view == "list" { "list" } else { "board" }
     let snapshot = who.page(o, view, ws)?
     ActionAnswer.Done(ActionReply {
-        status: 200,
-        body: .View { kind: kind.clone(), in_menu: .None, view: view, session_changed: session_changed },
+        body: .Page { toast: "", session_changed: session_changed },
         snapshot: snapshot,
     })
 }
 
-pub fn action_saved_view_save(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let input = read_saved_view(req.form)
-    let ws = saved_view_board(o, who, input.board_id)?
+pub fn action_saved_view_save(o: cf.Durable, who: ActionWho, board_id: i64, raw_name: str) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let name = vsuite.trim(raw_name)
+    let ws = saved_view_board(o, who, board_id)?
     require_saved_view_admin(o, who, ws)?
-    if input.name.len() > 0 {
-        let current = filter_from_session(who.session_doc, input.board_id)
+    if name.len() > 0 {
+        let current = filter_from_session(who.session_doc, board_id)
         let stored = current
         stored.project = ""
         stored.hidden_props = []
         let cfg = filter_to_config(stored)
-        match action_saved_filter_id(input.board_id, input.name)? {
+        match action_saved_filter_id(board_id, name.clone())? {
             .Some(id) => action_saved_filter_update(id, cfg)?,
-            .None => action_saved_filter_insert(input.name, cfg, who.now, input.board_id)?,
+            .None => action_saved_filter_insert(name, cfg, who.now.clone(), board_id)?,
         }
     }
     let changed = who.session != who.original_session
-    saved_view_reply(o, who, ws, "saved_filter_save", changed)?
+    saved_view_reply(o, who, ws, changed)?
 }
 
-pub fn action_saved_view_load(o: cf.Durable, mut who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let input = read_saved_view(req.form)
-    let target = saved_view_target(o, who, input.pk)?
-    let .Some(cfg) = action_saved_filter_config(input.pk)? else {
+pub fn action_saved_view_load(o: cf.Durable, mut who: ActionWho, pk: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let target = saved_view_target(o, who.clone(), pk)?
+    let .Some(cfg) = action_saved_filter_config(pk)? else {
         fail Refused { status: 404, message: "No such saved view." }
     }
     let current = filter_from_session(who.session_doc, target.board_id)
@@ -71,14 +69,13 @@ pub fn action_saved_view_load(o: cf.Durable, mut who: ActionWho, req: ActionRequ
     loaded.hidden_props = current.hidden_props
     let sess = save_filter_to_session(who.session_doc, target.board_id, loaded)
     let changed = save_who_session(o, mut who, sess)?
-    saved_view_reply(o, who, target.ws, "saved_filter_load", changed)?
+    saved_view_reply(o, who, target.ws, changed)?
 }
 
-pub fn action_saved_view_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let input = read_saved_view(req.form)
-    let target = saved_view_target(o, who, input.pk)?
-    require_saved_view_admin(o, who, target.ws)?
-    action_saved_filter_delete(input.pk)?
+pub fn action_saved_view_delete(o: cf.Durable, who: ActionWho, pk: i64) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    let target = saved_view_target(o, who.clone(), pk)?
+    require_saved_view_admin(o, who.clone(), target.ws)?
+    action_saved_filter_delete(pk)?
     let changed = who.session != who.original_session
-    saved_view_reply(o, who, target.ws, "saved_filter_delete", changed)?
+    saved_view_reply(o, who, target.ws, changed)?
 }

@@ -86,10 +86,10 @@ export const test = base.extend({
 	},
 });
 
-/** Waits until nothing is being asked, htmx has put the answers in the page, and its islands have started. */
+/** Waits until nothing is being asked and the page's islands have started. */
 export async function settle(page) {
 	await page.waitForLoadState("networkidle");
-	await page.waitForFunction(() => !document.querySelector(".htmx-request, .htmx-swapping, .htmx-settling, [data-bw-island]:not([data-bw-hydrated])"));
+	await page.waitForFunction(() => !document.querySelector("[data-bw-island]:not([data-bw-hydrated])"));
 	await page.waitForTimeout(100);
 }
 export async function go(page, path) {
@@ -133,7 +133,7 @@ export async function write(page, box, text) {
 	await page.keyboard.insertText(text);
 }
 export async function confirm(page) {
-	await page.locator('#confirm-modal-confirm:visible, .task-panel-question .btn-danger, dialog[open] button[type="submit"]').first().click();
+	await page.locator('.task-panel-question .btn-danger, dialog[open] button[type="submit"]').first().click();
 	await settle(page);
 }
 /** Saves the open form with a person picked and no reason given, which the server refuses. */

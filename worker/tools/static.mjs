@@ -1,6 +1,6 @@
-// Packs static/ and build/islands.wasm into build/static.mjs under hashed names, with the url()s in CSS rewritten to
-// them, and writes app/web/assets_gen.blood so pages use those /static/<hashed> addresses. The
-// names are made as Django's ManifestStaticFilesStorage makes them.
+// Packs static/ and build/islands.wasm into build/static.mjs under hashed names, with the url()s in CSS and
+// blood-boot's own imports rewritten to them, and writes app/web/assets_gen.blood so pages use those
+// /static/<hashed> addresses. The names are made as Django's ManifestStaticFilesStorage makes them.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -55,7 +55,7 @@ for (const e of entries) {
 	baseHash.set(e.rel, `${e.rel.slice(0, at)}.${md5_12(e.bytes)}${e.rel.slice(at)}`);
 }
 const hashedRel = new Map(baseHash);
-const cssRewritten = new Map();
+const rewrittenBytes = new Map();
 const posix = path.posix;
 function rewriteCss(rel, text, hashMap) {
 	let changed = false;
@@ -83,16 +83,24 @@ function rewriteCss(rel, text, hashMap) {
 	});
 	return changed ? { text: out, bytes: Buffer.from(out, "utf8") } : null;
 }
+// blood-boot imports the other blood-web scripts when a page first needs them.
+const boot = entries.find((e) => e.rel === "vendor/blood-web/blood-boot.min.js");
+const bootBytes = Buffer.from(boot.bytes.toString("utf8").replace(/"\.\/(blood-[a-z]+\.min\.js)"/g, (whole, name) => {
+	const hashed = baseHash.get(`vendor/blood-web/${name}`);
+	return hashed ? `"./${posix.basename(hashed)}"` : whole;
+}));
+rewrittenBytes.set(boot.rel, bootBytes);
+hashedRel.set(boot.rel, `vendor/blood-web/blood-boot.min.${md5_12(bootBytes)}.js`);
 // Iterate CSS files from deepest to shallowest like Django; re-hash after each change.
 for (let pass = 0; pass < 5; pass++) {
 	let any = false;
 	const cssEntries = entries.filter((e) => e.ext === ".css").sort((a, b) => b.rel.split("/").length - a.rel.split("/").length);
 	for (const e of cssEntries) {
 		const srcText = e.bytes.toString("utf8");
-		const curText = cssRewritten.has(e.rel) ? cssRewritten.get(e.rel).toString("utf8") : srcText;
+		const curText = rewrittenBytes.has(e.rel) ? rewrittenBytes.get(e.rel).toString("utf8") : srcText;
 		const rewritten = rewriteCss(e.rel, curText, hashedRel);
 		if (rewritten && rewritten.text !== curText) {
-			cssRewritten.set(e.rel, rewritten.bytes);
+			rewrittenBytes.set(e.rel, rewritten.bytes);
 			const at = e.rel.lastIndexOf(".");
 			hashedRel.set(e.rel, `${e.rel.slice(0, at)}.${md5_12(rewritten.bytes)}${e.rel.slice(at)}`);
 			any = true;
@@ -111,7 +119,7 @@ const assets = [];
 for (const e of entries) {
 	files[e.rel] = { t: e.type, k: blobKey(e.bytes), h: md5_12(e.bytes), c: COMPRESSIBLE.test(e.type) ? 1 : 0, i: 0, n: e.rel };
 	const hrel = hashedRel.get(e.rel);
-	const hbytes = cssRewritten.get(e.rel) ?? e.bytes;
+	const hbytes = rewrittenBytes.get(e.rel) ?? e.bytes;
 	if (hrel && hrel !== e.rel) {
 		files[hrel] = { t: e.type, k: blobKey(hbytes), h: md5_12(hbytes), c: COMPRESSIBLE.test(e.type) ? 1 : 0, i: 1, n: e.rel };
 	}

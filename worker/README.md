@@ -59,14 +59,13 @@ pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
 
 - What a view shows is a struct in the same file. A route asks the object for data and reads the answer into it with
   `read_as` (`app/object/object.blood`). What is null or missing gets the struct's default.
-- `app_page` (`frame.blood`) draws a view as a whole page with the sidebar. `web.render_html` draws only a part, for
-  htmx to swap in.
+- `app_page` (`frame.blood`) draws a view as a whole page with the sidebar. `web.render_html` draws only a part of one.
 - `v.text` and `v.attr` escape what they are given, and addresses that could run a script are left out.
   Only `markdown` (`text.blood`) puts in HTML as it is, after cleaning it.
 - Set an element's attributes before drawing inside it: a later one is dropped.
 - `id`, `class`, `title` and `label` can be arguments when the text is fixed or a variable. Text that is put together,
   like `"task-${id}"`, goes in the body: `v.attr("id", "task-${id}")`.
-- blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/app.js` listens for.
+- blood-web leaves out `on…` attributes. Mark the element with a `data-…` attribute that `static/elements.js` listens for.
 
 What reacts to every key or click, like the tag input, is an island: a blood-web `App` in `packages/islands/`, with its
 state, its messages and its tests together. The largest is the task panel (`packages/islands/panel/`), with the tag input
@@ -79,8 +78,7 @@ in the browser `islands.wasm` takes over. To add one, also name it in `packages/
   `web.encode`. The server puts dates, sizes and Markdown in words and HTML; the browser only draws them.
 - An element with `data-panel="/board/tasks/12/panel/"` opens that in the panel.
 - `static/elements.js` has what Blood can't do in a browser, as elements that tell an island what happened like an input
-  does: the Markdown editor, sending a file, and handing the rest of the page to htmx.
-- Don't let htmx swap something inside an island: swap all of it, or something beside it.
+  does: the Markdown editor, sending a file, dragging a task, and handing a change in the panel to the page beside it.
 
 ## Operations on the object
 

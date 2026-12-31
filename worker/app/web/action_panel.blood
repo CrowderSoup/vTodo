@@ -6,8 +6,8 @@ fn show_task_panel(o: cf.Durable, who: ActionWho, task_id: i64, kind: str) -> Ac
         fail Refused { status: 404, message: "No Task matches the given query." }
     }
     let context = who.task_panel(o, task_id)?
-    let reply = PanelReply { kind: kind.clone(), task_id: task_id, context: .Some(json_text(context)), session_changed: false }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    let reply = PanelReply { kind: kind.clone(), task_id: task_id, context: .Some(json_text(context)) }
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
 }
 
 pub fn action_view_panel(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
@@ -23,17 +23,17 @@ pub fn action_view_panel_create(o: cf.Durable, who: ActionWho, req: ActionReques
     let due = req.form.trimmed("due_date")
     let form_values = json_obj([("due_date", json_str(due))])
     let context = who.new_task_panel(o, lane, form_values, "{}", "")?
-    let reply = PanelReply { kind: "view_panel_create", task_id: 0, context: .Some(json_text(context)), session_changed: false }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    let reply = PanelReply { kind: "view_panel_create", task_id: 0, context: .Some(json_text(context)) }
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
 }
 
-fn panel_create_form_answer(o: cf.Durable, who: ActionWho, form: NewTaskForm, posted_fields: str, error: str, http_status: i64) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+fn panel_create_form_answer(o: cf.Durable, who: ActionWho, form: NewTaskForm, posted_fields: str, error: str) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let context = who.new_task_panel(o, form.lane.clone(), form.json(), posted_fields, error)?
     let reply = PanelReply {
         kind: "panel_create", mode: .Some("form"), task_id: 0,
-        context: .Some(json_text(context)), http_status: .Some(http_status), session_changed: false,
+        context: .Some(json_text(context)),
     }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
 }
 
 fn new_task_uid(o: cf.Durable, task_id: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
@@ -59,7 +59,7 @@ fn create_panel_task(o: cf.Durable, who: ActionWho, form: NewTaskForm, task: Tas
     } catch {
         TaskRefused { code, message, .. } => {
             if code == "field_error" {
-                return panel_create_form_answer(o, who, form, posted_fields, message, 200)?
+                return panel_create_form_answer(o, who, form, posted_fields, message)?
             }
             if code == "forbidden" { fail Refused { status: 403, message: "You can't change this workspace." } }
             fail Refused { status: 422, message: "" }
@@ -69,12 +69,11 @@ fn create_panel_task(o: cf.Durable, who: ActionWho, form: NewTaskForm, task: Tas
     action_set_created_task(task_id, form.notes.clone(), new_task_uid(o, task_id)?)?
     let context = who.task_panel(o, task_id)?
     let pr = PanelReply {
-        kind: "panel_create", mode: .Some("success"), task_id: task_id,
-        context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
-        include_panel: true, session_changed: false,
+        kind: "panel_create", task_id: task_id,
+        context: .Some(json_text(context)),
     }
     let snapshot = who.add_page(o, mut pr)?
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+    ActionAnswer.Done(ActionReply { body: .Panel(pr), snapshot: snapshot })
 }
 
 pub fn action_panel_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
@@ -85,7 +84,7 @@ pub fn action_panel_create(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     let selected_status = str_arg(parse_json(initial) ?? std.json.Value.Null, "selected_status", "todo")
     let check = check_new_task(o, who, form)?
     match check {
-        .Problems { form: bad_form, problems } => panel_create_form_answer(o, who, bad_form, posted_fields.clone(), problems[0].words.clone(), 422)?,
+        .Problems { form: bad_form, problems } => panel_create_form_answer(o, who, bad_form, posted_fields.clone(), problems[0].words.clone())?,
         .Ready(task) => create_panel_task(o, who, form, task, selected_status, field_values, field_reasons, posted_fields)?,
     }
 }
@@ -94,10 +93,9 @@ fn panel_update_edit_error(o: cf.Durable, who: ActionWho, edit: CheckedTaskEdit,
     let context = who.edit_error_panel(o, edit.task_id, edit.error_patch_json(), posted_json)?
     let reply = PanelReply {
         kind: "panel_update", mode: .Some("edit_error"), task_id: edit.task_id,
-        context: .Some(json_text(context)), form_error: .Some(msg.clone()), http_status: .Some(200),
-        session_changed: false,
+        context: .Some(json_text(context)), form_error: .Some(msg.clone()),
     }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(reply), snapshot: JsonText {} })
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
 }
 
 fn task_form_edit(who: ActionWho, edit: CheckedTaskEdit, vals_json: str, reasons_json: str) -> TaskEdit {
@@ -145,7 +143,6 @@ pub fn action_panel_update(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     }
     let (vals_json, reasons_json, posted_json) = obj_posted_fields(who.ws, edits)?
     let before_max = action_task_activity_max()?
-    let before_snap = if who.view == "board" { who.lane_before(o, task_id)? } else { JsonText {} }
     try {
         let _ = update_task(o, task_form_edit(who, edit, vals_json, reasons_json))?
     } catch {
@@ -161,14 +158,9 @@ pub fn action_panel_update(o: cf.Durable, who: ActionWho, req: ActionRequest) ->
     if edit.old_owner != who.uid { action_reassign_activity(before_max, edit.old_owner, who.uid)? }
     let context = who.task_panel(o, task_id)?
     let pr = PanelReply {
-        kind: "panel_update", mode: .Some("success"), task_id: task_id,
-        context: .Some(json_text(context)), view: .Some(who.view.clone()), http_status: .Some(200),
-        include_panel: true, session_changed: false,
+        kind: "panel_update", task_id: task_id,
+        context: .Some(json_text(context)),
     }
     let snapshot = who.add_page(o, mut pr)?
-    if who.view == "board" {
-        pr.before_snapshot = .Some(before_snap)
-        pr.touched_pks = .Some([task_id])
-    }
-    ActionAnswer.Done(ActionReply { status: 200, body: .Panel(pr), snapshot: snapshot })
+    ActionAnswer.Done(ActionReply { body: .Panel(pr), snapshot: snapshot })
 }

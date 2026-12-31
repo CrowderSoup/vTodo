@@ -4,13 +4,13 @@ import { PANEL, confirm, editTask, expect, go, openTask, save, settle, task, tes
 
 const openDialog = page => page.locator("dialog.confirm-modal[open]");
 
-/** Answers a question whether it is the old confirm modal, a browser confirm, or a server-drawn dialog. */
+/** Answers a question in its dialog. */
 async function answerQuestion(page, name = null) {
 	const dialog = page.locator("dialog.confirm-modal[open]");
 	if (await dialog.count()) {
 		const inside = name
 			? dialog.getByRole("button", { name })
-			: page.locator('#confirm-modal-confirm:visible, dialog.confirm-modal[open] button[type="submit"]');
+			: page.locator('dialog.confirm-modal[open] button[type="submit"]');
 		await inside.first().click();
 	}
 	await settle(page);

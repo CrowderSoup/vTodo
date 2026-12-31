@@ -25,14 +25,17 @@ test("a card goes to another lane, and to another place in its lane", async ({ a
 });
 
 test("a move whose answer got lost can be made again", async ({ as }) => {
-	as.expectProblem(/ERR_CONNECTION_RESET|htmx:|undefined/);
+	as.expectProblem(/ERR_CONNECTION_RESET/);
 	const page = await as("owner");
 	await go(page, "/board/");
 	const [id] = await ids(lane(page, 1).locator(".task-card"));
 	const target = await lane(page, 2).getAttribute("id");
-	const move = `**/board/tasks/${id}/move/`;
+	const move = "**/board/";
 	let sent = 0;
-	await page.route(move, async (route) => { sent++; await route.fetch(); await route.abort("connectionreset"); });
+	await page.route(move, async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		sent++; await route.fetch(); await route.abort("connectionreset");
+	});
 	await task(page, id).dragTo(lane(page, 2), CORNER);
 	await settle(page);
 	expect(sent).toBe(1);
@@ -50,7 +53,7 @@ test("several tasks in the list get a status at once", async ({ as }) => {
 	const rows = page.locator(".task-row[data-task-id]");
 	const chosen = (await ids(rows)).slice(0, 3);
 	for (const id of chosen) await task(page, id).click({ modifiers: ["Shift"], position: { x: 8, y: 8 } });
-	await expect(page.locator(".task-row-select:checked")).toHaveCount(3);
+	await expect(page.locator(".task-row-select input:checked")).toHaveCount(3);
 	await page.locator('[data-bulk-action="status"]').selectOption({ label: "In Progress" });
 	await settle(page);
 	await go(page, "/board/");
@@ -177,6 +180,36 @@ test("the keyboard filters, changes the view and walks through the menu", async 
 	await expect(page.locator("#filter-menu .menu-item:focus")).toHaveCount(1);
 });
 
+test("a saved view in the sidebar filters the List or the Board, and stays there", async ({ as }) => {
+	const page = await as("owner");
+	const saved = page.locator("#sidebar").getByRole("button", { name: "Urgent" });
+	await go(page, "/list/");
+	await saved.click();
+	await page.waitForURL(/\/list\/$/);
+	await settle(page);
+	await expect(page.locator("#filter-chips")).toContainText("#urgent");
+	await page.locator("#filter-chips").getByRole("button", { name: "Clear filters" }).click();
+	await settle(page);
+	await go(page, "/board/");
+	await saved.click();
+	await page.waitForURL(/\/board\/$/);
+	await settle(page);
+	await expect(page.locator("#filter-chips")).toContainText("#urgent");
+});
+
+test("the keys for Filter and the other view do nothing under the task panel", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/list/");
+	await openTask(page, 111);
+	await page.evaluate(() => document.activeElement.blur());
+	await page.keyboard.press("v");
+	await page.keyboard.press("f");
+	await settle(page);
+	expect(new URL(page.url()).pathname).toBe("/list/");
+	await expect(page.locator("#filter-menu")).toBeHidden();
+	await expect(page.locator("#task-panel")).toHaveClass(/open/);
+});
+
 test("the Filter menu stays open while boxes are checked, and the chips change and drop the filters", async ({ as }) => {
 	const page = await as("owner");
 	await go(page, "/list/");
@@ -219,7 +252,7 @@ test("the Filter menu stays open while boxes are checked, and the chips change a
 	expect(await ids(rows)).toEqual(tagged);
 	// The way tasks are shown changes with its menu open too.
 	await page.getByRole("button", { name: "Display" }).click();
-	await page.getByRole("switch", { name: "Show done tasks" }).uncheck();
+	await page.getByRole("checkbox", { name: "Show done tasks" }).uncheck();
 	await settle(page);
 	await page.locator("#display-menu .list-sort-dir").click();
 	await settle(page);
@@ -541,7 +574,7 @@ test("the sidebar goes to My work as an ordinary page", async ({ as }) => {
 	await page.locator('nav a[href="/my-work/"]:visible, aside a[href="/my-work/"]:visible').first().click();
 	await page.waitForURL(/\/my-work\//);
 	await settle(page);
-	// No htmx boost: a new document was loaded.
+	// A new document was loaded.
 	expect(await page.evaluate(() => window.stillHere)).toBeUndefined();
 	await openTask(page, 400);
 	await expect(page.locator(PANEL)).toContainText("Own overdue no time");

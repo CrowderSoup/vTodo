@@ -38,7 +38,7 @@ try {
   ok(r.status === 200 && r.text.includes("Weird tags task"), "board opens with non-text tags", `${r.status} ${r.text.slice(0, 200)}`);
   r = await raw("list/", headers);
   ok(r.status === 200 && r.text.includes("Weird tags task"), "list opens with non-text tags", `${r.status} ${r.text.slice(0, 200)}`);
-  r = await raw("board/tasks/600/panel/", { ...headers, "hx-request": "true" });
+  r = await raw("board/tasks/600/panel/", headers);
   ok(r.status === 200 && r.bytes.length > 0, "task panel opens with non-text tags", `${r.status} ${r.text.slice(0, 200)}`);
   console.log(`${checks} non-text tag page checks`);
 } catch (e) {

@@ -34,7 +34,7 @@ const PICTURES = {
 	"filter-field": { to: async (p) => { await filter(p); await p.locator("[id^=filter-by-]").first().click(); } },
 	list: { dark: true, to: (p) => go(p, "/list/") },
 	"display-menu": { to: display },
-	"list-selecting": { to: async (p) => { await display(p); await p.locator("[data-select-start]").click(); await p.locator(".task-row[data-task-id]").first().click({ position: { x: 8, y: 8 } }); await expect(p.locator(".task-row-select:checked")).not.toHaveCount(0); } },
+	"list-selecting": { to: async (p) => { await display(p); await p.locator("[data-select-start]").click(); await p.locator(".task-row[data-task-id]").first().click({ position: { x: 8, y: 8 } }); await expect(p.locator(".task-row-select input:checked")).not.toHaveCount(0); } },
 	"my-work": { dark: true, to: (p) => go(p, "/my-work/") },
 	"my-work-later": { to: async (p) => { await go(p, "/my-work/"); await lazy(p, "later"); } },
 	"my-work-task": { to: async (p) => { await go(p, "/my-work/"); await openTask(p, 400); } },

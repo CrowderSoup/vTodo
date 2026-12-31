@@ -146,11 +146,14 @@
   });
 
   // <drag-tasks> says that a [draggable][data-task-id] was dropped on a [data-drop] zone: a `change` event with
-  // {"task":"12","target":"the zone's data-drop"} as its value.
+  // {"task":"12","target":"the zone's data-drop","before":"the card it landed before or empty","after":"or after"}
+  // as its value. A card dropped over another card says which side of it.
   customElements.define("drag-tasks", class extends HTMLElement {
     constructor() {
       super();
       this.card = null;
+      this.over = null;
+      this.place = "";
     }
     connectedCallback() {
       document.addEventListener("dragstart", this);
@@ -204,10 +207,38 @@
         if (other !== zone) { other.classList.remove("drag-over"); }
       });
       zone.classList.add("drag-over");
+      const over = event.target.closest?.("[draggable][data-task-id]");
+      let place = "";
+      if (over && over !== this.card && zone.contains(over)) {
+        const rect = over.getBoundingClientRect();
+        place = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+      } else {
+        this.over = null;
+      }
+      if (place && (over !== this.over || place !== this.place)) {
+        document.querySelectorAll(".drop-before, .drop-after").forEach((other) => {
+          other.classList.remove("drop-before", "drop-after");
+        });
+        this.over = over;
+        this.place = place;
+        over.classList.add(place === "before" ? "drop-before" : "drop-after");
+      } else if (!place) {
+        document.querySelectorAll(".drop-before, .drop-after").forEach((other) => {
+          other.classList.remove("drop-before", "drop-after");
+        });
+        this.place = "";
+      }
     }
     dragleave(event) {
       const zone = event.target.closest?.("[data-drop]");
-      if (zone && !zone.contains(event.relatedTarget)) { zone.classList.remove("drag-over"); }
+      if (zone && !zone.contains(event.relatedTarget)) {
+        zone.classList.remove("drag-over");
+        document.querySelectorAll(".drop-before, .drop-after").forEach((other) => {
+          other.classList.remove("drop-before", "drop-after");
+        });
+        this.over = null;
+        this.place = "";
+      }
     }
     drop(event) {
       const zone = this.card && event.target.closest?.("[data-drop]");
@@ -215,10 +246,12 @@
       event.preventDefault();
       const task = this.card.dataset.taskId;
       const target = zone.getAttribute("data-drop") || "";
+      const before = this.over && this.place === "before" ? this.over.dataset.taskId : "";
+      const after = this.over && this.place === "after" ? this.over.dataset.taskId : "";
       this.clear();
       this.card = null;
       if (!task) { return; }
-      this.value = JSON.stringify({ task, target });
+      this.value = JSON.stringify({ task, target, before, after });
       this.dispatchEvent(new Event("change", { bubbles: true }));
     }
     dragend() {
@@ -227,14 +260,19 @@
     }
     clear() {
       if (this.card) { this.card.classList.remove("dragging"); }
+      this.over = null;
+      this.place = "";
       document.querySelectorAll("[data-drop].drag-over").forEach((zone) => {
         zone.classList.remove("drag-over");
+      });
+      document.querySelectorAll(".drop-before, .drop-after").forEach((other) => {
+        other.classList.remove("drop-before", "drop-after");
       });
     }
   });
 
-  // <page-changes count="1"> has the HTML or value of what else changed on the page as its value, and gives it to htmx
-  // each time that the count changes. A page with [data-page-changes] takes the value there instead.
+  // <page-changes count="1"> has the HTML or value of what else changed on the page as its value, and gives it to
+  // the island with [data-page-changes] each time that the count changes.
   customElements.define("page-changes", class extends HTMLElement {
     static observedAttributes = ["count"];
 
@@ -246,8 +284,6 @@
           if (target) {
             target.value = this.value;
             target.dispatchEvent(new Event("change", { bubbles: true }));
-          } else {
-            window.htmx.swap(document.body, this.value, { swapStyle: "none" });
           }
         });
       }
@@ -352,33 +388,25 @@
     });
   }
 
-  // Dialogs that a button opens (data-open-modal) or closes (data-close-modal), and one that closes when its
-  // backdrop is clicked (data-close-on-backdrop).
+  // A dialog that closes when its backdrop is clicked (data-close-on-backdrop).
   document.addEventListener("click", function (event) {
-    var openTrigger = event.target.closest && event.target.closest("[data-open-modal]");
-    if (openTrigger) {
-      var modal = document.getElementById(openTrigger.getAttribute("data-open-modal"));
-      if (modal && typeof modal.showModal === "function") {
-        modal.showModal();
-        var nameInput = modal.querySelector('input[type="text"]');
-        if (nameInput) {
-          window.requestAnimationFrame(function () {
-            nameInput.focus();
-          });
-        }
-      }
-      return;
-    }
-    var closeTrigger = event.target.closest && event.target.closest("[data-close-modal]");
-    if (closeTrigger) {
-      var closing = closeTrigger.closest("dialog");
-      if (closing) {
-        closing.close();
-      }
-      return;
-    }
     if (event.target.tagName === "DIALOG" && event.target.hasAttribute("data-close-on-backdrop")) {
       event.target.close();
+    }
+  });
+
+  // A key clicks the button or link that names it in aria-keyshortcuts: F or / opens Filter, V goes from the List to
+  // the Board and back. Not while typing, or while something lies above the page.
+  document.addEventListener("keydown", function (event) {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.target.isContentEditable ||
+        event.target.matches("input, textarea, select") ||
+        document.querySelector("dialog:modal, :popover-open, .task-panel.open")) {
+      return;
+    }
+    var shortcut = document.querySelector('[aria-keyshortcuts~="' + CSS.escape(event.key.toUpperCase()) + '"]');
+    if (shortcut) {
+      event.preventDefault();
+      shortcut.click();
     }
   });
 })();

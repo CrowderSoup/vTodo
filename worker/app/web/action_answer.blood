@@ -31,26 +31,19 @@ pub enum ActionAnswer {
 }
 
 pub struct ActionReply {
-    pub status: i64 = 200
     pub body: ReplyBody
     pub snapshot: JsonText = JsonText {}
 }
 
 pub enum ReplyBody {
-    /// A change to the filter, layout, a saved view or a lane.
-    View { kind: str, in_menu: Option<bool>, view: str, session_changed: bool }
+    /// A change to the List or Board, with a short message about it when there is something to say.
+    Page { toast: str, session_changed: bool }
     /// A task, its panel or a comment.
     Panel(PanelReply)
     /// A comment whose files still have to go to vUpload.
     CommentFiles(CommentFilesReply)
-    /// A bulk change on the List.
-    Bulk { kind: str, toast: str, done: bool, trigger: str }
     /// A sentence in a page of its own.
     PlainError { http_status: i64, body: str }
-    /// A toast over an empty answer.
-    EmptyWithTrigger { trigger: str }
-    /// The 204 that ends a reorder.
-    Reorder
 }
 
 /// The action object of everything that answers about a task or a comment.
@@ -64,15 +57,8 @@ pub struct PanelReply {
     pub link_error: Option<str> = .None
     pub toast: Option<str> = .None
     pub task: Option<JsonText> = .None
-    pub view: Option<str> = .None
-    pub http_status: Option<i64> = .None
-    pub include_panel: bool = false
-    pub session_changed: bool = false
-    pub comment_id: Option<i64> = .None
-    pub touched_pks: Option<Vec<i64>> = .None
     pub mywork: Option<JsonText> = .None
     pub calendar: Option<JsonText> = .None
-    pub before_snapshot: Option<JsonText> = .None
     pub target_name: Option<str> = .None
     pub target_id: Option<i64> = .None
     pub project_id: Option<i64> = .None
@@ -95,12 +81,6 @@ pub fn action_answer_kept(a: ActionAnswer) -> bool {
         .Done(_) => true,
         _ => false,
     }
-}
-
-fn paired_ints(xs: Vec<i64>) -> str {
-    let parts: Vec<str> = []
-    for x in xs { parts.push(json_num(x)) }
-    json_list(parts)
 }
 
 fn push_text_field(mut pairs: Vec<(str, str)>, key: str, value: Option<str>) {
@@ -133,18 +113,8 @@ fn panel_reply_json(move p: PanelReply) -> str {
     push_text_field(mut pairs, "link_error", p.link_error)
     push_text_field(mut pairs, "toast", p.toast)
     push_raw_field(mut pairs, "task", p.task)
-    push_text_field(mut pairs, "view", p.view)
-    push_num_field(mut pairs, "http_status", p.http_status)
-    if p.include_panel { pairs.push(("include_panel", "true")) }
-    pairs.push(("session_changed", json_bool(p.session_changed)))
-    push_num_field(mut pairs, "comment_id", p.comment_id)
-    match p.touched_pks {
-        .Some(v) => pairs.push(("touched_pks", paired_ints(v))),
-        .None => {},
-    }
     push_raw_field(mut pairs, "mywork", p.mywork)
     push_raw_field(mut pairs, "calendar", p.calendar)
-    push_raw_field(mut pairs, "before_snapshot", p.before_snapshot)
     push_text_field(mut pairs, "target_name", p.target_name)
     push_num_field(mut pairs, "target_id", p.target_id)
     push_num_field(mut pairs, "project_id", p.project_id)
@@ -162,46 +132,19 @@ fn comment_files_json(c: CommentFilesReply) -> str {
         ("pre_errors", json_strings(c.pre_errors)),
         ("user_id", json_num(c.user_id)),
         ("workspace_id", json_num(c.workspace_id)),
-        ("http_status", json_num(200)),
-        ("session_changed", json_bool(false)),
     ])
 }
 
 fn reply_body_json(move b: ReplyBody) -> str {
     match b {
-        .View { kind, in_menu, view, session_changed } => {
-            let pairs: Vec<(str, str)> = [("kind", json_str(kind))]
-            match in_menu {
-                .Some(v) => pairs.push(("in_menu", json_bool(v))),
-                .None => {},
-            }
-            pairs.push(("view", json_str(view)))
-            pairs.push(("session_changed", json_bool(session_changed)))
-            json_obj(pairs)
-        },
+        .Page { toast, session_changed } => json_obj([
+            ("kind", json_str("page")), ("toast", json_str(toast)), ("session_changed", json_bool(session_changed)),
+        ]),
         .Panel(p) => panel_reply_json(p),
         .CommentFiles(c) => comment_files_json(c),
-        .Bulk { kind, toast, done, trigger } => json_obj([
-            ("kind", json_str(kind)),
-            ("toast", json_str(toast)),
-            ("done", json_bool(done)),
-            ("trigger", json_str(trigger)),
-            ("view", json_str("list")),
-            ("session_changed", json_bool(false)),
-        ]),
         .PlainError { http_status, body } => json_obj([
-            ("kind", json_str("__plain_error")),
-            ("http_status", json_num(http_status)),
-            ("body", json_str(body)),
-            ("session_changed", json_bool(false)),
+            ("kind", json_str("__plain_error")), ("http_status", json_num(http_status)), ("body", json_str(body)),
         ]),
-        .EmptyWithTrigger { trigger } => json_obj([
-            ("kind", json_str("__empty_with_trigger")),
-            ("trigger", json_str(trigger)),
-            ("http_status", json_num(200)),
-            ("session_changed", json_bool(false)),
-        ]),
-        .Reorder => json_obj([("kind", json_str("reorder"))]),
     }
 }
 
@@ -211,17 +154,17 @@ pub fn action_answer_text(move a: ActionAnswer) -> str {
         .Failed { status, message } => json_obj([("ok", "false"), ("status", json_num(status)), ("error", json_str(message))]),
         .RawFailed { code } => json_err(code),
         .Options { allow } => json_obj([
-            ("ok", "true"), ("status", json_num(200)),
+            ("ok", "true"),
             ("action", json_obj([("kind", json_str("__options")), ("allow", json_str(allow))])),
             ("snapshot", "null"),
         ]),
         .NotAllowed { allow } => json_obj([
-            ("ok", "true"), ("status", json_num(405)),
+            ("ok", "true"),
             ("action", json_obj([("kind", json_str("__not_allowed")), ("allow", json_str(allow))])),
             ("snapshot", "null"),
         ]),
         .Done(r) => json_obj([
-            ("ok", "true"), ("status", json_num(r.status)),
+            ("ok", "true"),
             ("action", reply_body_json(r.body)),
             ("snapshot", r.snapshot.text),
         ]),
