@@ -96,7 +96,6 @@ CREATE INDEX "workspaces_membership_workspace_id_03c7ef39" ON "workspaces_member
 CREATE INDEX "workspaces_workspace_owner_id_d8b120c0" ON "workspaces_workspace" ("owner_id");
 -- How often something was tried, until when that counts, in seconds (app/web/tries.blood).
 CREATE TABLE "tries" ("key" TEXT NOT NULL PRIMARY KEY, "count" INTEGER NOT NULL, "until" INTEGER NOT NULL);
-
 -- Refuses a batch: it takes only a 1, and nothing stays in it (packages/cf/trip.blood).
 CREATE TABLE "vtodo_sure" ("ok" INTEGER NOT NULL, CONSTRAINT "vtodo_sure" CHECK ("ok" = 1));
 -- What the Worker does by itself, and when next, in seconds (app/clock.blood).

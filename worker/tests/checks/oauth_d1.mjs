@@ -283,6 +283,48 @@ try {
 	assert.equal((await one("SELECT COUNT(*) AS n FROM oauth2_provider_accesstoken")).n, beforeMeanwhile);
 	ok("one authorization code spent at the same moment gives one pair, and one changed meanwhile gives none");
 
+	// Refusing doesn't lead to an address that isn't the app's.
+	const denyTo = (redirect_uri) => call("POST", "/o/authorize/", {
+		body: form({
+			response_type: "code",
+			client_id: conf.client_id,
+			redirect_uri,
+			scope: "tasks",
+			state: "no",
+			code_challenge: challenge("verifier-1"),
+			code_challenge_method: "S256",
+		}),
+		headers: formHeaders,
+		who: owner,
+	});
+	assert.match((await denyTo("https://conf.example/cb")).headers.get("location"), /^https:\/\/conf\.example\/cb\?error=access_denied/);
+	const denyElsewhere = await denyTo("https://evil.example/cb");
+	assert.equal(denyElsewhere.status, 400);
+	assert.equal(denyElsewhere.headers.get("location"), null);
+	ok("refusing an app only goes back to its own address");
+
+	// A refresh token that got a new access token while it was being revoked takes that one with it.
+	const token = "INSERT INTO oauth2_provider_accesstoken (id,token,expires,scope,application_id,user_id,created,updated,token_checksum,resource) VALUES";
+	const appId = (await one("SELECT id FROM oauth2_provider_application WHERE client_id = ?", conf.client_id)).id;
+	await run(`${token} (9601,'revoke-old','2030-01-01T00:00:00Z','tasks',${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','revoke-old','[]')`);
+	await run(
+		`INSERT INTO oauth2_provider_refreshtoken (id,token,access_token_id,application_id,user_id,created,updated,revoked,token_family,token_checksum,resource)
+			VALUES (9601,'revoke-rt',9601,${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,'fam-revoke',?,'[]')`,
+		sha("revoke-rt"),
+	);
+	const revoked = await call("POST", "/o/revoke_token/", {
+		body: form({ token: "revoke-rt" }),
+		headers: {
+			...formHeaders,
+			...confAuth,
+			"x-meanwhile": `${token} (9602,'revoke-new','2030-01-01T00:00:00Z','tasks',${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','revoke-new','[]'); UPDATE oauth2_provider_refreshtoken SET access_token_id = 9602 WHERE id = 9601`,
+		},
+	});
+	assert.equal(revoked.status, 200);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM oauth2_provider_accesstoken WHERE id = 9602")).n, 0);
+	assert.notEqual((await one("SELECT revoked FROM oauth2_provider_refreshtoken WHERE id = 9601")).revoked, null);
+	ok("revoking also ends an access token made meanwhile");
+
 	// Refusals. Each protects an app or a person from another.
 	const wrongRedirect = await call("POST", "/o/authorize/", {
 		body: form({

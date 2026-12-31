@@ -311,7 +311,6 @@ fn authorize_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop
 fn authorize_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
     let form = ctx.req.text()
     let fc = form_trim(form, "client_id")
-    let fstate = form_trim(form, "state")
     let a = trip.ask([ask_signed_in(ctx), ask_oauth_app(fc)])?
     let .Some(me) = a.first<SignedIn>()? else { return oauth_login_redirect(ctx.req) }
     let app_opt = a.first<OauthAppRow>()?
@@ -321,11 +320,12 @@ fn authorize_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Sto
     if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 {
         return message_page(200, "Authorize", "Authorization error", "That request isn't complete. Start again from the app.")
     }
-    let allow_present = param_values(form, "allow").len() > 0
-    let allow_val = param_last(form, "allow") ?? ""
-    let allow = allow_present && !(vsuite.lower(allow_val) == "false" || allow_val.len() == 0)
-    if !allow { return auth_error_response(fr, "access_denied", "", fstate, "") }
+    // Also before a refusal: it goes to the app's address, which has to be one of its own.
     let req = authorize_validate(ctx, form, true, app_opt, [], me.id)?
+    let allow = param_last(form, "allow") ?? ""
+    if allow.len() == 0 || vsuite.lower(allow) == "false" {
+        return auth_error_response(req.redirect_uri, "access_denied", "", req.state, "")
+    }
     if req.code_challenge_method != "S256" {
         let desc = "Unsupported \"plain\" code_challenge_method; use \"S256\"."
         return auth_error_response(req.redirect_uri, "invalid_request", desc, req.state, "")
