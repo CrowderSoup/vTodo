@@ -104,7 +104,7 @@ apart from the rules that use them. An operation is one transaction already.
 code in `app/` and `packages/`), then `tests/checks/` against the built Worker in Miniflare. Build
 first; one check is `node tests/checks/rules.mjs`. Not in CI:
 
-- `tests/checks/export.mjs`, `export_now.mjs` and `restore.py` — the nightly export and
+- `tests/checks/export.mjs` and `restore.py` — the nightly export and
   restoring it. They need `vSuite-blood` next to this repository
 - `tests/checks/speed_sizes.mjs`, `speed_pages.mjs` — timings with 20,000 tasks
 
