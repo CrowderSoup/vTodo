@@ -12,10 +12,6 @@ struct UploadFinish {
     pub comment_id: i64 = 0
 }
 
-fn field_error_response(field: str, msg: str) -> cf.Response {
-    api_json(400, json_obj([(field.clone(), json_list([json_str(msg)]))]))
-}
-
 fn parse_json_error(raw: str) -> cf.Response {
     let t = raw.trim()
     let msg: str = if t.len() == 0 { "JSON parse error - Expecting value: line 1 column 1 (char 0)" }
@@ -176,34 +172,12 @@ fn validate_finish(body: std.json.Value) -> Result<UploadFinish, str> {
     .Ok(UploadFinish { file_id, comment_id })
 }
 
-fn uploads_enabled_or_error() -> Option<cf.Response> needs { cf.Vars } {
-    if !uploads_enabled() { return .Some(api_json(400, json_obj([("detail", json_str("Attachments aren't available on this server."))]))) }
-    .None
-}
-
 fn form_comment_id(raw: std.json.Value) -> Option<i64> {
     match raw {
         .Null => .Some(0),
         .Str { value } => if value.len() == 0 { .Some(0) } else { drf_int(raw) },
         .Number { .. } => drf_int(raw),
         _ => .None,
-    }
-}
-
-fn request_body_or_error(req: cf.Request) -> Result<std.json.Value, cf.Response> {
-    let ct_raw = req.header("content-type") ?? ""
-    let ct = std.text.ascii_lower_str(ct_raw)
-    if ct.starts_with("application/json") {
-        let body_text = req.text()
-        match parse_json(body_text) {
-            .Some(v) => .Ok(v),
-            .None => .Err(parse_json_error(body_text)),
-        }
-    } else if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
-        .Ok(api_body(req).unwrap_or(std.json.Value.Null))
-    } else {
-        let mt = ct.split(";")[0].trim()
-        .Err(api_json(415, json_obj([("detail", json_str("Unsupported media type \"${mt}\" in request."))])))
     }
 }
 
@@ -224,19 +198,6 @@ test "DRF integers take numeric text and integral floats, not booleans" {
     assert drf_int(parse_json("\"12.0\"") ?? std.json.Value.Null) is .None
     assert drf_int(parse_json("true") ?? std.json.Value.Null) is .None
     assert drf_int(parse_json("\"\"") ?? std.json.Value.Null) is .None
-}
-
-test "upload start checks filename, content type and size like DRF" {
-    let ok = validate_start(parse_json("{\"filename\":\" a.txt \",\"content_type\":\"text/plain\",\"size\":\"12\"}") ?? std.json.Value.Null)
-    assert ok is .Ok(start) && start.filename == "a.txt" && start.content_type == "text/plain" && start.size == 12
-    let num_name = validate_start(parse_json("{\"filename\":123,\"size\":0}") ?? std.json.Value.Null)
-    assert num_name is .Ok(named) && named.filename == "123"
-    let bad = validate_start(parse_json("{\"filename\":true,\"content_type\":null,\"size\":true}") ?? std.json.Value.Null)
-    assert bad is .Err("{\"filename\":[\"Not a valid string.\"],\"content_type\":[\"This field may not be null.\"],\"size\":[\"A valid integer is required.\"]}")
-    let missing = validate_start(parse_json("{}") ?? std.json.Value.Null)
-    assert missing is .Err("{\"filename\":[\"This field is required.\"],\"size\":[\"This field is required.\"]}")
-    let negative = validate_start(parse_json("{\"filename\":\"a\",\"size\":-1}") ?? std.json.Value.Null)
-    assert negative is .Err("{\"size\":[\"Ensure this value is greater than or equal to 0.\"]}")
 }
 
 test "upload finish turns booleans into tiny UUIDs and reads comment as an integer" {

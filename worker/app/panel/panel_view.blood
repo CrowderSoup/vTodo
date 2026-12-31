@@ -1,0 +1,92 @@
+/// Opening the task panel and its forms.
+namespace vtodo
+
+pub fn panel_info(v: Visit) -> PanelInfo needs { cf.Vars } {
+    let tz = if zone_valid(v.visitor.timezone.clone()) { v.visitor.timezone.clone() } else { "UTC".clone() }
+    PanelInfo {
+        viewer_id: v.visitor.id, can_write: v.active.can_write(), can_admin: v.active.can_admin(),
+        today: v.today.clone(), tz, att_enabled: uploads_enabled(),
+    }
+}
+
+fn panel_open_context(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> (Visit, PanelContext) needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    let qs = panel_context_queries(task_id, v.active.id, v.active.id, request_time(ctx.req))
+    let a = trip.write([], v.keep_session(), qs)?
+    let c = read_panel_context(mut a)?
+    (v, c)
+}
+
+/// GET /board/tasks/ID/panel/
+pub fn panel_view_page(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, c) = panel_open_context(ctx.clone(), mut trip, task_id)?
+    if c.row is .None {
+        let res = html_page(404, not_found_page(), ctx.origin.clone(), true)
+        v.renew_cookie(mut res)
+        return res
+    }
+    let info = panel_info(v)
+    v.panel_task_answer(c, info, PanelProblems {}, "".clone())
+}
+
+/// GET /board/tasks/ID/panel/edit/
+pub fn panel_edit_page(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, c) = panel_open_context(ctx.clone(), mut trip, task_id)?
+    if c.row is .None {
+        let res = html_page(404, not_found_page(), ctx.origin.clone(), true)
+        v.renew_cookie(mut res)
+        return res
+    }
+    let info = panel_info(v)
+    let form = panel_edit_form(c, info, "".clone())
+    v.panel_form_answer(form)
+}
+
+/// Builds what the new-task form shows, from the active workspace's rows.
+pub fn panel_create_info(ctx: PageCtx, v: Visit, move statuses: Vec<TaskStatusRow>, move fields: Vec<TaskFieldRow>, move assignable: Vec<PersonRow>, move tag_rows: Vec<PanelTagRow>, board_opt: Option<BoardRow>) -> PanelCreateInfo {
+    let active_id = v.active.id
+    let projects: Vec<MyWorkProject> = [p.clone() for p in v.sorted_projects() if p.ws_id == active_id]
+    let default_project = ""
+    if board_opt is .Some(board) {
+        let filter = filter_from_session(Visit.session_doc(v.clone()), board.id)
+        let scope = filter.project.clone()
+        if is_ascii_digits(scope.clone()) {
+            let pid = panel_parse_int(scope.clone(), -1)
+            if pid >= 0 {
+                for p in projects.clone() { if p.id == pid { default_project = scope.clone() } }
+            }
+        }
+    }
+    let view = panel_view_of(ctx.page_url.clone())
+    PanelCreateInfo {
+        active_name: v.active.name.clone(), viewer_id: v.visitor.id, statuses, fields,
+        assignable: panel_sort_assignable(assignable), known_tags: panel_sort_tags([r.tag.clone() for r in tag_rows]),
+        projects, default_project,
+        on_my_work: view is .MyWork, on_calendar: view is .Calendar,
+    }
+}
+
+/// GET /board/tasks/panel/create/
+pub fn panel_create_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    let posted_fields = panel_fields(ctx.clone())
+    let form = PanelNewTaskForm {
+        title: "".clone(), notes: "".clone(), due_date: posted_fields.trimmed("due_date"),
+        tags: "".clone(), recurrence_days: "".clone(), recurrence_from: "completion".clone(),
+        assignee: "".clone(), project: "".clone(), lane: posted_fields.trimmed("lane"),
+    }
+    let ws_q = task_ref_id(v.active.id)
+    let qs: Vec<sql.Query> = [
+        ask_statuses_in_workspace(ws_q.clone()), ask_fields(ws_q.clone()),
+        ask_assignable_people(ws_q.clone()), panel_ask_known_tags(ws_q.clone()), ask_page_board(ws_q),
+    ]
+    let a = trip.write([], v.keep_session(), qs)?
+    let statuses = a.rows<TaskStatusRow>()?
+    let fields = a.rows<TaskFieldRow>()?
+    let assignable = a.rows<PersonRow>()?
+    let tag_rows = a.rows<PanelTagRow>()?
+    let board_opt = a.first<BoardRow>()?
+    let info = panel_create_info(ctx.clone(), v, statuses, fields, assignable, tag_rows, board_opt)
+    let answer = panel_new_task_form(info, form, PanelPostedFields {}, false, "".clone())
+    v.panel_form_answer(answer)
+}

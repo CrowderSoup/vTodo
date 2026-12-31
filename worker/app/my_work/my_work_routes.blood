@@ -36,29 +36,6 @@ pub fn unicode_digit(c: u32) -> i64 {
     -1
 }
 
-/// Where it was sent from, login and method, before any view. reads: a page (GET, HEAD), else a POST action.
-/// .Some: the answer is already decided.
-pub fn my_work_gate(ctx: PageCtx, reads: bool) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let method = ctx.method.clone()
-    if method != "GET" && method != "HEAD" && method != "OPTIONS" && method != "TRACE" {
-        if !from_this_site(ctx.req, ctx.origin) { return .Some(refused_page(ctx.origin)) }
-    }
-    let wanted = if reads { method == "GET" || method == "HEAD" } else { method == "POST" }
-    if wanted {
-        if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
-        return .None
-    }
-    // Signed out comes first (LoginRequiredMixin), then OPTIONS or 405.
-    let out = my_work_call(ctx, "check", json_obj([]))?
-    if out is .None { return .Some(busy_page(ctx)) }
-    let v = out ?? std.json.Value.Null
-    if !(value_bool(json_at(v, "ok")) ?? false) { return .Some(page_login_redirect(ctx)) }
-    let status: u16 = if method == "OPTIONS" { 200 } else { 405 }
-    let res = html_page(status, "", ctx.origin, true)
-    res.headers.set("allow", if reads { "GET, HEAD, OPTIONS" } else { "POST, OPTIONS" })
-    .Some(res)
-}
-
 /// Storage or object trouble: 503 and when to come back, never a sign-in page.
 pub fn busy_page(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
     let res = cf.Response.text(503, "Service temporarily unavailable\n")
@@ -69,42 +46,3 @@ pub fn busy_page(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
     security_headers(mut res, ctx.origin, true)
     res
 }
-
-/// One object call, again with the same request id when an answer got lost. .None: no answer.
-pub fn my_work_call(ctx: PageCtx, op: str, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let request_id = new_request_id()?
-    if loader_testing() && loader_token().len() > 0 && (ctx.req.header("x-loader-token") ?? "") == loader_token() {
-        let given = ctx.req.header("x-test-request-id") ?? ""
-        if given.len() > 0 { request_id = given }
-    }
-    let args = json_put(json_put(json_put(json_put(json_put(json_put(extra,
-        "token", json_str(ctx.session_token)),
-        "now_iso", json_str(request_time(ctx.req))),
-        "now_sec", json_num(ctx.now_ms / 1000)),
-        "workspace_header", json_str(ctx.workspace_header)),
-        "admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
-        "request_id", json_str(request_id))
-    for attempt in 0..3 {
-        let got = try { my_work_operation(op.clone(), args.clone())? } catch { cf.BindingError { binding, reason } => {
-            // Closed for a move: dispatch gives the one closed answer.
-            if reason.contains("vtodo-closed") { fail cf.BindingError { binding: binding, reason: reason } }
-            ""
-        } }
-        if got.len() > 0 { return parse_json(got) }
-    }
-    .None
-}
-
-fn my_work_operation(_op: str, args: str) -> str needs { Data } fails { cf.BindingError } {
-    let a = parse_json(args) ?? std.json.Value.Null
-    Data.call("session_user", json_obj([
-        ("token", json_str(str_arg(a, "token", ""))), ("now", json_str(str_arg(a, "now_iso", ""))),
-    ]))?
-}
-
-pub fn renew_session_cookie(ctx: PageCtx, v: std.json.Value, mut res: cf.Response) {
-    if value_bool(json_at(v, "session_changed")) ?? false {
-        res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
-    }
-}
-

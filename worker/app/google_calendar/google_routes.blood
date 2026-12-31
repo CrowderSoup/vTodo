@@ -2,46 +2,10 @@
 /// The Worker talks to Google here.
 namespace vtodo
 
-struct GoogleAnswer {
-    pub status: i64 = 0
-    pub body: str = ""
-    pub err: str = ""
-}
-
-struct GoogleToken {
-    pub ok: bool = false
-    pub auth_fail: bool = false
-    pub access: str = ""
-    pub err: str = ""
-}
-
-struct GoogleCalendar {
-    pub ok: bool = false
-    pub auth_fail: bool = false
-    pub status: i64 = 0
-    pub body: str = ""
-    pub err: str = ""
-}
-
-struct SyncCounts {
-    pub ok: bool = false
-    pub revoked: bool = false
-    pub err: str = ""
-    pub created: i64 = 0
-    pub updated: i64 = 0
-    pub deleted: i64 = 0
-}
-
 fn cut_text(s: str, n: i64) -> str {
     let want: u64 = if n < 0 { 0 } else { n.to_u64() }
     if s.len() <= want { return s.clone() }
     s[0..s.floor_char_boundary(want)].clone()
-}
-
-fn same_text_constant(a: str, b: str) -> bool needs { cf.Crypto } fails { cf.BindingError } {
-    let ha = vsuite.sha256_hex(std.bytes.of_str(a))?
-    let hb = vsuite.sha256_hex(std.bytes.of_str(b))?
-    vsuite.same_bytes(std.bytes.of_str(ha), std.bytes.of_str(hb))?
 }
 
 fn form_body(pairs: Vec<(str, str)>) -> str {
@@ -50,17 +14,6 @@ fn form_body(pairs: Vec<(str, str)>) -> str {
         parts.push("${cf.url_encode(pair.0)}=${cf.url_encode(pair.1)}")
     }
     std.text.join(parts, "&")
-}
-
-fn google_http(method: str, url: str, headers: Vec<(str, str)>, body: Option<str>) -> GoogleAnswer needs { cf.Fetch } {
-    let h = cf.Headers.new()
-    for pair in headers { h.set(pair.0, pair.1) }
-    let bytes: Vec<u8> = if body is .Some(b) { std.bytes.of_str(b) } else { [] }
-    let req = cf.Request { method: method.clone(), url: url.clone(), headers: h, body: bytes }
-    let got = try { cf.Fetch.send(req)? } catch {
-        cf.BindingError { reason } => { return GoogleAnswer { status: 0, body: "", err: reason } },
-    }
-    GoogleAnswer { status: got.status.to_i64(), body: got.text_body(), err: "" }
 }
 
 fn google_auth_url() -> str needs { cf.Vars } {
@@ -84,46 +37,6 @@ fn google_api_base() -> str needs { cf.Vars } {
     let out = v.clone()
     while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
     out
-}
-
-fn google_refresh(refresh_token: str) -> GoogleToken needs { cf.Fetch, cf.Vars } {
-    if refresh_token.len() == 0 { return GoogleToken { ok: false, auth_fail: true, err: "missing refresh token" } }
-    let form = form_body([
-        ("client_id", cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""),
-        ("client_secret", cf.Vars.get("GOOGLE_CLIENT_SECRET") ?? ""),
-        ("refresh_token", refresh_token.clone()),
-        ("grant_type", "refresh_token"),
-    ])
-    let res = google_http("POST", google_token_url(), [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")], .Some(form))
-    if res.err.len() > 0 {
-        return GoogleToken { ok: false, auth_fail: false, err: "Couldn't reach Google to refresh the access token: ${res.err}" }
-    }
-    if res.status == 400 {
-        return GoogleToken { ok: false, auth_fail: true, err: "Google rejected the refresh token: ${res.status}: ${cut_text(res.body, 300)}" }
-    }
-    if res.status != 200 {
-        return GoogleToken { ok: false, auth_fail: false, err: "Google refresh_token request failed: ${res.status}: ${cut_text(res.body, 300)}" }
-    }
-    let .Some(v) = parse_json(res.body) else { return GoogleToken { ok: false, auth_fail: false, err: "Google refresh_token answer was not JSON" } }
-    let access = str_arg(v, "access_token", "")
-    if access.len() == 0 { return GoogleToken { ok: false, auth_fail: false, err: "Google refresh_token answer had no access_token" } }
-    GoogleToken { ok: true, auth_fail: false, access: access, err: "" }
-}
-
-fn google_cal(refresh_token: str, method: str, path: str, json_body: Option<str>) -> GoogleCalendar needs { cf.Fetch, cf.Vars } {
-    let tok = google_refresh(refresh_token)
-    if !tok.ok { return GoogleCalendar { ok: false, auth_fail: tok.auth_fail, status: 0, body: "", err: tok.err } }
-    let headers: Vec<(str, str)> = [("authorization", "Bearer ${tok.access}"), ("accept", "application/json")]
-    let call_headers = headers.clone()
-    if json_body is .Some(_) { call_headers.push(("content-type", "application/json")) }
-    let res = google_http(method, "${google_api_base()}${path}", call_headers, json_body)
-    if res.err.len() > 0 {
-        return GoogleCalendar { ok: false, auth_fail: false, status: 0, body: "", err: "Couldn't reach Google Calendar: ${method} ${path}: ${res.err}" }
-    }
-    if res.status >= 400 {
-        return GoogleCalendar { ok: false, auth_fail: false, status: res.status, body: res.body, err: "${method} ${path} -> ${res.status}: ${cut_text(res.body, 500)}" }
-    }
-    GoogleCalendar { ok: true, auth_fail: false, status: res.status, body: res.body, err: "" }
 }
 
 fn decrypt_refresh(enc: str) -> Option<str> needs { cf.Vars } {

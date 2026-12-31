@@ -7,19 +7,10 @@ pub struct VuploadErr {
     pub message: str = ""
 }
 
-pub struct VuploadAnswer {
-    pub status: i64 = 0
-    pub body: str = ""
-}
-
 pub fn uploads_enabled() -> bool needs { cf.Vars } {
     let url = cf.Vars.get("VUPLOAD_URL") ?? ""
     let key = cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
     url.len() > 0 && key.len() > 0
-}
-
-fn vupload_key() -> str needs { cf.Vars } {
-    cf.Vars.get("VUPLOAD_APP_KEY") ?? ""
 }
 
 fn first_200(s: str) -> str {
@@ -43,36 +34,6 @@ fn vupload_parse_error(status: i64, body: str) -> VuploadErr {
         _ => {},
     }
     VuploadErr { status: status, code: code, message: message }
-}
-
-pub fn vupload_call(method: str, path: str, json_body: Option<str>) -> Result<VuploadAnswer, VuploadErr> needs { cf.Fetch, cf.Vars } {
-    let key = vupload_key()
-    for attempt in 1..=2 {
-        let h = cf.Headers.new()
-        h.set("authorization", "Bearer ${key}")
-        h.set("accept", "application/json")
-        let body: Vec<u8> = if json_body is .Some(b) { std.bytes.of_str(b) } else { [] }
-        if json_body is .Some(_) { h.set("content-type", "application/json") }
-        let req = cf.Request { method: method.clone(), url: "https://vupload.internal${path}", headers: h, body: body }
-        let got_res = try { cf.Fetch.send(req)? } catch {
-            cf.BindingError { reason } => {
-                let low = vsuite.lower(reason)
-                let timeout = low.contains("timeout") || low.contains("abort") || low.contains("timed out")
-                if attempt == 1 && !timeout { continue }
-                return .Err(VuploadErr { status: 0, code: "unreachable", message: "unreachable: ${reason}" })
-            }
-        }
-        let status: i64 = got_res.status.to_i64()
-        if status >= 200 && status < 300 {
-            let text = got_res.text_body()
-            return .Ok(VuploadAnswer { status: status, body: text })
-        }
-        if status >= 400 {
-            return .Err(vupload_parse_error(status, got_res.text_body()))
-        }
-        return .Ok(VuploadAnswer { status: status, body: got_res.text_body() })
-    }
-    .Err(VuploadErr { status: 0, code: "unreachable", message: "unreachable: vUpload unreachable" })
 }
 
 pub fn vupload_error_detail(err: VuploadErr) -> (str, i64) {
@@ -164,86 +125,4 @@ pub fn check_declared_file(filename: str, content_type: str, size: i64) -> Optio
     if size < 0 { return .Some(FileProblem { status: 400, message: "The file size is missing." }) }
     if size > ATTACHMENT_MAX_BYTES { return .Some(FileProblem { status: 413, message: "Files can be up to 25 MB." }) }
     .None
-}
-
-pub fn download_url(file_id: str, inline: bool) -> Result<str, VuploadErr> needs { cf.Fetch, cf.Vars } {
-    let disp = if inline { "inline" } else { "attachment" }
-    match vupload_call("GET", "/v1/files/${file_id}/url?disposition=${disp}", .None) {
-        .Ok(res) => {
-            let v = parse_json(res.body) ?? std.json.Value.Null
-            match json_at(v, "url") {
-                .Str { value } => .Ok(value),
-                _ => .Err(VuploadErr { status: 500, code: "error", message: "vUpload returned no url" }),
-            }
-        },
-        .Err(e) => .Err(e),
-    }
-}
-
-pub fn vupload_delete_file(file_id: str) -> Result<(), VuploadErr> needs { cf.Fetch, cf.Vars } {
-    match vupload_call("DELETE", "/v1/files/${file_id}", .None) {
-        .Ok(res) => {
-            if res.status == 204 || res.status == 404 || (res.status >= 200 && res.status < 300) { return .Ok(()) }
-            .Ok(())
-        },
-        .Err(e) => {
-            if e.status == 404 { return .Ok(()) }
-            .Err(e)
-        },
-    }
-}
-
-pub fn vupload_delete_owner(owner: str) -> Result<(), VuploadErr> needs { cf.Fetch, cf.Vars } {
-    match vupload_call("DELETE", "/v1/owners/${owner}", .None) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => {
-            if e.status == 404 { return .Ok(()) }
-            .Err(e)
-        },
-    }
-}
-
-/// Processes up to `limit` queued vUpload deletions in id order, one atomic
-/// claim/update per row. A failure on one row is recorded and isolated; later
-/// rows in the same bounded batch still run.
-pub fn process_outbox_stats(limit: i64) -> str needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    if !uploads_enabled() {
-        let cr = Data.call("pending_deletion_count", "{}")?
-        let remaining = if parse_json(cr) is .Some(cv) { i64_arg(cv, "remaining", 0) } else { 0 }
-        return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(remaining)), ("limit", json_num(limit)), ("enabled", "false")])
-    }
-    let batch_limit = if limit <= 0 { 25 } else if limit > 100 { 100 } else { limit }
-    let raw = Data.call("pending_deletions", json_obj([("limit", json_num(batch_limit))]))?
-    let .Some(v) = parse_json(raw) else { return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(0)), ("limit", json_num(batch_limit))]) }
-    let .List { items } = v else { return json_obj([("processed", json_num(0)), ("failed", json_num(0)), ("remaining", json_num(0)), ("limit", json_num(batch_limit))]) }
-    let done: i64 = 0
-    let failed: i64 = 0
-    for idx in 0..items.len() {
-        let item = items[idx].clone()
-        let id = i64_arg(item, "id", 0)
-        let kind = str_arg(item, "kind", "")
-        let target = str_arg(item, "target", "")
-        let res: Result<(), VuploadErr> = if kind == "owner" { vupload_delete_owner(target) } else { vupload_delete_file(target) }
-        match res {
-            .Ok(_) => {
-                let _ = Data.call("outbox_done", json_obj([("id", json_num(id))]))?
-                done += 1
-            },
-            .Err(e) => {
-                let msg = vupload_error_text(e)
-                let _ = Data.call("outbox_fail", json_obj([("id", json_num(id)), ("error", json_str(msg))]))?
-                failed += 1
-                if e.status == 0 { break }
-            },
-        }
-    }
-    let cr = Data.call("pending_deletion_count", "{}")?
-    let remaining = if parse_json(cr) is .Some(cv) { i64_arg(cv, "remaining", 0) } else { 0 }
-    json_obj([("processed", json_num(done)), ("failed", json_num(failed)), ("remaining", json_num(remaining)), ("limit", json_num(batch_limit)), ("enabled", "true")])
-}
-
-pub fn process_outbox() -> i64 needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let raw = process_outbox_stats(25)?
-    if parse_json(raw) is .Some(v) { return i64_arg(v, "processed", 0) }
-    0
 }

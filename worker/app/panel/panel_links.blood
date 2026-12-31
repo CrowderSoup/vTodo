@@ -1,0 +1,100 @@
+/// Adding and removing a task's blockers and blocked tasks from the panel.
+namespace vtodo
+
+fn panel_numeric_ref(raw: str) -> Option<i64> {
+    let start = if raw.starts_with("#") { 1 } else { 0 }
+    let end = start
+    while end < raw.len() {
+        let c = raw.byte(end)
+        if c >= 48 && c <= 57 { end += 1 } else { break }
+    }
+    if end <= start { return .None }
+    if end < raw.len() {
+        let c = raw.byte(end)
+        let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if word { return .None }
+    }
+    .Some(panel_parse_int(raw[start..end].clone(), 0))
+}
+
+fn panel_open_title_match(rows: Vec<TaskRow>, raw: str) -> Option<TaskRow> {
+    let want = lower_unicode(raw)
+    let found: Option<TaskRow> = .None
+    let at = 0
+    let stop = false
+    while at < rows.len() && !stop {
+        let row = rows[at].clone()
+        if lower_unicode(vsuite.trim(row.title.clone())) == want {
+            if found is .Some(_) { return .None }
+            found = .Some(row)
+        }
+        at += 1
+    }
+    found
+}
+
+fn panel_link_error_answer(ctx: PageCtx, v: Visit, mut trip: cf.Trip, task_id: i64, problem: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let qs = panel_context_queries(task_id, v.active.id, v.active.id, request_time(ctx.req))
+    let a = trip.write([], v.keep_session(), qs)?
+    let c = read_panel_context(mut a)?
+    let info = panel_info(v)
+    v.panel_task_answer(c, info, PanelProblems { link: problem.clone() }, "".clone())
+}
+
+/// POST /board/tasks/ID/dependencies/
+pub fn panel_dependency_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let fields = panel_fields(ctx.clone())
+    let form = panel_read_dependency_form(fields)
+    let numeric = panel_numeric_ref(form.task.clone())
+    let ws = asked_workspace(ctx.clone())
+    let questions = ask_link_base(task_id)
+    match numeric {
+        .Some(want) => questions.push(ask_task_row_ref(task_ref_id(want))),
+        .None => questions.push(panel_ask_open_tasks(ws, task_id)),
+    }
+    questions.push(ask_workspace_links(ws))
+    let (v, a) = visit(ctx.clone(), mut trip, questions)?
+    if !v.active.can_write() { return v.panel_page_with_session(mut trip, html_page(403, forbidden_page(), ctx.origin.clone(), true))? }
+    let pk_opt = a.first<TaskRow>()?
+    let .Some(pk_row) = pk_opt else { return v.panel_page_with_session(mut trip, html_page(404, not_found_page(), ctx.origin.clone(), true))? }
+    if pk_row.workspace_id != v.active.id { return v.panel_page_with_session(mut trip, html_page(404, not_found_page(), ctx.origin.clone(), true))? }
+    let extras = read_task_extras(mut a)?
+    let other_opt: Option<TaskRow> = match numeric {
+        .Some(want) => match a.first<TaskRow>()? {
+            .Some(row) => if row.workspace_id == v.active.id && row.id == want { .Some(row) } else { .None },
+            .None => .None,
+        },
+        .None => panel_open_title_match(a.rows<TaskRow>()?, form.task.clone()),
+    }
+    let all_links = a.rows<TaskLinkRow>()?
+    let other_id = match other_opt.clone() { .Some(row) => row.id, .None => 0 }
+    let problem = if other_id <= 0 {
+        "Pick a task in this workspace, by its # or title.".clone()
+    } else if form.direction != "blocked_by" && form.direction != "blocks" {
+        "Say \"blocked_by\" or \"blocks\".".clone()
+    } else { "".clone() }
+    if problem.len() > 0 { return panel_link_error_answer(ctx.clone(), v, mut trip, task_id, problem)? }
+    let edit = LinkEdit {
+        task_id, other_id: .Some(other_id), is_blocked_by: form.direction == "blocked_by",
+        removing: form.op == "remove", workspace_id: v.active.id, actor_id: v.visitor.id,
+        source: "web".clone(), now: request_time(ctx.req),
+    }
+    let plan = try {
+        plan_link_change(pk_row, extras, other_opt, all_links, edit)?
+    } catch { Refused { status, message, .. } => {
+        if status == 403 { return v.panel_page_with_session(mut trip, html_page(403, forbidden_page(), ctx.origin.clone(), true))? }
+        return panel_link_error_answer(ctx.clone(), v, mut trip, task_id, message)?
+    } }
+    let writes = plan.writes.clone()
+    writes.append_move(v.keep_session())
+    let view = panel_view_of(ctx.page_url.clone())
+    let now = request_time(ctx.req)
+    let then = panel_context_queries(task_id, v.active.id, v.active.id, now)
+    for q in panel_page_queries(v, view) { then.push(q.clone()) }
+    let after = change_spaces([v.active.clone()], [], mut trip, writes, then)?
+    let after = after
+    let c = read_panel_context(mut after)?
+    let page = panel_page_value(v, view, mut after)?
+    let info = panel_info(v)
+    v.panel_task_answer(c, info, PanelProblems {}, page)
+}

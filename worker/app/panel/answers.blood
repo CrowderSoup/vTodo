@@ -1,0 +1,60 @@
+/// The answers every task panel address gives: the island's bytes, refusals and redirects.
+namespace vtodo
+
+pub fn panel_bytes(ctx: PageCtx, answer: islands.panel.Answer) -> cf.Response needs { cf.Vars } {
+    island_bytes_answer(ctx, web.encode(answer))
+}
+
+/// Whether a request's actual method is one the route takes.
+pub fn panel_method_allowed(ctx: PageCtx, allow: str) -> bool {
+    for part in allow.split(",") {
+        if vsuite.trim(part) == ctx.method { return true }
+    }
+    false
+}
+
+/// Answers a method the route doesn't take, after checking that somebody is signed in.
+pub fn panel_allowed_refusal(ctx: PageCtx, mut trip: cf.Trip, allow: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if ctx.method != "OPTIONS" && panel_method_allowed(ctx, allow) { return .None }
+    if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: page_login_redirect(ctx) } }
+    let a = trip.ask([ask_signed_in(ctx.clone())])?
+    if a.first<SignedIn>()? is .None { fail cf.Stop.Answer { response: page_login_redirect(ctx) } }
+    .Some(other_method(ctx, allow))
+}
+
+/// Wraps the panel's answer in the bytes the island reads and renews the session cookie if it changed.
+pub fn Visit.panel_send(v: Visit, answer: islands.panel.Answer) -> cf.Response needs { cf.Vars } {
+    let res = panel_bytes(v.ctx.clone(), answer)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// The task's panel answer from its context, with any page beside it.
+pub fn Visit.panel_task_answer(v: Visit, c: PanelContext, info: PanelInfo, probs: PanelProblems, page: str) -> cf.Response needs { cf.Vars } {
+    let places = match c.row.clone() {
+        .Some(row) => panel_places(v, row),
+        .None => [],
+    }
+    let task = panel_task_answer(c, info, places, probs)
+    v.panel_send(islands.panel.Answer { content: .Task(task), page: page.clone(), toast: "".clone() })
+}
+
+/// The task's form answer from its context.
+pub fn Visit.panel_form_answer(v: Visit, form: islands.panel.TaskForm) -> cf.Response needs { cf.Vars } {
+    v.panel_send(islands.panel.Answer { content: .Form(form.clone()), page: "".clone(), toast: "".clone() })
+}
+
+/// Saves a changed session before answering with a form.
+pub fn Visit.panel_form_with_session(v: Visit, mut trip: cf.Trip, form: islands.panel.TaskForm) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let writes = v.keep_session()
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    v.panel_form_answer(form)
+}
+
+/// Saves a changed session before answering with a refusal or another page.
+pub fn Visit.panel_page_with_session(v: Visit, mut trip: cf.Trip, move res: cf.Response) -> cf.Response fails { cf.Stop } {
+    let writes = v.keep_session()
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    v.renew_cookie(mut res)
+    res
+}
