@@ -396,7 +396,7 @@ fn check_code_challenge(ask: TokenAsk, grant: GrantLookup) fails { cf.Stop } {
     }
 }
 
-fn code_redirect(app: OauthAppRow, ask: TokenAsk, grant: GrantLookup) -> str fails { cf.Stop } {
+fn check_redirect(app: OauthAppRow, ask: TokenAsk, grant: GrantLookup) fails { cf.Stop } {
     let req_redirect = if !ask.redirect_uri_present {
         let regs = split_spaces(app.redirect_uris)
         if regs.len() != 1 { fail refuse(400, "invalid_request", "Missing redirect URI.") }
@@ -407,7 +407,6 @@ fn code_redirect(app: OauthAppRow, ask: TokenAsk, grant: GrantLookup) -> str fai
     if req_redirect != grant.redirect_uri {
         fail refuse(400, "invalid_request", "Mismatching redirect URI.")
     }
-    req_redirect
 }
 
 fn token_code_grant(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair fails { cf.Stop } {
@@ -421,7 +420,7 @@ fn token_code_grant(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair
         fail refuse(400, "invalid_grant")
     }
     check_code_challenge(ask, grant)?
-    let redirect = code_redirect(app, ask, grant)?
+    check_redirect(app, ask, grant)?
     let granted = resource_list(parse_json(grant.resource) ?? std.json.Value.Null)
     let escalation = "Token request cannot escalate resource permissions beyond the original authorization grant"
     let use_rs = token_resources(resource_words(ask.resource), granted, escalation)?
@@ -548,10 +547,10 @@ fn token_refresh(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair fa
     let checksum = sha256_hex(ask.refresh_token)
     let a = trip.ask([
         ask_oauth_app(ask.client_id),
-        ask_refresh(checksum.clone(), ask.refresh_token.clone()),
-        ask_prev_access(checksum.clone(), ask.refresh_token.clone()),
-        ask_current_access(checksum.clone(), ask.refresh_token.clone()),
-        ask_next_refresh(checksum, ask.refresh_token.clone()),
+        ask_refresh(checksum, ask.refresh_token),
+        ask_prev_access(checksum, ask.refresh_token),
+        ask_current_access(checksum, ask.refresh_token),
+        ask_next_refresh(checksum, ask.refresh_token),
     ])?
     let app_opt = a.first<OauthAppRow>()?
     let rt_opt = a.first<RefreshLookup>()?
@@ -630,7 +629,7 @@ fn write_delete_device_grant(id: i64) -> sql.Query {
         WHERE ${c.id} = $id"
 }
 
-fn device_app(client_id: str, app_opt: Option<OauthAppRow>) -> OauthAppRow needs { cf.Vars } fails { cf.Stop } {
+fn device_app(client_id: str, app_opt: Option<OauthAppRow>) -> OauthAppRow fails { cf.Stop } {
     let .Some(app) = app_opt else { fail device_refuse(401, "invalid_client") }
     if !device_allowed(client_id) || app.authorization_grant_type != DEVICE_GRANT {
         fail device_refuse(400, "unauthorized_client")
@@ -662,7 +661,7 @@ fn device_grant(ask: TokenAsk, grant_opt: Option<DeviceTokenRow>, mut trip: cf.T
     grant.clone()
 }
 
-fn token_device(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair needs { cf.Vars } fails { cf.Stop } {
+fn token_device(ctx: PageCtx, ask: TokenAsk, mut trip: cf.Trip) -> TokenPair fails { cf.Stop } {
     let device_code = vsuite.trim(ask.device_code)
     if device_code.len() == 0 { fail device_refuse(400, "invalid_request", "Missing device_code.") }
     let client_id = vsuite.trim(ask.client_id)
@@ -706,7 +705,7 @@ fn token_response(pair: TokenPair) -> cf.Response {
     ]), true)
 }
 
-fn token_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+fn token_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
     let ask = token_ask(ctx)
     if ask.grant_type == GRANT_TYPE_AUTHORIZATION_CODE {
         return token_response(token_code_grant(ctx, ask, mut trip)?)

@@ -17,11 +17,11 @@ fn conflict_response(c: Caller, detail: str, holder: i64, until: str) -> cf.Resp
 /// GET /api/v1/tasks/
 pub fn tasks_list(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
-    let qs = cf.Request.query_string(ctx.req.clone())
+    let qs = cf.Request.query_string(ctx.req)
     let filters = task_filters(qs)
     let ws = asked_workspace(ctx)
     let actor = candidate_actor(ctx)
-    let questions = ask_task_list_questions(ws, actor, now.clone(), filters.clone())
+    let questions = ask_task_list_questions(ws, actor, now, filters)
     let (c, a) = caller(ctx, mut trip, questions)?
     c.space()?;
     let items = task_list_answer(mut a, c.shown.id, now, filters)?
@@ -29,7 +29,7 @@ pub fn tasks_list(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Var
 }
 
 /// GET /api/v1/tasks/ID/
-pub fn task_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+pub fn task_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let now = request_time(ctx.req)
     let questions = ask_task_json_queries(task_ref_id(pk))
     let (c, a) = caller(ctx, mut trip, questions)?
@@ -69,7 +69,7 @@ pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response n
     let edit = body_task_edit_from(body)
     edit.task_id = pk
     let ws = asked_workspace(ctx)
-    let questions = ask_edit_task(edit.clone(), ws)
+    let questions = ask_edit_task(edit, ws)
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
     edit.workspace_id = space.id
@@ -77,8 +77,8 @@ pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response n
     edit.source = c.source()
     edit.now = now.clone()
     edit.now_epoch = now_epoch
-    edit.local_date = local_date_for(c.shown.timezone.clone(), now.clone(), now_epoch)
-    let touches_space = edit_touches_space(edit.clone())
+    edit.local_date = local_date_for(c.shown.timezone, now, now_epoch)
+    let touches_space = edit_touches_space(edit)
     let plan = edit_task_in(mut a, edit, mut trip)?
     let answer = task_json_response(c, 200, plan, now)
     let decided_from: Vec<Space> = if touches_space { [space] } else { [] }
@@ -101,14 +101,14 @@ pub fn task_move_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response ne
     let now = request_time(ctx.req)
     let body = request_json_value(ctx.req)
     let status = new_status_from(body)
-    let questions = ask_move(pk, status.clone())
+    let questions = ask_move(pk, status)
     let extras_q = ask_task_extras_queries(task_ref_id(pk))
     for q in extras_q { questions.push(q.clone()) }
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
     let ask = StatusMoveInput {
         task_id: pk, workspace_id: space.id, actor_id: c.shown.id, source: c.source(),
-        now: now.clone(), today: local_date_for(c.shown.timezone.clone(), now.clone(), now_i64(ctx.req)),
+        now: now.clone(), today: local_date_for(c.shown.timezone, now, now_i64(ctx.req)),
         new_status: status,
     }
     let plan = move_task_in(mut a, ask, mut trip)?
@@ -140,9 +140,9 @@ pub fn task_claim_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, is_claim: bool) 
 }
 
 /// GET /api/v1/tasks/ID/activity/
-pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let ws = asked_workspace(ctx)
-    let questions: Vec<sql.Query> = [ask_task_activity(ws.clone(), pk), ask_task_exists_in(ws, pk)]
+    let questions: Vec<sql.Query> = [ask_task_activity(ws, pk), ask_task_exists_in(ws, pk)]
     let (c, a) = caller(ctx, mut trip, questions)?
     c.space()?;
     let all_rows = a.rows<ActivityJoinRow>()?
@@ -155,7 +155,7 @@ pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Respons
     for r in rows {
         let label = if r.field.starts_with("field:") {
             r.field_name.clone() ?? "a field"
-        } else { r.field.clone().replace("_", " ") }
+        } else { r.field.replace("_", " ") }
         let actor_name = match r.dn {
             .Some(d) => if d.len() > 0 { d } else { r.un ?? "" },
             .None => "",
@@ -174,7 +174,7 @@ pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Respons
 }
 
 /// GET /api/v1/tasks/ID/comments/
-pub fn task_comments_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+pub fn task_comments_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let questions: Vec<sql.Query> = [ask_task_row_ref(task_ref_id(pk)), ask_task_comments(pk)]
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space()?
@@ -197,7 +197,7 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
     let target = comment_task_in(mut a, space.id)?
     let ct_raw = ctx.req.header("content-type") ?? ""
     let ct = vsuite.lower(ct_raw)
-    let input = match read_comment_body(ctx.req.clone(), ct, ct_raw) {
+    let input = match read_comment_body(ctx.req, ct, ct_raw) {
         .Ok(x) => x,
         .Err(res) => {
             if res.status == 500 { fail bad_value("body", "This field may not be null.") }
@@ -215,7 +215,7 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
     let row = plan.comment
     let body_json = json_obj([
         ("id", json_num(row.id)), ("task", json_num(row.task_id)), ("author", json_num(c.shown.id)),
-        ("body", json_str(row.body.clone())), ("created_at", json_str(utc_text(row.created_at.clone()))),
+        ("body", json_str(row.body)), ("created_at", json_str(utc_text(row.created_at))),
         ("attachments", json_list([])),
     ])
     let answer = c.json(201, body_json)
@@ -223,7 +223,7 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
 }
 
 /// GET /api/v1/tasks/ID/blocked-by/ or /blocks/
-pub fn task_links_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+pub fn task_links_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let questions = ask_task_json_queries(task_ref_id(pk))
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space()?
@@ -288,7 +288,7 @@ pub fn tasks_claim_next_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response nee
     let body = request_json_value(ctx.req)
     let ws = asked_workspace(ctx)
     let actor = candidate_actor(ctx)
-    let questions = ask_claim_next(ws, actor, now.clone())
+    let questions = ask_claim_next(ws, actor, now)
     let (c, a) = caller(ctx, mut trip, questions)?
     let lease = lease_from(body)?
     let space = c.space_to_change()?

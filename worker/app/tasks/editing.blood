@@ -55,7 +55,7 @@ pub fn ask_edit_task(edit: TaskEdit, ws: sql.Query) -> Vec<sql.Query> {
     }
     let preview_project: i64 = match edit.project_id.clone() { .Set(pid) => if pid > 0 { pid } else { 0 }, _ => 0 }
     let preview_assignee: i64 = match edit.assignee_id.clone() { .Set(aid) => if aid > 0 { aid } else { 0 }, _ => 0 }
-    let q: Vec<sql.Query> = ask_move(edit.task_id, preview_status, preview_title, preview_days, edit.recurrence_from.clone())
+    let q: Vec<sql.Query> = ask_move(edit.task_id, preview_status, preview_title, preview_days, edit.recurrence_from)
     let ref = task_ref_id(edit.task_id)
     let out: Vec<sql.Query> = []
     for item in q { out.push(item.clone()) }
@@ -79,8 +79,8 @@ fn edit_act(task: TaskRow, edit: TaskEdit, action: str, field: str, old: str, ne
 
 fn edit_history_acts(task: TaskRow, edited: TaskRow, edit: TaskEdit, extras: TaskExtras, target_project: Option<ProjectRow>) -> Vec<TaskActivityRow> {
     let acts: Vec<TaskActivityRow> = []
-    if task.title != edited.title { acts.push(edit_act(task.clone(), edit.clone(), "updated", "title", task.title.clone(), edited.title.clone())) }
-    if task.notes != edited.notes { acts.push(edit_act(task.clone(), edit.clone(), "updated", "notes", "", "")) }
+    if task.title != edited.title { acts.push(edit_act(task, edit, "updated", "title", task.title, edited.title)) }
+    if task.notes != edited.notes { acts.push(edit_act(task, edit, "updated", "notes", "", "")) }
     if (task.due_date ?? "") != (edited.due_date ?? "") {
         acts.push(edit_act(task.clone(), edit.clone(), "updated", "due_date", (task.due_date ?? "").clone(), (edited.due_date ?? "").clone()))
     }
@@ -88,10 +88,10 @@ fn edit_history_acts(task: TaskRow, edited: TaskRow, edit: TaskEdit, extras: Tas
         acts.push(edit_act(task.clone(), edit.clone(), "updated", "due_time", (task.due_time ?? "").clone(), (edited.due_time ?? "").clone()))
     }
     if task.duration_minutes != edited.duration_minutes {
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "duration_minutes", count_text(task.duration_minutes), count_text(edited.duration_minutes)))
+        acts.push(edit_act(task, edit, "updated", "duration_minutes", count_text(task.duration_minutes), count_text(edited.duration_minutes)))
     }
     if task.tags != edited.tags {
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "tags", tags_text(task.tags.clone()), tags_text(edited.tags.clone())))
+        acts.push(edit_act(task, edit, "updated", "tags", tags_text(task.tags), tags_text(edited.tags)))
     }
     let old_proj = task.project_id ?? 0
     let new_proj = edited.project_id ?? 0
@@ -99,18 +99,18 @@ fn edit_history_acts(task: TaskRow, edited: TaskRow, edit: TaskEdit, extras: Tas
         let project_rows: Vec<ProjectRow> = []
         if extras.project is .Some(p) { project_rows.push(p.clone()) }
         if target_project is .Some(p) { project_rows.push(p.clone()) }
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "project", project_name(project_rows.clone(), old_proj), project_name(project_rows, new_proj)))
+        acts.push(edit_act(task, edit, "updated", "project", project_name(project_rows, old_proj), project_name(project_rows, new_proj)))
     }
     let old_ass = task.assignee_id ?? 0
     let new_ass = edited.assignee_id ?? 0
     if old_ass != new_ass {
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "assignee", person_name(extras.people.clone(), old_ass), person_name(extras.people.clone(), new_ass)))
+        acts.push(edit_act(task, edit, "updated", "assignee", person_name(extras.people, old_ass), person_name(extras.people, new_ass)))
     }
     if task.recurrence_days != edited.recurrence_days {
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "recurrence_days", count_text(task.recurrence_days), count_text(edited.recurrence_days)))
+        acts.push(edit_act(task, edit, "updated", "recurrence_days", count_text(task.recurrence_days), count_text(edited.recurrence_days)))
     }
     if task.recurrence_from != edited.recurrence_from {
-        acts.push(edit_act(task.clone(), edit.clone(), "updated", "recurrence_from", task.recurrence_from.clone(), edited.recurrence_from.clone()))
+        acts.push(edit_act(task, edit, "updated", "recurrence_from", task.recurrence_from, edited.recurrence_from))
     }
     if task.is_archived != edited.is_archived {
         let action = if edited.is_archived { "archived" } else { "unarchived" }
@@ -162,16 +162,16 @@ pub fn plan_edit_task(move data: EditTaskData, edit: TaskEdit, mut trip: cf.Trip
     if edit.duration_bad { bad_numbers.push("duration_minutes") }
     if edit.recurrence_days_bad { bad_numbers.push("recurrence_days") }
     let title_patch: std.FieldPatch<str> = if edit.title_null { .Clear } else { match edit.title.clone() { .Some(raw) => .Set(raw), .None => .Unchanged } }
-    let title = checked_title(title_patch, task.title.clone(), false, bad_numbers)?
+    let title = checked_title(title_patch, task.title, false, bad_numbers)?
     let notes = match edit.notes.clone() { .Some(raw) => vsuite.trim(raw), .None => task.notes.clone() }
     let due_date = checked_due_date(edit.due_date.clone(), task.due_date ?? "")?
     let due_time = checked_due_time(edit.due_time.clone(), task.due_time ?? "")?
     if due_date.len() == 0 { due_time = "" }
-    let duration = checked_whole("duration_minutes", edit.duration_minutes.clone(), task.duration_minutes ?? -1)?
-    let recurrence_days = checked_whole("recurrence_days", edit.recurrence_days.clone(), task.recurrence_days ?? -1)?
-    let recurrence_from = checked_recurrence_from(edit.recurrence_from.clone(), task.recurrence_from.clone())?
-    let project_id = checked_project(edit.project_id.clone(), task.project_id ?? 0, target_project.clone(), edit.workspace_id)?
-    let assignee_id = checked_assignee(edit.assignee_id.clone(), task.assignee_id ?? 0, target_person, members.clone())?
+    let duration = checked_whole("duration_minutes", edit.duration_minutes, task.duration_minutes ?? -1)?
+    let recurrence_days = checked_whole("recurrence_days", edit.recurrence_days, task.recurrence_days ?? -1)?
+    let recurrence_from = checked_recurrence_from(edit.recurrence_from, task.recurrence_from)?
+    let project_id = checked_project(edit.project_id, task.project_id ?? 0, target_project, edit.workspace_id)?
+    let assignee_id = checked_assignee(edit.assignee_id, task.assignee_id ?? 0, target_person, members)?
     let move_to = ""
     if edit.status is .Some(raw) {
         let x = vsuite.trim(raw)
@@ -183,7 +183,7 @@ pub fn plan_edit_task(move data: EditTaskData, edit: TaskEdit, mut trip: cf.Trip
     let field_plan: Option<FieldPlan> = .None
     if edit.field_values is .Some(_) || edit.field_reasons is .Some(_) {
         let ctx = FieldChangeContext {
-            fields: extras.fields.clone(), assignable: assignable_people(extras.people.clone(), members), all_people: extras.people.clone(),
+            fields: extras.fields.clone(), assignable: assignable_people(extras.people, members), all_people: extras.people.clone(),
         }
         match plan_field_changes(ctx, task.field_values.clone(), task.field_reasons.clone(), edit.field_values ?? "{}", edit.field_reasons ?? "{}") {
             .Err(msg) => fail Refused { status: 400, name: "custom_fields", message: msg },
@@ -217,13 +217,13 @@ pub fn plan_edit_task(move data: EditTaskData, edit: TaskEdit, mut trip: cf.Trip
     let move_writes: Vec<sql.Query> = []
     if move_to.len() > 0 {
         let edited_move = move_.with_task(edited.clone())
-        let .Some(status_row) = edited_move.status_row(move_to.clone(), Mover {
+        let .Some(status_row) = edited_move.status_row(move_to, Mover {
             person: edit.actor_id, source: edit.source.clone(), now: edit.now.clone(), today: edit.local_date.clone(),
         }) else {
             fail Refused { status: 422, message: "Invalid status slug." }
         }
         saved_row = status_row
-        let .Some(status_writes) = edited_move.writes(move_to.clone(), Mover {
+        let .Some(status_writes) = edited_move.writes(move_to, Mover {
             person: edit.actor_id, source: edit.source.clone(), now: edit.now.clone(), today: edit.local_date.clone(),
         }, mut trip) else {
             fail Refused { status: 422, message: "Invalid status slug." }
@@ -246,11 +246,11 @@ pub fn plan_edit_task(move data: EditTaskData, edit: TaskEdit, mut trip: cf.Trip
         let tid = task.id
         writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $fv, ${c.field_reasons} = $fr, ${c.updated_at} = $now WHERE ${c.id} = $tid")
     }
-    let acts: Vec<TaskActivityRow> = edit_history_acts(task.clone(), edited.clone(), edit.clone(), extras.clone(), target_project.clone())
+    let acts: Vec<TaskActivityRow> = edit_history_acts(task, edited.clone(), edit, extras, target_project)
     let comment_rows: Vec<CommentWrite> = []
     if field_plan is .Some(plan) {
         for ch in plan.changes.clone() {
-            acts.push(edit_act(task.clone(), edit.clone(), "updated", "field:${ch.field_id}", ch.old.clone(), ch.new.clone()))
+            acts.push(edit_act(task.clone(), edit.clone(), "updated", "field:${ch.field_id}", ch.old, ch.new))
         }
         let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
         let offset: i64 = 0
@@ -266,7 +266,7 @@ pub fn plan_edit_task(move data: EditTaskData, edit: TaskEdit, mut trip: cf.Trip
         }
     }
     if acts.len() > 0 { writes.append_move(add_activities(acts)) }
-    if comment_rows.len() > 0 { writes.push(insert_comments(task.id, edit.actor_id, edit.now.clone(), comment_rows)) }
+    if comment_rows.len() > 0 { writes.push(insert_comments(task.id, edit.actor_id, edit.now, comment_rows)) }
     writes.append_move(move_writes)
     let response_extras = extras.clone()
     match edit.project_id.clone() {
