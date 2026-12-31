@@ -2,12 +2,13 @@
 namespace vtodo
 
 pub fn saved_rows_sorted(rows: Vec<SavedFilterRow>) -> Vec<SavedFilterRow> {
-    let keys: Vec<Keyed> = []
-    for i in 0..rows.len() {
-        keys.push(Keyed { idx: i.to_i64(), k1: sort_key(rows[i].name.clone()), id: rows[i].id })
-    }
-    let out: Vec<SavedFilterRow> = []
-    for idx in keyed_order(keys) { out.push(rows[idx.to_u64()].clone()) }
+    let out = rows.clone()
+    out.sort_by { (a: SavedFilterRow, b: SavedFilterRow) -> std.Ordering => {
+        let c = cmp_utf8(sort_key(a.name), sort_key(b.name))
+        if c < 0 { return .Less }
+        if c > 0 { return .Greater }
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    } }
     out
 }
 
@@ -23,49 +24,22 @@ pub fn saved_row_by_name(rows: Vec<SavedFilterRow>, name: str) -> Option<SavedFi
 
 /// The saved view whose filter says the same as the current one, ignoring what the view doesn't store.
 pub fn matching_saved_row_name(f: TaskFilter, saved: Vec<SavedFilterRow>, ignore: Vec<str>) -> str {
-    let mine = filter_identity(f, ignore.clone())
-    for item in saved {
-        let other = filter_from_text(item.filter_config.clone())
-        if mine == filter_identity(other, ignore.clone()) { return item.name.clone() }
-    }
-    ""
+    let rows = [(s.id, s.name.clone(), s.filter_config.clone()) for s in saved]
+    matching_saved_name(f, rows, ignore)
 }
 
-/// The filter config stored for a board in a session, as JSON text: "{}" when there is none.
-pub fn board_filter_config(sess: std.json.Value, board_id: i64) -> str {
-    match json_find(sess, "board_filter") {
-        .Some(bf) => match json_find(bf, "${board_id}") {
-            .Some(cfg) => json_encode_value(cfg, false),
-            .None => "{}",
-        },
-        .None => "{}",
-    }
-}
-
-/// Saves a board's canonical filter config in the session when it differs. True when it changed.
-pub fn save_board_filter(mut v: Visit, board_id: i64, config_json: str) -> bool {
-    let before = v.visitor.session_data.clone()
-    let after = session_board_config(before.clone(), board_id, config_json)
-    if after == before { return false }
-    let .Some(doc) = parse_json(after) else { return false }
-    v.put_session("board_filter", json_encode_value(json_at(doc, "board_filter"), false))
-    true
-}
-
-/// The raw project scope of a filter config, as the sidebar marks the current project or Inbox.
-pub fn raw_project_scope(config_text: str) -> str {
-    let .Some(doc) = parse_json(config_text) else { return "" }
-    let raw = str_arg(doc, "project", "")
-    let t = vsuite.trim(raw)
-    if t == "inbox" { return "inbox" }
-    if t.len() == 0 { return "" }
-    for i in 0..t.len() { let c = t.byte(i); if c < 48 || c > 57 { return "" } }
-    t
+/// The filter a saved view loads: its own, keeping the project and shown properties the viewer chose.
+pub fn loaded_filter(current: TaskFilter, saved: SavedFilterRow) -> TaskFilter {
+    let loaded = filter_from_text(saved.filter_config)
+    loaded.project = current.project.clone()
+    loaded.hidden_props = current.hidden_props.clone()
+    loaded
 }
 
 pub fn ask_saved_insert(board_id: i64, name: str, cfg: str, now: str) -> sql.Query {
     let c = SavedFilterRow.c()
-    sql"INSERT INTO ${SavedFilterRow.table()} (${c.name}, ${c.filter_config}, ${c.created_at}, ${c.board_id}) VALUES ($name, $cfg, $now, $board_id)"
+    sql"INSERT INTO ${SavedFilterRow.table()} (${c.name}, ${c.filter_config}, ${c.created_at}, ${c.board_id})
+        VALUES ($name, $cfg, $now, $board_id)"
 }
 
 pub fn ask_saved_update(id: i64, cfg: str) -> sql.Query {

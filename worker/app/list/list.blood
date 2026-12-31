@@ -1,37 +1,13 @@
-/// /list/ and /board/: the pages, their island's asks, and the saved-view load form in the sidebar.
+/// The List and Board pages and what their island asks.
 namespace vtodo
 
-fn view_name(view: islands.tasks.ViewKind) -> str {
-    match view { .List => "list", .Board => "board" }
-}
-
-fn view_of_path(path: str) -> Option<islands.tasks.ViewKind> {
-    if path == "/list/" { return .Some(.List) }
-    if path == "/board/" { return .Some(.Board) }
-    .None
-}
-
-fn list_path_segs(path: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let trimmed = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
-    let t2 = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
-    if t2.len() == 0 { return out }
-    for part in t2.split("/") { out.push(part.clone()) }
-    out
-}
-
-/// The saved view id in /board/filters/ID/load/, when the path is that address.
-fn saved_view_pk(path: str) -> Option<i64> {
-    let segs = list_path_segs(path)
-    if segs.len() != 4 || segs[0] != "board" || segs[1] != "filters" || segs[3] != "load" { return .None }
-    if !is_ascii_digits(segs[2]) { return .None }
-    .Some(parse_ascii_i64(segs[2]) ?? 0)
-}
+fn view_name(view: islands.tasks.ViewKind) -> str { match view { .List => "list", .Board => "board" } }
 
 fn list_questions(ctx: PageCtx, target: sql.Query) -> Vec<sql.Query> {
     let active = asked_workspace(ctx)
     [
         ask_page_board(target.clone()),
+        ask_page_member(target.clone(), session_person(ctx)),
         ask_statuses_in_workspace(active),
         ask_fields(target.clone()),
         ask_page_users(target.clone()),
@@ -39,8 +15,7 @@ fn list_questions(ctx: PageCtx, target: sql.Query) -> Vec<sql.Query> {
         ask_page_saved(target.clone()),
         ask_page_tasks(target.clone()),
         ask_page_blockers(target.clone()),
-        ask_page_attachments(target.clone()),
-        ask_page_member(target, session_person(ctx)),
+        ask_page_attachments(target),
     ]
 }
 
@@ -53,331 +28,206 @@ fn list_query_q(ctx: PageCtx, view: islands.tasks.ViewKind) -> Option<str> {
     found
 }
 
-fn session_doc_of(v: Visit) -> std.json.Value {
-    parse_json(v.visitor.session_data) ?? std.json.Value.Null
-}
+fn session_doc_of(v: Visit) -> std.json.Value { parse_json(v.visitor.session_data) ?? std.json.Value.Null }
 
 fn message_count(session_doc: std.json.Value) -> i64 {
-    match json_find(session_doc, "_messages") {
-        .Some(.List { items }) => items.len().to_i64(),
-        _ => 0,
+    let .Some(.List { items }) = json_find(session_doc, "_messages") else { return 0 }
+    items.len().to_i64()
+}
+
+/// The refused island answer for a page that can't be drawn.
+fn refused_stop(v: Visit, message: str) -> cf.Stop needs { cf.Vars } {
+    let answer = islands.tasks.Answer.Refused(message.clone())
+    cf.Stop.Answer { response: island_bytes_answer(v.ctx, false, web.encode(answer)) }
+}
+
+/// The board an ask may use, or the refusal for a missing board, missing membership or missing admin right.
+fn board_or_stop(v: Visit, board: Option<BoardRow>, member: bool, admin: bool, missing: str) -> BoardRow
+    needs { cf.Vars } fails { cf.Stop } {
+    let .Some(found) = board else { fail refused_stop(v, missing) }
+    if !member { fail refused_stop(v, missing) }
+    if admin {
+        let allowed = match v.space(found.workspace_id) { .Some(space) => space.can_admin(), .None => false }
+        if !allowed { fail refused_stop(v, "You can't change this workspace.".clone()) }
     }
+    found.clone()
 }
 
-fn bad_ask_response() -> cf.Response {
-    let res = cf.Response.text(400, "Bad request")
-    res.headers.set("content-type", "text/plain; charset=utf-8")
-    res
-}
-
-/// A typed island answer, in the wire bytes the browser expects.
-fn island_answer(v: Visit, cookie_changed: bool, move bytes: Vec<u8>) -> cf.Response needs { cf.Vars } {
-    let length = "${bytes.len()}"
-    let res = cf.Response { status: 200, headers: cf.Headers.new(), body: std.bytes.Bytes.from_vec(move bytes), log: "" }
-    res.headers.set("content-type", "application/octet-stream")
-    res.headers.set("content-length", length)
-    res.headers.set("cache-control", "no-store")
-    if cookie_changed { res.headers.add("set-cookie", vsuite.session_cookie(v.ctx.origin, v.ctx.session_token)) }
-    set_vary(mut res, true, false, false)
-    security_headers(mut res, v.ctx.origin, true)
-    res
-}
-
-fn refused_without_v(ctx: PageCtx, message: str) -> cf.Response needs { cf.Vars } {
-    let bytes = web.encode(islands.tasks.Answer.Refused(message.clone()))
-    let length = "${bytes.len()}"
-    let res = cf.Response { status: 200, headers: cf.Headers.new(), body: std.bytes.Bytes.from_vec(bytes), log: "" }
-    res.headers.set("content-type", "application/octet-stream")
-    res.headers.set("content-length", length)
-    res.headers.set("cache-control", "no-store")
-    set_vary(mut res, true, false, false)
-    security_headers(mut res, ctx.origin, true)
-    res
-}
-
-fn page_answer(v: Visit, cookie_changed: bool, page: islands.tasks.Page) -> cf.Response needs { cf.Vars } {
-    island_answer(v, cookie_changed, web.encode(islands.tasks.Answer.Page(page.clone())))
-}
-
-fn refused_answer(v: Visit, cookie_changed: bool, message: str) -> cf.Response needs { cf.Vars } {
-    island_answer(v, cookie_changed, web.encode(islands.tasks.Answer.Refused(message.clone())))
-}
-
-fn save_session_only(mut v: Visit, mut trip: cf.Trip) -> bool fails { cf.Stop } {
-    if !v.session_changed() { return false }
-    let _ = trip.write([], v.keep_session(), [])?;
-    true
-}
-
-fn refuse_with_session(mut v: Visit, mut trip: cf.Trip, message: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let _ = save_session_only(mut v, mut trip)?
-    refused_answer(v, false, message)
-}
-
-fn redraw_with_session(mut v: Visit, mut trip: cf.Trip, rows: ListRows, filter_cfg: str, page_view: islands.tasks.ViewKind, snapshot_list: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let changed = save_session_only(mut v, mut trip)?
-    let (page, _) = list_page_and_shell(v, rows, filter_cfg, page_view, snapshot_list, v.today.clone())
-    page_answer(v, changed, page)
-}
-
-/// GET /list/ or /board/.
-pub fn list_get(ctx: PageCtx, mut trip: cf.Trip, view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let target = asked_workspace(ctx)
-    let questions = list_questions(ctx, target.clone())
-    let q = list_query_q(ctx, view)
-    if q is .None {
-        questions.push(ask_list_session_touch(ctx, view_name(view), asked_workspace(ctx)))
-        questions.push(ask_list_session_text(ctx))
+/// Saves any session changes together with `writes`, then draws the page for the filter in the session.
+fn redraw(mut v: Visit, mut trip: cf.Trip, rows: ListRows, writes: Vec<sql.Query>,
+    view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let all = writes.clone()
+    all.append_move(v.keep_session())
+    let shown = rows
+    if all.len() > 0 {
+        let after = trip.write([], all, [ask_page_saved_for_board(shown.board.id)])?
+        shown.saved = after.rows<SavedFilterRow>()?
     }
-    let .Ready(v, a) = visit_enter(ctx, mut trip, questions)? else { return page_login_redirect(ctx) }
-    let rows = read_list_rows(mut a)?
-    let .Some(board) = rows.board.clone() else { return page_login_redirect(ctx) }
-    let session_doc = session_doc_of(v)
-    let filter_cfg = board_filter_config(session_doc.clone(), board.id)
-    let session_changed = false
-    if q is .Some(query_text) {
-        let old_filter = filter_from_text(filter_cfg.clone())
-        let new_cfg = filter_to_config(filter_with_q(old_filter, query_text))
-        if save_board_filter(mut v, board.id, new_cfg.clone()) { filter_cfg = new_cfg }
-        if str_arg(session_doc.clone(), "vtodo_last_view", "") != view_name(view) { v.put_session("vtodo_last_view", json_str(view_name(view))) }
-        if message_count(session_doc) > 0 { v.shows_messages = true }
-        session_changed = v.session_changed()
-        if session_changed { let _ = trip.write([], v.keep_session(), [])? }
-    } else {
-        let _ = a.rows<ListCountRow>()?
-        let .Some(after_row) = a.first<ListSessionRow>()? else { return page_login_redirect(ctx) }
-        session_changed = after_row.session_data != v.visitor.session_data
-        v.session_written(after_row.session_data)
-    }
-    let filter_today = today_in(ctx.tz.clone(), ctx.now_ms)
-    let (page, shell) = list_page_and_shell(v, rows, filter_cfg, view, view is .List, filter_today)
-    let place = islands.tasks.page_place(page.clone())
-    let person = v.person()
-    let html = if view is .List { list_page(ctx.clone(), place, shell, person, page) } else { board_page(ctx.clone(), place, shell, person, page) }
-    let res = html_page(200, html, ctx.origin, true)
+    let filter = filter_from_session(Visit.session_doc(v), shown.board.id)
+    let (page, _) = list_page_and_shell(v, shown, filter, view, v.today.clone())
+    let res = island_bytes_answer(v.ctx, false, web.encode(islands.tasks.Answer.Page(page)))
     v.renew_cookie(mut res)
     res
 }
 
+/// The filter an ask leaves, or None when the ask isn't a filter change or names something missing.
+fn changed_filter(filter: TaskFilter, ask: islands.tasks.Ask, saved: Option<SavedFilterRow>) -> Option<TaskFilter> {
+    match ask {
+        .Filter { pick, .. } => .Some(filter_set(filter, pick)),
+        .AddTag { tag, .. } => .Some(filter_add_tag(filter, tag)),
+        .ExcludeTag { tag, .. } => .Some(filter_exclude_tag(filter, tag)),
+        .Layout { change, .. } => .Some(filter_layout(filter, change)),
+        .GroupToggle { key, .. } => filter_toggle_group(filter, key),
+        .LaneHide { lane_key, .. } => .Some(filter_toggle_lane(filter, lane_key)),
+        .SavedLoad { .. } => match saved {
+            .Some(item) => .Some(loaded_filter(filter, item)),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn saved_save_writes(v: Visit, rows: ListRows, raw_name: str) -> Vec<sql.Query> {
+    let name = vsuite.trim(raw_name)
+    if name.len() == 0 { return [] }
+    let current = filter_from_session(session_doc_of(v), rows.board.id)
+    let stored = current.clone()
+    stored.project = "".clone()
+    stored.hidden_props = []
+    let config = filter_to_config(stored)
+    match saved_row_by_name(rows.saved.clone(), name.clone()) {
+        .Some(old) => [ask_saved_update(old.id, config)]
+        .None => [ask_saved_insert(rows.board.id, name, config, request_time(v.ctx.req))]
+    }
+}
+
+fn dispatch_ask(mut v: Visit, mut trip: cf.Trip, rows: ListRows, ask: islands.tasks.Ask,
+    view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if ask is .Load(_) { return redraw(mut v, mut trip, rows, [], view)? }
+    let current = filter_from_session(session_doc_of(v), rows.board.id)
+    let saved: Option<SavedFilterRow> = match ask.clone() {
+        .SavedLoad { pk, .. } => saved_row_by_id(rows.saved.clone(), pk),
+        _ => .None,
+    }
+    match changed_filter(current, ask.clone(), saved) {
+        .Some(next) => {
+            let _ = keep_board_filter(mut v, rows.board.id, next)
+            return redraw(mut v, mut trip, rows, [], view)?
+        },
+        .None => {},
+    }
+    if ask is .GroupToggle { fail refused_stop(v, "No such group.".clone()) }
+    if ask is .SavedLoad { fail refused_stop(v, "No such saved view.".clone()) }
+    match ask {
+        .SavedSave { name, .. } => redraw(mut v, mut trip, rows, saved_save_writes(v, rows.clone(), name), view)?,
+        .SavedDelete { pk, .. } => redraw(mut v, mut trip, rows, [ask_saved_delete(pk)], view)?,
+        .ArchiveDone(_) | .Move { .. } | .Delete { .. } | .Reorder { .. } | .Bulk { .. } => {
+            let writes = v.keep_session()
+            if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+            let answer = islands.tasks.Answer.Refused("Not ready.".clone())
+            island_bytes_answer(v.ctx, false, web.encode(answer))
+        },
+        _ => fail refused_stop(v, "That didn't work. Try again.".clone()),
+    }
+}
+
+/// GET /list/ or /board/.
+pub fn list_get(ctx: PageCtx, mut trip: cf.Trip, view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let questions = list_questions(ctx.clone(), asked_workspace(ctx))
+    let .Ready(v, a) = visit_enter(ctx.clone(), mut trip, questions)? else { return page_login_redirect(ctx) }
+    let board_opt = a.first<BoardRow>()?
+    let _member = a.first<ListMemberRow>()?
+    let board = board_or_stop(v, board_opt, true, false, "No such board.".clone())?
+    let rows = read_list_rows(board, mut a)?
+    let session_doc = session_doc_of(v)
+    let filter = filter_from_session(session_doc.clone(), rows.board.id)
+    if list_query_q(ctx.clone(), view) is .Some(query) {
+        keep_board_filter(mut v, rows.board.id, filter_with_q(filter.clone(), query))
+        filter = filter_from_session(Visit.session_doc(v), rows.board.id)
+    }
+    if str_arg(session_doc.clone(), "vtodo_last_view", "") != view_name(view) {
+        v.put_session("vtodo_last_view", json_str(view_name(view)))
+    }
+    if message_count(session_doc) > 0 { v.shows_messages = true }
+    let filter_today = today_in(ctx.tz.clone(), ctx.now_ms)
+    let (page, shell) = list_page_and_shell(v, rows, filter, view, filter_today)
+    let place = islands.tasks.page_place(page.clone())
+    let html = if view is .List {
+        list_page(ctx.clone(), place, shell, v.person(), page)
+    } else {
+        board_page(ctx.clone(), place, shell, v.person(), page)
+    }
+    let res = html_page(200, html, ctx.origin, true)
+    v.finish(mut trip, res)?
+}
+
 fn ask_workspace(ctx: PageCtx, ask: islands.tasks.Ask) -> sql.Query {
     match ask {
-        .Load(_) => asked_workspace(ctx),
-        .Filter { page, .. } => board_workspace(page.board_id),
-        .AddTag { page, .. } => board_workspace(page.board_id),
-        .ExcludeTag { page, .. } => board_workspace(page.board_id),
-        .Layout { page, .. } => board_workspace(page.board_id),
-        .GroupToggle { page, .. } => board_workspace(page.board_id),
+        .Filter { page, .. } | .AddTag { page, .. } | .ExcludeTag { page, .. } | .Layout { page, .. }
+            | .GroupToggle { page, .. } | .SavedSave { page, .. } => board_workspace(page.board_id),
         .LaneHide { lane_key, .. } => {
             let (kind, pk, _) = parse_lane_key(lane_key)
             if kind == "status" { status_lane_workspace(pk) }
             else if kind == "field" { field_lane_workspace(pk) }
             else { sql"SELECT NULL WHERE 0" }
         },
-        .SavedSave { page, .. } => board_workspace(page.board_id),
-        .SavedLoad { pk, .. } => saved_view_workspace(pk),
-        .SavedDelete { pk, .. } => saved_view_workspace(pk),
-        .ArchiveDone(_) => asked_workspace(ctx),
-        .Move { .. } => asked_workspace(ctx),
-        .Delete { .. } => asked_workspace(ctx),
-        .Reorder { .. } => asked_workspace(ctx),
-        .Bulk { .. } => asked_workspace(ctx),
-    }
-}
-
-fn filter_change_answer(mut v: Visit, mut trip: cf.Trip, rows: ListRows, ask: islands.tasks.Ask, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Some(board) = rows.board.clone() else { return refuse_with_session(mut v, mut trip, "No such board.")? }
-    if !rows.is_member { return refuse_with_session(mut v, mut trip, "No such board.")? }
-    let session_doc = session_doc_of(v)
-    let current = filter_from_session(session_doc.clone(), board.id)
-    let old_cfg = board_filter_config(session_doc, board.id)
-    let next = current.clone()
-    let snapshot_list = url_view is .List
-    let pref_view = url_view
-    match ask {
-        .Filter { page, pick } => { next = filter_set(current, pick); pref_view = page.view },
-        .AddTag { page, tag } => { next = filter_add_tag(current, tag); pref_view = page.view },
-        .ExcludeTag { page, tag } => { next = filter_exclude_tag(current, tag); pref_view = page.view },
-        .Layout { page, change } => { next = filter_layout(current, change); pref_view = page.view },
-        .GroupToggle { page, key } => {
-            let .Some(toggled) = filter_toggle_group(current, key) else { return refuse_with_session(mut v, mut trip, "No such group.")? }
-            next = toggled
-            pref_view = page.view
-            snapshot_list = true
-        },
-        _ => {},
-    }
-    if !(ask is .GroupToggle) { snapshot_list = pref_view is .List } else { snapshot_list = true }
-    let new_cfg = filter_to_config(next)
-    let changed_cfg = save_board_filter(mut v, board.id, new_cfg.clone())
-    let page_cfg = if changed_cfg { new_cfg } else { old_cfg }
-    redraw_with_session(mut v, mut trip, rows, page_cfg, url_view, snapshot_list)?
-}
-
-fn lane_hide_answer(mut v: Visit, mut trip: cf.Trip, rows: ListRows, lane_key: str, pref_view: islands.tasks.ViewKind, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (kind, _, _) = parse_lane_key(lane_key.clone())
-    if kind.len() == 0 { return refuse_with_session(mut v, mut trip, "No such lane.")? }
-    let .Some(board) = rows.board.clone() else { return refuse_with_session(mut v, mut trip, "No such lane.")? }
-    if !rows.is_member { return refuse_with_session(mut v, mut trip, "No such lane.")? }
-    let session_doc = session_doc_of(v)
-    let current = filter_from_session(session_doc.clone(), board.id)
-    let old_cfg = board_filter_config(session_doc, board.id)
-    let next = current.clone()
-    if next.hidden_lanes.contains(lane_key.clone()) {
-        next.hidden_lanes = filter_without(next.hidden_lanes, lane_key)
-    } else {
-        next.hidden_lanes.push(lane_key.clone())
-    }
-    let new_cfg = filter_to_config(next)
-    let changed_cfg = save_board_filter(mut v, board.id, new_cfg.clone())
-    let page_cfg = if changed_cfg { new_cfg } else { old_cfg }
-    redraw_with_session(mut v, mut trip, rows, page_cfg, url_view, pref_view is .List)?
-}
-
-fn saved_save_answer(mut v: Visit, mut trip: cf.Trip, rows: ListRows, pref: islands.tasks.PageRef, raw_name: str, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Some(board) = rows.board.clone() else { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    if !rows.is_member { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    let admin = match v.space(board.workspace_id) { .Some(s) => s.can_admin(), .None => false }
-    if !admin { return refuse_with_session(mut v, mut trip, "You can't change this workspace.")? }
-    let name = vsuite.trim(raw_name)
-    if name.len() == 0 { return redraw_with_session(mut v, mut trip, rows, board_filter_config(session_doc_of(v), board.id), url_view, pref.view is .List)? }
-    let current = filter_from_session(session_doc_of(v), board.id)
-    let stored = current.clone()
-    stored.project = ""
-    stored.hidden_props = []
-    let cfg = filter_to_config(stored)
-    let writes: Vec<sql.Query> = []
-    match saved_row_by_name(rows.saved.clone(), name.clone()) {
-        .Some(old) => writes.push(ask_saved_update(old.id, cfg)),
-        .None => writes.push(ask_saved_insert(board.id, name, cfg, request_time(v.ctx.req))),
-    }
-    let cookie = v.session_changed()
-    if cookie { writes.append_move(v.keep_session()) }
-    let after = trip.write([], writes, [ask_page_saved_for_board(board.id)])?
-    let fresh = after.rows<SavedFilterRow>()?
-    let new_rows = rows
-    new_rows.saved = fresh
-    let (page, _) = list_page_and_shell(v, new_rows, board_filter_config(session_doc_of(v), board.id), url_view, pref.view is .List, v.today.clone())
-    page_answer(v, cookie, page)
-}
-
-fn saved_load_answer(mut v: Visit, mut trip: cf.Trip, rows: ListRows, pref_view: islands.tasks.ViewKind, pk: i64, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Some(board) = rows.board.clone() else { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    if !rows.is_member { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    let .Some(saved) = saved_row_by_id(rows.saved.clone(), pk) else { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    let session_doc = session_doc_of(v)
-    let current = filter_from_session(session_doc.clone(), board.id)
-    let old_cfg = board_filter_config(session_doc, board.id)
-    let loaded = filter_from_text(saved.filter_config)
-    loaded.project = current.project
-    loaded.hidden_props = current.hidden_props
-    let new_cfg = filter_to_config(loaded)
-    let changed_cfg = save_board_filter(mut v, board.id, new_cfg.clone())
-    let page_cfg = if changed_cfg { new_cfg } else { old_cfg }
-    redraw_with_session(mut v, mut trip, rows, page_cfg, url_view, pref_view is .List)?
-}
-
-fn saved_delete_answer(mut v: Visit, mut trip: cf.Trip, rows: ListRows, pref: islands.tasks.PageRef, pk: i64, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Some(board) = rows.board.clone() else { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    if !rows.is_member { return refuse_with_session(mut v, mut trip, "No such saved view.")? }
-    let admin = match v.space(board.workspace_id) { .Some(s) => s.can_admin(), .None => false }
-    if !admin { return refuse_with_session(mut v, mut trip, "You can't change this workspace.")? }
-    let writes: Vec<sql.Query> = [ask_saved_delete(pk)]
-    let cookie = v.session_changed()
-    if cookie { writes.append_move(v.keep_session()) }
-    let after = trip.write([], writes, [ask_page_saved_for_board(board.id)])?
-    let fresh = after.rows<SavedFilterRow>()?
-    let new_rows = rows
-    new_rows.saved = fresh
-    let (page, _) = list_page_and_shell(v, new_rows, board_filter_config(session_doc_of(v), board.id), url_view, pref.view is .List, v.today.clone())
-    page_answer(v, cookie, page)
-}
-
-/// The five asks whose rules are being written in app/tasks (d1-tasks). Filled in the next round.
-fn task_change_ask(mut v: Visit, mut trip: cf.Trip, ask: islands.tasks.Ask) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let _ = save_session_only(mut v, mut trip)?
-    match ask {
-        .ArchiveDone(_) | .Move { .. } | .Delete { .. } | .Reorder { .. } | .Bulk { .. } => refused_answer(v, false, "Not ready."),
-        _ => refused_answer(v, false, "Not ready."),
-    }
-}
-
-fn dispatch_ask(mut v: Visit, mut trip: cf.Trip, rows: ListRows, ask: islands.tasks.Ask, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    match ask {
-        .Load(pref) => {
-            let .Some(board) = rows.board.clone() else { return refused_answer(v, false, "That task or page isn't there any more.") }
-            let cfg = board_filter_config(session_doc_of(v), board.id)
-            let cookie = v.session_changed()
-            if cookie { let _ = save_session_only(mut v, mut trip)? }
-            let (page, _) = list_page_and_shell(v, rows, cfg, url_view, pref.view is .List, v.today.clone())
-            page_answer(v, false, page)
-        },
-        .Filter { .. } | .AddTag { .. } | .ExcludeTag { .. } | .Layout { .. } | .GroupToggle { .. } => filter_change_answer(mut v, mut trip, rows, ask, url_view)?,
-        .LaneHide { page: pref, lane_key } => lane_hide_answer(mut v, mut trip, rows, lane_key, pref.view, url_view)?,
-        .SavedSave { page: pref, name } => saved_save_answer(mut v, mut trip, rows, pref, name, url_view)?,
-        .SavedLoad { page: pref, pk } => saved_load_answer(mut v, mut trip, rows, pref.view, pk, url_view)?,
-        .SavedDelete { page: pref, pk } => saved_delete_answer(mut v, mut trip, rows, pref, pk, url_view)?,
-        .ArchiveDone(_) | .Move { .. } | .Delete { .. } | .Reorder { .. } | .Bulk { .. } => task_change_ask(mut v, mut trip, ask)?,
+        .SavedLoad { pk, .. } | .SavedDelete { pk, .. } => saved_view_workspace(pk),
+        _ => asked_workspace(ctx),
     }
 }
 
 /// POST /list/ or /board/: one typed Ask from the island.
-pub fn list_ask(ctx: PageCtx, mut trip: cf.Trip, url_view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn list_ask(ctx: PageCtx, mut trip: cf.Trip, view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     if ctx.session_token.len() == 0 { return page_login_redirect(ctx) }
     let ask = match try { web.decode<islands.tasks.Ask>(ctx.req.body.clone())? } {
         .Ok(ask) => ask,
-        .Err(_) => return bad_ask_response(),
+        .Err(_) => return bad_request_response(ctx),
     }
-    let target = ask_workspace(ctx, ask)
-    let questions = list_questions(ctx, target.clone())
-    let .Ready(v, a) = visit_enter(ctx, mut trip, questions)? else { return refused_without_v(ctx, "No such workspace.") }
-    let rows = read_list_rows(mut a)?
-    dispatch_ask(mut v, mut trip, rows, ask, url_view)?
+    let questions = list_questions(ctx.clone(), ask_workspace(ctx.clone(), ask.clone()))
+    let .Ready(v, a) = visit_enter(ctx.clone(), mut trip, questions)? else {
+        let answer = islands.tasks.Answer.Refused("No such workspace.".clone())
+        return island_bytes_answer(ctx, false, web.encode(answer))
+    }
+    let board_opt = a.first<BoardRow>()?
+    let member = a.first<ListMemberRow>()?
+    let admin = ask is .SavedSave { .. } || ask is .SavedDelete { .. }
+    let member_ok = ask is .Load(_) || member is .Some(_)
+    let missing = if ask is .LaneHide { .. } { "No such lane.".clone() }
+        else if ask is .SavedSave { .. } || ask is .SavedLoad { .. } || ask is .SavedDelete { .. } { "No such saved view.".clone() }
+        else { "No such board.".clone() }
+    let board = board_or_stop(v, board_opt, member_ok, admin, missing)?
+    let rows = read_list_rows(board, mut a)?
+    dispatch_ask(mut v, mut trip, rows, ask, view)?
 }
 
-/// POST /board/filters/ID/load/: load a saved view from the sidebar and go back to the List or the Board.
-fn saved_view_load(ctx: PageCtx, pk: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+/// The sidebar's saved-view form: POST /board/filters/ID/load/.
+pub fn saved_view_load(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    let segs = path_segs(ctx.path.clone())
+    if segs.len() != 4 || segs[0] != "board" || segs[1] != "filters" || segs[3] != "load" || !is_ascii_digits(segs[2]) { return .None }
+    let pk = page_id(ctx.clone(), segs[2])?
     if ctx.req.method != "POST" {
         let res = html_page(405, "", ctx.origin, true)
         res.headers.set("allow", "POST")
-        return res
+        return .Some(res)
     }
-    if ctx.session_token.len() == 0 { return page_login_redirect(ctx) }
+    if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
     let on_list = path_of_url(ctx.page_url.clone()) == "/list/"
     let target = saved_view_workspace(pk)
-    let questions: Vec<sql.Query> = [ask_page_board(target.clone()), ask_page_saved(target.clone()), ask_page_member(target, session_person(ctx))]
-    let .Ready(v, a) = visit_enter(ctx, mut trip, questions)? else { return html_page(404, not_found_page(), ctx.origin, true) }
-    let board = a.first<BoardRow>()?
-    let saved = a.rows<SavedFilterRow>()?
+    let questions: Vec<sql.Query> = [ask_page_board(target.clone()),
+        ask_page_member(target.clone(), session_person(ctx.clone())), ask_page_saved(target)]
+    let (v, a) = visit(ctx.clone(), mut trip, questions)?
+    let board_opt = a.first<BoardRow>()?
     let member = a.first<ListMemberRow>()?
-    let .Some(board) = board else { let _ = save_session_only(mut v, mut trip)?; return html_page(404, not_found_page(), ctx.origin, true) }
-    if member is .None { let _ = save_session_only(mut v, mut trip)?; return html_page(404, not_found_page(), ctx.origin, true) }
-    let .Some(item) = saved_row_by_id(saved, pk) else { let _ = save_session_only(mut v, mut trip)?; return html_page(404, not_found_page(), ctx.origin, true) }
-    let session_doc = session_doc_of(v)
-    let current = filter_from_session(session_doc, board.id)
-    let loaded = filter_from_text(item.filter_config)
-    loaded.project = current.project
-    loaded.hidden_props = current.hidden_props
-    let new_cfg = filter_to_config(loaded)
-    let _ = save_board_filter(mut v, board.id, new_cfg)
-    let _ = save_session_only(mut v, mut trip)?
-    let res = page_redirect(if on_list { "/list/" } else { "/board/" }, ctx.origin)
-    v.renew_cookie(mut res)
-    res
-}
-
-/// What this area answers: the List and Board pages, their island's asks, and saved-view loads.
-pub fn list_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if saved_view_pk(ctx.path.clone()) is .Some(pk) { return .Some(saved_view_load(ctx, pk, mut trip)?) }
-    match (ctx.path.clone(), method) {
-        (path, "GET") => {
-            match view_of_path(path.clone()) {
-                .Some(view) => return .Some(list_get(ctx, mut trip, view)?),
-                .None => .None,
-            }
-        },
-        ("/list/", "POST") => .Some(list_ask(ctx, mut trip, .List)?),
-        ("/board/", "POST") => .Some(list_ask(ctx, mut trip, .Board)?),
-        ("/list/", _) | ("/board/", _) => .Some(other_method(ctx, "GET, HEAD, POST, OPTIONS")),
-        _ => .None,
+    let saved = a.rows<SavedFilterRow>()?
+    let checked: Option<BoardRow> = try {
+        .Some(board_or_stop(v, board_opt, member is .Some(_), false, "No such saved view.".clone())?)
+    } catch {
+        cf.Stop.Answer { response: _ } => .None,
+        _ => ?,
     }
+    let .Some(board) = checked else { return .Some(html_page(404, not_found_page(), ctx.origin, true)) }
+    let .Some(item) = saved_row_by_id(saved, pk) else { return .Some(html_page(404, not_found_page(), ctx.origin, true)) }
+    let current = filter_from_session(session_doc_of(v), board.id)
+    let _ = keep_board_filter(mut v, board.id, loaded_filter(current, item))
+    .Some(v.go(mut trip, if on_list { "/list/" } else { "/board/" }, [], [], [])?)
 }
