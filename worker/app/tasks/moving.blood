@@ -178,12 +178,6 @@ pub struct BulkMoveRead {
     pub next_id: i64 = 1
 }
 
-/// What a bulk status move writes and what revisions it checked.
-pub struct BulkStatusMove {
-    pub revisions: Vec<TaskAt> = []
-    pub writes: Vec<sql.Query> = []
-}
-
 /// Asks the selected tasks of `ws` in board order, the reason fields, open tasks, and the next task id.
 pub fn ask_move_many(ws: sql.Query, ids_json: str) -> Vec<sql.Query> {
     let t = TaskRow.c()
@@ -213,21 +207,6 @@ pub fn read_move_many(mut a: cf.Answers) -> BulkMoveRead fails { cf.Stop } {
     BulkMoveRead { rows, reason_fields, open_rows, next_id: next_id.id }
 }
 
-fn open_copy_exists(open_rows: Vec<MoveCopyRow>, open_ids: Vec<i64>, created: Vec<TaskRow>, task: TaskRow) -> bool {
-    for row in open_rows {
-        if !open_ids.contains(row.id) { continue }
-        if row.title == task.title && row.recurrence_days == task.recurrence_days && row.recurrence_from == task.recurrence_from {
-            return true
-        }
-    }
-    for copy in created {
-        if copy.title == task.title && copy.recurrence_days == task.recurrence_days && copy.recurrence_from == task.recurrence_from {
-            return true
-        }
-    }
-    false
-}
-
 fn status_update_many(ids_json: str, slug: str, now: str, to_done: bool) -> sql.Query {
     let t = TaskRow.c()
     if to_done {
@@ -244,45 +223,35 @@ fn status_update_many(ids_json: str, slug: str, now: str, to_done: bool) -> sql.
     }
 }
 
-/// Plans moving the selected tasks of a workspace to `slug`.
-pub fn move_many_plan(read: BulkMoveRead, slug: str, to_done: bool, by: Mover, mut trip: cf.Trip) -> BulkStatusMove {
-    let targets = [r.clone() for r in read.rows.clone() if r.status != slug]
-    if targets.len() == 0 { return BulkStatusMove {} }
-    let target_ids = [r.id for r in targets.clone()]
-    let ids_json = json_list([json_num(id) for id in target_ids])
-    let writes: Vec<sql.Query> = [status_update_many(ids_json, slug, by.now.clone(), to_done)]
+/// Moves the tasks that aren't in `slug` yet. A repeating one that gets done leaves its next copy, unless there is one already.
+pub fn move_many_writes(read: BulkMoveRead, slug: str, to_done: bool, by: Mover, mut trip: cf.Trip) -> (Vec<TaskAt>, Vec<sql.Query>) {
+    let moved = [r.clone() for r in read.rows if r.status != slug]
+    if moved.len() == 0 { return ([], []) }
+    let closed = std.Set.new<i64>()
+    let copies: Vec<TaskRow> = []
     let acts: Vec<TaskActivityRow> = []
-    let created: Vec<TaskRow> = []
-    let open_ids = [o.id for o in read.open_rows.clone()]
-    for t in targets.clone() {
-        open_ids = [id for id in open_ids.clone() if id != t.id]
+    for t in moved {
+        closed.insert(t.id)
         acts.push(ActivityNote {
-            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id,
-            actor_id: by.person, source: by.source.clone(), action: "moved", field: "status",
-            old: t.status.clone(), new: slug.clone(), now: by.now.clone(),
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person, source: by.source.clone(),
+            action: "moved", field: "status", old: t.status.clone(), new: slug.clone(), now: by.now.clone(),
         }.row())
-        let days = t.recurrence_days ?? 0
-        if to_done && t.completed_at is .None && days > 0 {
-            if !open_copy_exists(read.open_rows.clone(), open_ids.clone(), created.clone(), t.clone()) {
-                let mv = Move {
-                    at: t.at(), task: t.clone(), is_done: .Some(to_done), has_copy: false,
-                    reason_fields: read.reason_fields.clone(),
-                }
-                if mv.next_copy(by.clone(), mut trip) is .Some(copy) {
-                    let c = copy.clone()
-                    let new_id = read.next_id + created.len().to_i64()
-                    created.push(c.clone())
-                    acts.push(ActivityNote {
-                        task_id: new_id, task_owner: c.user_id ?? 0, workspace_id: c.workspace_id,
-                        actor_id: 0, source: "system", action: "created", new: c.title.clone(), now: by.now.clone(),
-                    }.row())
-                }
-            }
-        }
+        if !to_done || t.completed_at is .Some(_) || (t.recurrence_days ?? 0) <= 0 { continue }
+        let twins = [o.id for o in read.open_rows
+            if o.title == t.title && o.recurrence_days == t.recurrence_days && o.recurrence_from == t.recurrence_from && !closed.contains(o.id)]
+        let twin_copies = [c.id for c in copies
+            if c.title == t.title && c.recurrence_days == t.recurrence_days && c.recurrence_from == t.recurrence_from]
+        if twins.len() + twin_copies.len() > 0 { continue }
+        let one = Move { at: t.at(), task: t.clone(), is_done: .Some(true), has_copy: false, reason_fields: read.reason_fields.clone() }
+        let .Some(copy) = one.next_copy(by, mut trip) else { continue }
+        acts.push(ActivityNote {
+            task_id: read.next_id + copies.len().to_i64(), task_owner: copy.user_id ?? 0, workspace_id: copy.workspace_id,
+            actor_id: 0, source: "system", action: "created", new: copy.title.clone(), now: by.now.clone(),
+        }.row())
+        copies.push(copy)
     }
-    let all_writes = writes
-    if created.len() > 0 { all_writes.push(insert_tasks_query(created, read.next_id)) }
-    if acts.len() > 0 { all_writes.append_move(add_activities(acts)) }
-    let revisions = [TaskAt { id: t.id, revision: t.revision } for t in targets]
-    BulkStatusMove { revisions, writes: all_writes }
+    let writes: Vec<sql.Query> = [status_update_many(task_ids_json([t.id for t in moved]), slug, by.now, to_done)]
+    if copies.len() > 0 { writes.push(insert_tasks_query(copies, read.next_id)) }
+    writes.append_move(add_activities(acts))
+    ([t.at() for t in moved], writes)
 }

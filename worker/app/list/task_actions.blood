@@ -1,350 +1,218 @@
-/// The task-changing asks the List and Board share: archive done, move, delete, reorder and bulk changes.
+/// What the List and Board change on tasks: archiving what's done, moving, deleting, reordering, and changing many at once.
 namespace vtodo
 
-pub fn is_task_ask(ask: islands.tasks.Ask) -> bool {
+/// What an ask changes, and what it says about it.
+struct ListChange {
+    pub spaces: Vec<Space> = []
+    pub tasks: Vec<TaskAt> = []
+    pub writes: Vec<sql.Query> = []
+    pub toast: str = ""
+}
+
+/// The page that a task-changing ask came from. None for the other asks.
+pub fn page_of_task_ask(ask: islands.tasks.Ask) -> Option<islands.tasks.PageRef> {
     match ask {
-        .ArchiveDone(_) | .Move { .. } | .Delete { .. } | .Reorder { .. } | .Bulk { .. } => true,
-        _ => false,
+        .ArchiveDone(page) | .Move { page, .. } | .Delete { page, .. } | .Reorder { page, .. } | .Bulk { page, .. } => .Some(page),
+        _ => .None,
     }
 }
 
-/// The words the island shows for a refusal from a task rule.
-fn rule_words(status: i64, message: str) -> str {
-    if status == 403 {
-        if message.len() > 0 { return message.clone() }
-        return "You can't change this workspace."
-    }
-    if status == 404 {
-        if message.len() > 0 { return message.clone() }
-        return "That task or page isn't there any more."
-    }
-    if status == 422 {
-        if message.len() > 0 { return message.clone() }
-        return "That task can't have that date."
-    }
-    if message.len() > 0 && !message.contains("_") { return message.clone() }
-    "That didn't work. Try again."
-}
-
-/// The island's refusal in words, saving a session that fell back to another workspace first (without renewing its cookie).
-fn refused_task(mut v: Visit, mut trip: cf.Trip, message: str) -> cf.Stop needs { cf.Vars } {
-    if v.session_changed() {
-        let _ = try { trip.write([], v.keep_session(), [])? } catch { stop => return stop }
-    }
-    refused_stop(v, message)
-}
-
-struct PageTurn {
-    board_opt: Option<BoardRow>,
-    member: bool,
-    data_view: islands.tasks.ViewKind,
-    view: islands.tasks.ViewKind,
-    page_q: Vec<sql.Query>,
-}
-
-fn page_rows(board_opt: Option<BoardRow>, mut a: cf.Answers) -> ListRows fails { cf.Stop } {
-    let .Some(board) = board_opt else { fail cf.Stop.Broken { why: "task page has no board" } }
-    read_list_rows(board, mut a)?
-}
-
-fn read_page_after(mut a: cf.Answers) -> ListRows fails { cf.Stop } {
-    let board_opt = a.first<BoardRow>()?
-    let _member = a.first<ListMemberRow>()?
-    page_rows(board_opt, mut a)?
-}
-
-fn write_then_page(mut v: Visit, mut trip: cf.Trip, spaces: Vec<Space>, tasks: Vec<TaskAt>,
-    writes: Vec<sql.Query>, then: Vec<sql.Query>) -> ListRows fails { cf.Stop } {
-    let all = writes.clone()
-    all.append_move(v.keep_session())
-    let after = change_spaces(spaces, tasks, mut trip, all, then)?
-    read_page_after(mut after)?
-}
-
-fn finish_page(mut v: Visit, mut trip: cf.Trip, initial: ListRows, page: PageTurn, toast: str,
-    spaces: Vec<Space>, tasks: Vec<TaskAt>, writes: Vec<sql.Query>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    if writes.len() > 0 {
-        let rows = write_then_page(mut v, mut trip, spaces, tasks, writes, page.page_q)?
-        return page_response_for(v, rows, page.data_view, page.view, toast)
-    }
-    if v.session_changed() { let _ = trip.write([], v.keep_session(), [])? }
-    page_response_for(v, initial, page.data_view, page.view, toast)
-}
-
-fn archive_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Some(board) = page.board_opt.clone() else { fail refused_task(mut v, mut trip, "No such board.") }
-    if !page.member { fail refused_task(mut v, mut trip, "No such board.") }
-    let can_write = match v.space(board.workspace_id) { .Some(space) => space.can_write(), .None => false }
-    if !can_write { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let rows = read_list_rows(board, mut a)?
-    let filter = filter_from_session(Visit.session_doc(v), rows.board.id)
-    let done_tasks = [t.clone() for t in rows.tasks.clone()
-        if t.completed_at is .Some(_) && filter_row_in_project(filter.clone(), t.clone())]
-    let writes = archive_tasks_writes(done_tasks.clone(), v.visitor.id, request_time(v.ctx.req))
-    let tasks = [t.at() for t in done_tasks]
-    finish_page(mut v, mut trip, rows, page, "", [], tasks, writes)?
-}
-
-fn delete_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    if !v.active.can_write() { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let rows = page_rows(page.board_opt.clone(), mut a)?
-    let plan = try { delete_task_in(mut a, task_id, v.active.id, v.visitor.id, "web", request_time(v.ctx.req))? } catch {
-        Refused { status, message, .. } => fail refused_task(mut v, mut trip, rule_words(status, message.clone())),
-        _ => ?,
-    }
-    finish_page(mut v, mut trip, rows, page, "", [], [plan.at], plan.writes)?
-}
-
-fn reorder_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    order: Vec<i64>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    if !v.active.can_write() { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let rows = page_rows(page.board_opt.clone(), mut a)?
-    let ask = ReorderInput { workspace_id: v.active.id, ids: order.clone(), bad: false }
-    let plan = try { reorder_in(mut a, ask)? } catch {
-        Refused { status, message, .. } => fail refused_task(mut v, mut trip, rule_words(status, message.clone())),
-        _ => ?,
-    }
-    finish_page(mut v, mut trip, rows, page, "", [], plan.revisions, plan.writes)?
-}
-
-fn field_move_part(ask: islands.tasks.Ask, view: islands.tasks.ViewKind) -> Option<(i64, str)> {
-    let .Move { field_lane, .. } = ask else { return .None }
-    if !(view is .Board) { return .None }
-    let (kind, pk, value) = parse_lane_key(field_lane)
-    if kind == "field" { .Some((pk, value)) } else { .None }
-}
-
-fn field_edit(task_id: i64, pk: i64, value: str, v: Visit, now: str) -> TaskEdit {
-    TaskEdit {
-        task_id: task_id, actor_id: v.visitor.id, workspace_id: v.active.id, source: "web",
-        now: now.clone(), now_epoch: v.ctx.now_ms / 1000, local_date: v.today.clone(),
-        field_values: .Some(json_obj([("f${pk}", json_str(value))])), field_reasons: .Some("{}"),
-    }
-}
-
-fn field_move_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    task_id: i64, pk: i64, value: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    if !v.active.can_write() { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let rows = page_rows(page.board_opt.clone(), mut a)?
-    let edit = field_edit(task_id, pk, value, v, request_time(v.ctx.req))
-    let plan = try { edit_task_in(mut a, edit.clone(), mut trip)? } catch {
-        Refused { status, name, message } => {
-            if status == 404 { fail refused_task(mut v, mut trip, "No Task matches the given query.") }
-            if name == "custom_fields" {
-                if message.starts_with("No field called") { fail refused_task(mut v, mut trip, "No TaskField matches the given query.") }
-                fail refused_task(mut v, mut trip, "${message} Open the task to set it.")
-            }
-            fail refused_task(mut v, mut trip, rule_words(status, message))
-        },
-        _ => ?,
-    }
-    let spaces: Vec<Space> = if edit_touches_space(edit) { [v.active.clone()] } else { [] }
-    finish_page(mut v, mut trip, rows, page, "", spaces, [plan.row.at()], plan.writes)?
-}
-
-fn move_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    ask: islands.tasks.Ask) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Move { task_id, new_status, .. } = ask.clone() else { fail refused_task(mut v, mut trip, "That didn't work. Try again.") }
-    if field_move_part(ask, page.data_view) is .Some(part) {
-        return field_move_ask(mut v, mut trip, mut a, page, task_id, part.0, part.1)?
-    }
-    if !v.active.can_write() { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let rows = page_rows(page.board_opt.clone(), mut a)?
-    let move_opt = move_in(mut a)?
-    let .Some(move_) = move_opt else { fail refused_task(mut v, mut trip, "No Task matches the given query.") }
-    if move_.task.workspace_id != v.active.id { fail refused_task(mut v, mut trip, "No Task matches the given query.") }
-    let at = move_.at.clone()
-    let mover = Mover { person: v.visitor.id, source: "web", now: request_time(v.ctx.req), today: v.today.clone() }
-    let .Some(writes) = move_.writes(new_status, mover, mut trip) else {
-        fail refused_task(mut v, mut trip, rule_words(422, ""))
-    }
-    finish_page(mut v, mut trip, rows, page, "", [], [at], writes)?
-}
-
-fn parse_bulk_destination(raw_in: str) -> MoveTo {
-    let raw = vsuite.trim(raw_in)
-    let colon = raw.find(":") ?? raw.len()
-    let kind = if colon < raw.len() { raw[0..colon].clone() } else { "inbox" }
-    let pk = if colon < raw.len() { raw[colon + 1..raw.len()].clone() } else { raw.clone() }
-    if kind == "inbox" {
-        let pt = vsuite.trim(pk)
-        let ok = pt.len() > 0
-        if ok {
-            for i in 0..pt.len() {
-                let c = pt.byte(i)
-                let allowed = (c >= 48 && c <= 57) || (i == 0 && (c == 45 || c == 43))
-                if !allowed { ok = false }
-            }
-        }
-        if !ok { return .Unclear(Refused { status: 400, name: "destination", message: "Pick a workspace to move to." }) }
-        return .Workspace(parse_signed_ascii_i64(pt) ?? 0)
-    }
-    if kind == "project" && is_ascii_digits(pk.clone()) {
-        return .Project(parse_ascii_i64(pk) ?? 0)
-    }
-    .Unclear(Refused { status: 404, message: "No such project." })
-}
-
-fn bulk_move_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    rows: ListRows, destination: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let target = parse_bulk_destination(destination)
-    let req = MoveWorkspaceInput {
-        input: MoveToInput { ids: [], ids_bad: false, target: target },
-        active_space: v.active.clone(), spaces: v.spaces.clone(), actor_id: v.visitor.id,
-        source: "web", now: request_time(v.ctx.req),
-    }
-    let plan = try { move_workspace_bulk_in(mut a, req)? } catch {
-        Refused { status, message, .. } => fail refused_task(mut v, mut trip, rule_words(status, message.clone())),
-        _ => ?,
-    }
-    let moved_n = plan.moved.len().to_i64()
-    let place = if plan.dest_project > 0 { plan.dest_project_name.clone() } else { "Inbox" }
-    let dest_name = if plan.target_ws == rows.board.workspace_id { place.clone() } else { "${plan.target_name} · ${place}" }
-    let noun = if moved_n == 1 { "task" } else { "tasks" }
-    let toast = "Moved ${moved_n} ${noun} to ${dest_name}."
-    let checks: Vec<Space> = []
-    if plan.writes.len() > 0 {
-        checks.push(v.active.clone())
-        if plan.target_ws != v.active.id {
-            for s in v.spaces.clone() { if s.id == plan.target_ws { checks.push(s.clone()) } }
-        }
-    }
-    finish_page(mut v, mut trip, rows, page, toast, checks, plan.revisions, plan.writes)?
-}
-
-fn bulk_due_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    rows: ListRows, picked: str, picked_date: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let selected = a.rows<TaskRow>()?
-    if selected.len() == 0 { fail refused_task(mut v, mut trip, "None of those tasks are here any more.") }
-    let due = v.today.clone()
-    let due_none = false
-    let found = true
-    if picked == "today" { due = v.today.clone() }
-    else if picked == "tomorrow" { due = date_add_days(v.today.clone(), 1) }
-    else if picked == "next_week" { due = date_add_days(v.today.clone(), 7) }
-    else if picked == "none" { due_none = true }
-    else if picked == "pick" && is_iso_date(picked_date.clone()) { due = picked_date.clone() }
-    else { found = false }
-    if !found { fail refused_task(mut v, mut trip, "Pick a due date.") }
-    let due_text = if due_none { "" } else { due.clone() }
-    let plan = match bulk_reschedule_plan(selected.clone(), due_text, v.visitor.id, request_time(v.ctx.req), v.active.id) {
-        .Ok(plan) => plan,
-        .Err(_) => fail refused_task(mut v, mut trip, "Pick a due date."),
-    }
-    let count = selected.len().to_i64()
-    let task_count = if count == 1 { "1 task" } else { "${count} tasks" }
-    let toast = if due_none {
-        "Cleared the due date on ${task_count}."
-    } else {
-        "Set ${task_count} due ${short_date(due, v.today.clone())}."
-    }
-    finish_page(mut v, mut trip, rows, page, toast, [], plan.revisions, plan.writes)?
-}
-
-fn bulk_status_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    rows: ListRows, wanted: str, complete: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let read = read_move_many(mut a)?
-    if read.rows.len() == 0 { fail refused_task(mut v, mut trip, "None of those tasks are here any more.") }
-    let slug = wanted.clone()
-    if complete {
-        slug = "done"
-        for s in rows.statuses.clone() {
-            if s.is_done { slug = s.slug.clone(); break }
-        }
-    }
-    let status_name = ""
-    let to_done = false
-    for s in rows.statuses.clone() {
-        if s.slug == slug { status_name = s.name.clone(); to_done = s.is_done }
-    }
-    if status_name.len() == 0 { fail refused_task(mut v, mut trip, "Pick a status.") }
-    let count = read.rows.len().to_i64()
-    let task_count = if count == 1 { "1 task" } else { "${count} tasks" }
-    let mover = Mover { person: v.visitor.id, source: "web", now: request_time(v.ctx.req), today: v.today.clone() }
-    let plan = move_many_plan(read, slug, to_done, mover, mut trip)
-    let toast = if complete { "Completed ${task_count}." } else { "Moved ${task_count} to ${status_name}." }
-    finish_page(mut v, mut trip, rows, page, toast, [], plan.revisions, plan.writes)?
-}
-
-fn bulk_ask(mut v: Visit, mut trip: cf.Trip, mut a: cf.Answers, page: PageTurn,
-    ask: islands.tasks.Ask) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let .Bulk { task_ids, action, destination, due, due_date, status, .. } = ask else {
-        fail refused_task(mut v, mut trip, "That didn't work. Try again.")
-    }
-    if !v.active.can_write() { fail refused_task(mut v, mut trip, "You can't change this workspace.") }
-    let .Some(board) = page.board_opt.clone() else { fail refused_task(mut v, mut trip, "No such board.") }
-    if !page.member { fail refused_task(mut v, mut trip, "No such board.") }
-    if task_ids.len() == 0 || board.workspace_id != v.active.id {
-        fail refused_task(mut v, mut trip, "None of those tasks are here any more.")
-    }
-    let rows = read_list_rows(board, mut a)?
-    match action {
-        .Move => bulk_move_ask(mut v, mut trip, mut a, page, rows, destination)?,
-        .Due => bulk_due_ask(mut v, mut trip, mut a, page, rows, due, due_date)?,
-        .Status => bulk_status_ask(mut v, mut trip, mut a, page.clone(), rows, status, false)?,
-        .Complete => bulk_status_ask(mut v, mut trip, mut a, page, rows, status, true)?,
-    }
-}
-
-/// Handles the five task-changing asks; the caller has already checked the session and decoded the ask.
-pub fn task_ask(ctx: PageCtx, mut trip: cf.Trip, ask: islands.tasks.Ask,
+pub fn task_ask(ctx: PageCtx, mut trip: cf.Trip, ask: islands.tasks.Ask, page: islands.tasks.PageRef,
     view: islands.tasks.ViewKind) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let page_ref = match ask.clone() {
-        .ArchiveDone(page) | .Move { page, .. } | .Delete { page, .. } | .Reorder { page, .. } | .Bulk { page, .. } => page,
-        _ => islands.tasks.PageRef {},
+    let here = asked_workspace(ctx)
+    let page_questions = list_questions(ctx, if is_for_board(ask) { board_workspace(page.board_id) } else { here.clone() })
+    let questions = page_questions.clone()
+    questions.append_move(ask_change(ask, here, view))
+    let .Ready(v, a) = visit_enter(ctx, mut trip, questions)? else {
+        return island_bytes_answer(ctx, web.encode(islands.tasks.Answer.Refused("No such workspace.")))
     }
-    let active_q = asked_workspace(ctx.clone())
-    let target_q = match ask.clone() {
-        .ArchiveDone(_) | .Bulk { .. } => board_workspace(page_ref.board_id),
-        _ => active_q.clone(),
-    }
-    let page_ref_view = match ask.clone() {
-        .ArchiveDone(page) | .Move { page, .. } | .Delete { page, .. } | .Reorder { page, .. } | .Bulk { page, .. } => page.view,
-        _ => view,
-    }
-    let data_view: islands.tasks.ViewKind = match ask.clone() {
-        .Reorder { .. } => .Board,
-        .Bulk { .. } => .List,
-        _ => page_ref_view,
-    }
-    let page_q = list_questions(ctx.clone(), target_q);
-    let questions = page_q.clone();
-    match ask.clone() {
-        .Move { task_id, new_status, .. } => {
-            if field_move_part(ask.clone(), page_ref_view) is .Some(part) {
-                let values = json_obj([("f${part.0}", json_str(part.1))])
-                let edit = TaskEdit { task_id, field_values: .Some(values), field_reasons: .Some("{}") }
-                questions.append_move(ask_edit_task(edit, active_q.clone()))
-            } else {
-                questions.append_move(ask_move(task_id, new_status))
-            }
+    let (rows, change) = try { list_change(v, mut trip, mut a, ask, view)? } catch {
+        Refused { message, .. } => {
+            if v.session_changed() { trip.write([], v.keep_session(), [])?; }
+            fail refused_stop(v, message)
         },
-        .Delete { task_id, .. } => questions.append_move(ask_delete_task(task_id)),
-        .Reorder { .. } => questions.append_move(ask_reorder(active_q.clone())),
-        .Bulk { task_ids, action, destination, .. } => {
-            let ids_json = task_ids_json(task_ids.clone())
-            match action {
-                .Move => questions.append_move(ask_move_workspace_bulk(active_q.clone(), ids_json, parse_bulk_destination(destination))),
-                .Due => questions.push(ask_bulk_reschedule(active_q.clone(), ids_json)),
-                .Status | .Complete => questions.append_move(ask_move_many(active_q.clone(), ids_json)),
-            }
-        },
-        _ => {},
+        _ => ?,
     }
-    let .Ready(v, a) = visit_enter(ctx.clone(), mut trip, questions)? else {
-        let answer = islands.tasks.Answer.Refused("No such workspace.")
-        return island_bytes_answer(ctx, web.encode(answer))
+    let writes = change.writes
+    writes.append_move(v.keep_session())
+    if writes.len() > 0 {
+        let after = change_spaces(change.spaces, change.tasks, mut trip, writes, page_questions)?
+        let (board, _) = read_board(mut after)?
+        rows = read_list_rows(board ?? rows.board, mut after)?
     }
-    let board_opt = a.first<BoardRow>()?
+    page_answer(v, rows, view, change.toast)
+}
+
+/// Whether it's about the whole board that it names. The others are about tasks in the workspace that is open.
+fn is_for_board(ask: islands.tasks.Ask) -> bool { ask is .ArchiveDone(_) || ask is .Bulk { .. } }
+
+fn read_board(mut a: cf.Answers) -> (Option<BoardRow>, bool) fails { cf.Stop } {
+    let board = a.first<BoardRow>()?
     let member = a.first<ListMemberRow>()?
-    let turn = PageTurn { board_opt, member: member is .Some(_), data_view, view, page_q }
+    (board, member is .Some(_))
+}
+
+/// What the change itself has to know, next to the page.
+fn ask_change(ask: islands.tasks.Ask, here: sql.Query, view: islands.tasks.ViewKind) -> Vec<sql.Query> {
     match ask {
-        .ArchiveDone(_) => archive_ask(mut v, mut trip, mut a, turn)?,
-        .Move { .. } => move_ask(mut v, mut trip, mut a, turn, ask)?,
-        .Delete { task_id, .. } => delete_ask(mut v, mut trip, mut a, turn, task_id)?,
-        .Reorder { order, .. } => reorder_ask(mut v, mut trip, mut a, turn, order)?,
-        .Bulk { .. } => bulk_ask(mut v, mut trip, mut a, turn, ask)?,
-        _ => fail refused_task(mut v, mut trip, "That didn't work. Try again."),
+        .Move { task_id, new_status, field_lane, .. } => match field_of_lane(field_lane, view) {
+            .Some((field, value)) => ask_edit_task(TaskEdit { task_id, field_values: .Some(field_value_json(field, value)), field_reasons: .Some("{}") }, here),
+            .None => ask_move(task_id, new_status),
+        },
+        .Delete { task_id, .. } => ask_delete_task(task_id),
+        .Reorder { .. } => ask_reorder(here),
+        .Bulk { task_ids, action, destination, .. } => {
+            let ids = task_ids_json(task_ids)
+            match action {
+                .Move => ask_move_workspace(here, ids, bulk_destination(destination)),
+                .Due => [ask_bulk_reschedule(here, ids)],
+                .Status | .Complete => ask_move_many(here, ids),
+            }
+        },
+        _ => [],
     }
+}
+
+fn list_change(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, ask: islands.tasks.Ask,
+    view: islands.tasks.ViewKind) -> (ListRows, ListChange) fails { cf.Stop, Refused } {
+    let no_board = Refused { status: 404, message: "No such board." }
+    let (found, member) = read_board(mut a)?
+    let .Some(board) = found else { fail no_board }
+    // An agent isn't a member itself. It may change tasks for its owner, but not a whole board.
+    if is_for_board(ask) && !member { fail no_board }
+    let can_write = match v.space(board.workspace_id) { .Some(space) => space.can_write(), .None => false }
+    if !can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let rows = read_list_rows(board, mut a)?
+    let now = request_time(v.ctx.req)
+    let change: ListChange = match ask {
+        .ArchiveDone(_) => archive_done(v, rows, now),
+        .Move { task_id, new_status, field_lane, .. } => match field_of_lane(field_lane, view) {
+            .Some((field, value)) => move_to_field_lane(v, mut trip, mut a, task_id, field_value_json(field, value))?,
+            .None => move_to_status(v, mut trip, mut a, new_status)?,
+        },
+        .Delete { task_id, .. } => {
+            let plan = delete_task_in(mut a, task_id, v.active.id, v.visitor.id, "web", now)?
+            ListChange { tasks: [plan.at], writes: plan.writes }
+        },
+        .Reorder { order, .. } => {
+            let plan = reorder_in(mut a, ReorderInput { workspace_id: v.active.id, ids: order.clone() })?
+            ListChange { tasks: plan.revisions, writes: plan.writes }
+        },
+        .Bulk { task_ids, action, destination, due, due_date, status, .. } => {
+            if task_ids.len() == 0 || rows.board.workspace_id != v.active.id { fail nothing_left() }
+            match action {
+                .Move => move_many_away(v, mut a, bulk_destination(destination))?,
+                .Due => reschedule_many(v, mut a, due, due_date)?,
+                .Status => move_many_to(v, mut trip, mut a, rows.statuses, status, false)?,
+                .Complete => {
+                    let done = [s.slug.clone() for s in rows.statuses if s.is_done]
+                    move_many_to(v, mut trip, mut a, rows.statuses, if done.len() > 0 { done[0].clone() } else { "done" }, true)?
+                },
+            }
+        },
+        _ => ListChange {},
+    }
+    (rows, change)
+}
+
+fn nothing_left() -> Refused { Refused { status: 404, message: "None of those tasks are here any more." } }
+
+fn how_many(n: i64) -> str { if n == 1 { "1 task" } else { "$n tasks" } }
+
+fn web_mover(v: Visit) -> Mover { Mover { person: v.visitor.id, source: "web", now: request_time(v.ctx.req), today: v.today.clone() } }
+
+fn archive_done(v: Visit, rows: ListRows, now: str) -> ListChange {
+    let filter = filter_from_session(v.session_doc(), rows.board.id)
+    let done = [t.clone() for t in rows.tasks if t.completed_at is .Some(_) && filter_row_in_project(filter, t)]
+    ListChange { tasks: [t.at() for t in done], writes: archive_tasks_writes(done, v.visitor.id, now) }
+}
+
+fn move_to_status(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, status: str) -> ListChange fails { cf.Stop, Refused } {
+    let gone = Refused { status: 404, message: "No Task matches the given query." }
+    let .Some(move_) = move_in(mut a)? else { fail gone }
+    if move_.task.workspace_id != v.active.id { fail gone }
+    let .Some(writes) = move_.writes(status, web_mover(v), mut trip) else {
+        fail Refused { status: 422, message: "That task can't have that date." }
+    }
+    ListChange { tasks: [move_.at.clone()], writes }
+}
+
+/// The custom field and the value of a Board lane, when the Board's lanes are those of a field.
+fn field_of_lane(lane: str, view: islands.tasks.ViewKind) -> Option<(i64, str)> {
+    let (kind, field, value) = parse_lane_key(lane)
+    if view is .Board && kind == "field" { .Some((field, value)) } else { .None }
+}
+
+fn field_value_json(field: i64, value: str) -> str { json_obj([("f$field", json_str(value))]) }
+
+fn move_to_field_lane(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, task_id: i64, values: str) -> ListChange fails { cf.Stop, Refused } {
+    let edit = TaskEdit {
+        task_id, actor_id: v.visitor.id, workspace_id: v.active.id, source: "web",
+        now: request_time(v.ctx.req), now_epoch: v.ctx.now_ms / 1000, local_date: v.today.clone(),
+        field_values: .Some(values.clone()), field_reasons: .Some("{}"),
+    }
+    let plan = try { edit_task_in(mut a, edit, mut trip)? } catch {
+        Refused { status, name, message } => {
+            if status == 404 { fail Refused { status, message: "No Task matches the given query." } }
+            if message.starts_with("No field called") { fail Refused { status, message: "No TaskField matches the given query." } }
+            // A field can ask why. The Board can't, and the task's own form can.
+            fail Refused { status, message: if name == "custom_fields" { "$message Open the task to set it." } else { message } }
+        },
+        _ => ?,
+    }
+    ListChange { spaces: [v.active.clone()], tasks: [plan.row.at()], writes: plan.writes }
+}
+
+/// Reads `inbox:WORKSPACE` or `project:ID`.
+fn bulk_destination(raw: str) -> MoveTo {
+    let text = vsuite.trim(raw)
+    let colon = text.find(":") ?? 0
+    let id = parse_signed_ascii_i64(vsuite.trim(text[(if colon > 0 { colon + 1 } else { 0 })..text.len()].clone()))
+    match (text[0..colon].clone(), id) {
+        ("project", .Some(project)) => .Project(project),
+        ("project", .None) => .Unclear(Refused { status: 404, message: "No such project." }),
+        ("inbox", .Some(space)) | ("", .Some(space)) => .Workspace(space),
+        _ => .Unclear(Refused { status: 400, message: "Pick a workspace to move to." }),
+    }
+}
+
+fn move_many_away(v: Visit, mut a: cf.Answers, target: MoveTo) -> ListChange fails { cf.Stop, Refused } {
+    let plan = move_found_in(mut a, MoveWorkspaceInput {
+        target: target.clone(), active_space: v.active.clone(), spaces: v.spaces.clone(), actor_id: v.visitor.id,
+        source: "web", now: request_time(v.ctx.req),
+    })?
+    let place = if plan.dest_project > 0 { plan.dest_project_name.clone() } else { "Inbox" }
+    let where_to = if plan.target_ws == v.active.id { place } else { "${plan.target_name} · $place" }
+    ListChange {
+        spaces: [s.clone() for s in v.spaces if s.id == v.active.id || s.id == plan.target_ws],
+        tasks: plan.revisions, writes: plan.writes, toast: "Moved ${how_many(plan.moved.len().to_i64())} to $where_to.",
+    }
+}
+
+fn reschedule_many(v: Visit, mut a: cf.Answers, picked: str, date: str) -> ListChange fails { cf.Stop, Refused } {
+    let tasks = a.rows<TaskRow>()?
+    if tasks.len() == 0 { fail nothing_left() }
+    let due: str = match picked {
+        "today" => v.today.clone(),
+        "tomorrow" => date_add_days(v.today, 1),
+        "next_week" => date_add_days(v.today, 7),
+        "none" => "",
+        "pick" if is_iso_date(date) => date.clone(),
+        _ => fail Refused { status: 400, message: "Pick a due date." },
+    }
+    let count = how_many(tasks.len().to_i64())
+    ListChange {
+        tasks: [t.at() for t in tasks], writes: reschedule_many_writes(tasks, due, web_mover(v)),
+        toast: if due.len() == 0 { "Cleared the due date on $count." } else { "Set $count due ${short_date(due, v.today)}." },
+    }
+}
+
+fn move_many_to(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, statuses: Vec<TaskStatusRow>, slug: str, complete: bool) -> ListChange fails { cf.Stop, Refused } {
+    let read = read_move_many(mut a)?
+    if read.rows.len() == 0 { fail nothing_left() }
+    let found = [s.clone() for s in statuses if s.slug == slug]
+    if found.len() == 0 { fail Refused { status: 400, message: "Pick a status." } }
+    let count = how_many(read.rows.len().to_i64())
+    let (tasks, writes) = move_many_writes(read, slug, found[0].is_done, web_mover(v), mut trip)
+    ListChange { tasks, writes, toast: if complete { "Completed $count." } else { "Moved $count to ${found[0].name}." } }
 }
