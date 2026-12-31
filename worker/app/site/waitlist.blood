@@ -1,0 +1,81 @@
+/// The waitlist form and its confirmation links.
+namespace vtodo
+
+fn client_ip(req: cf.Request) -> str {
+    let xff = req.header("x-forwarded-for") ?? ""
+    if xff.len() > 0 {
+        let parts = [vsuite.trim(h) for h in xff.split(",")]
+        let hops = [h.clone() for h in parts if h.len() > 0]
+        if hops.len() > 0 { return hops[hops.len() - 1].clone() }
+    }
+    let cf = req.header("cf-connecting-ip") ?? ""
+    if cf.len() > 0 { return vsuite.trim(cf) }
+    "127.0.0.1"
+}
+
+fn confirm_decode(token: str, secret: str, now_epoch: i64) -> (bool, bool, str) {
+    if token.len() == 0 || token.len() > 4096 { return (false, false, "") }
+    let parts = token.split(":")
+    if parts.len() < 3 { return (false, false, "") }
+    let value = std.text.join([parts[i].clone() for i in 0..(parts.len() - 2)], ":")
+    let ts_text = parts[parts.len() - 2].clone()
+    let sig = parts[parts.len() - 1].clone()
+    let want = signed_text("${value}:${ts_text}", secret, "waitlist-confirm")
+    let same = std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(sig))
+    if !same { return (false, false, "") }
+    let ts = b62_decode(ts_text)
+    if ts <= 0 { return (false, false, "") }
+    if now_epoch - ts > 172800 { return (true, false, "") }
+    let .Some(bytes) = from_base64url(value) else { return (false, false, "") }
+    let json_text = std.text.from_utf8_lossy(bytes)
+    let .Some(v) = json_parse_text(json_text) else { return (false, false, "") }
+    match v {
+        std.json.Value.Str { value: email } => {
+            if email.len() == 0 { return (false, false, "") }
+            (false, true, email)
+        },
+        _ => (false, false, ""),
+    }
+}
+
+/// POST /waitlist/. The answer is the same for every address, so it tells nobody who has an account.
+pub fn join_waitlist(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let body = form_text(ctx.req)
+    let sent = html_page(200, waitlist_view("sent", "", ""), ctx.origin, true)
+    // People don't see this field, only programs fill it in.
+    if (cf.form_param(body, "company") ?? "").len() > 0 { return sent }
+    let typed = cf.form_param(body, "email") ?? ""
+    let email = vsuite.normalize_email(typed)
+    if email.len() == 0 || email.len() > 254 || !vsuite.is_email(email) { return site_landing_error(ctx.origin, typed, "Enter a valid email address.") }
+    let now = ctx.now_ms / 1000
+    let a = trip.ask([
+        count_try("waitlist_ip:${client_ip(ctx.req)}", now, 3600), count_try("waitlist_email:$email", now, 86400),
+        ask_site_email_identity(email), ask_site_waitlist_entry(email),
+    ])?
+    let (from_there, for_email) = (tries_in(mut a)?, tries_in(mut a)?)
+    let has_account = a.first<RowId>()? is .Some(_)
+    let is_listed = a.first<RowId>()? is .Some(_)
+    if from_there > 8 || for_email > 3 { return site_landing_error(ctx.origin, typed, "Too many tries. Give it a while, then try again.") }
+    let kind = if has_account { "account" } else if is_listed { "already" } else { "new" }
+    let token = django_dumps(json_quote(email, true), cf.Vars.get("SECRET_KEY") ?? "", "waitlist-confirm", now)
+    let (subject, text) = waitlist_letter(kind, email, new_main(), token ?? fail cf.Stop.Broken { why: "SECRET_KEY is missing" })
+    if send_letter(mut trip, email, subject, text)?.len() > 0 { return site_landing_error(ctx.origin, typed, "We couldn't send the confirmation email. Try again in a minute.") }
+    sent
+}
+
+/// /waitlist/confirm/TOKEN/, from the letter.
+pub fn waitlist_confirmed(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" { return .Some(other_method(ctx, "GET, HEAD, OPTIONS")) }
+    if !ctx.path.ends_with("/") { return .Some(with_last_slash(ctx.req)) }
+    if ctx.path == "/waitlist/confirm/" { return .None }
+    let token: str = ctx.path["/waitlist/confirm/".len()..ctx.path.len() - 1].clone()
+    if token.contains("/") { return .None }
+    let (expired, ok, email) = confirm_decode(token, cf.Vars.get("SECRET_KEY") ?? "", ctx.now_ms / 1000)
+    let email = vsuite.normalize_email(email)
+    if !ok || email.len() == 0 {
+        let why = if expired { "That link has expired. Join the list again and we'll send a new one." } else { "That link doesn't work. Check that you copied all of it, or join the list again." }
+        return .Some(html_page(400, waitlist_view("error", "", why), ctx.origin, true))
+    }
+    let _ = trip.ask([insert_site_waitlist_entry(email, request_time(ctx.req))])?
+    .Some(html_page(200, waitlist_view("confirmed", email, ""), ctx.origin, true))
+}

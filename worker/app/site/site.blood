@@ -1,0 +1,58 @@
+/// The plain addresses of the site: the landing page, the way home, health and the Android app links.
+namespace vtodo
+
+/// The landing page. After the waitlist's form was refused, `email` is what was typed and `error` why.
+pub fn landing_html(email: str = "", error: str = "") -> str needs { cf.Vars } {
+    let journal = cf.Vars.get("VJOURNAL_URL") ?? "https://journal.crowder.cloud/"
+    while journal.ends_with("/") { journal = journal[0..journal.len() - 1].clone() }
+    landing_view(cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud", journal, email, error)
+}
+
+pub fn site_landing_error(origin: str, email: str, message: str) -> cf.Response needs { cf.Vars } {
+    html_page(400, landing_html(email, message), origin, true)
+}
+
+priv fn is_signed_in(ctx: PageCtx, mut trip: cf.Trip) -> bool fails { cf.Stop } {
+    if ctx.session_token.len() == 0 { return false }
+    let a = trip.ask([ask_signed_in(ctx)])?
+    a.first<RowId>()? is .Some(_)
+}
+
+priv fn landing_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if is_signed_in(ctx, mut trip)? { page_redirect("/home/", ctx.origin) } else { html_page(200, landing_html(), ctx.origin, true) }
+}
+
+priv fn home_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if is_signed_in(ctx, mut trip)? { page_redirect("/my-work/", ctx.origin) } else { page_login_redirect(ctx) }
+}
+
+/// Which Android apps may open our links.
+priv fn assetlinks_response() -> cf.Response needs { cf.Vars } {
+    if (cf.Vars.get("ANDROID_APP_LINK_FINGERPRINTS") ?? "").trim().len() == 0 { return plain_text(404, "App Links aren't set up on this server.") }
+    let r = meta_json(assetlinks_json())
+    r.headers.set("cache-control", "public, max-age=3600")
+    r
+}
+
+/// What the site's own addresses answer. None for all others.
+pub fn site_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    let path = ctx.path
+    if path.starts_with("/waitlist/confirm/") { return waitlist_confirmed(ctx, method, mut trip)? }
+    .Some(match (path, method) {
+        ("/", "GET") => landing_page(ctx, mut trip)?,
+        ("/home/", "GET") => home_page(ctx, mut trip)?,
+        ("/", _) | ("/home/", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("/up", _) | ("/up/", _) => up_response(path, ctx.origin),
+        ("/.well-known/assetlinks.json", "GET") => assetlinks_response(),
+        ("/.well-known/assetlinks.json", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("/waitlist/", "GET") | ("/waitlist", "GET") => page_redirect("/#waitlist", ctx.origin),
+        ("/waitlist/", "POST") | ("/waitlist", "POST") => join_waitlist(ctx, mut trip)?,
+        ("/waitlist/", _) | ("/waitlist", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
+        ("/admin-panel/", "GET") => admin_page(ctx, mut trip)?,
+        ("/admin-panel/signup-mode/", "POST") => set_signup_mode(ctx, mut trip)?,
+        ("/admin-panel/invites/", "POST") => invite(ctx, mut trip)?,
+        ("/admin-panel/", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("/admin-panel/signup-mode/", _) | ("/admin-panel/invites/", _) => other_method(ctx, "POST, OPTIONS"),
+        _ => return .None,
+    })
+}
