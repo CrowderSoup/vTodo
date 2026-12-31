@@ -187,13 +187,16 @@ try {
 	await good(OWNER, "list_tasks", { workspace: 14, act_as: 5 });
 	await good(OWNER, "list_tasks", { workspace: "Team" });
 	await refused(OWNER, "list_tasks", { workspace: 14, act_as: 999 }, 403, "You have no agent with id 999.");
-	await refused(OWNER, "list_tasks", { workspace: 14, act_as: "Missing" }, 404, "You have no agent named 'Missing'.");
+	await refused(OWNER, "list_tasks", { workspace: 14, act_as: "Missing" }, 404, 'You have no agent named "Missing".');
 	await refused(MEMBER, "delete_attachment", { id: 500, workspace: 14 }, 403, "Only its uploader or an owner can delete this file.");
 	const mine = JSON.parse((await good(OWNER, "add_comment", { task_id: 100, body: "Mine", workspace: 14 })).text);
 	await refused(MEMBER, "delete_comment", { comment_id: mine.id, workspace: 14 }, 403, "Only its author or an owner can delete this comment.");
 	const badArgs = await callTool(OWNER, "create_task", { workspace: 14 });
 	assert.equal(badArgs.isError, true);
-	assert.ok(badArgs.text.includes("Error executing tool create_task: 1 validation error"), badArgs.text);
+	assert.equal(badArgs.text, "Error executing tool create_task: title is required.");
+	const twoBad = await callTool(OWNER, "update_task", { title: 5, workspace: 14 });
+	assert.equal(twoBad.isError, true);
+	assert.equal(twoBad.text, "Error executing tool update_task: id is required; title has to be text.");
 	const unknown = await callTool(OWNER, "no_such_tool", {});
 	assert.equal(unknown.isError, true);
 	assert.equal(unknown.text, "Unknown tool: no_such_tool");
@@ -222,7 +225,7 @@ try {
 	assert.equal(await taskCount(), before + 3);
 	const refusedKey = { "idempotency-key": "mcp-check-refused" };
 	const rbad = await callTool(OWNER, "create_task", { title: "", workspace: 14 }, refusedKey);
-	assert.ok(rbad.text.startsWith("Error 400:"), rbad.text.slice(0, 120));
+	assert.equal(rbad.text, "Error 400: title: This field may not be blank.");
 	assert.equal(await taskCount(), before + 3);
 	await good(OWNER, "create_task", { title: "Valid after", workspace: 14 }, refusedKey);
 	assert.equal(await taskCount(), before + 4);

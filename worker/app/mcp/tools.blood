@@ -1,46 +1,65 @@
-/// Calls one MCP tool by its name, with its arguments already checked.
+/// Calling one MCP tool by name; simple tools are one API call here.
 namespace vtodo
 
-fn unwrap_tool(r: Result<str, McpErr>) -> str {
-    match r {
-        .Ok(s) => s.clone(),
-        .Err(e) => mcp_err_text(e),
-    }
+fn lease_body(args: std.json.Value) -> str {
+    match arg_int(args, "lease_seconds") { .Some(n) => json_obj([("lease_seconds", json_num(n))]), .None => "{}" }
 }
-
-pub fn mcp_dispatch_tool(mut b: McpBridge, mut trip: cf.Trip, name: str, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop } {
-    if name == "list_workspaces" { return unwrap_tool(tool_list_workspaces(mut b, mut trip)?) }
-    if name == "list_tasks" { return unwrap_tool(tool_list_tasks(mut b, mut trip, args)?) }
-    if name == "get_task" { return unwrap_tool(tool_get_task(mut b, mut trip, args)?) }
-    if name == "create_task" { return unwrap_tool(tool_create_task(mut b, mut trip, args)?) }
-    if name == "update_task" { return unwrap_tool(tool_update_task(mut b, mut trip, args)?) }
-    if name == "delete_task" { return unwrap_tool(tool_delete_task(mut b, mut trip, args)?) }
-    if name == "move_task" { return unwrap_tool(tool_move_task(mut b, mut trip, args)?) }
-    if name == "move_to_workspace" { return unwrap_tool(tool_move_to_workspace(mut b, mut trip, args)?) }
-    if name == "list_projects" { return unwrap_tool(tool_list_projects(mut b, mut trip, args)?) }
-    if name == "create_project" { return unwrap_tool(tool_create_project(mut b, mut trip, args)?) }
-    if name == "update_project" { return unwrap_tool(tool_update_project(mut b, mut trip, args)?) }
-    if name == "delete_project" { return unwrap_tool(tool_delete_project(mut b, mut trip, args)?) }
-    if name == "reorder_tasks" { return unwrap_tool(tool_reorder_tasks(mut b, mut trip, args)?) }
-    if name == "export_tasks" { return unwrap_tool(tool_export_tasks(mut b, mut trip, args)?) }
-    if name == "import_tasks" { return unwrap_tool(tool_import_tasks(mut b, mut trip, args)?) }
-    if name == "list_agents" { return unwrap_tool(tool_list_agents(mut b, mut trip)?) }
-    if name == "list_fields" { return unwrap_tool(tool_list_fields(mut b, mut trip, args)?) }
-    if name == "list_assignees" { return unwrap_tool(tool_list_assignees(mut b, mut trip, args)?) }
-    if name == "claim_task" { return unwrap_tool(tool_claim_task(mut b, mut trip, args)?) }
-    if name == "release_task" { return unwrap_tool(tool_release_task(mut b, mut trip, args)?) }
-    if name == "claim_next_task" { return unwrap_tool(tool_claim_next_task(mut b, mut trip, args)?) }
-    if name == "list_comments" { return unwrap_tool(tool_list_comments(mut b, mut trip, args)?) }
-    if name == "add_comment" { return unwrap_tool(tool_add_comment(mut b, mut trip, args)?) }
-    if name == "delete_comment" { return unwrap_tool(tool_delete_comment(mut b, mut trip, args)?) }
-    if name == "list_attachments" { return unwrap_tool(tool_list_attachments(mut b, mut trip, args)?) }
-    if name == "get_attachment" { return unwrap_tool(tool_get_attachment(mut b, mut trip, args)?) }
-    if name == "create_attachment_upload" { return unwrap_tool(tool_create_attachment_upload(mut b, mut trip, args)?) }
-    if name == "attach" { return unwrap_tool(tool_attach(mut b, mut trip, args)?) }
-    if name == "add_attachment" { return unwrap_tool(tool_add_attachment(mut b, mut trip, args)?) }
-    if name == "delete_attachment" { return unwrap_tool(tool_delete_attachment(mut b, mut trip, args)?) }
-    if name == "list_activity" { return unwrap_tool(tool_list_activity(mut b, mut trip, args)?) }
-    if name == "list_statuses" { return unwrap_tool(tool_list_statuses(mut b, mut trip, args)?) }
-    if name == "update_status" { return unwrap_tool(tool_update_status(mut b, mut trip, args)?) }
-    "Error 0: unknown tool"
+pub fn mcp_dispatch_tool(mut b: McpBridge, mut trip: cf.Trip, name: str, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
+    match name {
+        "list_workspaces" => b.ok(mut trip, "GET", "/api/v1/workspaces/", "")?,
+        "list_agents" => b.ok(mut trip, "GET", "/api/v1/agents/", "")?,
+        "list_fields" => b.ok(mut trip, "GET", "/api/v1/fields/", "")?,
+        "list_assignees" => b.ok(mut trip, "GET", "/api/v1/assignees/", "")?,
+        "list_statuses" => b.ok(mut trip, "GET", "/api/v1/statuses/", "")?,
+        "get_task" => b.ok(mut trip, "GET", "/api/v1/tasks/${arg_int(args, "id").unwrap_or(0)}/", "")?,
+        "delete_task" => { let id = arg_int(args, "id").unwrap_or(0); let _ = b.response(mut trip, "DELETE", "/api/v1/tasks/${id}/", "")?; "Task ${id} deleted." },
+        "move_task" => b.ok(mut trip, "POST", "/api/v1/tasks/${arg_int(args, "id").unwrap_or(0)}/move/", json_obj([("new_status", json_str(arg_str(args, "new_status").unwrap_or("")))]))?,
+        "list_projects" => b.ok(mut trip, "GET", if arg_bool(args, "include_archived", false) { "/api/v1/projects/?archived=true" } else { "/api/v1/projects/" }, "")?,
+        "create_project" => {
+            let pairs: Vec<(str, str)> = [("name", json_str(arg_str(args, "name").unwrap_or("")))]
+            if arg_str(args, "color") is .Some(c) { if c.len() > 0 { pairs.push(("color", json_str(c))) } }
+            b.ok(mut trip, "POST", "/api/v1/projects/", json_pairs_to_obj(pairs))?
+        },
+        "update_project" => {
+            let pid = pick_project(mut b, mut trip, json_at(args, "project"))?
+            if pid == 0 { fail McpErr { status: 400, detail: "The Inbox isn't a project." } }
+            let fields: Vec<(str, str)> = []
+            if arg_str(args, "name") is .Some(s) { fields.push(("name", json_str(s))) }
+            if arg_str(args, "color") is .Some(s) { fields.push(("color", json_str(s))) }
+            if json_find(args, "archived") is .Some(.Bool { value }) { fields.push(("is_archived", given_bool(value))) }
+            b.ok(mut trip, "PATCH", "/api/v1/projects/${pid}/", json_pairs_to_obj(fields))?
+        },
+        "delete_project" => {
+            let pid = pick_project(mut b, mut trip, json_at(args, "project"))?
+            if pid == 0 { fail McpErr { status: 400, detail: "The Inbox isn't a project." } }
+            let _ = b.response(mut trip, "DELETE", "/api/v1/projects/${pid}/", "")?
+            "Project ${pid} deleted. Its tasks are in the Inbox."
+        },
+        "reorder_tasks" => { let ids = arg_int_list(args, "ids"); let _ = b.response(mut trip, "POST", "/api/v1/tasks/reorder/", json_obj([("order", int_list_json(ids))]))?; "Reordered ${ids.len().to_i64()} task(s)." },
+        "export_tasks" => b.response(mut trip, "GET", "/api/v1/tasks/export/", "")?.text,
+        "import_tasks" => b.ok(mut trip, "POST", "/api/v1/tasks/import/", json_obj([("ics", json_str(arg_str(args, "ics").unwrap_or(""))), ("dry_run", given_bool(arg_bool(args, "dry_run", true)))]))?,
+        "claim_task" => b.ok(mut trip, "POST", "/api/v1/tasks/${arg_int(args, "id").unwrap_or(0)}/claim/", lease_body(args))?,
+        "release_task" => b.ok(mut trip, "POST", "/api/v1/tasks/${arg_int(args, "id").unwrap_or(0)}/release/", "")?,
+        "claim_next_task" => { let r = b.response(mut trip, "POST", "/api/v1/tasks/claim-next/", lease_body(args))?; if r.status == 204 { "No assigned tasks are waiting." } else { python_pretty(r.text) } },
+        "list_comments" => b.ok(mut trip, "GET", "/api/v1/tasks/${arg_int(args, "task_id").unwrap_or(0)}/comments/", "")?,
+        "add_comment" => b.ok(mut trip, "POST", "/api/v1/tasks/${arg_int(args, "task_id").unwrap_or(0)}/comments/", json_obj([("body", json_str(arg_str(args, "body").unwrap_or("")))]))?,
+        "delete_comment" => { let id = arg_int(args, "comment_id").unwrap_or(0); let _ = b.response(mut trip, "DELETE", "/api/v1/comments/${id}/", "")?; "Comment ${id} deleted." },
+        "list_attachments" => b.ok(mut trip, "GET", "/api/v1/tasks/${arg_int(args, "task_id").unwrap_or(0)}/attachments/", "")?,
+        "attach" => {
+            let pairs: Vec<(str, str)> = [("file_id", json_str(arg_str(args, "upload_id").unwrap_or("")))]
+            if arg_int(args, "comment_id") is .Some(c) { pairs.push(("comment", json_num(c))) }
+            b.ok(mut trip, "POST", "/api/v1/tasks/${arg_int(args, "task_id").unwrap_or(0)}/attachments/finish/", json_pairs_to_obj(pairs))?
+        },
+        "delete_attachment" => { let id = arg_int(args, "id").unwrap_or(0); let _ = b.response(mut trip, "DELETE", "/api/v1/attachments/${id}/", "")?; "Attachment ${id} deleted." },
+        "list_activity" => b.ok(mut trip, "GET", "/api/v1/tasks/${arg_int(args, "task_id").unwrap_or(0)}/activity/", "")?,
+        "update_status" => b.ok(mut trip, "PATCH", "/api/v1/statuses/${arg_str(args, "slug").unwrap_or("")}/", json_obj([("color", json_str(arg_str(args, "color").unwrap_or("")))]))?,
+        "list_tasks" => tool_list_tasks(mut b, mut trip, args)?,
+        "create_task" => tool_create_task(mut b, mut trip, args)?,
+        "update_task" => tool_update_task(mut b, mut trip, args)?,
+        "move_to_workspace" => tool_move_to_workspace(mut b, mut trip, args)?,
+        "get_attachment" => tool_get_attachment(mut b, mut trip, args)?,
+        "create_attachment_upload" => tool_create_attachment_upload(mut b, mut trip, args)?,
+        "add_attachment" => tool_add_attachment(mut b, mut trip, args)?,
+        _ => fail McpErr { status: 0, detail: "unknown tool" },
+    }
 }

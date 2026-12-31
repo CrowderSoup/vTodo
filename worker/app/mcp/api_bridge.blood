@@ -1,92 +1,46 @@
-/// Calling the REST API inside an MCP request, and the shared argument helpers.
+/// Calling the REST API inside an MCP request, and shared argument helpers.
 namespace vtodo
 
 pub struct McpErr { pub status: i64 = 0, pub detail: str = "" }
 pub struct ApiAnswer { pub status: i64 = 0, pub text: str = "" }
-
 pub fn mcp_err_text(e: McpErr) -> str { "Error ${e.status}: ${e.detail}" }
-
-pub fn mcp_api_error(resp: ApiAnswer) -> McpErr {
-    let detail: str = match parse_json(resp.text) {
-        .Some(v) => {
-            match json_find(v, "detail") {
-                .Some(d) => {
-                    let truthy = match d.clone() {
-                        .Null => false, .Bool { value } => value, .Str { value } => value.len() > 0,
-                        .Number { value } => value.text != "0" && value.text.len() > 0,
-                        .List { items } => items.len() > 0, .Object { keys, .. } => keys.len() > 0,
-                    }
-                    if truthy {
-                        match d { .Str { value } => value, other => python_repr_long(other) }
-                    } else { python_repr_long(v) }
-                },
-                .None => python_repr_long(v),
-            }
-        },
-        .None => resp.text.clone(),
+pub fn mcp_error_detail(text: str) -> str {
+    let .Some(v) = parse_json(text) else { return text.clone() }
+    if json_find(v, "detail") is .Some(d) {
+        if d is .Str { value } { return value.clone() }
+        return python_scalar_text(d)
     }
-    McpErr { status: resp.status, detail: detail }
+    if v is .Object { keys, values } {
+        let parts: Vec<str> = []
+        for i in 0..keys.len() {
+            let msgs: Vec<str> = if values[i] is .List { items } { [python_scalar_text(items[j].clone()) for j in 0..items.len()] } else { [python_scalar_text(values[i].clone())] }
+            parts.push("${keys[i]}: ${std.text.join(msgs, ", ")}")
+        }
+        if parts.len() > 0 { return std.text.join(parts, "; ") }
+    }
+    text.clone()
 }
-
-pub fn json_pairs_set(pairs: Vec<(str, str)>, key: str, raw_val: str) -> Vec<(str, str)> {
-    let present = [i for i in 0..pairs.len() if pairs[i].0 == key].len() > 0
-    let out: Vec<(str, str)> = [(if pairs[i].0 == key { (key.clone(), raw_val.clone()) } else { pairs[i].clone() }) for i in 0..pairs.len()]
-    if !present { out.push((key.clone(), raw_val.clone())) }
-    out
-}
-
-pub fn json_pairs_to_obj(pairs: Vec<(str, str)>) -> str {
-    let parts: Vec<str> = []
-    for p in pairs { parts.push("${json_str(p.0)}:${p.1}") }
-    "{${std.text.join(parts, ",")}}"
-}
-
+pub fn mcp_plain_whole(text: str) -> Option<i64> { if text.contains(".") || text.contains("e") || text.contains("E") { return .None }; (try std.num.parse_i64(text)).ok() }
+pub fn json_pairs_to_obj(pairs: Vec<(str, str)>) -> str { "{${std.text.join(["${json_str(p.0)}:${p.1}" for p in pairs], ",")}}" }
 pub fn given_bool(b: bool) -> str { if b { "true" } else { "false" } }
-
-pub fn int_list_json(xs: Vec<i64>) -> str {
-    let parts: Vec<str> = []
-    for x in xs { parts.push(json_num(x)) }
-    json_list(parts)
-}
-
-pub fn arg_str(args: std.json.Value, key: str) -> Option<str> {
-    match json_find(args, key) { .Some(.Str { value }) => .Some(value), _ => .None }
-}
-pub fn arg_int(args: std.json.Value, key: str) -> Option<i64> {
-    match json_find(args, key) { .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(), _ => .None }
-}
-pub fn arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
-    match json_find(args, key) { .Some(.Bool { value }) => value, _ => fallback }
-}
-pub fn arg_is_null(args: std.json.Value, key: str) -> bool {
-    json_find(args, key) is .None || json_find(args, key) is .Some(.Null)
-}
+pub fn int_list_json(xs: Vec<i64>) -> str { json_list([json_num(x) for x in xs]) }
+pub fn same_name(a: str, b: str) -> bool { vsuite.lower(a) == vsuite.lower(b) }
+pub fn arg_str(args: std.json.Value, key: str) -> Option<str> { match json_find(args, key) { .Some(.Str { value }) => .Some(value), _ => .None } }
+pub fn arg_int(args: std.json.Value, key: str) -> Option<i64> { match json_find(args, key) { .Some(.Number { value }) => mcp_plain_whole(value.text), _ => .None } }
+pub fn arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool { match json_find(args, key) { .Some(.Bool { value }) => value, _ => fallback } }
+pub fn arg_is_null(args: std.json.Value, key: str) -> bool { json_find(args, key) is .None || json_find(args, key) is .Some(.Null) }
 pub fn arg_str_list(args: std.json.Value, key: str) -> Vec<str> {
     let out: Vec<str> = []
-    if json_find(args, key) is .Some(.List { items }) {
-        for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
-    }
+    if json_find(args, key) is .Some(.List { items }) { for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } } }
     out
 }
 pub fn arg_int_list(args: std.json.Value, key: str) -> Vec<i64> {
     let out: Vec<i64> = []
     if json_find(args, key) is .Some(.List { items }) {
-        for i in 0..items.len() {
-            match items[i] { .Number { value } => { if (try std.num.parse_i64(value.text)).ok() is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} }
-        }
+        for i in 0..items.len() { match items[i] { .Number { value } => { if mcp_plain_whole(value.text) is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} } }
     }
     out
 }
-
-pub fn same_name(a: str, b: str) -> bool { vsuite.lower(a) == vsuite.lower(b) }
-
-/// Which workspace and acting agent an API call is for.
-pub struct McpTarget { pub ws: i64 = 0, pub act_as: i64 = 0 }
-pub fn mcp_target(ws: i64, act_as: i64) -> McpTarget { McpTarget { ws: ws, act_as: act_as } }
-
-struct ApiAsk { pub method: str = "", pub path: str = "", pub body: Vec<u8> = [], pub content_type: str = "", pub target: McpTarget = McpTarget {} }
-
-/// One MCP request's calls into the REST API, each with its own place in the trip.
 pub struct McpBridge {
     token: str
     now: Option<str>
@@ -94,73 +48,41 @@ pub struct McpBridge {
     client_key: str
     origin: str
     calls: i64 = 0
+    pub ws: i64 = 0
+    pub act_as: i64 = 0
 }
-
-pub fn McpBridge.now_epoch(b: McpBridge) -> i64 {
-    match b.now {
-        .Some(v) => try { std.num.parse_i64(v)? } catch { _ => 0 },
-        .None => 0,
-    }
-}
-
 pub fn McpBridge.new(req: cf.Request, token: str) -> McpBridge needs { cf.Vars } {
     let raw = vsuite.trim(req.header("idempotency-key") ?? "")
-    let key = if raw.len() > 0 && raw.len() <= 200 { raw } else { "" }
     McpBridge {
-        token: token.clone(), now: req.header("x-vtodo-now"), now_iso: req.header("x-vtodo-now-iso"), client_key: key,
-        origin: new_main(),
+        token: token.clone(), now: req.header("x-vtodo-now"), now_iso: req.header("x-vtodo-now-iso"),
+        client_key: if raw.len() > 0 && raw.len() <= 200 { raw } else { "" }, origin: new_main(),
     }
 }
-
-fn mcp_receipt_key(outer: str, n: i64) -> str {
-    if outer.len() == 0 { return "" }
-    sha256_hex("mcp:${outer}:${n}")
-}
-
-fn McpBridge.send(mut b: McpBridge, mut trip: cf.Trip, ask: ApiAsk) -> ApiAnswer needs { cf.Vars } fails { cf.Stop } {
+pub fn McpBridge.now_epoch(b: McpBridge) -> i64 { match b.now { .Some(v) => (try std.num.parse_i64(v)).ok() ?? 0, .None => 0 } }
+fn McpBridge.send(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body: Vec<u8>, content_type: str) -> ApiAnswer needs { cf.Vars } fails { cf.Stop } {
     b.calls += 1
-    let h = cf.Headers.new()
-    h.set("authorization", "Bearer ${b.token}")
-    h.set("x-vtodo-client", "mcp")
-    if ask.target.ws > 0 { h.set("x-workspace-id", "${ask.target.ws}") }
-    if ask.target.act_as > 0 { h.set("x-vtodo-act-as", "${ask.target.act_as}") }
-    if ask.content_type.len() > 0 { h.set("content-type", ask.content_type) }
+    let h = cf.Headers.new(); h.set("authorization", "Bearer ${b.token}"); h.set("x-vtodo-client", "mcp")
+    if b.ws > 0 { h.set("x-workspace-id", "${b.ws}") }
+    if b.act_as > 0 { h.set("x-vtodo-act-as", "${b.act_as}") }
+    if content_type.len() > 0 { h.set("content-type", content_type) }
     if b.now is .Some(v) { h.set("x-vtodo-now", v) }
     if b.now_iso is .Some(v) { h.set("x-vtodo-now-iso", v) }
-    let key = mcp_receipt_key(b.client_key, b.calls)
-    if key.len() > 0 { h.set("idempotency-key", key) }
+    // A repeated request sends the same outer key; each inner call gets its own key.
+    if b.client_key.len() > 0 { h.set("idempotency-key", sha256_hex("mcp:${b.client_key}:${b.calls}")) }
     let main = b.origin
-    let url = "${main}${ask.path}"
-    let inner = cf.Request { method: ask.method.clone(), url: url.clone(), headers: h, body: ask.body.clone() }
-    let q_at: u64 = ask.path.find("?") ?? ask.path.len()
-    let path_only = ask.path[0..q_at].clone()
-    let ictx = page_ctx(inner, main, path_only, ask.method)
-    let resp = api_answer(ictx, ask.method, mut trip)?
+    let q_at: u64 = path.find("?") ?? path.len()
+    let inner = cf.Request { method: method.clone(), url: "${main}${path}", headers: h, body: body.clone() }
+    let resp = api_answer(page_ctx(inner, main, path[0..q_at].clone(), method), method, mut trip)?
+    // Keep this answer: the next inner call is a call of its own and starts afresh.
     trip.settle()
     ApiAnswer { status: resp.status.to_i64(), text: resp.text_body() }
 }
-
-pub fn McpBridge.answer(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str, target: McpTarget) -> ApiAnswer needs { cf.Vars } fails { cf.Stop } {
+pub fn McpBridge.raw(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str) -> ApiAnswer needs { cf.Vars } fails { cf.Stop } {
     let body: Vec<u8> = if body_json.len() > 0 { std.bytes.of_str(body_json) } else { [] }
-    let ct = if body_json.len() > 0 { "application/json" } else { "" }
-    b.send(mut trip, ApiAsk { method: method.clone(), path: path.clone(), body: body.clone(), content_type: ct, target: target.clone() })?
+    b.send(mut trip, method, path, body, if body_json.len() > 0 { "application/json" } else { "" })?
 }
-
-pub fn McpBridge.upload(mut b: McpBridge, mut trip: cf.Trip, path: str, body: Vec<u8>, content_type: str, target: McpTarget) -> ApiAnswer needs { cf.Vars } fails { cf.Stop } {
-    b.send(mut trip, ApiAsk { method: "POST".clone(), path: path.clone(), body: body.clone(), content_type: content_type.clone(), target: target.clone() })?
-}
-
-pub fn McpBridge.json(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str, target: McpTarget) -> Result<std.json.Value, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let resp = b.answer(mut trip, method, path, body_json, target)?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    match parse_json(resp.text) {
-        .Some(v) => .Ok(v),
-        .None => .Ok(std.json.Value.Null),
-    }
-}
-
-pub fn McpBridge.ok(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str, target: McpTarget) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let resp = b.answer(mut trip, method, path, body_json, target)?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    .Ok(python_pretty(resp.text))
-}
+fn checked(resp: ApiAnswer) -> ApiAnswer fails { McpErr } { if resp.status >= 400 { fail McpErr { status: resp.status, detail: mcp_error_detail(resp.text) } }; resp.clone() }
+pub fn McpBridge.response(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str) -> ApiAnswer needs { cf.Vars } fails { cf.Stop, McpErr } { checked(b.raw(mut trip, method, path, body_json)?)? }
+pub fn McpBridge.json(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str) -> std.json.Value needs { cf.Vars } fails { cf.Stop, McpErr } { parse_json(b.response(mut trip, method, path, body_json)?.text) ?? std.json.Value.Null }
+pub fn McpBridge.ok(mut b: McpBridge, mut trip: cf.Trip, method: str, path: str, body_json: str) -> str needs { cf.Vars } fails { cf.Stop, McpErr } { python_pretty(b.response(mut trip, method, path, body_json)?.text) }
+pub fn McpBridge.upload(mut b: McpBridge, mut trip: cf.Trip, path: str, body: Vec<u8>, content_type: str) -> ApiAnswer needs { cf.Vars } fails { cf.Stop, McpErr } { checked(b.send(mut trip, "POST", path, body, content_type)?)? }

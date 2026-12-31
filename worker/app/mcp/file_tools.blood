@@ -1,106 +1,57 @@
-/// MCP tools for attachments.
+/// Attachment tools that read bytes or send an upload.
 namespace vtodo
 
-pub fn tool_list_attachments(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args, "task_id").unwrap_or(0)
-    b.ok(mut trip, "GET", "/api/v1/tasks/${tid}/attachments/", "", mcp_target(ws, act_as))?
-}
-
-fn attachment_link(mut b: McpBridge, mut trip: cf.Trip, id: i64, ws: i64, act_as: i64) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let data = match b.json(mut trip, "GET", "/api/v1/attachments/${id}/download/?redirect=false", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    match json_find(data, "url") { .Some(.Str { value }) => .Ok(value), _ => .Err(McpErr { status: 500, detail: "No url" }) }
-}
-
-fn fetch_bytes(mut trip: cf.Trip, url: str, max_bytes: i64) -> Result<Vec<u8>, McpErr> fails { cf.Stop } {
+fn fetch_bytes(mut trip: cf.Trip, url: str, max_bytes: i64) -> Vec<u8> fails { cf.Stop, McpErr } {
     let h = cf.Headers.new()
     h.set("accept-encoding", "identity")
     let res = match trip.fetch(cf.Request { method: "GET", url: url.clone(), headers: h })? {
         .Ok(r) => r,
-        .Err(_) => return .Err(McpErr { status: 503, detail: "Couldn't reach storage." }),
+        .Err(_) => fail McpErr { status: 503, detail: "Couldn't reach storage." },
     }
-    let st = res.status.to_i64()
-    if st >= 400 {
-        let text = res.text_body()
-        let detail: str = match parse_json(text) {
-            .Some(v) => match json_find(v, "detail") {
-                .Some(d) => match d { .Str { value } => value, other => python_repr_long(other) },
-                .None => python_repr_long(v),
-            },
-            .None => text,
-        }
-        return .Err(McpErr { status: st, detail: detail })
-    }
+    let status = res.status.to_i64()
+    if status >= 400 { fail McpErr { status: status, detail: mcp_error_detail(res.text_body()) } }
     let data = res.body.into_vec()
-    if data.len().to_i64() > max_bytes { return .Err(McpErr { status: 413, detail: "The file is over ${max_bytes} bytes." }) }
-    .Ok(data)
+    if data.len().to_i64() > max_bytes { fail McpErr { status: 413, detail: "The file is over ${max_bytes} bytes." } }
+    data
 }
 
-pub fn tool_get_attachment(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+pub fn tool_get_attachment(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
     let id = arg_int(args, "id").unwrap_or(0)
-    let info = match b.json(mut trip, "GET", "/api/v1/attachments/${id}/", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let info = b.json(mut trip, "GET", "/api/v1/attachments/${id}/", "")?
     let pairs: Vec<(str, str)> = []
     if info is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == "download_url" { continue }
-            pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false)))
-        }
+        for i in 0..keys.len() { if keys[i] != "download_url" { pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) } }
     }
     let ct = str_arg(info, "content_type", "")
-    let size = i64_arg(info, "size", 0)
     let is_text = ct == "text/plain" || ct == "text/markdown" || ct == "text/csv"
-    if is_text && size <= 262144 {
-        let url = match attachment_link(mut b, mut trip, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
-        let data = match fetch_bytes(mut trip, url, 262144)? { .Ok(d) => d, .Err(e) => return .Err(e) }
-        let text = std.text.from_utf8_lossy(data.view_of())
-        pairs.push(("text", json_str(text)))
-    } else {
-        let url = match attachment_link(mut b, mut trip, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
-        pairs.push(("link", json_str(url)))
-    }
-    .Ok(python_pretty(json_pairs_to_obj(pairs)))
+    let data = b.json(mut trip, "GET", "/api/v1/attachments/${id}/download/?redirect=false", "")?
+    let url = match json_find(data, "url") { .Some(.Str { value }) => value, _ => fail McpErr { status: 500, detail: "No url" } }
+    if is_text && i64_arg(info, "size", 0) <= 262144 {
+        let data = fetch_bytes(mut trip, url, 262144)?
+        pairs.push(("text", json_str(std.text.from_utf8_lossy(data.view_of()))))
+    } else { pairs.push(("link", json_str(url))) }
+    python_pretty(json_pairs_to_obj(pairs))
 }
 
-fn upload_headers_ctype(v: std.json.Value) -> str {
-    if v is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == "Content-Type" { if values[i] is .Str { value } { return value.clone() } }
-        }
-    }
-    ""
-}
-
-pub fn tool_create_attachment_upload(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+pub fn tool_create_attachment_upload(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
     let tid = arg_int(args, "task_id").unwrap_or(0)
     let filename = arg_str(args, "filename").unwrap_or("")
-    let size = arg_int(args, "size").unwrap_or(0)
-    let ct = arg_str(args, "content_type").unwrap_or("")
-    let body = json_obj([("filename", json_str(filename)), ("content_type", json_str(ct)), ("size", json_num(size))])
-    let up = match b.json(mut trip, "POST", "/api/v1/tasks/${tid}/attachments/start/", body, mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let body = json_obj([("filename", json_str(filename)), ("content_type", json_str(arg_str(args, "content_type").unwrap_or(""))), ("size", json_num(arg_int(args, "size").unwrap_or(0)))])
+    let up = b.json(mut trip, "POST", "/api/v1/tasks/${tid}/attachments/start/", body)?
     let upload_id = str_arg(up, "file_id", "")
     let upload_url = str_arg(up, "upload_url", "")
     let headers_v = json_at(up, "upload_headers")
-    let ctype = upload_headers_ctype(headers_v)
-    let expires = str_arg(up, "expires_at", "")
+    let ctype = ""
+    if headers_v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == "Content-Type" { if values[i] is .Str { value } { ctype = value.clone() } } }
+    }
     let curl = "curl -sS --fail -T <path-to-${filename}> -H 'Content-Type: ${ctype}' '${upload_url}'"
-    let next = "attach(task_id=${tid}, upload_id=\"${upload_id}\")"
     let out = json_obj([
-        ("upload_id", json_str(upload_id)), ("upload_url", json_str(upload_url)),
-        ("upload_headers", json_encode_value(headers_v, false)), ("expires_at", json_str(expires)),
-        ("curl", json_str(curl)), ("next", json_str(next)),
+        ("upload_id", json_str(upload_id)), ("upload_url", json_str(upload_url)), ("upload_headers", json_encode_value(headers_v, false)),
+        ("expires_at", json_str(str_arg(up, "expires_at", ""))), ("curl", json_str(curl)),
+        ("next", json_str("attach(task_id=${tid}, upload_id=\"${upload_id}\")")),
     ])
-    .Ok(python_pretty(out))
-}
-
-pub fn tool_attach(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args, "task_id").unwrap_or(0)
-    let upload_id = arg_str(args, "upload_id").unwrap_or("")
-    let pairs: Vec<(str, str)> = [("file_id", json_str(upload_id))]
-    if arg_int(args, "comment_id") is .Some(c) { pairs.push(("comment", json_num(c))) }
-    b.ok(mut trip, "POST", "/api/v1/tasks/${tid}/attachments/finish/", json_pairs_to_obj(pairs), mcp_target(ws, act_as))?
+    python_pretty(out)
 }
 
 fn b64_valid(s: str) -> bool {
@@ -111,50 +62,27 @@ fn b64_valid(s: str) -> bool {
     for i in 0..n {
         let c = s.byte(i)
         let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47
-        if c == 61 {
-            if i < n - 2 { return false }
-            pad += 1
-        } else if pad > 0 { return false }
-        else if !ok { return false }
+        if c == 61 { if i < n - 2 { return false }; pad += 1 }
+        else if pad > 0 || !ok { return false }
     }
     true
 }
 
-pub fn tool_add_attachment(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+pub fn tool_add_attachment(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> str needs { cf.Vars } fails { cf.Stop, McpErr } {
     let tid = arg_int(args, "task_id").unwrap_or(0)
     let filename = arg_str(args, "filename").unwrap_or("")
     let b64 = arg_str(args, "content_base64").unwrap_or("")
     let ct = arg_str(args, "content_type").unwrap_or("")
-    let comment_id = arg_int(args, "comment_id")
-    if std.text.char_count(b64) > (1048576 * 4) / 3 + 8 {
-        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.")
-    }
-    if !b64_valid(b64) {
-        return .Ok("Error 400: content_base64 isn't valid base64.")
-    }
-    let data = match try { std.enc.base64_decode_vec(b64, .Standard)? } catch { _ => return .Ok("Error 400: content_base64 isn't valid base64.") } { v => v }
-    if data.len().to_i64() > 1048576 {
-        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.")
-    }
+    if std.text.char_count(b64) > (1048576 * 4) / 3 + 8 { return "Error 413: Inline files are limited to 1 MB. Use create_attachment_upload." }
+    if !b64_valid(b64) { return "Error 400: content_base64 isn't valid base64." }
+    let data = match try { std.enc.base64_decode_vec(b64, .Standard)? } catch { std.Malformed { .. } => return "Error 400: content_base64 isn't valid base64." } { v => v }
+    if data.len().to_i64() > 1048576 { return "Error 413: Inline files are limited to 1 MB. Use create_attachment_upload." }
     let boundary = "----vtodoMcpBoundary7MA4YWxkTrZu0gW"
     let body = std.bytes.Bytes.new()
-    if comment_id is .Some(c) {
-        body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n${c}\r\n")
-    }
+    if arg_int(args, "comment_id") is .Some(c) { body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n${c}\r\n") }
     let ctype = if ct.len() > 0 { ct } else { "application/octet-stream" }
     body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: ${ctype}\r\n\r\n")
-    body.push_bytes(data.clone())
+    body.push_bytes(data)
     body.push_str("\r\n--${boundary}--\r\n")
-    let resp = b.upload(mut trip, "/api/v1/tasks/${tid}/attachments/", body.into_vec(), "multipart/form-data; boundary=${boundary}", mcp_target(ws, act_as))?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    .Ok(python_pretty(resp.text))
-}
-
-pub fn tool_delete_attachment(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
-    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args, "id").unwrap_or(0)
-    let r = b.answer(mut trip, "DELETE", "/api/v1/attachments/${id}/", "", mcp_target(ws, act_as))?
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Attachment ${id} deleted.")
+    python_pretty(b.upload(mut trip, "/api/v1/tasks/${tid}/attachments/", body.into_vec(), "multipart/form-data; boundary=${boundary}")?.text)
 }
