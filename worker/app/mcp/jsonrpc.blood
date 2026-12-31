@@ -4,17 +4,22 @@ namespace vtodo
 const MCP_HANDSHAKE: [str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
 const MCP_LATEST: str = "2025-11-25"
 const MCP_MAX_BODY: u64 = 4 * 1024 * 1024
+
 fn is_mcp_handshake(v: str) -> bool { for x in MCP_HANDSHAKE { if x == v { return true } }; false }
+
 fn rpc_result(id_json: str, result_raw: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_raw}}" }
+
 fn rpc_error(id_json: str, code: i64, msg: str, with_data: bool) -> str {
     let err = if with_data { "{\"code\":${code},\"message\":${json_str(msg)},\"data\":\"\"}" } else { "{\"code\":${code},\"message\":${json_str(msg)}}" }
     "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":${err}}"
 }
+
 fn bare_response(status: u16, body: str) -> cf.Response {
     let h = cf.Headers.new(); h.set("content-type", "text/plain;charset=UTF-8")
     let b = std.bytes.Bytes.new(); b.push_str(body)
     cf.Response { status: status, headers: h, body: b }
 }
+
 fn accepted_types(accept: str) -> (bool, bool) {
     let has_json = false
     let has_sse = false
@@ -26,29 +31,36 @@ fn accepted_types(accept: str) -> (bool, bool) {
     }
     (has_json, has_sse)
 }
+
 fn content_type_ok(req: cf.Request) -> bool {
     let ct = req.header("content-type") ?? ""
     let semi: u64 = ct.find(";") ?? ct.len()
     for part in ct[0..semi].clone().split(",") { if vsuite.lower(vsuite.trim(part)) == "application/json" { return true } }
     false
 }
+
 fn body_too_large(req: cf.Request) -> bool {
     if req.body.len() > MCP_MAX_BODY { return true }
     let cl = req.header("content-length") ?? ""
     if cl.len() == 0 { return false }
     match try { std.num.parse_u64(vsuite.trim(cl))? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } { n => n > MCP_MAX_BODY }
 }
+
 pub enum McpMessage {
     Request { id: str, method: str, params: std.json.Value }
     Notification
     Response
     Invalid
 }
+
 fn params_ok(v: std.json.Value) -> bool { match json_find(v, "params") { .None | .Some(.Null) | .Some(.Object { .. }) => true, _ => false } }
+
 fn jsonrpc_ok(v: std.json.Value) -> bool { json_find(v, "jsonrpc") is .Some(.Str { .. }) && str_arg(v, "jsonrpc", "") == "2.0" }
+
 fn id_ok(v: std.json.Value, nullable: bool) -> bool {
     match json_find(v, "id") { .Some(.Str { .. }) => true, .Some(.Number { value }) => mcp_plain_whole(value.text) is .Some(_), .Some(.Null) => nullable, _ => false }
 }
+
 fn request_id(v: std.json.Value) -> Option<str> {
     match json_find(v, "id") {
         .Some(.Str { value }) => .Some(json_str(value)),
@@ -56,9 +68,13 @@ fn request_id(v: std.json.Value) -> Option<str> {
         _ => .None,
     }
 }
+
 fn is_request(v: std.json.Value) -> bool { v is .Object { .. } && jsonrpc_ok(v) && params_ok(v) && json_find(v, "method") is .Some(.Str { .. }) && request_id(v) is .Some(_) }
+
 fn is_notification(v: std.json.Value) -> bool { v is .Object { .. } && jsonrpc_ok(v) && params_ok(v) && json_find(v, "method") is .Some(.Str { .. }) }
+
 fn is_response(v: std.json.Value) -> bool { v is .Object { .. } && jsonrpc_ok(v) && id_ok(v, false) && match json_find(v, "result") { .Some(.Object { .. }) | .Some(.Null) => true, _ => false } }
+
 fn is_error_response(v: std.json.Value) -> bool {
     if !(v is .Object { .. }) || !jsonrpc_ok(v) || !id_ok(v, true) { return false }
     match json_find(v, "error") {
@@ -66,6 +82,7 @@ fn is_error_response(v: std.json.Value) -> bool {
         _ => false,
     }
 }
+
 pub fn read_mcp_message(v: std.json.Value) -> McpMessage {
     if is_request(v) { return .Request { id: request_id(v).unwrap_or("null"), method: str_arg(v, "method", ""), params: json_at(v, "params") } }
     if is_notification(v) { return .Notification }
