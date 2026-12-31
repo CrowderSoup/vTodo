@@ -38,6 +38,36 @@ pub fn add_activity(a: TaskActivityRow) -> sql.Query {
     add_activity_to(a, task_pk, sql"${a.task_id}")
 }
 
+/// Packs JSON values into JSON lists whose text stays well below D1's value limit.
+pub fn pack_json_records(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<str> = []
+    let size: u64 = 2
+    for value in values {
+        let add = value.len() + 1
+        if part.len() > 0 && size + add > 1500000 {
+            out.push("[${std.text.join(part, ",")}]")
+            part = []
+            size = 2
+        }
+        part.push(value.clone())
+        size += add
+    }
+    if part.len() > 0 { out.push("[${std.text.join(part, ",")}]") }
+    out
+}
+
+/// Adds history lines in one query per packed part.
+pub fn add_activities(lines: Vec<TaskActivityRow>) -> Vec<sql.Query> {
+    let a = TaskActivityRow.c()
+    let encoded = [std.json.encode<TaskActivityRow>(line) for line in lines]
+    let out: Vec<sql.Query> = []
+    for part in pack_json_records(encoded) {
+        out.push(sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id}) SELECT CAST(json_extract(it.value, '$.task_pk') AS INTEGER), json_extract(it.value, '$.source'), json_extract(it.value, '$.action'), json_extract(it.value, '$.field'), json_extract(it.value, '$.old_value'), json_extract(it.value, '$.new_value'), json_extract(it.value, '$.created_at'), json_extract(it.value, '$.actor_id'), CAST(json_extract(it.value, '$.task_id') AS INTEGER), CAST(json_extract(it.value, '$.workspace_id') AS INTEGER), json_extract(it.value, '$.user_id') FROM json_each($part) AS it ORDER BY CAST(it.key AS INTEGER)")
+    }
+    out
+}
+
 /// The same for the task that was added just before it.
 pub fn add_activity_to_new(a: TaskActivityRow) -> sql.Query {
     let new = sql"(SELECT MAX(id) FROM ${TaskRow.table()})"

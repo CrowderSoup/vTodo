@@ -3,12 +3,6 @@
 namespace vtodo
 
 @derive(sql.Row)
-struct GcalSession {
-    session_data: str,
-    expire_date: str,
-}
-
-@derive(sql.Row)
 struct GcalId {
     id: i64,
 }
@@ -42,151 +36,6 @@ struct GcalSnapshotLink {
     external_url: str,
     synced_at: Option<str>,
     metadata: str,
-}
-
-fn stored_session_key(token: str) -> str {
-    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-}
-
-fn session_row(token: str, now: str) -> Option<GcalSession> needs { sql.Db } fails { sql.Error } {
-    if token.len() == 0 { return .None }
-    let key = stored_session_key(token)
-    let c = SessionRow.c()
-    let .Some(row) = sql"SELECT ${c.session_data}, ${c.expire_date} FROM ${SessionRow.table()} WHERE ${c.session_key} = $key LIMIT 1".query_opt<GcalSession>()? else { return .None }
-    let expired = sql"SELECT CAST(COALESCE(strftime('%s', ${row.expire_date}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)".scalar_opt<i64>()? ?? 0
-    if expired != 0 { return .None }
-    .Some(row)
-}
-
-fn json_without_key(text: str, key: str) -> str {
-    let .Some(doc) = parse_json(text) else { return "{}" }
-    match doc {
-        .Object { keys, values } => {
-            let out: Vec<str> = []
-            for i in 0..keys.len() {
-                if keys[i] != key {
-                    out.push("${json_quote(keys[i], false)}:${json_encode_value(values[i], false)}")
-                }
-            }
-            "{${std.text.join(out, ",")}}"
-        },
-        _ => "{}",
-    }
-}
-
-fn session_update(token: str, data: str) needs { sql.Db } fails { sql.Error } {
-    update_session_data(stored_session_key(token), data)?
-}
-
-fn session_data_user(sess: std.json.Value) -> i64 {
-    let uid = i64_arg(sess, "user_id", 0)
-    if uid > 0 { return uid }
-    0
-}
-
-fn active_user_id(token: str, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = session_row(token, now)? else { return 0 }
-    let .Some(sess) = parse_json(row.session_data) else { return 0 }
-    let uid = session_data_user(sess)
-    if uid <= 0 { return 0 }
-    let c = PersonRow.c()
-    let active = sql"SELECT ${c.is_active} FROM ${PersonRow.table()} WHERE ${c.id} = $uid LIMIT 1".scalar_opt<bool>()? ?? false
-    if !active { return 0 }
-    uid
-}
-
-pub fn gcal_set_state(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args, "token", "")
-    let now = str_arg(args, "now", "")
-    let state = str_arg(args, "state", "")
-    let uid = active_user_id(token, now)?
-    if uid <= 0 { return json_ok([("auth", "false")]) }
-    let .Some(row) = session_row(token, now)? else { return json_ok([("auth", "false")]) }
-    let next = json_put(row.session_data, "google_calendar_oauth_state", json_str(state))
-    session_update(token, next)?
-    json_ok([("auth", "true"), ("uid", json_num(uid))])
-}
-
-pub fn gcal_pop_state(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args, "token", "")
-    let now = str_arg(args, "now", "")
-    let uid = active_user_id(token, now)?
-    if uid <= 0 { return json_ok([("auth", "false")]) }
-    let .Some(row) = session_row(token, now)? else { return json_ok([("auth", "false")]) }
-    let raw = row.session_data
-    let .Some(sess) = parse_json(raw) else { return json_ok([("auth", "false")]) }
-    let state = str_arg(sess, "google_calendar_oauth_state", "")
-    let next = json_without_key(raw, "google_calendar_oauth_state")
-    session_update(token, next)?
-    json_ok([("auth", "true"), ("uid", json_num(uid)), ("state", json_str(state)), ("had_state", json_bool(state.len() > 0))])
-}
-
-pub fn gcal_session_message(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args, "token", "")
-    let now = str_arg(args, "now", "")
-    let msg = str_arg(args, "message", "")
-    let level = str_arg(args, "level", "info")
-    let uid = active_user_id(token, now)?
-    if uid <= 0 { return json_ok([("auth", "false")]) }
-    let .Some(row) = session_row(token, now)? else { return json_ok([("auth", "false")]) }
-    let raw = row.session_data
-    let .Some(sess) = parse_json(raw) else { return json_ok([("auth", "false")]) }
-    let items: Vec<str> = []
-    match json_find(sess, "_messages") {
-        .Some(.List { items: old }) => {
-            for i in 0..old.len() { items.push(json_encode_value(old[i], false)) }
-        },
-        _ => {},
-    }
-    items.push(json_obj([("message", json_str(msg)), ("level", json_str(level))]))
-    let next = json_put(raw, "_messages", json_list(items))
-    session_update(token, next)?
-    json_ok([("auth", "true"), ("uid", json_num(uid))])
-}
-
-pub fn gcal_connected(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user_id = i64_arg(args, "user_id", 0)
-    let enc = str_arg(args, "refresh_token_encrypted", "")
-    let now = str_arg(args, "now", "")
-    if user_id <= 0 || enc.len() == 0 { return json_err("bad_args") }
-    let c = GoogleConnectionRow.c()
-    let existing = sql"SELECT ${c.id} FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = $user_id LIMIT 1".scalar_opt<i64>()?
-    if existing is .Some(id) {
-        let _ = sql"UPDATE ${GoogleConnectionRow.table()} SET ${c.refresh_token_encrypted} = $enc, ${c.is_active} = 1, ${c.calendar_id} = '', ${c.last_sync_error} = '' WHERE ${c.user_id} = $user_id".exec()?
-        return json_ok([("id", json_num(id))])
-    }
-    let id = sql"INSERT INTO ${GoogleConnectionRow.table()} (${c.calendar_id}, ${c.refresh_token_encrypted}, ${c.is_active}, ${c.created_at}, ${c.last_synced_at}, ${c.last_sync_error}, ${c.user_id}) VALUES ('', $enc, 1, $now, NULL, '', $user_id) RETURNING ${c.id}".returning_one<GcalId>()?.id
-    json_ok([("id", json_num(id))])
-}
-
-pub fn gcal_calendar_created(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user_id = i64_arg(args, "user_id", 0)
-    let cal = str_arg(args, "calendar_id", "")
-    let c = GoogleConnectionRow.c()
-    let updated = sql"UPDATE ${GoogleConnectionRow.table()} SET ${c.calendar_id} = $cal WHERE ${c.user_id} = $user_id".exec()?
-    json_ok([("updated", json_num(updated))])
-}
-
-pub fn gcal_connection_get(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user_id = i64_arg(args, "user_id", 0)
-    let c = GoogleConnectionRow.c()
-    let row = sql"SELECT ${GoogleConnectionRow.cols()} FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = $user_id LIMIT 1".query_opt<GoogleConnectionRow>()?
-    let .Some(r) = row else { return json_ok([("connection", json_null())]) }
-    let conn = json_obj([
-        ("id", json_num(r.id)), ("user_id", json_num(r.user_id)),
-        ("calendar_id", json_str(r.calendar_id)),
-        ("refresh_token_encrypted", json_str(r.refresh_token_encrypted)),
-        ("is_active", json_bool(r.is_active)),
-        ("last_synced_at", if r.last_synced_at is .Some(v) { json_str(v) } else { json_null() }),
-        ("last_sync_error", json_str(r.last_sync_error)),
-    ])
-    json_ok([("connection", conn)])
 }
 
 pub fn gcal_connections_syncable(_o: cf.Durable, _args_json: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -292,16 +141,4 @@ pub fn gcal_conn_revoked(_o: cf.Durable, args_json: str) -> str needs { sql.Db }
     let c = GoogleConnectionRow.c()
     let updated = sql"UPDATE ${GoogleConnectionRow.table()} SET ${c.is_active} = 0, ${c.last_sync_error} = $err WHERE ${c.id} = $id".exec()?
     json_ok([("updated", json_num(updated))])
-}
-
-pub fn gcal_disconnect_cleanup(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user_id = i64_arg(args, "user_id", 0)
-    let l = ExternalLinkRow.c()
-    let t = TaskRow.c()
-    let w = WorkspaceRow.c()
-    let c = GoogleConnectionRow.c()
-    let links = sql"DELETE FROM ${ExternalLinkRow.table()} WHERE ${l.provider} = 'google_calendar' AND ${l.task_id} IN (SELECT ${t.id.of("t")} FROM ${TaskRow.table()} AS t JOIN ${WorkspaceRow.table()} AS w ON ${w.id.of("w")} = ${t.workspace_id.of("t")} WHERE ${w.owner_id.of("w")} = $user_id AND ${w.kind.of("w")} = 'personal')".exec()?
-    let connections = sql"DELETE FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = $user_id".exec()?
-    json_ok([("links_deleted", json_num(links)), ("connections_deleted", json_num(connections))])
 }

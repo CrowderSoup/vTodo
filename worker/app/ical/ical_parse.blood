@@ -187,8 +187,34 @@ fn ical_warnings(words: Vec<str>) -> Vec<str> {
     [json_str(w) for w in words]
 }
 
-/// One VTODO's props as the item JSON the importer takes, adding warnings as it goes.
-fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> str {
+/// One VTODO, read from an .ics file.
+pub struct IcalItem {
+    pub uid: Option<str> = .None
+    pub title: str = ""
+    pub notes: str = ""
+    pub tags: Vec<str> = []
+    pub due_date: Option<str> = .None
+    pub due_time: Option<str> = .None
+    pub duration_minutes: Option<i64> = .None
+    pub recurrence_days: Option<i64> = .None
+    pub recurrence_from: Option<str> = .None
+    pub recurrence_known: bool = true
+    pub done: bool = false
+    pub completed_at: Option<str> = .None
+    pub is_archived: bool = false
+    pub created_at: Option<str> = .None
+    pub is_override: bool = false
+}
+
+/// What an .ics file held: its tasks, and what couldn't be kept as it was.
+pub struct IcalParsed {
+    pub ok: bool = false
+    pub items: Vec<IcalItem> = []
+    pub warnings: Vec<str> = []
+}
+
+/// One VTODO's props as an item, adding warnings as it goes.
+fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> IcalItem {
     let categories: Vec<str> = []
     for p in probs {
         if p.name == "CATEGORIES" {
@@ -289,37 +315,52 @@ fn parse_ical_item(probs: Vec<IcalProp>, zone: str, mut warnings: Vec<str>) -> s
         .Some(ap) => std.text.ascii_upper_str(ap.value.trim()) == "TRUE",
         .None => false,
     }
-    let tag_parts = [json_str(t) for t in tags]
+    IcalItem {
+        uid: if has_uid { .Some(uid) } else { .None },
+        title, notes, tags,
+        due_date, due_time, duration_minutes: duration,
+        recurrence_days: rec_days, recurrence_from: rec_from, recurrence_known: rec_known,
+        done, completed_at: completed, is_archived: archived, created_at: created, is_override,
+    }
+}
+
+pub fn ical_item_json(item: IcalItem) -> str {
+    let uid = match item.uid { .Some(u) => json_str(u), .None => "null" }
+    let due_date = match item.due_date { .Some(d) => json_str(d), .None => "null" }
+    let due_time = match item.due_time { .Some(d) => json_str(d), .None => "null" }
+    let duration = match item.duration_minutes { .Some(d) => json_num(d), .None => "null" }
+    let rec_days = match item.recurrence_days { .Some(d) => json_num(d), .None => "null" }
+    let rec_from = match item.recurrence_from { .Some(r) => json_str(r), .None => "null" }
+    let completed = match item.completed_at { .Some(c) => json_str(c), .None => "null" }
+    let created = match item.created_at { .Some(c) => json_str(c), .None => "null" }
     json_obj([
-        ("uid", if has_uid { json_str(uid) } else { "null" }),
-        ("title", json_str(title)), ("notes", json_str(notes)), ("tags", json_list(tag_parts)),
-        ("due_date", match due_date { .Some(d) => json_str(d), .None => "null" }),
-        ("due_time", match due_time { .Some(d) => json_str(d), .None => "null" }),
-        ("duration_minutes", match duration { .Some(d) => json_num(d), .None => "null" }),
-        ("recurrence_days", match rec_days { .Some(d) => json_num(d), .None => "null" }),
-        ("recurrence_from", match rec_from { .Some(r) => json_str(r), .None => "null" }),
-        ("recurrence_known", json_bool(rec_known)),
-        ("done", json_bool(done)),
-        ("completed_at", match completed { .Some(c) => json_str(c), .None => "null" }),
-        ("is_archived", json_bool(archived)),
-        ("created_at", match created { .Some(c) => json_str(c), .None => "null" }),
-        ("is_override", json_bool(is_override)),
+        ("uid", uid),
+        ("title", json_str(item.title)), ("notes", json_str(item.notes)), ("tags", json_strings(item.tags)),
+        ("due_date", due_date), ("due_time", due_time), ("duration_minutes", duration),
+        ("recurrence_days", rec_days), ("recurrence_from", rec_from),
+        ("recurrence_known", json_bool(item.recurrence_known)), ("done", json_bool(item.done)),
+        ("completed_at", completed), ("is_archived", json_bool(item.is_archived)),
+        ("created_at", created), ("is_override", json_bool(item.is_override)),
     ])
 }
 
-/// Parse one file into incoming items JSON and warnings. Returns JSON:
-/// {"ok":true,"items":[...],"warnings":[...]} or {"ok":false,"error":"not_ical"}.
-pub fn ical_parse(text: str, importer_tz: str) -> str {
+/// Reads a file into its tasks, or says that it isn't iCalendar.
+pub fn ical_parse_typed(text: str, importer_tz: str) -> IcalParsed {
     let zone = importer_tz_ok(importer_tz)
-    let .Some(todos) = ical_todos(text) else {
-        return json_obj([("ok", "false"), ("error", json_str("not_ical"))])
-    }
+    let .Some(todos) = ical_todos(text) else { return IcalParsed { ok: false } }
     let warnings: Vec<str> = []
-    let items: Vec<str> = []
-    for probs in todos {
-        items.push(parse_ical_item(probs, zone.clone(), mut warnings))
-    }
-    json_obj([("ok", "true"), ("items", json_list(items)), ("warnings", json_list(ical_warnings(warnings)))])
+    let items: Vec<IcalItem> = []
+    for probs in todos { items.push(parse_ical_item(probs, zone.clone(), mut warnings)) }
+    IcalParsed { ok: true, items, warnings }
+}
+
+/// Parse one file into incoming items JSON and warnings, as the old route takes them.
+pub fn ical_parse(text: str, importer_tz: str) -> str {
+    let parsed = ical_parse_typed(text, importer_tz)
+    if !parsed.ok { return json_obj([("ok", "false"), ("error", json_str("not_ical"))]) }
+    let items = [ical_item_json(it) for it in parsed.items]
+    let warnings = [json_str(w) for w in parsed.warnings]
+    json_obj([("ok", "true"), ("items", json_list(items)), ("warnings", json_list(warnings))])
 }
 
 test "calendar texts: escapes, lists and quotes, next to letters of more than one byte" {

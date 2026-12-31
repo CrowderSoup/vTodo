@@ -312,15 +312,16 @@ try {
 			VALUES (9601,'revoke-rt',9601,${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,'fam-revoke',?,'[]')`,
 		sha("revoke-rt"),
 	);
-	const revoked = await call("POST", "/o/revoke_token/", {
+	await run(`${token} (9602,'revoke-new','2030-01-01T00:00:00Z','tasks',${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','revoke-new','[]')`);
+	const endedToken = await call("POST", "/o/revoke_token/", {
 		body: form({ token: "revoke-rt" }),
 		headers: {
 			...formHeaders,
 			...confAuth,
-			"x-meanwhile": `${token} (9602,'revoke-new','2030-01-01T00:00:00Z','tasks',${appId},1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','revoke-new','[]'); UPDATE oauth2_provider_refreshtoken SET access_token_id = 9602 WHERE id = 9601`,
+			"x-meanwhile": "UPDATE oauth2_provider_refreshtoken SET access_token_id = 9602 WHERE id = 9601",
 		},
 	});
-	assert.equal(revoked.status, 200);
+	assert.equal(endedToken.status, 200);
 	assert.equal((await one("SELECT COUNT(*) AS n FROM oauth2_provider_accesstoken WHERE id = 9602")).n, 0);
 	assert.notEqual((await one("SELECT revoked FROM oauth2_provider_refreshtoken WHERE id = 9601")).revoked, null);
 	ok("revoking also ends an access token made meanwhile");
