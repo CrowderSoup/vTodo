@@ -1,0 +1,199 @@
+/// Loading a backup into an empty object: one run id, one table and a page of rows at a time.
+namespace vtodo
+
+fn table_exists(table: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = $table LIMIT 1".scalar_opt<str>()?.is_some()
+}
+
+priv fn cell_value(cell: std.json.Value) -> Option<sql.Val> {
+    match cell {
+        std.json.Value.Null => .Some(sql.Val.Null),
+        std.json.Value.Bool { value } => .Some(sql.Val.Int(if value { 1 } else { 0 })),
+        std.json.Value.Number { value } => {
+            let text = value.text.clone()
+            match try { std.num.parse_i64(text.clone())? } catch { _ => {
+                match try { std.num.parse_f64(text.clone())? } catch { _ => return .None } {
+                    r => return .Some(sql.Val.Real(r)),
+                }
+            } } {
+                i => {
+                    // SQL numbers cross as JavaScript numbers, exact only to 2^53.
+                    // Big SQL integers bind as TEXT and SQLite's INTEGER affinity stores them
+                    // exactly; reads go through json_array (a JSON text) instead of JS numbers.
+                    let safe: i64 = 9007199254740991
+                    if i > safe || i < -safe { return .Some(sql.Val.Text(text.clone())) }
+                    .Some(sql.Val.Int(i))
+                },
+            }
+        },
+        std.json.Value.Str { value } => .Some(sql.Val.Text(value.clone())),
+        _ => .None,
+    }
+}
+
+/// An id cell as text; empty for NULL and anything that isn't an id.
+priv fn id_text(cell: std.json.Value) -> str {
+    match cell {
+        std.json.Value.Number { value } => value.text.clone(),
+        std.json.Value.Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+pub fn load_begin(o: cf.Durable, run: str, manifest_hash: str) -> LoadResult needs { cf.Storage } fails { sql.Error, cf.BindingError } {
+    if (o.get("move:ever_opened")? ?? "") == "1" { return LoadResult { ok: false, error: "already open" } }
+    if run.len() == 0 || run.len() > 200 { return LoadResult { ok: false, error: "bad run id" } }
+    let existing = o.get("load:run")? ?? ""
+    if existing.len() > 0 {
+        if existing != run { return LoadResult { ok: false, error: "another run is active: ${existing}", table: "", cursor: 0, loaded: 0, inserted: 0, replayed: false, answer: "" } }
+        return LoadResult { ok: true, replayed: true, answer: (o.get("load:manifest")? ?? "") }
+    }
+    o.put("load:run", run.clone())?
+    o.put("load:manifest", manifest_hash.clone())?
+    o.put("load:finished", "")?
+    LoadResult { ok: true, answer: manifest_hash.clone() }
+}
+
+pub fn load_step(o: cf.Durable, run: str, table: str, cursor: i64, rows_json: str) -> LoadResult needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if (o.get("move:ever_opened")? ?? "") == "1" { return LoadResult { ok: false, error: "already open" } }
+    let current = o.get("load:run")? ?? ""
+    if current.len() == 0 { return LoadResult { ok: false, error: "no load run begun" } }
+    if current != run { return LoadResult { ok: false, error: "wrong run" } }
+    if (o.get("load:finished")? ?? "") == "1" { return LoadResult { ok: false, error: "load already finished" } }
+    if cursor < 0 { return LoadResult { ok: false, error: "negative cursor" } }
+    if !safe_name(table) || !table_exists(table)? { return LoadResult { ok: false, error: "unknown table", table: table.clone() } }
+    let loaded: i64 = try { std.num.parse_i64(o.get("load:table:${table}:loaded")? ?? "0")? } catch { _ => 0 }
+    let hash = sha256_hex(rows_json)
+    let step_key = "load:step:${run}:${table}:${cursor}"
+    let prior = o.get(step_key)?
+    if prior is .Some(old) {
+        if old != hash { return LoadResult { ok: false, error: "same step cursor with different rows", table: table.clone(), cursor: cursor, loaded: loaded } }
+        return LoadResult { ok: true, table: table.clone(), cursor: cursor, loaded: loaded, inserted: 0, replayed: true }
+    }
+    if cursor != loaded {
+        return LoadResult { ok: false, error: "cursor is not the next loaded row", table: table.clone(), cursor: cursor, loaded: loaded }
+    }
+    if rows_json.len() > 5 * 1024 * 1024 { return LoadResult { ok: false, error: "step rows are larger than 5 MB", table: table.clone(), cursor: cursor, loaded: loaded } }
+    let .Some(doc) = parse_rows(rows_json) else { return LoadResult { ok: false, error: "rows are not JSON", table: table.clone(), cursor: cursor, loaded: loaded } }
+    let .List { items } = doc else { return LoadResult { ok: false, error: "rows must be a list", table: table.clone(), cursor: cursor, loaded: loaded } }
+    if items.len() > 3000 { return LoadResult { ok: false, error: "step has more than 3000 rows", table: table.clone(), cursor: cursor, loaded: loaded } }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..items.len() { rows.push(items[i].clone()) }
+    let cols = schema_columns(table.clone())
+    if cols.len() == 0 { return LoadResult { ok: false, error: "table has no columns", table: table.clone() } }
+    // Validate every row/cell BEFORE the first write. An atomic operation keeps
+    // whatever it wrote when it answers normally, even with ok:false.
+    let prepared: Vec<Vec<sql.Val>> = []
+    // Two tables name each other: a renewed access token names the refresh token it came from, and that one
+    // names its access token. The first of the two goes in without the name; load_finish fills it in.
+    let later_col: str = if table == "oauth2_provider_accesstoken" { "source_refresh_token_id" } else { "" }
+    let later: Vec<str> = []
+    for rowval in rows {
+        let .List { items: cells } = rowval else { return LoadResult { ok: false, error: "row must be a list", table: table.clone(), cursor: cursor, loaded: loaded } }
+        if cells.len() != cols.len() { return LoadResult { ok: false, error: "row has ${cells.len()} cells, expected ${cols.len()}", table: table.clone(), cursor: cursor, loaded: loaded } }
+        let vals: Vec<sql.Val> = []
+        for k in 0..cells.len() {
+            if later_col.len() > 0 && cols[k] == later_col {
+                let named = id_text(cells[k].clone())
+                if named.len() > 0 {
+                    // Column 0 is the row's own id in every table with an id.
+                    later.push("[${json_str(id_text(cells[0].clone()))},${json_str(named)}]")
+                    vals.push(sql.Val.Null)
+                    continue
+                }
+            }
+            match cell_value(cells[k].clone()) {
+                .Some(v) => vals.push(v),
+                .None => return LoadResult { ok: false, error: "unsupported value in row", table: table.clone(), cursor: cursor, loaded: loaded },
+            }
+        }
+        prepared.push(vals)
+    }
+    sql.exec_script("PRAGMA defer_foreign_keys = ON")?
+    let inserted: i64 = 0
+    for vals in prepared {
+        let _ = insert_row_query(table.clone(), cols.clone(), vals, false).exec()?
+        inserted += 1
+    }
+    let new_loaded = loaded + inserted
+    if later.len() > 0 { o.put("load:later:${cursor}", json_list(later))? }
+    o.put("load:table:${table}:loaded", "$new_loaded")?
+    o.put(step_key, hash)?
+    LoadResult { ok: true, table: table.clone(), cursor: cursor, loaded: new_loaded, inserted: inserted, replayed: false }
+}
+
+pub fn load_finish(o: cf.Durable, run: str, expected_json: str, sequences_json: str) -> LoadFinish needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if (o.get("move:ever_opened")? ?? "") == "1" { return LoadFinish { ok: false, error: "already open" } }
+    let current = o.get("load:run")? ?? ""
+    if current.len() == 0 || current != run { return LoadFinish { ok: false, error: "wrong or missing run" } }
+    let .Some(doc) = parse_rows(expected_json) else { return LoadFinish { ok: false, error: "expected counts are not JSON" } }
+    let .Object { keys, values } = doc else { return LoadFinish { ok: false, error: "expected counts must be an object" } }
+    let tables: i64 = 0
+    let rows: i64 = 0
+    let problems: str = ""
+    let missing: Vec<str> = []
+    for need in schema_tables() {
+        let found: bool = false
+        for ki in 0..keys.len() { if keys[ki] == need { found = true } }
+        if !found { missing.push(need.clone()) }
+    }
+    if missing.len() > 0 { return LoadFinish { ok: false, error: "missing schema tables: ${std.text.join(missing, ",")}" } }
+    for i in 0..keys.len() {
+        let table = keys[i].clone()
+        let want: i64 = match values[i] {
+            std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => -1 },
+            _ => -1,
+        }
+        let got: i64 = try { std.num.parse_i64(o.get("load:table:${table}:loaded")? ?? "0")? } catch { _ => 0 }
+        if want != got { problems = "${problems} ${table}:${got}/${want}" }
+        tables += 1
+        rows += got
+    }
+    if problems.len() > 0 { return LoadFinish { ok: false, error: "row count mismatch:${problems}", tables: tables, rows: rows } }
+    let ac = AccessTokenRow.c()
+    for st in o.list("load:later:", 0)? {
+        let .Some(ldoc) = json_parse_text(st.value.clone()) else { return LoadFinish { ok: false, error: "kept references are not JSON", tables: tables, rows: rows } }
+        let .List { items: pairs } = ldoc else { return LoadFinish { ok: false, error: "kept references are not a list", tables: tables, rows: rows } }
+        for pi in 0..pairs.len() {
+            let .List { items: two } = pairs[pi].clone() else { return LoadFinish { ok: false, error: "a kept reference is not a pair", tables: tables, rows: rows } }
+            let src = id_text(two[1].clone())
+            let id = id_text(two[0].clone())
+            let _ = sql"UPDATE ${AccessTokenRow.table()} SET ${ac.source_refresh_token_id} = $src WHERE ${ac.id} = $id".exec()?
+        }
+    }
+    let fkrows = any_table_rows(sql"PRAGMA foreign_key_check")?
+    if fkrows.items.len() > 0 { return LoadFinish { ok: false, error: "foreign_key_check returned ${fkrows.items.len()} violation(s)", tables: tables, rows: rows } }
+    let .Some(seq_doc) = json_parse_text(sequences_json) else { return LoadFinish { ok: false, error: "sequences are not JSON", tables: tables, rows: rows } }
+    let seq_ok_obj = match seq_doc.clone() { std.json.Value.Object { .. } => true, _ => false }
+    if !seq_ok_obj { return LoadFinish { ok: false, error: "sequences must be an object", tables: tables, rows: rows } }
+    let seqs: i64 = 0
+    let missing_seq: Vec<str> = []
+    let low_seq: Vec<str> = []
+    for table in schema_id_tables() {
+        let id_col = sql.ident("id")
+        let max_id: i64 = sql"SELECT CAST(COALESCE(MAX(${id_col}), 0) AS INTEGER) FROM ${sql.ident(table.clone())}".scalar<i64>()?
+        let .Some(sv) = json_find(seq_doc.clone(), table.clone()) else { missing_seq.push(table.clone()); continue }
+        let .Some(lv_val) = json_find(sv.clone(), "last_value") else { return LoadFinish { ok: false, error: "sequence ${table} has no last_value", tables: tables, rows: rows } }
+        let lv: i64 = match lv_val {
+            std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => return LoadFinish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows } },
+            std.json.Value.Str { value } => try { std.num.parse_i64(value.clone())? } catch { _ => return LoadFinish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows } },
+            _ => return LoadFinish { ok: false, error: "sequence ${table} last_value is not a number", tables: tables, rows: rows },
+        }
+        let .Some(called_val) = json_find(sv, "is_called") else { return LoadFinish { ok: false, error: "sequence ${table} has no is_called", tables: tables, rows: rows } }
+        let .Some(called) = value_bool(called_val) else { return LoadFinish { ok: false, error: "sequence ${table} is_called is not a bool", tables: tables, rows: rows } }
+        let seq_next_floor: i64 = if called { lv } else { lv - 1 }
+        if seq_next_floor < max_id { low_seq.push(table.clone()); continue }
+        let _ = sql"DELETE FROM sqlite_sequence WHERE name = $table".exec()?
+        if seq_next_floor > 0 {
+            // sqlite_sequence.seq has no INTEGER affinity; CAST keeps the exact 64-bit value even
+            // when a bound number above 2^53 crosses as digits.
+            let _ = sql"INSERT INTO sqlite_sequence (name, seq) VALUES ($table, CAST(${seq_next_floor} AS INTEGER))".exec()?
+        }
+        seqs += 1
+    }
+    if missing_seq.len() > 0 { return LoadFinish { ok: false, error: "missing sequences: ${std.text.join(missing_seq, ",")}", tables: tables, rows: rows } }
+    if low_seq.len() > 0 { return LoadFinish { ok: false, error: "sequence lower than max id: ${std.text.join(low_seq, ",")}", tables: tables, rows: rows } }
+    ws_counts_refresh(o)?
+    o.put("load:finished", "1")?
+    LoadFinish { ok: true, tables: tables, rows: rows, sequences: seqs }
+}
