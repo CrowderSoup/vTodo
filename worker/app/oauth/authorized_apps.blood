@@ -1,0 +1,45 @@
+/// The person's authorized OAuth tokens, and revoking one.
+namespace vtodo
+@derive(sql.Row)
+struct AuthorizedTokenRow { pub id: i64, pub scope: str, pub application_id: Option<i64>, pub name: str, pub client_id: str }
+@derive(sql.Row)
+struct AccessOwnedRow { pub id: i64, pub bound_refresh_id: Option<i64> }
+fn ask_authorized_tokens(key: str, now_epoch: i64) -> sql.Query { let t = AccessTokenRow.c(); let app = OauthAppRow.c(); let uid = person_of_session(key, now_epoch); sql"SELECT ${t.id.of("t")} AS id, ${t.scope.of("t")} AS scope, ${t.application_id.of("t")} AS application_id, COALESCE(${app.name.of("app")}, '') AS name, COALESCE(${app.client_id.of("app")}, '') AS client_id FROM ${AccessTokenRow.table()} t LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${t.application_id.of("t")} WHERE ${t.user_id.of("t")} = ${uid} ORDER BY ${t.id.of("t")}" }
+fn ask_access_owned(token_id: i64, key: str, now_epoch: i64) -> sql.Query { let a = AccessTokenRow.c(); let r = RefreshTokenRow.c(); let uid = person_of_session(key, now_epoch); sql"SELECT ${a.id.of("a")} AS id, (SELECT ${r.id.of("r")} FROM ${RefreshTokenRow.table()} r WHERE ${r.access_token_id.of("r")} = ${a.id.of("a")} LIMIT 1) AS bound_refresh_id FROM ${AccessTokenRow.table()} a WHERE ${a.id.of("a")} = $token_id AND ${a.user_id.of("a")} = ${uid}" }
+fn sure_access_owned(token_id: i64, user_id: i64) -> sql.Query { let c = AccessTokenRow.c(); sql"SELECT 1 FROM ${AccessTokenRow.table()} WHERE ${c.id} = $token_id AND ${c.user_id} = $user_id" }
+fn write_revoke_refresh_from_access(refresh_id: i64, now: str) -> sql.Query { let c = RefreshTokenRow.c(); let no_access: Option<i64> = .None; sql"UPDATE ${RefreshTokenRow.table()} SET ${c.revoked} = COALESCE(${c.revoked}, $now), ${c.updated} = $now, ${c.access_token_id} = $no_access WHERE ${c.id} = $refresh_id" }
+fn authorized_apps(ctx: PageCtx, mut trip: cf.Trip, path: str, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if ctx.session_token.len() == 0 { return oauth_login_redirect(ctx.req) }
+    let rest = path["/o/authorized_tokens/".len()..path.len()]
+    let allow = if rest.len() == 0 { "GET, HEAD, OPTIONS" } else { "GET, POST, PUT, HEAD, OPTIONS" }
+    let is_delete = rest.ends_with("/delete/") && rest.len() > 8
+    let token_id = if is_delete { parse_int(rest[0..rest.len() - 8], 0) } else { 0 }
+    let now_epoch = ctx.now_ms / 1000
+    let key = session_key_of(ctx)
+    let queries: Vec<sql.Query> = [ask_signed_in(ctx)]
+    let want_list = rest.len() == 0 && method == "GET"
+    let want_owner = is_delete && (method == "POST" || method == "PUT")
+    if want_list { queries.push(ask_authorized_tokens(key, now_epoch)) }
+    else if want_owner { queries.push(ask_access_owned(token_id, key, now_epoch)) }
+    let a = trip.ask(queries)?
+    let .Some(signed) = a.first<SignedIn>()? else { return oauth_login_redirect(ctx.req) }
+    let tokens: Vec<AuthorizedTokenRow> = if want_list { a.rows<AuthorizedTokenRow>()? } else { [] }
+    let owned: Option<AccessOwnedRow> = if want_owner { a.first<AccessOwnedRow>()? } else { .None }
+    let allowed_method = method == "GET" || (rest.len() > 0 && (method == "POST" || method == "PUT"))
+    if method == "OPTIONS" || !allowed_method { return other_method(ctx, allow) }
+    if rest.len() == 0 {
+        let out: Vec<AccessToken> = []
+        for t in tokens {
+            let app = if t.application_id is .None { "None" } else if t.name.len() > 0 { t.name.clone() } else { t.client_id.clone() }
+            out.push(AccessToken { id: t.id, app, scope: t.scope.clone() })
+        }
+        return html_page(200, tokens_view(out), ctx.origin, false)
+    }
+    if !rest.ends_with("/delete/") { return html_page(404, not_found_page(), ctx.origin, false) }
+    if method != "POST" && method != "PUT" { return page_redirect("/o/authorized_tokens/", ctx.origin) }
+    let .Some(owned) = owned else { return html_page(404, not_found_page(), ctx.origin, false) }
+    let writes: Vec<sql.Query> = [write_delete_access_token(token_id)]
+    if owned.bound_refresh_id is .Some(rid) { writes.push(write_revoke_refresh_from_access(rid, request_time(ctx.req))) }
+    let _ = trip.write([sure_access_owned(token_id, signed.id)], writes, [])?
+    page_redirect("/o/authorized_tokens/", ctx.origin)
+}

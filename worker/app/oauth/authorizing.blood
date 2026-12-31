@@ -1,0 +1,136 @@
+/// The authorize endpoint and page, and issuing an authorization code.
+namespace vtodo
+struct AuthReq { pub app_id: i64 = 0, pub app_name: str = "", pub client_id: str = "", pub redirect_uri: str = "", pub scope: str = "", pub state: str = "", pub code_challenge: str = "", pub code_challenge_method: str = "", pub nonce: str = "", pub resources_json: str = "", pub resource_text: str = "", pub auto_grant: bool = false }
+@derive(sql.Row)
+struct AutoTokenRow { pub scope: str, pub expires_epoch: i64, pub user_id: Option<i64> }
+fn ask_auto_tokens(client_id: str) -> sql.Query { let a = AccessTokenRow.c(); let app = OauthAppRow.c(); sql"SELECT ${a.scope.of("a")} AS scope, unixepoch(${a.expires.of("a")}) AS expires_epoch, ${a.user_id.of("a")} AS user_id FROM ${AccessTokenRow.table()} a JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${a.application_id.of("a")} WHERE ${app.client_id.of("app")} = $client_id" }
+fn write_grant(grant: OauthGrantRow) -> sql.Query { let c = OauthGrantRow.c(); sql"INSERT INTO ${OauthGrantRow.table()} (${c.code}, ${c.expires}, ${c.redirect_uri}, ${c.scope}, ${c.application_id}, ${c.user_id}, ${c.created}, ${c.updated}, ${c.code_challenge}, ${c.code_challenge_method}, ${c.nonce}, ${c.claims}, ${c.resource}) VALUES (${grant.code}, ${grant.expires}, ${grant.redirect_uri}, ${grant.scope}, ${grant.application_id}, ${grant.user_id}, ${grant.created}, ${grant.updated}, ${grant.code_challenge}, ${grant.code_challenge_method}, ${grant.nonce}, ${grant.claims}, ${grant.resource})" }
+fn form_trim(raw: str, name: str) -> str { vsuite.trim(param_last(raw, name) ?? "") }
+fn auth_field(raw: str, name: str, post: bool) -> str { if post { form_trim(raw, name) } else { param_last(raw, name) ?? "" } }
+fn auth_opt(raw: str, name: str, post: bool) -> Option<str> { if post { .Some(form_trim(raw, name)) } else { param_last(raw, name) } }
+fn auth_fail(redirect: str, state: str, code: str, desc: str, iss: str) -> cf.Stop {
+    if redirect.len() == 0 { cf.Stop.Answer { response: message_page(400, "Authorize", "Authorization error", desc) } }
+    else { cf.Stop.Answer { response: auth_error_response(redirect, code, desc, state, iss) } }
+}
+fn authorize_validate(ctx: PageCtx, raw: str, post: bool, app_opt: Option<OauthAppRow>, auto_rows: Vec<AutoTokenRow>, uid: i64) -> AuthReq fails { cf.Stop } {
+    let state = auth_field(raw, "state", post)
+    let client_id = auth_field(raw, "client_id", post)
+    if client_id.len() == 0 { fail auth_fail("", "", "invalid_request", "Missing client_id parameter.", "") }
+    let .Some(app) = app_opt else { fail auth_fail("", "", "invalid_client", "Invalid client_id parameter value.", "") }
+    let redirect_uri = ""
+    match auth_opt(raw, "redirect_uri", post) {
+        .None => {
+            let uris = split_spaces(app.redirect_uris)
+            if uris.len() != 1 { fail auth_fail("", state, "invalid_request", "Missing redirect URI.", "") }
+            redirect_uri = uris[0].clone()
+        },
+        .Some(requested) => {
+            if requested.len() == 0 || !is_absolute_uri(requested) { fail auth_fail("", state, "invalid_request", "Invalid redirect URI.", "") }
+            if !redirect_allowed(app.redirect_uris, requested) { fail auth_fail("", state, "invalid_request", "Mismatching redirect URI.", "") }
+            redirect_uri = requested.clone()
+        },
+    }
+    let iss = if post { "${ctx.origin}/o" } else { "" }
+    let response_type = ""
+    match auth_opt(raw, "response_type", post) {
+        .None => fail auth_fail(redirect_uri, state, "invalid_request", "Missing response_type parameter.", iss),
+        .Some(v) => response_type = v,
+    }
+    if response_type == "" { fail auth_fail(redirect_uri, state, "unsupported_response_type", "", iss) }
+    if response_type == "token" || response_type == "id_token" || response_type == "id_token token" || response_type == "code token" || response_type == "code id_token" || response_type == "code id_token token" {
+        fail auth_fail(redirect_uri, state, "unauthorized_client", "", iss)
+    }
+    if response_type != "code" && response_type != "none" { fail auth_fail(redirect_uri, state, "unsupported_response_type", "", iss) }
+    if response_type == "code" && app.authorization_grant_type != APP_GRANT_AUTHORIZATION_CODE { fail auth_fail(redirect_uri, state, "unauthorized_client", "", iss) }
+    let challenge = auth_field(raw, "code_challenge", post)
+    if challenge.len() == 0 { fail auth_fail(redirect_uri, state, "invalid_request", "Code challenge required.", iss) }
+    let method = auth_field(raw, "code_challenge_method", post)
+    if method.len() == 0 { method = "plain" }
+    if method != "S256" && method != "plain" { fail auth_fail(redirect_uri, state, "invalid_request", "Transform algorithm not supported.", iss) }
+    let scope = "tasks"
+    if auth_opt(raw, "scope", post) is .Some(requested_scope) {
+        let raw_scope = vsuite.trim(requested_scope)
+        let words = split_spaces(raw_scope)
+        let bad = words.len() == 0
+        for w in words { if w != "tasks" { bad = true } }
+        if bad { fail auth_fail(redirect_uri, state, "invalid_scope", "", iss) }
+        scope = raw_scope.clone()
+    }
+    let fres = if post { form_trim(raw, "resource") } else { "" }
+    let rs: Vec<str> = if post {
+        if fres.len() > 0 { split_spaces(fres.replace("\t", " ").replace("\n", " ")) } else { [] }
+    } else {
+        let picked: Vec<str> = []
+        for r in param_values(raw, "resource") { let x = vsuite.trim(r); if x.len() > 0 { picked.push(x) } }
+        picked
+    }
+    for r in rs.clone() {
+        if !valid_resource(r) {
+            let desc = "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host."
+            fail auth_fail(redirect_uri, state, "invalid_target", desc, if post { "" } else { iss })
+        }
+    }
+    let auto_grant = false
+    if !post && (ctx.req.query("approval_prompt") ?? "") == "auto" && uid > 0 {
+        let now_epoch = ctx.now_ms / 1000
+        for row in auto_rows {
+            if row.user_id != .Some(uid) || row.expires_epoch <= now_epoch { continue }
+            let ok = true
+            for w in split_spaces(scope) { if !split_spaces(row.scope).contains(w) { ok = false } }
+            if ok { auto_grant = true }
+        }
+    }
+    AuthReq { app_id: app.id, app_name: app.name.clone(), client_id, redirect_uri, scope, state, code_challenge: challenge, code_challenge_method: method, nonce: auth_field(raw, "nonce", post), resources_json: resources_json(rs), resource_text: if post { fres } else { "" }, auto_grant }
+}
+fn write_grant_code(ctx: PageCtx, req: AuthReq, uid: i64, mut trip: cf.Trip) -> str fails { cf.Stop } {
+    let code = random_hex_of(mut trip, 32); let now = request_time(ctx.req)
+    let grant = OauthGrantRow { id: 0, code: code.clone(), expires: time_text(ctx.now_ms / 1000 + 60), redirect_uri: req.redirect_uri.clone(), scope: req.scope.clone(), application_id: req.app_id, user_id: uid, created: now.clone(), updated: now, code_challenge: req.code_challenge.clone(), code_challenge_method: req.code_challenge_method.clone(), nonce: req.nonce.clone(), claims: "{}", resource: req.resources_json.clone() }
+    let _ = trip.write([], [write_grant(grant)], [])?
+    code
+}
+fn prompt_create_error() -> cf.Response { oauth_json(400, json_obj([("error", json_str("invalid_request")), ("error_description", json_str("prompt=create is not supported"))]), false) }
+fn authorize_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let prompt_create = prompt_has(ctx.req, "create"); let prompt_none = prompt_has(ctx.req, "none"); let prompt_login = prompt_has(ctx.req, "login")
+    let auto_approve = (ctx.req.query("approval_prompt") ?? "") == "auto"
+    let qs = cf.Request.query_string(ctx.req); let client_id = param_last(qs, "client_id") ?? ""
+    let queries: Vec<sql.Query> = [ask_signed_in(ctx), ask_oauth_app(client_id)]
+    if auto_approve { queries.push(ask_auto_tokens(client_id)) }
+    let a = trip.ask(queries)?
+    let me = a.first<SignedIn>()?; let app_opt = a.first<OauthAppRow>()?
+    let auto_rows: Vec<AutoTokenRow> = if auto_approve { a.rows<AutoTokenRow>()? } else { [] }
+    let uid = if me is .Some(s) { s.id } else { 0 }
+    if uid <= 0 && prompt_create { return prompt_create_error() }
+    if uid <= 0 {
+        if prompt_none {
+            let req = authorize_validate(ctx, qs, false, app_opt, auto_rows, uid)?
+            return auth_error_response(req.redirect_uri, "login_required", "", req.state, "")
+        }
+        if prompt_login { return oauth_login_redirect_with(ctx.req, .Some(remove_param(qs, "prompt"))) }
+        return oauth_login_redirect(ctx.req)
+    }
+    let req = authorize_validate(ctx, qs, false, app_opt, auto_rows, uid)?
+    if prompt_create { return prompt_create_error() }
+    if req.auto_grant && req.code_challenge_method == "S256" {
+        let code = write_grant_code(ctx, req, uid, mut trip)?
+        return auth_success_response(req.redirect_uri, code, req.state, "${ctx.origin}/o")
+    }
+    let app_label = if req.app_name.len() > 0 { req.app_name.clone() } else { req.client_id.clone() }
+    let asked: Vec<(str, str)> = [("response_type", "code"), ("client_id", req.client_id), ("redirect_uri", req.redirect_uri), ("scope", req.scope), ("state", req.state), ("code_challenge", req.code_challenge), ("code_challenge_method", req.code_challenge_method), ("nonce", req.nonce), ("resource", req.resource_text)]
+    let person_name = match me { .Some(s) => if s.display_name.len() > 0 { s.display_name } else { s.username }, .None => "" }
+    cf.Response.html(200, authorize_view(app_label, person_name, asked))
+}
+fn authorize_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let form = ctx.req.text(); let fc = form_trim(form, "client_id"); let fstate = form_trim(form, "state")
+    let a = trip.ask([ask_signed_in(ctx), ask_oauth_app(fc)])?
+    let .Some(me) = a.first<SignedIn>()? else { return oauth_login_redirect(ctx.req) }
+    let app_opt = a.first<OauthAppRow>()?
+    let fr = form_trim(form, "redirect_uri"); let frt = form_trim(form, "response_type"); let fs = form_trim(form, "scope")
+    if fc.len() == 0 || fr.len() == 0 || frt.len() == 0 || fs.len() == 0 { return message_page(200, "Authorize", "Authorization error", "That request isn't complete. Start again from the app.") }
+    let allow_present = param_values(form, "allow").len() > 0; let allow_val = param_last(form, "allow") ?? ""
+    let allow = allow_present && !(vsuite.lower(allow_val) == "false" || allow_val.len() == 0)
+    if !allow { return auth_error_response(fr, "access_denied", "", fstate, "") }
+    let req = authorize_validate(ctx, form, true, app_opt, [], me.id)?
+    if req.code_challenge_method != "S256" { return auth_error_response(req.redirect_uri, "invalid_request", "Unsupported \"plain\" code_challenge_method; use \"S256\".", req.state, "") }
+    let code = write_grant_code(ctx, req, me.id, mut trip)?
+    auth_success_response(req.redirect_uri, code, req.state, "${ctx.origin}/o")
+}

@@ -12,12 +12,13 @@ const b64 = (x) => Buffer.from(x).toString("base64url");
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
 const b64sha = (s) => crypto.createHash("sha256").update(s).digest("base64url");
 const key = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-const idToken = (claims) => {
-	const body = `${b64(JSON.stringify({ alg: "RS256", kid: "k1" }))}.${b64(JSON.stringify(claims))}`;
-	return `${body}.${crypto.sign("sha256", Buffer.from(body), key.privateKey).toString("base64url")}`;
+const other = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const idToken = (claims, { alg = "RS256", by = key } = {}) => {
+	const body = `${b64(JSON.stringify({ alg, kid: "k1" }))}.${b64(JSON.stringify(claims))}`;
+	return `${body}.${crypto.sign("sha256", Buffer.from(body), by.privateKey).toString("base64url")}`;
 };
 const tokenClaims = new Map();
-let atSeq = 0;
+let atSeq = 0, mode = "ok", userinfoSub = "", lastTokenForm = null;
 
 // A sign-in server whose code carries the nonce, sub and email: nonce~sub~email.
 const server = http.createServer(async (req, res) => {
@@ -28,20 +29,30 @@ const server = http.createServer(async (req, res) => {
 	if (req.url === "/jwks") return send({ keys: [{ ...key.publicKey.export({ format: "jwk" }), kid: "k1", use: "sig", alg: "RS256" }] });
 	if (req.url === "/token") {
 		const form = Object.fromEntries(new URLSearchParams(body));
+		lastTokenForm = form;
 		const parts = String(form.code ?? "").split("~");
 		const nonce = parts[1] ?? "";
 		const sub = parts[2] ?? "d1-sub";
 		const email = parts[3] ?? `${sub}@example.test`;
-		const claims = { iss: issuer, aud: "vtodo", exp: NOW + 300, iat: NOW, nonce, sub, email, email_verified: true, name: "Dee One", preferred_username: sub };
+		let claims = { iss: issuer, aud: "vtodo", exp: NOW + 300, iat: NOW, nonce, sub, email, email_verified: true, name: "Dee One", preferred_username: sub };
+		if (mode === "wrongnonce") claims = { ...claims, nonce: "other" };
+		if (mode === "aud") claims = { ...claims, aud: "other" };
+		if (mode === "iss") claims = { ...claims, iss: "https://evil.example" };
+		if (mode === "expired") claims = { ...claims, exp: NOW - 3600 };
+		if (mode === "future") claims = { ...claims, iat: NOW + 3600 };
+		if (mode === "unverified") claims = { ...claims, email_verified: false };
+		let jwt = idToken(claims, { by: mode === "otherkey" ? other : key, alg: mode === "alg" ? "HS256" : "RS256" });
+		if (mode === "tamper") { const [h, , sig] = jwt.split("."); jwt = [h, b64(JSON.stringify({ ...claims, sub: "eve" })), sig].join("."); }
 		const access = `at-${++atSeq}`;
 		tokenClaims.set(access, claims);
-		return send({ access_token: access, token_type: "Bearer", id_token: idToken(claims) });
+		if (mode === "no_id_token") return send({ access_token: access, token_type: "Bearer" });
+		return send({ access_token: access, token_type: "Bearer", id_token: jwt });
 	}
 	if (req.url === "/userinfo") {
 		const token = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
 		const claims = tokenClaims.get(token);
 		if (!claims) return send({}, 401);
-		return send(claims);
+		return send(userinfoSub ? { ...claims, sub: userinfoSub } : claims);
 	}
 	send({}, 404);
 });
@@ -72,7 +83,7 @@ const begin = async (next = "/list/") => {
 	const to = new URL(r.headers.get("location"));
 	const cookie = Object.entries(cookiesOf(r)).find(([name]) => name.endsWith("vtodo_oidc"));
 	assert.ok(cookie, "trip cookie is set");
-	return { state: to.searchParams.get("state"), nonce: to.searchParams.get("nonce"), cookie: `${cookie[0]}=${cookie[1]}` };
+	return { state: to.searchParams.get("state"), nonce: to.searchParams.get("nonce"), challenge: to.searchParams.get("code_challenge"), cookie: `${cookie[0]}=${cookie[1]}`, location: to };
 };
 const callback = (s, sub, email, headers = {}) => call("GET", `/login/callback?code=${encodeURIComponent(`nonce~${s.nonce}~${sub}~${email}`)}&state=${encodeURIComponent(s.state)}`, { headers: { cookie: s.cookie, ...headers } });
 
@@ -277,6 +288,99 @@ try {
 	assert.equal(px.status, 401, "deleted registration token refused");
 	assert.equal(await one("SELECT COUNT(*) AS n FROM oauth2_provider_accesstoken WHERE application_id = ? AND scope = 'oauth2_provider:registration'", appRow.id).then((r) => r.n), 0, "no new registration token");
 	ok("a registration token deleted meanwhile cannot rotate");
+
+	// Sign-in refusals: token claims, userinfo, and who may have an account.
+	const sessionOf = (res) => Object.entries(cookiesOf(res)).find(([name]) => name.includes("sessionid"))?.[1] ?? "";
+	const refusedSignIn = async (label, why, setup, expected = 400) => {
+		mode = "ok"; userinfoSub = "";
+		const s = await begin("/");
+		setup?.();
+		const r = await callback(s, "refused-sub", "refused@example.test");
+		assert.equal(r.status, expected, `${label}: ${r.status} ${r.text.slice(0, 160)}`);
+		assert.equal(sessionOf(r), "", `${label}: set a session`);
+		mode = "ok"; userinfoSub = "";
+	};
+	for (const [label, tokenMode, why] of [
+		["another nonce", "wrongnonce", "invalid"], ["another key", "otherkey", "invalid"], ["changing claims", "tamper", "invalid"],
+		["another algorithm", "alg", "invalid"], ["another app", "aud", "invalid"], ["another issuer", "iss", "invalid"],
+		["an expired token", "expired", "invalid"], ["a future token", "future", "invalid"], ["no ID token", "no_id_token", "didn't return an ID token"],
+	]) {
+		await refusedSignIn(label, why, () => { mode = tokenMode; });
+	}
+	await refusedSignIn("userinfo about someone else", "", () => { userinfoSub = "someone-else"; });
+	await refusedSignIn("another sign-in nonce", "", () => { mode = "wrongnonce"; });
+	// The cookie has to be the one we sealed, for this state.
+	{
+		mode = "ok"; userinfoSub = "";
+		const s = await begin("/");
+		const changed = Buffer.from(s.cookie.split("=")[1], "base64url"); changed[20] ^= 1;
+		for (const [label, path, cookie] of [
+			["changed cookie", `/login/callback?code=x&state=${encodeURIComponent(s.state)}`, `${s.cookie.split("=")[0]}=${changed.toString("base64url")}`],
+			["bad cookie", `/login/callback?code=x&state=${encodeURIComponent(s.state)}`, `${s.cookie.split("=")[0]}=abc`],
+			["wrong state", "/login/callback?code=x&state=wrong", s.cookie],
+		]) {
+			const r = await call("GET", path, { headers: { cookie } });
+			assert.equal(r.status, 400, `${label}: ${r.status}`);
+			assert.equal(sessionOf(r), "", `${label}: set a session`);
+		}
+		ok("a changed or wrong sign-in cookie and state are refused");
+	}
+	await run("UPDATE siteadmin_sitesettings SET signup_mode = 'invite_only' WHERE id = 1");
+	await refusedSignIn("invite only", "", undefined, 403);
+	await run("UPDATE siteadmin_sitesettings SET signup_mode = 'private' WHERE id = 1");
+	await refusedSignIn("private", "", undefined, 403);
+	await run("UPDATE siteadmin_sitesettings SET signup_mode = 'open' WHERE id = 1");
+	await refusedSignIn("unverified email", "", () => { mode = "unverified"; }, 403);
+	ok("invite-only, private and unverified-email sign-ins are refused");
+
+	// The website sign-in, from start to a session.
+	mode = "ok"; userinfoSub = "";
+	const flow = await begin("/list/?q=1");
+	assert.ok(flow.state && flow.nonce && flow.challenge && flow.cookie);
+	const flowLocation = flow.location;
+	assert.equal(flowLocation.origin, issuer);
+	assert.equal(flowLocation.pathname, "/authorize");
+	assert.equal(flowLocation.searchParams.get("code_challenge_method"), "S256");
+	assert.ok(!Buffer.from(flow.cookie.split("=")[1], "base64url").toString("latin1").includes(flow.state), "the cookie shows the state");
+	const flowCode = `nonce~${flow.nonce}~flow-sub~flow@example.test`;
+	const flowResult = await call("GET", `/login/callback?code=${encodeURIComponent(flowCode)}&state=${encodeURIComponent(flow.state)}`, { headers: { cookie: flow.cookie } });
+	assert.equal(flowResult.status, 302, flowResult.text.slice(0, 160));
+	assert.equal(flowResult.headers.get("location"), "/list/?q=1");
+	assert.equal(lastTokenForm.code, flowCode);
+	assert.equal(lastTokenForm.client_secret, "s3cret&=");
+	assert.equal(lastTokenForm.client_id, "vtodo");
+	assert.equal(b64sha(lastTokenForm.code_verifier), flow.challenge);
+	const flowSession = sessionOf(flowResult);
+	assert.equal(flowSession.length, 43);
+	assert.ok(await one("SELECT session_key FROM django_session WHERE session_key = ?", sha(flowSession)));
+	const flowRow = await one("SELECT session_data FROM django_session WHERE session_key = ?", sha(flowSession));
+	const flowWho = JSON.parse(flowRow.session_data);
+	const flowPerson = await one("SELECT display_name FROM users_user WHERE id = ?", flowWho.user_id);
+	assert.equal(flowPerson.display_name, "Dee One");
+	assert.equal((await call("GET", "/login/", { headers: { cookie: `__Host-sessionid=${flowSession}` } })).status, 302);
+	ok("the website signs in, keeps the verifier, and sets a working session");
+
+	// The Android endpoint sends the ID token itself and gets a device token.
+	const androidGet = await call("GET", "/api/v1/auth/antigen/");
+	assert.equal(androidGet.status, 200);
+	assert.equal(androidGet.json.issuer, issuer);
+	assert.equal(androidGet.json.client_id, "vtodo");
+	const androidClaims = (nonce = "n1") => ({ iss: issuer, aud: "vtodo", exp: NOW + 300, iat: NOW, nonce, sub: "android-sub", email: "android@example.test", email_verified: true, name: "Droid", preferred_username: "droid" });
+	const androidPost = (jwt, nonce = "n1", headers = {}) => call("POST", "/api/v1/auth/antigen/", { body: JSON.stringify({ id_token: jwt, nonce, device_name: "Pixel" }), headers: { "content-type": "application/json", ...headers } });
+	const android = await androidPost(idToken(androidClaims()));
+	assert.equal(android.status, 200, android.text);
+	assert.ok(android.json.token.startsWith("vtd_"));
+	const androidPerson = await one("SELECT id FROM users_user WHERE username = (SELECT p.username FROM users_user p JOIN auth_account_links l ON l.user_id = p.id WHERE l.sub = 'android-sub')");
+	assert.ok(androidPerson.id > 0);
+	assert.ok(await one("SELECT id FROM api_devicetoken WHERE key_hash = ? AND user_id = ?", sha(android.json.token), androidPerson.id));
+	mode = "otherkey";
+	assert.equal((await androidPost(idToken(androidClaims(), { by: other }))).status, 401);
+	mode = "wrongnonce";
+	assert.equal((await androidPost(idToken({ ...androidClaims(), nonce: "other" }))).status, 401);
+	mode = "ok";
+	ok("the Android endpoint signs in, issues a device token and refuses a bad one");
+
+	// Every concurrency case above still has its own checks; the refusals above are table-driven.
 } finally {
 	await mf.dispose();
 	server.close();
