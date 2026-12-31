@@ -1,0 +1,94 @@
+/// What the panel changes about a task without its form: its status, its place, its links, and whether it's there at all.
+namespace vtodo
+
+/// A refusal of something in the panel, which shows only its status in words.
+fn Visit.refused(v: Visit, status: i64, message: str) -> cf.Stop needs { cf.Vars } {
+    match status {
+        403 => forbidden(v.ctx),
+        404 => missing(v.ctx),
+        status => .Answer { response: html_page(status.to_u16(), message, v.ctx.origin, true) },
+    }
+}
+
+/// POST /board/tasks/ID/move/
+pub fn set_status_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx)
+    let status = p.text("new_status")
+    let (v, a) = visit(ctx, mut trip, ask_move(task_id, status))?
+    v.must_write()?
+    let change = try { move_to_status(v, mut trip, mut a, status)? } catch { Refused { status, message, .. } => fail v.refused(status, message), _ => ? }
+    v.change(mut trip, [], change.tasks, change.writes, if p.text("panel") == "show" { task_id } else { 0 })?
+}
+
+/// POST /board/tasks/ID/delete/
+pub fn delete_task_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, ask_delete_task(task_id))?
+    v.must_write()?
+    let plan = try { delete_task_in(mut a, task_id, v.active.id, v.visitor.id, "web", request_time(ctx.req))? } catch { Refused { status, message, .. } => fail v.refused(status, message), _ => ? }
+    v.change(mut trip, [], [plan.at], plan.writes, 0)?
+}
+
+/// POST /board/tasks/ID/workspace/ with where it goes, like "project:3" or "inbox:14".
+pub fn move_task_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let target = bulk_destination(posted(ctx).raw("destination"))
+    let questions: Vec<sql.Query> = [ask_task_row_ref(task_ref_id(task_id))]
+    questions.append_move(ask_move_workspace(asked_workspace(ctx), task_ids_json([task_id]), target))
+    let (v, a) = visit(ctx, mut trip, questions)?
+    v.must_write()?
+    let title = if a.first<TaskRow>()? is .Some(task) { task.title } else { "" }
+    let plan = try { move_found_in(mut a, v.moving_to(target))? } catch { Refused { status, message, .. } => fail v.refused(status, message), _ => ? }
+    // My work has tasks of every workspace. The other pages can't show one that has left theirs.
+    let is_shown = plan.target_ws == v.active.id || panel_page(ctx) is .MyWork
+    let now = request_time(ctx.req)
+    let then = if is_shown { ask_task_shown(task_id, plan.target_ws, now) } else { [] }
+    then.append_move(v.ask_page())
+    let after = change_spaces(v.spaces_of(plan), plan.revisions, mut trip, v.with_session(plan.writes.clone()), then)?
+    let content: islands.panel.Content = if is_shown {
+        .Task(v.task_content(read_task_shown(mut after, plan.target_ws)? ?? fail missing(ctx), TaskProblems {}))
+    } else {
+        let there = if plan.dest_project > 0 { "/projects/${plan.dest_project}/" } else { "/workspaces/${plan.target_ws}/inbox/" }
+        .Moved(islands.panel.MovedTask { id: task_id, title, workspace: plan.target_name.clone(), project: plan.dest_project_name.clone(), url: "$there?task=$task_id" })
+    }
+    v.send(islands.panel.Answer { content, page: v.read_page(mut after)?, toast: v.moved_text(plan, 1) })
+}
+
+/// The task that someone names as "#12", "12", "#12 Its title" or by its title, when only one has that.
+fn named_task(text: str) -> Option<i64> {
+    let from: u64 = if text.starts_with("#") { 1 } else { 0 }
+    let to = from
+    while to < text.len() && is_ascii_digit(text.byte(to)) { to += 1 }
+    if to < text.len() && text.byte(to) != ' ' { return .None }
+    parse_ascii_i64(text[from..to].clone())
+}
+
+/// POST /board/tasks/ID/dependencies/
+pub fn link_task_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx)
+    let name = p.text("task")
+    let ws = asked_workspace(ctx)
+    let questions = ask_link_change(task_id, named_task(name), ws)
+    questions.push(ask_linkable_tasks(ws, task_id))
+    let (v, a) = visit(ctx, mut trip, questions)?
+    v.must_write()?
+    let task = a.first<TaskRow>()?
+    let extras = read_task_extras(mut a)?
+    let other = a.first<TaskRow>()?
+    let links = a.rows<TaskLinkRow>()?
+    let same_title = [t.clone() for t in a.rows<TaskRow>()? if lower_unicode(vsuite.trim(t.title)) == lower_unicode(name)]
+    let .Some(task) = task else { fail missing(ctx) }
+    if task.workspace_id != v.active.id { fail missing(ctx) }
+    if other is .None && same_title.len() == 1 { other = .Some(same_title[0].clone()) }
+    let here = if other is .Some(t) && t.workspace_id == v.active.id { t.id } else { 0 }
+    if here == 0 { return v.send_task(mut trip, task_id, TaskProblems { link: "Pick a task in this workspace, by its # or title." })? }
+    let edit = LinkEdit {
+        task_id, other_id: .Some(here), is_blocked_by: p.text("direction") != "blocks", removing: p.text("op") == "remove",
+        workspace_id: v.active.id, actor_id: v.visitor.id, source: "web", now: request_time(ctx.req),
+    }
+    let plan = try { plan_link_change(task, extras, other, links, edit)? } catch { no => return v.send_task(mut trip, task_id, TaskProblems { link: no.message })? }
+    v.change(mut trip, [v.active.clone()], [], plan.writes, task_id)?
+}
+
+test "a task can be named by its number" {
+    assert named_task("#12") == .Some(12) && named_task("12") == .Some(12) && named_task("#12 Buy milk") == .Some(12)
+    assert named_task("12th of May") is .None && named_task("Buy milk") is .None && named_task("") is .None
+}

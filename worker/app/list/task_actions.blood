@@ -2,7 +2,7 @@
 namespace vtodo
 
 /// What an ask changes, and what it says about it.
-struct ListChange {
+pub struct ListChange {
     pub spaces: Vec<Space> = []
     pub tasks: Vec<TaskAt> = []
     pub writes: Vec<sql.Query> = []
@@ -46,7 +46,7 @@ pub fn task_ask(ctx: PageCtx, mut trip: cf.Trip, ask: islands.tasks.Ask, page: i
 /// Whether it's about the whole board that it names. The others are about tasks in the workspace that is open.
 fn is_for_board(ask: islands.tasks.Ask) -> bool { ask is .ArchiveDone(_) || ask is .Bulk { .. } }
 
-fn read_board(mut a: cf.Answers) -> (Option<BoardRow>, bool) fails { cf.Stop } {
+pub fn read_board(mut a: cf.Answers) -> (Option<BoardRow>, bool) fails { cf.Stop } {
     let board = a.first<BoardRow>()?
     let member = a.first<ListMemberRow>()?
     (board, member is .Some(_))
@@ -127,7 +127,7 @@ fn archive_done(v: Visit, rows: ListRows, now: str) -> ListChange {
     ListChange { tasks: [t.at() for t in done], writes: archive_tasks_writes(done, v.visitor.id, now) }
 }
 
-fn move_to_status(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, status: str) -> ListChange fails { cf.Stop, Refused } {
+pub fn move_to_status(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, status: str) -> ListChange fails { cf.Stop, Refused } {
     let gone = Refused { status: 404, message: "No Task matches the given query." }
     let .Some(move_) = move_in(mut a)? else { fail gone }
     if move_.task.workspace_id != v.active.id { fail gone }
@@ -164,7 +164,7 @@ fn move_to_field_lane(v: Visit, mut trip: cf.Trip, mut a: cf.Answers, task_id: i
 }
 
 /// Reads `inbox:WORKSPACE` or `project:ID`.
-fn bulk_destination(raw: str) -> MoveTo {
+pub fn bulk_destination(raw: str) -> MoveTo {
     let text = vsuite.trim(raw)
     let colon = text.find(":") ?? 0
     let id = parse_signed_ascii_i64(vsuite.trim(text[(if colon > 0 { colon + 1 } else { 0 })..text.len()].clone()))
@@ -177,16 +177,24 @@ fn bulk_destination(raw: str) -> MoveTo {
 }
 
 fn move_many_away(v: Visit, mut a: cf.Answers, target: MoveTo) -> ListChange fails { cf.Stop, Refused } {
-    let plan = move_found_in(mut a, MoveWorkspaceInput {
+    let plan = move_found_in(mut a, v.moving_to(target))?
+    ListChange { spaces: v.spaces_of(plan), tasks: plan.revisions, writes: plan.writes, toast: v.moved_text(plan, plan.moved.len().to_i64()) }
+}
+
+/// Someone moving tasks out of the active workspace, for `move_found_in`.
+pub fn Visit.moving_to(v: Visit, target: MoveTo) -> MoveWorkspaceInput {
+    MoveWorkspaceInput {
         target: target.clone(), active_space: v.active.clone(), spaces: v.spaces.clone(), actor_id: v.visitor.id,
         source: "web", now: request_time(v.ctx.req),
-    })?
-    let place = if plan.dest_project > 0 { plan.dest_project_name.clone() } else { "Inbox" }
-    let where_to = if plan.target_ws == v.active.id { place } else { "${plan.target_name} · $place" }
-    ListChange {
-        spaces: [s.clone() for s in v.spaces if s.id == v.active.id || s.id == plan.target_ws],
-        tasks: plan.revisions, writes: plan.writes, toast: "Moved ${how_many(plan.moved.len().to_i64())} to $where_to.",
     }
+}
+
+/// The workspaces that such a move was decided from.
+pub fn Visit.spaces_of(v: Visit, plan: MoveWorkspacePlan) -> Vec<Space> { [s.clone() for s in v.spaces if s.id == v.active.id || s.id == plan.target_ws] }
+
+pub fn Visit.moved_text(v: Visit, plan: MoveWorkspacePlan, count: i64) -> str {
+    let place = if plan.dest_project > 0 { plan.dest_project_name.clone() } else { "Inbox" }
+    "Moved ${how_many(count)} to ${if plan.target_ws == v.active.id { place } else { "${plan.target_name} · $place" }}."
 }
 
 fn reschedule_many(v: Visit, mut a: cf.Answers, picked: str, date: str) -> ListChange fails { cf.Stop, Refused } {

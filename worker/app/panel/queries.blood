@@ -1,167 +1,82 @@
-/// What the task panel and its forms read from D1, as typed rows.
+/// What the task panel reads.
 namespace vtodo
 
-/// One task with what the panel shows beside it.
+/// What a task's row only has ids for.
 @derive(sql.Row)
-pub struct PanelTaskRow {
-    pub id: i64
-    pub title: str
-    pub notes: str
-    pub status: str
-    pub due_date: Option<str>
-    pub due_time: Option<str>
-    pub tags: str
-    pub updated_at: str
-    pub completed_at: Option<str>
-    pub recurrence_days: Option<i64>
-    pub recurrence_from: str
-    pub previous_status: str
-    pub workspace_id: i64
-    pub assignee_id: Option<i64>
-    pub claim_expires_at: Option<str>
-    pub claimed_by_id: Option<i64>
-    pub project_id: Option<i64>
-    pub field_reasons: str
-    pub field_values: str
+pub struct TaskNamesRow {
     pub project_name: Option<str>
     pub project_color: Option<str>
     pub project_archived: Option<bool>
-    pub assignee_display: Option<str>
-    pub assignee_username: Option<str>
-    pub claim_display: Option<str>
-    pub claim_username: Option<str>
-    pub claim_live: bool
+    pub assignee: str
+    /// Nobody once the claim has run out.
+    pub claimed_by: str
 }
 
 @derive(sql.Row)
-pub struct PanelCommentRow {
+pub struct CommentAuthorRow {
     pub id: i64
     pub body: str
     pub created_at: str
     pub author_id: Option<i64>
-    pub ad: Option<str>
-    pub au: Option<str>
+    pub author: str
 }
 
 @derive(sql.Row)
-pub struct PanelTagRow {
-    pub tag: str
-}
+pub struct TagRow { pub tag: str }
 
+/// A file that is on a task already, or that waits to be deleted (`task_id` is 0).
 @derive(sql.Row)
-pub struct PanelPendingRow {
-    pub target: str
+pub struct FileUseRow { pub file_id: str, pub task_id: i64 }
+
+/// The name of the person whose row is `at`, or "" without one.
+fn name_at(at: str) -> sql.Query {
+    let p = PersonRow.c()
+    sql"COALESCE(NULLIF(${p.display_name.of(at)}, ''), ${p.username.of(at)}, '')"
 }
 
-/// The task in its workspace, with the project, assignee, claim and its live flag.
-pub fn ask_panel_task(task_id: i64, task_ws: sql.Query, now_iso: str) -> sql.Query {
+pub fn ask_task_names(task_id: i64, now: str) -> sql.Query {
     let t = TaskRow.c()
     let p = ProjectRow.c()
     let u = PersonRow.c()
-    let cu = PersonRow.c()
-    let claimed = sql"${t.claimed_by_id.of("t")} IS NOT NULL AND ${t.claim_expires_at.of("t")} IS NOT NULL AND CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now_iso), '0') AS INTEGER)"
-    sql"SELECT ${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.notes.of("t")} AS notes,
-            ${t.status.of("t")} AS status, ${t.due_date.of("t")} AS due_date, ${t.due_time.of("t")} AS due_time,
-            ${t.tags.of("t")} AS tags, ${t.updated_at.of("t")} AS updated_at, ${t.completed_at.of("t")} AS completed_at,
-            ${t.recurrence_days.of("t")} AS recurrence_days, ${t.recurrence_from.of("t")} AS recurrence_from,
-            ${t.previous_status.of("t")} AS previous_status, ${t.workspace_id.of("t")} AS workspace_id,
-            ${t.assignee_id.of("t")} AS assignee_id, ${t.claim_expires_at.of("t")} AS claim_expires_at,
-            ${t.claimed_by_id.of("t")} AS claimed_by_id, ${t.project_id.of("t")} AS project_id,
-            ${t.field_reasons.of("t")} AS field_reasons, ${t.field_values.of("t")} AS field_values,
-            ${p.name.of("p")} AS project_name, ${p.color.of("p")} AS project_color,
-            ${p.is_archived.of("p")} AS project_archived,
-            ${u.display_name.of("u")} AS assignee_display, ${u.username.of("u")} AS assignee_username,
-            ${cu.display_name.of("cu")} AS claim_display, ${cu.username.of("cu")} AS claim_username,
-            CASE WHEN ${claimed} THEN 1 ELSE 0 END AS claim_live
+    sql"SELECT ${p.name.of("p")} AS project_name, ${p.color.of("p")} AS project_color, ${p.is_archived.of("p")} AS project_archived,
+            ${name_at("a")} AS assignee, CASE WHEN unixepoch(${t.claim_expires_at.of("t")}) > unixepoch($now) THEN ${name_at("c")} ELSE '' END AS claimed_by
         FROM ${TaskRow.table()} t
         LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")}
-        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${t.assignee_id.of("t")}
-        LEFT JOIN ${PersonRow.table()} cu ON ${cu.id.of("cu")} = ${t.claimed_by_id.of("t")}
-        WHERE ${t.id.of("t")} = $task_id AND ${t.workspace_id.of("t")} = (${task_ws}) LIMIT 1"
+        LEFT JOIN ${PersonRow.table()} a ON ${u.id.of("a")} = ${t.assignee_id.of("t")}
+        LEFT JOIN ${PersonRow.table()} c ON ${u.id.of("c")} = ${t.claimed_by_id.of("t")}
+        WHERE ${t.id.of("t")} = $task_id"
 }
 
-/// Everybody, by id, as field values and names look people up.
-pub fn panel_ask_all_people() -> sql.Query {
-    let p = PersonRow.c()
-    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY ${p.id}"
-}
+pub fn ask_everybody() -> sql.Query { sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY id" }
 
-/// The tags written in a workspace's tasks, as text, the way the old panel listed them.
-pub fn panel_ask_known_tags(ws: sql.Query) -> sql.Query {
+/// The tags that a workspace's tasks have.
+pub fn ask_known_tags(ws: sql.Query) -> sql.Query {
     let t = TaskRow.c()
-    let value = sql"SELECT CASE typeof(v) WHEN 'text' THEN v WHEN 'integer' THEN CAST(v AS TEXT) ELSE '' END AS tag FROM (SELECT DISTINCT je.value AS v FROM ${TaskRow.table()} t, json_each(${t.tags.of("t")}) je WHERE ${t.workspace_id.of("t")} = (${ws}) ORDER BY je.value) ORDER BY v"
-    sql"${value}"
+    sql"SELECT DISTINCT CAST(j.value AS TEXT) AS tag FROM ${TaskRow.table()} t, json_each(${t.tags.of("t")}) j WHERE ${t.workspace_id.of("t")} = (${ws}) ORDER BY tag"
 }
 
-/// A task's comments with their authors, oldest first.
-pub fn panel_ask_comments(task_id: i64) -> sql.Query {
+pub fn ask_comments_with_authors(task_id: i64) -> sql.Query {
     let c = TaskCommentRow.c()
     let u = PersonRow.c()
-    sql"SELECT ${c.id.of("c")} AS id, ${c.body.of("c")} AS body, ${c.created_at.of("c")} AS created_at,
-            ${c.author_id.of("c")} AS author_id, ${u.display_name.of("u")} AS ad, ${u.username.of("u")} AS au
+    sql"SELECT ${c.id.of("c")} AS id, ${c.body.of("c")} AS body, ${c.created_at.of("c")} AS created_at, ${c.author_id.of("c")} AS author_id, ${name_at("u")} AS author
         FROM ${TaskCommentRow.table()} c LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${c.author_id.of("c")}
         WHERE ${c.task_id.of("c")} = $task_id ORDER BY ${c.created_at.of("c")}, ${c.id.of("c")}"
 }
 
-/// Open tasks of a workspace that a link can name, newest first.
-pub fn panel_ask_open_tasks(ws: sql.Query, except_id: i64) -> sql.Query {
+/// The open tasks that a task can be linked to, newest first.
+pub fn ask_linkable_tasks(ws: sql.Query, except: i64) -> sql.Query {
     let t = TaskRow.c()
     let s = TaskStatusRow.c()
-    let done = sql"SELECT t2.id FROM ${TaskRow.table()} t2 JOIN ${TaskStatusRow.table()} s
-        ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t2")} AND ${s.slug.of("s")} = ${t.status.of("t2")}
-        WHERE ${s.is_done.of("s")} = 1 AND ${t.workspace_id.of("t2")} = (${ws.clone()})"
-    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t
-        WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.id.of("t")} <> $except_id
-            AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL
-            AND ${t.id.of("t")} NOT IN (${done})
-        ORDER BY ${t.created_at.of("t")} DESC, ${t.id.of("t")} DESC LIMIT 500"
+    let done = sql"SELECT ${s.slug} FROM ${TaskStatusRow.table()} WHERE ${s.workspace_id} = (${ws.clone()}) AND ${s.is_done} = 1"
+    sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) AND ${t.id} <> $except
+            AND ${t.is_archived} = 0 AND ${t.completed_at} IS NULL AND ${t.status} NOT IN (${done})
+        ORDER BY ${t.created_at} DESC, ${t.id} DESC LIMIT 500"
 }
 
-/// Attachments already made for these file ids.
-pub fn panel_ask_attachments_by_files(ids_json: str) -> sql.Query {
+/// Which of these files are in use already.
+pub fn ask_file_uses(ids_json: str) -> sql.Query {
     let a = AttachmentRow.c()
-    sql"SELECT ${AttachmentRow.cols()} FROM ${AttachmentRow.table()} WHERE ${a.file_id} IN (SELECT value FROM json_each($ids_json))"
-}
-
-/// Files among these that wait to be deleted at vUpload.
-pub fn panel_ask_pending_files(ids_json: str) -> sql.Query {
     let p = PendingDeletionRow.c()
-    sql"SELECT ${p.target} AS target FROM ${PendingDeletionRow.table()} WHERE ${p.kind} = 'file' AND ${p.target} IN (SELECT value FROM json_each($ids_json))"
-}
-
-/// The largest pending deletion id now, for the rows a delete adds after it.
-pub fn panel_ask_pending_max() -> sql.Query {
-    sql"SELECT COALESCE(MAX(id), 0) AS n FROM attachments_pendingdeletion"
-}
-
-/// Gives the deletions just queued after `after_id`, in id order, the targets in `files_desc_json`.
-pub fn panel_reverse_pending_targets(after_id: i64, files_desc_json: str) -> sql.Query {
-    let p = PendingDeletionRow.c()
-    sql"UPDATE ${PendingDeletionRow.table()} SET ${p.target} = (
-            SELECT je.value FROM json_each($files_desc_json) je
-            WHERE CAST(je.key AS INTEGER) = ${PendingDeletionRow.table()}.id - $after_id - 1
-        ) WHERE ${p.id} > $after_id"
-}
-
-/// One attachment and its task's workspace, with whether the person is in it.
-@derive(sql.Row)
-pub struct PanelAttachmentLink {
-    pub file_id: str
-    pub content_type: str
-    pub workspace_id: i64
-    pub member: bool
-}
-
-/// The attachment on the task, with whether `person` is in the task's workspace at all.
-pub fn panel_ask_attachment_link(task_id: i64, att_id: i64, person: sql.Query) -> sql.Query {
-    let a = AttachmentRow.c()
-    let t = TaskRow.c()
-    let m = MembershipRow.c()
-    let u = PersonRow.c()
-    let account = sql"(SELECT CASE WHEN ${u.kind.of("u")} = 'agent' THEN ${u.parent_id.of("u")} ELSE ${u.id.of("u")} END FROM ${PersonRow.table()} u WHERE ${u.id.of("u")} = (${person}))"
-    let member = sql"EXISTS (SELECT 1 FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = ${t.workspace_id.of("t")} AND ${m.user_id.of("m")} = ${account})"
-    sql"SELECT ${a.file_id.of("a")} AS file_id, ${a.content_type.of("a")} AS content_type,
-            ${t.workspace_id.of("t")} AS workspace_id, CASE WHEN ${member} THEN 1 ELSE 0 END AS member
-        FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${a.task_id.of("a")}
-        WHERE ${a.id.of("a")} = $att_id AND ${t.id.of("t")} = $task_id LIMIT 1"
+    sql"SELECT ${a.file_id} AS file_id, ${a.task_id} AS task_id FROM ${AttachmentRow.table()} WHERE ${a.file_id} IN (SELECT value FROM json_each($ids_json))
+        UNION ALL SELECT ${p.target}, 0 FROM ${PendingDeletionRow.table()} WHERE ${p.kind} = 'file' AND ${p.target} IN (SELECT value FROM json_each($ids_json))"
 }

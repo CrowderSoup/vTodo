@@ -1,60 +1,48 @@
-/// The answers every task panel address gives: the island's bytes, refusals and redirects.
+/// How the task panel answers: with a task, a form or nothing, and with the page around it when that changed too.
 namespace vtodo
 
-pub fn panel_bytes(ctx: PageCtx, answer: islands.panel.Answer) -> cf.Response needs { cf.Vars } {
-    island_bytes_answer(ctx, web.encode(answer))
-}
+pub fn Visit.must_write(v: Visit) needs { cf.Vars } fails { cf.Stop } { if !v.active.can_write() { fail forbidden(v.ctx) } }
 
-/// Whether a request's actual method is one the route takes.
-pub fn panel_method_allowed(ctx: PageCtx, allow: str) -> bool {
-    for part in allow.split(",") {
-        if vsuite.trim(part) == ctx.method { return true }
-    }
-    false
-}
-
-/// Answers a method the route doesn't take, after checking that somebody is signed in.
-pub fn panel_allowed_refusal(ctx: PageCtx, mut trip: cf.Trip, allow: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if ctx.method != "OPTIONS" && panel_method_allowed(ctx, allow) { return .None }
-    if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: page_login_redirect(ctx) } }
-    let a = trip.ask([ask_signed_in(ctx.clone())])?
-    if a.first<SignedIn>()? is .None { fail cf.Stop.Answer { response: page_login_redirect(ctx) } }
-    .Some(other_method(ctx, allow))
-}
-
-/// Wraps the panel's answer in the bytes the island reads and renews the session cookie if it changed.
-pub fn Visit.panel_send(v: Visit, answer: islands.panel.Answer) -> cf.Response needs { cf.Vars } {
-    let res = panel_bytes(v.ctx.clone(), answer)
+pub fn Visit.send(v: Visit, answer: islands.panel.Answer) -> cf.Response needs { cf.Vars } {
+    let res = island_bytes_answer(v.ctx, web.encode(answer))
     v.renew_cookie(mut res)
     res
 }
 
-/// The task's panel answer from its context, with any page beside it.
-pub fn Visit.panel_task_answer(v: Visit, c: PanelContext, info: PanelInfo, probs: PanelProblems, page: str) -> cf.Response needs { cf.Vars } {
-    let places = match c.row.clone() {
-        .Some(row) => panel_places(v, row),
-        .None => [],
-    }
-    let task = panel_task_answer(c, info, places, probs)
-    v.panel_send(islands.panel.Answer { content: .Task(task), page: page.clone(), toast: "".clone() })
+/// `writes`, and the session if it changed.
+pub fn Visit.with_session(v: Visit, move writes: Vec<sql.Query>) -> Vec<sql.Query> {
+    let all = writes
+    all.append_move(v.keep_session())
+    all
 }
 
-/// The task's form answer from its context.
-pub fn Visit.panel_form_answer(v: Visit, form: islands.panel.TaskForm) -> cf.Response needs { cf.Vars } {
-    v.panel_send(islands.panel.Answer { content: .Form(form.clone()), page: "".clone(), toast: "".clone() })
+pub fn Visit.ask_shown(v: Visit, task_id: i64) -> Vec<sql.Query> { ask_task_shown(task_id, v.active.id, request_time(v.ctx.req)) }
+
+/// The task in the answers to `ask_shown`.
+pub fn Visit.shown(v: Visit, mut a: cf.Answers) -> TaskShown needs { cf.Vars } fails { cf.Stop } {
+    read_task_shown(mut a, v.active.id)? ?? fail missing(v.ctx)
 }
 
-/// Saves a changed session before answering with a form.
-pub fn Visit.panel_form_with_session(v: Visit, mut trip: cf.Trip, form: islands.panel.TaskForm) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let writes = v.keep_session()
-    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
-    v.panel_form_answer(form)
+pub fn Visit.send_shown(v: Visit, mut a: cf.Answers, problems: TaskProblems) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let shown = v.shown(mut a)?
+    v.send(islands.panel.Answer { content: .Task(v.task_content(shown, problems)) })
 }
 
-/// Saves a changed session before answering with a refusal or another page.
-pub fn Visit.panel_page_with_session(v: Visit, mut trip: cf.Trip, move res: cf.Response) -> cf.Response fails { cf.Stop } {
-    let writes = v.keep_session()
-    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
-    v.renew_cookie(mut res)
-    res
+/// The task as it is, when nothing was changed.
+pub fn Visit.send_task(v: Visit, mut trip: cf.Trip, task_id: i64, problems: TaskProblems) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let a = trip.write([], v.keep_session(), v.ask_shown(task_id))?
+    v.send_shown(mut a, problems)?
+}
+
+pub fn Visit.send_form(v: Visit, mut trip: cf.Trip, form: islands.panel.TaskForm) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    v.finish(mut trip, island_bytes_answer(v.ctx, web.encode(islands.panel.Answer { content: .Form(form.clone()) })))?
+}
+
+/// Writes a change and answers with the page as it is after it, and with the task when `task_id` is one. Otherwise the panel closes.
+pub fn Visit.change(v: Visit, mut trip: cf.Trip, spaces: Vec<Space>, tasks: Vec<TaskAt>, move writes: Vec<sql.Query>, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let then = if task_id > 0 { v.ask_shown(task_id) } else { [] }
+    then.append_move(v.ask_page())
+    let a = change_spaces(spaces, tasks, mut trip, v.with_session(writes), then)?
+    let content: islands.panel.Content = if task_id > 0 { .Task(v.task_content(v.shown(mut a)?, TaskProblems {})) } else { .Nothing }
+    v.send(islands.panel.Answer { content, page: v.read_page(mut a)? })
 }

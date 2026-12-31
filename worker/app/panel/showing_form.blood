@@ -1,0 +1,124 @@
+/// The forms for a new task and for changing one.
+namespace vtodo
+
+/// The form for changing a task. After a save that didn't work, `p` has what was typed and `problem` says why.
+pub fn Visit.edit_form(v: Visit, shown: TaskShown, p: Posted, problem: str) -> islands.panel.TaskForm {
+    let t = shown.task
+    let people = by_kind_and_name(assignable_people(shown.people, shown.members))
+    let assignee = "${t.assignee_id ?? 0}"
+    let days = if t.recurrence_days is .Some(n) && n > 0 { "$n" } else { "" }
+    let tags = std.text.join(view_tags(t.tags), ", ")
+    let title = p.or("title", t.title)
+    let saved = field_inputs(shown.fields, people, t.field_values, t.field_reasons, Posted {})
+    let was: Vec<(str, str)> = [
+        ("title", json_str(t.title)), ("notes", json_str(t.notes)), ("tags", json_str(tags)), ("due_date", json_str(t.due_date ?? "")),
+        ("recurrence_days", json_str(days)), ("recurrence_from", json_str(or_else(t.recurrence_from, "completion"))),
+        ("assignee", json_str(if assignee == "0" { "" } else { assignee })),
+    ]
+    for f in saved { was.push((f.input_name.clone(), json_str(opens_with(f)))) }
+    islands.panel.TaskForm {
+        id: t.id, heading: title.clone(), problem: problem.clone(), title, notes: p.or("notes", t.notes),
+        tags: comma_words(p.or("tags", tags)), known_tags: [x.tag.clone() for x in shown.known_tags],
+        due: p.or("due_date", t.due_date ?? ""), assignee: if p.has("assignee") { p.picked(people) } else { t.assignee_id ?? 0 }, people: v.people_to_pick(people),
+        fields: field_inputs(shown.fields, people, t.field_values, t.field_reasons, p),
+        repeat_days: p.or("recurrence_days", days), repeat_from: p.or("recurrence_from", or_else(t.recurrence_from, "completion")), was: json_obj(was),
+    }
+}
+
+/// The person that was picked, when they can be assigned.
+fn Posted.picked(p: Posted, people: Vec<PersonRow>) -> i64 {
+    for x in people { if p.text("assignee") == "${x.id}" { return x.id } }
+    0
+}
+
+/// What a select or input shows at first. A select doesn't have someone who left the workspace, and shows nobody then.
+fn opens_with(f: islands.panel.FieldInput) -> str {
+    if f.kind != "select" && f.kind != "person" { return f.current.clone() }
+    for c in f.choices { if c.value == f.current { return f.current.clone() } }
+    ""
+}
+
+/// What the form for a new task reads: what making one needs, and what the form suggests.
+pub struct NewTaskRead {
+    pub task: NewTaskData
+    pub known_tags: Vec<TagRow>
+    pub board: Option<BoardRow>
+}
+
+pub fn ask_new_task_form(ws: sql.Query, p: Posted) -> Vec<sql.Query> {
+    let questions = ask_new_task(ws, parse_int(p.text("project"), 0), parse_int(p.text("assignee"), 0))
+    questions.push(ask_known_tags(ws))
+    questions.push(ask_page_board(ws))
+    questions
+}
+
+pub fn read_new_task_form(mut a: cf.Answers) -> NewTaskRead fails { cf.Stop } {
+    NewTaskRead { task: read_new_task_answers(mut a)?, known_tags: a.rows<TagRow>()?, board: a.first<BoardRow>()? }
+}
+
+/// The status of a lane like "status:12". Without one it's To do.
+pub fn lane_status(lane: str, statuses: Vec<TaskStatusRow>) -> Option<TaskStatusRow> {
+    let (kind, id, _) = parse_lane_key(lane)
+    for s in statuses { if kind == "status" && s.id == id { return .Some(s.clone()) } }
+    for s in statuses { if s.slug == "todo" { return .Some(s.clone()) } }
+    if statuses.len() > 0 { .Some(statuses[0].clone()) } else { .None }
+}
+
+pub fn Visit.new_task_form(v: Visit, read: NewTaskRead, p: Posted, problem: str) -> islands.panel.TaskForm {
+    let page = panel_page(v.ctx)
+    let lane = lane_status(p.text("lane"), read.task.statuses)
+    let (lane_key, lane_name) = if lane is .Some(s) { ("status:${s.id}", s.name.clone()) } else { ("", "your board") }
+    let people = by_kind_and_name(assignable_people(read.task.people, read.task.members))
+    let projects: Vec<islands.panel.Choice> = [islands.panel.Choice { label: "Inbox" }]
+    // A Board or List that shows one project adds to it.
+    let shows = if read.board is .Some(board) { filter_from_session(v.session_doc(), board.id).project } else { "" }
+    let project = ""
+    for x in v.sorted_projects() {
+        if x.ws_id != v.active.id { continue }
+        projects.push(islands.panel.Choice { value: "${x.id}", label: x.name.clone() })
+        if shows == "${x.id}" { project = shows.clone() }
+    }
+    islands.panel.TaskForm {
+        heading: if page is .MyWork || page is .Calendar { "New task in ${v.active.name}" } else { "Add to $lane_name" },
+        problem: problem.clone(), title: p.text("title"), notes: p.raw("notes"), tags: comma_words(p.raw("tags")),
+        known_tags: [x.tag.clone() for x in read.known_tags], due: p.text("due_date"), assignee: p.picked(people),
+        people: v.people_to_pick(people), fields: field_inputs(read.task.fields, people, "{}", "{}", p),
+        repeat_days: p.text("recurrence_days"), repeat_from: p.or("recurrence_from", "completion"),
+        lane: lane_key, status: lane_name, project: p.or("project", project), projects,
+    }
+}
+
+/// People first and then agents, by name.
+fn by_kind_and_name(people: Vec<PersonRow>) -> Vec<PersonRow> {
+    let keys: Vec<Keyed> = []
+    for i in 0..people.len() { keys.push(Keyed { idx: i.to_i64(), k1: sort_key(people[i].kind), k2: sort_key(people[i].display_name), id: people[i].id }) }
+    [people[i.to_u64()].clone() for i in keyed_order(keys)]
+}
+
+/// The same people for the assignee's list, with whoever is looking first.
+fn Visit.people_to_pick(v: Visit, people: Vec<PersonRow>) -> Vec<islands.assignee.Person> {
+    let all = [islands.assignee.Person { id: p.id, name: person_label(p.username, p.display_name), agent: p.kind == "agent", me: p.id == v.visitor.id } for p in people]
+    let out = [p.clone() for p in all if p.me]
+    out.append_move([p.clone() for p in all if !p.me])
+    out
+}
+
+/// An input for each of the workspace's own fields: what was typed, or what `values` and `reasons` have (JSON).
+fn field_inputs(fields: Vec<TaskFieldRow>, people: Vec<PersonRow>, values: str, reasons: str, p: Posted) -> Vec<islands.panel.FieldInput> {
+    let saved = parse_json(values) ?? std.json.Value.Null
+    let why = parse_json(reasons) ?? std.json.Value.Null
+    [islands.panel.FieldInput {
+        id: f.id, field_name: f.name.clone(), kind: f.kind.clone(), ask_reason: f.ask_reason,
+        input_name: "field_f${f.id}", reason_name: "field_reason_f${f.id}",
+        current: vsuite.trim(p.or("field_f${f.id}", field_token(json_find(saved, "f${f.id}")))),
+        reason: str_of(why, "f${f.id}"), reason_value: p.text("field_reason_f${f.id}"), choices: field_choices(f, people),
+    } for f in fields]
+}
+
+fn field_choices(f: TaskFieldRow, people: Vec<PersonRow>) -> Vec<islands.panel.Choice> {
+    match f.kind {
+        "select" => [islands.panel.Choice { value: o.id.clone(), label: o.label.clone() } for o in view_options(f.options)],
+        "person" => [islands.panel.Choice { value: "${p.id}", label: "${person_label(p.username, p.display_name)}${if p.kind == "agent" { " (agent)" } else { "" }}" } for p in people],
+        _ => [],
+    }
+}

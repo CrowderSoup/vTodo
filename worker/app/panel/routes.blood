@@ -1,143 +1,48 @@
 /// Where the task panel's addresses lead.
 namespace vtodo
 
-enum PanelAddress {
-    ViewPanel(i64)
-    ViewPanelEdit(i64)
-    PanelCreate
-    PanelUpdate(i64)
-    TaskMove(i64)
-    TaskDelete(i64)
-    TaskWorkspace(i64)
-    Dependency(i64)
-    CommentCreate(i64)
-    CommentDelete(i64, i64)
-    AttStart(i64)
-    AttFinish(i64)
-    AttDelete(i64, i64)
-    AttGet(i64, i64)
-}
-
-struct PanelRoute {
-    pub address: PanelAddress
-    pub allow: str
-}
-
-fn panel_capture(raw: str) -> Option<i64> {
-    if !is_ascii_digits(raw.clone()) { return .None }
-    try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
-}
-
-fn panel_path_id(seg: str) -> i64 {
-    if !is_ascii_digits(seg.clone()) { return -1 }
-    python_int(seg.clone()) ?? -1
-}
-
-fn panel_board_route(segs: Vec<str>) -> Option<PanelRoute> {
-    if segs.len() < 4 || segs[0] != "board" || segs[1] != "tasks" { return .None }
-    if segs.len() == 4 && segs[2] == "panel" && segs[3] == "create" {
-        return .Some(PanelRoute { address: .PanelCreate, allow: "GET, POST, HEAD, OPTIONS".clone() })
+/// An address with "#" for each number, and those numbers: `/board/tasks/12/panel/` is `board/tasks/#/panel` and 12.
+fn numbered_address(path: str) -> (str, Vec<i64>) {
+    let shape: Vec<str> = []
+    let ids: Vec<i64> = []
+    for part in path_segs(path) {
+        if parse_ascii_i64(part) is .Some(id) { ids.push(id); shape.push("#") } else { shape.push(part.clone()) }
     }
-    if segs.len() == 4 {
-        let .Some(id) = panel_capture(segs[2].clone()) else { return .None }
-        match segs[3].clone() {
-            "move" => return .Some(PanelRoute { address: .TaskMove(id), allow: "POST, OPTIONS".clone() }),
-            "delete" => return .Some(PanelRoute { address: .TaskDelete(id), allow: "POST, OPTIONS".clone() }),
-            "workspace" => return .Some(PanelRoute { address: .TaskWorkspace(id), allow: "POST, OPTIONS".clone() }),
-            "dependencies" => return .Some(PanelRoute { address: .Dependency(id), allow: "POST, OPTIONS".clone() }),
-            "comments" => return .Some(PanelRoute { address: .CommentCreate(id), allow: "POST, OPTIONS".clone() }),
-            "panel" => return .Some(PanelRoute { address: .ViewPanel(id), allow: "GET, HEAD, OPTIONS".clone() }),
-            _ => {},
-        }
-        return .None
-    }
-    if segs.len() == 5 {
-        let .Some(id) = panel_capture(segs[2].clone()) else { return .None }
-        if segs[3] == "panel" && segs[4] == "edit" {
-            return .Some(PanelRoute { address: .ViewPanelEdit(id), allow: "GET, HEAD, OPTIONS".clone() })
-        }
-        if segs[3] == "panel" && segs[4] == "update" {
-            return .Some(PanelRoute { address: .PanelUpdate(id), allow: "POST, OPTIONS".clone() })
-        }
-        return .None
-    }
-    if segs.len() == 6 && segs[3] == "comments" && segs[5] == "delete" {
-        let .Some(id) = panel_capture(segs[2].clone()) else { return .None }
-        let .Some(cid) = panel_capture(segs[4].clone()) else { return .None }
-        return .Some(PanelRoute { address: .CommentDelete(id, cid), allow: "POST, OPTIONS".clone() })
-    }
-    .None
+    (std.text.join(shape, "/"), ids)
 }
 
-fn panel_attachment_route(path: str) -> Option<PanelRoute> {
-    if !path.ends_with("/") { return .None }
-    let segs = path_segs(path)
-    if segs.len() < 4 || segs[0] != "tasks" { return .None }
-    let pk = panel_path_id(segs[1].clone())
-    if pk < 0 || segs[2] != "attachments" { return .None }
-    if segs.len() == 4 {
-        if segs[3] == "start" { return .Some(PanelRoute { address: .AttStart(pk), allow: "POST, OPTIONS".clone() }) }
-        if segs[3] == "finish" { return .Some(PanelRoute { address: .AttFinish(pk), allow: "POST, OPTIONS".clone() }) }
-        let aid = panel_path_id(segs[3].clone())
-        if aid >= 0 { return .Some(PanelRoute { address: .AttGet(pk, aid), allow: "GET, HEAD, OPTIONS".clone() }) }
-    }
-    if segs.len() == 5 && segs[4] == "delete" {
-        let aid = panel_path_id(segs[3].clone())
-        if aid >= 0 { return .Some(PanelRoute { address: .AttDelete(pk, aid), allow: "POST, OPTIONS".clone() }) }
-    }
-    .None
-}
-
-fn panel_slash_redirect(ctx: PageCtx, path: str) -> cf.Response needs { cf.Vars } {
-    let query = cf.Request.query_string(ctx.req.clone())
-    let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
-    res.headers.set("location", if query.len() > 0 { "${path}/?${query}" } else { "${path}/" })
-    res.headers.set("content-type", "text/html; charset=utf-8")
-    res.headers.set("content-length", "0")
-    set_vary(mut res, true, false, false)
-    security_headers(mut res, ctx.origin.clone(), false)
-    res
-}
-
-fn panel_route_options(ctx: PageCtx, mut trip: cf.Trip, allow: str) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if ctx.method != "OPTIONS" && panel_method_allowed(ctx.clone(), allow.clone()) { return .None }
-    panel_allowed_refusal(ctx, mut trip, allow)?
-}
-
-/// Every task panel and attachment address, or None for all others.
+/// Every address of the task panel and its files. None for all others.
 pub fn panel_steps(ctx: PageCtx, method: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    let path = ctx.path.clone()
-    if path.starts_with("/tasks/") {
-        if !path.ends_with("/") {
-            if panel_attachment_route("${path}/".clone()) is .Some(_) { return .Some(panel_slash_redirect(ctx, path)) }
-            return .None
-        }
-        let .Some(route) = panel_attachment_route(path) else { return .None }
-        if panel_route_options(ctx.clone(), mut trip, route.allow.clone())? is .Some(res) { return .Some(res) }
-        let response = match route.address {
-            .AttStart(id) => attachment_start_asked(ctx.clone(), mut trip, id)?,
-            .AttFinish(id) => attachment_finish_asked(ctx.clone(), mut trip, id)?,
-            .AttDelete(id, aid) => attachment_delete_asked(ctx.clone(), mut trip, id, aid)?,
-            .AttGet(id, aid) => attachment_get_asked(ctx.clone(), mut trip, id, aid)?,
-            _ => return .None,
-        }
-        return .Some(response)
-    }
-    if !path.starts_with("/board/tasks/") { return .None }
-    let .Some(route) = panel_board_route(path_segs(path)) else { return .None }
-    if panel_route_options(ctx.clone(), mut trip, route.allow.clone())? is .Some(res) { return .Some(res) }
-    let response = match route.address {
-        .ViewPanel(id) => panel_view_page(ctx.clone(), mut trip, id)?,
-        .ViewPanelEdit(id) => panel_edit_page(ctx.clone(), mut trip, id)?,
-        .PanelCreate => if method == "GET" { panel_create_page(ctx.clone(), mut trip)? } else { panel_create_asked(ctx.clone(), mut trip)? },
-        .PanelUpdate(id) => panel_update_asked(ctx.clone(), mut trip, id)?,
-        .TaskMove(id) => panel_move_asked(ctx.clone(), mut trip, id)?,
-        .TaskDelete(id) => panel_delete_asked(ctx.clone(), mut trip, id)?,
-        .TaskWorkspace(id) => panel_workspace_asked(ctx.clone(), mut trip, id)?,
-        .Dependency(id) => panel_dependency_asked(ctx.clone(), mut trip, id)?,
-        .CommentCreate(id) => panel_comment_create_asked(ctx.clone(), mut trip, id)?,
-        .CommentDelete(id, cid) => panel_comment_delete_asked(ctx.clone(), mut trip, id, cid)?,
+    let (address, ids) = numbered_address(ctx.path)
+    let task = if ids.len() > 0 { ids[0] } else { 0 }
+    let item = if ids.len() > 1 { ids[1] } else { 0 }
+    let answer = match (address, method) {
+        ("board/tasks/panel/create", "GET") => new_task_page(ctx, mut trip)?,
+        ("board/tasks/panel/create", "POST") => new_task_asked(ctx, mut trip)?,
+        ("board/tasks/panel/create", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
+        ("board/tasks/#/panel", "GET") => task_page(ctx, mut trip, task)?,
+        ("board/tasks/#/panel/edit", "GET") => edit_task_page(ctx, mut trip, task)?,
+        ("tasks/#/attachments/#", "GET") => task_file_page(ctx, mut trip, task, item)?,
+        ("board/tasks/#/panel" | "board/tasks/#/panel/edit" | "tasks/#/attachments/#", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("board/tasks/#/panel/update", "POST") => edit_task_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/move", "POST") => set_status_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/delete", "POST") => delete_task_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/workspace", "POST") => move_task_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/dependencies", "POST") => link_task_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/comments", "POST") => new_comment_asked(ctx, mut trip, task)?,
+        ("board/tasks/#/comments/#/delete", "POST") => delete_comment_asked(ctx, mut trip, task, item)?,
+        ("tasks/#/attachments/start", "POST") => start_file_asked(ctx, mut trip, task)?,
+        ("tasks/#/attachments/finish", "POST") => finish_file_asked(ctx, mut trip, task)?,
+        ("tasks/#/attachments/#/delete", "POST") => delete_file_asked(ctx, mut trip, task, item)?,
+        ("board/tasks/#/panel/update" | "board/tasks/#/move" | "board/tasks/#/delete" | "board/tasks/#/workspace"
+            | "board/tasks/#/dependencies" | "board/tasks/#/comments" | "board/tasks/#/comments/#/delete"
+            | "tasks/#/attachments/start" | "tasks/#/attachments/finish" | "tasks/#/attachments/#/delete", _) => other_method(ctx, "POST, OPTIONS"),
         _ => return .None,
     }
-    .Some(response)
+    .Some(answer)
+}
+
+test "an address says what it is about and with which numbers" {
+    assert numbered_address("/board/tasks/12/comments/7/delete/") == ("board/tasks/#/comments/#/delete", [12, 7])
+    assert numbered_address("/board/tasks/panel/create/") == ("board/tasks/panel/create", [])
 }

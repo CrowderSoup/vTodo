@@ -1,78 +1,51 @@
-/// What a changed task changes on the page beside its panel: My work, the Calendar, the List or the Board.
+/// The page around the panel, which shows a changed task too.
 namespace vtodo
 
-pub enum PanelViewKind { Board, List, MyWork, Calendar }
+pub enum PanelPage { Board, List, MyWork, Calendar }
 
-/// The view a panel form was opened from, by the page's address.
-pub fn panel_view_of(referer: str) -> PanelViewKind {
-    let page_path = path_of_url(referer)
-    if page_path == "/list/" { return .List }
-    if page_path == "/my-work/" { return .MyWork }
-    if page_path == "/calendar/" { return .Calendar }
-    .Board
+/// The page that the panel is on.
+pub fn panel_page(ctx: PageCtx) -> PanelPage {
+    match path_of_url(ctx.page_url) { "/list/" => .List, "/my-work/" => .MyWork, "/calendar/" => .Calendar, _ => .Board }
 }
 
-fn panel_kind_of(view: PanelViewKind) -> islands.tasks.ViewKind {
-    match view { .List => .List, _ => .Board }
-}
+fn Visit.calendar_shown(v: Visit) -> CalendarState { calendar_state(calendar_view_at(v.ctx.page_url), v.today) }
 
-fn panel_page_ws(v: Visit) -> sql.Query { task_ref_id(v.active.id) }
-
-/// The questions after a write that draw the page beside the panel.
-pub fn panel_page_queries(v: Visit, view: PanelViewKind) -> Vec<sql.Query> {
-    match view {
+/// The questions for `read_page`.
+pub fn Visit.ask_page(v: Visit) -> Vec<sql.Query> {
+    let mine = v.my_work_scope()
+    let me = v.visitor.id
+    match panel_page(v.ctx) {
         .MyWork => {
-            let mine = v.my_work_scope()
-            let soon = date_add_days(v.today.clone(), 7)
-            [
-                ask_my_work_groups(v.visitor.id, mine.clone(), v.today.clone(), soon.clone()),
-                ask_later_count(v.visitor.id, mine, soon),
-            ]
+            let soon = date_add_days(v.today, 7)
+            [ask_my_work_groups(me, mine, v.today, soon), ask_later_count(me, mine, soon)]
         },
-        .Calendar => {
-            let state = calendar_state(calendar_view_at(v.ctx.page_url.clone()), v.today.clone())
-            calendar_queries(v.visitor.id, v.my_work_scope(), v.active.id, state)
-        },
-        _ => {
-            let ws = panel_page_ws(v)
-            [
-                ask_page_board(ws.clone()), ask_page_member(ws.clone(), session_person(v.ctx.clone())),
-                ask_statuses_in_workspace(ws.clone()), ask_fields(ws.clone()), ask_page_users(ws.clone()),
-                ask_projects_all(ws.clone()), ask_page_saved(ws.clone()), ask_page_tasks(ws.clone()),
-                ask_page_blockers(ws.clone()), ask_page_attachments(ws),
-            ]
-        },
+        .Calendar => calendar_queries(me, mine, v.active.id, v.calendar_shown()),
+        .List | .Board => list_questions(v.ctx, sql"SELECT ${v.active.id}"),
     }
 }
 
-/// Reads those answers and gives the hex bytes of the island's page answer.
-pub fn panel_page_value(v: Visit, view: PanelViewKind, mut a: cf.Answers) -> str fails { cf.Stop } {
-    match view {
+/// The bytes of the page's own answer, in hex.
+pub fn Visit.read_page(v: Visit, mut a: cf.Answers) -> str fails { cf.Stop } {
+    let mine = v.my_work_scope()
+    let page = panel_page(v.ctx)
+    match page {
         .MyWork => {
             let rows = a.rows<MyWorkRow>()?
             let later = if a.first<CountRow>()? is .Some(c) { c.n } else { 0 }
-            let mine = v.my_work_scope()
-            my_work_update(my_work_of(rows, later, mine.writable.clone(), v.today.clone()))
+            my_work_update(my_work_of(rows, later, mine.writable, v.today))
         },
         .Calendar => {
-            let state = calendar_state(calendar_view_at(v.ctx.page_url.clone()), v.today.clone())
-            let rows = a.rows<MyWorkRow>()?
+            let tasks = [my_work_task(row, mine.writable) for row in a.rows<MyWorkRow>()?]
             let undated = if a.first<CalendarCount>()? is .Some(c) { c.n } else { 0 }
             let statuses = a.rows<CalendarStatus>()?
-            let mine = v.my_work_scope()
-            let tasks: Vec<MyWorkTask> = []
-            for i in 0..rows.len() { tasks.push(my_work_task(rows[i].clone(), mine.writable.clone())) }
-            let cal = calendar_of(mine, v.sorted_projects(), v.active.can_write(), v.today.clone(), state, tasks, undated, statuses)
-            calendar_update(cal)
+            calendar_update(calendar_of(mine, v.sorted_projects(), v.active.can_write(), v.today, v.calendar_shown(), tasks, undated, statuses))
         },
-        _ => {
-            let board_opt = a.first<BoardRow>()?
-            let _member = a.first<ListMemberRow>()?
-            let .Some(board) = board_opt else { return "".clone() }
-            let rows = read_list_rows(board.clone(), mut a)?
-            let filter = filter_from_session(Visit.session_doc(v.clone()), board.id)
-            let (page, _) = list_page_and_shell(v, rows, filter, panel_kind_of(view), v.today.clone())
-            std.enc.hex_str(web.encode(islands.tasks.Answer.Page(page)))
+        .List | .Board => {
+            let (board, _) = read_board(mut a)?
+            let .Some(board) = board else { return "" }
+            let rows = read_list_rows(board, mut a)?
+            let (shown, _) = list_page_and_shell(v, rows, filter_from_session(v.session_doc(), board.id), if page is .List { .List } else { .Board }, v.today)
+            std.enc.hex_str(web.encode(islands.tasks.Answer.Page(shown)))
         },
     }
 }

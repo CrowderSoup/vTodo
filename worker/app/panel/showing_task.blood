@@ -1,0 +1,188 @@
+/// A task as the panel shows it, with everything in words.
+namespace vtodo
+
+/// What the panel reads about a task.
+pub struct TaskShown {
+    pub task: TaskRow
+    pub names: TaskNamesRow
+    pub statuses: Vec<TaskStatusRow>
+    pub fields: Vec<TaskFieldRow>
+    pub people: Vec<PersonRow>
+    pub members: Vec<MemberRoleRow>
+    pub known_tags: Vec<TagRow>
+    pub files: Vec<AttachmentRow>
+    pub uploaders: Vec<AttachmentPerson>
+    pub comments: Vec<CommentAuthorRow>
+    pub history: Vec<ActivityJoinRow>
+    pub blockers: Vec<TaskLinkItem>
+    pub blocks: Vec<TaskLinkItem>
+    pub linkable: Vec<TaskRow>
+}
+
+/// Why the last link, file or comment didn't work.
+pub struct TaskProblems {
+    pub link: str = ""
+    pub file: str = ""
+    pub comment: str = ""
+}
+
+/// How much of a task's history the panel shows.
+const MOST_CHANGES: u64 = 50
+
+/// The questions about a task in the workspace `space`, for `read_task_shown`.
+pub fn ask_task_shown(task_id: i64, space: i64, now: str) -> Vec<sql.Query> {
+    let ws = sql"SELECT $space"
+    let task = task_ref_id(task_id)
+    [
+        ask_task_row_ref(task), ask_task_names(task_id, now), ask_statuses_in_workspace(ws), ask_fields(ws), ask_everybody(),
+        ask_workspace_member_roles(ws), ask_known_tags(ws), ask_attachments_for_task(task_id, ws), ask_attachment_people_for_task(task_id, ws),
+        ask_comments_with_authors(task_id), ask_task_activity(ws, task_id), ask_task_blockers_ref(task), ask_task_blocks_ref(task),
+        ask_linkable_tasks(ws, task_id),
+    ]
+}
+
+/// None when the task isn't in that workspace.
+pub fn read_task_shown(mut a: cf.Answers, space: i64) -> Option<TaskShown> fails { cf.Stop } {
+    let task = a.first<TaskRow>()?
+    let names = a.first<TaskNamesRow>()?
+    let statuses = a.rows<TaskStatusRow>()?
+    let fields = a.rows<TaskFieldRow>()?
+    let people = a.rows<PersonRow>()?
+    let members = a.rows<MemberRoleRow>()?
+    let known_tags = a.rows<TagRow>()?
+    let files = a.rows<AttachmentRow>()?
+    let uploaders = a.rows<AttachmentPerson>()?
+    let comments = a.rows<CommentAuthorRow>()?
+    let history = a.rows<ActivityJoinRow>()?
+    let blockers = a.rows<TaskLinkItem>()?
+    let blocks = a.rows<TaskLinkItem>()?
+    let linkable = a.rows<TaskRow>()?
+    let .Some(task) = task else { return .None }
+    let .Some(names) = names else { return .None }
+    if task.workspace_id != space { return .None }
+    .Some(TaskShown { task, names, statuses, fields, people, members, known_tags, files, uploaders, comments, history, blockers, blocks, linkable })
+}
+
+pub fn Visit.task_content(v: Visit, shown: TaskShown, problems: TaskProblems) -> islands.panel.Task needs { cf.Vars } {
+    let t = shown.task
+    let names = shown.names
+    let zone = tz_name(v.visitor.timezone)
+    let statuses = island_statuses(shown.statuses)
+    let (done_slug, active_slug) = page_status_slugs(statuses)
+    let row = list_task_of(t, Map.new<i64, i64>(), Map.new<i64, i64>())
+    let people = [islands.tasks.Person { id: p.id, username: p.username.clone(), display_name: p.display_name.clone(), kind: p.kind.clone() } for p in shown.people]
+    let repeats = t.recurrence_days ?? 0
+    islands.panel.Task {
+        id: t.id, title: t.title.clone(), can_write: v.active.can_write(), can_attach: uploads_enabled(), accepts: attachment_accept(),
+        status: t.status.clone(), statuses: [islands.panel.Choice { value: s.slug.clone(), label: s.name.clone() } for s in shown.statuses],
+        done: row.completed, next_status: if row.completed { or_else(t.previous_status, active_slug) } else { done_slug },
+        place: if t.project_id is .Some(id) { "project:$id" } else { "inbox:${t.workspace_id}" }, places: v.task_places(shown),
+        project: if names.project_name is .Some(name) { .Some(islands.panel.Labelled { name: name.clone(), color: names.project_color.clone() ?? "" }) } else { .None },
+        due: due_words(row, v.today),
+        due_tone: if row.completed { "success" } else if row.due_date.len() == 0 { "" } else if before(row.due_date, v.today) { "danger" } else if row.due_date == v.today { "warm" } else { "" },
+        assignee: names.assignee.clone(),
+        fields: [islands.panel.FieldFact { name: f.name.clone(), kind: f.kind.clone(), value: f.label.clone(), color: f.color.clone(), reason: f.reason.clone() }
+            for f in islands.tasks.fields_of(row, island_fields(shown.fields), people)],
+        tags: row.tags.clone(), repeats: if repeats > 0 { "Every $repeats day${s_if(repeats)}" } else { "" },
+        claimed_by: names.claimed_by.clone(), claimed_until: moment_text(t.claim_expires_at ?? "", zone, v.today),
+        completed: if row.completed { recent_day_text(t.completed_at ?? "", zone, v.today) } else { "" },
+        updated: recent_day_text(t.updated_at, zone, v.today), notes_html: md_render(t.notes),
+        links: [linked_tasks("blocked_by", "Blocked by", shown.blockers, shown.statuses), linked_tasks("blocks", "Blocks", shown.blocks, shown.statuses)],
+        linkable: ["#${other.id} ${other.title}" for other in shown.linkable],
+        files: v.task_files(shown, .None),
+        comments: [islands.panel.Comment {
+            id: c.id, author: c.author.clone(), when: moment_text(c.created_at, zone, v.today), html: md_render(c.body),
+            files: v.task_files(shown, .Some(c.id)), can_delete: v.may_delete(c.author_id),
+        } for c in shown.comments],
+        changes: history_words(shown.history, zone, v.today),
+        link_problem: problems.link.clone(), file_problem: problems.file.clone(), comment_problem: problems.comment.clone(),
+    }
+}
+
+/// Whether they may delete a file or comment that `maker` made.
+pub fn Visit.may_delete(v: Visit, maker: Option<i64>) -> bool { v.active.can_admin() || (v.active.can_write() && maker == .Some(v.visitor.id)) }
+
+fn due_words(t: islands.tasks.Task, today: str) -> str {
+    if t.due_date.len() == 0 { return "" }
+    let day = if t.due_date == today { "Today" } else { short_date(t.due_date, today) }
+    if t.due_time.len() > 0 { "$day · ${time_label(t.due_time)}" } else { day }
+}
+
+/// Where the task can go: the Inbox and the projects of each workspace that they can change.
+fn Visit.task_places(v: Visit, shown: TaskShown) -> Vec<islands.panel.ChoiceGroup> {
+    let out: Vec<islands.panel.ChoiceGroup> = []
+    for space in v.shell().project_nav {
+        if !space.can_write { continue }
+        let choices: Vec<islands.panel.Choice> = [islands.panel.Choice { value: "inbox:${space.ws_id}", label: "Inbox" }]
+        for p in space.projects { choices.push(islands.panel.Choice { value: "project:${p.id}", label: p.name.clone() }) }
+        // An archived project takes no more tasks, but this one is still in it.
+        if shown.names.project_archived == .Some(true) && shown.task.workspace_id == space.ws_id {
+            choices.push(islands.panel.Choice { value: "project:${shown.task.project_id ?? 0}", label: "${shown.names.project_name ?? ""} (archived)", disabled: true })
+        }
+        out.push(islands.panel.ChoiceGroup { label: space.name.clone(), choices })
+    }
+    out
+}
+
+/// The files of one of its comments, or those of the task itself.
+fn Visit.task_files(v: Visit, shown: TaskShown, comment: Option<i64>) -> Vec<islands.panel.File> {
+    let out: Vec<islands.panel.File> = []
+    for f in shown.files {
+        if f.comment_id != comment { continue }
+        let about = file_size_text(f.size)
+        for p in shown.uploaders {
+            if p.attachment_id == f.id && uploader_name(p.display_name, p.username) is .Some(name) { about = "$about · $name" }
+        }
+        out.push(islands.panel.File {
+            url: "/tasks/${f.task_id}/attachments/${f.id}/", name: f.original_name.clone(), about,
+            is_image: is_image(f.content_type), can_delete: v.may_delete(f.uploaded_by_id),
+        })
+    }
+    out
+}
+
+fn linked_tasks(direction: str, label: str, items: Vec<TaskLinkItem>, statuses: Vec<TaskStatusRow>) -> islands.panel.LinkGroup {
+    let tasks: Vec<islands.panel.LinkedTask> = []
+    for t in items {
+        let status = if t.is_archived { "Archived" } else { "" }
+        for s in statuses { if !t.is_archived && s.slug == t.status { status = s.name.clone() } }
+        tasks.push(islands.panel.LinkedTask { id: t.id, title: t.title.clone(), status, done: t.is_archived || t.completed_at is .Some(_) })
+    }
+    islands.panel.LinkGroup { direction: direction.clone(), label: label.clone(), tasks }
+}
+
+/// Its last changes, newest first.
+fn history_words(history: Vec<ActivityJoinRow>, zone: str, today: str) -> Vec<islands.panel.Change> {
+    let out: Vec<islands.panel.Change> = []
+    let at = history.len()
+    while at > 0 && out.len() < MOST_CHANGES {
+        at -= 1
+        let c = history[at].clone()
+        let via = match c.source { "api" => " · via API", "mcp" => " · via MCP", "system" => " · via System", _ => "" }
+        out.push(islands.panel.Change { who: or_else(uploader_name(c.dn, c.un) ?? "", "vTodo"), words: change_words(c), when: "${moment_text(c.created_at, zone, today)}$via" })
+    }
+    out
+}
+
+fn said(text: str) -> islands.panel.Words { islands.panel.Words { text: text.clone() } }
+
+fn change_words(c: ActivityJoinRow) -> Vec<islands.panel.Words> {
+    let old = islands.panel.Words { text: c.old_value.clone(), value: true }
+    let new = islands.panel.Words { text: or_else(c.new_value, "nothing"), value: true }
+    let is_blocker = c.field == "blocked_by"
+    match c.action {
+        "moved" => [said("moved this from"), old, said("to"), new],
+        "updated" if c.field == "notes" => [said("edited the notes")],
+        "updated" => {
+            let field = if c.field.starts_with("field:") { c.field_name.clone() ?? "a field" } else { c.field.replace("_", " ") }
+            if c.old_value.len() > 0 { [said("changed $field"), said("from"), old, said("to"), new] } else { [said("changed $field"), said("to"), new] }
+        },
+        "commented" => [said("commented")],
+        "comment_deleted" => [said("deleted a comment")],
+        "attached" => [said("attached"), new],
+        "attachment_deleted" => [said("deleted the file"), old],
+        "linked" => [said(if is_blocker { "marked this blocked by" } else { "marked this as blocking" }), new],
+        "unlinked" => [said(if is_blocker { "removed the blocker" } else { "stopped this blocking" }), old],
+        action => [said("$action this task")],
+    }
+}

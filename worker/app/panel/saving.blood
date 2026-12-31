@@ -1,0 +1,93 @@
+/// Opening a task or its form, and saving that form.
+namespace vtodo
+
+/// GET /board/tasks/ID/panel/
+pub fn task_page(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    v.send_task(mut trip, task_id, TaskProblems {})?
+}
+
+/// GET /board/tasks/ID/panel/edit/
+pub fn edit_task_page(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    v.send_edit_form(mut trip, task_id, Posted {}, "")?
+}
+
+fn Visit.send_edit_form(v: Visit, mut trip: cf.Trip, task_id: i64, p: Posted, problem: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let a = trip.ask(v.ask_shown(task_id))?
+    let shown = v.shown(mut a)?
+    v.send_form(mut trip, v.edit_form(shown, p, problem))?
+}
+
+/// GET /board/tasks/panel/create/
+pub fn new_task_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx)
+    let (v, a) = visit(ctx, mut trip, ask_new_task_form(asked_workspace(ctx), p))?
+    v.send_form(mut trip, v.new_task_form(read_new_task_form(mut a)?, p, ""))?
+}
+
+/// Why a form wasn't saved, in words for its reader.
+fn form_problem(no: Refused) -> str {
+    match no.name {
+        "title" if no.message.contains("blank") => "Add a title before creating the task.",
+        "assignee" => "Pick someone who can work in this workspace.",
+        "project" => "Pick a project in this workspace.",
+        "due_date" => "Enter a valid due date.",
+        _ => no.message.clone(),
+    }
+}
+
+/// POST /board/tasks/panel/create/
+pub fn new_task_asked(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx)
+    let (v, a) = visit(ctx, mut trip, ask_new_task_form(asked_workspace(ctx), p))?
+    v.must_write()?
+    let read = read_new_task_form(mut a)?
+    let (field_values, field_reasons) = p.fields([f.id for f in read.task.fields])
+    let input = TaskNewInput {
+        actor_id: v.visitor.id, workspace_id: v.active.id, source: "web", now: request_time(ctx.req),
+        title: .Set(p.text("title")), notes: p.raw("notes"), status: if lane_status(p.text("lane"), read.task.statuses) is .Some(s) { s.slug } else { "" },
+        due_date: p.text("due_date"), recurrence_days: if p.number_patch("recurrence_days") is .Set(days) { .Some(days) } else { .None },
+        recurrence_from: .Some(p.or("recurrence_from", "completion")), tags: json_strings(comma_words(p.raw("tags"))),
+        project_id: parse_int(p.text("project"), 0), assignee_id: parse_int(p.text("assignee"), 0), field_values, field_reasons,
+    }
+    let plan = try { plan_new_task(read.task, input, mut trip)? } catch { no => return v.send_form(mut trip, v.new_task_form(read, p, form_problem(no)))? }
+    let writes = plan.writes
+    writes.push(keep_notes_as_typed(plan.row.id, p.raw("notes")))
+    // It goes to the top of its lane.
+    writes.push(sql"UPDATE ${TaskRow.table()} SET ${TaskRow.c().order} = 0 WHERE id = ${plan.row.id}")
+    v.change(mut trip, [v.active.clone()], [], writes, plan.row.id)?
+}
+
+/// Spaces at the start of notes can mean something in Markdown, and the other ways to save them take those off.
+fn keep_notes_as_typed(task_id: i64, notes: str) -> sql.Query {
+    sql"UPDATE ${TaskRow.table()} SET ${TaskRow.c().notes} = $notes WHERE id = $task_id"
+}
+
+/// POST /board/tasks/ID/panel/update/
+pub fn edit_task_asked(ctx: PageCtx, mut trip: cf.Trip, task_id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let p = posted(ctx).changed()
+    let edit = TaskEdit {
+        task_id, source: "web", now: request_time(ctx.req), now_epoch: ctx.now_ms / 1000,
+        title: if p.has("title") { .Some(p.text("title")) } else { .None }, notes: if p.has("notes") { .Some(p.raw("notes")) } else { .None },
+        due_date: p.patch("due_date"), recurrence_days: p.number_patch("recurrence_days"),
+        recurrence_from: if p.has("recurrence_from") { .Some(p.text("recurrence_from")) } else { .None },
+        tags: if p.has("tags") { .Some(json_strings(comma_words(p.raw("tags")))) } else { .None }, assignee_id: p.number_patch("assignee"),
+    }
+    let (v, a) = visit(ctx, mut trip, ask_edit_task(edit, asked_workspace(ctx)))?
+    v.must_write()?
+    let read = read_edit_task_answers(mut a)?
+    let (field_values, field_reasons) = p.fields([f.id for f in read.extras.fields])
+    edit.actor_id = v.visitor.id
+    edit.workspace_id = v.active.id
+    edit.local_date = v.today.clone()
+    edit.field_values = field_values
+    edit.field_reasons = field_reasons
+    let plan = try { plan_edit_task(read, edit, mut trip)? } catch { no => {
+        if no.status == 404 { fail missing(ctx) }
+        return v.send_edit_form(mut trip, task_id, p, form_problem(no))?
+    } }
+    let writes = plan.writes
+    if p.has("notes") { writes.push(keep_notes_as_typed(task_id, p.raw("notes"))) }
+    v.change(mut trip, if edit_touches_space(edit) { [v.active.clone()] } else { [] }, [plan.row.at()], writes, task_id)?
+}

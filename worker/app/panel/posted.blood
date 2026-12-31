@@ -1,0 +1,74 @@
+/// What the forms of the task panel send.
+namespace vtodo
+
+/// The inputs of a form, or the parts of an address's query.
+pub struct Posted { priv pairs: Vec<QueryPair> = [] }
+
+pub fn posted(ctx: PageCtx) -> Posted {
+    Posted { pairs: query_pairs(if ctx.method == "POST" { form_text(ctx.req) } else { ctx.query.clone() }) }
+}
+
+pub fn Posted.has(p: Posted, name: str) -> bool { query_get(p.pairs, name) is .Some(_) }
+
+/// The last value with that name, as it was typed.
+pub fn Posted.raw(p: Posted, name: str) -> str { query_get(p.pairs, name) ?? "" }
+
+pub fn Posted.text(p: Posted, name: str) -> str { vsuite.trim(p.raw(name)) }
+
+/// Every value with that name.
+pub fn Posted.all(p: Posted, name: str) -> Vec<str> { [x.val.clone() for x in p.pairs if x.key == name && x.val.len() > 0] }
+
+/// What was typed, or `saved` when the form didn't have that input.
+pub fn Posted.or(p: Posted, name: str, saved: str) -> str { query_get(p.pairs, name) ?? saved.clone() }
+
+/// The change that an input asks for. An empty one clears.
+pub fn Posted.patch(p: Posted, name: str) -> std.FieldPatch<str> {
+    if !p.has(name) { return .Unchanged }
+    let text = p.text(name)
+    if text.len() == 0 { .Clear } else { .Set(text) }
+}
+
+/// The same for a number. What isn't one becomes -1, which no task can have.
+pub fn Posted.number_patch(p: Posted, name: str) -> std.FieldPatch<i64> {
+    match p.patch(name) { .Unchanged => .Unchanged, .Clear => .Clear, .Set(text) => .Set(parse_ascii_i64(text) ?? -1) }
+}
+
+/// The words between commas.
+pub fn comma_words(text: str) -> Vec<str> { [vsuite.trim(part) for part in text.split(",") if vsuite.trim(part).len() > 0] }
+
+/// The values of the workspace's own fields and the reasons for them, as JSON objects. None when there are none.
+pub fn Posted.fields(p: Posted, ids: Vec<i64>) -> (Option<str>, Option<str>) {
+    let values: Vec<(str, str)> = []
+    let reasons: Vec<(str, str)> = []
+    for id in ids {
+        if !p.has("field_f$id") { continue }
+        values.push(("f$id", json_str(p.text("field_f$id"))))
+        let why = p.text("field_reason_f$id")
+        if why.len() > 0 { reasons.push(("f$id", json_str(why))) }
+    }
+    (if values.len() > 0 { .Some(json_obj(values)) } else { .None }, if reasons.len() > 0 { .Some(json_obj(reasons)) } else { .None })
+}
+
+/// Only what the person changed: `was` has the values that the form was opened with. So saving doesn't undo what somebody
+/// else changed in the meantime. A field also counts as changed when there is a new reason for it.
+pub fn Posted.changed(p: Posted) -> Posted {
+    let .Some(was) = parse_json(p.raw("was")) else { return p.clone() }
+    Posted { pairs: [x.clone() for x in p.pairs if !p.is_same(x.key, was)] }
+}
+
+fn Posted.is_same(p: Posted, name: str, was: std.json.Value) -> bool {
+    let .Some(.Str { value }) = json_find(was, name) else { return false }
+    if name.starts_with("field_f") && p.text(name.replace("field_f", "field_reason_f")).len() > 0 { return false }
+    if name == "tags" { return comma_words(value) == comma_words(p.raw(name)) }
+    // A browser writes line ends its own way, and a textarea drops the first one that it is given.
+    let before = value.replace("\r\n", "\n")
+    let now = p.raw(name).replace("\r\n", "\n")
+    before == now || before == "\n$now"
+}
+
+test "only what was changed in a form counts" {
+    let was = json_obj([("title", json_str("A")), ("tags", json_str("x, y")), ("notes", json_str("one\ntwo")), ("field_f1", json_str("a")), ("field_f2", json_str("b"))])
+    let p = Posted { pairs: [QueryPair { key: "was", val: was }, QueryPair { key: "title", val: "B" }, QueryPair { key: "tags", val: "x,y" },
+        QueryPair { key: "notes", val: "one\r\ntwo" }, QueryPair { key: "field_f1", val: "a" }, QueryPair { key: "field_f2", val: "b" }, QueryPair { key: "field_reason_f2", val: "why" }] }.changed()
+    assert p.has("title") && !p.has("tags") && !p.has("notes") && !p.has("field_f1") && p.has("field_f2")
+}
