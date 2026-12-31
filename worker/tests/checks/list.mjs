@@ -3,12 +3,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 import { askLoad, askFilter, askAddTag, askExcludeTag, askLayout, askGroupToggle, askLaneHide, askSavedSave, askSavedLoad, askSavedDelete, askArchiveDone, askMove, askDelete, askReorder, askBulk } from "../tasks_ask.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC" }, rows: statementsOf(fixture) });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC" }, rows: statementsOf(fixture) });
 const one = (sql, ...params) => db.prepare(sql).bind(...params).first();
 const all = (sql, ...params) => db.prepare(sql).bind(...params).all();
 const cookieOf = (who) => (who ? { cookie: `__Host-sessionid=browser-${who}` } : {});

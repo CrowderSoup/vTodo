@@ -5,8 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { Response as Answer } from "miniflare";
-import { startD1, statementsOf } from "../d1.mjs";
-import { offline } from "../local.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud";
 const NOW = 1793519100;
@@ -96,8 +95,7 @@ const server = http.createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const issuer = `https://127.0.0.1:${server.address().port}`;
 
-const { mf, db } = await startD1({
-	outside: offline.outboundService.handler,
+const { mf, db } = await start({
 	env: {
 		SECRET_KEY: "d1-check-secret",
 		VTODO_PUBLIC_URL: ORIGIN,

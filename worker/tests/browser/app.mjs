@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { test as base, expect } from "@playwright/test";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 export { expect };
 /** Sunday 1 November 2026, 1:45 at night in Denver: the day the clocks go back. */
@@ -43,7 +43,7 @@ async function others() {
 export const test = base.extend({
 	server: [async ({}, use, info) => {
 		const other = await others(), port = 8930 + info.parallelIndex, url = `http://127.0.0.1:${port}`;
-		const { mf, db } = await startD1({
+		const { mf, db } = await start({
 			port,
 			env: {
 				SECRET_KEY: "browser-tests-only", VTODO_PUBLIC_URL: url, VTODO_OLD_ORIGIN: "http://old.localhost", VTODO_OLD_MCP_ORIGIN: "http://mcp.old.localhost",
@@ -55,8 +55,8 @@ export const test = base.extend({
 		});
 		const { results: tables } = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf%' ESCAPE '\\'").all();
 		const fixture = statementsOf(fs.readFileSync(new URL("fixture.sql", import.meta.url), "utf8"));
-		const start = ["PRAGMA defer_foreign_keys = ON", ...tables.map(({ name }) => `DELETE FROM "${name}"`), ...fixture];
-		await use({ url, reset: () => db.batch(start.map((s) => db.prepare(s))) });
+		const fresh = ["PRAGMA defer_foreign_keys = ON", ...tables.map(({ name }) => `DELETE FROM "${name}"`), ...fixture];
+		await use({ url, reset: () => db.batch(fresh.map((s) => db.prepare(s))) });
 		await mf.dispose();
 		await other.stop();
 	}, { scope: "worker", timeout: 90_000 }],

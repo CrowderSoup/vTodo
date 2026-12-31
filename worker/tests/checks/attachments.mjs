@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import { startD1 } from "../d1.mjs";
+import { start } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 let nextId = 1;
@@ -80,7 +80,7 @@ const seed = [
 	`INSERT INTO authtoken_token (key,created,user_id) VALUES ('tok1','2026-01-01T00:00:00Z',1)`,
 	`INSERT INTO attachments_attachment (id,file_id,original_name,content_type,size,created_at,task_id,uploaded_by_id,workspace_id,vupload_owner) VALUES (500,'11111111-1111-4111-8111-111111111111','seed.txt','text/plain',10,'2026-01-01T00:00:00Z',100,1,10,'workspace:10')`,
 ];
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN, VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-key" }, rows: seed, outside });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN, VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-key" }, rows: seed, outside });
 const send = (method, path, body, headers = {}) => mf.dispatchFetch(ORIGIN + path, {
 	method, body: body === undefined ? undefined : typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body), redirect: "manual",
 	headers: { "x-vtodo-now": String(NOW), origin: ORIGIN, "sec-fetch-site": "same-origin", authorization: "Token tok1", ...(body && typeof body !== "string" && !Buffer.isBuffer(body) ? { "content-type": "application/json" } : {}), ...headers },
@@ -192,7 +192,7 @@ try {
 } finally { await mf.dispose(); }
 
 // Uploads off: lists and metadata still answer, creating and downloading don't.
-const off = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: seed, outside });
+const off = await start({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: seed, outside });
 try {
 	const sendOff = (method, path, body, headers = {}) => off.mf.dispatchFetch(ORIGIN + path, { method, body: body === undefined ? undefined : JSON.stringify(body), redirect: "manual", headers: { "x-vtodo-now": String(NOW), origin: ORIGIN, "sec-fetch-site": "same-origin", authorization: "Token tok1", ...(body ? { "content-type": "application/json" } : {}), ...headers } });
 	let r = await sendOff("GET", "/api/v1/tasks/100/attachments/");

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud";
 const NOW = 1793519100;
@@ -17,7 +17,7 @@ const basic = (id, secret) => {
 };
 const formHeaders = { "content-type": "application/x-www-form-urlencoded" };
 
-const { mf, db } = await startD1({
+const { mf, db } = await start({
 	env: {
 		SECRET_KEY: "oauth-check-secret",
 		VTODO_PUBLIC_URL: ORIGIN,

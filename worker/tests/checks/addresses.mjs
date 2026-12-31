@@ -1,10 +1,10 @@
 // Which address answers what: the old ones send people on and keep answering programs, an unknown one gets nothing, and
 // only our own pages can send a form.
 import assert from "node:assert/strict";
-import { startD1 } from "../d1.mjs";
+import { start } from "../local.mjs";
 
 const NEW = "https://todo.crowder.cloud", OLD = "https://vtodo.crowdersoup.com", MCP = "https://mcp.vtodo.crowdersoup.com";
-const { mf } = await startD1({ env: { SECRET_KEY: "addresses", ANDROID_APP_LINK_FINGERPRINTS: "aa:bb, " } });
+const { mf } = await start({ env: { SECRET_KEY: "addresses", ANDROID_APP_LINK_FINGERPRINTS: "aa:bb, " } });
 const ask = (url, options = {}) => mf.dispatchFetch(url, { redirect: "manual", ...options });
 const status = async (url, options) => (await ask(url, options)).status;
 try {

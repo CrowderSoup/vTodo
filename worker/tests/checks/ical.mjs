@@ -1,7 +1,7 @@
 // iCalendar import on D1: files as large as the app promises, dry runs, a repeated file and two imports at once.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { startD1 } from "../d1.mjs";
+import { start } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -12,7 +12,7 @@ const seed = [
 	`INSERT INTO tasks_taskstatus (name,slug,"order",color,is_done,workspace_id) VALUES ('To Do','todo',0,'',0,10),('Done','done',1,'',1,10)`,
 	`INSERT INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess")}','{"user_id":1,"active_workspace_id":10}','2030-01-01T00:00:00Z')`,
 ];
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: seed });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: seed });
 const send = (method, path, body, headers = {}) => mf.dispatchFetch(ORIGIN + path, {
 	method, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body), redirect: "manual",
 	headers: { "x-vtodo-now": String(NOW), origin: ORIGIN, "sec-fetch-site": "same-origin", cookie: "__Host-sessionid=sess", ...(body && typeof body !== "string" ? { "content-type": "application/json" } : {}), ...headers },

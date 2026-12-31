@@ -1,12 +1,12 @@
 // The REST API on D1: what protects somebody, what a repeated request does, and each flow once.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
 const env = { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret" };
-const { mf, db } = await startD1({ env, rows: statementsOf(fixture) });
+const { mf, db } = await start({ env, rows: statementsOf(fixture) });
 const one = (sql, ...args) => db.prepare(sql).bind(...args).first();
 const all = async (sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 const tok = (who) => `Token ${`token-${who}-`.padEnd(40, "a")}`;

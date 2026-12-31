@@ -1,14 +1,13 @@
-// Cloudflare D1 limits, shared by the local stand-ins in vUpload, vHub, vPages and the move tools.
-// Documented limits: SQL statement 100,000 bytes; value or row 2,000,000 bytes; 100 bound
+// Cloudflare's limits for D1, which Miniflare doesn't have (https://developers.cloudflare.com/d1/platform/limits/):
+// SQL statement 100,000 bytes; value or row 2,000,000 bytes; 100 bound
 // parameters; at most 5 SELECTs in one UNION; LIKE/GLOB patterns at most 50 bytes.
-export const D1_LIMITS = {
+const D1_LIMITS = {
 	sqlBytes: 100_000,
 	valueBytes: 2_000_000,
 	params: 100,
 	unionSelects: 5,
 	likeBytes: 50,
 };
-export const OBJECT_LIMITS = { valueBytes: 2_000_000, requestBytes: 30_000_000 };
 
 function fail(message) {
 	const e = new Error("D1_ERROR: " + message);
@@ -16,25 +15,7 @@ function fail(message) {
 	throw e;
 }
 
-export function checkDOValueBytes(label, bytes) {
-	if (bytes > OBJECT_LIMITS.valueBytes) throw new Error(`Durable Object ${label} is ${bytes} bytes; the limit is ${OBJECT_LIMITS.valueBytes}`);
-}
-
-export function checkDORowValues(values) {
-	let total = 0;
-	for (const v of values) {
-		const b = v instanceof Uint8Array || v instanceof ArrayBuffer ? v.byteLength : typeof v === "string" ? Buffer.byteLength(v, "utf8") : 0;
-		checkDOValueBytes("value", b);
-		total += b;
-	}
-	if (total > OBJECT_LIMITS.valueBytes) throw new Error(`Durable Object row is ${total} bytes; the limit is ${OBJECT_LIMITS.valueBytes}`);
-}
-
-export function checkDOValueRows(rows) {
-	for (const row of rows) checkDORowValues(row);
-}
-
-export function valueBytes(v) {
+function valueBytes(v) {
 	if (v === null || v === undefined) return 0;
 	if (typeof v === "string") return Buffer.byteLength(v, "utf8");
 	if (v instanceof ArrayBuffer) return v.byteLength;
@@ -54,7 +35,7 @@ function rowBytes(row) {
 	return valueBytes(row);
 }
 
-export function checkD1Params(params) {
+function checkD1Params(params) {
 	if (!Array.isArray(params)) return;
 	if (params.length > D1_LIMITS.params) fail(`query has ${params.length} parameters; the limit is ${D1_LIMITS.params}`);
 	let total = 0;
@@ -66,7 +47,7 @@ export function checkD1Params(params) {
 	if (total > D1_LIMITS.valueBytes) fail(`row values are ${total} bytes; the limit is ${D1_LIMITS.valueBytes}`);
 }
 
-export function checkD1Rows(rows) {
+function checkD1Rows(rows) {
 	if (rows === null || rows === undefined) return;
 	const list = Array.isArray(rows) ? rows : [rows];
 	for (const row of list) {
@@ -164,7 +145,7 @@ function sqlTokens(sql) {
 	return out;
 }
 
-export function checkD1Sql(sql, params = []) {
+function checkD1Sql(sql, params = []) {
 	if (typeof sql !== "string") return;
 	const bytes = Buffer.byteLength(sql, "utf8");
 	if (bytes > D1_LIMITS.sqlBytes) fail(`SQL statement is ${bytes} bytes; the limit is ${D1_LIMITS.sqlBytes}`);
@@ -234,8 +215,8 @@ function wrapStatement(stmt, sql, params) {
 	});
 }
 
-export function wrapD1(db) {
-	if (!db) return db;
+/** The database, with the limits in front of it. */
+export function limited(db) {
 	return new Proxy(db, {
 		get(target, prop) {
 			if (prop === "prepare") return (sql) => { checkD1Sql(sql); return wrapStatement(target.prepare(sql), sql, []); };
@@ -250,18 +231,6 @@ export function wrapD1(db) {
 				if (Array.isArray(out)) for (const item of out) if (item && Array.isArray(item.results)) checkD1Rows(item.results);
 				return out;
 			};
-			const v = Reflect.get(target, prop, target);
-			return typeof v === "function" ? v.bind(target) : v;
-		},
-	});
-}
-
-export function wrapD1Env(env) {
-	if (!env || !env.DB) return env;
-	const db = wrapD1(env.DB);
-	return new Proxy(env, {
-		get(target, prop) {
-			if (prop === "DB") return db;
 			const v = Reflect.get(target, prop, target);
 			return typeof v === "function" ? v.bind(target) : v;
 		},

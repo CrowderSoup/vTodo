@@ -1,4 +1,4 @@
-// Makes build/: the Worker's module (steps.wasm) and the browser's (islands.wasm) from the Blood code, and the static files.
+// Makes build/: the Worker's module (worker.wasm) and the browser's (islands.wasm) from the Blood code, and the static files.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, renameSync } from "node:fs";
 import path from "node:path";
@@ -16,4 +16,4 @@ mkdirSync(build, { recursive: true });
 compile("vtodo_browser", "islands.wasm", "--opt", "z", "--lto", "full");
 // Takes islands.wasm along, and tells the Blood code the names of the files, so it goes before the Worker's module.
 execFileSync(process.execPath, [path.join(import.meta.dirname, "static.mjs")], { stdio: "inherit" });
-compile("vtodo_steps", "steps.wasm", "--opt", "z", "--lto", "full");
+compile("vtodo_worker", "worker.wasm", "--opt", "z", "--lto", "full");

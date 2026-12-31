@@ -1,13 +1,13 @@
 // Calendar on D1: somebody else changes the task between reading and writing a reschedule.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 import { askReschedule } from "../ask.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const NOW_ISO = "2026-11-01T07:45:00Z";
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: statementsOf(fixture) });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: statementsOf(fixture) });
 const one = (sql, ...params) => db.prepare(sql).bind(...params).first();
 const ask = (body, headers = {}) => mf.dispatchFetch(`${ORIGIN}/calendar/`, {
 	method: "POST", body, headers: { cookie: "__Host-sessionid=browser-owner", origin: ORIGIN, "x-vtodo-now": String(NOW), ...headers },

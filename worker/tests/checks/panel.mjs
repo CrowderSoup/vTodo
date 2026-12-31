@@ -2,8 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
-import { startD1, statementsOf } from "../d1.mjs";
-import { offline } from "../local.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
@@ -61,9 +60,9 @@ async function outside(request) {
 		const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
 		return fetch(`${base}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body, redirect: "manual" });
 	}
-	return offline.outboundService.handler(request);
+	return new Response("tests stay on this machine", { status: 599 });
 }
-const { mf, db } = await startD1({
+const { mf, db } = await start({
 	env: { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret", VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-key" },
 	rows: statementsOf(fixture), outside,
 });

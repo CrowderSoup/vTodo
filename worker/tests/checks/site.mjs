@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const ownerKey = crypto.createHash("sha256").update("browser-owner").digest("hex");
@@ -14,7 +14,7 @@ async function outside(request) {
 	mail.push({ body });
 	return new Response("{}", { status: JSON.stringify(body.to).includes("fail") ? 500 : 200 });
 }
-const { mf, db } = await startD1({
+const { mf, db } = await start({
 	outside,
 	env: { SECRET_KEY: "site-check-secret", VTODO_PUBLIC_URL: ORIGIN, ADMIN_EMAILS: "owner@example.test", RESEND_KEY: "test-key", DEFAULT_FROM_EMAIL: "vTodo <todo@example.test>" },
 	rows: statementsOf(fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8")),

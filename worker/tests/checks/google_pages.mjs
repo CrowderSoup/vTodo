@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import { startD1 } from "../d1.mjs";
+import { start } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const KEY = "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=";
@@ -44,7 +44,7 @@ const seed = [
 	`INSERT INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess1")}','{"user_id":1}','2030-01-01T00:00:00Z')`,
 	`INSERT INTO django_session (session_key,session_data,expire_date) VALUES ('${sha("sess2")}','{"user_id":2}','2030-01-01T00:00:00Z')`,
 ];
-const { mf, db } = await startD1({
+const { mf, db } = await start({
 	env: { VTODO_PUBLIC_URL: ORIGIN, GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "csec", GOOGLE_AUTH_URL: `${base}/auth`, GOOGLE_TOKEN_URL: `${base}/token`, GOOGLE_REVOKE_URL: `${base}/revoke`, GOOGLE_CALENDAR_API_BASE: `${base}/api`, INTEGRATIONS_ENCRYPTION_KEY: KEY },
 	rows: seed,
 });

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { startD1 } from "../d1.mjs";
+import { start } from "../local.mjs";
 
 const NOW = 1800000000; // 2027-01-15T08:00:00Z
 const KEY = "Iy62WAnP2VIiKdr-GOS2ColKJoR09ph2kBvVv1OdZ88=";
@@ -46,7 +46,7 @@ const person = (id, zone, calendar, token) => [
 ];
 const task = (id, space, title, day, time = "NULL", minutes = "NULL", status = "todo") => `INSERT INTO tasks_task (id,title,notes,status,"order",due_date,tags,created_at,updated_at,is_archived,recurrence_from,previous_status,due_time,duration_minutes,workspace_id,ical_uid,field_values,field_reasons) VALUES (${id},'${title}','','${status}',0,${day},'[]','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',0,'due','',${time},${minutes},${space},'uid-${id}','{}','{}')`;
 
-const { mf, db } = await startD1({
+const { mf, db } = await start({
 	outside,
 	env: { VTODO_PUBLIC_URL: "https://todo.crowder.cloud", HEARTBEAT_URL: "https://monitor.test/beat", VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-key", INTEGRATIONS_ENCRYPTION_KEY: KEY, GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "sec", GOOGLE_TOKEN_URL: "https://google.test/token", GOOGLE_CALENDAR_API_BASE: "https://google.test/api" },
 	rows: [

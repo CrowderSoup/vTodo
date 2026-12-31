@@ -1,12 +1,12 @@
 // My work on D1: ticking a task off while somebody else changes the same task.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 import { askWorkComplete, askWorkRefresh } from "../ask.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: statementsOf(fixture) });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN }, rows: statementsOf(fixture) });
 const one = (sql) => db.prepare(sql).first();
 const ask = (body, headers = {}) => mf.dispatchFetch(`${ORIGIN}/my-work/`, {
 	method: "POST", body, headers: { cookie: "__Host-sessionid=browser-owner", origin: ORIGIN, "x-vtodo-now": String(NOW), ...headers },

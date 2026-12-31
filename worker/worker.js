@@ -1,6 +1,7 @@
 // vTodo is written in Blood, and blood-web's Worker runs it. This only connects the two to Cloudflare, which serves
 // /static/ itself (wrangler.config.ts).
-import module from "./build/steps.wasm";
+import { DurableObject } from "cloudflare:workers";
+import module from "./build/worker.wasm";
 import { createWorker } from "./host/blood-worker.js";
 
 /** Asks vUpload, which only our own Workers can reach (app/attachments/deleting.blood). */
@@ -63,6 +64,11 @@ async function video(request, env) {
 	const fits = start <= end;
 	headers.set("content-range", fits ? `bytes ${start}-${end}/${size}` : `bytes */${size}`);
 	return new Response(fits ? bytes.slice(start, end + 1) : null, { status: fits ? 206 : 416, headers });
+}
+
+/** Has everything from before the move to D1, for the way back (move/README.md). Nothing uses it. */
+export class Data extends DurableObject {
+	alarm() {}
 }
 
 export default {

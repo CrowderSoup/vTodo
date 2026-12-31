@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { startD1, statementsOf } from "../d1.mjs";
+import { start, statementsOf } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", MCP = "https://mcp.vtodo.crowdersoup.com", NOW = 1793519100;
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -66,7 +66,7 @@ async function outside(request) {
 	return new Response("refused: tests stay on this laptop", { status: 599 });
 }
 
-const { mf, db } = await startD1({ env: { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret", VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "x" }, rows, outside });
+const { mf, db } = await start({ env: { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret", VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "x" }, rows, outside });
 const one = (sql, ...args) => db.prepare(sql).bind(...args).first();
 const all = async (sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 let nextId = 1;
