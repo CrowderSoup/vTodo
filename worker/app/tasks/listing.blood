@@ -1,11 +1,12 @@
 /// The REST task list: its filters, the rows it asks for, and its JSON.
 namespace vtodo
 
+pub enum ProjectFilter { Any, Inbox, One(i64), Unreadable }
+pub enum AssigneeFilter { Any, Me, Nobody, One(i64), Unreadable }
+
 pub struct TaskFilters {
-    pub proj_mode: str = "all"
-    pub proj_id: i64 = 0
-    pub ass_mode: str = "all"
-    pub ass_id: i64 = 0
+    pub project: ProjectFilter = .Any
+    pub assignee: AssigneeFilter = .Any
     pub claimable_on: bool = false
     pub open_on: bool = false
     pub status: str = ""
@@ -23,6 +24,19 @@ struct FieldFilter {
 struct DependencyItems {
     blockers: Map<i64, Vec<TaskLinkItem>>,
     blocks: Map<i64, Vec<TaskLinkItem>>,
+}
+
+fn project_filter(text: str) -> ProjectFilter {
+    if text.len() == 0 { return .Any }
+    if text == "inbox" { return .Inbox }
+    if is_ascii_digits(text) { .One(parse_ascii_i64(text) ?? 0) } else { .Unreadable }
+}
+
+fn assignee_filter(text: str) -> AssigneeFilter {
+    if text.len() == 0 { return .Any }
+    if text == "me" { return .Me }
+    if text == "none" { return .Nobody }
+    if is_ascii_digits(text) { .One(parse_ascii_i64(text) ?? 0) } else { .Unreadable }
 }
 
 /// Reads the query string once into the filters that the SQL question and the Blood check share.
@@ -45,29 +59,8 @@ pub fn task_filters(qs: str) -> TaskFilters {
         else if p.key == "exclude_tags" { exclude_tags.push(p.val.clone()) }
         else if p.key == "field" { field_specs.push(p.val.clone()) }
     }
-    let proj_mode = "all"
-    let proj_id: i64 = 0
-    let proj_low = vsuite.lower(vsuite.trim(project_raw))
-    if proj_low == "inbox" { proj_mode = "inbox" }
-    else if proj_low.len() > 0 {
-        if is_ascii_digits(proj_low) {
-            proj_mode = "id"
-            proj_id = parse_ascii_i64(proj_low.clone()) ?? 0
-        } else { proj_mode = "bad" }
-    }
-    let ass_mode = "all"
-    let ass_id: i64 = 0
-    let ass_low = vsuite.lower(vsuite.trim(assignee_raw))
-    if ass_low == "me" { ass_mode = "me" }
-    else if ass_low == "none" { ass_mode = "none" }
-    else if ass_low.len() > 0 {
-        if is_ascii_digits(ass_low) {
-            ass_mode = "id"
-            ass_id = parse_ascii_i64(ass_low.clone()) ?? 0
-        } else { ass_mode = "bad" }
-    }
     TaskFilters {
-        proj_mode: proj_mode, proj_id: proj_id, ass_mode: ass_mode, ass_id: ass_id,
+        project: project_filter(vsuite.lower(vsuite.trim(project_raw))), assignee: assignee_filter(vsuite.lower(vsuite.trim(assignee_raw))),
         claimable_on: claimable_raw == "1" || claimable_raw == "true",
         open_on: open_raw == "1" || open_raw == "true",
         status: status, tags: tags, exclude_tags: exclude_tags, field_specs: field_specs,
@@ -77,17 +70,19 @@ pub fn task_filters(qs: str) -> TaskFilters {
 fn ask_list_tasks(ws: sql.Query, actor: sql.Query, now: str, filters: TaskFilters) -> sql.Query {
     let t = TaskRow.c()
     let s = TaskStatusRow.c()
-    let proj_mode = filters.proj_mode.clone()
-    let proj_id = filters.proj_id
-    let ass_mode = filters.ass_mode.clone()
-    let ass_id = filters.ass_id
     let status_filter = filters.status.clone()
     let conds: Vec<sql.Query> = [sql"${t.workspace_id.of("t")} = (${ws.clone()})"]
-    if proj_mode == "inbox" { conds.push(sql"${t.project_id.of("t")} IS NULL") }
-    else if proj_mode == "id" { conds.push(sql"${t.project_id.of("t")} = $proj_id") }
-    if ass_mode == "me" { conds.push(sql"${t.assignee_id.of("t")} = (${actor})") }
-    else if ass_mode == "none" { conds.push(sql"${t.assignee_id.of("t")} IS NULL") }
-    else if ass_mode == "id" { conds.push(sql"${t.assignee_id.of("t")} = $ass_id") }
+    match filters.project {
+        .Inbox => conds.push(sql"${t.project_id.of("t")} IS NULL"),
+        .One(id) => conds.push(sql"${t.project_id.of("t")} = $id"),
+        .Any | .Unreadable => {},
+    }
+    match filters.assignee {
+        .Me => conds.push(sql"${t.assignee_id.of("t")} = (${actor})"),
+        .Nobody => conds.push(sql"${t.assignee_id.of("t")} IS NULL"),
+        .One(id) => conds.push(sql"${t.assignee_id.of("t")} = $id"),
+        .Any | .Unreadable => {},
+    }
     if filters.claimable_on {
         conds.push(sql"(${t.claimed_by_id.of("t")} IS NULL OR ${t.claimed_by_id.of("t")} = 0
             OR ${t.claim_expires_at.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} = ''
@@ -220,10 +215,10 @@ pub fn task_list_answer(mut a: cf.Answers, viewer: i64, now: str, filters: TaskF
     let task_rows = a.rows<TaskRow>()?
     let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
     let assignable = assignable_people(people.clone(), roles)
-    if filters.proj_mode == "bad" {
+    if filters.project is .Unreadable {
         fail Refused { status: 400, name: "project", message: "Use a project id or \"inbox\"." }
     }
-    if filters.ass_mode == "bad" {
+    if filters.assignee is .Unreadable {
         fail Refused { status: 400, name: "assignee", message: "Use a user id, \"me\" or \"none\"." }
     }
     let field_filters = field_filters_from(filters.clone(), fields.clone(), assignable)?

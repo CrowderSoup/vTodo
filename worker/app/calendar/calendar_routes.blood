@@ -3,44 +3,18 @@ namespace vtodo
 
 fn session_changed(v: std.json.Value) -> bool { value_bool(json_at(v, "session_changed")) ?? false }
 
-fn refusal_text(status: i64) -> str {
-    match status {
-        403 => "You can't change that workspace.",
-        404 => "That task or page isn't there any more.",
-        422 => "That task can't have that date.",
-        _ => "That didn't work. Try again.",
-    }
-}
-
-fn island_bytes_answer(ctx: PageCtx, changed: bool, move bytes: Vec<u8>, origin: str) -> cf.Response needs { cf.Vars } {
-    let length = "${bytes.len()}"
-    let res = cf.Response { status: 200, headers: cf.Headers.new(), body: std.bytes.Bytes.from_vec(move bytes), log: "" }
-    res.headers.set("content-type", "application/octet-stream")
-    res.headers.set("content-length", length)
-    res.headers.set("cache-control", "no-store")
-    if changed { res.headers.add("set-cookie", session_cookie_header(origin, ctx.session_token, ctx.now_ms)) }
-    set_vary(mut res, true, false, false)
-    security_headers(mut res, origin, true)
+priv fn Visit.calendar_answer(v: Visit, answer: islands.calendar.Answer) -> cf.Response needs { cf.Vars } {
+    let res = island_bytes_answer(v.ctx, false, web.encode(answer))
+    v.renew_cookie(mut res)
     res
 }
 
-priv fn bad_calendar_request(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
-    let bad = cf.Response.text(400, "Bad request")
-    bad.headers.set("content-type", "text/plain; charset=utf-8")
-    security_headers(mut bad, ctx.origin, true)
-    bad
-}
-
-priv fn Visit.calendar_answer(v: Visit, answer: islands.calendar.Answer) -> cf.Response needs { cf.Vars } {
-    island_bytes_answer(v.ctx, v.session_changed(), web.encode(answer), v.ctx.origin)
-}
-
 priv fn Visit.calendar_refused(v: Visit, status: i64) -> cf.Response needs { cf.Vars } {
-    island_bytes_answer(v.ctx, false, web.encode(islands.calendar.Answer.Refused(refusal_text(status))), v.ctx.origin)
+    island_bytes_answer(v.ctx, false, web.encode(islands.calendar.Answer.Refused(refusal_text(status))))
 }
 
 priv fn calendar_refused_here(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
-    island_bytes_answer(ctx, false, web.encode(islands.calendar.Answer.Refused(refusal_text(404))), ctx.origin)
+    island_bytes_answer(ctx, false, web.encode(islands.calendar.Answer.Refused(refusal_text(404))))
 }
 
 /// Reads the month's three queries after a write and builds the month.
@@ -78,7 +52,7 @@ pub fn calendar_asked(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf
     if ctx.session_token.len() == 0 { return page_login_redirect(ctx) }
     let ask = match try { web.decode<islands.calendar.Ask>(ctx.req.body.clone())? } {
         .Ok(ask) => ask,
-        .Err(_) => return bad_calendar_request(ctx),
+        .Err(_) => return bad_request_response(ctx),
     }
     match ask {
         .Month(view) => calendar_month_ask(ctx, mut trip, view)?,

@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { Response as Answer } from "miniflare";
 import { startD1, statementsOf } from "../d1.mjs";
+import { offline } from "../local.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud";
 const NOW = 1793519100;
@@ -94,8 +96,14 @@ const server = http.createServer(async (req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const issuer = `https://127.0.0.1:${server.address().port}`;
 
+// Google's keys are ours here. Everything else stays as offline as in the other checks.
+const outside = (request) => (request.url === "https://www.googleapis.com/oauth2/v3/certs"
+	? Answer.json({ keys: [{ ...key.publicKey.export({ format: "jwk" }), kid: "k1", use: "sig", alg: "RS256" }] })
+	: offline.outboundService.handler(request));
 const { mf, db } = await startD1({
+	outside,
 	env: {
+		GOOGLE_CLIENT_ID: "website.apps.googleusercontent.com",
 		SECRET_KEY: "d1-check-secret",
 		VTODO_PUBLIC_URL: ORIGIN,
 		ANTIGEN_ISSUER: issuer,
@@ -788,6 +796,33 @@ try {
 	delete noNonceClaims.nonce;
 	assert.equal((await androidPost(idToken(noNonceClaims))).status, 401);
 	ok("the Android endpoint signs in, issues a device token and refuses a bad one");
+
+	// Google's token for an Android app is for the website's client, and its azp is the app's own.
+	const googleClaims = {
+		iss: "https://accounts.google.com", azp: "android.apps.googleusercontent.com", aud: "website.apps.googleusercontent.com",
+		exp: NOW + 300, iat: NOW, sub: "google-1", email: "Gia@example.test", email_verified: true, name: "Gia",
+	};
+	const googlePost = (claims, signer = {}, headers = {}) => call("POST", "/api/v1/auth/google/", {
+		body: JSON.stringify({ id_token: idToken({ ...googleClaims, ...claims }, signer), device_name: "Pixel" }),
+		headers: { "content-type": "application/json", ...headers },
+	});
+	const ownerOf = async (res) => (await one("SELECT user_id FROM api_devicetoken WHERE key_hash = ?", sha(res.json.token))).user_id;
+	const gia = await googlePost({});
+	assert.equal(gia.status, 200, gia.text);
+	const giaId = await ownerOf(gia);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM workspaces_membership WHERE user_id = ? AND role = 'owner'", giaId)).n, 1);
+	assert.equal(await ownerOf(await googlePost({ email: "gia@new.example.test" })), giaId, "the same Google account stays the same person with another address");
+	const me = await call("GET", "/api/v1/me/", { headers: { authorization: `Token ${gia.json.token}` } });
+	assert.equal(me.json.id, giaId);
+	assert.equal(await ownerOf(await googlePost({ sub: "google-2", email: "android@example.test" })), androidPerson.id, "a verified address finds the account that Antigen made");
+	for (const [claims, signer, status] of [
+		[{}, { by: other }, 401], [{ aud: "somebody-else" }, {}, 401], [{ iss: "https://evil.example" }, {}, 401], [{ exp: NOW - 600 }, {}, 401],
+		[{ sub: "google-3", email_verified: false }, {}, 403], [{ sub: "google-3" }, {}, 403],
+	]) {
+		const res = await googlePost(claims, signer);
+		assert.equal(res.status, status, `${JSON.stringify(claims)} ${res.text}`);
+	}
+	ok("Google's token for the Android app signs in, and nobody else's does");
 } finally {
 	await mf.dispose();
 	server.close();

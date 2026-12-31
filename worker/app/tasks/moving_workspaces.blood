@@ -104,16 +104,13 @@ fn ask_move_cross_dependencies(ids_json: str) -> sql.Query {
         ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
 }
 
-fn move_target_expr(project_id: i64, to_workspace: bool, target_ws: i64) -> sql.Query {
-    if project_id > 0 {
-        let pid = project_id
-        return sql"SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $pid"
+/// The workspace that `target` is in.
+fn ask_target_workspace(target: MoveTo) -> sql.Query {
+    match target {
+        .Project(id) => sql"SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $id",
+        .Workspace(id) => sql"SELECT $id",
+        .Unclear(_) => sql"SELECT NULL",
     }
-    if to_workspace {
-        let tid = target_ws
-        return sql"SELECT $tid"
-    }
-    sql"SELECT NULL"
 }
 
 fn ask_workspace_by_value(expr: sql.Query) -> sql.Query {
@@ -127,16 +124,13 @@ fn ask_max_order_in(expr: sql.Query) -> sql.Query {
 
 /// The questions of moving tasks, in the order `move_workspace_in` reads them.
 pub fn ask_move_workspace(ws: sql.Query, input: MoveToInput) -> Vec<sql.Query> {
-    let ids_preview: Vec<i64> = [input.ids[i].id for i in 0..input.ids.len()]
-    let ids_json = json_list([json_num(id) for id in ids_preview])
-    let valid_choice = input.choice_error.len() == 0
-    let preview_project = if valid_choice && !input.to_workspace { input.project_id } else { 0 }
-    let preview_target_ws = if valid_choice && input.to_workspace { input.target_workspace_id } else { 0 }
-    let target_expr = move_target_expr(preview_project, valid_choice && input.to_workspace, preview_target_ws)
+    let ids_json = json_list([json_num(m.id) for m in input.ids.clone()])
+    let project_id = match input.target.clone() { .Project(id) => id, _ => 0 }
+    let target = ask_target_workspace(input.target)
     [
-        ask_move_sources(ids_json.clone()), ask_project(preview_project), ask_workspace_by_value(target_expr.clone()),
-        ask_workspace_member_roles(target_expr.clone()), ask_max_order_in(target_expr.clone()),
-        ask_fields(ws.clone()), ask_fields(target_expr), ask_move_people(ids_json.clone()), ask_move_projects(ids_json.clone()),
+        ask_move_sources(ids_json.clone()), ask_project(project_id), ask_workspace_by_value(target.clone()),
+        ask_workspace_member_roles(target.clone()), ask_max_order_in(target.clone()),
+        ask_fields(ws.clone()), ask_fields(target), ask_move_people(ids_json.clone()), ask_move_projects(ids_json.clone()),
         ask_move_cross_dependencies(ids_json),
     ]
 }
@@ -197,16 +191,15 @@ pub fn move_workspace_in(mut a: cf.Answers, req: MoveWorkspaceInput) -> MoveWork
         let names: Vec<str> = [missing[i].display.clone() for i in 0..missing.len()]
         fail Refused { status: 404, message: "No such task in this workspace: ${std.text.join(names, ", ")}." }
     }
-    if input.choice_error == "project" { fail Refused { status: 400, name: "project", message: "A project id, or null for the Inbox." } }
-    if input.choice_error == "workspace" { fail Refused { status: 400, name: "workspace", message: "Send a workspace, or a project." } }
-    if input.choice_error == "pick" { fail Refused { status: 400, message: "Pick a workspace to move to." } }
-    if !input.to_workspace && input.project_id <= 0 { fail Refused { status: 404, message: "No such project." } }
-    let dest_project = if input.to_workspace { 0 } else { input.project_id }
-    let target_ws: i64 = if !input.to_workspace {
-        let .Some(pr) = target_project else { fail Refused { status: 404, message: "No such project." } }
-        if pr.is_archived { fail Refused { status: 404, message: "No such project." } }
-        pr.workspace_id
-    } else { input.target_workspace_id }
+    let (target_ws, dest_project): (i64, i64) = match input.target.clone() {
+        .Unclear(refused) => fail refused,
+        .Workspace(id) => (id, 0),
+        .Project(id) => {
+            let .Some(project) = target_project.clone() else { fail Refused { status: 404, message: "No such project." } }
+            if project.is_archived { fail Refused { status: 404, message: "No such project." } }
+            (project.workspace_id, id)
+        },
+    }
     if target_ws <= 0 { fail Refused { status: 404, message: "No such workspace." } }
     let target_space_opt: Option<Space> = .None
     for s in req.spaces.clone() { if s.id == target_ws { target_space_opt = .Some(s.clone()) } }

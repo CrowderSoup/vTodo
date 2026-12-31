@@ -1,27 +1,12 @@
 // The REST API on D1: what protects somebody, what a repeated request does, and each flow once.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import crypto from "node:crypto";
 import { startD1, statementsOf } from "../d1.mjs";
 
 const ORIGIN = "https://todo.crowder.cloud", NOW = 1793519100;
 const fixture = fs.readFileSync(new URL("../browser/fixture.sql", import.meta.url), "utf8");
-const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-const jwk = { ...publicKey.export({ format: "jwk" }), use: "sig", alg: "RS256", kid: "test-key" };
-const b64 = (x) => Buffer.from(x).toString("base64url");
-function idToken(claims) {
-	const head = b64(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "test-key" }));
-	const body = b64(JSON.stringify({ iss: "https://accounts.google.com", aud: "test-client", iat: NOW, exp: NOW + 3600, sub: "sub-" + (claims.email ?? ""), ...claims }));
-	const sig = crypto.sign("RSA-SHA256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
-	return `${head}.${body}.${sig}`;
-}
-const env = { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret", GOOGLE_CLIENT_ID: "test-client" };
-const outside = async (request) => {
-	const url = new URL(request.url);
-	if (url.hostname === "www.googleapis.com" && url.pathname === "/oauth2/v3/certs") return new Response(JSON.stringify({ keys: [jwk] }), { headers: { "content-type": "application/json" } });
-	return new Response("offline", { status: 503 });
-};
-const { mf, db } = await startD1({ env, rows: statementsOf(fixture), outside });
+const env = { VTODO_PUBLIC_URL: ORIGIN, TIME_ZONE: "UTC", SECRET_KEY: "check-secret" };
+const { mf, db } = await startD1({ env, rows: statementsOf(fixture) });
 const one = (sql, ...args) => db.prepare(sql).bind(...args).first();
 const all = async (sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
 const tok = (who) => `Token ${`token-${who}-`.padEnd(40, "a")}`;
@@ -356,43 +341,6 @@ async function checkFlows() {
 	assert.equal(deleteProject.status, 204);
 	assert.equal(await one("SELECT id FROM tasks_project WHERE id = ?", pid), null);
 	console.log("PASS projects and status colors");
-
-	// Google sign-in: config, refusals, an existing email, and a new account.
-	const cfg = await call("GET", "/api/v1/auth/google/");
-	assert.equal(cfg.status, 200);
-	assert.deepEqual(cfg.json, { client_id: "test-client" });
-	const badToken = await call("POST", "/api/v1/auth/google/", { body: { id_token: idToken({ email: "owner@example.test", email_verified: true }).slice(0, -2) + "AA" } });
-	assert.equal(badToken.status, 401);
-	const unverified = await call("POST", "/api/v1/auth/google/", { body: { id_token: idToken({ email: "owner@example.test", email_verified: false }) } });
-	assert.equal(unverified.status, 403);
-	assert.equal(unverified.json.detail, "Your account's email isn't verified.");
-	const signedIn = await call("POST", "/api/v1/auth/google/", { body: { id_token: idToken({ email: "owner@example.test", email_verified: true, name: "Aaron" }), device_name: "Phone" } });
-	assert.equal(signedIn.status, 200, signedIn.text);
-	assert.ok(signedIn.json.token.startsWith("vtd_"));
-	const meDevice = await call("GET", "/api/v1/me/", { token: `Bearer ${signedIn.json.token}` });
-	assert.equal(meDevice.status, 200);
-	assert.deepEqual(meDevice.json, { id: 1, username: "owner", display_name: "Aaron O'Crowder 🚀" });
-	const signedOut = await call("POST", "/api/v1/auth/sign-out/", { token: `Bearer ${signedIn.json.token}` });
-	assert.equal(signedOut.status, 204);
-	const goneDevice = await call("GET", "/api/v1/me/", { token: `Bearer ${signedIn.json.token}` });
-	assert.equal(goneDevice.status, 401);
-	const fresh = await call("POST", "/api/v1/auth/google/", { body: { id_token: idToken({ email: "invited@example.test", email_verified: true, name: "New Person", sub: "new-sub" }), device_name: "New Phone" } });
-	assert.equal(fresh.status, 200, fresh.text);
-	const newUser = await one("SELECT id, username, display_name, kind FROM users_user WHERE display_name = 'New Person'");
-	assert.ok(newUser && newUser.kind === "human");
-	assert.equal((await one("SELECT COUNT(*) AS n FROM workspaces_workspace WHERE owner_id = ?", newUser.id)).n, 1);
-	assert.equal((await one("SELECT COUNT(*) AS n FROM boards_board WHERE user_id = ?", newUser.id)).n, 1);
-	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskstatus WHERE user_id = ?", newUser.id)).n, 4);
-	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskfield WHERE workspace_id = (SELECT id FROM workspaces_workspace WHERE owner_id = ?)", newUser.id)).n, 3);
-	assert.equal((await one("SELECT COUNT(*) AS n FROM emailauth_emailidentity WHERE lower(email) = 'invited@example.test' AND user_id = ?", newUser.id)).n, 1);
-	assert.equal((await one("SELECT accepted_at FROM siteadmin_siteinvite WHERE id = 722")).accepted_at, "2026-11-01T07:45:00Z");
-	const closedSignup = await call("POST", "/api/v1/auth/google/", { body: { id_token: idToken({ email: "nobody@example.test", email_verified: true, sub: "nobody" }) } });
-	assert.equal(closedSignup.status, 403);
-	assert.equal(closedSignup.json.detail, "vtodo isn't open for signups right now.");
-	const newMe = await call("GET", "/api/v1/me/", { token: `Bearer ${fresh.json.token}` });
-	assert.equal(newMe.status, 200);
-	assert.equal(newMe.json.username, newUser.username);
-	console.log("PASS Google sign-in for an existing and a new account");
 }
 
 try {

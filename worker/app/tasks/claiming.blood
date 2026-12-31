@@ -15,7 +15,7 @@ pub struct ClaimInput {
 
 /// What claiming, releasing or picking up a task gives back.
 pub enum ClaimResult {
-    Claimed { row: TaskRow, extras: TaskExtras, at: TaskAt, writes: Vec<sql.Query> }
+    Claimed { row: TaskRow, extras: TaskExtras, writes: Vec<sql.Query> }
     Taken { detail: str, holder: i64, until: str }
     Nothing
 }
@@ -87,7 +87,7 @@ fn claim_activity(task: TaskRow, actor: i64, source: str, action: str, now: str)
     }.row()
 }
 
-fn do_claim(task: TaskRow, extras: TaskExtras, at: TaskAt, ask: ClaimInput) -> ClaimResult {
+fn do_claim(task: TaskRow, extras: TaskExtras, ask: ClaimInput) -> ClaimResult {
     let holder = task.claimed_by_id ?? 0
     let exp = task.claim_expires_at ?? ""
     let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp.clone()) > iso_to_epoch(ask.now.clone())
@@ -101,7 +101,7 @@ fn do_claim(task: TaskRow, extras: TaskExtras, at: TaskAt, ask: ClaimInput) -> C
     let updated = TaskRow { claimed_by_id: .Some(ask.actor_id), claim_expires_at: .Some(until.clone()), ..task.clone() }
     let writes: Vec<sql.Query> = [claim_update_query(task.id, ask.actor_id, until)]
     if !renewing { writes.push(add_activity(claim_activity(task, ask.actor_id, ask.source, "claimed", ask.now))) }
-    .Claimed { row: updated, extras: extras.clone(), at: at.clone(), writes: writes }
+    .Claimed { row: updated, extras: extras.clone(), writes: writes }
 }
 
 /// Claims a task from the answers to `ask_claim`.
@@ -110,8 +110,7 @@ pub fn claim_task_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimResult fails { 
     let extras = read_task_extras(mut a)?
     let .Some(task) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
     if task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
-    let at = TaskAt { id: task.id, revision: task.revision }
-    do_claim(task, extras, at, ask)
+    do_claim(task, extras, ask)
 }
 
 /// Releases a task from the answers to `ask_claim`.
@@ -120,7 +119,6 @@ pub fn release_task_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimResult fails 
     let extras = read_task_extras(mut a)?
     let .Some(task) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
     if task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
-    let at = TaskAt { id: task.id, revision: task.revision }
     let holder = task.claimed_by_id ?? 0
     let exp = task.claim_expires_at ?? ""
     let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp.clone()) > iso_to_epoch(ask.now.clone())
@@ -132,7 +130,7 @@ pub fn release_task_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimResult fails 
     let clear_q = sql"UPDATE ${TaskRow.table()} SET ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL WHERE ${t.id} = ${ask.task_id}"
     let writes: Vec<sql.Query> = [clear_q]
     if held { writes.push(add_activity(claim_activity(task, ask.actor_id, ask.source, "released", ask.now))) }
-    .Claimed { row: updated, extras: extras.clone(), at: at.clone(), writes: writes }
+    .Claimed { row: updated, extras: extras.clone(), writes: writes }
 }
 
 fn extras_from_parts(chosen: TaskRow, field_rows: Vec<TaskFieldRow>, people: Vec<PersonRow>, projects: Vec<ProjectRow>, deps: Vec<DependencyJoin>, solo: bool) -> TaskExtras {
@@ -180,10 +178,5 @@ pub fn claim_next_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimResult fails { 
     }
     let .Some(task) = chosen else { return .Nothing }
     let extras = extras_from_parts(task.clone(), field_rows, people, projects, deps, solo)
-    let at = TaskAt { id: task.id, revision: task.revision }
-    let chosen_ask = ClaimInput {
-        task_id: task.id, workspace_id: ask.workspace_id, actor_id: ask.actor_id, actor_kind: ask.actor_kind.clone(),
-        source: ask.source.clone(), now: ask.now.clone(), now_epoch: ask.now_epoch, lease_seconds: ask.lease_seconds,
-    }
-    do_claim(task, extras, at, chosen_ask)
+    do_claim(task, extras, ask)
 }

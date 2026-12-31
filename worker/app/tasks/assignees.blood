@@ -45,20 +45,23 @@ pub fn ask_person_by_id(id: i64) -> sql.Query {
     sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $id LIMIT 1"
 }
 
-/// The people a workspace may name: its members and their agents, and anyone its tasks point at.
+/// The people a workspace may name: its members and their agents, and anyone its tasks point at, also after they left.
 pub fn ask_workspace_people(ws: sql.Query) -> sql.Query {
     let p = PersonRow.c()
     let m = MembershipRow.c()
     let t = TaskRow.c()
-    let member_ids = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${ws.clone()})"
-    let assignees = sql"SELECT ${t.assignee_id.of("t")} FROM ${TaskRow.table()} t
-        WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.assignee_id.of("t")} IS NOT NULL"
-    let claimers = sql"SELECT ${t.claimed_by_id.of("t")} FROM ${TaskRow.table()} t
-        WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.claimed_by_id.of("t")} IS NOT NULL"
-    sql"SELECT ${PersonRow.cols_as("p")} FROM ${PersonRow.table()} p
-        WHERE ${p.id.of("p")} IN (${member_ids.clone()})
-            OR (${p.kind.of("p")} = 'agent' AND ${p.parent_id.of("p")} IN (${member_ids}))
-            OR ${p.id.of("p")} IN (${assignees}) OR ${p.id.of("p")} IN (${claimers})
+    let f = TaskFieldRow.c()
+    let here = sql"SELECT id FROM here"
+    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${here.clone()})"
+    let assignees = sql"SELECT ${t.assignee_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${here.clone()})"
+    let claimers = sql"SELECT ${t.claimed_by_id.of("t")} FROM ${TaskRow.table()} t WHERE ${t.workspace_id.of("t")} = (${here.clone()})"
+    let in_fields = sql"SELECT CAST(j.value AS INTEGER) FROM ${TaskRow.table()} t
+        JOIN json_each(${t.field_values.of("t")}) j JOIN ${TaskFieldRow.table()} f ON j.key = 'f' || ${f.id.of("f")}
+        WHERE ${t.workspace_id.of("t")} = (${here.clone()}) AND ${f.workspace_id.of("f")} = (${here}) AND ${f.kind.of("f")} = 'person'"
+    sql"WITH here AS (SELECT (${ws}) AS id) SELECT ${PersonRow.cols_as("p")} FROM ${PersonRow.table()} p
+        WHERE ${p.id.of("p")} IN (${members.clone()})
+            OR (${p.kind.of("p")} = 'agent' AND ${p.parent_id.of("p")} IN (${members}))
+            OR ${p.id.of("p")} IN (${assignees}) OR ${p.id.of("p")} IN (${claimers}) OR ${p.id.of("p")} IN (${in_fields})
         ORDER BY ${p.id.of("p")}"
 }
 

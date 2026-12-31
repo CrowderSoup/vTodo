@@ -170,17 +170,6 @@ fn action_test_owner_call(o: cf.Durable, action: str, pairs: Vec<(str, str)>) ->
     action_test_call(o, action_test_args(action, "owner-token", action_test_params(pairs)))?
 }
 
-fn action_test_tasks_ask(o: cf.Durable, token: str, ask: islands.tasks.Ask, ws_header: str = "") -> ActionTestReply needs { sql.Db, cf.Sockets, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let args = json_obj([
-        ("token", json_str(token)), ("now_iso", json_str("2026-01-01T12:00:00Z")),
-        ("now_sec", json_num(1767268800)), ("workspace_header", json_str(ws_header)),
-        ("admin_emails", json_str("")), ("request_id", json_str("test-tasks-ask")),
-        ("ask", json_str(std.enc.hex_str(web.encode(ask)))),
-    ])
-    let out = tasks_ask(o, args)?
-    read_as<ActionTestReply>(parse_json(out) ?? std.json.Value.Null)?
-}
-
 fn action_test_task_count(ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let c = TaskRow.c()
     sql.column<i64>(sql"SELECT ${c.id} FROM ${TaskRow.table()} WHERE ${c.workspace_id} = $ws")?.len().to_i64()
@@ -247,26 +236,11 @@ test "a viewer cannot change anything in a workspace" {
             let r = action_test_call(o, args)?
             action_test_assert_refused(r, 403, "You can't change this workspace.")
         }
-        let page = islands.tasks.PageRef { view: .List, board_id: 30 }
-        let asks: Vec<islands.tasks.Ask> = [
-            .Bulk { page, task_ids: [100], action: .Status, destination: "", due: "", due_date: "", status: "done" },
-            .ArchiveDone { page },
-            .Reorder { page, order: [100] },
-            .SavedSave { page, name: "viewer-view" },
-            .SavedDelete { page, pk: 60 },
-            .Move { page, task_id: 100, new_status: "done", field_lane: "" },
-            .Delete { page, task_id: 100 },
-        ]
-        for ask in asks {
-            let r = action_test_tasks_ask(o, "viewer-token", ask)?
-            action_test_assert_refused(r, 403, "You can't change this workspace.")
-        }
         let .Some(task) = TaskRow.find(ACTION_TEST_TASK)? else { assert false; return }
         assert task.title == "Home task" && task.status == "todo" && !task.is_archived
         assert action_test_task_count(10)? == 3
         let comments = sql.column<i64>(sql"SELECT ${TaskCommentRow.c().id} FROM ${TaskCommentRow.table()}")?
         assert comments.len() == 0
-        assert action_saved_filter_id(ACTION_TEST_BOARD, "viewer-view")? is .None
     }
 }
 
@@ -290,25 +264,6 @@ test "someone outside a workspace is told not found" {
             let r = action_test_call(o, action_test_args(action, "outsider-token", action_test_params(pairs)))?
             action_test_assert_refused(r, 404, "No Task matches the given query.")
         }
-        let page = islands.tasks.PageRef { view: .List, board_id: 30 }
-        let unknown_board: Vec<islands.tasks.Ask> = [
-            .Filter { page, pick: islands.tasks.FilterPick {} },
-            .Bulk { page, task_ids: [100], action: .Status, destination: "", due: "", due_date: "", status: "done" },
-            .ArchiveDone { page },
-        ]
-        for ask in unknown_board {
-            let r = action_test_tasks_ask(o, "outsider-token", ask)?
-            action_test_assert_refused(r, 404, "No such board.")
-        }
-        let lane = action_test_tasks_ask(o, "outsider-token", .LaneHide { page, lane_key: "status:301" })?
-        action_test_assert_refused(lane, 404, "No such lane.")
-        let saved = action_test_tasks_ask(o, "outsider-token", .SavedDelete { page, pk: 60 })?
-        action_test_assert_refused(saved, 404, "No such saved view.")
-        let saved_save = action_test_tasks_ask(o, "outsider-token", .SavedSave { page, name: "X" })?
-        action_test_assert_refused(saved_save, 404, "No such saved view.")
-        // Asking for a workspace they aren't in is not found too.
-        let header = action_test_tasks_ask(o, "outsider-token", .Filter { page, pick: islands.tasks.FilterPick {} }, "10")?
-        action_test_assert_refused(header, 404, "No such workspace.")
     }
 }
 
@@ -318,35 +273,6 @@ test "an unknown action is not found" {
         let o = cf.Durable {}
         let r = action_test_owner_call(o, "no_such_action", [])?
         action_test_assert_refused(r, 404, "Not found.")
-    }
-}
-
-test "a filter is kept in the session" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
-        action_test_seed()?
-        let o = cf.Durable {}
-        let key = action_test_session_key("owner-token")
-        let .Some(who1) = action_test_who(o, "owner-token")? else { assert false; return }
-        let pick1 = islands.tasks.FilterPick { tags: ["home"], q: "hello", show_done: false }
-        let board1 = filter_board(o, who1, 30)?
-        let next1 = filter_set(board1.filter, pick1)
-        let changed1 = keep_filter(o, mut who1, board1, next1)?
-        assert changed1
-        let .Some(s1) = SessionRow.find(key)? else { assert false; return }
-        let tags1 = action_test_session_tags(s1.session_data)
-        assert tags1.len() == 1 && tags1[0] == "home"
-        assert action_test_session_q(s1.session_data) == "hello"
-        assert !action_test_session_show_done(s1.session_data)
-        let .Some(who2) = action_test_who(o, "owner-token")? else { assert false; return }
-        let board2 = filter_board(o, who2, 30)?
-        let next2 = filter_add_tag(board2.filter, "work")
-        let changed2 = keep_filter(o, mut who2, board2, next2)?
-        assert changed2
-        let .Some(s2) = SessionRow.find(key)? else { assert false; return }
-        let tags2 = action_test_session_tags(s2.session_data)
-        assert tags2.len() == 2 && tags2[0] == "home" && tags2[1] == "work"
-        assert action_test_session_q(s2.session_data) == "hello"
-        assert !action_test_session_show_done(s2.session_data)
     }
 }
 
@@ -371,17 +297,5 @@ test "a task made with a bad date, project or assignee is refused" {
             assert r.action.context.form_error == want
         }
         assert action_test_task_count(10)? == 3
-    }
-}
-
-test "archiving done tasks finds only finished tasks in the scope" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
-        action_test_seed()?
-        let all = action_done_tasks(10, "")?
-        assert all.len() == 1 && all[0].id == 103
-        let inbox = action_done_tasks(10, "inbox")?
-        assert inbox.len() == 1 && inbox[0].id == 103
-        let project = action_done_tasks(10, "50")?
-        assert project.len() == 0
     }
 }

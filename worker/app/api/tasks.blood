@@ -58,8 +58,7 @@ pub fn task_create_one(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { c
     ask.now = now.clone()
     let plan = create_task_in(mut a, ask, mut trip)?
     let answer = task_json_response(c, 201, plan, now)
-    let writes = plan.writes
-    c.finish(mut trip, [space], [], writes, answer)?
+    c.finish(mut trip, [space], [], plan.writes, answer)?
 }
 
 /// PATCH /api/v1/tasks/ID/
@@ -82,13 +81,8 @@ pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response n
     let touches_space = edit_touches_space(edit.clone())
     let plan = edit_task_in(mut a, edit, mut trip)?
     let answer = task_json_response(c, 200, plan, now)
-    let writes = plan.writes
-    let .Some(at) = plan.at else { fail refusal(500, "No task revision.") }
-    if touches_space {
-        c.finish(mut trip, [space], [at], writes, answer)?
-    } else {
-        c.finish(mut trip, [], [at], writes, answer)?
-    }
+    let decided_from: Vec<Space> = if touches_space { [space] } else { [] }
+    c.finish(mut trip, decided_from, [plan.row.at()], plan.writes, answer)?
 }
 
 /// DELETE /api/v1/tasks/ID/
@@ -99,8 +93,7 @@ pub fn task_delete_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response 
     let space = c.space_to_change()?
     let plan = delete_task_in(mut a, pk, space.id, c.shown.id, c.source(), now)?
     let answer = no_content()
-    let writes = plan.writes
-    c.finish(mut trip, [], [plan.at], writes, answer)?
+    c.finish(mut trip, [], [plan.at], plan.writes, answer)?
 }
 
 /// POST /api/v1/tasks/ID/move/
@@ -120,9 +113,7 @@ pub fn task_move_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response ne
     }
     let plan = move_task_in(mut a, ask, mut trip)?
     let answer = task_json_response(c, 200, plan, now)
-    let writes = plan.writes
-    let .Some(at) = plan.at else { fail refusal(500, "No task revision.") }
-    c.finish(mut trip, [], [at], writes, answer)?
+    c.finish(mut trip, [], [plan.row.at()], plan.writes, answer)?
 }
 
 /// POST /api/v1/tasks/ID/claim/ and /release/
@@ -139,9 +130,9 @@ pub fn task_claim_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, is_claim: bool) 
     }
     let result = if is_claim { claim_task_in(mut a, ask)? } else { release_task_in(mut a, ask)? }
     match result {
-        .Claimed { row, extras, at, writes } => {
+        .Claimed { row, extras, writes } => {
             let answer = c.json(200, task_json_from(row, extras, c.shown.id, now, .None))
-            c.finish(mut trip, [], [at], writes, answer)?
+            c.finish(mut trip, [], [row.at()], writes, answer)?
         },
         .Taken { detail, holder, until } => conflict_response(c, detail, holder, until),
         .Nothing => no_content(),
@@ -228,9 +219,7 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
         ("attachments", json_list([])),
     ])
     let answer = c.json(201, body_json)
-    let writes = plan.writes
-    let at = TaskAt { id: target.0.id, revision: target.0.revision }
-    c.finish(mut trip, [], [at], writes, answer)?
+    c.finish(mut trip, [], [target.0.at()], plan.writes, answer)?
 }
 
 /// GET /api/v1/tasks/ID/blocked-by/ or /blocks/
@@ -260,8 +249,7 @@ pub fn task_links_add_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: 
     }
     let plan = link_change_in(mut a, edit)?
     let answer = task_json_response(c, 201, plan, now)
-    let writes = plan.writes
-    c.finish(mut trip, [space], [], writes, answer)?
+    c.finish(mut trip, [space], [], plan.writes, answer)?
 }
 
 /// DELETE /api/v1/tasks/ID/blocked-by/OTHER/ or /blocks/OTHER/
@@ -276,8 +264,7 @@ pub fn task_links_remove_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, other: i6
     }
     let plan = link_change_in(mut a, edit)?
     let answer = task_json_response(c, 200, plan, now)
-    let writes = plan.writes
-    c.finish(mut trip, [space], [], writes, answer)?
+    c.finish(mut trip, [space], [], plan.writes, answer)?
 }
 
 /// POST /api/v1/tasks/reorder/
@@ -291,8 +278,7 @@ pub fn tasks_reorder_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs 
     let plan = reorder_in(mut a, ask)?
     if plan.revisions.len() == 0 { return no_content() }
     let answer = no_content()
-    let writes = plan.writes
-    c.finish(mut trip, [], plan.revisions, writes, answer)?
+    c.finish(mut trip, [], plan.revisions, plan.writes, answer)?
 }
 
 /// POST /api/v1/tasks/claim-next/
@@ -311,9 +297,9 @@ pub fn tasks_claim_next_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response nee
         source: c.source(), now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
     }
     match claim_next_in(mut a, ask)? {
-        .Claimed { row, extras, at, writes } => {
+        .Claimed { row, extras, writes } => {
             let answer = c.json(200, task_json_from(row, extras, c.shown.id, now, .Some(false)))
-            c.finish(mut trip, [], [at], writes, answer)?
+            c.finish(mut trip, [], [row.at()], writes, answer)?
         },
         .Taken { detail, holder, until } => conflict_response(c, detail, holder, until),
         .Nothing => no_content(),
@@ -340,14 +326,9 @@ pub fn tasks_move_workspace_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response
         ("project", if plan.dest_project > 0 { json_num(plan.dest_project) } else { json_null() }),
     ])
     let answer = c.json(200, body_json)
-    let writes = plan.writes
     let checks: Vec<Space> = [space.clone()]
     if plan.target_ws != space.id {
         for s in c.spaces.clone() { if s.id == plan.target_ws { checks.push(s.clone()) } }
     }
-    if plan.revisions.len() > 0 {
-        c.finish(mut trip, checks, plan.revisions, writes, answer)?
-    } else {
-        c.finish(mut trip, [], [], writes, answer)?
-    }
+    c.finish(mut trip, checks, plan.revisions, plan.writes, answer)?
 }

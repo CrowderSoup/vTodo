@@ -231,21 +231,21 @@ pub struct MoveIdValue {
 pub struct MoveToInput {
     pub ids: Vec<MoveIdValue> = []
     pub ids_bad: bool = false
-    /// "", "project", "workspace" or "pick" when the destination wasn't valid.
-    pub choice_error: str = ""
-    /// A positive project id when the destination is a project.
-    pub project_id: i64 = 0
-    /// A workspace id when the destination is a workspace, not a project.
-    pub target_workspace_id: i64 = 0
-    pub to_workspace: bool = false
+    pub target: MoveTo
+}
+
+/// Where tasks move to. `Unclear` is refused, but only once the tasks themselves are known to be there.
+pub enum MoveTo {
+    Project(i64)
+    Workspace(i64)
+    Unclear(Refused)
 }
 
 fn move_id_value(v: std.json.Value) -> Option<MoveIdValue> {
     match v {
         .Number { value } => {
             let t = value.text.clone()
-            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
-            match parse_signed_ascii_i64(vsuite.trim(t.clone())) {
+            match plain_whole(t.clone()) {
                 .Some(id) => .Some(MoveIdValue { id: id, display: t }),
                 .None => .None,
             }
@@ -267,44 +267,38 @@ fn move_ids_from(body: std.json.Value) -> (Vec<MoveIdValue>, bool) {
     (ids, false)
 }
 
-fn move_choice_from(body: std.json.Value) -> (str, i64, i64, bool) {
-    let proj_val = json_at(body.clone(), "project")
-    if !(proj_val is .Null) {
-        match proj_val.clone() {
-            .Number { value } => {
-                let t = value.text.clone()
-                if t.contains(".") || t.contains("e") || t.contains("E") { return ("project", 0, 0, false) }
-                let pid = parse_signed_ascii_i64(vsuite.trim(t)) ?? 0
-                return ("", if pid > 0 { pid } else { 0 }, 0, false)
-            },
-            .Bool { .. } => return ("", 0, 0, false),
-            _ => return ("project", 0, 0, false),
-        }
-    }
-    let wsv = json_at(body, "workspace")
-    if wsv is .Null { return ("workspace", 0, 0, false) }
-    let parsed: Option<i64> = match wsv {
+/// A whole number written without a fraction or an exponent.
+fn plain_whole(text: str) -> Option<i64> {
+    if text.contains(".") || text.contains("e") || text.contains("E") { return .None }
+    parse_signed_ascii_i64(vsuite.trim(text))
+}
+
+fn move_target_from(body: std.json.Value) -> MoveTo {
+    let bad_project = Refused { status: 400, name: "project", message: "A project id, or null for the Inbox." }
+    match json_at(body.clone(), "project") {
+        .Null => {},
+        .Bool { .. } => return .Project(0),
         .Number { value } => {
             let t = value.text.clone()
-            if t.contains(".") || t.contains("e") || t.contains("E") { .None }
-            else { parse_signed_ascii_i64(vsuite.trim(t)) }
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .Unclear(bad_project) }
+            return .Project(plain_whole(t) ?? 0)
         },
-        .Str { value } => {
-            let s = vsuite.trim(value)
-            if s.len() > 0 { parse_signed_ascii_i64(s) } else { .None }
-        },
+        _ => return .Unclear(bad_project),
+    }
+    let id: Option<i64> = match json_at(body, "workspace") {
+        .Null => return .Unclear(Refused { status: 400, name: "workspace", message: "Send a workspace, or a project." }),
+        .Number { value } => plain_whole(value.text.clone()),
+        .Str { value } => parse_signed_ascii_i64(vsuite.trim(value)),
         _ => .None,
     }
-    let .Some(target) = parsed else { return ("pick", 0, 0, false) }
-    ("", 0, target, true)
+    match id {
+        .Some(n) => .Workspace(n),
+        .None => .Unclear(Refused { status: 400, message: "Pick a workspace to move to." }),
+    }
 }
 
 /// Reads a move request body into typed values.
 pub fn move_to_from(body: std.json.Value) -> MoveToInput {
     let (ids, ids_bad) = move_ids_from(body.clone())
-    let (choice_error, project_id, target_workspace_id, to_workspace) = move_choice_from(body)
-    MoveToInput {
-        ids: ids, ids_bad: ids_bad, choice_error: choice_error, project_id: project_id,
-        target_workspace_id: target_workspace_id, to_workspace: to_workspace,
-    }
+    MoveToInput { ids: ids, ids_bad: ids_bad, target: move_target_from(body) }
 }
