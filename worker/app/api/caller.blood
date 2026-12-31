@@ -7,6 +7,8 @@ pub struct Shown {
     /// "session", "device" (signed in on a phone), "token" (from the settings) or "oauth" (another app).
     pub how: str
     pub owner_id: i64
+    pub owner_kind: str
+    pub active: bool
     pub device_id: i64
     pub grant_type: str
     pub scope: str
@@ -37,20 +39,33 @@ pub fn caller(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Caller,
     let token = bearer_token(ctx.req)
     if token.len() == 0 && ctx.session_token.len() == 0 { fail unauthorized(ctx, "") }
     if token.len() == 0 && !from_this_site(ctx.req, ctx.origin) { fail refusal(403, "A browser's request has to come from a page of vTodo.") }
-    let agent = agent_asked(ctx)?
+    let raw_act = vsuite.trim(ctx.req.header("x-vtodo-act-as") ?? "")
+    let act_used = raw_act.len() > 0 && token.len() > 0 && ctx.path != "/api/v1/mcp/whoami/"
+    let agent_id: i64 = if act_used && is_ascii_digits(raw_act) { parse_ascii_i64(raw_act) ?? 0 } else { 0 }
     let theirs = workspaces_of_account(account(ctx))
-    let questions: Vec<sql.Query> = [note_device_use(token, request_time(ctx.req)), ask_shown(ctx, agent ?? 0), sql"$theirs ORDER BY id", ask_receipt(ctx)]
+    let questions: Vec<sql.Query> = [note_device_use(token, request_time(ctx.req)), ask_shown(ctx, agent_id), sql"$theirs ORDER BY id", ask_receipt(ctx)]
     for q in more { questions.push(q.clone()) }
     let a = trip.ask(questions)?
     let _ = a.text()?
-    let shown = a.first<Shown>()? ?? fail unauthorized(ctx, "The access token is invalid.")
-    if shown.ends is .Some(end) && end <= ctx.now_ms / 1000 { fail unauthorized(ctx, "The access token has expired.") }
-    if !is_for_address(shown.resource, ctx.path) { fail unauthorized(ctx, "The access token is not valid for this resource.") }
-    if agent is .Some(id) && shown.id != id {
-        if shown.grant_type == DEVICE_GRANT { fail refusal(403, "Device-authorized apps can't act as an agent.") }
-        if shown.kind == "agent" { fail refusal(403, "An agent can't act as another agent.") }
-        fail refusal(403, "You have no agent with id $id.")
+    let shown_opt = a.first<Shown>()?
+    let .Some(shown) = shown_opt else {
+        if token.len() == 0 { fail unauthorized(ctx, "") }
+        fail unauthorized(ctx, "invalid")
     }
+    if !shown.active { fail unauthorized(ctx, "") }
+    if shown.ends is .Some(end) && end <= ctx.now_ms / 1000 {
+        fail unauthorized(ctx, if shown.how == "oauth" { "expired" } else { "" })
+    }
+    if act_used {
+        if shown.how == "oauth" && shown.grant_type == DEVICE_GRANT {
+            fail refusal(403, "Device-authorized apps can't act as an agent.")
+        }
+        if shown.owner_kind == "agent" { fail refusal(403, "An agent can't act as another agent.") }
+        if !is_ascii_digits(raw_act) { fail refusal(400, "X-Vtodo-Act-As must be an agent's id.") }
+        let aid = parse_ascii_i64(raw_act) ?? 0
+        if aid <= 0 || shown.id != aid { fail refusal(403, "You have no agent with id ${raw_act}.") }
+    }
+    if !is_for_address(shown.resource, ctx.path) { fail unauthorized(ctx, "resource") }
     if shown.how == "oauth" && !has_space_word(shown.scope, "tasks") { fail refusal(403, "You do not have permission to perform this action.") }
     let spaces = limited(a.rows<Space>()?, shown.kind)
     let c = Caller { ctx: ctx.clone(), shown, spaces }
@@ -83,14 +98,6 @@ pub fn Caller.json(c: Caller, status: u16, body: str) -> cf.Response {
     let zone = c.shown.timezone
     if c.shown.how != "session" || zone.len() == 0 || zone == "UTC" { return json_answer(status, body) }
     json_answer(status, localize_any(parse_json(body) ?? std.json.Value.Null, zone))
-}
-
-/// The id of the agent that they act as, if any.
-priv fn agent_asked(ctx: PageCtx) -> Option<i64> fails { cf.Stop } {
-    let raw = vsuite.trim(ctx.req.header("x-vtodo-act-as") ?? "")
-    if raw.len() == 0 || bearer_token(ctx.req).len() == 0 || ctx.path == "/api/v1/mcp/whoami/" { return .None }
-    if !is_ascii_digits(raw) { fail refusal(400, "X-Vtodo-Act-As must be an agent's id.") }
-    .Some(parse_ascii_i64(raw) ?? 0)
 }
 
 /// The token or session that came with the request, as a query with the first columns of `Shown`.
@@ -134,14 +141,27 @@ pub fn asked_workspace(ctx: PageCtx) -> sql.Query {
     sql"(SELECT id FROM ($spaces) WHERE id = $open OR (kind = 'personal' AND is_own = 1) ORDER BY id = $open DESC LIMIT 1)"
 }
 
+/// The actor as a query, for list and claim questions asked in the same batch as `caller`.
+pub fn candidate_actor(ctx: PageCtx) -> sql.Query {
+    let token = bearer_token(ctx.req)
+    if token.len() > 0 {
+        let act = vsuite.trim(ctx.req.header("x-vtodo-act-as") ?? "")
+        if is_ascii_digits(act) {
+            if parse_ascii_i64(act) is .Some(n) && n > 0 { return sql"SELECT $n" }
+        }
+    }
+    sql"SELECT owner_id FROM (${ask_credential(ctx)}) LIMIT 1"
+}
+
 /// `agent` is who they want to act as, or 0. Without such an agent of theirs, it finds the owner.
 priv fn ask_shown(ctx: PageCtx, agent: i64) -> sql.Query {
     let p = PersonRow.c()
+    let o = PersonRow.c()
     let theirs = sql"(SELECT id FROM ${PersonRow.table()} WHERE id = $agent AND kind = 'agent' AND parent_id = s.owner_id AND is_active = 1 AND s.grant_type <> $DEVICE_GRANT)"
-    sql"SELECT s.how, s.owner_id, s.device_id, s.grant_type, s.scope, s.resource, s.ends,
+    sql"SELECT s.how, s.owner_id, ${o.kind.of("o")} AS owner_kind, ${o.is_active.of("o")} AS active, s.device_id, s.grant_type, s.scope, s.resource, s.ends,
             ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.kind.of("p")} AS kind, ${p.parent_id.of("p")} AS parent_id,
             ${p.timezone.of("p")} AS timezone, ${asked_workspace(ctx)} AS workspace_id
-        FROM (${ask_credential(ctx)}) s JOIN ${PersonRow.table()} o ON o.id = s.owner_id AND o.is_active = 1 JOIN ${PersonRow.table()} p ON ${p.id.of("p")} = COALESCE($theirs, s.owner_id) LIMIT 1"
+        FROM (${ask_credential(ctx)}) s JOIN ${PersonRow.table()} o ON ${o.id.of("o")} = s.owner_id JOIN ${PersonRow.table()} p ON ${p.id.of("p")} = COALESCE($theirs, s.owner_id) LIMIT 1"
 }
 
 /// Notes once an hour that a phone is still in use. Other tokens are in no such row.

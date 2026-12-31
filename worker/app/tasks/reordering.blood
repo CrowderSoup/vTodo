@@ -1,0 +1,37 @@
+/// Reordering a workspace's tasks.
+namespace vtodo
+
+/// The order to put tasks in. `bad` is set when it wasn't a list of whole numbers.
+pub struct ReorderInput {
+    pub workspace_id: i64
+    pub ids: Vec<i64> = []
+    pub bad: bool = false
+}
+
+/// The revisions that were read and the order update.
+pub struct ReorderPlan {
+    pub ats: Vec<TaskAt> = []
+    pub writes: Vec<sql.Query> = []
+}
+
+/// Asks the revisions of the workspace's tasks.
+pub fn ask_reorder(ws: sql.Query) -> Vec<sql.Query> { [ask_workspace_task_revisions(ws)] }
+
+/// Plans an order from the revisions read before. Empty movements need no write.
+pub fn reorder_in(mut a: cf.Answers, ask: ReorderInput) -> ReorderPlan fails { Refused, cf.Stop } {
+    let revisions = a.rows<TaskAt>()?
+    if ask.bad { fail Refused { status: 400, message: "order must be a list of task IDs." } }
+    let positions = Map.new<i64, i64>()
+    for i in 0..ask.ids.len() { positions.insert(ask.ids[i], i.to_i64()) }
+    if positions.len() == 0 { return ReorderPlan {} }
+    let parts: Vec<(str, str)> = []
+    positions.for_each { id, pos => parts.push(("${id}", "${pos}")) }
+    let map_json = json_obj(parts)
+    let ats: Vec<TaskAt> = []
+    for r in revisions { if positions.lookup(r.id) is .Some(_) { ats.push(r.clone()) } }
+    if ats.len() == 0 { return ReorderPlan {} }
+    let t = TaskRow.c()
+    let ws = ask.workspace_id
+    let update = sql"UPDATE ${TaskRow.table()} SET ${t.order} = (SELECT CAST(je.value AS INTEGER) FROM json_each($map_json) je WHERE je.key = CAST(${TaskRow.table()}.id AS TEXT)) WHERE ${t.workspace_id} = ${ws} AND CAST(${t.id} AS TEXT) IN (SELECT key FROM json_each($map_json))"
+    ReorderPlan { ats: ats, writes: [update] }
+}

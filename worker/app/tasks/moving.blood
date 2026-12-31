@@ -77,6 +77,21 @@ pub fn Move.writes(m: Move, status: str, by: Mover, mut trip: cf.Trip) -> Option
     .Some(out)
 }
 
+
+/// The task as it is left by moving it to `status`, or nothing when the workspace has no such status.
+pub fn Move.status_row(m: Move, status: str, by: Mover) -> Option<TaskRow> {
+    let .Some(to_done) = m.is_done else { return .None }
+    let t = m.task
+    let effect = status_effect(t.completed_at, t.status, t.previous_status, to_done, by.now)
+    .Some(TaskRow {
+        status: status.clone(), completed_at: effect.completed_at, previous_status: effect.previous_status,
+        updated_at: by.now.clone(),
+        claimed_by_id: if effect.clear_claim { .None } else { t.claimed_by_id },
+        claim_expires_at: if effect.clear_claim { .None } else { t.claim_expires_at },
+        ..t.clone()
+    })
+}
+
 /// The next task that a repeating one makes when it is done.
 priv fn Move.next_copy(m: Move, by: Mover, mut trip: cf.Trip) -> Option<TaskRow> {
     let t = m.task
@@ -100,4 +115,32 @@ priv fn Move.next_copy(m: Move, by: Mover, mut trip: cf.Trip) -> Option<TaskRow>
 pub fn random_uuid(mut trip: cf.Trip) -> str {
     let hex = std.enc.hex_str(trip.random())
     "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+
+/// The values of moving a task to another status.
+pub struct StatusMoveInput {
+    pub task_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub today: str = ""
+    pub new_status: str = ""
+}
+
+/// Moves a task from the answers to `ask_move` plus its task JSON extras.
+pub fn move_task_in(mut a: cf.Answers, ask: StatusMoveInput, mut trip: cf.Trip) -> TaskPlan fails { Refused, cf.Stop } {
+    let move_ = move_in(mut a)? ?? fail Refused { status: 404, message: "No Task matches the given query." }
+    let extras = read_task_extras(mut a)?
+    if move_.task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let by = Mover { person: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), today: ask.today.clone() }
+    let .Some(writes) = move_.writes(ask.new_status.clone(), by, mut trip) else {
+        fail Refused { status: 422, message: "Invalid status slug." }
+    }
+    let by2 = Mover { person: ask.actor_id, source: ask.source.clone(), now: ask.now.clone(), today: ask.today.clone() }
+    let .Some(row) = move_.status_row(ask.new_status.clone(), by2) else {
+        fail Refused { status: 422, message: "Invalid status slug." }
+    }
+    TaskPlan { row: row, extras: extras, writes: writes, at: .Some(move_.at), mine: .None }
 }

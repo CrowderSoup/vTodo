@@ -117,6 +117,54 @@ fn insert_task_at(row: TaskRow, id: i64) -> sql.Query {
     sql"INSERT INTO ${TaskRow.table()} (${c.id}, ${c.title}, ${c.notes}, ${c.status}, ${c.order}, ${c.due_date}, ${c.tags}, ${c.created_at}, ${c.updated_at}, ${c.completed_at}, ${c.user_id}, ${c.is_archived}, ${c.recurrence_days}, ${c.recurrence_from}, ${c.previous_status}, ${c.due_time}, ${c.duration_minutes}, ${c.workspace_id}, ${c.assignee_id}, ${c.claim_expires_at}, ${c.claimed_by_id}, ${c.ical_uid}, ${c.project_id}, ${c.field_reasons}, ${c.field_values}) VALUES (${id}, ${row.title}, ${row.notes}, ${row.status}, ${row.order}, ${row.due_date}, ${row.tags}, ${row.created_at}, ${row.updated_at}, ${row.completed_at}, ${row.user_id}, ${row.is_archived}, ${row.recurrence_days}, ${row.recurrence_from}, ${row.previous_status}, ${row.due_time}, ${row.duration_minutes}, ${row.workspace_id}, ${row.assignee_id}, ${row.claim_expires_at}, ${row.claimed_by_id}, ${row.ical_uid}, ${row.project_id}, ${row.field_reasons}, ${row.field_values})"
 }
 
+fn create_fields_plan(ask: TaskNewInput, fields: Vec<TaskField>, members: Vec<MemberRoleRow>, all_people: Vec<PersonRow>) -> Option<FieldPlan> fails { Refused } {
+    if !(ask.field_values is .Some(_) || ask.field_reasons is .Some(_)) { return .None }
+    let values_text = ask.field_values.clone() ?? "{}"
+    let reasons_text = ask.field_reasons.clone() ?? "{}"
+    let assignable = assignable_people(members.clone(), all_people.clone())
+    let ctx = FieldChangeContext { fields: fields.clone(), assignable: assignable, all_people: person_names(all_people.clone()) }
+    match plan_field_changes(ctx, "{}", "{}", values_text, reasons_text) {
+        .Err(msg) => fail Refused { status: 400, name: "custom_fields", message: msg },
+        .Ok(plan) => .Some(plan),
+    }
+}
+
+fn create_task_writes(row: TaskRow, ask: TaskNewInput, plan_opt: Option<FieldPlan>, next_comment: Option<NextIdRow>) -> Vec<sql.Query> {
+    let writes: Vec<sql.Query> = [insert_task_at(row.clone(), row.id)]
+    let created = TaskActivityRow {
+        id: 0, task_pk: row.id, source: vsuite.lower(ask.source.clone()), action: "created", field: "",
+        old_value: "", new_value: cut_activity_value(row.title.clone()), created_at: row.updated_at.clone(),
+        actor_id: .Some(ask.actor_id), task_id: .Some(row.id), workspace_id: row.workspace_id, user_id: .Some(ask.actor_id),
+    }
+    writes.push(add_activity(created))
+    let .Some(plan) = plan_opt else { return writes }
+    if plan.changes.len() > 0 || plan.comments.len() > 0 {
+        let c = TaskRow.c()
+        let final_fields = row.field_values.clone()
+        let final_reasons = row.field_reasons.clone()
+        let now = row.updated_at.clone()
+        let new_id = row.id
+        writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $final_fields, ${c.field_reasons} = $final_reasons, ${c.updated_at} = $now WHERE ${c.id} = $new_id")
+    }
+    if plan.comments.len() > 0 {
+        let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
+        let comment_rows: Vec<CommentWrite> = []
+        let acts: Vec<TaskActivityRow> = []
+        for i in 0..plan.comments.len() {
+            let cid = next_cid + i.to_i64()
+            comment_rows.push(CommentWrite { id: cid, body: plan.comments[i].clone() })
+            acts.push(TaskActivityRow {
+                id: 0, task_pk: row.id, source: ask.source.clone(), action: "commented", field: "",
+                old_value: "", new_value: "${cid}", created_at: row.created_at.clone(), actor_id: .Some(ask.actor_id),
+                task_id: .Some(row.id), workspace_id: row.workspace_id, user_id: .Some(ask.actor_id),
+            })
+        }
+        writes.push(insert_comments(row.id, ask.actor_id, row.created_at.clone(), comment_rows))
+        writes.append_move(add_activities(acts))
+    }
+    writes
+}
+
 /// Makes a new task from the answers to `ask_new_task` and the values in `ask`.
 pub fn create_task_in(mut a: cf.Answers, ask: TaskNewInput, mut trip: cf.Trip) -> TaskPlan fails { Refused, cf.Stop } {
     let statuses = a.rows<TaskStatusRow>()?
@@ -128,33 +176,22 @@ pub fn create_task_in(mut a: cf.Answers, ask: TaskNewInput, mut trip: cf.Trip) -
     let next_comment = a.first<NextIdRow>()?
     let count_row = a.first<ListSoloRow>()?
     let ws = ask.workspace_id
-    let now = ask.now.clone()
-    let title = create_title(ask)?
-    let notes = vsuite.trim(ask.notes)
-    let status_raw = vsuite.trim(ask.status)
-    let status = if status_raw.len() == 0 { "todo".clone() } else { status_raw }
+    let title = create_title(ask.clone())?
+    let notes = vsuite.trim(ask.notes.clone())
+    let status_raw = vsuite.trim(ask.status.clone())
+    let status = if status_raw.len() == 0 { "todo" } else { status_raw }
     let status_done = false
     let status_known = false
     for s in statuses.clone() {
         if s.slug == status { status_known = true; status_done = s.is_done }
     }
     if !status_known { fail Refused { status: 400, name: "status", message: "Invalid status." } }
-    let (due_date, due_time) = create_due(ask)?
-    let recurrence_from = create_numbers(ask)?
-    check_new_project(ask, project.clone(), ws)?
-    create_assignee(ask, members.clone(), all_people.clone())?
+    let (due_date, due_time) = create_due(ask.clone())?
+    let recurrence_from = create_numbers(ask.clone())?
+    check_new_project(ask.clone(), project.clone(), ws)?
+    create_assignee(ask.clone(), members.clone(), all_people.clone())?
     let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
-    let has_fields = ask.field_values is .Some(_) || ask.field_reasons is .Some(_)
-    let plan_opt: Option<FieldPlan> = .None
-    if has_fields {
-        let values_text = ask.field_values ?? "{}"
-        let reasons_text = ask.field_reasons ?? "{}"
-        let assignable = assignable_people(members.clone(), all_people.clone())
-        match plan_field_changes(fields.clone(), assignable, person_names(all_people.clone()), "{}", "{}", values_text, reasons_text) {
-            .Err(msg) => fail Refused { status: 400, name: "custom_fields", message: msg },
-            .Ok(plan) => plan_opt = .Some(plan),
-        }
-    }
+    let plan_opt = create_fields_plan(ask.clone(), fields.clone(), members.clone(), all_people.clone())?
     let new_id = if next_task is .Some(x) { x.id } else { 1 }
     let new_order = if count_row is .Some(c) { c.n } else { 0 }
     let final_fields = "{}"
@@ -182,35 +219,6 @@ pub fn create_task_in(mut a: cf.Answers, ask: TaskNewInput, mut trip: cf.Trip) -
         blockers: [], blocks: [], fields: fields, project: project, people: person_names(all_people.clone()),
         solo: members.len() == 1,
     }
-    let writes: Vec<sql.Query> = []
-    writes.push(insert_task_at(row.clone(), new_id))
-    let created = TaskActivityRow {
-        id: 0, task_pk: new_id, source: vsuite.lower(ask.source), action: "created", field: "",
-        old_value: "", new_value: cut_activity_value(title.clone()), created_at: ask.now.clone(),
-        actor_id: .Some(ask.actor_id), task_id: .Some(new_id), workspace_id: ws, user_id: .Some(ask.actor_id),
-    }
-    writes.push(add_activity(created))
-    if plan_opt is .Some(plan) {
-        if plan.changes.len() > 0 || plan.comments.len() > 0 {
-            let c = TaskRow.c()
-            writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.field_values} = $final_fields, ${c.field_reasons} = $final_reasons, ${c.updated_at} = $now WHERE ${c.id} = $new_id")
-        }
-        if plan.comments.len() > 0 {
-            let next_cid = if next_comment is .Some(x) { x.id } else { 1 }
-            let comment_rows: Vec<CommentWrite> = []
-            let acts: Vec<ActivityWrite> = []
-            for i in 0..plan.comments.len() {
-                let cid = next_cid + i.to_i64()
-                comment_rows.push(CommentWrite { id: cid, body: plan.comments[i].clone() })
-                acts.push(ActivityWrite {
-                    task_pk: new_id, task_id: .Some(new_id), owner: .Some(ask.actor_id), actor: .Some(ask.actor_id),
-                    source: ask.source.clone(), action: "commented", field: "", old_value: "", new_value: "${cid}",
-                    created_at: ask.now.clone(), workspace_id: ws,
-                })
-            }
-            writes.push(insert_comments(new_id, ask.actor_id, ask.now.clone(), comment_rows))
-            writes.push(insert_activities(acts))
-        }
-    }
+    let writes = create_task_writes(row.clone(), ask.clone(), plan_opt, next_comment)
     TaskPlan { row, extras, writes, at: .None, mine: .None }
 }

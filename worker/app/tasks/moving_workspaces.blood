@@ -1,0 +1,295 @@
+/// Moving tasks to another project or another workspace, carrying what can come with them.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct MoveSourceRow {
+    pub id: i64
+    pub user_id: Option<i64>
+    pub project_id: Option<i64>
+    pub workspace_id: i64
+    pub field_values: Option<str>
+    pub field_reasons: Option<str>
+    pub assignee_id: Option<i64>
+    pub tags: str
+    pub revision: i64
+}
+
+@derive(sql.Row)
+pub struct CrossDepRow {
+    pub id: i64
+    pub b: i64
+    pub d: i64
+    pub bw: i64
+    pub dw: i64
+    pub bt: str
+    pub dt: str
+    pub bu: Option<i64>
+    pub du: Option<i64>
+}
+
+/// What moving tasks gave back: the response values and the writes.
+pub struct MoveWorkspacePlan {
+    pub moved: Vec<i64> = []
+    pub target_ws: i64 = 0
+    pub dest_project: i64 = 0
+    pub ats: Vec<TaskAt> = []
+    pub writes: Vec<sql.Query> = []
+}
+
+/// Who moves which tasks, and where they are acting.
+pub struct MoveWorkspaceInput {
+    pub input: MoveToInput
+    pub active_space: Space
+    pub spaces: Vec<Space>
+    pub actor_id: i64
+    pub source: str
+    pub now: str
+}
+
+struct MovePlanContext {
+    pub dest_project: i64 = 0
+    pub target_ws: i64 = 0
+    pub active_ws: i64 = 0
+    pub old_name: str = ""
+    pub target_name: str = ""
+    pub next_order: i64 = 0
+    pub now: str = ""
+    pub actor_id: i64 = 0
+    pub source: str = ""
+    pub old_fields: Vec<TaskFieldRow> = []
+    pub new_fields: Vec<TaskFieldRow> = []
+    pub all_people: Vec<PersonRow> = []
+    pub all_projects: Vec<ProjectRow> = []
+    pub target_members: Vec<MemberRoleRow> = []
+    pub cross_deps: Vec<CrossDepRow> = []
+}
+
+pub fn ask_move_sources(ids_json: str) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT ${t.id.of("t")} AS id, ${t.user_id.of("t")} AS user_id, ${t.project_id.of("t")} AS project_id, ${t.workspace_id.of("t")} AS workspace_id, ${t.field_values.of("t")} AS field_values, ${t.field_reasons.of("t")} AS field_reasons, ${t.assignee_id.of("t")} AS assignee_id, ${t.tags.of("t")} AS tags, revision FROM ${TaskRow.table()} t WHERE ${t.id.of("t")} IN (SELECT value FROM json_each($ids_json)) ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+pub fn ask_cross_dependencies() -> sql.Query {
+    let d = TaskLinkRow.c()
+    let tb = TaskRow.c()
+    let td = TaskRow.c()
+    sql"SELECT ${d.id.of("d")} AS id, ${d.blocker_id.of("d")} AS b, ${d.blocked_id.of("d")} AS d, ${tb.workspace_id.of("tb")} AS bw, ${td.workspace_id.of("td")} AS dw, ${tb.title.of("tb")} AS bt, ${td.title.of("td")} AS dt, ${tb.user_id.of("tb")} AS bu, ${td.user_id.of("td")} AS du FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} tb ON ${tb.id.of("tb")} = ${d.blocker_id.of("d")} JOIN ${TaskRow.table()} td ON ${td.id.of("td")} = ${d.blocked_id.of("d")} ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+fn move_target_expr(project_id: i64, target_ws: i64) -> sql.Query {
+    if project_id > 0 {
+        let pid = project_id
+        return sql"SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $pid"
+    }
+    if project_id < 0 {
+        let tid = target_ws
+        return sql"SELECT $tid"
+    }
+    sql"SELECT NULL"
+}
+
+/// The questions of moving tasks, in the order `move_workspace_in` reads them.
+pub fn ask_move_workspace(ws: sql.Query, input: MoveToInput) -> Vec<sql.Query> {
+    let ids_preview: Vec<i64> = [input.ids[i].id for i in 0..input.ids.len()]
+    let ids_json = json_list([json_num(id) for id in ids_preview])
+    let preview_choice = if input.choice_error.len() == 0 { input.project_id } else { 0 }
+    let preview_project = if preview_choice > 0 { preview_choice } else { 0 }
+    let preview_target_ws = if preview_choice < 0 { input.target_workspace_id } else { 0 }
+    let target_expr = move_target_expr(preview_choice, preview_target_ws)
+    [
+        ask_move_sources(ids_json), ask_project(preview_project), ask_workspace_by_value(target_expr.clone()),
+        ask_workspace_member_roles(target_expr.clone()), ask_max_order_in(target_expr.clone()),
+        ask_fields(ws.clone()), ask_fields(target_expr), ask_all_people_full(), ask_all_projects_rows(),
+        ask_cross_dependencies(),
+    ]
+}
+
+fn move_project_name(rows: Vec<ProjectRow>, id: i64) -> str {
+    if id <= 0 { return "" }
+    for p in rows { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+fn assignee_fits_target(person: i64, people: Vec<PersonRow>, members: Vec<MemberRoleRow>) -> bool {
+    let found: Option<PersonRow> = .None
+    for p in people { if p.id == person { found = .Some(p.clone()) } }
+    let .Some(p) = found else { return false }
+    if !p.is_active { return false }
+    let acc = if p.kind == "agent" { p.parent_id ?? 0 } else { person }
+    if acc <= 0 { return false }
+    for m in members {
+        if m.user_id == acc { return Role.parse(m.role.clone()) is .Some(_) }
+    }
+    false
+}
+
+fn cross_unlink_writes(cross_deps: Vec<CrossDepRow>, moved: Vec<i64>, target_ws: i64, actor: i64, source: str, now: str) -> Vec<sql.Query> {
+    let drop_ids: Vec<i64> = []
+    let acts: Vec<TaskActivityRow> = []
+    for dep in cross_deps {
+        let b_moved = moved.contains(dep.b)
+        let d_moved = moved.contains(dep.d)
+        if !b_moved && !d_moved { continue }
+        let bw = if b_moved { target_ws } else { dep.bw }
+        let dw = if d_moved { target_ws } else { dep.dw }
+        if bw == dw { continue }
+        drop_ids.push(dep.id)
+        acts.push(TaskActivityRow {
+            id: 0, task_pk: dep.d, source: source.clone(), action: "unlinked", field: "blocked_by",
+            old_value: cut_activity_value("#${dep.b} ${dep.bt}"), new_value: "", created_at: now.clone(),
+            actor_id: .Some(actor), task_id: .Some(dep.d), workspace_id: dw, user_id: dep.du,
+        })
+        acts.push(TaskActivityRow {
+            id: 0, task_pk: dep.b, source: source.clone(), action: "unlinked", field: "blocks",
+            old_value: cut_activity_value("#${dep.d} ${dep.dt}"), new_value: "", created_at: now.clone(),
+            actor_id: .Some(actor), task_id: .Some(dep.b), workspace_id: bw, user_id: dep.bu,
+        })
+    }
+    if drop_ids.len() == 0 { return [] }
+    let d = TaskLinkRow.c()
+    let ids_json = json_list([json_num(id) for id in drop_ids])
+    let writes: Vec<sql.Query> = [sql"DELETE FROM ${TaskLinkRow.table()} WHERE ${d.id} IN (SELECT value FROM json_each($ids_json))"]
+    writes.append_move(add_activities(acts))
+    writes
+}
+
+/// Plans moving tasks to the answers to `ask_move_workspace`.
+pub fn move_workspace_in(mut a: cf.Answers, req: MoveWorkspaceInput) -> MoveWorkspacePlan fails { Refused, cf.Stop } {
+    let rows = a.rows<MoveSourceRow>()?
+    let target_project = a.first<ProjectRow>()?
+    let target_ws_row = a.first<WorkspaceRow>()?
+    let target_members = a.rows<MemberRoleRow>()?
+    let max_order_row = a.first<ListSoloRow>()?
+    let old_fields = a.rows<TaskFieldRow>()?
+    let new_fields = a.rows<TaskFieldRow>()?
+    let all_people = a.rows<PersonRow>()?
+    let all_projects = a.rows<ProjectRow>()?
+    let cross_deps = a.rows<CrossDepRow>()?
+    let input = req.input.clone()
+    if input.ids_bad { fail Refused { status: 400, name: "ids", message: "A list of task ids." } }
+    let active_ws = req.active_space.id
+    let found = std.Set.new<i64>()
+    for r in rows.clone() { if r.workspace_id == active_ws { found.insert(r.id) } }
+    let missing: Vec<MoveIdValue> = []
+    for m in input.ids.clone() { if !found.contains(m.id) { missing.push(m.clone()) } }
+    if missing.len() > 0 {
+        missing.sort_by { (x: MoveIdValue, y: MoveIdValue) -> std.Ordering => {
+            if x.id < y.id { .Less } else if x.id > y.id { .Greater } else { .Equal }
+        } }
+        let names: Vec<str> = [missing[i].display.clone() for i in 0..missing.len()]
+        fail Refused { status: 404, message: "No such task in this workspace: ${std.text.join(names, ", ")}." }
+    }
+    if input.choice_error == "project" { fail Refused { status: 400, name: "project", message: "A project id, or null for the Inbox." } }
+    if input.choice_error == "workspace" { fail Refused { status: 400, name: "workspace", message: "Send a workspace, or a project." } }
+    if input.choice_error == "pick" { fail Refused { status: 400, message: "Pick a workspace to move to." } }
+    if input.project_id == 0 { fail Refused { status: 404, message: "No such project." } }
+    let dest_project = if input.project_id > 0 { input.project_id } else { 0 }
+    let target_ws: i64 = if input.project_id > 0 {
+        let .Some(pr) = target_project else { fail Refused { status: 404, message: "No such project." } }
+        if pr.is_archived { fail Refused { status: 404, message: "No such project." } }
+        pr.workspace_id
+    } else { input.target_workspace_id }
+    if target_ws <= 0 { fail Refused { status: 404, message: "No such workspace." } }
+    let target_space_opt: Option<Space> = .None
+    for s in req.spaces.clone() { if s.id == target_ws { target_space_opt = .Some(s.clone()) } }
+    let .Some(target_space) = target_space_opt else { fail Refused { status: 404, message: "No such workspace." } }
+    if !target_space.can_write() { fail Refused { status: 403, message: "You can't add tasks to that workspace." } }
+    if rows.len() != input.ids.len() { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let same_ws = active_ws == target_ws
+    let old_name = req.active_space.name.clone()
+    let target_name = if same_ws { old_name.clone() } else if target_ws_row is .Some(w) { w.name.clone() } else { "" }
+    let next_order = if same_ws { 0 } else { (if max_order_row is .Some(o) { o.n } else { 0 }) + 1 }
+    let ctx = MovePlanContext {
+        dest_project: dest_project, target_ws: target_ws, active_ws: active_ws, old_name: old_name,
+        target_name: target_name, next_order: next_order, now: req.now.clone(), actor_id: req.actor_id,
+        source: req.source.clone(), old_fields: old_fields, new_fields: new_fields, all_people: all_people,
+        all_projects: all_projects, target_members: target_members, cross_deps: cross_deps,
+    }
+    if same_ws { return plan_project_move(rows, ctx) }
+    plan_workspace_move(rows, ctx)
+}
+
+fn plan_project_move(rows: Vec<MoveSourceRow>, ctx: MovePlanContext) -> MoveWorkspacePlan {
+    let moved: Vec<i64> = []
+    let ats: Vec<TaskAt> = []
+    let changes: Vec<CarriedChange> = []
+    let source_lower = vsuite.lower(ctx.source.clone())
+    for r in rows.clone() {
+        let tproj = r.project_id ?? 0
+        if tproj == ctx.dest_project { continue }
+        let owner = r.user_id ?? 0
+        let old_project = move_project_name(ctx.all_projects.clone(), tproj)
+        let new_project = move_project_name(ctx.all_projects.clone(), ctx.dest_project)
+        changes.push(CarriedChange {
+            task_id: r.id, owner_id: owner, field: "project", old: old_project, new: new_project,
+        })
+        moved.push(r.id)
+        ats.push(TaskAt { id: r.id, revision: r.revision })
+    }
+    let writes: Vec<sql.Query> = []
+    if moved.len() > 0 {
+        let moved_json = json_list([json_num(id) for id in moved.clone()])
+        let c = TaskRow.c()
+        let proj_val: Option<i64> = if ctx.dest_project > 0 { .Some(ctx.dest_project) } else { .None }
+        writes.push(sql"UPDATE ${TaskRow.table()} SET ${c.project_id} = $proj_val, ${c.updated_at} = ${ctx.now} WHERE ${c.id} IN (SELECT value FROM json_each($moved_json))")
+        if changes.len() > 0 { writes.push(move_changes_query(ctx.target_ws, ctx.actor_id, source_lower.clone(), ctx.now.clone(), changes)) }
+        for q in cross_unlink_writes(ctx.cross_deps, moved.clone(), ctx.target_ws, ctx.actor_id, source_lower, ctx.now) { writes.push(q.clone()) }
+    }
+    MoveWorkspacePlan { moved: moved, target_ws: ctx.target_ws, dest_project: ctx.dest_project, ats: ats, writes: writes }
+}
+
+fn plan_workspace_move(rows: Vec<MoveSourceRow>, ctx: MovePlanContext) -> MoveWorkspacePlan {
+    let moved: Vec<i64> = []
+    let ats: Vec<TaskAt> = []
+    let updates: Vec<CarriedTask> = []
+    let changes: Vec<CarriedChange> = []
+    let source_lower = vsuite.lower(ctx.source.clone())
+    let next_order = ctx.next_order
+    let order_base = next_order
+    for r in rows.clone() {
+        let idx = updates.len().to_i64()
+        let tid = r.id
+        let tproj = r.project_id ?? 0
+        let owner = r.user_id ?? 0
+        let carried = carried_fields(ctx.old_fields.clone(), ctx.new_fields.clone(), r.field_values ?? "{}", r.field_reasons.clone() ?? "{}")
+        let old_assignee = r.assignee_id
+        let fits = match old_assignee {
+            .Some(person) => assignee_fits_target(person, ctx.all_people.clone(), ctx.target_members.clone()),
+            .None => false,
+        }
+        let new_assignee = carried_assignee(old_assignee, fits)
+        updates.push(CarriedTask {
+            id: tid, order: order_base + idx, tags: r.tags.clone(), field_values: carried.values,
+            field_reasons: carried.reasons, assignee_id: new_assignee,
+        })
+        changes.push(CarriedChange { task_id: tid, owner_id: owner, field: "workspace", old: ctx.old_name.clone(), new: ctx.target_name.clone() })
+        if tproj != ctx.dest_project {
+            changes.push(CarriedChange {
+                task_id: tid, owner_id: owner, field: "project",
+                old: move_project_name(ctx.all_projects.clone(), tproj),
+                new: move_project_name(ctx.all_projects.clone(), ctx.dest_project),
+            })
+        }
+        if new_assignee != old_assignee {
+            changes.push(CarriedChange {
+                task_id: tid, owner_id: owner, field: "assignee",
+                old: person_display(ctx.all_people.clone(), old_assignee ?? 0), new: "",
+            })
+        }
+        moved.push(tid)
+        ats.push(TaskAt { id: tid, revision: r.revision })
+    }
+    let writes: Vec<sql.Query> = []
+    if moved.len() > 0 {
+        let project_query = if ctx.dest_project > 0 {
+            let pid = ctx.dest_project
+            sql"SELECT $pid"
+        } else { sql"SELECT NULL" }
+        writes.push(move_tasks_query(ctx.target_ws, project_query, ctx.now.clone(), updates))
+        if changes.len() > 0 { writes.push(move_changes_query(ctx.target_ws, ctx.actor_id, source_lower.clone(), ctx.now.clone(), changes)) }
+        writes.push(move_attachments_query(ctx.target_ws, moved.clone()))
+        writes.push(move_history_query(ctx.target_ws, ctx.active_ws, moved.clone()))
+        for q in cross_unlink_writes(ctx.cross_deps, moved.clone(), ctx.target_ws, ctx.actor_id, source_lower, ctx.now) { writes.push(q.clone()) }
+    }
+    MoveWorkspacePlan { moved: moved, target_ws: ctx.target_ws, dest_project: ctx.dest_project, ats: ats, writes: writes }
+}

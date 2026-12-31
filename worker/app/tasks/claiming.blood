@@ -1,0 +1,228 @@
+/// Claiming, releasing and picking up the next task.
+namespace vtodo
+
+/// The values of claiming or releasing a task.
+pub struct ClaimInput {
+    pub task_id: i64 = 0
+    pub workspace_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub actor_kind: str = ""
+    pub source: str = "api"
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+    pub lease_seconds: i64 = 900
+    pub lease_bad: bool = false
+}
+
+/// The values of claiming the next task.
+pub struct ClaimNextInput {
+    pub workspace_id: i64 = 0
+    pub actor_id: i64 = 0
+    pub source: str = "api"
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+    pub lease_seconds: i64 = 900
+    pub lease_bad: bool = false
+}
+
+/// What claiming or releasing a task gives back. A conflict has no writes.
+pub struct ClaimPlan {
+    pub writes: Vec<sql.Query> = []
+    pub row: TaskRow = TaskRow {
+        id: 0, title: "", notes: "", status: "", order: 0, due_date: .None, tags: "[]", created_at: "",
+        updated_at: "", completed_at: .None, user_id: .None, is_archived: false, recurrence_days: .None,
+        recurrence_from: "", previous_status: "", due_time: .None, duration_minutes: .None, workspace_id: 0,
+        assignee_id: .None, claim_expires_at: .None, claimed_by_id: .None, ical_uid: "", project_id: .None,
+        field_reasons: "{}", field_values: "{}",
+    }
+    pub extras: TaskExtras = TaskExtras {}
+    pub at: TaskAt = TaskAt { id: 0, revision: 0 }
+    pub conflict: bool = false
+    pub conflict_detail: str = ""
+    pub conflict_holder: i64 = 0
+    pub conflict_until: str = ""
+}
+
+/// What claiming the next task gives back.
+pub struct ClaimNextPlan {
+    pub claimed: bool = false
+    pub writes: Vec<sql.Query> = []
+    pub row: TaskRow = TaskRow {
+        id: 0, title: "", notes: "", status: "", order: 0, due_date: .None, tags: "[]", created_at: "",
+        updated_at: "", completed_at: .None, user_id: .None, is_archived: false, recurrence_days: .None,
+        recurrence_from: "", previous_status: "", due_time: .None, duration_minutes: .None, workspace_id: 0,
+        assignee_id: .None, claim_expires_at: .None, claimed_by_id: .None, ical_uid: "", project_id: .None,
+        field_reasons: "{}", field_values: "{}",
+    }
+    pub extras: TaskExtras = TaskExtras {}
+    pub at: TaskAt = TaskAt { id: 0, revision: 0 }
+}
+
+/// Asks the task, its JSON details and its revision.
+pub fn ask_claim(id: i64) -> Vec<sql.Query> {
+    let q = ask_task_json_queries(task_ref_id(id))
+    q.push(ask_task_at(id))
+    q
+}
+
+/// Tasks assigned to `actor` that may be claimed next, in board order.
+pub fn ask_claim_candidates(ws: sql.Query, actor: sql.Query, now: str) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.assignee_id.of("t")} = (${actor}) AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 AND (${t.claimed_by_id.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} IS NULL OR CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER)) ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")} LIMIT 20"
+}
+
+/// The questions of claiming the next task, in the order `claim_next_in` reads them.
+pub fn ask_claim_next(ws: sql.Query, actor: sql.Query, now: str) -> Vec<sql.Query> {
+    [
+        ask_claim_candidates(ws.clone(), actor, now),
+        ask_fields(ws.clone()),
+        ask_people(),
+        ask_projects_all(ws.clone()),
+        ask_list_dependencies(ws.clone()),
+        ask_list_member_count(ws.clone()),
+        ask_workspace_task_revisions(ws),
+    ]
+}
+
+fn claim_until(secs: i64) -> str {
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let tod = secs - days * 86400
+    let (y, m, d) = date_from_days(days)
+    let year = if y < 10 { "000$y" } else if y < 100 { "00$y" } else if y < 1000 { "0$y" } else { "$y" }
+    "${year}-${two_digits(m)}-${two_digits(d)}T${two_digits(tod / 3600)}:${two_digits((tod % 3600) / 60)}:${two_digits(tod % 60)}Z"
+}
+
+fn conflict_of(task: TaskRow, extras: TaskExtras, now: str, fallback: str, at: TaskAt) -> ClaimPlan {
+    let holder = task.claimed_by_id ?? 0
+    let exp = task.claim_expires_at ?? ""
+    let holder_name = person_name_in(extras.people.clone(), holder)
+    let exp_s = utc_text(exp.clone())
+    let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
+        "Claimed by ${holder_name} until ${py_iso(exp_s.clone())}."
+    } else if fallback.len() > 0 { fallback.clone() } else { "Claimed by someone else." }
+    let live = holder > 0 && exp.len() > 0 && iso_to_epoch(exp) > iso_to_epoch(now)
+    ClaimPlan {
+        row: task.clone(), extras: extras.clone(), at: at.clone(), conflict: true, conflict_detail: detail,
+        conflict_holder: if live { holder } else { 0 }, conflict_until: if live { exp_s } else { "" },
+    }
+}
+
+fn claim_activity(task: TaskRow, actor: i64, source: str, action: str, now: str) -> TaskActivityRow {
+    let owner: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
+    TaskActivityRow {
+        id: 0, task_pk: task.id, source: vsuite.lower(source), action: action.clone(), field: "",
+        old_value: "", new_value: "", created_at: now.clone(), actor_id: .Some(actor), task_id: .Some(task.id),
+        workspace_id: task.workspace_id, user_id: owner,
+    }
+}
+
+fn do_claim(task: TaskRow, extras: TaskExtras, at: TaskAt, ask: ClaimInput) -> ClaimPlan {
+    let holder = task.claimed_by_id ?? 0
+    let exp = task.claim_expires_at ?? ""
+    let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp.clone()) > iso_to_epoch(ask.now.clone())
+    let renewing = held && holder == ask.actor_id
+    if held && holder != ask.actor_id {
+        let name = person_name_in(extras.people.clone(), holder)
+        let fallback = "Claimed by ${name} until ${exp}."
+        return conflict_of(task, extras, ask.now, fallback, at)
+    }
+    let until = claim_until(ask.now_epoch + ask.lease_seconds)
+    let updated = TaskRow { claimed_by_id: .Some(ask.actor_id), claim_expires_at: .Some(until.clone()), ..task.clone() }
+    let t = TaskRow.c()
+    let claim_q = sql"UPDATE ${TaskRow.table()} SET ${t.claimed_by_id} = ${ask.actor_id}, ${t.claim_expires_at} = $until WHERE ${t.id} = ${ask.task_id}"
+    let writes: Vec<sql.Query> = [claim_q]
+    if !renewing { writes.push(add_activity(claim_activity(task.clone(), ask.actor_id, ask.source, "claimed", ask.now))) }
+    ClaimPlan { writes: writes, row: updated, extras: extras.clone(), at: at.clone() }
+}
+
+/// Claims a task from the answers to `ask_claim`.
+pub fn claim_task_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimPlan fails { Refused, cf.Stop } {
+    if ask.lease_bad { fail Refused { status: 400, name: "lease_seconds", message: "lease_seconds must be a whole number of seconds." } }
+    let row_opt = a.first<TaskRow>()?
+    let .Some(task) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let extras = read_task_extras(mut a)?
+    let at = a.first<TaskAt>()? ?? TaskAt { id: ask.task_id, revision: 0 }
+    if task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let plan = do_claim(task, extras, at, ask)
+    plan
+}
+
+/// Releases a task from the answers to `ask_claim`.
+pub fn release_task_in(mut a: cf.Answers, ask: ClaimInput) -> ClaimPlan fails { Refused, cf.Stop } {
+    let row_opt = a.first<TaskRow>()?
+    let .Some(task) = row_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let extras = read_task_extras(mut a)?
+    let at = a.first<TaskAt>()? ?? TaskAt { id: ask.task_id, revision: 0 }
+    if task.workspace_id != ask.workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let holder = task.claimed_by_id ?? 0
+    let exp = task.claim_expires_at ?? ""
+    let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp.clone()) > iso_to_epoch(ask.now.clone())
+    if held && holder != ask.actor_id && ask.actor_kind == "agent" {
+        return conflict_of(task, extras, ask.now, "", at)
+    }
+    let updated = TaskRow { claimed_by_id: .None, claim_expires_at: .None, ..task.clone() }
+    let t = TaskRow.c()
+    let clear_q = sql"UPDATE ${TaskRow.table()} SET ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL WHERE ${t.id} = ${ask.task_id}"
+    let writes: Vec<sql.Query> = [clear_q]
+    if held { writes.push(add_activity(claim_activity(task.clone(), ask.actor_id, ask.source, "released", ask.now))) }
+    ClaimPlan { writes: writes, row: updated, extras: extras.clone(), at: at.clone() }
+}
+
+fn extras_from_parts(chosen: TaskRow, field_rows: Vec<TaskFieldRow>, people: Vec<PersonNameRow>, projects: Vec<ProjectRow>, deps: Vec<DependencyJoin>, solo: bool) -> TaskExtras {
+    let blockers: Vec<TaskLinkItem> = []
+    let blocks: Vec<TaskLinkItem> = []
+    for d in deps {
+        if d.blocked_id == chosen.id {
+            blockers.push(TaskLinkItem {
+                id: d.blocker_id, title: d.b_title.clone(), status: d.b_status.clone(),
+                completed_at: d.b_completed_at.clone(), is_archived: d.b_archived,
+            })
+        }
+        if d.blocker_id == chosen.id {
+            blocks.push(TaskLinkItem {
+                id: d.blocked_id, title: d.d_title.clone(), status: d.d_status.clone(),
+                completed_at: d.d_completed_at.clone(), is_archived: d.d_archived,
+            })
+        }
+    }
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let project: Option<ProjectRow> = .None
+    if chosen.project_id is .Some(pid) {
+        for p in projects { if p.id == pid { project = .Some(p.clone()) } }
+    }
+    TaskExtras { blockers: blockers, blocks: blocks, fields: fields, project: project, people: people.clone(), solo: solo }
+}
+
+/// Claims the next task from the answers to `ask_claim_next`.
+pub fn claim_next_in(mut a: cf.Answers, ask: ClaimNextInput) -> ClaimNextPlan fails { Refused, cf.Stop } {
+    if ask.lease_bad { fail Refused { status: 400, name: "lease_seconds", message: "lease_seconds must be a whole number of seconds." } }
+    let candidates = a.rows<TaskRow>()?
+    let field_rows = a.rows<TaskFieldRow>()?
+    let people = a.rows<PersonNameRow>()?
+    let projects = a.rows<ProjectRow>()?
+    let deps = a.rows<DependencyJoin>()?
+    let solo_row = a.first<ListSoloRow>()?
+    let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
+    let revisions = a.rows<TaskAt>()?
+    let chosen: Option<TaskRow> = .None
+    for t in candidates {
+        let holder = t.claimed_by_id ?? 0
+        let exp = t.claim_expires_at ?? ""
+        let held = holder > 0 && exp.len() > 0 && iso_to_epoch(exp) > iso_to_epoch(ask.now.clone())
+        if held && holder != ask.actor_id { continue }
+        chosen = .Some(t.clone())
+        break
+    }
+    let .Some(task) = chosen else { return ClaimNextPlan {} }
+    let extras = extras_from_parts(task.clone(), field_rows, people, projects, deps, solo)
+    let until = claim_until(ask.now_epoch + ask.lease_seconds)
+    let updated = TaskRow { claimed_by_id: .Some(ask.actor_id), claim_expires_at: .Some(until.clone()), ..task.clone() }
+    let t = TaskRow.c()
+    let claim_q = sql"UPDATE ${TaskRow.table()} SET ${t.claimed_by_id} = ${ask.actor_id}, ${t.claim_expires_at} = $until WHERE ${t.id} = ${task.id}"
+    let activity = claim_activity(task.clone(), ask.actor_id, ask.source, "claimed", ask.now)
+    let at: Option<TaskAt> = .None
+    for r in revisions { if r.id == task.id { at = .Some(r.clone()) } }
+    let one_at = if at is .Some(x) { x } else { TaskAt { id: task.id, revision: 0 } }
+    ClaimNextPlan { claimed: true, writes: [claim_q, add_activity(activity)], row: updated, extras: extras.clone(), at: one_at.clone() }
+}

@@ -1,0 +1,288 @@
+/// Turning API JSON bodies into the typed values that task rules take.
+namespace vtodo
+
+/// The request body as JSON; an empty or unreadable body is Null, as the old API read it.
+pub fn request_json_value(req: cf.Request) -> std.json.Value {
+    let txt = req.text()
+    if vsuite.trim(txt).len() == 0 { return std.json.Value.Null }
+    parse_json(txt) ?? std.json.Value.Null
+}
+
+/// A JSON string or number as text; anything else is empty.
+pub fn scalar_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+/// A JSON body field's value, if the body is an object.
+pub fn body_key(body: std.json.Value, key: str) -> Option<std.json.Value> {
+    json_find(body, key)
+}
+
+fn whole_value(v: Option<std.json.Value>) -> (Option<i64>, bool) {
+    let .Some(x) = v else { return (.None, false) }
+    if x is .Null { return (.None, false) }
+    if x is .Str { value: text } && vsuite.trim(text).len() == 0 { return (.None, false) }
+    match value_i64(x) {
+        .Some(n) => (.Some(n), false),
+        .None => (.None, true),
+    }
+}
+
+fn body_id_patch(v: Option<std.json.Value>) -> std.FieldPatch<i64> {
+    let .Some(x) = v else { return .Unchanged }
+    if x is .Null { return .Clear }
+    if x is .Str { value: text } && (text.len() == 0 || text == "null") { return .Clear }
+    .Set(value_i64(x) ?? 0)
+}
+
+/// The values of a new task from its API body; validation is the rule's job.
+pub fn task_new_from(body: std.json.Value) -> TaskNewInput {
+    let title: std.FieldPatch<str> = match body_key(body.clone(), "title") {
+        .Some(v) => if v is .Null { std.FieldPatch.Clear } else { std.FieldPatch.Set(scalar_text(v)) },
+        .None => std.FieldPatch.Unchanged,
+    }
+    let (duration_minutes, duration_bad) = whole_value(body_key(body.clone(), "duration_minutes"))
+    let (recurrence_days, recurrence_bad) = whole_value(body_key(body.clone(), "recurrence_days"))
+    let notes = match body_key(body.clone(), "notes") { .Some(v) => scalar_text(v), .None => "" }
+    let status = match body_key(body.clone(), "status") { .Some(v) => scalar_text(v), .None => "" }
+    let due_date = match body_key(body.clone(), "due_date") { .Some(v) => scalar_text(v), .None => "" }
+    let due_time = match body_key(body.clone(), "due_time") { .Some(v) => scalar_text(v), .None => "" }
+    let recurrence_from: Option<str> = match body_key(body.clone(), "recurrence_from") { .Some(v) => .Some(scalar_text(v)), .None => .None }
+    let tags = match body_key(body.clone(), "tags") { .Some(v) => json_encode_value(v, false), .None => "[]" }
+    let is_archived = match body_key(body.clone(), "is_archived") { .Some(v) => value_bool(v) ?? false, .None => false }
+    let project_id = match body_key(body.clone(), "project") { .Some(v) => value_i64(v) ?? 0, .None => 0 }
+    let assignee_id = match body_key(body.clone(), "assignee") { .Some(v) => value_i64(v) ?? 0, .None => 0 }
+    let field_values: Option<str> = match body_key(body.clone(), "custom_fields") { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+    let field_reasons: Option<str> = match body_key(body.clone(), "field_reasons") { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+    TaskNewInput {
+        title: title, notes: notes, status: status, due_date: due_date, due_time: due_time,
+        duration_minutes: duration_minutes, duration_bad: duration_bad,
+        recurrence_days: recurrence_days, recurrence_bad: recurrence_bad, recurrence_from: recurrence_from,
+        tags: tags, is_archived: is_archived, project_id: project_id, assignee_id: assignee_id,
+        field_values: field_values, field_reasons: field_reasons,
+    }
+}
+
+/// The changes of a task from its API body; validation is the rule's job.
+pub fn body_task_edit_from(body: std.json.Value) -> TaskEdit {
+    let title_null = match body_key(body.clone(), "title") {
+        .Some(v) => v is .Null,
+        .None => false,
+    }
+    let title: Option<str> = match body_key(body.clone(), "title") { .Some(v) => .Some(scalar_text(v)), .None => .None }
+    let notes: Option<str> = match body_key(body.clone(), "notes") { .Some(v) => .Some(scalar_text(v)), .None => .None }
+    let status: Option<str> = match body_key(body.clone(), "status") { .Some(v) => .Some(scalar_text(v)), .None => .None }
+    let due_date: std.FieldPatch<str> = match body_key(body.clone(), "due_date") { .Some(v) => .Set(vsuite.trim(scalar_text(v))), .None => .Unchanged }
+    let due_time: std.FieldPatch<str> = match body_key(body.clone(), "due_time") { .Some(v) => .Set(vsuite.trim(scalar_text(v))), .None => .Unchanged }
+    let (duration_minutes, duration_bad): (std.FieldPatch<i64>, bool) = match whole_value(body_key(body.clone(), "duration_minutes")) {
+        (Some(n), _) => (std.FieldPatch.Set(n), false),
+        (None, true) => (std.FieldPatch.Unchanged, true),
+        (None, false) => (if body_key(body.clone(), "duration_minutes") is .Some(_) { std.FieldPatch.Clear } else { std.FieldPatch.Unchanged }, false),
+    }
+    let (recurrence_days, recurrence_days_bad): (std.FieldPatch<i64>, bool) = match whole_value(body_key(body.clone(), "recurrence_days")) {
+        (Some(n), _) => (std.FieldPatch.Set(n), false),
+        (None, true) => (std.FieldPatch.Unchanged, true),
+        (None, false) => (if body_key(body.clone(), "recurrence_days") is .Some(_) { std.FieldPatch.Clear } else { std.FieldPatch.Unchanged }, false),
+    }
+    let recurrence_from: Option<str> = match body_key(body.clone(), "recurrence_from") { .Some(v) => .Some(scalar_text(v)), .None => .None }
+    let tags: Option<str> = match body_key(body.clone(), "tags") { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+    let project_id: std.FieldPatch<i64> = body_id_patch(body_key(body.clone(), "project"))
+    let assignee_id: std.FieldPatch<i64> = body_id_patch(body_key(body.clone(), "assignee"))
+    let is_archived: Option<bool> = match body_key(body.clone(), "is_archived") { .Some(v) => value_bool(v), .None => .None }
+    let field_values: Option<str> = match body_key(body.clone(), "custom_fields") { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+    let field_reasons: Option<str> = match body_key(body.clone(), "field_reasons") { .Some(v) => .Some(json_encode_value(v, false)), .None => .None }
+    TaskEdit {
+        title: title, title_null: title_null, notes: notes, status: status,
+        due_date: due_date, due_time: due_time, duration_minutes: duration_minutes, duration_bad: duration_bad,
+        recurrence_days: recurrence_days, recurrence_days_bad: recurrence_days_bad, recurrence_from: recurrence_from,
+        tags: tags, project_id: project_id, assignee_id: assignee_id, is_archived: is_archived,
+        field_values: field_values, field_reasons: field_reasons,
+    }
+}
+
+/// A lease length from an API body, and whether it wasn't a number of seconds.
+pub struct LeaseValue {
+    pub seconds: i64 = 900
+    pub bad: bool = false
+}
+
+fn body_lease_number(text: str) -> Option<i64> {
+    try { return .Some(std.num.parse_i64(text)?) } catch { _ => {} }
+    try { let f = std.num.parse_f64(text)?; .Some(f.to_i64()) } catch { _ => .None }
+}
+
+fn body_clamp_lease(secs: i64) -> i64 {
+    if secs < 30 { return 30 }
+    if secs > 86400 { return 86400 }
+    secs
+}
+
+/// Reads `lease_seconds`, defaulting to 900 and clamping to 30..86400.
+pub fn lease_from(body: std.json.Value) -> LeaseValue {
+    let .Some(v) = json_find(body, "lease_seconds") else { return LeaseValue {} }
+    if v is .Null { return LeaseValue {} }
+    let parsed: Option<i64> = match v {
+        .Number { value } => body_lease_number(value.text.clone()),
+        .Str { value } => {
+            let s = vsuite.trim(value)
+            if s.len() == 0 { return LeaseValue {} }
+            if s.contains(".") || s.contains("e") || s.contains("E") { .None } else { body_lease_number(s) }
+        },
+        _ => .None,
+    }
+    match parsed {
+        .Some(n) => LeaseValue { seconds: body_clamp_lease(n), bad: false },
+        .None => LeaseValue { seconds: 900, bad: true },
+    }
+}
+
+/// The day it is for a person's time zone at `epoch`, or the UTC day.
+pub fn local_date_for(tz: str, now: str, epoch: i64) -> str {
+    let default_date = if now.len() >= 10 { now[0..10].clone() } else { now.clone() }
+    if tz.len() > 0 && now.len() >= 10 {
+        let wall = epoch_to_wall(tz, epoch)
+        if wall.len() >= 10 { return wall[0..10].clone() }
+    }
+    default_date
+}
+
+/// A task id from a link body: a whole number or a string with optional '#'s; -999999 when not one.
+pub fn dependency_task_id(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return -999999 }
+            try { std.num.parse_i64(t)? } catch { _ => return -999999 }
+        },
+        .Str { value } => {
+            let t = vsuite.trim(value)
+            let start: u64 = 0
+            while start < t.len() && t.byte(start) == 35 { start += 1 }
+            if start >= t.len() { return -999999 }
+            if is_ascii_digits_at(t.clone(), start, t.len()) {
+                let digits = t[start..t.len()].clone()
+                try { std.num.parse_i64(digits)? } catch { _ => return -999999 }
+            } else { -999999 }
+        },
+        _ => -999999,
+    }
+}
+
+/// The new status in a move body: text or a number, else empty.
+pub fn new_status_from(body: std.json.Value) -> str {
+    match body_key(body, "new_status") {
+        .Some(v) => scalar_text(v),
+        .None => "",
+    }
+}
+
+/// The ids of a reorder body, and whether the order wasn't a list of whole numbers.
+pub fn reorder_ids(body: std.json.Value) -> (Vec<i64>, bool) {
+    let .List { items } = json_at(body, "order") else { return ([], true) }
+    let ids: Vec<i64> = []
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Number { value } => {
+                let t = value.text.clone()
+                if t.contains(".") || t.contains("e") || t.contains("E") { return ([], true) }
+                let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+                match parsed {
+                    .Some(n) => ids.push(n),
+                    .None => return ([], true),
+                }
+            },
+            _ => return ([], true),
+        }
+    }
+    (ids, false)
+}
+
+/// One id in a move request, and how it was written for an error.
+pub struct MoveIdValue {
+    pub id: i64 = 0
+    pub display: str = ""
+}
+
+/// A move request: the task ids, and where they go.
+pub struct MoveToInput {
+    pub ids: Vec<MoveIdValue> = []
+    pub ids_bad: bool = false
+    /// "", "project", "workspace" or "pick" when the destination wasn't valid.
+    pub choice_error: str = ""
+    /// Positive: a project id. 0: the inbox (or a boolean project). Negative: a workspace id is in target_workspace_id.
+    pub project_id: i64 = 0
+    pub target_workspace_id: i64 = 0
+}
+
+fn move_id_value(v: std.json.Value) -> Option<MoveIdValue> {
+    match v {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return .None }
+            match parse_signed_ascii_i64(vsuite.trim(t.clone())) {
+                .Some(id) => .Some(MoveIdValue { id: id, display: t }),
+                .None => .None,
+            }
+        },
+        .Bool { value } => .Some(MoveIdValue { id: if value { 1 } else { 0 }, display: if value { "True" } else { "False" } }),
+        _ => .None,
+    }
+}
+
+fn move_ids_from(body: std.json.Value) -> (Vec<MoveIdValue>, bool) {
+    let .List { items } = json_at(body, "ids") else { return ([], true) }
+    if items.len() == 0 { return ([], true) }
+    let ids: Vec<MoveIdValue> = []
+    let seen = std.Set.new<i64>()
+    for i in 0..items.len() {
+        let .Some(mid) = move_id_value(items[i].clone()) else { return ([], true) }
+        if seen.insert(mid.id) { ids.push(mid) }
+    }
+    (ids, false)
+}
+
+fn move_choice_from(body: std.json.Value) -> (str, i64, i64) {
+    let proj_val = json_at(body, "project")
+    if !(proj_val is .Null) {
+        match proj_val.clone() {
+            .Number { value } => {
+                let t = value.text.clone()
+                if t.contains(".") || t.contains("e") || t.contains("E") { return ("project", 0, 0) }
+                let pid = parse_signed_ascii_i64(vsuite.trim(t)) ?? -1
+                return ("", if pid > 0 { pid } else { 0 }, 0)
+            },
+            .Bool { .. } => return ("", 0, 0),
+            _ => return ("project", 0, 0),
+        }
+    }
+    let wsv = json_at(body, "workspace")
+    if wsv is .Null { return ("workspace", 0, 0) }
+    let parsed: Option<i64> = match wsv {
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { .None }
+            else { parse_signed_ascii_i64(vsuite.trim(t)) }
+        },
+        .Str { value } => {
+            let s = vsuite.trim(value)
+            if s.len() > 0 { parse_signed_ascii_i64(s) } else { .None }
+        },
+        _ => .None,
+    }
+    let .Some(target) = parsed else { return ("pick", 0, 0) }
+    ("", -1, target)
+}
+
+/// Reads a move request body into typed values.
+pub fn move_to_from(body: std.json.Value) -> MoveToInput {
+    let (ids, ids_bad) = move_ids_from(body)
+    let (choice_error, project_id, target_workspace_id) = move_choice_from(body)
+    MoveToInput {
+        ids: ids, ids_bad: ids_bad, choice_error: choice_error, project_id: project_id,
+        target_workspace_id: target_workspace_id,
+    }
+}

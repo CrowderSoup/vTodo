@@ -1,0 +1,402 @@
+/// The installed Android Google sign-in endpoint and its pure RS256 check.
+namespace vtodo
+
+@derive(sql.Row)
+struct GoogleModeRow {
+    pub signup_mode: str
+}
+
+@derive(sql.Row)
+struct GoogleInviteRow {
+    pub id: i64
+}
+
+@derive(sql.Row)
+struct GoogleNameRow {
+    pub username: str
+}
+
+struct GoogleProfile {
+    pub email: str = ""
+    pub name: str = ""
+    pub picture: str = ""
+    pub device_name: str = ""
+    pub now: str = ""
+}
+
+struct GoogleAccount {
+    pub username: str = ""
+    pub display: str = ""
+    pub avatar: str = ""
+    pub email: str = ""
+    pub now: str = ""
+    pub device_name: str = ""
+    pub token_hash: str = ""
+    pub option_ids: Vec<str> = []
+}
+
+fn google_cut_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    s[0..cut].clone()
+}
+
+fn google_clean_email(raw: str) -> str {
+    let t = vsuite.trim(raw)
+    if vsuite.is_email(t) { vsuite.normalize_email(t) } else { "" }
+}
+
+fn google_profile_name(name: str, given: str, family: str, preferred: str) -> str {
+    let chosen = vsuite.trim(name)
+    if chosen.len() == 0 {
+        let joined = vsuite.trim("${vsuite.trim(given)} ${vsuite.trim(family)}")
+        if joined.len() > 0 { chosen = joined } else { chosen = vsuite.trim(preferred) }
+    }
+    vsuite.collapse_ws(chosen)
+}
+
+fn google_error(status: u16, text: str) -> cf.Response {
+    json_answer(status, json_obj([("detail", json_str(text))]))
+}
+
+fn google_refuse(status: u16, text: str) -> cf.Stop {
+    cf.Stop.Answer { response: google_error(status, text) }
+}
+
+fn google_json_error(raw: str) -> cf.Response {
+    let t = vsuite.trim(raw)
+    let msg: str = if t.len() == 0 { "JSON parse error - Expecting value: line 1 column 1 (char 0)" }
+        else if t == "{" { "JSON parse error - Expecting property name enclosed in double quotes: line 1 column 2 (char 1)" }
+        else { "JSON parse error - Expecting value: line 1 column 1 (char 0)" }
+    json_answer(400, json_obj([("detail", json_str(msg))]))
+}
+
+fn google_bigint(hex: str) -> Option<std.bigint.BigInt> {
+    if hex.len() == 0 { return .None }
+    try { .Some(std.bigint.BigInt.parse_radix(hex, 16)?) } catch { _ => .None }
+}
+
+fn google_big_mod(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { std.bigint.BigInt.rem(a, b)? } catch { _ => std.bigint.BigInt.from_i64(0) }
+}
+
+fn google_mod_pow(base0: std.bigint.BigInt, exponent: std.bigint.BigInt, modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    let result = std.bigint.BigInt.from_i64(1)
+    let base = google_big_mod(base0, modulus.clone())
+    let bits = std.bigint.BigInt.to_str_radix(exponent, 2)
+    for i in 0..bits.len() {
+        result = google_big_mod(std.bigint.BigInt.mul(result.clone(), result), modulus.clone())
+        if bits.byte(i) == 49 {
+            result = google_big_mod(std.bigint.BigInt.mul(result, base.clone()), modulus.clone())
+        }
+    }
+    result
+}
+
+fn google_em_expected(k: u64, digest_hex: str) -> Option<str> {
+    let ps_len = k - 54
+    if ps_len < 8 { return .None }
+    let parts: Vec<str> = ["0001"]
+    for _ in 0..ps_len { parts.push("ff") }
+    parts.push("00")
+    parts.push("3031300d060960864801650304020105000420")
+    parts.push(digest_hex.clone())
+    .Some(std.text.join(parts, ""))
+}
+
+fn google_padded_hex(value: std.bigint.BigInt, k: u64) -> Option<str> {
+    let hex = std.bigint.BigInt.to_str_radix(value, 16)
+    let total = 2 * k
+    if hex.len() > total { return .None }
+    let parts: Vec<str> = []
+    for _ in 0..(total - hex.len()) { parts.push("0") }
+    parts.push(hex)
+    .Some(std.text.join(parts, ""))
+}
+
+/// Whether `sig` is the RS256 signature of `data` by the JWK `key` (a JSON object with n and e).
+fn google_rs256_verify(key: std.json.Value, sig: Vec<u8>, data: [u8]) -> bool {
+    let n_txt = vsuite.text_at(key.clone(), "n") ?? ""
+    let e_txt = vsuite.text_at(key, "e") ?? ""
+    let .Some(n_bytes) = vsuite.unb64(n_txt) else { return false }
+    let .Some(e_bytes) = vsuite.unb64(e_txt) else { return false }
+    let k = n_bytes.len()
+    if k < 128 || sig.len() != k { return false }
+    let .Some(modulus) = google_bigint(std.enc.hex_str(n_bytes)) else { return false }
+    let .Some(exponent) = google_bigint(std.enc.hex_str(e_bytes)) else { return false }
+    let .Some(sig_big) = google_bigint(std.enc.hex_str(sig)) else { return false }
+    if !std.bigint.BigInt.is_pos(modulus.clone()) { return false }
+    let result = google_mod_pow(sig_big, exponent, modulus)
+    let digest_hex = std.enc.hex_str(std.crypto.sha256(data))
+    let .Some(expected) = google_em_expected(k, digest_hex) else { return false }
+    let .Some(padded) = google_padded_hex(result, k) else { return false }
+    padded == expected
+}
+
+/// Checks an RS256 ID token against a JWKS document and returns its payload, or nothing.
+fn google_verify_jwt(jwt: str, keys_doc: std.json.Value, issuer: str, client: str, now: i64) -> Option<std.json.Value> {
+    let parts = jwt.split(".")
+    if parts.len() != 3 || jwt.len() > 40000 { return .None }
+    let .Some(hb) = vsuite.unb64(parts[0].clone()) else { return .None }
+    let .Some(pb) = vsuite.unb64(parts[1].clone()) else { return .None }
+    let .Some(sb) = vsuite.unb64(parts[2].clone()) else { return .None }
+    let .Some(head) = vsuite.parsed(std.text.from_utf8_lossy(hb)) else { return .None }
+    let .Some(payload) = vsuite.parsed(std.text.from_utf8_lossy(pb)) else { return .None }
+    if vsuite.text_at(head.clone(), "alg") != .Some("RS256") { return .None }
+    let kid = vsuite.text_at(head, "kid") ?? ""
+    let found: Vec<std.json.Value> = []
+    for k in vsuite.list_at(keys_doc, "keys") ?? [] {
+        if vsuite.text_at(k.clone(), "kty") != .Some("RSA") || (vsuite.text_at(k.clone(), "use") ?? "sig") != "sig" || (vsuite.text_at(k.clone(), "alg") ?? "RS256") != "RS256" { continue }
+        let kkid = vsuite.text_at(k.clone(), "kid") ?? ""
+        if kid.len() > 0 && kkid != kid { continue }
+        found.push(k.clone())
+    }
+    if found.len() != 1 { return .None }
+    let signed = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    if !google_rs256_verify(found[0].clone(), sb, signed) { return .None }
+    if vsuite.text_at(payload.clone(), "iss") != .Some(issuer.clone()) { return .None }
+    let aud_ok: bool = vsuite.text_at(payload.clone(), "aud") == .Some(client.clone())
+    let aud_allowed = aud_ok
+    if vsuite.list_at(payload.clone(), "aud") is .Some(list) {
+        for a in list { if a is .Str { value } { if value == client { aud_allowed = true } } }
+        if list.len() > 1 && vsuite.text_at(payload.clone(), "azp") != .Some(client.clone()) { aud_allowed = false }
+    }
+    if !aud_allowed || (vsuite.text_at(payload.clone(), "azp") ?? client) != client { return .None }
+    if (vsuite.int_at(payload.clone(), "exp") ?? 0) <= now - 60 { return .None }
+    if (vsuite.int_at(payload.clone(), "iat") ?? 0) > now + 60 { return .None }
+    if (vsuite.text_at(payload, "sub") ?? "").len() == 0 { return .None }
+    .Some(payload)
+}
+
+fn google_email_verified(payload: std.json.Value) -> bool {
+    match vsuite.value_at(payload, "email_verified") {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => vsuite.lower(value) == "true",
+        _ => false,
+    }
+}
+
+fn ask_google_mode() -> sql.Query {
+    let c = SiteSettingsRow.c()
+    sql"SELECT ${c.signup_mode} AS signup_mode FROM ${SiteSettingsRow.table()} WHERE ${c.id} = 1"
+}
+
+fn ask_google_identity(email: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"SELECT ${EmailIdentityRow.cols()} FROM ${EmailIdentityRow.table()} WHERE lower(${c.email}) = lower($email) LIMIT 1"
+}
+
+fn ask_google_person_by_email(email: str) -> sql.Query {
+    let c = PersonRow.c()
+    let e = EmailIdentityRow.c()
+    sql"SELECT ${PersonRow.cols_as("p")} FROM ${PersonRow.table()} p WHERE ${c.id.of("p")} = (SELECT ${e.user_id} FROM ${EmailIdentityRow.table()} e WHERE lower(${e.email}) = lower($email) LIMIT 1) LIMIT 1"
+}
+
+fn ask_google_invite(email: str, now: str) -> sql.Query {
+    let c = SiteInviteRow.c()
+    sql"SELECT ${c.id} AS id FROM ${SiteInviteRow.table()} WHERE lower(${c.email}) = lower($email) AND ${c.accepted_at} IS NULL AND CAST(COALESCE(strftime('%s', ${c.expires_at}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER) ORDER BY ${c.created_at} DESC, ${c.id} DESC LIMIT 1"
+}
+
+fn ask_google_taken(names_json: str) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${c.username} AS username FROM ${PersonRow.table()} WHERE ${c.username} IN (SELECT value FROM json_each($names_json))"
+}
+
+fn google_mark_verified(email: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    sql"UPDATE ${EmailIdentityRow.table()} SET ${c.verified} = 1 WHERE lower(${c.email}) = lower($email)"
+}
+
+fn google_device_token_write(uid: i64, username: str, name: str, hash: str, now: str) -> sql.Query {
+    let c = DeviceKeyRow.c()
+    let no_used: Option<str> = .None
+    if uid > 0 {
+        return sql"INSERT INTO ${DeviceKeyRow.table()} (${c.name}, ${c.key_hash}, ${c.created_at}, ${c.last_used_at}, ${c.user_id}) VALUES ($name, $hash, $now, $no_used, $uid)"
+    }
+    let p = PersonRow.c()
+    sql"INSERT INTO ${DeviceKeyRow.table()} (${c.name}, ${c.key_hash}, ${c.created_at}, ${c.last_used_at}, ${c.user_id}) VALUES ($name, $hash, $now, $no_used, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))"
+}
+
+fn google_field_options(ids: Vec<str>, labels: Vec<str>, colors: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for i in 0..ids.len() {
+        items.push(json_obj([("id", json_str(ids[i].clone())), ("label", json_str(labels[i].clone())), ("color", json_str(colors[i].clone()))]))
+    }
+    json_list(items)
+}
+
+fn google_new_account_writes(account: GoogleAccount) -> Vec<sql.Query> {
+    let writes: Vec<sql.Query> = []
+    let username = account.username.clone()
+    let display = account.display.clone()
+    let avatar = account.avatar.clone()
+    let email = account.email.clone()
+    let now = account.now.clone()
+    let device_name = account.device_name.clone()
+    let token_hash = account.token_hash.clone()
+    let option_ids = account.option_ids.clone()
+    let p = PersonRow.c()
+    let no_last: Option<str> = .None
+    let no_parent: Option<i64> = .None
+    writes.push(sql"INSERT INTO ${PersonRow.table()} (${p.password}, ${p.last_login}, ${p.is_superuser}, ${p.username}, ${p.display_name}, ${p.avatar_url}, ${p.is_active}, ${p.is_staff}, ${p.date_joined}, ${p.timezone}, ${p.kind}, ${p.parent_id}) VALUES (${"!"}, $no_last, ${false}, $username, $display, $avatar, ${true}, ${false}, $now, ${"UTC"}, ${"human"}, $no_parent)")
+    let w = WorkspaceRow.c()
+    writes.push(sql"INSERT INTO ${WorkspaceRow.table()} (${w.name}, ${w.kind}, ${w.created_at}, ${w.owner_id}) VALUES (${"Personal"}, ${"personal"}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))")
+    let m = MembershipRow.c()
+    writes.push(sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id}) VALUES (${"owner"}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username), (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}))")
+    let b = BoardRow.c()
+    writes.push(sql"INSERT INTO ${BoardRow.table()} (${b.name}, ${b.created_at}, ${b.workspace_id}, ${b.user_id}) VALUES (${"My Board"}, $now, (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))")
+    let s = TaskStatusRow.c()
+    let defs: Vec<(str, str, i64, bool)> = [("Backlog","backlog",0,false), ("To Do","todo",1,false), ("In Progress","in_progress",2,false), ("Done","done",3,true)]
+    for d in defs {
+        writes.push(sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) VALUES (${d.0}, ${d.1}, ${d.2}, ${""}, ${d.3}, (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))")
+    }
+    let f = TaskFieldRow.c()
+    let priority = google_field_options([option_ids[0].clone(), option_ids[1].clone(), option_ids[2].clone()], ["Critical", "Normal", "Low"], ["rose", "sky", "slate"])
+    let size = google_field_options([option_ids[3].clone(), option_ids[4].clone(), option_ids[5].clone()], ["S", "M", "L"], ["sage", "teal", "plum"])
+    writes.push(sql"INSERT INTO ${TaskFieldRow.table()} (${f.workspace_id}, ${f.name}, ${f.kind}, ${f.options}, ${f.ask_reason}, ${f.order}, ${f.created_at}) VALUES ((SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), ${"Priority"}, ${"select"}, $priority, ${false}, 0, $now)")
+    writes.push(sql"INSERT INTO ${TaskFieldRow.table()} (${f.workspace_id}, ${f.name}, ${f.kind}, ${f.options}, ${f.ask_reason}, ${f.order}, ${f.created_at}) VALUES ((SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), ${"Size"}, ${"select"}, $size, ${false}, 1, $now)")
+    writes.push(sql"INSERT INTO ${TaskFieldRow.table()} (${f.workspace_id}, ${f.name}, ${f.kind}, ${f.options}, ${f.ask_reason}, ${f.order}, ${f.created_at}) VALUES ((SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()}), ${"Waiting on"}, ${"person"}, ${"[]"}, ${true}, 2, $now)")
+    let e = EmailIdentityRow.c()
+    writes.push(sql"INSERT INTO ${EmailIdentityRow.table()} (${e.email}, ${e.verified}, ${e.created_at}, ${e.user_id}) VALUES ($email, ${true}, $now, (SELECT ${p.id} FROM ${PersonRow.table()} WHERE ${p.username} = $username))")
+    writes.push(google_device_token_write(0, username.clone(), device_name, token_hash, now))
+    writes
+}
+
+fn google_cert_keys(mut trip: cf.Trip) -> std.json.Value fails { cf.Stop } {
+    let cert_res = match trip.fetch(cf.Request { url: "https://www.googleapis.com/oauth2/v3/certs" })? {
+        .Ok(r) => r, .Err(_) => fail google_refuse(503, "Couldn't reach Google to check that sign-in."),
+    }
+    if cert_res.status != 200 { fail google_refuse(503, "Couldn't reach Google to check that sign-in.") }
+    let .Some(keys) = parse_json(cert_res.text_body()) else { fail google_refuse(503, "Couldn't reach Google to check that sign-in.") }
+    keys
+}
+
+fn google_token_payload(ctx: PageCtx, client_id: str, raw_token: str, mut trip: cf.Trip) -> std.json.Value fails { cf.Stop } {
+    let keys = google_cert_keys(mut trip)?
+    let raw_parts = raw_token.split(".")
+    if raw_parts.len() != 3 { fail google_refuse(401, "Google didn't accept that sign-in. Try again.") }
+    let .Some(part1) = vsuite.unb64(raw_parts[1].clone()) else { fail google_refuse(401, "Google didn't accept that sign-in. Try again.") }
+    let .Some(pre) = parse_json(std.text.from_utf8_lossy(part1)) else { fail google_refuse(401, "Google didn't accept that sign-in. Try again.") }
+    let iss = str_arg(pre, "iss", "")
+    if iss != "accounts.google.com" && iss != "https://accounts.google.com" { fail google_refuse(401, "Google didn't accept that sign-in. Try again.") }
+    let .Some(payload) = google_verify_jwt(raw_token, keys, iss, client_id, now_i64(ctx.req)) else {
+        fail google_refuse(401, "Google didn't accept that sign-in. Try again.")
+    }
+    payload
+}
+
+fn google_candidates(mut trip: cf.Trip) -> Vec<str> {
+    let names: Vec<str> = []
+    for _ in 0..8 {
+        let hex = std.enc.hex_str(trip.random())
+        names.push(hex[0..16].clone())
+    }
+    names
+}
+
+fn google_taken_has(taken: Vec<GoogleNameRow>, username: str) -> bool {
+    for t in taken { if t.username == username { return true } }
+    false
+}
+
+fn google_existing_signin(identity: EmailIdentityRow, person_opt: Option<PersonRow>, profile: GoogleProfile, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let .Some(person) = person_opt else { return google_error(400, "Google sign-in failed.") }
+    if !person.is_active { return google_error(403, "This account is disabled.") }
+    let writes: Vec<sql.Query> = []
+    if !identity.verified { writes.push(google_mark_verified(profile.email.clone())) }
+    if person.display_name.len() == 0 && profile.name.len() > 0 {
+        let c = PersonRow.c()
+        let display = google_cut_bytes(profile.name.clone(), 255)
+        writes.push(sql"UPDATE ${PersonRow.table()} SET ${c.display_name} = $display WHERE ${c.id} = ${person.id}")
+    }
+    if profile.picture.len() > 0 && person.avatar_url != profile.picture {
+        let c = PersonRow.c()
+        let avatar = google_cut_bytes(profile.picture.clone(), 2000)
+        writes.push(sql"UPDATE ${PersonRow.table()} SET ${c.avatar_url} = $avatar WHERE ${c.id} = ${person.id}")
+    }
+    let raw = "vtd_${std.enc.hex_str(trip.random())}"
+    let hash = sha256_hex(raw)
+    writes.push(google_device_token_write(person.id, "", profile.device_name, hash, profile.now))
+    let _ = trip.write([], writes, [])?
+    json_answer(200, json_obj([("token", json_str(raw))]))
+}
+
+fn google_new_signin(mode: str, invite_opt: Option<GoogleInviteRow>, taken: Vec<GoogleNameRow>, candidates: Vec<str>, profile: GoogleProfile, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    if mode == "private" { return google_error(403, "vtodo isn't open for signups right now.") }
+    if mode != "open" && invite_opt is .None { return google_error(403, "vtodo isn't open for signups right now.") }
+    let username = ""
+    for c in candidates {
+        if !google_taken_has(taken.clone(), c.clone()) { username = c; break }
+    }
+    if username.len() == 0 { return google_error(400, "Google sign-in failed.") }
+    let display = if profile.name.len() > 0 { google_cut_bytes(profile.name.clone(), 255) } else { username.clone() }
+    let avatar = google_cut_bytes(profile.picture.clone(), 2000)
+    let option_ids: Vec<str> = []
+    for _ in 0..6 {
+        let hex = std.enc.hex_str(trip.random())
+        option_ids.push(hex[0..8].clone())
+    }
+    let raw = "vtd_${std.enc.hex_str(trip.random())}"
+    let hash = sha256_hex(raw)
+    let writes: Vec<sql.Query> = []
+    let sure: Vec<sql.Query> = []
+    let now = profile.now.clone()
+    if mode != "open" && invite_opt is .Some(inv) {
+        let c = SiteInviteRow.c()
+        sure.push(sql"SELECT ${c.accepted_at} IS NULL FROM ${SiteInviteRow.table()} WHERE ${c.id} = ${inv.id}")
+        writes.push(sql"UPDATE ${SiteInviteRow.table()} SET ${c.accepted_at} = $now WHERE ${c.id} = ${inv.id}")
+    }
+    let account = GoogleAccount {
+        username: username.clone(), display: display, avatar: avatar, email: profile.email.clone(),
+        now: now, device_name: profile.device_name.clone(), token_hash: hash, option_ids: option_ids,
+    }
+    for q in google_new_account_writes(account) { writes.push(q.clone()) }
+    let _ = trip.write(sure, writes, [])?
+    json_answer(200, json_obj([("token", json_str(raw))]))
+}
+
+/// GET /api/v1/auth/google/
+pub fn google_config(ctx: PageCtx) -> cf.Response needs { cf.Vars } {
+    let client_id = cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""
+    if client_id.len() == 0 { return google_error(503, "Google sign-in is not configured on this server.") }
+    json_answer(200, json_obj([("client_id", json_str(client_id))]))
+}
+
+/// POST /api/v1/auth/google/
+pub fn google_signin(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let client_id = cf.Vars.get("GOOGLE_CLIENT_ID") ?? ""
+    if client_id.len() == 0 { return google_error(503, "Google sign-in is not configured on this server.") }
+    let text = ctx.req.text()
+    let body = if text.len() > 0 {
+        match parse_json(text.clone()) { .Some(v) => v, .None => return google_json_error(text) }
+    } else { std.json.Value.Null }
+    let raw_token = vsuite.trim(str_arg(body.clone(), "id_token", ""))
+    if raw_token.len() == 0 { return google_error(401, "Google didn't accept that sign-in. Try again.") }
+    let payload = google_token_payload(ctx.clone(), client_id, raw_token, mut trip)?
+    let email = google_clean_email(str_arg(payload.clone(), "email", ""))
+    if !google_email_verified(payload.clone()) || email.len() == 0 { return google_error(403, "Your account's email isn't verified.") }
+    let profile = GoogleProfile {
+        email: email.clone(),
+        name: google_profile_name(str_arg(payload.clone(), "name", ""), str_arg(payload.clone(), "given_name", ""), str_arg(payload.clone(), "family_name", ""), str_arg(payload, "preferred_username", "")),
+        picture: vsuite.trim(str_arg(payload.clone(), "picture", "")),
+        device_name: google_cut_bytes(vsuite.trim(str_arg(body, "device_name", "")), 100),
+        now: request_time(ctx.req),
+    }
+    let candidates = google_candidates(mut trip)
+    let names_json = std.json.encode<Vec<str>>(candidates.clone())
+    let questions: Vec<sql.Query> = [
+        ask_google_mode(), ask_google_identity(email), ask_google_person_by_email(email),
+        ask_google_invite(email, profile.now.clone()), ask_google_taken(names_json),
+    ]
+    let a = trip.ask(questions)?
+    let mode_opt = a.first<GoogleModeRow>()?
+    let identity_opt = a.first<EmailIdentityRow>()?
+    let person_opt = a.first<PersonRow>()?
+    let invite_opt = a.first<GoogleInviteRow>()?
+    let taken = a.rows<GoogleNameRow>()?
+    if identity_opt is .Some(identity) {
+        return google_existing_signin(identity, person_opt, profile, mut trip)?
+    }
+    let mode = if mode_opt is .Some(m) { m.signup_mode } else { "open" }
+    google_new_signin(mode, invite_opt, taken, candidates, profile, mut trip)?
+}
