@@ -100,4 +100,3 @@ CREATE TABLE "tries" ("key" TEXT NOT NULL PRIMARY KEY, "count" INTEGER NOT NULL,
 CREATE TABLE "vtodo_sure" ("ok" INTEGER NOT NULL, CONSTRAINT "vtodo_sure" CHECK ("ok" = 1));
 -- What the Worker does by itself, and when next, in seconds (app/clock.blood).
 CREATE TABLE "jobs" ("name" TEXT NOT NULL PRIMARY KEY, "due" INTEGER NOT NULL DEFAULT 0, "failures" INTEGER NOT NULL DEFAULT 0, "last_error" TEXT NOT NULL DEFAULT '', "last_success" TEXT NULL);
-INSERT INTO "jobs" ("name") VALUES ('google'), ('files'), ('clean-up'), ('export');
