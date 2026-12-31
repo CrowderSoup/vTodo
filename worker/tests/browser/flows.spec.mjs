@@ -373,12 +373,21 @@ test("the Calendar: dragging gives a task another day, or none", async ({ as }) 
 	await page.setViewportSize({ width: 1366, height: 3000 });
 	await go(page, "/calendar/?year=2026&month=11&everyone=1");
 	const asked = [];
-	page.on("request", (r) => { if (r.url().includes("/reschedule/")) asked.push(r.url()); });
+	page.on("request", (r) => {
+		const body = r.postDataBuffer();
+		// Ask.Reschedule (variant 2) is what a drag posts to /calendar/.
+		if (r.method() === "POST" && new URL(r.url()).pathname === "/calendar/" && body && body.length >= 16 && body.readBigUInt64LE(8) === 2n) asked.push(r.url());
+	});
 	const drag = async (what, where) => { await what.dragTo(where); await settle(page); };
 	await drag(task(page, 106), day(page, "2026-11-17"));
 	await expect(day(page, "2026-11-17").locator('[data-task-id="106"]')).toHaveCount(1);
 	const undated = page.locator("[data-lazy-group='undated']");
 	await undated.locator("summary").click();
+	await undated.locator(".task-row").first().waitFor();
+	const firstPage = await undated.locator(".task-row").count();
+	await undated.locator(".lazy-more button").click();
+	await settle(page);
+	expect(await undated.locator(".task-row").count()).toBeGreaterThan(firstPage);
 	const row = undated.locator(".task-row[draggable]").first();
 	const id = await row.getAttribute("data-task-id");
 	await drag(row, day(page, "2026-11-18"));
@@ -393,6 +402,7 @@ test("the Calendar: dragging gives a task another day, or none", async ({ as }) 
 test("the Calendar: change, add and delete a task, and look at another month", async ({ as }) => {
 	const page = await as("owner");
 	await go(page, "/calendar/?year=2026&month=11");
+	await page.evaluate(() => { window.stillHere = true; });
 	await editTask(page, 106);
 	await page.locator(`${PANEL} [name="due_date"]`).fill("2026-11-19");
 	await save(page);
@@ -423,6 +433,85 @@ test("the Calendar: change, add and delete a task, and look at another month", a
 	await expect(month).toHaveText("December 2026");
 	await page.getByRole("link", { name: "Today", exact: true }).click();
 	await expect(month).toHaveText("November 2026");
+	expect(await page.evaluate(() => window.stillHere)).toBe(true);
+});
+
+test("the Calendar: month buttons, filters and Back work without loading the page", async ({ as }) => {
+	const page = await as("owner");
+	await go(page, "/calendar/?year=2026&month=11");
+	await page.evaluate(() => { window.stillHere = true; });
+	const loads = [];
+	page.on("request", (r) => { if (r.resourceType() === "document") loads.push(r.url()); });
+	const month = page.locator(".calendar-month-label"), kicker = page.locator(".page-kicker");
+	const scope = page.locator("#calendar-scope"), everyone = page.getByLabel("Everyone's");
+	await expect(month).toHaveText("November 2026");
+	expect(await page.locator('a[aria-label="Previous month"]').getAttribute("href")).toBe("/calendar/?year=2026&month=10");
+	expect(await page.locator('a[aria-label="Next month"]').getAttribute("href")).toBe("/calendar/?year=2026&month=12");
+	await page.locator('a[aria-label="Next month"]').click();
+	await page.waitForURL(/\/calendar\/\?year=2026&month=12$/);
+	await expect(month).toHaveText("December 2026");
+	await expect(page.getByRole("link", { name: "Today", exact: true })).toHaveAttribute("href", "/calendar/?year=2026&month=11");
+	await page.goBack();
+	await page.waitForURL(/\/calendar\/\?year=2026&month=11$/);
+	await expect(month).toHaveText("November 2026");
+	await scope.selectOption("ws:10");
+	await page.waitForURL(/\/calendar\/\?year=2026&month=11&scope=ws(%3A|:)10$/);
+	await expect(scope).toHaveValue("ws:10");
+	await expect(kicker).toContainText("one workspace");
+	await everyone.check();
+	await page.waitForURL(/everyone=1/);
+	await expect(kicker).toContainText("Everyone's");
+	await page.goBack();
+	await expect(kicker).toContainText("Your tasks, from one workspace");
+	await expect(scope).toHaveValue("ws:10");
+	await expect(everyone).not.toBeChecked();
+	await page.goBack();
+	await expect(kicker).toContainText("every workspace");
+	await expect(scope).toHaveValue("");
+	expect(await page.evaluate(() => window.stillHere)).toBe(true);
+	expect(loads).toEqual([]);
+});
+
+test("the Calendar: a drag that is refused goes back with a message", async ({ as }) => {
+	const page = await as("owner");
+	await page.setViewportSize({ width: 1366, height: 3000 });
+	await go(page, "/calendar/?year=2026&month=11");
+	const refusal = await page.evaluate(async () => {
+		const res = await fetch("/calendar/tasks/106/reschedule/", {
+			method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "due_date=not+a+date",
+		});
+		if (!res.ok) throw new Error(`refusal answer: ${res.status}`);
+		return Array.from(new Uint8Array(await res.arrayBuffer()));
+	});
+	let release;
+	const held = new Promise((resolve) => { release = resolve; });
+	await page.route("**/calendar/", async (route) => {
+		if (route.request().method() !== "POST") { await route.continue(); return; }
+		await held;
+		await route.fulfill({ status: 200, contentType: "application/octet-stream", body: Buffer.from(refusal) });
+	});
+	const from = day(page, "2026-11-05"), to = day(page, "2026-11-17");
+	await expect(from.locator('[data-task-id="106"]')).toHaveCount(1);
+	const dragging = task(page, 106).dragTo(to);
+	await expect(to.locator('[data-task-id="106"]')).toHaveCount(1);
+	await expect(from.locator('[data-task-id="106"]')).toHaveCount(0);
+	release();
+	await dragging;
+	await settle(page);
+	await expect(to.locator('[data-task-id="106"]')).toHaveCount(0);
+	await expect(from.locator('[data-task-id="106"]')).toHaveCount(1);
+	await expect(page.locator(".page-shell .toast")).toBeVisible();
+	await expect(page.locator(".page-shell .toast")).toContainText("That task can't have that date.");
+});
+
+test("the Calendar: a task ticked off in the agenda goes", async ({ as }) => {
+	const page = await as("owner", { size: "phone" });
+	await go(page, "/calendar/?year=2026&month=11");
+	const row = page.locator('.calendar-agenda .task-row[data-task-id="111"]');
+	await expect(row).toBeVisible();
+	await row.locator(".task-row-check").click();
+	await settle(page);
+	await expect(page.locator('.calendar-agenda [data-task-id="111"]')).toHaveCount(0);
 });
 
 test("a calendar file is looked at first and then imported", async ({ as }) => {

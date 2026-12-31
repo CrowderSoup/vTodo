@@ -1,0 +1,282 @@
+/// The Calendar: a month of tasks and a page of No due date, drawn in the browser from what the server sends.
+namespace islands.calendar
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct UndatedState {
+    pub loaded: bool = false
+    pub loading: bool = false
+    pub tasks: Vec<Card> = []
+    pub more: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Undo {
+    pub month: Month = Month {}
+    pub undated: UndatedState = UndatedState {}
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub month: Month = Month {},
+    pub undated: UndatedState = UndatedState {},
+    pub undated_open: bool = false,
+    /// How many pages of No due date are in `undated.tasks`.
+    pub undated_pages: i64 = 0,
+    /// The request whose answer is on its way, and the one for No due date.
+    pub asking: Option<web.RequestId> = .None,
+    pub undated_asking: Option<web.RequestId> = .None,
+    /// A drag is being saved; its previous state is in `undo`.
+    pub moving: bool = false,
+    pub undo: Option<Undo> = .None,
+    pub problem: str = "",
+}
+
+/// What `<drag-tasks>` tells of a drop.
+@derive(std.Json)
+struct Dropped {
+    task: str = ""
+    target: str = ""
+}
+
+pub enum Msg {
+    Scope(str),
+    Everyone(bool),
+    Url(View),
+    UndatedOpen,
+    MoreUndated,
+    Dropped(str),
+    Update(str),
+    Complete(i64),
+    Answer(web.RequestId, Result<web.Response, web.NetError>),
+    HideProblem,
+}
+
+pub fn app() -> web.App<State, Msg, Month> { web.App.from("calendar", init, draw, on).listen(listen) }
+
+fn init(move month: Month) -> State { State { month: month } }
+
+fn State.view(s: State) -> View {
+    View { year: s.month.year, month: s.month.month, scope: s.month.scope.clone(), everyone: s.month.everyone }
+}
+
+fn ask_request(ask: Ask) -> web.Request {
+    web.Request.post("/calendar/", .Bytes(web.encode(ask)))
+}
+
+fn State.scope_href(s: State, value: str) -> Option<str> {
+    if value.len() == 0 { return .Some(s.month.all_scope_href.clone()) }
+    for group in s.month.scope_groups {
+        for choice in group.options {
+            if choice.value == value { return .Some(choice.href.clone()) }
+        }
+    }
+    .None
+}
+
+fn State.load_month(mut s: State, move view: View, mut cmds: web.Cmds<Msg>) {
+    if s.asking is .Some(id) { cmds.abort(id) }
+    s.asking = .Some(cmds.fetch(ask_request(.Month(view))))
+    s.moving = false
+    s.undo = .None
+    s.problem = ""
+}
+
+fn State.request_undated(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.undated_asking is .Some(id) { cmds.abort(id) }
+    s.undated.loading = true
+    let ask = UndatedAsk { scope: s.month.scope.clone(), everyone: s.month.everyone, page: s.undated_pages + 1 }
+    s.undated_asking = .Some(cmds.fetch(ask_request(.Undated(ask))))
+}
+
+fn State.reset_undated(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.undated_asking is .Some(id) { cmds.abort(id) }
+    s.undated_asking = .None
+    s.undated = UndatedState {}
+    s.undated_pages = 0
+    if s.undated_open { s.request_undated(mut cmds) }
+}
+
+fn State.apply_month(mut s: State, move month: Month, mut cmds: web.Cmds<Msg>) {
+    s.month = month
+    s.undo = .None
+    s.moving = false
+    s.problem = ""
+    s.reset_undated(mut cmds)
+}
+
+fn State.restore(mut s: State) {
+    if std.mem.replace(mut s.undo, .None) is .Some(undo) {
+        s.month = undo.month
+        s.undated = undo.undated
+    }
+}
+
+fn State.fail(mut s: State, message: str, rollback: bool) {
+    if rollback { s.restore() }
+    s.undo = .None
+    s.moving = false
+    s.problem = message.clone()
+}
+
+fn State.find_card(s: State, id: i64) -> Option<(Card, str)> {
+    for day in s.month.days {
+        for card in day.tasks {
+            if card.id == id { return .Some((card.clone(), day.date.clone())) }
+        }
+    }
+    for card in s.undated.tasks {
+        if card.id == id { return .Some((card.clone(), "")) }
+    }
+    .None
+}
+
+fn State.can_drop_to(s: State, target: str) -> bool {
+    if !s.month.can_drop { return false }
+    if target.len() == 0 { return true }
+    for day in s.month.days { if day.date == target { return true } }
+    false
+}
+
+fn State.move_card(mut s: State, card: Card, source: str, target: str) {
+    if source.len() == 0 && target.len() > 0 {
+        if s.month.undated_count > 0 { s.month.undated_count -= 1 }
+    } else if source.len() > 0 && target.len() == 0 {
+        s.month.undated_count += 1
+    }
+    for i in 0..s.month.days.len() {
+        s.month.days[i].tasks.retain({ one => one.id != card.id })
+    }
+    s.undated.tasks.retain({ one => one.id != card.id })
+    if target.len() == 0 {
+        if s.undated.loaded { s.undated.tasks.push(card.clone()) }
+    } else {
+        for i in 0..s.month.days.len() {
+            if s.month.days[i].date == target {
+                s.month.days[i].tasks.push(card.clone())
+                return
+            }
+        }
+    }
+}
+
+fn refused_text(text: str) -> str {
+    if text.len() == 0 || text.contains("<") {
+        "That didn't work. The task may have changed or be gone.".clone()
+    } else {
+        text.clone()
+    }
+}
+
+fn State.take_undated(mut s: State, move result: Result<web.Response, web.NetError>) {
+    s.undated_asking = .None
+    s.undated.loading = false
+    match move result {
+        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
+            .Ok(.Undated(page)) => {
+                if s.undated_pages == 0 { s.undated.tasks = page.tasks.clone() } else {
+                    for i in 0..page.tasks.len() { s.undated.tasks.push(page.tasks[i].clone()) }
+                }
+                s.undated_pages += 1
+                s.undated.more = page.more
+                s.undated.loaded = true
+            },
+            .Ok(.Refused(message)) => { s.problem = message.clone() },
+            .Ok(_) => {},
+            .Err(_) => { s.problem = "Reload the page to go on.".clone() },
+        },
+        .Err(.Aborted) => return,
+        .Err(.Status(_, text)) => { s.problem = refused_text(text) },
+        .Err(_) => { s.problem = "vTodo can't be reached. Check your connection and try again.".clone() },
+    }
+}
+
+fn State.take_answer(mut s: State, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let moving = s.moving
+    match move result {
+        .Ok(res) => match try { web.decode<Answer>(res.body)? } {
+            .Ok(.Month(month)) => { s.apply_month(month, mut cmds) },
+            .Ok(.Refused(message)) => { s.fail(message.clone(), moving) },
+            .Ok(.Undated(_)) => { s.fail("Reload the page to go on.".clone(), moving) },
+            .Err(_) => { s.fail("Reload the page to go on.".clone(), moving) },
+        },
+        .Err(.Aborted) => { if moving { s.restore() }; s.moving = false },
+        .Err(.Status(_, text)) => { s.fail(refused_text(text), moving) },
+        .Err(_) => { s.fail("vTodo can't be reached. Check your connection and try again.".clone(), moving) },
+    }
+}
+
+fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    let .Some(bytes) = web.hex_decode(text.clone()) else { return }
+    match try { web.decode<Answer>(bytes)? } {
+        .Ok(.Month(month)) => { s.apply_month(month, mut cmds) },
+        .Ok(.Refused(message)) => { s.problem = message.clone() },
+        _ => {},
+    }
+}
+
+fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    if s.moving { return }
+    let drop = match try { std.json.decode<Dropped>(text)? } {
+        .Ok(drop) => drop,
+        .Err(_) => return,
+    }
+    let id: i64 = try { std.num.parse_i64(drop.task.clone())? } catch { _ => 0 }
+    if id <= 0 { return }
+    let target = drop.target.clone()
+    let .Some((card, source)) = s.find_card(id) else { return }
+    if source == target || !card.can_write || !s.can_drop_to(target.clone()) { return }
+    s.undo = .Some(Undo { month: s.month.clone(), undated: s.undated.clone() })
+    s.move_card(card, source, target.clone())
+    s.problem = ""
+    if s.asking is .Some(old) { cmds.abort(old) }
+    s.moving = true
+    let view = s.view()
+    s.asking = .Some(cmds.fetch(ask_request(.Reschedule { task_id: id, due_date: target, view })))
+}
+
+fn State.complete(mut s: State, task_id: i64, mut cmds: web.Cmds<Msg>) {
+    if s.moving { return }
+    if s.asking is .Some(old) { cmds.abort(old) }
+    s.undo = .None
+    s.problem = ""
+    s.asking = .Some(cmds.fetch(ask_request(.Complete { task_id, view: s.view() })))
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Scope(value) => {
+            if value != s.month.scope {
+                if s.scope_href(value.clone()) is .Some(href) { cmds.navigate(href) }
+            }
+        },
+        .Everyone(on) => {
+            if on != s.month.everyone { cmds.navigate(s.month.everyone_href.clone()) }
+        },
+        .Url(view) => { s.load_month(view, mut cmds) },
+        .UndatedOpen => {
+            s.undated_open = !s.undated_open
+            if s.undated_open && !s.undated.loaded && !s.undated.loading { s.request_undated(mut cmds) }
+        },
+        .MoreUndated => {
+            if s.undated.more && !s.undated.loading { s.request_undated(mut cmds) }
+        },
+        .Dropped(text) => { s.drop(text, mut cmds) },
+        .Update(text) => { s.take_update(text, mut cmds) },
+        .Complete(task_id) => { s.complete(task_id, mut cmds) },
+        .Answer(id, result) => {
+            if s.undated_asking == .Some(id) { s.take_undated(move result); return }
+            if s.asking != .Some(id) { return }
+            s.asking = .None
+            s.take_answer(move result, mut cmds)
+        },
+        .HideProblem => { s.problem = "" },
+    }
+}
+
+fn listen(s: State, mut subs: web.Subs<Msg>) {
+    subs.responses({ id, move result => .Answer(id, result) })
+    subs.route<View, Msg> { move view => .Url(view) }
+    if s.problem.len() > 0 { subs.after("problem", std.time.millis(4000), .HideProblem) }
+}
+
+fn draw(s: State, mut v: web.View<Msg>) { draw_view(s, mut v) }

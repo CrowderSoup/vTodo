@@ -1,18 +1,122 @@
-/// /calendar/, /calendar/undated/ and /calendar/tasks/<pk>/reschedule/.
+/// The Calendar page and the answers its island asks for.
 namespace vtodo
 
-pub fn calendar_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
-    if !path.starts_with("/calendar/") || !path.ends_with("/") { return .None }
-    let segs = path_segs(path.clone())
-    let page = segs.len() == 1
-    let undated = segs.len() == 2 && segs[1] == "undated"
-    let drag = segs.len() == 4 && segs[1] == "tasks" && segs[3] == "reschedule" && is_digits(segs[2].clone())
-    if !page && !undated && !drag { return .None }
-    let actual = if std.text.ascii_lower_str(req.method.clone()) == "head" { "HEAD".clone() } else { method }
-    let ctx = page_ctx(req.clone(), origin.clone(), path.clone(), actual)?
-    if my_work_gate(ctx.clone(), !drag)? is .Some(res) { return .Some(res) }
+fn view_query(view: islands.calendar.View) -> str {
+    let parts: Vec<str> = ["year=${view.year}", "month=${view.month}"]
+    if view.scope.len() > 0 { parts.push("scope=${query_encode(view.scope.clone())}") }
+    if view.everyone { parts.push("everyone=1") }
+    std.text.join(parts, "&")
+}
 
-    if drag {
+fn undated_query(scope: str, everyone: bool) -> str {
+    let parts: Vec<str> = []
+    if scope.len() > 0 { parts.push("scope=${query_encode(scope)}") }
+    if everyone { parts.push("everyone=1") }
+    std.text.join(parts, "&")
+}
+
+fn session_changed(v: std.json.Value) -> bool { value_bool(json_at(v, "session_changed")) ?? false }
+
+fn refusal_words(v: std.json.Value) -> str {
+    match i64_arg(v, "status", 500) {
+        403 => "You can't change that workspace.".clone(),
+        404 => "That task or page isn't there any more.".clone(),
+        422 => "That task can't have that date.".clone(),
+        _ => "That didn't work. Try again.".clone(),
+    }
+}
+
+fn calendar_answer(ctx: PageCtx, changed: bool, answer: islands.calendar.Answer, origin: str) -> cf.Response needs { cf.Vars } {
+    let bytes = web.encode(answer)
+    let length = "${bytes.len()}"
+    let res = cf.Response { status: 200, headers: cf.Headers.new(), body: std.bytes.Bytes.from_vec(bytes), log: "" }
+    res.headers.set("content-type", "application/octet-stream")
+    res.headers.set("content-length", length)
+    res.headers.set("cache-control", "no-store")
+    if changed { res.headers.add("set-cookie", session_cookie_header(origin.clone(), ctx.session_token.clone(), ctx.now_ms)) }
+    set_vary(mut res, true, false, false)
+    security_headers(mut res, origin, true)
+    res
+}
+
+fn calendar_refused(ctx: PageCtx, v: std.json.Value, origin: str) -> cf.Response needs { cf.Vars } {
+    let status = i64_arg(v.clone(), "status", 500)
+    if status == 401 { return page_login_redirect(ctx.clone()) }
+    calendar_answer(ctx, session_changed(v), islands.calendar.Answer.Refused(refusal_words(v)), origin)
+}
+
+fn calendar_ask(ctx: PageCtx, req: cf.Request, origin: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let ask = match try { web.decode<islands.calendar.Ask>(req.body.clone())? } {
+        .Ok(ask) => ask,
+        .Err(_) => {
+            let bad = cf.Response.text(400, "Bad request")
+            bad.headers.set("content-type", "text/plain; charset=utf-8")
+            return bad
+        },
+    }
+    match ask {
+        .Month(view) => {
+            let out = my_work_call(ctx.clone(), "calendar", json_obj([("what", json_str("month")), ("query", json_str(view_query(view)))]))?
+            if out is .None { return busy_page(ctx) }
+            let v = out ?? std.json.Value.Null
+            if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return calendar_refused(ctx, v, origin) }
+            let data = json_at(v.clone(), "data")
+            let cal: Calendar = read_as(json_at(data, "calendar"))?
+            calendar_answer(ctx.clone(), session_changed(v), islands.calendar.Answer.Month(calendar_month(cal)), origin)
+        },
+        .Undated(ask) => {
+            let query = undated_query(ask.scope, ask.everyone)
+            let out = my_work_call(ctx.clone(), "calendar", json_obj([("what", json_str("undated")), ("page", json_num(ask.page)), ("query", json_str(query))]))?
+            if out is .None { return busy_page(ctx) }
+            let v = out ?? std.json.Value.Null
+            if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return calendar_refused(ctx, v, origin) }
+            let data = json_at(v.clone(), "data")
+            let rows: LazyRows = read_as(data)?
+            calendar_answer(ctx.clone(), session_changed(v), islands.calendar.Answer.Undated(calendar_undated_page(rows)), origin)
+        },
+        .Reschedule { task_id, due_date, view } => {
+            let out = my_work_call(ctx.clone(), "reschedule", json_obj([
+                ("task_id", json_num(task_id)), ("due_date", json_str(due_date)), ("query", json_str(view_query(view))),
+            ]))?
+            if out is .None { return busy_page(ctx) }
+            let v = out ?? std.json.Value.Null
+            if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return calendar_refused(ctx, v, origin) }
+            let data = json_at(v.clone(), "data")
+            let cal: Calendar = read_as(json_at(data, "calendar"))?
+            calendar_answer(ctx.clone(), session_changed(v), islands.calendar.Answer.Month(calendar_month(cal)), origin)
+        },
+        .Complete { task_id, view } => {
+            let out = my_work_call(ctx.clone(), "complete", json_obj([("task_id", json_num(task_id))]))?
+            if out is .None { return busy_page(ctx) }
+            let v = out ?? std.json.Value.Null
+            if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return calendar_refused(ctx, v, origin) }
+            let first_changed = session_changed(v.clone())
+            let out2 = my_work_call(ctx.clone(), "calendar", json_obj([("what", json_str("month")), ("query", json_str(view_query(view)))]))?
+            if out2 is .None { return busy_page(ctx) }
+            let v2 = out2 ?? std.json.Value.Null
+            if !(value_bool(json_at(v2.clone(), "ok")) ?? false) { return calendar_refused(ctx, v2, origin) }
+            let data = json_at(v2.clone(), "data")
+            let cal: Calendar = read_as(json_at(data, "calendar"))?
+            calendar_answer(ctx.clone(), first_changed || session_changed(v2), islands.calendar.Answer.Month(calendar_month(cal)), origin)
+        },
+    }
+}
+
+pub fn calendar_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let reschedule = path.starts_with("/calendar/tasks/") && path.ends_with("/reschedule/")
+    if path != "/calendar/" && !reschedule { return .None }
+    let actual = if std.text.ascii_lower_str(req.method.clone()) == "head" { "HEAD".clone() } else { method }
+    let ctx = page_ctx(req.clone(), origin.clone(), path.clone(), actual.clone())?
+
+    if path == "/calendar/" && actual == "POST" {
+        if my_work_gate(ctx.clone(), false)? is .Some(res) { return .Some(res) }
+        return .Some(calendar_ask(ctx, req, origin)?)
+    }
+
+    if reschedule {
+        let segs = path_segs(path.clone())
+        if !(segs.len() == 4 && segs[1] == "tasks" && segs[3] == "reschedule" && is_digits(segs[2].clone())) { return .None }
+        if my_work_gate(ctx.clone(), false)? is .Some(res) { return .Some(res) }
         let task_id: i64 = try { std.num.parse_i64(segs[2].clone())? } catch { _ => 0 }
         let due = post_value(req.clone(), "due_date")
         let out = my_work_call(ctx.clone(), "reschedule", json_obj([
@@ -21,36 +125,23 @@ pub fn calendar_route(req: cf.Request, origin: str, path: str, method: str) -> O
         ]))?
         if out is .None { return .Some(busy_page(ctx)) }
         let v = out ?? std.json.Value.Null
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
-        let cal: Calendar = read_as(json_at(json_at(v, "data"), "calendar"))?
-        let res = html_page(200, web.render_html { v => calendar_body(cal, mut v) }, origin, true)
-        renew_session_cookie(ctx, v, mut res)
-        return .Some(res)
-    }
-
-    if undated {
-        let number = page_number(last_query_value(ctx.query.clone(), "page") ?? "1")
-        let out = my_work_call(ctx.clone(), "calendar", json_obj([("what", json_str("undated")), ("page", json_num(number)), ("query", json_str(ctx.query.clone()))]))?
-        if out is .None { return .Some(busy_page(ctx)) }
-        let v = out ?? std.json.Value.Null
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
+        if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(calendar_refused(ctx, v, origin)) }
         let data = json_at(v.clone(), "data")
-        let filters = calendar_filters(str_of(data.clone(), "scope"), bool_of(data.clone(), "everyone"))
-        let next = if filters.len() > 0 { "/calendar/undated/?${filters}&page=${number + 1}" } else { "/calendar/undated/?page=${number + 1}" }
-        let html = lazy_rows(read_as(data)?, next, true)
-        let res = html_page(200, html, origin, true)
-        renew_session_cookie(ctx, v, mut res)
+        let cal: Calendar = read_as(json_at(data, "calendar"))?
+        let res = calendar_answer(ctx.clone(), session_changed(v), islands.calendar.Answer.Month(calendar_month(cal)), origin)
         return .Some(res)
     }
 
+    if my_work_gate(ctx.clone(), true)? is .Some(res) { return .Some(res) }
     let out = my_work_call(ctx.clone(), "calendar", json_obj([("what", json_str("page")), ("query", json_str(ctx.query.clone()))]))?
     if out is .None { return .Some(busy_page(ctx)) }
     let v = out ?? std.json.Value.Null
     if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(my_work_refused(ctx, v)) }
     let data = json_at(v.clone(), "data")
     let cal: Calendar = read_as(json_at(data, "calendar"))?
+    let month = calendar_month(cal)
     let shell: Shell = read_as(json_at(json_at(data, "frame"), "shell"))?
-    let html = app_page(ctx, "Calendar — vTodo", shell, read_as(json_at(json_at(data, "frame"), "user"))?, "page-calendar") { v => calendar_view(cal, mut v) }
+    let html = app_page(ctx.clone(), "Calendar — vTodo", shell, read_as(json_at(json_at(data, "frame"), "user"))?, "page-calendar") { v => calendar_view(month, mut v) }
     .Some(my_work_full_page(ctx, html, v))
 }
 
