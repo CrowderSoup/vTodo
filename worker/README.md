@@ -138,7 +138,7 @@ deleting files, cleaning up, and the nightly export. A job that stops halfway is
 `npm run check` runs what CI runs: the unit tests (`npm test`; they are next to the
 code in `app/` and `packages/`), then `tests/checks/` against the built Worker in Miniflare. Build
 first; one check is `node tests/checks/list.mjs`. A check is for what matters when it goes wrong: two people at once,
-and refusals that protect somebody. `jobs.mjs` also checks the export when `CHECK_EXPORT` names `check_export.py` in `vSuite-blood`.
+and refusals that protect somebody. `jobs.mjs` also runs the check of the backup itself when `vSuite-blood` is next to this repository.
 
 `npm run browser` uses the built app in a real browser, also in CI: what people do in it
 (`tests/browser/flows.spec.mjs`), and pictures of its pages on a phone and a laptop
