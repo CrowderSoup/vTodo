@@ -30,9 +30,12 @@ test("a move whose answer got lost can be made again", async ({ as }) => {
 	await go(page, "/board/");
 	const [id] = await ids(lane(page, 1).locator(".task-card"));
 	const target = await lane(page, 2).getAttribute("id");
-	const move = `**/board/tasks/${id}/move/`;
+	const move = "**/board/";
 	let sent = 0;
-	await page.route(move, async (route) => { sent++; await route.fetch(); await route.abort("connectionreset"); });
+	await page.route(move, async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		sent++; await route.fetch(); await route.abort("connectionreset");
+	});
 	await task(page, id).dragTo(lane(page, 2), CORNER);
 	await settle(page);
 	expect(sent).toBe(1);

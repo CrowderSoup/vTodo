@@ -14,20 +14,18 @@ fn task_at(page: Page, id: i64) -> Option<Task> {
 }
 
 fn draw_list(s: State, mut v: web.View<Msg>) {
-    let page = s.page.clone()
     v.header(class: "page-head") { v =>
-        v.div(class: "page-head-copy") { v => scope_heading(page.clone(), mut v) }
-        v.div(id: "board-filter", class: "page-tools") { v => filter_tools(s.clone(), mut v) }
-        if page.can_write { new_task_button(mut v) }
+        v.div(class: "page-head-copy") { v => scope_heading(s.page, mut v) }
+        v.div(id: "board-filter", class: "page-tools") { v => filter_tools(s, mut v) }
+        if s.page.can_write { new_task_button(mut v) }
     }
-    if page.can_write { select_bar(s.clone(), mut v) }
-    v.div(id: "task-list-content", class: "task-list-view") { v => list_body(s.clone(), mut v) }
-    if page.can_write { bulk_bar(s.clone(), mut v) }
+    if s.page.can_write { select_bar(s, mut v) }
+    v.div(id: "task-list-content", class: "task-list-view") { v => list_body(s, mut v) }
+    if s.page.can_write { bulk_bar(s, mut v) }
 }
 
 fn select_bar(s: State, mut v: web.View<Msg>) {
-    let page = s.page.clone()
-    let visible = visible_ids(page.clone())
+    let visible = visible_ids(s.page)
     let picked = s.selected.len()
     let all = visible.len() > 0
     for id in visible.clone() { if !s.selected.contains(id) { all = false } }
@@ -56,25 +54,23 @@ fn select_bar(s: State, mut v: web.View<Msg>) {
 }
 
 fn list_body(s: State, mut v: web.View<Msg>) {
-    let page = s.page.clone()
-    if page.visible_tasks != 0 {
-        for group in page.groups.clone() { list_group(s.clone(), group, mut v) }
-    } else if page.total_tasks != 0 {
+    if s.page.visible_tasks != 0 {
+        for group in s.page.groups.clone() { list_group(s, group, mut v) }
+    } else if s.page.total_tasks != 0 {
         v.div(class: "task-empty list-empty") { v => v.text("No tasks match your filters.") }
     } else {
         v.div(class: "task-empty list-empty") { v =>
-            v.text("No tasks yet.${if page.can_write { " Add one with “New task”." } else { "" }}")
+            v.text("No tasks yet.${if s.page.can_write { " Add one with “New task”." } else { "" }}")
         }
     }
 }
 
 fn list_group(s: State, group: Group, mut v: web.View<Msg>) {
-    let page = s.page.clone()
     let group_key = "group-${group.key}".clone()
     v.section(key: group_key.clone(), class: "list-group", id: group.dom_id.clone()) { v =>
         if group.collapsed { v.class("is-collapsed") }
         if group.color.len() > 0 { v.attr("style", "--group-accent: ${group.color.clone()};") }
-        if page.filter.group != "none" {
+        if s.page.filter.group != "none" {
             v.h2(class: "list-group-heading") { v =>
                 v.el("button", class: "list-group-toggle") { v =>
                     v.attr("type", "button")
@@ -89,7 +85,7 @@ fn list_group(s: State, group: Group, mut v: web.View<Msg>) {
         if !group.collapsed {
             v.ul(class: "list-rows") { v =>
                 for id in group.task_ids.clone() {
-                    if task_at(page.clone(), id) is .Some(task) { list_row(s.clone(), task, mut v) }
+                    if task_at(s.page, id) is .Some(task) { list_row(s, task, mut v) }
                 }
             }
         }
@@ -108,23 +104,28 @@ fn due_pill(task: Task, today: str, mut v: web.View<Msg>) {
 }
 
 fn list_row(s: State, task: Task, mut v: web.View<Msg>) {
-    let page = s.page.clone()
-    let assignee = if task.assignee_id > 0 { person_name(page.people.clone(), task.assignee_id) } else { "".clone() }
+    let assignee = if task.assignee_id > 0 { person_name(s.page.people.clone(), task.assignee_id) } else { "".clone() }
     let selecting = s.selecting
     let row_key = "row-${task.id}".clone()
     v.li(key: row_key.clone(), class: "task-row") { v =>
         if selecting {
             v.on(web.CLICK, prevent: true, stop: true) { _e => .Some(.RowClick(task.id)) }
         } else {
+            v.on(web.POINTER_DOWN) { e =>
+                if (e.kind is .Touch || e.kind is .Mouse) && e.button == 0 { .Some(.PressStart(task.id)) } else { .None }
+            }
+            v.on(web.POINTER_UP) { _e => .Some(.PressCancel) }
+            v.on(web.POINTER_CANCEL) { _e => .Some(.PressCancel) }
+            v.on(web.POINTER_LEAVE) { _e => .Some(.PressCancel) }
             v.on(web.CLICK) { e => if e.shift { .Some(.RowClick(task.id)) } else { .None } }
         }
         if task.completed {
             v.class("task-row--done")
-        } else if task.due_date.len() > 0 && before(task.due_date.clone(), page.today.clone()) {
+        } else if task.due_date.len() > 0 && before(task.due_date.clone(), s.page.today.clone()) {
             v.class("task-row--overdue")
         }
         v.attr("data-task-id", "${task.id}")
-        if page.can_write {
+        if s.page.can_write {
             v.el("input", key: "select", class: "task-row-select") { v =>
                 v.attr("aria-label", "Select “${task.title}”")
                 v.attr("type", "checkbox")
@@ -136,19 +137,19 @@ fn list_row(s: State, task: Task, mut v: web.View<Msg>) {
                 v.on(web.CHANGE) { e => .Some(.SelectSet(task.id, e.checked)) }
             }
         }
-        if page.can_write {
+        if s.page.can_write {
             if task.completed {
                 v.el("button", class: "task-row-check is-checked", title: "Move back to active") { v =>
                     v.attr("aria-label", "“${task.title}” is done. Move back to active")
                     v.attr("type", "button")
-                    v.on(web.CLICK) { e => if e.shift { .None } else { .Some(.Reopen(task.id)) } }
+                    v.on(web.CLICK) { e => if selecting || e.shift { .None } else { .Some(.Reopen(task.id)) } }
                     icon("check", "i", mut v)
                 }
             } else {
                 v.el("button", class: "task-row-check", title: "Mark complete") { v =>
                     v.attr("aria-label", "Mark “${task.title}” complete")
                     v.attr("type", "button")
-                    v.on(web.CLICK) { e => if e.shift { .None } else { .Some(.Complete(task.id)) } }
+                    v.on(web.CLICK) { e => if selecting || e.shift { .None } else { .Some(.Complete(task.id)) } }
                     icon("check", "i", mut v)
                 }
             }
@@ -173,10 +174,10 @@ fn list_row(s: State, task: Task, mut v: web.View<Msg>) {
                     v.text(task.title.clone())
                 }
             }
-            row_facts(s.clone(), task.clone(), mut v)
+            row_facts(s, task, mut v)
         }
-        if task.attach_count != 0 || task.due_date.len() > 0 || (assignee.len() > 0 && page.filter.group != "assignee") {
-            row_end(page.clone(), task.clone(), assignee.clone(), mut v)
+        if task.attach_count != 0 || task.due_date.len() > 0 || (assignee.len() > 0 && s.page.filter.group != "assignee") {
+            row_end(s.page, task, assignee, mut v)
         }
     }
     // The row is the click target when someone isn't pressing a button in it.
@@ -184,21 +185,20 @@ fn list_row(s: State, task: Task, mut v: web.View<Msg>) {
 }
 
 fn row_facts(s: State, task: Task, mut v: web.View<Msg>) {
-    let page = s.page.clone()
-    let fields = fields_of(task.clone(), page.fields.clone(), page.people.clone())
+    let fields = fields_of(task, s.page.fields, s.page.people)
     v.div(class: "task-row-meta") { v =>
         v.span(class: "task-card-id") { v => v.text("#${task.id}") }
         blocked_chip(task.blocker_count, mut v)
-        if page.project_scope.len() == 0 {
-            if project_of(page.projects.clone(), task.project_id) is .Some(project) {
+        if s.page.project_scope.len() == 0 {
+            if project_of(s.page.projects.clone(), task.project_id) is .Some(project) {
                 v.span(class: "project-chip") { v =>
                     v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color.clone()) }
                     v.text(project.name.clone())
                 }
             }
         }
-        if page.filter.group != "status" {
-            if status_of(page.statuses.clone(), task.status.clone()) is .Some(status) {
+        if s.page.filter.group != "status" {
+            if status_of(s.page.statuses.clone(), task.status.clone()) is .Some(status) {
                 v.span(class: "task-row-status") { v =>
                     if status.color.len() > 0 { v.attr("style", "--status-color: ${status.color.clone()};") }
                     v.text(status.name.clone())
@@ -237,7 +237,7 @@ fn row_end(page: Page, task: Task, assignee: str, mut v: web.View<Msg>) {
                 v.text("${task.attach_count}")
             }
         }
-        if task.due_date.len() > 0 { due_pill(task.clone(), page.today.clone(), mut v) }
+        if task.due_date.len() > 0 { due_pill(task, page.today.clone(), mut v) }
         if assignee.len() > 0 && page.filter.group != "assignee" {
             v.span(class: "avatar-mini") { v =>
                 v.attr("title", "Assigned to ${assignee}")
@@ -248,16 +248,16 @@ fn row_end(page: Page, task: Task, assignee: str, mut v: web.View<Msg>) {
 }
 
 fn bulk_bar(s: State, mut v: web.View<Msg>) {
-    let page = s.page.clone()
     v.el("form", key: "bulk-form", id: "bulk-form", class: "bulk-bar", label: "Do with the selected tasks") { v =>
         if !s.selecting { v.attr("hidden", "") }
         v.el("fieldset", class: "bulk-actions") { v =>
             if s.selected.len() == 0 { v.attr("disabled", "") }
-            v.el("select", label: "Move the selected tasks to") { v =>
+            let move_key = "bulk-move-${s.bulk_round}".clone()
+            v.el("select", key: move_key, label: "Move the selected tasks to") { v =>
                 v.attr("name", "destination")
                 v.attr("data-bulk-action", "move")
                 v.el("option") { v => v.attr("value", ""); v.text("Move") }
-                for space in page.bulk_spaces.clone() {
+                for space in s.page.bulk_spaces.clone() {
                     v.el("optgroup") { v =>
                         v.attr("label", space.name.clone())
                         v.el("option") { v => v.attr("value", "inbox:${space.ws_id}"); v.text("Inbox") }
@@ -268,7 +268,8 @@ fn bulk_bar(s: State, mut v: web.View<Msg>) {
                 }
                 v.on(web.CHANGE) { e => .Some(.BulkMove(e.value.clone())) }
             }
-            v.el("select", label: "Due date for the selected tasks") { v =>
+            let due_key = "bulk-due-${s.bulk_round}".clone()
+            v.el("select", key: due_key, label: "Due date for the selected tasks") { v =>
                 v.attr("name", "due")
                 v.attr("data-bulk-action", "due")
                 v.el("option") { v => v.attr("value", ""); v.text("Due") }
@@ -286,11 +287,12 @@ fn bulk_bar(s: State, mut v: web.View<Msg>) {
                 v.attr("tabindex", "-1")
                 v.on(web.CHANGE) { e => .Some(.BulkDate(e.value.clone())) }
             }
-            v.el("select", label: "Status for the selected tasks") { v =>
+            let status_key = "bulk-status-${s.bulk_round}".clone()
+            v.el("select", key: status_key, label: "Status for the selected tasks") { v =>
                 v.attr("name", "status")
                 v.attr("data-bulk-action", "status")
                 v.el("option") { v => v.attr("value", ""); v.text("Status") }
-                for status in page.statuses.clone() {
+                for status in s.page.statuses.clone() {
                     v.el("option") { v => v.attr("value", status.slug.clone()); v.text(status.name.clone()) }
                 }
                 v.on(web.CHANGE) { e => .Some(.BulkStatus(e.value.clone())) }

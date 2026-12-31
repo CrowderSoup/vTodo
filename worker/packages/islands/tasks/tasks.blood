@@ -46,7 +46,9 @@ pub struct State {
     pub question: Option<Question> = .None,
     pub save_round: u64 = 0,
     pub press_task: i64 = 0,
+    pub suppress_click: bool = false,
     pub bulk_seq: u64 = 0,
+    pub bulk_round: u64 = 0,
 }
 
 pub enum Msg {
@@ -209,6 +211,10 @@ fn State.take_load(mut s: State, seq: u64, move result: Result<web.Response, web
 fn State.end_selecting(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.selecting = false
     s.selected = []
+    s.press_task = 0
+    s.suppress_click = false
+    s.bulk_round += 1
+    cmds.remove_doc_attr("data-pressing")
     cmds.remove_doc_attr("data-selecting")
 }
 
@@ -448,7 +454,7 @@ fn State.drop(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
     let page_ref = s.page_ref()
     if source == target_lane {
         let lane = s.page.lanes[source.to_u64()].clone()
-        if lane.sorted { return }
+        if lane.sorted || (before_id <= 0 && after_id <= 0) { return }
         let res = s.reorder_locally(task_id, target.clone(), before_id, after_id)
         let .Some((undo, order)) = res else { return }
         let _ = s.start_save(Ask.Reorder { page: page_ref, order }, .Some(undo), mut cmds)
@@ -778,7 +784,10 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         .SelectStart => { if s.page.can_write { s.start_selecting(0, mut cmds) } },
         .SelectEnd => { s.end_selecting(mut cmds) },
         .RowClick(id) => {
-            if s.selecting {
+            if s.suppress_click {
+                s.suppress_click = false
+                cmds.skip_draw()
+            } else if s.selecting {
                 s.toggle_selected(id)
             } else {
                 s.start_selecting(id, mut cmds)
@@ -802,15 +811,25 @@ fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
         .PressStart(id) => {
             if s.selecting || s.page.view is .Board { return }
             s.press_task = id
+            s.suppress_click = false
+            cmds.set_doc_attr("data-pressing", "1")
             cmds.skip_draw()
         },
         .PressCancel => {
-            if s.press_task == 0 { cmds.skip_draw() } else { s.press_task = 0; cmds.skip_draw() }
+            s.press_task = 0
+            cmds.remove_doc_attr("data-pressing")
+            cmds.skip_draw()
         },
         .LongPress => {
             let id = s.press_task
             s.press_task = 0
-            if id > 0 && !s.selecting { s.start_selecting(id, mut cmds) }
+            cmds.remove_doc_attr("data-pressing")
+            if id > 0 && !s.selecting {
+                s.suppress_click = true
+                s.start_selecting(id, mut cmds)
+            } else {
+                cmds.skip_draw()
+            }
         },
         .KeyFilter => {
             s.pane = ""
@@ -880,8 +899,8 @@ fn draw_view(s: State, mut v: web.View<Msg>) {
         v.on(web.CHANGE) { e => .Some(.Dropped(e.value.clone())) }
     }
     match s.page.view {
-        .List => draw_list(s.clone(), mut v),
-        .Board => draw_board(s.clone(), mut v),
+        .List => draw_list(s, mut v),
+        .Board => draw_board(s, mut v),
     }
-    question_dialog(s.clone(), mut v)
+    question_dialog(s, mut v)
 }

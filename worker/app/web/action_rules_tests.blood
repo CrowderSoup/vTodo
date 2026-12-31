@@ -182,6 +182,17 @@ fn action_test_owner_call(o: cf.Durable, action: str, pairs: Vec<(str, str)>) ->
     action_test_call(o, action_test_args(action, "owner-token", action_test_params(pairs)))?
 }
 
+fn action_test_tasks_ask(o: cf.Durable, token: str, ask: islands.tasks.Ask, ws_header: str = "") -> ActionTestReply needs { sql.Db, cf.Sockets, cf.Storage, cf.Intl } fails { sql.Error, cf.BindingError } {
+    let args = json_obj([
+        ("token", json_str(token)), ("now_iso", json_str("2026-01-01T12:00:00Z")),
+        ("now_sec", json_num(1767268800)), ("workspace_header", json_str(ws_header)),
+        ("admin_emails", json_str("")), ("request_id", json_str("test-tasks-ask")),
+        ("ask", json_str(std.enc.hex_str(web.encode(ask)))),
+    ])
+    let out = tasks_ask(o, args)?
+    read_as<ActionTestReply>(parse_json(out) ?? std.json.Value.Null)?
+}
+
 fn action_test_task_count(ws: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     let c = TaskRow.c()
     sql.column<i64>(sql"SELECT ${c.id} FROM ${TaskRow.table()} WHERE ${c.workspace_id} = $ws")?.len().to_i64()
@@ -235,28 +246,35 @@ test "a viewer cannot change anything in a workspace" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens, ActionTestIntl } {
         action_test_seed()?
         let o = cf.Durable {}
-        let forms: Vec<(str, Vec<(str, str)>, str)> = [
-            ("panel_create", [("title", "Hacked")], ""),
-            ("panel_update", [("task_id", "100"), ("title", "Hacked")], ""),
-            ("task_move", [("task_id", "100"), ("new_status", "done")], ""),
-            ("task_delete", [("task_id", "100")], ""),
-            ("task_workspace", [("task_id", "100"), ("destination", "inbox:20")], ""),
-            ("dependency", [("task_id", "100"), ("task", "#101"), ("direction", "blocked_by")], ""),
-            ("comment_create", [("task_id", "100"), ("body", "hi")], ""),
-            ("comment_delete", [("task_id", "100"), ("comment_id", "60")], ""),
-            ("bulk", [("board_id", "30"), ("action", "status"), ("task_ids", "100"), ("status", "done")], ""),
-            ("list_move_workspace", [("board_id", "30"), ("destination", "inbox:20"), ("task_ids", "100")], ""),
-            ("archive_done", [("board_id", "30")], ""),
-            ("reorder", [], "{\"order\":[100]}"),
-            ("saved_filter_save", [("board_id", "30"), ("name", "viewer-view")], ""),
-            ("saved_filter_delete", [("pk", "60")], ""),
+        let forms: Vec<(str, Vec<(str, str)>)> = [
+            ("panel_create", [("title", "Hacked")]),
+            ("panel_update", [("task_id", "100"), ("title", "Hacked")]),
+            ("task_move", [("task_id", "100"), ("new_status", "done")]),
+            ("task_delete", [("task_id", "100")]),
+            ("task_workspace", [("task_id", "100"), ("destination", "inbox:20")]),
+            ("dependency", [("task_id", "100"), ("task", "#101"), ("direction", "blocked_by")]),
+            ("comment_create", [("task_id", "100"), ("body", "hi")]),
+            ("comment_delete", [("task_id", "100"), ("comment_id", "60")]),
         ]
         for item in forms {
             let action = item.0
             let pairs = item.1
-            let raw_body = item.2
-            let args = action_test_args(action, "viewer-token", action_test_params(pairs), "board", "POST", raw_body)
+            let args = action_test_args(action, "viewer-token", action_test_params(pairs), "board", "POST")
             let r = action_test_call(o, args)?
+            action_test_assert_refused(r, 403, "You can't change this workspace.")
+        }
+        let page = islands.tasks.PageRef { view: .List, board_id: 30 }
+        let asks: Vec<islands.tasks.Ask> = [
+            .Bulk { page, task_ids: [100], action: .Status, destination: "".clone(), due: "".clone(), due_date: "".clone(), status: "done".clone() },
+            .ArchiveDone { page },
+            .Reorder { page, order: [100] },
+            .SavedSave { page, name: "viewer-view".clone() },
+            .SavedDelete { page, pk: 60 },
+            .Move { page, task_id: 100, new_status: "done".clone(), field_lane: "".clone() },
+            .Delete { page, task_id: 100 },
+        ]
+        for ask in asks {
+            let r = action_test_tasks_ask(o, "viewer-token", ask)?
             action_test_assert_refused(r, 403, "You can't change this workspace.")
         }
         let .Some(task) = TaskRow.find(ACTION_TEST_TASK)? else { assert false; return }
@@ -288,25 +306,24 @@ test "someone outside a workspace is told not found" {
             let r = action_test_call(o, action_test_args(action, "outsider-token", action_test_params(pairs)))?
             action_test_assert_refused(r, 404, "No Task matches the given query.")
         }
-        let unknown_board: Vec<(str, Vec<(str, str)>)> = [
-            ("filter", [("board_id", "30")]),
-            ("bulk", [("board_id", "30"), ("action", "status"), ("task_ids", "100"), ("status", "done")]),
-            ("archive_done", [("board_id", "30")]),
+        let page = islands.tasks.PageRef { view: .List, board_id: 30 }
+        let unknown_board: Vec<islands.tasks.Ask> = [
+            .Filter { page, pick: islands.tasks.FilterPick {} },
+            .Bulk { page, task_ids: [100], action: .Status, destination: "".clone(), due: "".clone(), due_date: "".clone(), status: "done".clone() },
+            .ArchiveDone { page },
         ]
-        for item in unknown_board {
-            let action = item.0
-            let pairs = item.1
-            let r = action_test_call(o, action_test_args(action, "outsider-token", action_test_params(pairs)))?
+        for ask in unknown_board {
+            let r = action_test_tasks_ask(o, "outsider-token", ask)?
             action_test_assert_refused(r, 404, "No such board.")
         }
-        let lane = action_test_call(o, action_test_args("lane_hide", "outsider-token", action_test_params([("lane_key", "status:301")])))?
+        let lane = action_test_tasks_ask(o, "outsider-token", .LaneHide { page, lane_key: "status:301".clone() })?
         action_test_assert_refused(lane, 404, "No such lane.")
-        let saved = action_test_call(o, action_test_args("saved_filter_delete", "outsider-token", action_test_params([("pk", "60")])))?
+        let saved = action_test_tasks_ask(o, "outsider-token", .SavedDelete { page, pk: 60 })?
         action_test_assert_refused(saved, 404, "No such saved view.")
-        let saved_save = action_test_call(o, action_test_args("saved_filter_save", "outsider-token", action_test_params([("board_id", "30"), ("name", "X")])))?
+        let saved_save = action_test_tasks_ask(o, "outsider-token", .SavedSave { page, name: "X".clone() })?
         action_test_assert_refused(saved_save, 404, "No such saved view.")
         // Asking for a workspace they aren't in is not found too.
-        let header = action_test_call(o, action_test_args("filter", "outsider-token", action_test_params([("board_id", "30")]), "board", "POST", "", "10"))?
+        let header = action_test_tasks_ask(o, "outsider-token", .Filter { page, pick: islands.tasks.FilterPick {} }, "10")?
         action_test_assert_refused(header, 404, "No such workspace.")
     }
 }

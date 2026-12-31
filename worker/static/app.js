@@ -1,8 +1,4 @@
 (function () {
-  var draggingTaskId = null;
-  var draggingCard = null;
-  var dropTargetCard = null;
-  var dropPosition = null;
   var pendingConfirmAction = null;
 
   function getConfirmModalElements() {
@@ -90,40 +86,6 @@
     });
 
     return true;
-  }
-
-  function restoreNode(parent, node, next) {
-    if (!parent || !node) {
-      return;
-    }
-    if (next && next.parentNode !== parent) {
-      next = null;
-    }
-    parent.insertBefore(node, next);
-  }
-
-  function postJson(url, payload, undo) {
-    fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    }).then(function (response) {
-      if (!response.ok && undo) {
-        undo();
-      }
-    }).catch(function () {
-      if (undo) {
-        undo();
-      }
-    });
-  }
-
-  function clearCardDropIndicators() {
-    document.querySelectorAll(".task-card.drop-before, .task-card.drop-after").forEach(function (card) {
-      card.classList.remove("drop-before", "drop-after");
-    });
   }
 
   // An element with data-panel opens that address in the task panel (packages/islands/panel). data-panel-workspace names
@@ -363,7 +325,7 @@
   var loadedHeadAssets = headAssetSignature(document.head);
 
   // A sidebar click, not one of the other requests aimed at body with
-  // swap "none" (a card dropped on the board).
+  // swap "none".
   function isBoostedPage(event) {
     return event.detail.target === document.body && event.detail.boosted === true;
   }
@@ -477,124 +439,6 @@
     }
   });
 
-  document.addEventListener("dragstart", function (event) {
-    // A card on the Board, or a draggable row.
-    var card = event.target.closest(".task-card[draggable], .task-row[draggable]");
-    if (!card) {
-      return;
-    }
-    draggingTaskId = card.dataset.taskId;
-    draggingCard = card;
-    event.dataTransfer.setData("text/plain", card.dataset.taskId);
-    event.dataTransfer.effectAllowed = "move";
-    setTimeout(function () {
-      card.classList.add("dragging");
-    }, 0);
-  });
-
-  document.addEventListener("dragend", function (event) {
-    var draggedCard = event.target.closest(".task-card[draggable], .task-row[draggable]");
-    if (draggedCard) {
-      draggedCard.classList.remove("dragging");
-    }
-    document.querySelectorAll(".task-list.drag-over").forEach(function (list) {
-      list.classList.remove("drag-over");
-    });
-    clearCardDropIndicators();
-    draggingTaskId = null;
-    draggingCard = null;
-    dropTargetCard = null;
-    dropPosition = null;
-  });
-
-  document.addEventListener("dragover", function (event) {
-    var list = event.target.closest(".task-list");
-    if (!list) {
-      return;
-    }
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    document.querySelectorAll(".task-list.drag-over").forEach(function (candidate) {
-      if (candidate !== list) {
-        candidate.classList.remove("drag-over");
-      }
-    });
-    list.classList.add("drag-over");
-
-    var targetCard = event.target.closest(".task-card");
-    if (targetCard && targetCard.dataset.taskId !== draggingTaskId) {
-      var rect = targetCard.getBoundingClientRect();
-      var nextPosition = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
-      if (targetCard !== dropTargetCard || nextPosition !== dropPosition) {
-        clearCardDropIndicators();
-        dropTargetCard = targetCard;
-        dropPosition = nextPosition;
-        targetCard.classList.add(nextPosition === "before" ? "drop-before" : "drop-after");
-      }
-    } else if (!targetCard) {
-      clearCardDropIndicators();
-      dropTargetCard = null;
-      dropPosition = null;
-    }
-  });
-
-  document.addEventListener("dragleave", function (event) {
-    var list = event.target.closest(".task-list");
-    if (list && !list.contains(event.relatedTarget)) {
-      list.classList.remove("drag-over");
-      clearCardDropIndicators();
-      dropTargetCard = null;
-      dropPosition = null;
-    }
-  });
-
-  document.addEventListener("drop", function (event) {
-    var list = event.target.closest(".task-list");
-    if (!list) {
-      return;
-    }
-    event.preventDefault();
-    list.classList.remove("drag-over");
-    clearCardDropIndicators();
-
-    var taskId = event.dataTransfer.getData("text/plain");
-    var card = draggingCard;
-
-    if (card && card.closest(".task-list") === list && list.hasAttribute("data-sorted")) {
-      // The board is sorted (Display → Ordering): its order isn't the drag order.
-    } else if (card && card.closest(".task-list") === list) {
-      var cardHome = card.parentNode;
-      var cardNext = card.nextSibling;
-      if (dropTargetCard && dropTargetCard !== card) {
-        if (dropPosition === "before") {
-          list.insertBefore(card, dropTargetCard);
-        } else {
-          list.insertBefore(card, dropTargetCard.nextSibling);
-        }
-      }
-      var newOrder = Array.from(list.querySelectorAll(".task-card")).map(function (taskCard) {
-        return parseInt(taskCard.dataset.taskId, 10);
-      });
-      postJson("/board/tasks/reorder/", { order: newOrder }, function () {
-        restoreNode(cardHome, card, cardNext);
-      });
-    } else {
-      window.htmx.ajax("POST", "/board/tasks/" + taskId + "/move/", {
-        target: "body",
-        swap: "none",
-        // A column of statuses sets the status; a column of a field's values sets the field.
-        values: list.dataset.fieldLane
-          ? { field_lane: list.dataset.fieldLane }
-          : { new_status: list.dataset.defaultStatus },
-      });
-    }
-
-    dropTargetCard = null;
-    dropPosition = null;
-    draggingTaskId = null;
-    draggingCard = null;
-  });
-
   // What used to be inline handlers (onclick=, hx-on::), which the Content
   // Security Policy no longer runs. The views mark elements with data-*
   // attributes instead, and these listeners act on them.
@@ -610,8 +454,6 @@
     var target = event.target;
     if (target.matches("select[data-submit-on-change], input[data-submit-on-change]") && target.form) {
       target.form.submit();
-    } else if (target.matches("select[data-load-saved-view]") && target.value && window.htmx) {
-      window.htmx.ajax("POST", target.value, { target: "#task-list-content", swap: "innerHTML" });
     }
   });
 

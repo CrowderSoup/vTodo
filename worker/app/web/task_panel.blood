@@ -143,43 +143,36 @@ struct NewTask {
     field_inputs: Vec<islands.panel.FieldInput> = []
 }
 
-/// A task that is shown on its own, with the workspace it is in.
-fn task_view(doc: std.json.Value) -> TaskView {
-    let tasks: Vec<ViewTask> = [view_task(json_at(doc, "task"))]
-    TaskView {
-        fields: view_fields(doc), statuses: view_statuses(doc), users: view_users(doc), projects: view_projects(doc), tasks: tasks,
-        today: str_of(doc, "today"), done_slug: str_of(doc, "done_slug"), active_slug: str_of(doc, "active_slug"),
-        can_write: bool_of(doc, "can_write_workspace"), project_scope: str_of(doc, "project_scope"),
-        board_id: int_of(doc, "board_id"),
-    }
-}
-
 /// The task, with everything in words.
 pub fn panel_task(doc: std.json.Value) -> islands.panel.Task needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
-    let read: TaskDoc = read_as(doc)?
+    let read: TaskDoc = read_as(doc.clone())?
     let task = read.task
-    let shown = task_view(doc)
+    let fields = page_fields(view_fields(doc.clone()))
+    let statuses = page_statuses(view_statuses(doc.clone()))
+    let people = page_people(view_users(doc))
+    let island_task = page_tasks([view_task(json_at(doc, "task"))])[0].clone()
     let done = task.completed_at.len() > 0
+    let (done_slug, active_slug) = page_status_slugs(statuses.clone())
     let out = islands.panel.Task {
         id: task.id, title: task.title.clone(), can_write: read.can_write_workspace, can_attach: read.attachments_enabled, accepts: attachment_accept(),
-        status: task.status.clone(), done, next_status: if done { or_else(task.previous_status, shown.active_slug) } else { shown.done_slug.clone() },
+        status: task.status.clone(), done, next_status: if done { or_else(task.previous_status, active_slug) } else { done_slug.clone() },
         place: if task.project_id > 0 { "project:${task.project_id}" } else { "inbox:${task.workspace_id}" }, places: read.places(),
-        due: task.due_words(read.today), due_tone: task.due_tone(read.today), assignee: task.assignee_name.clone(), tags: shown.tasks[0].tags.clone(),
+        due: task.due_words(read.today), due_tone: task.due_tone(read.today), assignee: task.assignee_name.clone(), tags: island_task.tags.clone(),
         repeats: if task.recurrence_days != 0 { "Every ${task.recurrence_days} day${s_if(task.recurrence_days)}" } else { "" },
         claimed_by: task.claim_holder_name.clone(), claimed_until: moment_text(task.claim_expires_at, read.tz, read.today),
         completed: if done { recent_day_text(task.completed_at, read.tz, read.today) } else { "" }, updated: recent_day_text(task.updated_at, read.tz, read.today),
         notes_html: if task.notes.len() > 0 { md_render(task.notes) } else { "" },
     }
     if task.project is .Some(project) { out.project = .Some(islands.panel.Labelled { name: project.name.clone(), color: project.color.clone() }) }
-    for status in shown.statuses { out.statuses.push(islands.panel.Choice { value: status.slug.clone(), label: status.name.clone() }) }
-    for field in shown.fields_of(shown.tasks[0]) {
+    for status in statuses.clone() { out.statuses.push(islands.panel.Choice { value: status.slug.clone(), label: status.name.clone() }) }
+    for field in islands.tasks.fields_of(island_task.clone(), fields, people) {
         out.fields.push(islands.panel.FieldFact { name: field.name.clone(), kind: field.kind.clone(), value: field.label.clone(), color: field.color.clone(), reason: field.reason.clone() })
     }
     for group in read.deps.groups {
         let tasks: Vec<islands.panel.LinkedTask> = []
         for other in group.tasks {
             let status = if other.is_archived { "Archived" } else { "" }
-            for one in shown.statuses { if !other.is_archived && one.slug == other.status { status = one.name.clone() } }
+            for one in statuses.clone() { if !other.is_archived && one.slug == other.status { status = one.name.clone() } }
             tasks.push(islands.panel.LinkedTask { id: other.id, title: other.title.clone(), status, done: other.is_archived || other.completed_at.len() > 0 })
         }
         out.links.push(islands.panel.LinkGroup { direction: group.direction.clone(), label: group.label.clone(), tasks })
@@ -268,11 +261,12 @@ fn TaskChange.words(c: TaskChange) -> Vec<islands.panel.Words> {
 
 /// The form for changing a task. `problem` is why the last save didn't work.
 pub fn panel_form(doc: std.json.Value, problem: str = "") -> islands.panel.TaskForm fails { cf.BindingError } {
-    let read: TaskDoc = read_as(doc)?
+    let read: TaskDoc = read_as(doc.clone())?
     let task = read.task
+    let tags = view_task(json_at(doc, "task")).tags.clone()
     islands.panel.TaskForm {
         id: task.id, heading: task.title.clone(), problem: problem.clone(), title: task.title.clone(), notes: task.notes.clone(),
-        tags: task_view(doc).tasks[0].tags.clone(), known_tags: read.known_tags.clone(),
+        tags: tags, known_tags: read.known_tags.clone(),
         // A date input takes no time.
         due: if task.due_date.len() >= 10 { task.due_date[0..10].clone() } else { "" },
         assignee: task.assignee_id, people: read.assignee_options.clone(), fields: read.field_inputs.clone(),
@@ -286,13 +280,13 @@ pub fn panel_form(doc: std.json.Value, problem: str = "") -> islands.panel.TaskF
 fn opened_with(doc: std.json.Value) -> str {
     let saved = json_at(doc, "saved")
     let from = if saved is .Null { doc } else { saved }
-    let task = json_at(from, "task")
-    let one = task_view(from).tasks[0]
-    let days = int_of(task, "recurrence_days")
-    let assignee = int_of(task, "assignee_id")
-    let repeat = str_of(task, "recurrence_from")
+    let task = json_at(from.clone(), "task")
+    let one = view_task(task.clone())
+    let days = int_of(task.clone(), "recurrence_days")
+    let assignee = int_of(task.clone(), "assignee_id")
+    let repeat = str_of(task.clone(), "recurrence_from")
     let was: Vec<(str, str)> = [
-        ("title", json_str(str_of(task, "title"))), ("notes", json_str(str_of(task, "notes"))), ("tags", json_str(std.text.join(one.tags, ", "))),
+        ("title", json_str(str_of(task.clone(), "title"))), ("notes", json_str(str_of(task.clone(), "notes"))), ("tags", json_str(std.text.join(one.tags.clone(), ", "))),
         ("due_date", json_str(if one.due_date.len() >= 10 { one.due_date[0..10].clone() } else { "" })),
         ("recurrence_days", json_str(if days > 0 { "$days" } else { "" })), ("recurrence_from", json_str(if repeat.len() == 0 { "completion" } else { repeat })),
         ("assignee", json_str(if assignee > 0 { "$assignee" } else { "" })),

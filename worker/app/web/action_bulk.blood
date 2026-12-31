@@ -99,14 +99,11 @@ fn bulk_status(o: cf.Durable, who: ActionWho, ids: Vec<i64>, complete: bool, sta
     }
 }
 
-fn bulk_finish(o: cf.Durable, who: ActionWho, board_ws: i64, kind: str, result: BulkResult, select_done: bool) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let parts: Vec<(str, str)> = [("vtodoToast", json_quote(result.toast, true))]
-    if select_done && result.done { parts.push(("vtodoSelectDone", "true")) }
-    let trigger = action_json_header(parts)
+fn bulk_finish(o: cf.Durable, who: ActionWho, board_ws: i64, kind: str, result: BulkResult) -> ActionAnswer needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let snapshot = who.page(o, "list", board_ws)?
     ActionAnswer.Done(ActionReply {
         status: 200,
-        body: .Bulk { kind: kind.clone(), toast: result.toast.clone(), done: result.done, trigger: trigger },
+        body: .Bulk { kind: kind.clone(), toast: result.toast.clone(), done: result.done },
         snapshot: snapshot,
     })
 }
@@ -119,7 +116,7 @@ pub fn action_bulk(o: cf.Durable, who: ActionWho, input: BulkInput) -> ActionAns
         []
     }
     if ids.len() == 0 {
-        return bulk_finish(o, who, board_ws, "bulk", BulkResult { toast: "None of those tasks are here any more.", done: false }, true)?
+        return bulk_finish(o, who, board_ws, "bulk", BulkResult { toast: "None of those tasks are here any more.", done: false })?
     }
     let result = match input.action {
         .Move => bulk_move(o, who.clone(), board_ws, ids, input.destination.clone())?,
@@ -127,17 +124,6 @@ pub fn action_bulk(o: cf.Durable, who: ActionWho, input: BulkInput) -> ActionAns
         .Status => bulk_status(o, who.clone(), ids, false, input.status.clone())?,
         .Complete => bulk_status(o, who.clone(), ids, true, input.status.clone())?,
     }
-    bulk_finish(o, who, board_ws, "bulk", result, true)?
+    bulk_finish(o, who, board_ws, "bulk", result)?
 }
 
-/// The old List's route, while it still posts a form.
-pub fn legacy_list_move_workspace(o: cf.Durable, who: ActionWho, input: BulkInput) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
-    let board_ws = bulk_board(o, who, input.board_id)?
-    let ids: Vec<i64> = if input.task_ids.len() > 0 {
-        action_tasks_in_order(who.ws, input.task_ids.clone())?
-    } else {
-        []
-    }
-    let result = bulk_move(o, who.clone(), board_ws, ids, input.destination.clone())?
-    bulk_finish(o, who, board_ws, "list_move_workspace", result, false)?
-}

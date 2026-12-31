@@ -1,4 +1,4 @@
-/// Worker-side handling of web actions: form parsing, route matching, partial and full HTML answers.
+/// Worker-side handling of the task panel's web actions: form parsing, route matching and typed answers.
 namespace vtodo
 
 /// The form as url-encoded text, whichever way it was sent: a script's FormData comes as
@@ -54,26 +54,9 @@ fn action_finish_cookies(ctx: PageCtx, mut res: cf.Response, act: std.json.Value
     }
 }
 
-fn lane_has_task(lane: BoardLane, pks: Vec<i64>) -> bool {
-    for task in lane.tasks {
-        if pks.contains(task.id) { return true }
-    }
-    false
-}
-
-fn changed_element_ids(v: TaskView, pks: Vec<i64>) -> Vec<str> {
-    let out: Vec<str> = []
-    for lane in v.lanes {
-        if lane_has_task(lane.clone(), pks.clone()) && !out.contains(lane.dom_id.clone()) {
-            out.push(lane.dom_id.clone())
-        }
-    }
-    out
-}
-
-/// How a route chooses the page view it says it is on.
+/// How a route chooses the page view the panel is on.
 @derive(Copy, Eq)
-enum RouteView { PageOrList, Page, List, Board }
+enum RouteView { Page, Board }
 
 struct WebRoute {
     pub address: str
@@ -84,15 +67,6 @@ struct WebRoute {
 
 fn web_routes() -> Vec<WebRoute> {
     [
-        WebRoute { address: "/board/filter/", action: .Filter, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/filter/add-tag/", action: .FilterAddTag, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/filter/exclude-tag/", action: .FilterExcludeTag, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/filters/save/", action: .SavedFilterSave, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/filters/{pk}/load/", action: .SavedFilterLoad, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/filters/{pk}/delete/", action: .SavedFilterDelete, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/lanes/{lane_key}/hide/", action: .LaneHide, methods: "POST, OPTIONS", view: .Board },
-        WebRoute { address: "/board/archive-done/", action: .ArchiveDone, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/board/tasks/reorder/", action: .Reorder, methods: "POST, OPTIONS", view: .Board },
         WebRoute { address: "/board/tasks/{task_id}/move/", action: .TaskMove, methods: "POST, OPTIONS", view: .Page },
         WebRoute { address: "/board/tasks/{task_id}/delete/", action: .TaskDelete, methods: "POST, OPTIONS", view: .Page },
         WebRoute { address: "/board/tasks/{task_id}/workspace/", action: .TaskWorkspace, methods: "POST, OPTIONS", view: .Page },
@@ -103,25 +77,17 @@ fn web_routes() -> Vec<WebRoute> {
         WebRoute { address: "/board/tasks/panel/create/", action: .PanelCreate, methods: "GET, POST, HEAD, OPTIONS", view: .Page },
         WebRoute { address: "/board/tasks/{task_id}/panel/edit/", action: .ViewPanelEdit, methods: "GET, HEAD, OPTIONS", view: .Board },
         WebRoute { address: "/board/tasks/{task_id}/panel/update/", action: .PanelUpdate, methods: "POST, OPTIONS", view: .Page },
-        WebRoute { address: "/list/layout/", action: .Layout, methods: "POST, OPTIONS", view: .PageOrList },
-        WebRoute { address: "/list/groups/toggle/", action: .GroupToggle, methods: "POST, OPTIONS", view: .List },
-        WebRoute { address: "/list/bulk/", action: .Bulk, methods: "POST, OPTIONS", view: .List },
-        WebRoute { address: "/list/move-workspace/", action: .ListMoveWorkspace, methods: "POST, OPTIONS", view: .List },
     ]
 }
 
 struct WebAddress {
-    pub action: ActionKind = .Filter
+    pub action: ActionKind = .ViewPanel
     pub methods: str = ""
     pub view: RouteView = .Board
     pub addr: str = "{}"
 }
 
-fn route_capture(name: str, raw: str) -> Option<str> {
-    if name == "lane_key" {
-        if raw.len() == 0 { return .None }
-        return .Some(json_str(web.percent_decode(raw, true)))
-    }
+fn route_capture(raw: str) -> Option<str> {
     if !is_digits(raw) { return .None }
     let n: i64 = try { std.num.parse_i64(raw)? } catch { _ => return .None }
     .Some(json_num(n))
@@ -136,7 +102,7 @@ fn route_match(route: WebRoute, segs: Vec<str>) -> Option<WebAddress> {
         let got = segs[i].clone()
         if want.starts_with("{") {
             let name = want[1..want.len() - 1].clone()
-            let .Some(value) = route_capture(name.clone(), got) else { return .None }
+            let .Some(value) = route_capture(got) else { return .None }
             params.push((name, value))
         } else if want != got {
             return .None
@@ -148,7 +114,7 @@ fn route_match(route: WebRoute, segs: Vec<str>) -> Option<WebAddress> {
 fn match_web_route(path: str) -> Option<WebAddress> {
     let segs = path_segs(path)
     for route in web_routes() {
-        match route_match(route, segs) {
+        match route_match(route, segs.clone()) {
             .Some(found) => return .Some(found),
             .None => {},
         }
@@ -158,25 +124,22 @@ fn match_web_route(path: str) -> Option<WebAddress> {
 
 fn route_view(rule: RouteView, page_path: str) -> str {
     match rule {
-        .List => "list",
-        .Board => "board",
-        .PageOrList => if page_path == "/list/" { "list" } else { "board" },
-        .Page => if page_path == "/list/" { "list" }
-            else if page_path == "/my-work/" { "my-work" }
-            else if page_path == "/calendar/" { "calendar" }
-            else { "board" },
+        .Board => "board".clone(),
+        .Page => if page_path == "/list/" { "list".clone() }
+            else if page_path == "/my-work/" { "my-work".clone() }
+            else if page_path == "/calendar/" { "calendar".clone() }
+            else { "board".clone() },
     }
 }
 
 struct ActionCall {
     pub token: str = ""
-    pub action: ActionKind = .Filter
+    pub action: ActionKind = .ViewPanel
     pub method: str = "POST"
     pub allowed: str = "POST, OPTIONS"
     pub params: str = "{}"
     pub view: str = "board"
     pub query: str = ""
-    pub raw_body: str = ""
     pub request_id: str = ""
     pub now_iso: str = ""
     pub now_epoch: i64 = 0
@@ -215,7 +178,6 @@ fn action_call_json(move c: ActionCall) -> str {
         ("workspace_header", json_str(c.workspace_header)),
         ("admin_emails", json_str(c.admin_emails)),
         ("request_id", json_str(c.request_id)),
-        ("raw_body", json_str(c.raw_body)),
         ("page_url", json_str(c.page_url)),
         ("attachments_enabled", json_bool(c.attachments_enabled)),
     ]
@@ -285,10 +247,9 @@ fn action_ok_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, a
     let snap = json_at(data, "snapshot")
     let shown_view = str_arg(act, "view", view)
     let asked_by_panel = param_get(parse_json(params_json) ?? std.json.Value.Null, "panel").len() > 0
-    let res = if for_panel(ctx, kind, act, snap, shown_view, asked_by_panel)? is .Some(answer) {
-        panel_answer(answer, origin)
-    } else {
-        html_page(200, action_html(ctx, kind, act, snap, shown_view)?, origin, true)
+    let res = match for_panel(ctx, kind, act, snap, shown_view, asked_by_panel)? {
+        .Some(answer) => panel_answer(answer, origin),
+        .None => html_page(200, "", origin, true),
     }
     let trigger = str_arg(act, "trigger", "")
     if trigger.len() > 0 { hx_trigger(mut res, trigger) }
@@ -297,7 +258,7 @@ fn action_ok_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, a
     .Some(res)
 }
 
-fn action_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, action: ActionKind, params_json: str, view: str, allowed: str, raw_body: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
+fn action_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, action: ActionKind, params_json: str, view: str, allowed: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
     let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
     let request_id = new_request_id()?
     let want_token = loader_token()
@@ -312,7 +273,6 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, acti
     call.params = params_json.clone()
     call.view = view.clone()
     call.query = query
-    call.raw_body = raw_body.clone()
     let out = call_web_action(action_call_json(move call))?
     if out.len() == 0 { return .Some(busy_action_response(origin)) }
     let data = json_error_answer(out)
@@ -322,32 +282,7 @@ fn action_response(ctx: PageCtx, req: cf.Request, origin: str, method: str, acti
     action_ok_response(ctx, req, origin, method, action, params_json, view, data)?
 }
 
-fn is_filter_action(kind: str) -> bool {
-    match ActionKind.parse(kind) {
-        .Some(parsed) => parsed.is_filter(),
-        .None => false,
-    }
-}
-
-/// The HTML for an action that worked. `act` is the object's answer, `snap` the Board or the List after it, and
-/// `view` the page the person is on.
-fn action_html(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value, view: str) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
-    if is_filter_action(kind) {
-        let in_menu = bool_of(act, "in_menu")
-        if view == "list" { return "".clone() }
-        let v = build_view(ctx, snap, "board", ctx.now_ms)?
-        return board_filtered(v, in_menu)
-    }
-    match kind {
-        "bulk" | "list_move_workspace" => "".clone(),
-        "task_move" => page_changes(ctx, act, snap, view)?,
-        "task_delete" => page_changes(ctx, act, snap, view)?,
-        _ => "",
-    }
-}
-
-/// The answer for the task panel, or .None for an action that isn't the panel's. A card on the page moves and deletes a
-/// task too, so for those `asked_by_panel` says who asks.
+/// The answer for the task panel, or .None for an action that isn't the panel's.
 fn for_panel(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value, view: str, asked_by_panel: bool) -> Option<islands.panel.Answer> needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
     let doc = json_at(act, "context")
     let mode = str_arg(act, "mode", "")
@@ -378,26 +313,13 @@ fn for_panel(ctx: PageCtx, kind: str, act: std.json.Value, snap: std.json.Value,
     .Some(out)
 }
 
-/// What a changed task changes on the page beside its panel: My work, the Calendar, the List, or the Board's lanes
-/// that have the task or had it.
+/// What a changed task changes on the page beside its panel: My work, the Calendar, the List or the Board.
 fn page_changes(ctx: PageCtx, act: std.json.Value, snap: std.json.Value, view: str) -> str needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
     if view == "my-work" { return my_work_update(read_as(json_at(act, "mywork"))?) }
     if view == "calendar" { return calendar_update(read_as(json_at(act, "calendar"))?) }
-    if view == "list" {
-        let page = build_tasks_page(ctx.clone(), snap.clone(), .List, ctx.now_ms)?
-        return std.enc.hex_str(web.encode(islands.tasks.Answer.Page(page)))
-    }
-    let v = build_view(ctx, snap, "board", ctx.now_ms)?
-    let kind = str_of(act, "kind")
-    if kind == "panel_create" || kind == "task_workspace" { return board_update(v) }
-    let changed: Vec<i64> = [int_of(act, "task_id")]
-    for x in list_of(act, "touched_pks") { if x.as_i64() is .Some(id) { changed.push(id) } }
-    let lanes = changed_element_ids(v, changed)
-    let before = json_at(act, "before_snapshot")
-    if !(before is .Null) {
-        for lane in changed_element_ids(build_view(ctx, before, "board", ctx.now_ms)?, changed) { if !lanes.contains(lane.clone()) { lanes.push(lane.clone()) } }
-    }
-    lane_updates(v, lanes)
+    let kind = if view == "list" { islands.tasks.ViewKind.List } else { islands.tasks.ViewKind.Board }
+    let page = build_tasks_page(ctx.clone(), snap, kind, ctx.now_ms)?
+    std.enc.hex_str(web.encode(islands.tasks.Answer.Page(page)))
 }
 
 fn is_file_id(file_id: str) -> bool {
@@ -457,12 +379,12 @@ fn finish_comment_files(ctx: PageCtx, req: cf.Request, origin: str, act: std.jso
     let auth_val = parse_json(auth_raw) ?? std.json.Value.Null
     for fi in 0..fids.len() {
         let fid = match fids[fi] { .Str { value } => value, _ => "" }
-        let msg = finish_comment_file(req, origin, task_id, comment_id, ws, auth_val, fid)?
+        let msg = finish_comment_file(req.clone(), origin.clone(), task_id, comment_id, ws, auth_val.clone(), fid)?
         if msg.len() > 0 && !errors.contains(msg) { errors.push(msg) }
     }
     let joined = std.text.join(errors, " ")
     // It can delete the comment, so it has a request id: a repeat gets the first answer.
-    let call = action_call_for(ctx, req, ctx.session_token, ActionKind.CommentAfterFiles, "POST", "POST, OPTIONS", new_request_id()?)
+    let call = action_call_for(ctx, req, ctx.session_token, .CommentAfterFiles, "POST", "POST, OPTIONS", new_request_id()?)
     call.extra = [
         ("task_id", json_num(task_id)),
         ("comment_id", json_num(comment_id)),
@@ -528,9 +450,8 @@ pub fn web_actions_route(req: cf.Request, origin: str, path: str, method: str) -
     let view = route_view(route.view, page_path)
     let form_json = request_form_json(req, actual_method)
     let params = merge_params(form_json, route.addr)
-    let raw_body = if actual_method == "POST" && path == "/board/tasks/reorder/" { req.text() } else { "" }
     let ctx = page_ctx(req, origin, path, actual_method)?
-    let out = action_response(ctx, req, origin, actual_method, route.action, params, view, route.methods, raw_body)?
+    let out = action_response(ctx, req, origin, actual_method, route.action, params, view, route.methods)?
     if (route.action == .CommentDelete || route.action == .TaskDelete) && actual_method == "POST" {
         match out {
             // The delete is done; files vUpload can't drop now stay queued for the timer.
