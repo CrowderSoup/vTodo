@@ -127,8 +127,7 @@ fn load_step_prepare(o: cf.Durable, run: str, table: str, cursor: i64, rows_json
     let .Some(doc) = parse_rows(rows_json) else { return .Err(load_step_failed("rows are not JSON", table, cursor, loaded)) }
     let .List { items } = doc else { return .Err(load_step_failed("rows must be a list", table, cursor, loaded)) }
     if items.len() > 3000 { return .Err(load_step_failed("step has more than 3000 rows", table, cursor, loaded)) }
-    let rows: Vec<std.json.Value> = []
-    for i in 0..items.len() { rows.push(items[i].clone()) }
+    let rows: Vec<std.json.Value> = [items[i].clone() for i in 0..items.len()]
     let cols = schema_columns(table)
     if cols.len() == 0 { return .Err(load_step_failed("table has no columns", table, 0, 0)) }
     // Validate every row/cell BEFORE the first write. An atomic operation keeps
@@ -178,12 +177,9 @@ fn load_finish_counts(o: cf.Durable, run: str, expected_json: str) -> Result<Loa
     let tables: i64 = 0
     let rows: i64 = 0
     let problems: str = ""
-    let missing: Vec<str> = []
-    for need in schema_tables() {
-        let found: bool = false
-        for ki in 0..keys.len() { if keys[ki] == need { found = true } }
-        if !found { missing.push(need.clone()) }
-    }
+    let keys_set = std.Set.new<str>()
+    for i in 0..keys.len() { let _ = keys_set.insert(keys[i].clone()) }
+    let missing = [need.clone() for need in schema_tables() if !keys_set.contains(need.clone())]
     if missing.len() > 0 { return .Err(load_finish_failed("missing schema tables: ${std.text.join(missing, ",")}")) }
     for i in 0..keys.len() {
         let table = keys[i].clone()
@@ -225,16 +221,15 @@ fn load_finish_foreign_keys(counts: LoadFinishCounts) -> Result<(), LoadFinish> 
 
 fn load_finish_sequences(sequences_json: str, counts: LoadFinishCounts) -> Result<i64, LoadFinish> needs { sql.Db } fails { sql.Error } {
     let .Some(seq_doc) = json_parse_text(sequences_json) else { return .Err(load_finish_failed_counts("sequences are not JSON", counts.tables, counts.rows)) }
-    let seq_ok_obj = match seq_doc.clone() { std.json.Value.Object { .. } => true, _ => false }
-    if !seq_ok_obj { return .Err(load_finish_failed_counts("sequences must be an object", counts.tables, counts.rows)) }
+    if !(seq_doc is .Object { .. }) { return .Err(load_finish_failed_counts("sequences must be an object", counts.tables, counts.rows)) }
     let seqs: i64 = 0
     let missing_seq: Vec<str> = []
     let low_seq: Vec<str> = []
     for table in schema_id_tables() {
         let id_col = sql.ident("id")
         let max_id: i64 = sql"SELECT CAST(COALESCE(MAX(${id_col}), 0) AS INTEGER) FROM ${sql.ident(table)}".scalar<i64>()?
-        let .Some(sv) = json_find(seq_doc.clone(), table.clone()) else { missing_seq.push(table.clone()); continue }
-        let .Some(lv_val) = json_find(sv.clone(), "last_value") else { return .Err(load_finish_failed_counts("sequence ${table} has no last_value", counts.tables, counts.rows)) }
+        let .Some(sv) = json_find(seq_doc, table.clone()) else { missing_seq.push(table.clone()); continue }
+        let .Some(lv_val) = json_find(sv, "last_value") else { return .Err(load_finish_failed_counts("sequence ${table} has no last_value", counts.tables, counts.rows)) }
         let lv: i64 = match lv_val {
             std.json.Value.Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)) },
             std.json.Value.Str { value } => try { std.num.parse_i64(value.clone())? } catch { _ => return .Err(load_finish_failed_counts("sequence ${table} last_value is not a number", counts.tables, counts.rows)) },
