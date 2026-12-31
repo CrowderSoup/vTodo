@@ -1,0 +1,92 @@
+/// Reading small numbers and digits from request text.
+namespace vtodo
+
+pub fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// Whether every byte of `s` is an ASCII digit, and there is at least one.
+pub fn is_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    is_ascii_digits_at(s, 0, s.len())
+}
+
+/// Whether every byte between `from` and `to` is an ASCII digit.
+pub fn is_ascii_digits_at(s: str, from: u64, to: u64) -> bool {
+    if from > to || to > s.len() { return false }
+    for i in from..to {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// An unsigned decimal integer that fits in an `i64`.
+pub fn parse_ascii_i64(s: str) -> Option<i64> {
+    if !is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
+/// A decimal integer with an optional leading sign, as `int(text)` reads it after trimming.
+pub fn parse_signed_ascii_i64(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let start: u64 = if s.byte(0) == 43 || s.byte(0) == 45 { 1 } else { 0 }
+    if start >= s.len() || !is_ascii_digits_at(s, start, s.len()) { return .None }
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}
+
+test "digits and integers read only ASCII digits" {
+    assert is_ascii_digits("14")
+    assert !is_ascii_digits("")
+    assert !is_ascii_digits("١٤")
+    assert !is_ascii_digits(" 14")
+    assert is_ascii_digits_at("a12b", 1, 3)
+    assert !is_ascii_digits_at("a12b", 1, 4)
+    assert parse_ascii_i64("14") == .Some(14)
+    assert parse_ascii_i64("-14") is .None
+    assert parse_ascii_i64("999999999999999999999999") is .None
+    assert parse_signed_ascii_i64("-14") == .Some(-14)
+    assert parse_signed_ascii_i64("+14") == .Some(14)
+    assert parse_signed_ascii_i64("1_4") is .None
+    assert parse_signed_ascii_i64("-") is .None
+}
+
+/// An integer field from a JSON number or string: integral values and numeric text, never booleans.
+fn drf_int(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Bool { .. } => .None,
+        .Number { value } => {
+            let t = value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") {
+                let f = (try std.num.parse_f64(t)).ok()
+                if f is .Some(x) && x.is_finite() && x == x.trunc() && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+                    return .Some(x.to_i64())
+                }
+                return .None
+            }
+            (try std.num.parse_i64(t)).ok()
+        },
+        .Str { value } => {
+            let t = vsuite.trim(value)
+            if t.len() == 0 { return .None }
+            (try std.num.parse_i64(t)).ok()
+        },
+        _ => .None,
+    }
+}
+
+fn text_field_error(v: std.json.Value, max_len: u64, allow_blank: bool) -> Result<str, str> {
+    match v {
+        .Null => .Err("This field may not be null."),
+        .Str { value } => {
+            let t = vsuite.trim(value)
+            if !allow_blank && t.len() == 0 { .Err("This field may not be blank.") }
+            else if std.text.char_count(t) > max_len { .Err("Ensure this field has no more than ${max_len} characters.") }
+            else { .Ok(t) }
+        },
+        .Number { value } => {
+            let t = vsuite.trim(value.text)
+            if !allow_blank && t.len() == 0 { .Err("This field may not be blank.") }
+            else if std.text.char_count(t) > max_len { .Err("Ensure this field has no more than ${max_len} characters.") }
+            else { .Ok(t) }
+        },
+        _ => .Err("Not a valid string."),
+    }
+}

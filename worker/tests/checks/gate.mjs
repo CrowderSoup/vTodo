@@ -6,6 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { start, root } from "../local.mjs";
+import { askReschedule, askWorkComplete } from "../ask.mjs";
 
 let checks = 0, failed = 0;
 const ok = (cond, msg, more = "") => {
@@ -222,16 +223,22 @@ try {
 
   // Every kind of web action and page that keeps something.
   const form = (fields) => ({ method: "POST", headers: { ...webHeaders, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() });
+  const sendWeb = (p, fields) => p === "calendar/"
+    ? raw(p, { method: "POST", headers: { ...webHeaders, "content-type": "application/octet-stream" },
+      body: askReschedule({ taskId, dueDate: "2027-01-20", view: { year: 2027, month: 1, scope: "", everyone: false } }) })
+    : p === "my-work/"
+    ? raw(p, { method: "POST", headers: { ...webHeaders, "content-type": "application/octet-stream" }, body: askWorkComplete({ taskId }) })
+    : raw(p, form(fields));
   const WEB = [
     ["board: new task", "web_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
     ["project: new", "page_action", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
     ["workspace: new", "page_action", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
-    ["My work: done", "my_work_complete", `my-work/tasks/${taskId}/complete/`, {}, "tasks_taskactivity"],
-    ["Calendar: drag", "calendar_reschedule", `calendar/tasks/${taskId}/reschedule/`, { due_date: "2027-01-20" }, "tasks_taskactivity"],
+    ["My work: done", "my_work_complete", "my-work/", {}, "tasks_taskactivity"],
+    ["Calendar: drag", "calendar_reschedule", "calendar/", null, "tasks_taskactivity"],
     ["settings: agent", "settings_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
     ["settings: field", "settings_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
   ];
-  for (const [name, op, p, fields] of WEB) await race(name, op, () => raw(p, form(fields)));
+  for (const [name, op, p, fields] of WEB) await race(name, op, () => sendWeb(p, fields));
   const keep = (extra) => seed([`UPDATE django_session SET session_data = '${JSON.stringify({ user_id: 1, ...extra })}' WHERE session_key = '${sha("sess1")}'`], seedVersion++);
   let seedVersion = 99200;
   for (const [p, op] of [["board/", "web_page"], ["list/", "web_page"], ["my-work/", "my_work_page"], ["calendar/", "calendar_page"], ["settings/", "settings_page"]]) {
@@ -247,7 +254,7 @@ try {
   };
   const DCR = { method: "POST", headers: { "content-type": "application/json", "x-vtodo-now": String(NOW) }, body: JSON.stringify({ client_name: "Lost", redirect_uris: ["https://client.example/lost"], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"] }) };
   for (const [name, op, send, table, plus] of [
-    ...WEB.map(([n, op, p, fields, table]) => [n, op, () => raw(p, form(fields)), table, null]),
+    ...WEB.map(([n, op, p, fields, table]) => [n, op, () => sendWeb(p, fields), table, null]),
     ["app registration", "dcr_register", () => raw("o/register/", DCR), "oauth2_provider_application", 1],
   ]) {
     const plain = await snapshot();
@@ -350,10 +357,11 @@ try {
     await step("another body", create, "tasks_task", 1, same("sess1", { ...F, title: "Other" }));
     await step("another person", create, "tasks_task", 1, same("sess77", F));
     await step("signed out", create, "tasks_task", 0, same("nobody", F), 302);
-    const done = (id) => `my-work/tasks/${id}/complete/`;
+    const done = (id) => ({ method: "POST", body: askWorkComplete({ taskId: id }),
+      headers: { ...webHeaders, ...LOADER, cookie: "__Host-sessionid=sess77", "content-type": "application/octet-stream", "x-test-request-id": "same-id", "x-vtodo-now": String(NOW) } });
     const own = (await snapshot()).tasks_task.at(-1)[0];
-    await step("My work", done(own), "tasks_taskactivity", 1, same("sess77", {}));
-    await step("My work again", done(own), "tasks_taskactivity", 0, same("sess77", {}));
+    await step("My work", `my-work/`, "tasks_taskactivity", 1, done(own));
+    await step("My work again", `my-work/`, "tasks_taskactivity", 0, done(own));
     // Kept for ten minutes, also without the timer.
     const kept = () => count("request_receipts");
     ok(await kept() > 3, "receipts are kept");

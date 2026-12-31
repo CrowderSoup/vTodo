@@ -1,0 +1,231 @@
+namespace islands.my_work
+
+fn row_task(id: i64, title: str) -> islands.row.Task {
+    islands.row.Task {
+        id, title: title.clone(), href: "/workspaces/10/inbox/?task=$id", workspace_id: 10, can_write: true,
+        project_id: 10, project_color: "marigold", place_text: "Personal · Inbox", place_title: "Personal · Inbox",
+        due_date: "2026-11-17", due_pill_text: "Nov 17", due_pill_title: "Due November 17, 2026",
+    }
+}
+
+fn sample_work() -> Work {
+    Work {
+        today_label: "Tuesday, November 17",
+        groups: [
+            Group { key: "overdue", label: "Overdue", tasks: [row_task(105, "Old one")] },
+            Group { key: "today", label: "Today", tasks: [row_task(106, "Task one")] },
+            Group { key: "upcoming", label: "Next 7 days", tasks: [row_task(107, "Soon one")] },
+            Group { key: "later", label: "Later", count: 2 },
+        ],
+        overdue_count: 1, today_count: 1,
+    }
+}
+
+fn opened() -> web.TestApp<State, Msg> fails { NotFound } { web.TestApp.new(app(), Init { work: sample_work(), can_write: true })? }
+
+fn last_ask(t: web.TestApp<State, Msg>) -> Ask {
+    let all = t.fetches()
+    match all[all.len() - 1].1.body {
+        .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } {
+            .Ok(ask) => ask,
+            .Err(_) => Ask.Refresh,
+        },
+        _ => Ask.Refresh,
+    }
+}
+
+fn answer(mut t: web.TestApp<State, Msg>, what: Answer) {
+    let fetches = t.pending_fetches()
+    t.reply(fetches[fetches.len() - 1].0, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn refuse(mut t: web.TestApp<State, Msg>, code: u16, text: str) {
+    let fetches = t.pending_fetches()
+    t.reply_error(fetches[fetches.len() - 1].0, .Status(code, text.clone()))
+}
+
+fn ask_kind(ask: Ask) -> u8 {
+    match ask {
+        .Later(_) => 0u8,
+        .Complete { .. } => 1u8,
+        .Refresh => 2u8,
+    }
+}
+
+fn pending_of_kind(t: web.TestApp<State, Msg>, kind: u8) -> Vec<(web.RequestId, web.Request)> {
+    let out: Vec<(web.RequestId, web.Request)> = []
+    for (id, req) in t.pending_fetches() {
+        match req.body {
+            .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } {
+                .Ok(ask) => if ask_kind(ask) == kind { out.push((id, req.clone())) },
+                .Err(_) => {},
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn reply_id(mut t: web.TestApp<State, Msg>, id: web.RequestId, what: Answer) {
+    t.reply(id, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn later_tasks_of(t: web.TestApp<State, Msg>) -> Vec<islands.row.Task> {
+    match t.state().later.clone() { .Some(list) => list.tasks.clone(), .None => [] }
+}
+
+fn later_pages_of(t: web.TestApp<State, Msg>) -> i64 {
+    match t.state().later.clone() { .Some(list) => list.pages, .None => 0 }
+}
+
+test "a page draws its groups, folded Later and task rows" {
+    let t = opened()?
+    let html = t.render_html()
+    assert html.contains("My work") && html.contains("Tuesday, November 17")
+    assert html.contains("data-my-work-group=\"today\"") && html.contains("Task one")
+    assert html.contains("data-lazy-group=\"later\"") && html.contains("Loading…")
+    assert html.contains("data-panel=\"/board/tasks/106/panel/\"") && html.contains("data-panel-workspace=\"10\"")
+    assert html.contains("data-native")
+    assert html.contains("In Progress") == false
+}
+
+test "groups fold, and Later loads its pages when it opens" {
+    let t = opened()?
+    t.send(.Group("today"))
+    assert t.state().folded.contains("today") && !t.render_html().contains("data-my-work-group=\"today\" open")
+    t.send(.Group("later"))
+    assert t.state().later_asking is .Some(_)
+    match last_ask(t) {
+        .Later(ask) => assert ask.page == 1,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Later(LaterPage { tasks: [row_task(200, "Loose one")], more: true }))
+    assert later_pages_of(t) == 1 && later_tasks_of(t).len() == 1
+    assert t.render_html().contains("Loose one") && t.render_html().contains("Show more")
+    t.send(.MoreLater)
+    match last_ask(t) {
+        .Later(ask) => assert ask.page == 2,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Later(LaterPage { tasks: [row_task(201, "Loose two")], more: false }))
+    assert later_tasks_of(t).len() == 2 && !t.render_html().contains("Show more")
+    assert t.render_html().contains("Loose two")
+    t.send(.Group("later"))
+    assert t.state().folded.contains("later")
+}
+
+test "a panel change keeps groups folded and reloads an open Later while keeping its rows" {
+    let t = opened()?
+    t.send(.Group("today"))
+    t.send(.Group("later"))
+    answer(mut t, Answer.Later(LaterPage { tasks: [row_task(200, "Loose one")], more: true }))
+    assert t.state().folded.contains("today") && later_tasks_of(t).len() == 1
+    t.send(.MoreLater)
+    let changed = sample_work()
+    changed.groups[1].tasks = [row_task(106, "Task renamed")]
+    t.send(.Update(std.enc.hex_str(web.encode(Answer.Work(changed)))))
+    assert t.aborted().len() == 1
+    assert t.state().work.groups[1].tasks[0].title == "Task renamed"
+    assert t.state().folded.contains("today")
+    assert later_pages_of(t) == 0 && later_tasks_of(t).len() == 1
+    assert t.render_html().contains("Loose one") && !t.render_html().contains("Loading…")
+    match last_ask(t) {
+        .Later(ask) => assert ask.page == 1,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Later(LaterPage { tasks: [row_task(201, "Fresh page")], more: false }))
+    assert later_tasks_of(t).len() == 1 && t.render_html().contains("Fresh page")
+    assert !t.render_html().contains("Loose one")
+}
+
+test "completing shows Done with the title, and a refusal or lost connection says why" {
+    let t = opened()?
+    t.send(.Complete(106))
+    match last_ask(t) {
+        .Complete { task_id } => assert task_id == 106,
+        _ => assert false,
+    }
+    let after = sample_work()
+    after.groups[1].tasks = []
+    answer(mut t, Answer.Done { work: after, title: "Task one" })
+    assert t.state().toast == "Done: Task one" && t.render_html().contains("Done: Task one")
+    assert t.state().work.groups[1].tasks.len() == 0
+    t.tick("toast")
+    assert t.state().toast == ""
+
+    t.send(.Complete(106))
+    refuse(mut t, 403, "You can't change that workspace.")
+    assert t.state().problem == "You can't change that workspace."
+    assert t.render_html().contains("change that workspace")
+    t.tick("problem")
+    assert t.state().problem == ""
+
+    t.send(.Complete(106))
+    let fetches = t.pending_fetches()
+    t.reply_error(fetches[fetches.len() - 1].0, .Offline)
+    assert t.state().problem.contains("can't be reached") && t.state().work.groups[1].tasks.len() == 0
+}
+
+test "two quick completes are both sent, and an older answer never replaces a newer one" {
+    let t = opened()?
+    t.send(.Complete(106))
+    t.send(.Complete(107))
+    assert t.aborted().len() == 0 && t.pending_fetches().len() == 2
+    let pending = t.pending_fetches()
+    let older = pending[0].0
+    let newer = pending[1].0
+    let first = sample_work()
+    first.groups[1].tasks = []
+    let second = first.clone()
+    second.groups[2].tasks = []
+    reply_id(mut t, newer, Answer.Done { work: second, title: "Soon one" })
+    assert t.state().work.groups[2].tasks.len() == 0
+    reply_id(mut t, older, Answer.Done { work: first, title: "Task one" })
+    // The skipped older answer asks for the shown page again so its change isn't lost.
+    assert t.state().work.groups[2].tasks.len() == 0
+    assert pending_of_kind(t, 2u8).len() == 1
+    let refresh = pending_of_kind(t, 2u8)[0].0
+    reply_id(mut t, refresh, Answer.Work(sample_work()))
+    assert t.state().work.groups[2].tasks.len() == 1
+}
+
+test "a complete that answers after a panel change refreshes instead of going back" {
+    let t = opened()?
+    t.send(.Complete(106))
+    let changed = sample_work()
+    changed.groups[1].tasks = [row_task(106, "From the panel")]
+    t.send(.Update(std.enc.hex_str(web.encode(Answer.Work(changed)))))
+    assert t.state().work.groups[1].tasks[0].title == "From the panel"
+    let complete = pending_of_kind(t, 1u8)[0].0
+    reply_id(mut t, complete, Answer.Done { work: sample_work(), title: "Task one" })
+    assert t.state().work.groups[1].tasks[0].title == "From the panel"
+    assert pending_of_kind(t, 2u8).len() == 1
+}
+
+test "a Later load aborted by a change is ignored, and a refusal leaves a clear page" {
+    let t = opened()?
+    t.send(.Group("later"))
+    t.send(.Group("later"))
+    t.send(.Group("later"))
+    assert t.aborted().len() == 0 && t.pending_fetches().len() == 1
+    match last_ask(t) {
+        .Later(ask) => assert ask.page == 1,
+        _ => assert false,
+    }
+    refuse(mut t, 404, "That task or page isn't there any more.")
+    assert t.state().problem == "That task or page isn't there any more."
+    assert t.state().later_asking is .None
+    t.send(.MoreLater)
+    assert t.pending_fetches().len() == 0
+    t.send(.Group("later"))
+    t.send(.Group("later"))
+    answer(mut t, Answer.Later(LaterPage { tasks: [row_task(200, "Loose one")], more: false }))
+    assert later_tasks_of(t).len() == 1
+}
+
+test "the JavaScript Ask encoder pins the same bytes as the contract" {
+    assert std.enc.hex_str(web.encode(Ask.Later(LaterAsk { page: 1 }))) == "eab2c3a6035825ee00000000000000000100000000000000"
+    assert std.enc.hex_str(web.encode(Ask.Later(LaterAsk { page: 2 }))) == "eab2c3a6035825ee00000000000000000200000000000000"
+    assert std.enc.hex_str(web.encode(Ask.Complete { task_id: 106 })) == "eab2c3a6035825ee01000000000000006a00000000000000"
+    assert std.enc.hex_str(web.encode(Ask.Refresh)) == "eab2c3a6035825ee0200000000000000"
+}

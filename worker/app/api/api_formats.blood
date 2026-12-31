@@ -1,0 +1,148 @@
+/// REST API formats, browsable answers, schema and docs.
+namespace vtodo
+
+fn api_format_child(base: str, prefix: str) -> bool {
+    let rest = base[prefix.len()..base.len()].clone()
+    rest.len() > 1 && rest.ends_with("/") && !rest[0..rest.len() - 1].contains("/")
+}
+
+fn api_format_allowed(base: str) -> bool {
+    if base == "/api/v1/" { return true }
+    if base == "/api/v1/workspaces/" || base == "/api/v1/agents/" || base == "/api/v1/fields/" || base == "/api/v1/assignees/" { return true }
+    if base == "/api/v1/statuses/" { return true }
+    if base.starts_with("/api/v1/statuses/") { return api_format_child(base, "/api/v1/statuses/") }
+    if base.starts_with("/api/v1/tasks/") { return true }
+    if base == "/api/v1/projects/" { return true }
+    if base.starts_with("/api/v1/projects/") { return api_format_child(base, "/api/v1/projects/") }
+    if base.starts_with("/api/v1/comments/") { return api_format_child(base, "/api/v1/comments/") }
+    if base.starts_with("/api/v1/attachments/") { return true }
+    false
+}
+
+/// Splits a format suffix such as .json from an API path. Returns (effective path with trailing slash, format).
+pub fn api_format_path(path: str) -> (str, str) {
+    if !path.starts_with("/api/v1/") { return (path.clone(), "") }
+    let trimmed = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    let last_slash: u64 = trimmed.rfind("/") ?? 0
+    let segment = trimmed[last_slash + 1..trimmed.len()].clone()
+    if segment.contains("/") { return (path.clone(), "") }
+    let dot: u64 = segment.find(".") ?? segment.len()
+    if dot >= segment.len() { return (path.clone(), "") }
+    if dot == 0 && last_slash != 7 { return (path.clone(), "") }
+    // exactly one dot
+    let prefix = segment[0..dot].clone()
+    let suffix = segment[dot + 1..segment.len()].clone()
+    if prefix.contains(".") || suffix.len() == 0 { return (path.clone(), "") }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { return (path.clone(), "") }
+    }
+    let dir = trimmed[0..last_slash + 1].clone()
+    // root: /api/v1/.json has segment .json and dir /api/v1/
+    if last_slash == 7 && prefix.len() == 0 {
+        let base = dir.clone()
+        if api_format_allowed(base) { return (base, suffix) }
+        return (path.clone(), "")
+    }
+    if prefix.len() == 0 { return (path.clone(), "") }
+    let base = "${dir}${prefix}/"
+    if api_format_allowed(base) { return (base, suffix) }
+    (path.clone(), "")
+}
+
+pub fn api_query_format(qs: str) -> str {
+    let found = [p.val.clone() for p in query_pairs(qs) if p.key == "format"]
+    if found.len() > 0 { found[found.len() - 1].clone() } else { "" }
+}
+
+/// The answer as a page, for ?format=api.
+pub fn browsable_response(req: cf.Request, move res: cf.Response) -> cf.Response {
+    if req.method == "HEAD" { return res }
+    if res.status == 204 || res.status == 304 { return res }
+    let ct = res.headers.get("content-type") ?? ""
+    if !ct.starts_with("application/json") { return res }
+    let body = std.text.from_utf8_lossy(res.body.view_of())
+    let html = api_answer_view(body)
+    let out = cf.Response { status: res.status, headers: res.headers.clone(), body: std.bytes.Bytes.new(), log: "" }
+    out.headers.set("content-type", "text/html; charset=utf-8")
+    out.body.push_str(html)
+    out
+}
+
+pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Response> {
+    let norm = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    if norm != "/api/schema" && norm != "/api/docs" && norm != "/api/redoc" { return .None }
+    let allow = "GET, HEAD, OPTIONS"
+    if norm == "/api/schema" {
+        if method == "OPTIONS" {
+            let r = cf.Response.text(200, schema_options())
+            r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        if method != "GET" && method != "HEAD" {
+            let body = "detail:\n  string: Method \"${method}\" not allowed.\n  code: method_not_allowed\n"
+            let r = cf.Response.text(405, body)
+            r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        let accept = vsuite.lower(req.header("accept") ?? "")
+        let want_json = false
+        let fmtq_raw = api_query_format(cf.Request.query_string(req))
+        let fmtq = fmtq_raw.clone()
+        let json_ct = "application/vnd.oai.openapi+json"
+        if fmtq.len() > 0 {
+            if fmtq == "json" { want_json = true }
+            else if fmtq == "yaml" { want_json = false }
+            else {
+                let r = cf.Response.text(404, "detail:\n  string: Not found.\n  code: not_found\n")
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+                r.headers.set("allow", allow)
+                return .Some(r)
+            }
+        } else {
+            if accept.contains("text/html") {
+                let r = cf.Response.text(406, "detail:\n  string: Could not satisfy the request Accept header.\n  code: not_acceptable\n")
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+                r.headers.set("allow", allow)
+                return .Some(r)
+            }
+            if accept.contains("application/json") { want_json = true; json_ct = "application/json" }
+            else if accept.contains("+json") { want_json = true; json_ct = "application/vnd.oai.openapi+json" }
+        }
+        let body = if want_json { schema_json() } else { schema_yaml() }
+        let r = cf.Response.text(200, body)
+        if want_json {
+            r.headers.set("content-type", json_ct)
+            r.headers.set("content-disposition", "inline; filename=\"vtodo API.json\"")
+        } else {
+            if accept.contains("application/yaml") && fmtq.len() == 0 {
+                r.headers.set("content-type", "application/yaml; charset=utf-8")
+            } else {
+                r.headers.set("content-type", "application/vnd.oai.openapi; charset=utf-8")
+            }
+            r.headers.set("content-disposition", "inline; filename=\"vtodo API.yaml\"")
+        }
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    if norm == "/api/docs" {
+        if method == "GET" || method == "HEAD" {
+            let body = api_docs_view()
+            let r = cf.Response.html(200, body)
+            r.headers.set("allow", allow)
+            return .Some(r)
+        }
+        if method == "OPTIONS" {
+            let r = cf.Response.html(500, error_page())
+            return .Some(r)
+        }
+        let r = cf.Response.text(405, "405 Method Not Allowed")
+        r.headers.set("content-type", "text/html; charset=utf-8")
+        r.headers.set("allow", allow)
+        return .Some(r)
+    }
+    // The Redoc address redirects to the docs page.
+    .Some(cf.Response.redirect("/api/docs/"))
+}

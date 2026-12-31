@@ -1,0 +1,99 @@
+/// Comments on a task: writing one (with files), finishing its files, and deleting one.
+namespace vtodo
+
+pub fn action_comment_after_files(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db } fails { sql.Error } {
+    let after = req.comment_after.clone()
+    let task_id = after.task_id
+    let cid = if after.error.len() > 0 && after.body.len() == 0 && action_comment_attachment_count(after.comment_id)? == 0 {
+        action_delete_comment(after.comment_id)?
+        0
+    } else {
+        after.comment_id
+    }
+    let context = who.task_panel(o, task_id)?
+    let reply = PanelReply {
+        kind: "comment_create", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(after.error),
+    }
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
+}
+
+pub fn action_comment_create(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_comment_create(req.form)
+    let task_id = input.task_id
+    if action_task_in_active(task_id, who.ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
+    if input.body.len() > 0 || input.file_ids.len() > 0 {
+        let created = web_comment_create(o, CommentCreateAsk {
+            user_id: who.uid, workspace_id: who.ws, task_id: task_id, body: input.body.clone(),
+            source: "web", now: who.now.clone(),
+        })?
+        if !created.ok {
+            let err = created.error
+            if err == "task_not_found" || err == "workspace_not_found" {
+                fail Refused { status: 404, message: "No Task matches the given query." }
+            }
+            fail Refused { status: 403, message: "You can't change this workspace." }
+        }
+        if input.file_ids.len() > 0 {
+            let valid_ids: Vec<str> = []
+            let has_missing = false
+            for x in input.file_ids {
+                let existing = action_attachment_task_ids(x)?
+                if existing.len() == 0 {
+                    valid_ids.push(x.clone())
+                } else if existing[0] != task_id {
+                    has_missing = true
+                }
+            }
+            let pre_errors: Vec<str> = if has_missing { ["That upload wasn't found."] } else { [] }
+            let reply = CommentFilesReply {
+                task_id: task_id, comment_id: created.data.id, body: input.body.clone(),
+                file_ids: valid_ids, pre_errors: pre_errors, user_id: who.uid, workspace_id: who.ws,
+            }
+            return ActionAnswer.Done(ActionReply { body: .CommentFiles(reply), snapshot: JsonText {} })
+        }
+    }
+    let context = who.task_panel(o, task_id)?
+    let reply = PanelReply {
+        kind: "comment_create", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(""),
+    }
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
+}
+
+pub fn action_comment_delete(o: cf.Durable, who: ActionWho, req: ActionRequest) -> ActionAnswer needs { sql.Db, cf.Sockets, cf.Storage } fails { Refused, sql.Error, cf.BindingError } {
+    if !who.can_write { fail Refused { status: 403, message: "You can't change this workspace." } }
+    let input = read_comment_delete(req.form)
+    let task_id = input.task_id
+    if action_task_in_active(task_id, who.ws)? is .None { fail Refused { status: 404, message: "No Task matches the given query." } }
+    let .Some(comment) = action_comment_row(input.comment_id)? else {
+        fail Refused { status: 404, message: "No TaskComment matches the given query." }
+    }
+    if comment.task_id != task_id { fail Refused { status: 404, message: "No TaskComment matches the given query." } }
+    let author: i64 = match comment.author_id { .Some(v) => v, .None => 0 }
+    if !who.can_admin && author != who.uid {
+        fail Refused { status: 403, message: "You can't change this workspace." }
+    }
+    let files_before = action_attachment_file_ids_for_comment(input.comment_id)?
+    let max_pending = action_pending_deletion_max()?
+    let deleted = web_comment_delete(o, CommentDeleteAsk {
+        user_id: who.uid, workspace_id: who.ws, comment_id: input.comment_id,
+        source: "web", now: who.now.clone(),
+    })?
+    if !deleted.ok {
+        let err = deleted.error
+        if err == "comment_not_found" { fail Refused { status: 404, message: "No TaskComment matches the given query." } }
+        if err == "comment_forbidden" || err == "forbidden" {
+            fail Refused { status: 403, message: "You can't change this workspace." }
+        }
+        fail Refused { status: 403, message: "Only its author or an owner can delete this comment." }
+    }
+    action_queue_file_targets(files_before, max_pending)?
+    let context = who.task_panel(o, task_id)?
+    let reply = PanelReply {
+        kind: "comment_delete", task_id: task_id, context: .Some(json_text(context)),
+        comment_error: .Some(""),
+    }
+    ActionAnswer.Done(ActionReply { body: .Panel(reply), snapshot: JsonText {} })
+}

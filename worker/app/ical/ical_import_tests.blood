@@ -1,0 +1,42 @@
+namespace vtodo
+
+fn import_world() needs { sql.Db } fails { sql.Error } {
+    make_tables()?
+    add_row("users_user", [("id", "1"), ("username", "'alice'"), ("kind", "'human'"), ("is_active", "1")])?
+    add_row("workspaces_workspace", [("id", "10"), ("name", "'Personal'"), ("kind", "'personal'"), ("owner_id", "1")])?
+    add_row("workspaces_membership", [("workspace_id", "10"), ("user_id", "1"), ("role", "'owner'")])?
+    add_row("tasks_taskstatus", [("workspace_id", "10"), ("name", "'To Do'"), ("slug", "'todo'"), ("is_done", "0")])?
+}
+
+fn import_item(uid: str, title: str) -> str {
+    json_obj([
+        ("title", json_str(title)), ("uid", json_str(uid)), ("notes", json_str("")),
+        ("tags", "[]"), ("is_archived", "false"), ("done", "false"),
+        ("due_date", json_null()), ("due_time", json_null()), ("duration_minutes", json_null()),
+        ("recurrence_days", json_null()), ("recurrence_from", json_null()),
+        ("completed_at", json_null()), ("created_at", json_str("2026-01-01T00:00:00Z")),
+    ])
+}
+
+test "importing the same calendar twice adds no doubles" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        import_world()?
+        let items = "[${import_item("u1", "First")},${import_item("u2", "Second")}]"
+        let args = json_obj([
+            ("user_id", json_num(1)), ("workspace_id", json_num(10)),
+            ("now", json_str("2026-01-01T00:00:00Z")),
+            ("items_json", json_str(items)), ("warnings_json", "[]"),
+        ])
+        let first = parse_json(import_calendar(cf.Durable {}, args)?) ?? std.json.Value.Null
+        assert i64_arg(first, "created", 0) == 2
+        let second = parse_json(import_calendar(cf.Durable {}, args)?) ?? std.json.Value.Null
+        assert i64_arg(second, "created", -1) == 0
+        assert i64_arg(second, "skipped", -1) == 2
+        let count = sql"SELECT count(*) FROM tasks_task".scalar<i64>()?
+        assert count == 2
+        let lines = sql"SELECT count(*) FROM tasks_taskactivity".scalar<i64>()?
+        assert lines == 2
+        let exported = export_calendar_data(cf.Durable {}, json_obj([("viewer_id", json_num(1)), ("workspace_id", json_num(10))]))?
+        assert exported.contains("First") && exported.contains("Second")
+    }
+}

@@ -1,0 +1,341 @@
+namespace islands.calendar
+
+fn card(id: i64, title: str) -> Card {
+    Card {
+        id, title: title.clone(), short_title: title.clone(), full_title: "${title} · Personal",
+        href: "/workspaces/10/inbox/?task=$id", workspace_id: 10, status: "todo", status_color: "var(--accent)",
+        due_date: "2026-11-17", can_write: true, place_text: "Inbox", place_title: "Personal · Inbox",
+        due_pill_text: "Nov 17", due_pill_title: "Due November 17, 2026",
+    }
+}
+
+fn day(date: str, number: str, tasks: Vec<Card>) -> Day {
+    Day { date: date.clone(), in_month: true, number: number.clone(), add_label: "Add a task due Nov $number", add_href: "/board/tasks/panel/create/?due_date=$date", agenda_label: "Tue, Nov $number", agenda_aria: "Tuesday, November $number", tasks: tasks.clone() }
+}
+
+fn sample_month() -> Month {
+    Month {
+        year: 2026, month: 11, scope: "", everyone: false,
+        kicker: "Your tasks, from every workspace, by due date.", month_label: "November 2026",
+        can_write_workspace: true, can_drop: true,
+        today: View { year: 2026, month: 11, scope: "", everyone: false },
+        weekdays: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+        scope_groups: [ScopeGroup { label: "Personal", options: [
+            Choice { value: "ws:10", label: "All of Personal" },
+        ] }],
+        days: [day("2026-11-17", "17", [card(106, "Task one")]), day("2026-11-18", "18", []), day("2026-11-19", "19", []), day("2026-11-20", "20", []), day("2026-11-21", "21", []), day("2026-11-22", "22", []), day("2026-11-23", "23", [])],
+        undated_count: 2,
+    }
+}
+
+fn next_month() -> Month {
+    let m = sample_month()
+    m.month = 12
+    m.month_label = "December 2026"
+    m.days[0].tasks = []
+    m
+}
+
+fn opened() -> web.TestApp<State, Msg> fails { NotFound } { web.TestApp.new(app(), sample_month())? }
+
+fn answer(mut t: web.TestApp<State, Msg>, what: Answer) {
+    let fetches = t.pending_fetches()
+    t.reply(fetches[fetches.len() - 1].0, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn last_ask(t: web.TestApp<State, Msg>) -> Ask {
+    let all = t.fetches()
+    match all[all.len() - 1].1.body {
+        .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } {
+            .Ok(ask) => ask,
+            .Err(_) => Ask.Month(View {}),
+        },
+        _ => Ask.Month(View {}),
+    }
+}
+
+fn refuse(mut t: web.TestApp<State, Msg>, code: u16, text: str) {
+    let fetches = t.pending_fetches()
+    t.reply_error(fetches[fetches.len() - 1].0, .Status(code, text.clone()))
+}
+
+test "a month draws its grid, day, filters and No due date" {
+    let t = opened()?
+    let html = t.render_html()
+    assert html.contains("November 2026") && html.contains("Your tasks, from every workspace")
+    assert html.contains("data-date=\"2026-11-17\"") && html.contains("Task one")
+    assert html.contains("data-panel=\"/board/tasks/106/panel/\"") && html.contains("data-panel-workspace=\"10\"")
+    assert html.contains("data-native") && html.contains("data-lazy-group=\"undated\"")
+    assert html.contains("All of Personal") && html.contains("name=\"scope\"") && html.contains("name=\"everyone\"")
+    assert html.contains("<drag-tasks")
+}
+
+test "the address changes the month, filters and Back without a page load" {
+    let t = opened()?
+    t.emit_route("/calendar/?year=2026&month=12")
+    assert last_ask(t) is .Month { .. }
+    match last_ask(t) {
+        .Month(view) => assert view.year == 2026 && view.month == 12 && view.scope == "" && !view.everyone,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Month(next_month()))
+    assert t.state().month.month == 12 && t.render_html().contains("December 2026")
+    t.emit_route("/calendar/?year=2026&month=11")
+    answer(mut t, Answer.Month(sample_month()))
+    assert t.state().month.month == 11 && t.render_html().contains("November 2026")
+    t.send(.Scope("ws:10"))
+    assert t.navigations()[0].0 == web.Route.href(View { year: 2026, month: 11, scope: "ws:10" })
+    t.emit_route("/calendar/?year=2026&month=11&scope=ws%3A10&everyone=1")
+    match last_ask(t) {
+        .Month(view) => assert view.scope == "ws:10" && view.everyone,
+        _ => assert false,
+    }
+    t.send(.Everyone(true))
+    assert t.navigations()[1].0 == web.Route.href(View { year: 2026, month: 11, everyone: true })
+    assert web.Route.parse<View>("/calendar/?scope=ws%3A10&everyone=1") is .Some(_)
+    assert web.Route.parse<View>("/other/") is .None
+}
+
+test "No due date loads one page at a time" {
+    let t = opened()?
+    t.send(.UndatedOpen)
+    assert t.state().undated_asking is .Some(_) && t.state().undated_open
+    match last_ask(t) {
+        .Undated(ask) => assert ask.page == 1 && ask.scope == "" && !ask.everyone,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(200, "Loose one")], more: true }))
+    assert undated_pages_of(t) == 1 && undated_tasks_of(t).len() == 1
+    assert t.render_html().contains("Loose one") && t.render_html().contains("Show more")
+    t.send(.MoreUndated)
+    match last_ask(t) {
+        .Undated(ask) => assert ask.page == 2,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(201, "Loose two")], more: false }))
+    assert undated_tasks_of(t).len() == 2 && !undated_more_of(t)
+    assert !t.render_html().contains("Show more") && t.render_html().contains("Loose two")
+    t.send(.UndatedOpen)
+    assert !t.state().undated_open
+}
+
+test "a drag moves the card at once, and the server's month replaces it" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    match last_ask(t) {
+        .Reschedule { task_id, due_date, view } => assert task_id == 106 && due_date == "2026-11-18" && view.month == 11,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Month(next_month()))
+    assert t.state().month.month == 12 && t.state().drag is .None && t.state().problem == ""
+    t.send(.Dropped("{\"task\":\"999\",\"target\":\"\"}"))
+    assert t.fetches().len() == 1
+}
+
+test "a drag that is refused goes back with a message" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    assert t.state().month.days[1].tasks.len() == 1
+    answer(mut t, Answer.Refused("You can't change that workspace."))
+    assert t.state().month.days[0].tasks.len() == 1 && t.state().month.days[1].tasks.len() == 0
+    assert t.state().problem == "You can't change that workspace." && t.render_html().contains("change that workspace")
+    assert t.state().drag is .None
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"\"}"))
+    assert t.state().month.undated_count == 3 && t.state().month.days[0].tasks.len() == 0
+    refuse(mut t, 403, "That task can't have that date.")
+    assert t.state().month.undated_count == 2 && t.state().month.days[0].tasks.len() == 1
+    assert t.state().problem == "That task can't have that date."
+    t.tick("problem")
+    assert t.state().problem == ""
+}
+
+test "a task dragged to No due date, and one already there, and one on its own day" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"\"}"))
+    assert t.state().month.undated_count == 3 && t.state().month.days[0].tasks.len() == 0
+    match last_ask(t) {
+        .Reschedule { due_date, .. } => assert due_date == "",
+        _ => assert false,
+    }
+    answer(mut t, Answer.Month(sample_month()))
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-17\"}"))
+    assert t.fetches().len() == 1
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"\"}"))
+    assert t.fetches().len() == 2
+    answer(mut t, Answer.Month(sample_month()))
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"\"}"))
+    assert t.fetches().len() == 3
+    answer(mut t, Answer.Month(sample_month()))
+    t.send(.Dropped("{\"task\":\"999\",\"target\":\"\"}"))
+    assert t.fetches().len() == 3
+}
+
+test "the panel's month reaches the island, and a ticked-off task comes back as a new month" {
+    let t = opened()?
+    let bytes = web.encode(Answer.Month(next_month()))
+    let hex = std.enc.hex_str(bytes)
+    t.send(.Update(hex))
+    assert t.state().month.month == 12 && t.render_html().contains("December 2026")
+    t.send(.Complete(106))
+    match last_ask(t) {
+        .Complete { task_id, .. } => assert task_id == 106,
+        _ => assert false,
+    }
+    answer(mut t, Answer.Month(sample_month()))
+    assert t.state().month.month == 11
+}
+
+fn ask_kind(ask: Ask) -> u8 {
+    match ask {
+        .Month(_) => 0u8,
+        .Undated(_) => 1u8,
+        .Reschedule { .. } => 2u8,
+        .Complete { .. } => 3u8,
+    }
+}
+
+fn pending_of_kind(t: web.TestApp<State, Msg>, kind: u8) -> Vec<(web.RequestId, web.Request)> {
+    let out: Vec<(web.RequestId, web.Request)> = []
+    for (id, req) in t.pending_fetches() {
+        match req.body {
+            .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } {
+                .Ok(ask) => if ask_kind(ask) == kind { out.push((id, req.clone())) },
+                .Err(_) => {},
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn reply_id(mut t: web.TestApp<State, Msg>, id: web.RequestId, what: Answer) {
+    t.reply(id, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn moved_month() -> Month {
+    let m = sample_month()
+    m.days[0].tasks = []
+    m.days[1].tasks = [card(106, "Task one")]
+    m
+}
+
+fn labeled_month(label: str) -> Month {
+    let m = sample_month()
+    m.month_label = label.clone()
+    m
+}
+
+fn undated_tasks_of(t: web.TestApp<State, Msg>) -> Vec<Card> {
+    match t.state().undated.clone() { .Some(list) => list.tasks.clone(), .None => [] }
+}
+
+fn undated_pages_of(t: web.TestApp<State, Msg>) -> i64 {
+    match t.state().undated.clone() { .Some(list) => list.pages, .None => 0 }
+}
+
+fn undated_more_of(t: web.TestApp<State, Msg>) -> bool {
+    match t.state().undated.clone() { .Some(list) => list.more, .None => false }
+}
+
+test "two quick ticks are both sent, and an older month answer does not replace a newer one" {
+    let t = opened()?
+    t.send(.Complete(106))
+    t.send(.Complete(107))
+    assert t.aborted().len() == 0
+    let pending = t.pending_fetches()
+    assert pending.len() == 2
+    let older = pending[0].0
+    let newer = pending[1].0
+    reply_id(mut t, newer, Answer.Month(labeled_month("Newer 2026")))
+    assert t.state().month.month_label == "Newer 2026"
+    reply_id(mut t, older, Answer.Month(labeled_month("Older 2026")))
+    assert t.state().month.month_label != "Older 2026"
+    // The skipped older answer reloads the shown month so its change is not lost.
+    assert pending_of_kind(t, 0u8).len() == 1
+}
+
+test "a tick and a drag both finish, and the drag stays ahead until its answer" {
+    let t = opened()?
+    t.send(.Complete(107))
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    assert t.aborted().len() == 0
+    assert t.pending_fetches().len() == 2
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    let complete = pending_of_kind(t, 3u8)[0].0
+    reply_id(mut t, complete, Answer.Month(sample_month()))
+    // The older Complete answer must not put the dragged card back.
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    let drag = pending_of_kind(t, 2u8)[0].0
+    reply_id(mut t, drag, Answer.Month(moved_month()))
+    assert t.state().month.days[0].tasks.len() == 0 && t.state().month.days[1].tasks.len() == 1
+    assert t.state().drag is .None
+}
+
+test "a drag keeps saving across a month change, and its old month never replaces the new one" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    t.emit_route("/calendar/?year=2026&month=12")
+    assert t.aborted().len() == 0
+    assert t.pending_fetches().len() == 2
+    let drag = pending_of_kind(t, 2u8)[0].0
+    let load = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, load, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+    reply_id(mut t, drag, Answer.Month(labeled_month("Stale November 2026")))
+    assert t.state().month.month == 12 && !t.state().month.month_label.contains("Stale")
+    // The old save's answer asks for the shown month again.
+    assert pending_of_kind(t, 0u8).len() == 1
+    let refresh = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, refresh, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+}
+
+test "a drag refused after a month change still says so, and does not go back to the old month" {
+    let t = opened()?
+    t.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    t.emit_route("/calendar/?year=2026&month=12")
+    let drag = pending_of_kind(t, 2u8)[0].0
+    let load = pending_of_kind(t, 0u8)[0].0
+    reply_id(mut t, load, Answer.Month(next_month()))
+    assert t.state().month.month == 12
+    reply_id(mut t, drag, Answer.Refused("Refused after month change"))
+    assert t.state().month.month == 12
+    assert t.state().problem == "Refused after month change"
+    assert t.render_html().contains("Refused after month change")
+    assert t.state().drag is .None
+
+    let u = opened()?
+    u.send(.Dropped("{\"task\":\"106\",\"target\":\"2026-11-18\"}"))
+    u.emit_route("/calendar/?year=2026&month=12")
+    let drag2 = pending_of_kind(u, 2u8)[0].0
+    let load2 = pending_of_kind(u, 0u8)[0].0
+    reply_id(mut u, drag2, Answer.Refused("Refused first"))
+    reply_id(mut u, load2, Answer.Month(next_month()))
+    assert u.state().month.month == 12 && u.state().problem == "Refused first"
+    assert u.render_html().contains("Refused first")
+}
+
+test "No due date keeps its rows while a save loads the new first page" {
+    let t = opened()?
+    t.send(.UndatedOpen)
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(200, "Loose one")], more: true }))
+    assert undated_tasks_of(t).len() == 1 && t.render_html().contains("Loose one")
+    t.send(.Complete(106))
+    answer(mut t, Answer.Month(sample_month()))
+    // The new first page is on its way: the old rows are still there, not Loading….
+    assert undated_tasks_of(t).len() == 1
+    let html = t.render_html()
+    assert html.contains("Loose one") && !html.contains("Loading…")
+    answer(mut t, Answer.Undated(UndatedPage { tasks: [card(201, "Fresh page")], more: false }))
+    assert undated_tasks_of(t).len() == 1 && t.render_html().contains("Fresh page")
+    assert !t.render_html().contains("Loose one")
+}
+
+test "the JavaScript Ask encoder pins the same bytes as the contract" {
+    let view = View { year: 2026, month: 11, scope: "ws:10", everyone: true }
+    assert std.enc.hex_str(web.encode(Ask.Month(view.clone()))) == "bf09bcb4118669d00000000000000000ea070000000000000b000000000000000500000077733a313001"
+    assert std.enc.hex_str(web.encode(Ask.Undated(UndatedAsk { scope: "ws:10", everyone: true, page: 2 }))) == "bf09bcb4118669d001000000000000000500000077733a3130010200000000000000"
+    assert std.enc.hex_str(web.encode(Ask.Reschedule { task_id: 106, due_date: "2026-11-18", view: view.clone() })) == "bf09bcb4118669d002000000000000006a000000000000000a000000323032362d31312d3138ea070000000000000b000000000000000500000077733a313001"
+    assert std.enc.hex_str(web.encode(Ask.Complete { task_id: 106, view: view.clone() })) == "bf09bcb4118669d003000000000000006a00000000000000ea070000000000000b000000000000000500000077733a313001"
+}

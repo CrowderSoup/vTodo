@@ -1,0 +1,294 @@
+namespace vtodo
+
+const PAGE_WS: i64 = 10
+const PAGE_BOARD: i64 = 20
+
+fn page_test_account(id: i64, username: str, kind: str = "human", active: bool = true) needs { sql.Db } fails { sql.Error } {
+    add_row("users_user", [
+        ("id", "$id"), ("password", "'!'"), ("is_superuser", "0"), ("username", "'$username'"),
+        ("display_name", "'${username} name'"), ("avatar_url", "''"), ("is_active", if active { "1" } else { "0" }),
+        ("is_staff", "0"), ("date_joined", "'2026-01-01T00:00:00Z'"), ("timezone", "'UTC'"), ("kind", "'$kind'"),
+    ])?
+}
+
+fn page_test_ws(id: i64, name: str, kind: str = "shared", owner: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    if owner > 0 {
+        add_row("workspaces_workspace", [("id", "$id"), ("name", "'$name'"), ("kind", "'$kind'"), ("created_at", "'2026-01-01T00:00:00Z'"), ("owner_id", "$owner")])?
+    } else {
+        add_row("workspaces_workspace", [("id", "$id"), ("name", "'$name'"), ("kind", "'$kind'"), ("created_at", "'2026-01-01T00:00:00Z'")])?
+    }
+}
+
+fn page_test_member(ws: i64, user: i64, role: str) needs { sql.Db } fails { sql.Error } {
+    add_row("workspaces_membership", [("role", "'$role'"), ("joined_at", "'2026-01-01T00:00:00Z'"), ("user_id", "$user"), ("workspace_id", "$ws")])?
+}
+
+fn page_test_status(id: i64, ws: i64, slug: str, name: str, ord: i64, done: bool) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_taskstatus", [
+        ("id", "$id"), ("name", "'$name'"), ("slug", "'$slug'"), ("order", "$ord"), ("color", "''"),
+        ("is_done", if done { "1" } else { "0" }), ("workspace_id", "$ws"), ("user_id", "1"),
+    ])?
+}
+
+fn page_test_project(id: i64, ws: i64, name: str, color: str = "", archived: bool = false) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_project", [
+        ("id", "$id"), ("name", "'$name'"), ("color", "'$color'"), ("is_archived", if archived { "1" } else { "0" }),
+        ("created_at", "'2026-01-01T00:00:00Z'"), ("created_by_id", "1"), ("workspace_id", "$ws"),
+    ])?
+}
+
+fn page_test_task(id: i64, ws: i64, title: str, status: str = "todo", ord: i64 = 0, due: str = "", tags: str = "[]", created: str = "2026-01-01T00:00:00Z", completed: str = "", archived: bool = false, project: i64 = 0, fv: str = "{}", assignee: i64 = 0) needs { sql.Db } fails { sql.Error } {
+    let due_sql = if due.len() > 0 { "'$due'" } else { "NULL" }
+    let comp_sql = if completed.len() > 0 { "'$completed'" } else { "NULL" }
+    let proj_sql = if project > 0 { "$project" } else { "NULL" }
+    let assignee_sql = if assignee > 0 { "$assignee" } else { "NULL" }
+    add_row("tasks_task", [
+        ("id", "$id"), ("title", "'$title'"), ("notes", "'notes $id'"), ("status", "'$status'"), ("order", "$ord"),
+        ("due_date", due_sql), ("tags", "'$tags'"), ("created_at", "'$created'"), ("updated_at", "'$created'"),
+        ("completed_at", comp_sql), ("user_id", "1"), ("is_archived", if archived { "1" } else { "0" }),
+        ("recurrence_from", "'completion'"), ("previous_status", "''"), ("workspace_id", "$ws"),
+        ("ical_uid", "'uid-$id'"), ("project_id", proj_sql), ("field_reasons", "'{}'"), ("field_values", "'$fv'"),
+        ("assignee_id", assignee_sql),
+    ])?
+}
+
+fn page_test_session(token: str, uid: i64, ws: i64, extra: str = "") needs { sql.Db } fails { sql.Error } {
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let data = if extra.len() > 0 {
+        "{\"user_id\":${uid},\"active_workspace_id\":${ws},\"board_filter\":${extra}}"
+    } else {
+        "{\"user_id\":${uid},\"active_workspace_id\":${ws}}"
+    }
+    let exp = "2030-01-01T00:00:00Z"
+    let _ = sql"INSERT INTO django_session (session_key, session_data, expire_date) VALUES ($key, $data, $exp)".exec()?
+}
+
+fn page_test_seed() needs { sql.Db } fails { sql.Error } {
+    make_tables()?
+    page_test_account(1, "owner")?
+    page_test_account(2, "viewer")?
+    page_test_account(3, "member")?
+    page_test_account(4, "stranger")?
+    page_test_account(5, "inactive", "human", false)?
+    page_test_ws(PAGE_WS, "Casa")?
+    page_test_ws(30, "Personal", "personal", 4)?
+    page_test_member(PAGE_WS, 1, "owner")?
+    page_test_member(PAGE_WS, 2, "viewer")?
+    page_test_member(PAGE_WS, 3, "member")?
+    page_test_member(30, 4, "owner")?
+    add_row("boards_board", [("id", "$PAGE_BOARD"), ("name", "'Casa board'"), ("created_at", "'2026-01-01T00:00:00Z'"), ("workspace_id", "$PAGE_WS"), ("user_id", "1")])?
+    page_test_status(1, PAGE_WS, "backlog", "Backlog", 0, false)?
+    page_test_status(2, PAGE_WS, "todo", "To Do", 1, false)?
+    page_test_status(3, PAGE_WS, "in_progress", "In Progress", 2, false)?
+    page_test_status(4, PAGE_WS, "done", "Done", 3, true)?
+    add_row("tasks_taskfield", [("id", "1"), ("name", "'Impact'"), ("kind", "'text'"), ("options", "'[]'"), ("ask_reason", "0"), ("order", "0"), ("created_at", "'2026-01-01T00:00:00Z'"), ("workspace_id", "$PAGE_WS")])?
+    add_row("tasks_taskfield", [("id", "2"), ("name", "'Priority'"), ("kind", "'select'"), ("options", "'[{\"id\":\"o1\",\"label\":\"High\",\"color\":\"rose\"}]'"), ("ask_reason", "0"), ("order", "1"), ("created_at", "'2026-01-01T00:00:00Z'"), ("workspace_id", "$PAGE_WS")])?
+    add_row("tasks_taskfield", [("id", "3"), ("name", "'Waiting on'"), ("kind", "'person'"), ("options", "'[]'"), ("ask_reason", "1"), ("order", "2"), ("created_at", "'2026-01-01T00:00:00Z'"), ("workspace_id", "$PAGE_WS")])?
+    page_test_project(100, PAGE_WS, "Alpha", "marigold")?
+    page_test_project(101, PAGE_WS, "Beta", "teal", true)?
+    add_row("boards_savedfilter", [("id", "1"), ("name", "'Beta view'"), ("filter_config", "'{}'"), ("created_at", "'2026-01-01T00:00:00Z'"), ("board_id", "$PAGE_BOARD")])?
+    add_row("boards_savedfilter", [("id", "2"), ("name", "'Alpha view'"), ("filter_config", "'{\"tags\":[\"home\"]}'"), ("created_at", "'2026-01-01T00:00:00Z'"), ("board_id", "$PAGE_BOARD")])?
+    add_row("emailauth_emailidentity", [("id", "1"), ("email", "'owner@example.com'"), ("verified", "1"), ("created_at", "'2026-01-01T00:00:00Z'"), ("user_id", "1")])?
+    add_row("emailauth_emailidentity", [("id", "2"), ("email", "'notverified@example.com'"), ("verified", "0"), ("created_at", "'2026-01-01T00:00:00Z'"), ("user_id", "1")])?
+    page_test_task(1, PAGE_WS, "Write docs", "todo", 2, "2026-01-10", "[\"home\",\"urgent\"]", "2026-01-03T00:00:00Z", "", false, 0, "{\"f1\":\"high\"}", 2)?
+    page_test_task(2, PAGE_WS, "Buy milk", "todo", 1, "2026-01-05", "[\"home\"]", "2026-01-02T00:00:00Z", "", false, 0, "{\"f1\":\"low\"}", 0)?
+    page_test_task(3, PAGE_WS, "Done thing", "done", 0, "", "[\"done\"]", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", false, 0)?
+    page_test_task(4, PAGE_WS, "Archived", "todo", 5, "", "[]", "2026-01-01T00:00:00Z", "", true, 0)?
+    page_test_task(5, PAGE_WS, "In project", "in_progress", 3, "2026-01-12", "[\"home\",\"beta\"]", "2026-01-04T00:00:00Z", "", false, 100, "{\"f2\":55}")?
+    page_test_session("tok-owner", 1, PAGE_WS)?
+    page_test_session("tok-member", 3, PAGE_WS)?
+    page_test_session("tok-viewer", 2, PAGE_WS)?
+    page_test_session("tok-stranger", 4, 0)?
+    page_test_session("tok-inactive", 5, PAGE_WS)?
+}
+
+fn page_args(token: str, page: str, today: str, extra_suffix: str = "") -> str {
+    let _ = extra_suffix
+    "{\"token\":\"$token\",\"page\":\"$page\",\"query\":\"\",\"now_iso\":\"${today}T12:00:00Z\",\"today\":\"$today\",\"workspace_header\":\"\",\"admin_emails\":\"owner@example.com\"}"
+}
+
+fn page_task_ids(page_v: std.json.Value) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let .Some(tasks) = json_find(page_v, "tasks") else { return out }
+    let .List { items } = tasks else { return out }
+    for i in 0..items.len() { out.push(int_of(items[i].clone(), "id")) }
+    out
+}
+
+test "a member, viewer and stranger see the right board" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        page_test_seed()?
+        let owner = parse_json(web_page(cf.Durable {}, page_args("tok-owner", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(owner, "ok")) ?? false) == true
+        assert (value_bool(json_at(owner, "auth")) ?? false) == true
+        assert (value_bool(json_at(owner, "session_changed")) ?? false) == true
+        let owner2 = parse_json(web_page(cf.Durable {}, page_args("tok-owner", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(owner2, "session_changed")) ?? true) == false
+        let shell = json_at(owner, "shell")
+        assert (value_bool(json_at(shell, "can_write_workspace")) ?? false) == true
+        let page = json_at(owner, "page")
+        let ids = page_task_ids(page)
+        assert ids == [3, 2, 1, 5]
+        assert int_of(page, "total_tasks") == 4
+        assert i64_arg(page, "done_tasks", 0) == 1
+        assert str_arg(page, "kind", "") == "board"
+        assert i64_arg(page, "board_id", 0) == PAGE_BOARD
+        let task1 = json_at(page, "tasks")
+        let .List { items: tlist } = task1 else { assert false; return }
+        let first = tlist[0].clone()
+        assert str_arg(first, "title", "") == "Done thing"
+        assert str_arg(first, "notes", "") == ""
+        let tags = str_arg(first, "tags", "")
+        assert tags == "[\"done\"]"
+
+        let viewer = parse_json(web_page(cf.Durable {}, page_args("tok-viewer", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(viewer, "ok")) ?? false) == true
+        let vshell = json_at(viewer, "shell")
+        assert (value_bool(json_at(vshell, "can_write_workspace")) ?? false) == false
+        assert page_task_ids(json_at(viewer, "page")) == [3, 2, 1, 5]
+
+        let member = parse_json(web_page(cf.Durable {}, page_args("tok-member", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(json_at(member, "shell"), "can_write_workspace")) ?? false) == true
+
+        let stranger = parse_json(web_page(cf.Durable {}, page_args("tok-stranger", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(stranger, "ok")) ?? true) == false
+        assert i64_arg(stranger, "status", 0) == 404
+        assert has_arg(stranger, "auth") == false
+
+        let inactive = parse_json(web_page(cf.Durable {}, page_args("tok-inactive", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(inactive, "ok")) ?? true) == false
+        assert (value_bool(json_at(inactive, "auth")) ?? true) == false
+        let nobody = parse_json(web_page(cf.Durable {}, page_args("tok-nobody", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(nobody, "auth")) ?? true) == false
+    }
+}
+
+
+fn page_test_filter(token: str, uid: i64, cfg: str) needs { sql.Db } fails { sql.Error } {
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let data = "{\"user_id\":${uid},\"active_workspace_id\":${PAGE_WS},\"vtodo_last_view\":\"board\",\"board_filter\":{\"${PAGE_BOARD}\":${cfg}}}"
+    let _ = sql"UPDATE django_session SET session_data = $data WHERE session_key = $key".exec()?
+}
+
+fn page_with_filter(page: str, cfg: str, today: str = "2026-01-10") -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let _ = page_test_filter("tok-owner", 1, cfg)?
+    parse_json(web_page(cf.Durable {}, page_args("tok-owner", page, today))?) ?? std.json.Value.Null
+}
+
+test "filters, sorting, project scope and sidebar counts" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        page_test_seed()?
+        let page0 = json_at(page_with_filter("board", "{}")?, "page")
+        let shell0 = json_at(page_with_filter("board", "{}")?, "shell")
+        // saved views sorted by name, current project and sidebar counts
+        let saved = list_items(json_at(shell0, "saved_filters"))
+        assert saved.len() == 2
+        assert str_arg(saved[0].clone(), "name", "") == "Alpha view"
+        assert str_arg(saved[1].clone(), "name", "") == "Beta view"
+        let nav = list_items(json_at(shell0, "project_nav"))
+        assert nav.len() == 1
+        assert str_arg(nav[0].clone(), "name", "") == "Casa"
+        assert i64_arg(nav[0].clone(), "inbox_count", 0) == 2
+        let nav_projects = list_items(json_at(nav[0].clone(), "projects"))
+        assert nav_projects.len() == 1
+        assert str_arg(nav_projects[0].clone(), "name", "") == "Alpha"
+        assert i64_arg(nav_projects[0].clone(), "open_count", 0) == 1
+        // fields, statuses and people
+        let statuses = list_items(json_at(page0, "statuses"))
+        assert statuses.len() == 4
+        assert str_arg(statuses[3].clone(), "slug", "") == "done"
+        assert (value_bool(json_at(statuses[3].clone(), "is_done")) ?? false) == true
+        let fields = list_items(json_at(page0, "fields"))
+        assert fields.len() == 3
+        assert str_arg(fields[0].clone(), "name", "") == "Impact"
+        assert (value_bool(json_at(fields[2].clone(), "ask_reason")) ?? false) == true
+        let users = list_items(json_at(page0, "users"))
+        assert users.len() == 3
+        assert int_of(users[0].clone(), "id") == 3
+        assert int_of(users[1].clone(), "id") == 1
+        assert int_of(users[2].clone(), "id") == 2
+        assert (value_bool(json_at(users[2].clone(), "assignable")) ?? true) == false
+        let page_projects = list_items(json_at(page0, "projects"))
+        assert page_projects.len() == 2
+        // admin flag
+        let owner = parse_json(web_page(cf.Durable {}, "{\"token\":\"tok-owner\",\"page\":\"board\",\"query\":\"\",\"now_iso\":\"2026-01-10T12:00:00Z\",\"today\":\"2026-01-10\",\"workspace_header\":\"\",\"admin_emails\":\" owner@EXAMPLE.COM \"}")?) ?? std.json.Value.Null
+        assert (value_bool(json_at(json_at(owner, "shell"), "is_site_admin")) ?? false) == true
+
+        // tag filter
+        assert page_task_ids(json_at(page_with_filter("board", "{\"tags\":[\"home\"]}")?, "page")) == [2, 1, 5]
+        assert page_task_ids(json_at(page_with_filter("board", "{\"exclude_tags\":[\"urgent\"]}")?, "page")) == [3, 2, 5]
+        // due filters
+        assert page_task_ids(json_at(page_with_filter("board", "{\"due\":[\"overdue\"]}")?, "page")) == [2]
+        assert page_task_ids(json_at(page_with_filter("board", "{\"due\":[\"today\"]}")?, "page")) == [1]
+        assert page_task_ids(json_at(page_with_filter("board", "{\"due\":[\"this_week\"]}")?, "page")) == [1, 5]
+        // field filters, including number token text
+        assert page_task_ids(json_at(page_with_filter("board", "{\"fields\":{\"f1\":[\"high\"]}}")?, "page")) == [1]
+        assert page_task_ids(json_at(page_with_filter("board", "{\"fields\":{\"f2\":[\"55\"]}}")?, "page")) == [5]
+        // text search over title and notes
+        assert page_task_ids(json_at(page_with_filter("board", "{\"q\":\"milk\"}")?, "page")) == [2]
+        assert page_task_ids(json_at(page_with_filter("board", "{\"q\":\"notes 1\"}")?, "page")) == [1]
+        // project scope and inbox
+        let pin = page_with_filter("board", "{\"project\":\"100\"}")?
+        assert page_task_ids(json_at(pin, "page")) == [5]
+        let pshell = json_at(pin, "shell")
+        assert str_arg(pshell, "project_scope", "") == "100"
+        let cp = json_at(pshell, "current_project")
+        assert str_arg(cp, "name", "") == "Alpha"
+        assert (value_bool(json_at(cp, "is_archived")) ?? true) == false
+        assert page_task_ids(json_at(page_with_filter("board", "{\"project\":\"inbox\"}")?, "page")) == [3, 2, 1]
+        // sorting and show_done on the list
+        assert page_task_ids(json_at(page_with_filter("list", "{\"sort\":\"title\",\"sort_dir\":\"asc\"}")?, "page")) == [2, 5, 1, 3]
+        assert page_task_ids(json_at(page_with_filter("list", "{\"sort\":\"title\",\"sort_dir\":\"desc\"}")?, "page")) == [1, 5, 2, 3]
+        assert page_task_ids(json_at(page_with_filter("list", "{\"show_done\":false}")?, "page")) == [2, 1, 5]
+        // a workspace header the caller is not in is 404
+        let other = parse_json(web_page(cf.Durable {}, "{\"token\":\"tok-owner\",\"page\":\"board\",\"query\":\"\",\"now_iso\":\"2026-01-10T12:00:00Z\",\"today\":\"2026-01-10\",\"workspace_header\":\"30\",\"admin_emails\":\"\"}")?) ?? std.json.Value.Null
+        assert (value_bool(json_at(other, "ok")) ?? true) == false
+        assert i64_arg(other, "status", 0) == 404
+    }
+}
+
+test "scope tags map non-text values like old text" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        page_test_seed()?
+        page_test_task(6, PAGE_WS, "Weird tags", "todo", 6, "", "[1,null,\"x\",2.5,true]")?
+        let ans = parse_json(web_page(cf.Durable {}, page_args("tok-owner", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        let stags = list_items(json_at(json_at(ans, "page"), "scope_tags"))
+        let got: Vec<str> = []
+        for t in stags { let one: str = match t.clone() { .Str { value } => value.clone(), _ => "<not text>" }; got.push(one) }
+        assert got == ["", "1", "", "beta", "done", "home", "urgent", "x"]
+    }
+}
+
+test "expired sessions and exact answer shapes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        page_test_seed()?
+        let args = "{\"token\":\"tok-owner\",\"page\":\"board\",\"query\":\"\",\"now_iso\":\"2026-01-10T12:00:00Z\",\"today\":\"2026-01-10\",\"workspace_header\":\"\",\"admin_emails\":\"\"}"
+        let ans = parse_json(web_page(cf.Durable {}, args)?) ?? std.json.Value.Null
+        // exact keys: success has six; failures have only what they show
+        let .Object { keys, values } = ans else { assert false; return }
+        assert keys.len() == 6
+        assert keys[0] == "ok" && keys[1] == "auth" && keys[2] == "session_changed"
+        assert keys[3] == "user" && keys[4] == "shell" && keys[5] == "page"
+        let .Object { keys: ukeys, values: uvals } = json_at(ans, "user") else { assert false; return }
+        assert ukeys.len() == 7
+        let authfail = parse_json(web_page(cf.Durable {}, page_args("tok-nobody", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        let .Object { keys: akeys, values: avalues } = authfail else { assert false; return }
+        assert akeys.len() == 2 && akeys[0] == "ok" && akeys[1] == "auth"
+
+        let bad = parse_json(web_page(cf.Durable {}, "not json")?) ?? std.json.Value.Null
+        assert (value_bool(json_at(bad, "ok")) ?? true) == false
+        assert str_arg(bad, "error", "") == "bad_json"
+        assert has_arg(bad, "auth") == false
+
+        // an expired session signs out cleanly
+        let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("tok-owner")))
+        let _ = sql"UPDATE django_session SET expire_date = '2020-01-01T00:00:00Z' WHERE session_key = $key".exec()?
+        let expired = parse_json(web_page(cf.Durable {}, page_args("tok-owner", "board", "2026-01-10"))?) ?? std.json.Value.Null
+        assert (value_bool(json_at(expired, "auth")) ?? true) == false
+    }
+}
+
+test "json text matches the old escaping" {
+    let s = "café \"quote\" \\ \n line"
+    assert std.json.encode<str>(s.clone()) == json_str(s)
+}

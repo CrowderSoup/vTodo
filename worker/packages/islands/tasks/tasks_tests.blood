@@ -1,0 +1,293 @@
+/// The List island: what it draws, what it asks, and how it handles answers and refusals.
+namespace islands.tasks
+
+fn test_task(id: i64, title: str, status: str, completed: bool) -> Task {
+    Task { id, title: title.clone(), status: status.clone(), completed, previous_status: "todo", field_values: "{}", field_reasons: "{}" }
+}
+
+fn test_page() -> Page {
+    Page {
+        view: .List, board_id: 14, can_write: true, can_admin: true,
+        active_workspace_name: "Team", user_id: 1,
+        filter: Filter { show_done: true },
+        statuses: [
+            Status { id: 1, name: "To Do", slug: "todo", order: 0 },
+            Status { id: 2, name: "In Progress", slug: "in_progress", order: 1 },
+            Status { id: 3, name: "Done", slug: "done", order: 2, is_done: true },
+        ],
+        projects: [Project { id: 30, name: "Alpha", color: "teal" }],
+        people: [Person { id: 1, username: "owner", display_name: "Owner" }],
+        tasks: [
+            test_task(101, "First task", "todo", false),
+            test_task(102, "Second task", "todo", false),
+        ],
+        groups: [Group { key: "none:", dom_id: "list-group-0", task_ids: [101, 102] }],
+        menu: [
+            MenuEntry { field: MenuField { key: "tags", name: "tags", label: "Tags", icon: "tag", options: [
+                MenuOption { value: "home", label: "#home", checked: false },
+            ] } },
+        ],
+        saved: [Saved { id: 5, name: "Home" }],
+        sort_options: [Choice { value: "manual", label: "Board order" }],
+        group_options: [Choice { value: "none", label: "Nothing" }, Choice { value: "status", label: "Status" }],
+        column_options: [Choice { value: "status", label: "Status" }],
+        layout_columns: "status", active_count: 0, total_tasks: 2, visible_tasks: 2,
+        done_slug: "done", active_slug: "todo", today: "2026-11-01",
+        bulk_spaces: [BulkSpace { ws_id: 14, name: "Team", projects: [BulkProject { id: 30, name: "Alpha" }] }],
+    }
+}
+
+fn opened() -> web.TestApp<State, Msg> fails { NotFound } { web.TestApp.new(app(), test_page())? }
+
+fn last_ask(t: web.TestApp<State, Msg>) -> Ask {
+    let all = t.fetches()
+    match all[all.len() - 1].1.body {
+        .Bytes(bytes) => match try { web.decode<Ask>(bytes)? } { .Ok(ask) => ask, .Err(_) => .Load(PageRef {}) },
+        _ => .Load(PageRef {}),
+    }
+}
+
+fn answer(mut t: web.TestApp<State, Msg>, what: Answer) {
+    let fetches = t.pending_fetches()
+    let id = fetches[fetches.len() - 1].0
+    t.reply(id, .Ok(web.Response { body: web.encode(what.clone()) }))
+}
+
+fn reply_page(mut t: web.TestApp<State, Msg>, move page: Page) { answer(mut t, .Page(page)) }
+
+test "the List draws its heading, tools, rows, and dialogs" {
+    let t = opened()?
+    let html = t.render_html()
+    assert html.contains("Team") && html.contains("First task") && html.contains("data-panel=\"/board/tasks/101/panel/\"")
+    assert html.contains("id=\"filter-menu\"") && html.contains("id=\"display-menu\"") && html.contains("id=\"bulk-form\"")
+    assert html.contains("id=\"save-filter-modal\"") && html.contains("drag-tasks")
+    assert html.contains("Archive done tasks") == false
+}
+
+test "the Filter menu opens, searches and drops a filter" {
+    let t = opened()?
+    t.send(.FilterOpen)
+    assert t.state().pane == "" && t.state().typed == ""
+    t.send(.FilterType("home"))
+    assert t.render_html().contains("Search titles for “home”")
+    t.send(.FilterSearch)
+    match last_ask(t) {
+        .Filter { pick, .. } => assert pick.q == "home",
+        _ => assert false,
+    }
+    let page = { let p = test_page(); p.filter.q = "home"; p.active_count = 1; p }
+    reply_page(mut t, page)
+    assert t.state().page.filter.q == "home"
+    assert t.render_html().contains("Clear search “home”")
+    t.send(.DropFilter("q"))
+    match last_ask(t) {
+        .Filter { pick, .. } => assert pick.drop == "q" && pick.q == "home",
+        _ => assert false,
+    }
+    // A chip opens the menu at its field.
+    t.send(.ChipOpen("filter-by-title"))
+    assert t.state().typed == "home" && t.state().pane == ""
+}
+
+test "a filter box changes at once and goes back when refused" {
+    let t = opened()?
+    t.send(.FilterToggle(0, 0, true))
+    assert t.state().page.menu[0].field.options[0].checked
+    match last_ask(t) {
+        .Filter { pick, .. } => assert pick.tags == ["home"],
+        _ => assert false,
+    }
+    answer(mut t, .Refused("You can't change this workspace."))
+    assert !t.state().page.menu[0].field.options[0].checked
+    assert t.state().problem == "You can't change this workspace."
+    assert t.render_html().contains("change this workspace")
+}
+
+test "Display changes the layout, and Show done and properties change the filter" {
+    let t = opened()?
+    t.send(.LayoutDirection("desc"))
+    assert t.state().page.filter.sort_dir == "desc"
+    match last_ask(t) {
+        .Layout { change, .. } => assert change is .Direction("desc"),
+        _ => assert false,
+    }
+    reply_page(mut t, test_page())
+    t.send(.LayoutProp("tags", false))
+    assert t.state().page.filter.hidden_props == ["tags"]
+    t.send(.ShowDone(false))
+    assert !t.state().page.filter.show_done
+    match last_ask(t) {
+        .Filter { pick, .. } => assert !pick.show_done,
+        _ => assert false,
+    }
+    t.send(.ClearFilters)
+    match last_ask(t) {
+        .Filter { pick, .. } => assert pick.tags.len() == 0 && pick.q.len() == 0 && pick.show_done,
+        _ => assert false,
+    }
+}
+
+test "saved views are saved, loaded, and asked before deleting" {
+    let t = opened()?
+    t.send(.SavedOpen)
+    assert t.state().save_round == 1
+    let form = web.Form.new()
+    form.set("name", "Weekend")
+    t.send(.SavedSave(form))
+    match last_ask(t) {
+        .SavedSave { name, .. } => assert name == "Weekend",
+        _ => assert false,
+    }
+    t.send(.SavedLoad(5))
+    match last_ask(t) { .SavedLoad { pk, .. } => assert pk == 5, _ => assert false }
+    t.send(.AskDeleteSaved(5))
+    assert t.state().question is .Some(_)
+    assert t.render_html().contains("Delete saved view “Home”?")
+    t.send(.DecideQuestion(false))
+    assert t.state().question is .None
+    t.send(.AskDeleteSaved(5))
+    t.send(.DecideQuestion(true))
+    match last_ask(t) { .SavedDelete { pk, .. } => assert pk == 5, _ => assert false }
+}
+
+test "a group folds and opens" {
+    let t = opened()?
+    let page = { let p = test_page(); p.filter.group = "status"; p.groups = [Group { key: "status:todo", dom_id: "list-group-0", label: "To Do", task_ids: [101, 102] }]; p }
+    let t2 = web.TestApp.new(app(), page.clone())?
+    t2.send(.GroupToggle("status:todo"))
+    match last_ask(t2) { .GroupToggle { key, .. } => assert key == "status:todo", _ => assert false }
+    let collapsed = page.clone()
+    collapsed.groups[0].collapsed = true
+    reply_page(mut t2, collapsed)
+    assert t2.render_html().contains("aria-expanded=\"false\"")
+    let _ = t
+}
+
+test "select mode picks rows, selects all, bulk changes them, and Escape leaves it" {
+    let t = opened()?
+    t.send(.SelectStart)
+    assert t.state().selecting
+    t.send(.RowClick(101))
+    t.send(.SelectSet(102, true))
+    assert t.state().selected.len() == 2
+    assert t.render_html().contains("2 selected")
+    t.send(.SelectAll)
+    assert t.state().selected.len() == 0
+    t.send(.SelectAll)
+    assert t.state().selected.len() == 2
+    t.send(.BulkStatus("done"))
+    match last_ask(t) {
+        .Bulk { task_ids, action, status, .. } => assert task_ids.len() == 2 && action is .Status && status == "done",
+        _ => assert false,
+    }
+    let done_page = test_page()
+    done_page.tasks[0].completed = true
+    done_page.tasks[1].completed = true
+    reply_page(mut t, done_page)
+    assert !t.state().selecting && t.state().selected.len() == 0
+    t.send(.SelectStart)
+    t.shortcut("Escape", ignore_inputs: false)
+    assert !t.state().selecting
+}
+
+test "a bulk change that fails keeps the selection and says why" {
+    let t = opened()?
+    t.send(.SelectStart)
+    t.send(.SelectAll)
+    t.send(.BulkStatus("done"))
+    answer(mut t, .Refused("That status isn't in this workspace."))
+    assert t.state().selecting && t.state().selected.len() == 2
+    assert t.state().problem == "That status isn't in this workspace."
+}
+
+test "complete and reopen change the page at once, and go back when refused" {
+    let t = opened()?
+    t.send(.Complete(101))
+    assert t.state().page.tasks[0].completed && t.state().page.tasks[0].status == "done"
+    match last_ask(t) {
+        .Move { task_id, new_status, .. } => assert task_id == 101 && new_status == "done",
+        _ => assert false,
+    }
+    answer(mut t, .Refused("That didn't work."))
+    assert !t.state().page.tasks[0].completed && t.state().page.tasks[0].status == "todo"
+    assert t.state().problem == "That didn't work."
+    t.send(.Complete(101))
+    let page = test_page()
+    page.tasks[0].status = "done"
+    page.tasks[0].completed = true
+    reply_page(mut t, page)
+    // A done task reopens to its previous status.
+    t.send(.Reopen(101))
+    assert !t.state().page.tasks[0].completed && t.state().page.tasks[0].status == "todo"
+}
+
+test "a lost connection goes back and says so, and a task delete asks first" {
+    let t = opened()?
+    t.send(.Complete(101))
+    let id = t.pending_fetches()[0].0
+    t.reply_error(id, .Offline)
+    assert !t.state().page.tasks[0].completed
+    assert t.state().problem.contains("can't be reached")
+    t.send(.AskDeleteTask(101))
+    assert t.render_html().contains("Delete “First task”?")
+    t.send(.DecideQuestion(true))
+    match last_ask(t) { .Delete { task_id, .. } => assert task_id == 101, _ => assert false }
+    let gone = test_page()
+    gone.tasks = [gone.tasks[1].clone()]
+    gone.groups[0].task_ids = [102]
+    gone.visible_tasks = 1
+    gone.total_tasks = 1
+    reply_page(mut t, gone)
+    assert !t.render_html().contains("First task")
+}
+
+test "archive done asks first, and the panel's new page reaches the island" {
+    let t = opened()?
+    let page = test_page()
+    page.done_tasks = 2
+    let t2 = web.TestApp.new(app(), page.clone())?
+    t2.send(.AskArchiveDone)
+    assert t2.render_html().contains("Archive 2 done tasks?")
+    t2.send(.DecideQuestion(true))
+    match last_ask(t2) { .ArchiveDone { .. } => {}, _ => assert false }
+    // A change made in the panel arrives as hex of an Answer.
+    let next = test_page()
+    next.tasks[0].title = "Changed in the panel"
+    let hex = std.enc.hex_str(web.encode(Answer.Page(next)))
+    t2.send(.Update(hex))
+    assert t2.render_html().contains("Changed in the panel")
+    let _ = t
+}
+
+test "answers in the wrong order never replace newer content, and a stale one reloads" {
+    let t = opened()?
+    t.send(.Complete(101))
+    t.send(.Complete(102))
+    assert t.aborted().len() == 0
+    let pending = t.pending_fetches()
+    assert pending.len() == 2
+    let older = pending[0].0
+    let newer = pending[1].0
+    let newer_page = test_page()
+    newer_page.tasks[1].title = "Newer"
+    t.reply(newer, .Ok(web.Response { body: web.encode(Answer.Page(newer_page)) }))
+    assert t.state().page.tasks[1].title == "Newer"
+    let older_page = test_page()
+    older_page.tasks[1].title = "Older"
+    t.reply(older, .Ok(web.Response { body: web.encode(Answer.Page(older_page)) }))
+    assert t.state().page.tasks[1].title == "Newer"
+    // The skipped older answer asks for what is shown again.
+    match last_ask(t) { .Load { .. } => {}, _ => assert false }
+}
+
+test "a long press selects its row, and the click that ends it leaves the row selected" {
+    let t = opened()?
+    t.send(.PressStart(102))
+    t.send(.LongPress)
+    assert t.state().selecting && t.state().selected == [102]
+    t.send(.PressCancel)
+    t.send(.RowClick(102))
+    assert t.state().selected == [102]
+    t.send(.RowClick(102))
+    assert t.state().selected.len() == 0
+}

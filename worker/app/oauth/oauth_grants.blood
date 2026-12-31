@@ -1,0 +1,243 @@
+/// The authorize endpoint: checking a request and issuing an authorization code.
+namespace vtodo
+
+@derive(std.Json)
+struct AuthorizeIn {
+    pub client_id: Option<str> = .None
+    pub redirect_uri: Option<str> = .None
+    pub response_type: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub state: str = ""
+    pub code_challenge: Option<str> = .None
+    pub code_challenge_method: str = ""
+    pub nonce: str = ""
+    pub resource: std.json.Value = .Null
+    pub pre_resource: bool = false
+    pub auto: bool = false
+    pub user_id: i64 = 0
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+}
+
+struct AuthorizedClient {
+    pub app: OauthAppRow
+    pub redirect_uri: str = ""
+}
+
+struct AuthorizeRequest {
+    pub app_id: i64 = 0
+    pub app_name: str = ""
+    pub client_id: str = ""
+    pub redirect_uri: str = ""
+    pub scope: str = ""
+    pub state: str = ""
+    pub code_challenge: str = ""
+    pub code_challenge_method: str = ""
+    pub nonce: str = ""
+    pub response_type: str = ""
+    pub resource_text: str = ""
+    pub resources_json: str = ""
+    pub auto_grant: bool = false
+}
+
+struct AuthorizeRefusal {
+    pub fatal: bool = false
+    pub stage: str = ""
+    pub code: str = ""
+    pub desc: str = ""
+    pub redirect_uri: str = ""
+    pub state: str = ""
+}
+
+fn authorize_refused(fatal: bool, stage: str, code: str, desc: str, redirect_uri: str, state: str) -> AuthorizeRefusal {
+    AuthorizeRefusal { fatal: fatal, stage: stage.clone(), code: code.clone(), desc: desc.clone(), redirect_uri: redirect_uri.clone(), state: state.clone() }
+}
+
+fn authorize_refusal_json(r: AuthorizeRefusal) -> str {
+    json_obj([
+        ("ok", "false"), ("fatal", json_bool(r.fatal)), ("stage", json_str(r.stage)),
+        ("error", json_str(r.code)), ("error_description", json_str(r.desc)),
+        ("redirect_uri", json_str(r.redirect_uri)), ("state", json_str(r.state)),
+    ])
+}
+
+fn authorize_target(ask: AuthorizeIn) -> Result<AuthorizedClient, AuthorizeRefusal> needs { sql.Db } fails { sql.Error } {
+    let state = ask.state
+    let client_id: str = match ask.client_id { .Some(v) => v.clone(), .None => "" }
+    if client_id.len() == 0 {
+        return .Err(authorize_refused(true, "fatal", "invalid_request", "Missing client_id parameter.", "", state))
+    }
+    let .Some(app) = oauth_app(client_id)? else {
+        return .Err(authorize_refused(true, "fatal", "invalid_client", "Invalid client_id parameter value.", "", state))
+    }
+    let redirect_uri = match ask.redirect_uri {
+        .None => {
+            let trimmed = [vsuite.trim(raw) for raw in app.redirect_uris.split(" ")]
+            let uris = [x.clone() for x in trimmed if x.len() > 0]
+            if uris.len() != 1 {
+                return .Err(authorize_refused(true, "fatal", "invalid_request", "Missing redirect URI.", "", state))
+            }
+            uris[0].clone()
+        },
+        .Some(requested) => {
+            if requested.len() == 0 || !is_absolute_uri(requested) {
+                return .Err(authorize_refused(true, "fatal", "invalid_request", "Invalid redirect URI.", "", state))
+            }
+            if !redirect_allowed(app.redirect_uris, requested) {
+                return .Err(authorize_refused(true, "fatal", "invalid_request", "Mismatching redirect URI.", "", state))
+            }
+            requested.clone()
+        },
+    }
+    .Ok(AuthorizedClient { app: app, redirect_uri: redirect_uri })
+}
+
+fn authorize_response_type(app: OauthAppRow, ask: AuthorizeIn, redirect_uri: str) -> Result<str, AuthorizeRefusal> {
+    let state = ask.state
+    let response_type: str = match ask.response_type {
+        .None => return .Err(authorize_refused(false, "validate", "invalid_request", "Missing response_type parameter.", redirect_uri, state)),
+        .Some(v) => v.clone(),
+    }
+    if response_type == "" {
+        return .Err(authorize_refused(false, "validate", "unsupported_response_type", "", redirect_uri, state))
+    }
+    if response_type == "token" || response_type == "id_token" || response_type == "id_token token" || response_type == "code token" || response_type == "code id_token" || response_type == "code id_token token" {
+        return .Err(authorize_refused(false, "validate", "unauthorized_client", "", redirect_uri, state))
+    }
+    if response_type != "code" && response_type != "none" {
+        return .Err(authorize_refused(false, "validate", "unsupported_response_type", "", redirect_uri, state))
+    }
+    if response_type == "code" && app.authorization_grant_type != APP_GRANT_AUTHORIZATION_CODE {
+        return .Err(authorize_refused(false, "validate", "unauthorized_client", "", redirect_uri, state))
+    }
+    .Ok(response_type)
+}
+
+fn authorize_pkce(ask: AuthorizeIn, redirect_uri: str) -> Result<str, AuthorizeRefusal> {
+    let state = ask.state
+    let challenge: str = match ask.code_challenge {
+        .None => return .Err(authorize_refused(false, "validate", "invalid_request", "Code challenge required.", redirect_uri, state)),
+        .Some(v) => v,
+    }
+    if challenge.len() == 0 {
+        return .Err(authorize_refused(false, "validate", "invalid_request", "Code challenge required.", redirect_uri, state))
+    }
+    let method = ask.code_challenge_method.clone()
+    let method_pick = if method.len() == 0 { "plain" } else { method }
+    if method_pick != "S256" && method_pick != "plain" {
+        return .Err(authorize_refused(false, "validate", "invalid_request", "Transform algorithm not supported.", redirect_uri, state))
+    }
+    .Ok(method_pick)
+}
+
+fn authorize_scope(ask: AuthorizeIn, redirect_uri: str) -> Result<str, AuthorizeRefusal> {
+    let state = ask.state
+    let scope = "tasks"
+    if ask.scope is .Some(requested_scope) {
+        let raw = vsuite.trim(requested_scope)
+        let words = raw.split(" ")
+        let bad = [i for i in 0..words.len() if words[i] != "tasks"].len() > 0
+        if bad || raw.len() == 0 {
+            return .Err(authorize_refused(false, "validate", "invalid_scope", "", redirect_uri, state))
+        }
+        scope = raw
+    }
+    .Ok(scope)
+}
+
+fn authorize_resources(ask: AuthorizeIn, redirect_uri: str) -> Result<Vec<str>, AuthorizeRefusal> {
+    let rs = resource_list(ask.resource)
+    for r in rs {
+        if !valid_resource(r) {
+            let desc = "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host."
+            let stage = if ask.pre_resource { "resource" } else { "validate" }
+            return .Err(authorize_refused(false, stage, "invalid_target", desc, redirect_uri, ask.state))
+        }
+    }
+    .Ok(rs)
+}
+
+fn authorize_auto_grant(ask: AuthorizeIn, app_id: i64, scope: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !ask.auto || ask.user_id <= 0 || ask.now.len() == 0 { return false }
+    let now_ep = epoch_at(ask.now)?
+    let rows = access_tokens_for_auto_grant(app_id, ask.user_id)?
+    for row in rows {
+        let ex = epoch_at(row.expires)?
+        if ex <= now_ep { continue }
+        let wants = scope.split(" ")
+        let ok = [i for i in 0..wants.len() if wants[i].len() > 0 && !row.scope.split(" ").contains(wants[i].clone())].len() == 0
+        if ok { return true }
+    }
+    false
+}
+
+fn auth_validate(ask: AuthorizeIn) -> Result<AuthorizeRequest, AuthorizeRefusal> needs { sql.Db } fails { sql.Error } {
+    let target = match authorize_target(ask)? { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let response_type = match authorize_response_type(target.app, ask, target.redirect_uri) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let method_pick = match authorize_pkce(ask, target.redirect_uri) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let scope = match authorize_scope(ask, target.redirect_uri) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let rs = match authorize_resources(ask, target.redirect_uri) { .Ok(v) => v, .Err(r) => return .Err(r) }
+    let auto_grant = authorize_auto_grant(ask, target.app.id, scope)?
+    let challenge: str = match ask.code_challenge { .Some(v) => v.clone(), .None => "" }
+    let client_id: str = match ask.client_id { .Some(v) => v.clone(), .None => "" }
+    .Ok(AuthorizeRequest {
+        app_id: target.app.id, app_name: target.app.name, client_id: client_id, redirect_uri: target.redirect_uri,
+        scope: scope, state: ask.state.clone(), code_challenge: challenge, code_challenge_method: method_pick,
+        nonce: ask.nonce.clone(), response_type: response_type,
+        resource_text: vsuite.trim(value_str(ask.resource) ?? ""), resources_json: resources_json(rs),
+        auto_grant: auto_grant,
+    })
+}
+
+fn authorize_request_json(req: AuthorizeRequest) -> str {
+    json_obj([
+        ("ok", "true"),
+        ("app_id", json_num(req.app_id)),
+        ("app_name", json_str(req.app_name)),
+        ("client_id", json_str(req.client_id)),
+        ("redirect_uri", json_str(req.redirect_uri)),
+        ("scope", json_str(req.scope)),
+        ("state", json_str(req.state)),
+        ("code_challenge", json_str(req.code_challenge)),
+        ("code_challenge_method", json_str(req.code_challenge_method)),
+        ("nonce", json_str(req.nonce)),
+        ("response_type", json_str(req.response_type)),
+        ("resource", json_str(req.resource_text)),
+        ("resources_json", json_str(req.resources_json)),
+        ("auto_grant", json_bool(req.auto_grant)),
+    ])
+}
+
+/// Checks an authorize request and answers with the normalized request or why it is refused.
+pub fn authorize_check(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return authorize_refusal_json(authorize_refused(true, "fatal", "invalid_request", "Bad parameters.", "", "")) }
+    let ask = args_as<AuthorizeIn>(args_json)?
+    match auth_validate(ask)? {
+        .Ok(req) => authorize_request_json(req),
+        .Err(refusal) => authorize_refusal_json(refusal),
+    }
+}
+
+/// Issues an authorization code after a signed-in person agrees.
+pub fn create_grant(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let .Some(_) = parse_json(args_json) else { return authorize_refusal_json(authorize_refused(true, "fatal", "invalid_request", "Bad parameters.", "", "")) }
+    let ask = args_as<AuthorizeIn>(args_json)?
+    if ask.user_id <= 0 { return oauth_error(401, "login_required", "Sign in first.") }
+    let request = match auth_validate(ask)? {
+        .Ok(req) => req,
+        .Err(refusal) => return authorize_refusal_json(refusal),
+    }
+    if request.code_challenge_method != "S256" {
+        let desc = "Unsupported \"plain\" code_challenge_method; use \"S256\"."
+        return authorize_refusal_json(authorize_refused(false, "create", "invalid_request", desc, request.redirect_uri, request.state))
+    }
+    let grant_code = random_hex(32)?
+    let expires = time_from_epoch(ask.now_epoch + 60)?
+    insert_oauth_grant(OauthGrantRow {
+        id: 0, code: grant_code.clone(), expires: expires, redirect_uri: request.redirect_uri.clone(), scope: request.scope,
+        application_id: request.app_id, user_id: ask.user_id, created: ask.now.clone(), updated: ask.now,
+        code_challenge: request.code_challenge, code_challenge_method: request.code_challenge_method,
+        nonce: request.nonce, claims: "{}", resource: request.resources_json,
+    })?
+    json_ok([("code", json_str(grant_code)), ("redirect_uri", json_str(request.redirect_uri)), ("state", json_str(request.state))])
+}

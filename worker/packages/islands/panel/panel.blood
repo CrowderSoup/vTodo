@@ -2,7 +2,7 @@
 ///
 /// Everything it asks the server gets an `Answer`. JavaScript has a part in three things that blood-web can't do. Each is
 /// an element that tells what happened as an input does, with a value and a `change` event (static/elements.js):
-/// the Markdown editor, sending a file, and changing the page around the panel while that is still htmx's.
+/// the Markdown editor, sending a file, and handing a change to the page around the panel.
 namespace islands.panel
 
 @derive(Eq, Show, Default, web.Wire)
@@ -28,9 +28,6 @@ pub struct State {
     /// Counts the answers. An input that the server's answer has to replace has this in its key.
     pub answers: u64 = 0
     pub comments_sent: u64 = 0
-    /// See `Answer`. `pages` counts them, since the same change can come twice.
-    pub page: str = ""
-    pub pages: u64 = 0
     pub toast: str = ""
 }
 
@@ -60,7 +57,7 @@ pub struct Upload {
     pub error: str = ""
 }
 
-/// What a click on the page opens (static/app.js).
+/// What a click on the page opens (static/elements.js).
 @derive(std.Json)
 struct Opening {
     url: str = ""
@@ -218,17 +215,11 @@ fn State.take(mut s: State, id: web.RequestId, move result: Result<web.Response,
     let current = s.waiting == .Some(id)
     let saved = current && s.saving
     if current { s.waiting = .None; s.saving = false }
-    let answer: Result<Answer, str> = match move result {
-        // Another page came, such as the one for signing in, or the answer of a newer vTodo.
-        .Ok(response) => match try { web.decode<Answer>(response.body)? } { .Ok(answer) => .Ok(answer), .Err(_) => .Err("Reload the page to go on.") },
-        .Err(.Aborted) => return,
-        .Err(.Status(_, text)) => .Err(if text.len() == 0 || text.contains("<") { "That didn't work. The task may have changed or be gone." } else { text }),
-        .Err(_) => .Err("vTodo can't be reached. Check your connection and try again."),
-    }
+    let answer = islands.asks.answer_of<Answer>(move result)
     match move answer {
         .Ok(answer) => {
             // The page and the message are for what was done, also when the panel shows something else by now.
-            if answer.page.len() > 0 { s.page = answer.page.clone(); s.pages += 1 }
+            if answer.page.len() > 0 { cmds.broadcast(islands.asks.PAGE_CHANGED, answer.page) }
             if answer.toast.len() > 0 { s.toast = answer.toast.clone() }
             if !current { return }
             if saved && answer.content is .Task(task) && s.content is .Task(before) {
@@ -282,7 +273,6 @@ fn draw(s: State, mut v: web.View<Msg>) {
         v.attr("type", "hidden")
         v.on(web.CHANGE) { e => .Some(.Open(e.value.clone())) }
     }
-    v.el("page-changes") { v => v.attr("count", "${s.pages}"); v.value(s.page) }
     v.div(class: "toast", role: "status") { v =>
         if s.toast.len() == 0 { v.attr("hidden", "") }
         v.text(s.toast)
@@ -380,7 +370,7 @@ test "deleting asks first, and then closes the panel and changes the page" {
     t.send(.Send("/board/tasks/12/move/", web.Form.new()))
     assert t.fetches().len() == 2
     answer(mut t, Answer { page: "<p>without it</p>", toast: "Deleted." })
-    assert !t.state().open && t.state().page == "<p>without it</p>" && t.render_html().contains("Deleted.")
+    assert !t.state().open && t.render_html().contains("Deleted.")
     t.tick("toast")
     assert t.state().toast == ""
 }
@@ -404,8 +394,11 @@ test "only the last one that was opened shows, but every change reaches the page
     let move_id = t.pending_fetches()[0].0
     t.send(.Load("/board/tasks/7/panel/"))
     answer(mut t, Answer { content: .Task(Task { id: 7, title: "Go away" }) })
-    t.reply(move_id, .Ok(web.Response { body: web.encode(Answer { content: .Task(a_task()), page: "moved" }) }))
-    assert t.state().shown_id() == 7 && t.state().page == "moved"
+    let moved = web.Response { body: web.encode(Answer { content: .Task(a_task()), page: "moved" }) }
+    let s = t.state().to_owned()
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    s.take(move_id, .Ok(moved), mut cmds)
+    assert s.shown_id() == 7 && cmds.host_count() == 1
 }
 
 test "files are kept one by one, and a comment waits for its own" {

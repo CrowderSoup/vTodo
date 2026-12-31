@@ -1,0 +1,280 @@
+/// The Workspace settings page: members, projects, saved views, and importing and exporting.
+namespace vtodo
+
+@derive(sql.Row)
+struct WorkspaceChoiceRow {
+    id: i64
+    name: str
+    kind: str
+    role: str
+}
+
+@derive(sql.Row)
+struct SettingsMemberRow {
+    membership_id: i64
+    role: str
+    user_id: i64
+    username: str
+    display_name: str
+    email: str
+}
+
+@derive(sql.Row)
+struct ArchivedProjectRow {
+    id: i64
+    name: str
+    color: str
+}
+
+@derive(sql.Row)
+struct SavedFilterEntry {
+    id: i64
+    name: str
+    filter_config: str
+}
+
+@derive(std.Json)
+struct SavedViewDeleteIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+}
+
+@derive(std.Json)
+struct WebImportIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub dry_run: Option<bool> = .None
+    pub items_json: str = "[]"
+    pub warnings_json: str = "[]"
+    pub filename: str = ""
+}
+
+@derive(std.Json)
+struct WebExportIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+}
+
+fn workspace_choices_for_user(uid: i64) -> Vec<WorkspaceChoiceRow> needs { sql.Db } fails { sql.Error } {
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = $uid".query_as<WorkspaceChoiceRow>()?
+}
+
+fn settings_workspaces_json(o: cf.Durable, uid: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = workspace_choices_for_user(uid)?
+    let keyed: Vec<Keyed> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        keyed.push(Keyed { idx: i.to_i64(), k1: sort_key(row.kind), k2: sort_key(row.name), id: row.id })
+    }
+    let items: Vec<str> = []
+    for idx in keyed_order(keyed) {
+        let row = rows[idx.to_u64()].clone()
+        items.push(json_obj([("id", json_num(row.id)), ("name", json_str(row.name)), ("kind", json_str(row.kind)), ("role", json_str(row.role))]))
+    }
+    json_list(items)
+}
+
+fn settings_members_json(o: cf.Durable, ws: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let m = MembershipRow.c()
+    let u = PersonRow.c()
+    let e = EmailIdentityRow.c()
+    let verified = true
+    let no_email = ""
+    let rows = sql"SELECT ${m.id.of("m")} AS membership_id, ${m.role.of("m")} AS role, ${u.id.of("u")} AS user_id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, COALESCE((SELECT ${e.email.of("e")} FROM ${EmailIdentityRow.table()} e WHERE ${e.user_id.of("e")} = ${u.id.of("u")} AND ${e.verified.of("e")} = $verified ORDER BY ${e.created_at.of("e")}, ${e.id.of("e")} LIMIT 1), $no_email) AS email FROM ${MembershipRow.table()} m JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${m.user_id.of("m")} WHERE ${m.workspace_id.of("m")} = $ws ORDER BY ${m.joined_at.of("m")}, ${m.id.of("m")}".query_as<SettingsMemberRow>()?
+    let items: Vec<str> = []
+    for r in rows {
+        let email = r.email.clone()
+        let name = r.display_name.clone()
+        if name.len() == 0 { name = if email.len() > 0 { email.clone() } else { r.username.clone() } }
+        items.push(json_obj([
+            ("membership_id", json_num(r.membership_id)), ("role", json_str(r.role)),
+            ("user_id", json_num(r.user_id)), ("name", json_str(name)),
+            ("email", json_str(email)), ("username", json_str(r.username)),
+        ]))
+    }
+    json_list(items)
+}
+
+fn archived_projects_json(o: cf.Durable, ws: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    let archived = true
+    let rows = sql"SELECT ${c.id}, ${c.name}, ${c.color} FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.is_archived} = $archived".query_as<ArchivedProjectRow>()?
+    let keyed: Vec<Keyed> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        keyed.push(Keyed { idx: i.to_i64(), k1: sort_key_lower(row.name), k2: "", id: row.id })
+    }
+    let items: Vec<str> = []
+    for idx in keyed_order(keyed) {
+        let row = rows[idx.to_u64()].clone()
+        items.push(json_obj([("id", json_num(row.id)), ("name", json_str(row.name)), ("color", json_str(row.color))]))
+    }
+    json_list(items)
+}
+
+fn hidden_labels(config_json: str, statuses: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(doc) = parse_json(config_json) else { return out }
+    let .Some(.List { items }) = json_find(doc, "hidden_lanes") else { return out }
+    for i in 0..items.len() {
+        let key = match items[i].clone() { .Str { value } => value, _ => continue }
+        let parts = key.split(":")
+        if parts.len() >= 2 && parts[0] == "status" {
+            let pk: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => 0 }
+            let label = ""
+            let .List { items: sts } = statuses.clone() else { out.push(label); continue }
+            for j in 0..sts.len() {
+                if int_of(sts[j].clone(), "id") == pk { label = str_of(sts[j].clone(), "name") }
+            }
+            out.push(label)
+        }
+    }
+    out
+}
+
+/// The tags and due dates that a saved view filters by.
+fn filter_words(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in list_of(config, "tags") { out.push("Tags: ${value_str(tag) ?? ""}") }
+    for tag in list_of(config, "exclude_tags") { out.push("Not: ${value_str(tag) ?? ""}") }
+    for due in clean_due(json_at(config, "due")) { out.push("Due: ${due.replace("_", " ")}") }
+    out
+}
+
+fn saved_filters_json(o: cf.Durable, board_id: i64, statuses: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    let c = SavedFilterRow.c()
+    let rows = sql"SELECT ${c.id}, ${c.name}, ${c.filter_config} FROM ${SavedFilterRow.table()} WHERE ${c.board_id} = $board_id".query_as<SavedFilterEntry>()?
+    let keyed: Vec<Keyed> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        keyed.push(Keyed { idx: i.to_i64(), k1: sort_key(row.name), k2: "", id: row.id })
+    }
+    let items: Vec<str> = []
+    for idx in keyed_order(keyed) {
+        let r = rows[idx.to_u64()].clone()
+        let cfg = r.filter_config
+        let filters: Vec<str> = []
+        for x in filter_words(parsed_or_null(cfg)) { filters.push(json_str(x)) }
+        for label in hidden_labels(cfg, statuses.clone()) { filters.push(json_str("Hidden: $label")) }
+        items.push(json_obj([("id", json_num(r.id)), ("name", json_str(r.name)), ("filters", json_list(filters))]))
+    }
+    json_list(items)
+}
+
+fn workspace_has_other_member(ws: i64, uid: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    sql"SELECT ${c.id} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.user_id} <> $uid LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn board_settings_json(o: cf.Durable, w: SettingsWorkspace) -> str needs { sql.Db } fails { sql.Error } {
+    let statuses = settings_statuses_json(o, w.ws)?
+    let fields = settings_fields_json(o, w.ws)?
+    let board_id = first_board_id_of_workspace(w.ws)? ?? 0
+    let statuses_json = parse_json(statuses) ?? std.json.Value.Null
+    let saved = if board_id > 0 { saved_filters_json(o, board_id, statuses_json)? } else { "[]" }
+    let members = settings_members_json(o, w.ws)?
+    let archived = archived_projects_json(o, w.ws)?
+    let workspaces = settings_workspaces_json(o, w.uid)?
+    let fold_show = w.can_admin && w.ws_kind == "shared"
+    let fold_targets: Vec<str> = []
+    let fold_reason = ""
+    if fold_show {
+        if workspace_has_other_member(w.ws, w.uid)? {
+            fold_reason = "Other people are in this workspace. Remove them first, so nobody loses access to these tasks."
+        } else {
+            let rows = workspace_choices_for_user(w.uid)?
+            let keyed: Vec<Keyed> = []
+            for i in 0..rows.len() {
+                let r = rows[i].clone()
+                let first = if r.kind == "personal" { "0" } else { "1" }
+                keyed.push(Keyed { idx: i.to_i64(), k1: first, k2: lower_unicode(r.name), id: r.id })
+            }
+            for idx in keyed_order(keyed) {
+                let r = rows[idx.to_u64()].clone()
+                if r.id == w.ws { continue }
+                match Role.parse(r.role) {
+                    .Some(role) => if role.can_write() {
+                        fold_targets.push(json_obj([("id", json_num(r.id)), ("name", json_str(r.name))]))
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    json_obj([
+        ("statuses", statuses), ("fields", fields), ("saved_filters", saved),
+        ("members", members), ("archived_projects", archived), ("workspaces", workspaces),
+        ("fold_show", json_bool(fold_show)), ("fold_targets", json_list(fold_targets)), ("fold_reason", json_str(fold_reason)),
+    ])
+}
+
+/// The operation `saved_view_delete`.
+pub fn saved_view_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<SavedViewDeleteIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let sf = SavedFilterRow.c()
+    let b = BoardRow.c()
+    let pk = args.pk
+    let owner = sql"SELECT ${b.workspace_id.of("b")} FROM ${SavedFilterRow.table()} sf JOIN ${BoardRow.table()} b ON ${b.id.of("b")} = ${sf.board_id.of("sf")} WHERE ${sf.id.of("sf")} = $pk".scalar_opt<i64>()?
+    if owner != .Some(w.ws) { return json_obj([("ok", "false"), ("auth", "true"), ("not_found", "true")]) }
+    let _ = SavedFilterRow.delete(args.pk)?
+    settings_done("")
+}
+
+/// The operation `web_import`.
+pub fn web_import(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let args = args_as<WebImportIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    if !w.can_write { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
+    let dry_run = args.dry_run ?? true
+    let iargs = json_obj([
+        ("user_id", json_num(w.uid)), ("workspace_id", json_num(w.ws)), ("now", json_str(args.now_iso)),
+        ("source", json_str("web")), ("dry_run", json_bool(dry_run)),
+        ("items_json", json_str(args.items_json)), ("warnings_json", json_str(args.warnings_json)),
+    ])
+    let out = import_calendar(o, iargs)?
+    let .Some(v) = parse_json(out) else { return json_err("import_failed") }
+    let err = str_arg(v, "error", "")
+    if err.len() > 0 { return json_obj([("ok", "false"), ("auth", "true"), ("domain_error", json_str(err))]) }
+    if dry_run {
+        return json_obj([("ok", "true"), ("auth", "true"), ("result", json_str(out)), ("active_name", json_str(w.ws_name)), ("session_changed", "false")])
+    }
+    let summary = str_arg(v, "summary", "")
+    let filename = if args.filename.len() == 0 { "the file" } else { args.filename.clone() }
+    let raw = add_flash(o, w.key, w.raw, "Imported ${filename}: ${summary}.", 25, "success")?
+    let warnings: Vec<std.json.Value> = []
+    let wv = json_at(v, "warnings")
+    if wv is .List { items: xs } { for wi in 0..xs.len() { warnings.push(xs[wi].clone()) } }
+    for i in 0..warnings.len() {
+        if i >= 5 { break }
+        let text = match warnings[i].clone() { .Str { value } => value, _ => "" }
+        raw = add_flash(o, w.key.clone(), raw, text, 30, "warning")?
+    }
+    if warnings.len() > 5 {
+        let extra = warnings.len() - 5
+        raw = add_flash(o, w.key, raw, "…and ${extra} more warnings.", 30, "warning")?
+    }
+    let _ = raw
+    json_obj([("ok", "true"), ("auth", "true"), ("result", json_str(out)), ("session_changed", "true")])
+}
+
+/// The operation `web_export`.
+pub fn web_export(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<WebExportIn>(args_json)?
+    let w = settings_session(o, args.token, args.now_iso)?
+    if !w.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    let eargs = json_obj([("viewer_id", json_num(w.uid)), ("workspace_id", json_num(w.ws))])
+    let out = export_calendar_data(o, eargs)?
+    if !out.starts_with("{\"ok\":true") {
+        let err = str_arg(parse_json(out) ?? std.json.Value.Null, "error", "export_failed")
+        return json_obj([("ok", "false"), ("auth", "true"), ("domain_error", json_str(err))])
+    }
+    let timezone = user_tz(o, w.uid)?
+    json_obj([("ok", "true"), ("auth", "true"), ("result", out), ("timezone", json_str(timezone))])
+}

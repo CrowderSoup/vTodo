@@ -10,7 +10,7 @@ struct ProjectRoute {
     pub pk2: i64 = 0
 }
 
-fn path_id(seg: str) -> i64 { if !is_digits(seg.clone()) { -1 } else { python_int(seg) ?? -1 } }
+fn path_id(seg: str) -> i64 { if !is_ascii_digits(seg) { -1 } else { python_int(seg) ?? -1 } }
 
 fn find_project_route(path: str, method: str) -> Option<ProjectRoute> {
     if !path.ends_with("/") { return .None }
@@ -64,13 +64,13 @@ fn test_fault(req: cf.Request) -> (str, i64) needs { cf.Vars } {
 /// answer got lost is not made twice. None: nothing came back.
 fn page_action_call(ctx: PageCtx, route: ProjectRoute, action: str, params: str, extra: str) -> Option<std.json.Value> needs { Data, cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let args = json_obj([
-        ("action", json_str(action)), ("method", json_str(ctx.method.clone())), ("allow", json_str(route.allow.clone())),
+        ("action", json_str(action)), ("method", json_str(ctx.method)), ("allow", json_str(route.allow)),
         ("pk", json_num(route.pk)), ("pk2", json_num(route.pk2)), ("params", params.clone()), ("extra", extra.clone()),
-        ("token", json_str(ctx.session_token.clone())), ("query", json_str(ctx.query.clone())), ("workspace_header", json_str(ctx.workspace_header.clone())),
-        ("now", json_str(request_time(ctx.req.clone()))), ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
+        ("token", json_str(ctx.session_token)), ("query", json_str(ctx.query)), ("workspace_header", json_str(ctx.workspace_header)),
+        ("now", json_str(request_time(ctx.req))), ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")),
         ("attachments_enabled", json_bool(uploads_enabled())), ("request_id", json_str(new_request_id()?)),
     ])
-    let (fault, times) = test_fault(ctx.req.clone())
+    let (fault, times) = test_fault(ctx.req)
     for i in 0..3 {
         let attempt: i64 = i.to_i64()
         if fault == "before" && attempt < times { continue }
@@ -89,11 +89,11 @@ fn page_action_call(ctx: PageCtx, route: ProjectRoute, action: str, params: str,
 
 /// Django renews the session cookie whenever the session was saved.
 fn answer_cookies(ctx: PageCtx, v: std.json.Value, mut res: cf.Response) {
-    if value_bool(json_at(v, "session_changed")) ?? false { res.headers.add("set-cookie", session_cookie_header(ctx.origin.clone(), ctx.session_token.clone(), ctx.now_ms)) }
+    if value_bool(json_at(v, "session_changed")) ?? false { res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms)) }
 }
 
 fn json_page(ctx: PageCtx, status: u16, v: std.json.Value) -> cf.Response needs { cf.Vars } {
-    text_page(status, python_json(v), "application/json", ctx.origin.clone(), true, true, "")
+    text_page(status, python_json(v), "application/json", ctx.origin, true, true, "")
 }
 
 fn page_json_error(ctx: PageCtx, status: i64, message: str) -> cf.Response needs { cf.Vars } {
@@ -101,21 +101,13 @@ fn page_json_error(ctx: PageCtx, status: i64, message: str) -> cf.Response needs
 }
 
 fn page_action_answer(ctx: PageCtx, route: ProjectRoute, v: std.json.Value) -> cf.Response needs { cf.Vars, cf.Intl } fails { cf.BindingError } {
-    if !answer_is_ok(v.clone()) { return page_login_redirect(ctx.clone()) }
-    let a = json_at(v.clone(), "answer")
-    let kind = str_arg(a.clone(), "kind", "")
-    let status = i64_arg(a.clone(), "status", 200)
-    let res: cf.Response = if kind == "redirect" { page_redirect(iri_to_uri(str_arg(a, "location", "/home/")), ctx.origin.clone()) }
-    else if kind == "go" {
-        // HX-Redirect goes out as it is; only Location is encoded.
-        let to = str_arg(a, "location", "/home/")
-        if ctx.hx_request {
-            let r = hx_go(ctx.clone(), to)
-            r.headers.set("content-type", "text/html; charset=utf-8")
-            r
-        } else { page_redirect(iri_to_uri(to), ctx.origin.clone()) }
-    } else if kind == "allow" {
-        let r = html_page(status.to_u16(), "", ctx.origin.clone(), true)
+    if !answer_is_ok(v) { return page_login_redirect(ctx) }
+    let a = json_at(v, "answer")
+    let kind = str_arg(a, "kind", "")
+    let status = i64_arg(a, "status", 200)
+    let res: cf.Response = if kind == "redirect" { page_redirect(iri_to_uri(str_arg(a, "location", "/home/")), ctx.origin) }
+    else if kind == "allow" {
+        let r = html_page(status.to_u16(), "", ctx.origin, true)
         r.headers.set("allow", str_arg(a, "allow", ""))
         r
     } else if kind == "files" || kind == "comments" {
@@ -127,46 +119,46 @@ fn page_action_answer(ctx: PageCtx, route: ProjectRoute, v: std.json.Value) -> c
         let html = app_page(ctx, "New workspace — vTodo", read_as(json_at(a, "shell"))?, read_as(json_at(a, "user"))?) { v =>
             new_workspace_view(str_arg(a, "name", ""), str_arg(a, "error", ""), mut v)
         }
-        let r = html_page(200, html, ctx.origin.clone(), true)
+        let r = html_page(200, html, ctx.origin, true)
         // The page holds the token, so Django renews its cookie too.
         r
-    } else if status == 403 { html_page(403, forbidden_page(), ctx.origin.clone(), true) }
-    else { html_page(404, not_found_page(), ctx.origin.clone(), true) }
-    answer_cookies(ctx.clone(), v, mut res)
+    } else if status == 403 { html_page(403, forbidden_page(), ctx.origin, true) }
+    else { html_page(404, not_found_page(), ctx.origin, true) }
+    answer_cookies(ctx, v, mut res)
     res
 }
 
 /// Every address of this package, or None for all others.
 pub fn projects_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl, cf.Fetch } fails { cf.BindingError } {
-    let verb = std.text.ascii_lower_str(req.method.clone())
+    let verb = std.text.ascii_lower_str(req.method)
     let real: str = if verb == "head" { "HEAD" } else if verb == "options" { "OPTIONS" } else { method.clone() }
     if !path.ends_with("/") {
         // Django's APPEND_SLASH: whatever the method, before anything else.
         if find_project_route("${path}/", real) is .None { return .None }
-        let query = cf.Request.query_string(req.clone())
+        let query = cf.Request.query_string(req)
         let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
         res.headers.set("location", if query.len() > 0 { "${path}/?${query}" } else { "${path}/" })
         res.headers.set("content-type", "text/html; charset=utf-8")
         res.headers.set("content-length", "0")
         set_vary(mut res, true, false, false)
-        security_headers(mut res, origin.clone(), false)
+        security_headers(mut res, origin, false)
         return .Some(res)
     }
-    let .Some(route) = find_project_route(path.clone(), real.clone()) else { return .None }
+    let .Some(route) = find_project_route(path, real) else { return .None }
     if real != "GET" && real != "HEAD" && real != "OPTIONS" && real != "TRACE" {
-        if !from_this_site(req, origin) { return .Some(refused_page(origin.clone())?) }
+        if !from_this_site(req, origin) { return .Some(refused_page(origin)) }
     }
-    let ctx = page_ctx(req, origin, path, real)?
+    let ctx = page_ctx(req, origin, path, real)
     if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
     let params = "{}"
     if real == "POST" && route.action != "att_start" {
         let ct = std.text.ascii_lower_str(req.header("content-type") ?? "")
-        if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") { params = form_params(form_text(req.clone())) }
+        if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") { params = form_params(form_text(req)) }
     }
     if route.action.starts_with("att_") { return .Some(attachment_answer(ctx, route, params)?) }
-    let extra = json_obj([("referer", json_str(ctx.referer.clone()))])
-    let .Some(v) = page_action_call(ctx.clone(), route.clone(), route.action.clone(), params, extra)? else { return .Some(busy_page(ctx)) }
-    if route.action == "ws_fold" && answer_is_ok(v.clone()) {
+    let extra = json_obj([("referer", json_str(ctx.referer))])
+    let .Some(v) = page_action_call(ctx, route, route.action, params, extra)? else { return .Some(busy_page(ctx)) }
+    if route.action == "ws_fold" && answer_is_ok(v) {
         // The folded workspace's own files go now; a failure stays queued for the timer.
         let _ = try { process_outbox()? } catch { _ => 0 }
     }

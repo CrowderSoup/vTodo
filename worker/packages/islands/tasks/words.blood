@@ -1,0 +1,247 @@
+/// Words and dates that the island draws, on the server and in the browser.
+namespace islands.tasks
+
+/// The s of "2 tasks".
+pub fn s_if(n: i64) -> str { if n == 1 { "" } else { "s" } }
+
+/// The first letter of a name, for an avatar.
+pub fn initial(name: str) -> str {
+    for c in name.chars() {
+        let one: str = ""
+        one.push_scalar(c)
+        return one.upper()
+    }
+    ""
+}
+
+/// Whether one date, like 2026-12-30, is before another.
+pub fn before(date: str, other: str) -> bool { date < other }
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn digits_at(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() { return .None }
+    let v: i64 = 0
+    for i in 0..n {
+        let c = s.byte(at + i)
+        if c < 48 || c > 57 { return .None }
+        v = v * 10 + (c - 48).to_i64()
+    }
+    .Some(v)
+}
+
+fn is_leap_year(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { return if is_leap_year(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+pub fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn parse_date(s: str) -> (bool, i64, i64, i64) {
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return (false, 0, 0, 0) }
+    let .Some(y) = digits_at(s, 0, 4) else { return (false, 0, 0, 0) }
+    let .Some(m) = digits_at(s, 5, 2) else { return (false, 0, 0, 0) }
+    let .Some(d) = digits_at(s, 8, 2) else { return (false, 0, 0, 0) }
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { return (false, 0, 0, 0) }
+    (true, y, m, d)
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+fn months_short(m: i64) -> str {
+    if m == 1 { "Jan" } else if m == 2 { "Feb" } else if m == 3 { "Mar" } else if m == 4 { "Apr" }
+    else if m == 5 { "May" } else if m == 6 { "Jun" } else if m == 7 { "Jul" } else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" } else if m == 10 { "Oct" } else if m == 11 { "Nov" } else { "Dec" }
+}
+
+/// A date in words. "" when `date` isn't one.
+pub struct DateWords {
+    pub weekday: str = ""
+    pub month: str = ""
+    pub day: i64 = 0
+    pub year: i64 = 0
+}
+
+pub fn date_words(date: str) -> DateWords {
+    let (ok, year, month, day) = parse_date(date)
+    if !ok { return DateWords {} }
+    // 1 January 1970 was a Thursday.
+    let weekday = ((days_from_date(year, month, day) + 3) % 7 + 7) % 7
+    DateWords { weekday: WEEKDAYS[weekday.to_u64()].clone(), month: MONTHS[(month - 1).to_u64()].clone(), day, year }
+}
+
+/// Django's short_date filter: "Nov 1", or "Nov 1, 2025" when another year.
+pub fn short_date(date_s: str, today: str) -> str {
+    let (ok, y, m, d) = parse_date(date_s)
+    if !ok { return date_s.clone() }
+    let (tok, ty, _, _) = parse_date(today)
+    let base = "${months_short(m)} $d"
+    if tok && y != ty { return "${base}, $y" }
+    base
+}
+
+/// Wednesday, December 30, 2026
+pub fn long_date(date: str) -> str {
+    let d = date_words(date)
+    if d.day == 0 { "" } else { "${d.weekday}, ${d.month} ${d.day}, ${d.year}" }
+}
+
+/// Django's time:'g:i A' for a stored wall-clock due_time.
+pub fn time_label(time_s: str) -> str {
+    if time_s.len() < 4 { return time_s.clone() }
+    let .Some(h) = digits_at(time_s, 0, 2) else { return time_s.clone() }
+    if time_s.byte(2) != ':' { return time_s.clone() }
+    let .Some(mi) = digits_at(time_s, 3, 2) else { return time_s.clone() }
+    let h12: i64 = if h % 12 == 0 { 12 } else { h % 12 }
+    let ampm = if h < 12 { "AM" } else { "PM" }
+    "${h12}:${two_digits(mi)} ${ampm}"
+}
+
+pub fn blocked_text(count: i64) -> str { "Blocked by $count open task${s_if(count)}" }
+
+/// Python str(value) for a JSON field value.
+pub fn json_python_text(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { .. } => "[]",
+        .Object { .. } => "{}",
+    }
+}
+
+pub fn json_find(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    .None
+}
+
+pub fn field_value_of(task: Task, key: str) -> Option<std.json.Value> {
+    match try { std.json.Value.parse(task.field_values)? } {
+        .Ok(doc) => json_find(doc, key),
+        .Err(_) => .None,
+    }
+}
+
+pub fn field_reason_of(task: Task, key: str) -> str {
+    match try { std.json.Value.parse(task.field_reasons)? } {
+        .Ok(doc) => match json_find(doc, key) {
+            .Some(.Str { value }) => value,
+            _ => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+pub fn field_token(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "",
+        .Some(.Null) => "",
+        .Some(.Bool { value }) => if value { "yes" } else { "False" },
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+pub fn person_name(people: Vec<Person>, id: i64) -> str {
+    for u in people {
+        if u.id == id {
+            if u.display_name.len() > 0 { return u.display_name.clone() }
+            return u.username.clone()
+        }
+    }
+    ""
+}
+
+pub fn status_of(statuses: Vec<Status>, slug: str) -> Option<Status> {
+    for s in statuses { if s.slug == slug { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn project_of(projects: Vec<Project>, id: i64) -> Option<Project> {
+    if id <= 0 { return .None }
+    for p in projects { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn field_option(f: Field, id: str) -> Option<FieldOption> {
+    for o in f.options { if o.id == id { return .Some(o.clone()) } }
+    .None
+}
+
+/// The text of one of the workspace's fields, as a card shows it.
+pub fn field_text(f: Field, v: std.json.Value, people: Vec<Person>) -> str {
+    match v {
+        .Null => return "",
+        _ => {},
+    }
+    if f.kind == "select" {
+        let id = match v.clone() { .Str { value } => value, .Number { value } => value.text, _ => "" }
+        match field_option(f, id) { .Some(o) => return o.label, .None => return "" }
+    }
+    if f.kind == "person" {
+        let id: i64 = match v {
+            .Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => 0 },
+            .Str { value } => try { std.num.parse_i64(value)? } catch { _ => 0 },
+            _ => 0,
+        }
+        if id > 0 { return person_name(people, id) }
+        return ""
+    }
+    if f.kind == "checkbox" {
+        let yes = match v {
+            .Bool { value } => value,
+            .Number { value } => value.text != "0" && value.text.len() > 0,
+            .Str { value } => value.len() > 0,
+            _ => false,
+        }
+        return if yes { "Yes" } else { "" }
+    }
+    json_python_text(v)
+}
+
+/// A task's value in one of the workspace's own fields, as it is shown.
+pub struct FieldText {
+    pub name: str = ""
+    pub kind: str = ""
+    pub label: str = ""
+    pub color: str = ""
+    pub ask_reason: bool = false
+    pub reason: str = ""
+}
+
+pub fn fields_of(task: Task, fields: Vec<Field>, people: Vec<Person>) -> Vec<FieldText> {
+    let out: Vec<FieldText> = []
+    if task.field_values == "{}" { return out }
+    for f in fields {
+        let key = "f${f.id}"
+        let value = field_value_of(task.clone(), key) ?? std.json.Value.Null
+        let label = field_text(f, value, people.clone())
+        if label.len() == 0 { continue }
+        let color = if f.kind == "select" && field_option(f, json_python_text(value)) is .Some(o) { o.color } else { "" }
+        out.push(FieldText { name: f.name.clone(), kind: f.kind.clone(), label, color, ask_reason: f.ask_reason, reason: field_reason_of(task.clone(), key) })
+    }
+    out
+}
+
+/// The name of where the page is: a project, the Inbox or the whole workspace.
+pub fn page_place(page: Page) -> str {
+    if page.current_project_id > 0 {
+        for p in page.projects { if p.id == page.current_project_id { return p.name.clone() } }
+    }
+    if page.project_scope == "inbox" { return "Inbox" }
+    page.active_workspace_name.clone()
+}

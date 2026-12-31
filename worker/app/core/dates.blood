@@ -2,22 +2,15 @@
 namespace vtodo
 
 pub fn lower_unicode(s: str) -> str {
-    let out: str = ""
-    for c in s.chars() { out.push_scalar(std.text.lower_char(c)) }
-    out
+    let parts = [std.text.from_scalar(std.text.lower_char(c)) for c in s.chars()]
+    std.text.join(parts, "")
 }
 
 pub fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 pub fn digits_at(s: str, at: u64, n: u64) -> Option<i64> {
-    if at + n > s.len() { return .None }
-    let v: i64 = 0
-    for i in 0..n {
-        let c = s.byte(at + i)
-        if c < 48 || c > 57 { return .None }
-        v = v * 10 + (c - 48).to_i64()
-    }
-    .Some(v)
+    if !is_ascii_digits_at(s, at, at + n) { return .None }
+    parse_ascii_i64(s[at..at + n].clone())
 }
 
 pub fn is_leap_year(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
@@ -53,28 +46,27 @@ pub fn date_from_days(z_in: i64) -> (i64, i64, i64) {
 
 pub fn parse_date(s: str) -> (bool, i64, i64, i64) {
     if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return (false, 0, 0, 0) }
-    let .Some(y) = digits_at(s.clone(), 0, 4) else { return (false, 0, 0, 0) }
-    let .Some(m) = digits_at(s.clone(), 5, 2) else { return (false, 0, 0, 0) }
-    let .Some(d) = digits_at(s.clone(), 8, 2) else { return (false, 0, 0, 0) }
+    let .Some(y) = digits_at(s, 0, 4) else { return (false, 0, 0, 0) }
+    let .Some(m) = digits_at(s, 5, 2) else { return (false, 0, 0, 0) }
+    let .Some(d) = digits_at(s, 8, 2) else { return (false, 0, 0, 0) }
     if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { return (false, 0, 0, 0) }
     (true, y, m, d)
 }
 
 pub fn tz_name(tz: str) -> str needs { cf.Intl } {
-    if tz.len() == 0 { return "UTC".clone() }
-    if zone_valid(tz.clone()) { return tz.clone() }
-    "UTC".clone()
+    if tz.len() == 0 { return "UTC" }
+    if zone_valid(tz) { return tz.clone() }
+    "UTC"
 }
 
 /// The user's local date as YYYY-MM-DD at the fixed clock.
-pub fn today_in(tz: str, now_ms: i64) -> str needs { cf.Intl } fails { cf.BindingError } {
+pub fn today_in(tz: str, now_ms: i64) -> str needs { cf.Intl } {
     let zone = tz_name(tz)
     let sec = now_ms / 1000
     let wall = try { epoch_to_wall(zone, sec)? } catch { cf.BindingError { .. } => {
-        try { epoch_to_wall("UTC", sec)? } catch { cf.BindingError { .. } => return "1970-01-01".clone() }
+        try { epoch_to_wall("UTC", sec)? } catch { cf.BindingError { .. } => return "1970-01-01" }
     } }
-    // wall is YYYY-MM-DDTHH:MM:SS
-    if wall.len() >= 10 { wall[0..10].clone() } else { wall.clone() }
+    if wall.len() >= 10 { wall[0..10].clone() } else { wall }
 }
 
 pub fn date_add_days(date_s: str, days: i64) -> str {
@@ -105,7 +97,7 @@ pub fn http_date(epoch_sec: i64) -> str {
     "${wd}, ${two_digits(d)} ${months_short(m)} ${y} ${two_digits(tod / 3600)}:${two_digits((tod % 3600) / 60)}:${two_digits(tod % 60)} GMT"
 }
 
-/// Django's short_date filter: "Nov 1", or "Nov 1, 2025" when another year.
+/// A short date: "Nov 1", or "Nov 1, 2025" when another year.
 pub fn short_date(date_s: str, today: str) -> str {
     let (ok, y, m, d) = parse_date(date_s)
     if !ok { return date_s.clone() }
@@ -115,10 +107,10 @@ pub fn short_date(date_s: str, today: str) -> str {
     base
 }
 
-/// Django's time:'g:i A' for a stored wall-clock due_time.
+/// A stored wall-clock due_time as "g:i A".
 pub fn time_label(time_s: str) -> str {
     if time_s.len() < 4 { return time_s.clone() }
-    let .Some(h) = digits_at(time_s.clone(), 0, 2) else { return time_s.clone() }
+    let .Some(h) = digits_at(time_s, 0, 2) else { return time_s.clone() }
     if time_s.byte(2) != ':' { return time_s.clone() }
     let .Some(mi) = digits_at(time_s, 3, 2) else { return time_s.clone() }
     let h12: i64 = if h % 12 == 0 { 12 } else { h % 12 }
@@ -129,20 +121,16 @@ pub fn time_label(time_s: str) -> str {
 /// Compare two ISO timestamps (YYYY-MM-DDTHH:MM:SS[.ffffff][Z|+00:00]).
 pub fn timestamp_key(s: str) -> str {
     if s.len() < 19 { return s.clone() }
-    let mut_out = s[0..10].clone()
-    mut_out.push(" ")
-    mut_out.push(s[11..19].clone())
-    if s.len() > 20 && s.byte(19) == '.' {
-        let mut_frac = ""
-        let mut_i: u64 = 20
-        while mut_i < s.len() && mut_frac.len() < 6 {
-            let c = s.byte(mut_i)
-            if c < 48 || c > 57 { break }
-            mut_frac.push(s[mut_i..mut_i + 1].clone())
-            mut_i += 1
-        }
-        while mut_frac.len() > 0 && mut_frac.byte(mut_frac.len() - 1) == 48 { mut_frac = mut_frac[0..mut_frac.len() - 1].clone() }
-        if mut_frac.len() > 0 { mut_out.push("."); mut_out.push(mut_frac.clone()) }
+    let base = "${s[0..10]} ${s[11..19]}"
+    if s.len() <= 20 || s.byte(19) != '.' { return base }
+    let frac = ""
+    let at: u64 = 20
+    while at < s.len() && frac.len() < 6 {
+        let c = s.byte(at)
+        if c < 48 || c > 57 { break }
+        frac.push(s[at..at + 1].clone())
+        at += 1
     }
-    mut_out
+    while frac.ends_with("0") { frac = frac[0..frac.len() - 1].clone() }
+    if frac.len() == 0 { base } else { "${base}.${frac}" }
 }

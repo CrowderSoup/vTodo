@@ -1,437 +1,393 @@
-/// Workspaces, members, boards, projects and statuses, and which files to delete with them.
+/// Workspaces, their members and everything that goes when a workspace does.
 namespace vtodo
 
-pub fn color_names() -> Vec<str> { ["marigold", "teal", "copper", "rose", "plum", "sky", "sage", "slate"] }
-
-priv fn collapse_spaces(s: str) -> str {
-    let out: str = ""
-    let gap: bool = false
-    for c in s.chars() {
-        if c == 32 || c == 9 || c == 10 || c == 13 {
-            if out.len() > 0 { gap = true }
-        } else {
-            if gap { out.push(" "); gap = false }
-            out.push_scalar(c)
-        }
-    }
-    out
+@derive(std.Json)
+struct CreateHumanIn {
+    pub id: i64 = 0
+    pub username: str = ""
+    pub display_name: str = ""
+    pub timezone: str = "UTC"
+    pub now: str = ""
 }
 
-pub fn provision_children(o: cf.Durable, workspace_id: i64, creator_id: i64, board_name: str, now: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
-    o.exec("INSERT INTO boards_board (name, created_at, workspace_id, user_id) VALUES (?,?,?,?)", [text_value(board_name.clone()), text_value(now.clone()), int_value(workspace_id), int_value(creator_id)])?
+@derive(std.Json)
+struct CreateSharedIn {
+    pub owner_id: i64 = 0
+    pub name: str = ""
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct AddMemberIn {
+    pub workspace_id: i64 = 0
+    pub user_id: i64 = 0
+    pub role: str = ""
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct SetRoleIn {
+    pub workspace_id: i64 = 0
+    pub user_id: i64 = 0
+    pub role: str = ""
+}
+
+@derive(std.Json)
+struct RemoveMemberIn {
+    pub workspace_id: i64 = 0
+    pub user_id: i64 = 0
+}
+
+@derive(std.Json)
+struct DeleteWorkspaceIn {
+    pub workspace_id: i64 = 0
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct HandoffUserIn {
+    pub user_id: i64 = 0
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct TestAddTaskIn {
+    pub workspace_id: i64 = 0
+    pub title: str = ""
+    pub user_id: i64 = 0
+    pub project_id: i64 = 0
+    pub now: str = ""
+    pub seq: str = "0"
+    pub assignee_id: i64 = 0
+    pub claimed_by_id: i64 = 0
+    pub claim_expires_at: str = ""
+}
+
+@derive(std.Json)
+struct WorkspaceIdIn {
+    pub workspace_id: i64 = 0
+}
+
+@derive(std.Json)
+struct TestAddAttachmentIn {
+    pub workspace_id: i64 = 0
+    pub task_id: i64 = 0
+    pub file_id: str = ""
+    pub vupload_owner: Option<str> = .None
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct TestAddSavedFilterIn {
+    pub workspace_id: i64 = 0
+    pub name: str = "View"
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct TestAddAgentIn {
+    pub id: i64 = 0
+    pub parent_id: i64 = 0
+    pub username: str = "agent"
+    pub now: str = ""
+}
+
+@derive(std.Json)
+struct EffectiveMembershipsIn {
+    pub user_id: i64 = 0
+}
+
+@derive(std.Json)
+struct ResolveWorkspaceIn {
+    pub user_id: i64 = 0
+    pub stored_workspace_id: i64 = 0
+}
+
+struct WorkspaceDeletion {
+    queued: i64
+    moved_away: bool
+}
+
+/// Makes a new workspace's board and four fixed statuses, then its default fields.
+pub fn provision_children(o: cf.Durable, workspace_id: i64, creator_id: i64, board_name: str, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let _ = insert_workspace_board(board_name, now, workspace_id, creator_id)?
     let defs: Vec<(str, str, i64, bool)> = [("Backlog","backlog",0,false), ("To Do","todo",1,false), ("In Progress","in_progress",2,false), ("Done","done",3,true)]
     for d in defs {
-        let done_i: i64 = if d.3 { 1 } else { 0 }
-        o.exec("INSERT INTO tasks_taskstatus (name, slug, \"order\", color, is_done, workspace_id, user_id) VALUES (?,?,?,?,?,?,?)", [text_value(d.0), text_value(d.1), cf.Value.Int { value: d.2 }, text_value(""), cf.Value.Int { value: done_i }, int_value(workspace_id), int_value(creator_id)])?
+        let _ = insert_workspace_status(workspace_id, creator_id, d.0, d.1, d.2, d.3)?
     }
-    add_default_fields(o, workspace_id, now)?
+    let _ = add_default_fields(workspace_id, now)?
     4
 }
 
-priv fn user_exists(o: cf.Durable, user_id: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id FROM users_user WHERE id = ?", [int_value(user_id)])?
-    rows.len() > 0
-}
-
-priv fn ws_row(o: cf.Durable, workspace_id: i64) -> Option<cf.Row> needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id, name, kind, owner_id FROM workspaces_workspace WHERE id = ?", [int_value(workspace_id)])?
-    if rows.len() == 0 { return .None }
-    .Some(rows[0].clone())
-}
-
-pub fn create_human(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "id", 0)
-    let username = str_arg(args.clone(), "username", "").trim()
-    let display = str_arg(args.clone(), "display_name", "")
-    let tz = str_arg(args.clone(), "timezone", "UTC")
-    let now = str_arg(args.clone(), "now", "")
-    if id <= 0 || username.len() == 0 || std.text.char_count(username.clone()) > 64 { return json_err("bad_user") }
-    let existing = o.sql("SELECT id FROM users_user WHERE id = ? OR username = ?", [int_value(id), text_value(username.clone())])?
-    if existing.len() > 0 { return json_err("user_exists") }
-    o.exec("INSERT INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [int_value(id), text_value(""), cf.Value.Null, cf.Value.Int { value: 0 }, text_value(username), text_value(display), text_value(""), cf.Value.Int { value: 1 }, cf.Value.Int { value: 0 }, text_value(now.clone()), text_value(tz), text_value("human"), cf.Value.Null])?
-    o.exec("INSERT INTO workspaces_workspace (name, kind, created_at, owner_id) VALUES (?,?,?,?)", [text_value("Personal"), text_value("personal"), text_value(now.clone()), int_value(id)])?
-    let ws = last_row_id(o)?
-    o.exec("INSERT INTO workspaces_membership (role, joined_at, user_id, workspace_id) VALUES (?,?,?,?)", [text_value("owner"), text_value(now.clone()), int_value(id), int_value(ws)])?
-    let _ = provision_children(o, ws, id, "My Board", now.clone())?
-    json_ok([("user_id", json_num(id)), ("workspace_id", json_num(ws))])
-}
-
-pub fn create_shared(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let owner = i64_arg(args.clone(), "owner_id", 0)
-    let name = python_strip(str_arg(args.clone(), "name", ""))
-    let now = str_arg(args.clone(), "now", "")
-    if name.len() == 0 || std.text.char_count(name.clone()) > 255 { return json_err("bad_name") }
-    if !user_exists(o, owner)? { return json_err("user_not_found") }
-    o.exec("INSERT INTO workspaces_workspace (name, kind, created_at, owner_id) VALUES (?,?,?,?)", [text_value(name.clone()), text_value("shared"), text_value(now.clone()), cf.Value.Null])?
-    let ws = last_row_id(o)?
-    o.exec("INSERT INTO workspaces_membership (role, joined_at, user_id, workspace_id) VALUES (?,?,?,?)", [text_value("owner"), text_value(now.clone()), int_value(owner), int_value(ws)])?
-    let _ = provision_children(o, ws, owner, name.clone(), now)?
-    json_ok([("workspace_id", json_num(ws))])
-}
-
-priv fn is_role(role: str) -> bool { role == "owner" || role == "member" || role == "viewer" }
-
-priv fn other_owner(o: cf.Durable, ws: i64, user_id: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id FROM workspaces_membership WHERE workspace_id = ? AND role = 'owner' AND user_id <> ? LIMIT 1", [int_value(ws), int_value(user_id)])?
-    rows.len() > 0
-}
-
-pub fn add_member(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let role = str_arg(args.clone(), "role", "")
-    let now = str_arg(args.clone(), "now", "")
-    let .Some(wrow) = ws_row(o, ws)? else { return json_err("workspace_not_found") }
-    if wrow.text("kind") != "shared" { return json_err("not_shared") }
-    if !is_role(role.clone()) { return json_err("bad_role") }
-    if !user_exists(o, user)? { return json_err("user_not_found") }
-    let existing = o.sql("SELECT id, role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ?", [int_value(ws), int_value(user)])?
-    if existing.len() > 0 {
-        let old = existing[0].text("role")
-        if old == role { return json_ok([("member_id", json_num(existing[0].int("id"))), ("changed", "false")]) }
-        if old == "owner" && role != "owner" && !other_owner(o, ws, user)? { return json_err("last_owner") }
-        o.exec("UPDATE workspaces_membership SET role = ? WHERE id = ?", [text_value(role.clone()), int_value(existing[0].int("id"))])?
-        return json_ok([("member_id", json_num(existing[0].int("id"))), ("changed", "true")])
+/// The operation `create_human`.
+pub fn create_human(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<CreateHumanIn>(args_json)?
+    let id = args.id
+    let username = args.username.trim()
+    let display = args.display_name
+    let timezone = args.timezone
+    let now = args.now
+    if id <= 0 || username.len() == 0 || std.text.char_count(username) > 64 { return json_err("bad_user") }
+    if workspace_user_taken(id, username)? { return json_err("user_exists") }
+    let person = PersonRow {
+        id: id, password: "", last_login: .None, is_superuser: false, username: username,
+        display_name: display, avatar_url: "", is_active: true, is_staff: false,
+        date_joined: now.clone(), timezone: timezone, kind: "human", parent_id: .None,
     }
-    o.exec("INSERT INTO workspaces_membership (role, joined_at, user_id, workspace_id) VALUES (?,?,?,?)", [text_value(role), text_value(now), int_value(user), int_value(ws)])?
-    json_ok([("member_id", json_num(last_row_id(o)?)), ("changed", "true")])
+    let _ = PersonRow.insert(person)?
+    let workspace_id = insert_workspace("Personal", "personal", now, .Some(id))?
+    let _ = insert_membership(Role.Owner, now, id, workspace_id)?
+    let _ = provision_children(o, workspace_id, id, "My Board", now)?
+    json_ok([("user_id", json_num(id)), ("workspace_id", json_num(workspace_id))])
 }
 
-pub fn set_role(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let role = str_arg(args.clone(), "role", "")
-    if !is_role(role.clone()) { return json_err("bad_role") }
-    let existing = o.sql("SELECT id, role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ?", [int_value(ws), int_value(user)])?
-    if existing.len() == 0 { return json_err("not_member") }
-    let old = existing[0].text("role")
-    if old == "owner" && role != "owner" && !other_owner(o, ws, user)? { return json_err("last_owner") }
-    o.exec("UPDATE workspaces_membership SET role = ? WHERE id = ?", [text_value(role), int_value(existing[0].int("id"))])?
-    json_ok([("member_id", json_num(existing[0].int("id")))])
+/// The operation `create_shared`.
+pub fn create_shared(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<CreateSharedIn>(args_json)?
+    let owner = args.owner_id
+    let name = python_strip(args.name)
+    let now = args.now
+    if name.len() == 0 || std.text.char_count(name) > 255 { return json_err("bad_name") }
+    if !workspace_user_exists(owner)? { return json_err("user_not_found") }
+    let workspace_id = insert_workspace(name, "shared", now, .None)?
+    let _ = insert_membership(Role.Owner, now, owner, workspace_id)?
+    let _ = provision_children(o, workspace_id, owner, name, now)?
+    json_ok([("workspace_id", json_num(workspace_id))])
 }
 
-pub fn remove_member(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let existing = o.sql("SELECT id, role FROM workspaces_membership WHERE workspace_id = ? AND user_id = ?", [int_value(ws), int_value(user)])?
-    if existing.len() == 0 { return json_err("not_member") }
-    let old = existing[0].text("role")
-    if old == "owner" && !other_owner(o, ws, user)? { return json_err("last_owner") }
-    o.exec("DELETE FROM workspaces_membership WHERE id = ?", [int_value(existing[0].int("id"))])?
+/// The operation `add_member`.
+pub fn add_member(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<AddMemberIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let user_id = args.user_id
+    let .Some(workspace) = WorkspaceRow.find(workspace_id)? else { return json_err("workspace_not_found") }
+    if workspace.kind != "shared" { return json_err("not_shared") }
+    let .Some(role) = Role.parse(args.role) else { return json_err("bad_role") }
+    if !workspace_user_exists(user_id)? { return json_err("user_not_found") }
+    let .Some(existing) = memberships_of_workspace_user(workspace_id, user_id)? else {
+        let member_id = insert_membership(role, args.now, user_id, workspace_id)?
+        return json_ok([("member_id", json_num(member_id)), ("changed", "true")])
+    }
+    let old_role = Role.parse(existing.role)
+    if old_role == .Some(role) { return json_ok([("member_id", json_num(existing.id)), ("changed", "false")]) }
+    if old_role is .Some(.Owner) && !(role is .Owner) && !workspace_has_other_owner(workspace_id, user_id)? {
+        return json_err("last_owner")
+    }
+    let _ = update_membership_role(existing.id, role)?
+    json_ok([("member_id", json_num(existing.id)), ("changed", "true")])
+}
+
+/// The operation `set_role`.
+pub fn set_role(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<SetRoleIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let user_id = args.user_id
+    let .Some(role) = Role.parse(args.role) else { return json_err("bad_role") }
+    let .Some(existing) = memberships_of_workspace_user(workspace_id, user_id)? else { return json_err("not_member") }
+    let old_role = Role.parse(existing.role)
+    if old_role is .Some(.Owner) && !(role is .Owner) && !workspace_has_other_owner(workspace_id, user_id)? {
+        return json_err("last_owner")
+    }
+    let _ = update_membership_role(existing.id, role)?
+    json_ok([("member_id", json_num(existing.id))])
+}
+
+/// The operation `remove_member`.
+pub fn remove_member(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<RemoveMemberIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let user_id = args.user_id
+    let .Some(existing) = memberships_of_workspace_user(workspace_id, user_id)? else { return json_err("not_member") }
+    let old_role = Role.parse(existing.role)
+    if old_role is .Some(.Owner) && !workspace_has_other_owner(workspace_id, user_id)? {
+        return json_err("last_owner")
+    }
+    let _ = MembershipRow.delete(existing.id)?
     json_ok([("removed", "1")])
 }
 
-priv fn name_taken(o: cf.Durable, ws: i64, name: str, exclude_id: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id, name FROM tasks_project WHERE workspace_id = ? AND is_archived = 0 AND id <> ?", [int_value(ws), int_value(exclude_id)])?
-    let want = fold_case(name.clone())
-    for r in rows {
-        if fold_case(r.text("name")) == want { return true }
-    }
-    false
-}
-
-priv fn clean_project_name(raw: str) -> str {
-    collapse_spaces(raw)
-}
-
-pub fn create_project(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let name = clean_project_name(str_arg(args.clone(), "name", ""))
-    let now = str_arg(args.clone(), "now", "")
-    let creator = i64_arg(args.clone(), "created_by_id", 0)
-    if ws == 0 || ws_row(o, ws)? is .None { return json_err("workspace_not_found") }
-    if name.len() == 0 { return json_err("name_required") }
-    if std.text.char_count(name.clone()) > 100 { return json_err("name_too_long") }
-    if name_taken(o, ws, name.clone(), 0)? { return json_obj([("ok","false"),("error",json_str("project_exists")),("message",json_str("There's already a project called ${name}."))]) }
-    let mut_color = fold_case(str_arg(args.clone(), "color", "").trim())
-    if mut_color.len() == 0 { mut_color = next_color(o, ws)? }
-    if !is_color(mut_color.clone()) { return json_err("bad_color") }
-    o.exec("INSERT INTO tasks_project (workspace_id, name, color, is_archived, created_by_id, created_at) VALUES (?,?,?,?,?,?)", [int_value(ws), text_value(name.clone()), text_value(mut_color.clone()), cf.Value.Int { value: 0 }, int_value(creator), text_value(now)])?
-    let id = last_row_id(o)?
-    json_ok([("project_id", json_num(id)), ("name", json_str(name)), ("color", json_str(mut_color))])
-}
-
-priv fn is_color(color: str) -> bool {
-    for c in color_names() { if c == color { return true } }
-    false
-}
-
-priv fn next_color(o: cf.Durable, ws: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let palette = color_names()
-    let mut_best: str = palette[0].clone()
-    let mut_best_n: i64 = 999999
-    for c in palette {
-        let rows = o.sql("SELECT count(*) AS n FROM tasks_project WHERE workspace_id = ? AND is_archived = 0 AND color = ?", [int_value(ws), text_value(c.clone())])?
-        let n: i64 = if rows.len() > 0 { rows[0].int("n") } else { 0 }
-        if n < mut_best_n { mut_best_n = n; mut_best = c.clone() }
-    }
-    mut_best
-}
-
-pub fn update_project(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "project_id", 0)
-    let rows = o.sql("SELECT id, workspace_id, name, color, is_archived FROM tasks_project WHERE id = ?", [int_value(id)])?
-    if rows.len() == 0 { return json_err("project_not_found") }
-    let ws = rows[0].int("workspace_id")
-    let mut_name = rows[0].text("name")
-    let mut_color = rows[0].text("color")
-    let mut_arch = rows[0].int("is_archived") != 0
-    let name_supplied = has_arg(args.clone(), "name")
-    let arch_supplied = has_arg(args.clone(), "is_archived")
-    if name_supplied {
-        let n = clean_project_name(str_arg(args.clone(), "name", ""))
-        if n.len() == 0 { return json_err("name_required") }
-        if std.text.char_count(n.clone()) > 100 { return json_err("name_too_long") }
-        mut_name = n
-        if name_taken(o, ws, mut_name.clone(), id)? {
-            return json_obj([("ok","false"),("error",json_str("project_exists")),("message",json_str("There's already a project called ${mut_name}."))])
-        }
-    }
-    if has_arg(args.clone(), "color") {
-        let c = fold_case(str_arg(args.clone(), "color", "").trim())
-        if c.len() > 0 {
-            if !is_color(c.clone()) { return json_err("bad_color") }
-            mut_color = c
-        }
-    }
-    if arch_supplied {
-        match json_find(args.clone(), "is_archived") { .Some(v) => mut_arch = value_bool(v) ?? mut_arch, .None => {} }
-    }
-    if arch_supplied && !mut_arch && name_taken(o, ws, mut_name.clone(), id)? {
-        return json_obj([("ok","false"),("error",json_str("project_exists")),("message",json_str("There's already a project called ${mut_name}. Rename one first."))])
-    }
-    let arch_i: i64 = if mut_arch { 1 } else { 0 }
-    o.exec("UPDATE tasks_project SET name = ?, color = ?, is_archived = ? WHERE id = ?", [text_value(mut_name.clone()), text_value(mut_color.clone()), cf.Value.Int { value: arch_i }, int_value(id)])?
-    json_ok([("project_id", json_num(id)), ("name", json_str(mut_name)), ("color", json_str(mut_color)), ("is_archived", json_bool(mut_arch))])
-}
-
-pub fn delete_project(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "project_id", 0)
-    let rows = o.sql("SELECT id FROM tasks_project WHERE id = ?", [int_value(id)])?
-    if rows.len() == 0 { return json_err("project_not_found") }
-    o.exec("UPDATE tasks_task SET project_id = NULL WHERE project_id = ?", [int_value(id)])?
-    let moved = changed_rows(o)?
-    o.exec("DELETE FROM tasks_project WHERE id = ?", [int_value(id)])?
-    json_ok([("project_id", json_num(id)), ("moved_to_inbox", json_num(moved))])
-}
-
-pub fn delete_workspace(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let now = str_arg(args.clone(), "now", "")
-    let .Some(wrow) = ws_row(o, ws)? else { return json_err("workspace_not_found") }
-    let owner = "workspace:${ws}"
-    let moved_rows = o.sql("SELECT id FROM attachments_attachment WHERE vupload_owner = ? AND workspace_id <> ? LIMIT 1", [text_value(owner.clone()), int_value(ws)])?
-    let moved_away = moved_rows.len() > 0
-    let atts = o.sql("SELECT file_id, vupload_owner FROM attachments_attachment WHERE workspace_id = ?", [int_value(ws)])?
-    let mut_queued: i64 = 0
+/// Deletes a workspace and queues its vUpload files, or just the files when some moved away.
+fn remove_workspace_and_queue(workspace_id: i64, now: str) -> WorkspaceDeletion needs { sql.Db } fails { sql.Error } {
+    let owner = "workspace:${workspace_id}"
+    let moved_away = workspace_attachment_moved_away(owner, workspace_id)?
+    let attachments = workspace_attachment_files(workspace_id)?
+    let queued: i64 = 0
     if moved_away {
-        for a in atts {
-            o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("file"), text_value(a.text("file_id")), text_value(""), text_value(now.clone())])?
-            mut_queued += 1
+        for a in attachments {
+            let _ = insert_pending_deletion("file", a.file_id, now.clone())?
+            queued += 1
         }
     } else {
-        for a in atts {
-            if a.text("vupload_owner") != owner {
-                o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("file"), text_value(a.text("file_id")), text_value(""), text_value(now.clone())])?
-                mut_queued += 1
+        for a in attachments {
+            if a.vupload_owner != owner {
+                let _ = insert_pending_deletion("file", a.file_id, now.clone())?
+                queued += 1
             }
         }
-        o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("owner"), text_value(owner.clone()), text_value(""), text_value(now.clone())])?
-        mut_queued += 1
+        let _ = insert_pending_deletion("owner", owner, now)?
+        queued += 1
     }
-    o.exec("DELETE FROM workspaces_workspace WHERE id = ?", [int_value(ws)])?
-    json_ok([("workspace_id", json_num(ws)), ("queued", json_num(mut_queued)), ("moved_away", json_bool(moved_away))])
+    let _ = WorkspaceRow.delete(workspace_id)?
+    WorkspaceDeletion { queued: queued, moved_away: moved_away }
 }
 
-pub fn handoff_user(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let now = str_arg(args.clone(), "now", "")
-    if !user_exists(o, user)? { return json_err("user_not_found") }
-    let owned = o.sql("SELECT w.id FROM workspaces_workspace w WHERE w.kind = 'shared' AND EXISTS (SELECT 1 FROM workspaces_membership m WHERE m.workspace_id = w.id AND m.user_id = ? AND m.role = 'owner') AND NOT EXISTS (SELECT 1 FROM workspaces_membership o2 WHERE o2.workspace_id = w.id AND o2.user_id <> ? AND o2.role = 'owner') ORDER BY w.id", [int_value(user), int_value(user)])?
+/// The operation `delete_workspace`.
+pub fn delete_workspace(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<DeleteWorkspaceIn>(args_json)?
+    let workspace_id = args.workspace_id
+    if WorkspaceRow.find(workspace_id)? is .None { return json_err("workspace_not_found") }
+    let gone = remove_workspace_and_queue(workspace_id, args.now)?
+    json_ok([("workspace_id", json_num(workspace_id)), ("queued", json_num(gone.queued)), ("moved_away", json_bool(gone.moved_away))])
+}
+
+/// The operation `handoff_user`: gives the shared workspaces they alone own to the next member,
+/// or deletes a workspace nobody else is in.
+pub fn handoff_user(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<HandoffUserIn>(args_json)?
+    let user_id = args.user_id
+    let now = args.now
+    if !workspace_user_exists(user_id)? { return json_err("user_not_found") }
     let promoted: Vec<str> = []
     let deleted: Vec<str> = []
-    for row in owned {
-        let ws = row.int("id")
-        let heir_rows = o.sql("SELECT id, user_id FROM workspaces_membership WHERE workspace_id = ? AND user_id <> ? ORDER BY CASE role WHEN 'member' THEN 0 ELSE 1 END, joined_at, id LIMIT 1", [int_value(ws), int_value(user)])?
-        if heir_rows.len() > 0 {
-            o.exec("UPDATE workspaces_membership SET role = 'owner' WHERE id = ?", [int_value(heir_rows[0].int("id"))])?
-            promoted.push(json_num(ws))
+    for workspace_id in shared_workspaces_owned_alone(user_id)? {
+        if workspace_heir(workspace_id, user_id)? is .Some(heir) {
+            let _ = update_membership_role(heir.id, Role.Owner)?
+            promoted.push(json_num(workspace_id))
         } else {
-            // no one else: delete the workspace and queue its vUpload owner/files
-            let _ = delete_workspace_internal(o, ws, now.clone())?
-            deleted.push(json_num(ws))
+            let _ = remove_workspace_and_queue(workspace_id, now.clone())?
+            deleted.push(json_num(workspace_id))
         }
     }
     json_ok([("promoted", json_list(promoted)), ("deleted", json_list(deleted))])
 }
 
-priv fn delete_workspace_internal(o: cf.Durable, ws: i64, now: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
-    let owner = "workspace:${ws}"
-    let moved_rows = o.sql("SELECT id FROM attachments_attachment WHERE vupload_owner = ? AND workspace_id <> ? LIMIT 1", [text_value(owner.clone()), int_value(ws)])?
-    let moved_away = moved_rows.len() > 0
-    let atts = o.sql("SELECT file_id, vupload_owner FROM attachments_attachment WHERE workspace_id = ?", [int_value(ws)])?
-    let mut_queued: i64 = 0
-    if moved_away {
-        for a in atts {
-            o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("file"), text_value(a.text("file_id")), text_value(""), text_value(now.clone())])?
-            mut_queued += 1
-        }
-    } else {
-        for a in atts {
-            if a.text("vupload_owner") != owner {
-                o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("file"), text_value(a.text("file_id")), text_value(""), text_value(now.clone())])?
-                mut_queued += 1
-            }
-        }
-        o.exec("INSERT INTO attachments_pendingdeletion (kind,target,attempts,last_error,created_at) VALUES (?,?,0,?,?)", [text_value("owner"), text_value(owner.clone()), text_value(""), text_value(now.clone())])?
-        mut_queued += 1
-    }
-    o.exec("DELETE FROM workspaces_workspace WHERE id = ?", [int_value(ws)])?
-    mut_queued
+/// The operation `test_add_task`.
+pub fn test_add_task(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let args = args_as<TestAddTaskIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let ical_uid = "probe-${args.seq}-${args.now}"
+    let project_id: Option<i64> = if args.project_id > 0 { .Some(args.project_id) } else { .None }
+    let assignee_id: Option<i64> = if args.assignee_id > 0 { .Some(args.assignee_id) } else { .None }
+    let claimed_by_id: Option<i64> = if args.claimed_by_id > 0 { .Some(args.claimed_by_id) } else { .None }
+    let claim_expires_at: Option<str> = if args.claim_expires_at.len() > 0 { .Some(args.claim_expires_at.clone()) } else { .None }
+    let task_id = insert_test_task(workspace_id, args.title, args.user_id, project_id, assignee_id, claimed_by_id, claim_expires_at, args.now, ical_uid)?
+    let _ = ws_count_after_insert(o, workspace_id)?
+    json_ok([("task_id", json_num(task_id))])
 }
 
-pub fn test_add_task(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let title = str_arg(args.clone(), "title", "")
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let proj = i64_arg(args.clone(), "project_id", 0)
-    let now = str_arg(args.clone(), "now", "")
-    let uid = "probe-${str_arg(args.clone(), "seq", "0")}-${now}"
-    let proj_v: cf.Value = if proj > 0 { int_value(proj) } else { cf.Value.Null }
-    let assignee = i64_arg(args.clone(), "assignee_id", 0)
-    let assignee_v: cf.Value = if assignee > 0 { int_value(assignee) } else { cf.Value.Null }
-    let claimed = i64_arg(args.clone(), "claimed_by_id", 0)
-    let claimed_v: cf.Value = if claimed > 0 { int_value(claimed) } else { cf.Value.Null }
-    let claim_exp = str_arg(args.clone(), "claim_expires_at", "")
-    let claim_exp_v: cf.Value = if claim_exp.len() > 0 { text_value(claim_exp) } else { cf.Value.Null }
-    o.exec("INSERT INTO tasks_task (title,notes,status,\"order\",tags,created_at,updated_at,user_id,is_archived,recurrence_from,previous_status,workspace_id,ical_uid,project_id,field_reasons,field_values,assignee_id,claimed_by_id,claim_expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [text_value(title), text_value(""), text_value("todo"), cf.Value.Int { value: 0 }, text_value("[]"), text_value(now.clone()), text_value(now), int_value(user), cf.Value.Int { value: 0 }, text_value("completion"), text_value(""), int_value(ws), text_value(uid), proj_v, text_value("{}"), text_value("{}"), assignee_v, claimed_v, claim_exp_v])?
-    let id = last_row_id(o)?
-    let _ = ws_count_after_insert(o, ws)?
-    json_ok([("task_id", json_num(id))])
-}
-
-pub fn test_workspace_snapshot(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let .Some(wrow) = ws_row(o, ws)? else { return json_err("workspace_not_found") }
-    let mem_rows = o.sql("SELECT user_id, role, joined_at FROM workspaces_membership WHERE workspace_id = ? ORDER BY joined_at, id", [int_value(ws)])?
-    let mem: Vec<str> = []
-    for r in mem_rows {
-        mem.push(json_obj([("user_id", json_num(r.int("user_id"))), ("role", json_str(r.text("role"))), ("joined_at", json_str(r.text("joined_at")))]))
+/// The operation `test_workspace_snapshot`.
+pub fn test_workspace_snapshot(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<WorkspaceIdIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let .Some(workspace) = WorkspaceRow.find(workspace_id)? else { return json_err("workspace_not_found") }
+    let members: Vec<str> = []
+    for m in workspace_snapshot_members(workspace_id)? {
+        members.push(json_obj([("user_id", json_num(m.user_id)), ("role", json_str(m.role)), ("joined_at", json_str(m.joined_at))]))
     }
-    let proj_rows = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ? ORDER BY id", [int_value(ws)])?
-    let projs: Vec<str> = []
-    for r in proj_rows {
-        projs.push(json_obj([("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))), ("color", json_str(r.text("color"))), ("is_archived", json_bool(r.int("is_archived") != 0))]))
+    let projects: Vec<str> = []
+    for p in workspace_snapshot_projects(workspace_id)? {
+        projects.push(json_obj([("id", json_num(p.id)), ("name", json_str(p.name)), ("color", json_str(p.color)), ("is_archived", json_bool(p.is_archived))]))
     }
-    let st_rows = o.sql("SELECT slug, name, \"order\", is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
-    let sts: Vec<str> = []
-    for r in st_rows {
-        sts.push(json_obj([("slug", json_str(r.text("slug"))), ("name", json_str(r.text("name"))), ("order", json_num(r.int("order"))), ("is_done", json_bool(r.int("is_done") != 0))]))
+    let statuses: Vec<str> = []
+    for s in workspace_snapshot_statuses(workspace_id)? {
+        statuses.push(json_obj([("slug", json_str(s.slug)), ("name", json_str(s.name)), ("order", json_num(s.order)), ("is_done", json_bool(s.is_done))]))
     }
-    let f_rows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(ws)])?
-    let fs: Vec<str> = []
-    for r in f_rows {
-        fs.push(json_obj([("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))), ("kind", json_str(r.text("kind"))), ("options", r.text("options")), ("ask_reason", json_bool(r.int("ask_reason") != 0)), ("order", json_num(r.int("order")))]))
+    let fields: Vec<str> = []
+    for f in workspace_snapshot_fields(workspace_id)? {
+        fields.push(json_obj([
+            ("id", json_num(f.id)), ("name", json_str(f.name)), ("kind", json_str(f.kind)),
+            ("options", f.options.clone()), ("ask_reason", json_bool(f.ask_reason)), ("order", json_num(f.order)),
+        ]))
     }
-    let tasks_rows = o.sql("SELECT id, title, assignee_id, claimed_by_id, claim_expires_at, project_id FROM tasks_task WHERE workspace_id = ? ORDER BY id", [int_value(ws)])?
     let tasks: Vec<str> = []
-    for r in tasks_rows {
-        // build manually to keep optional nulls and exact ints
-        let obj_json = json_obj([("id", json_num(r.int("id"))), ("title", json_str(r.text("title"))),
-            ("assignee_id", if r.is_null("assignee_id") { "null".clone() } else { json_num(r.int("assignee_id")) }),
-            ("claimed_by_id", if r.is_null("claimed_by_id") { "null".clone() } else { json_num(r.int("claimed_by_id")) }),
-            ("claim_expires_at", if r.is_null("claim_expires_at") { "null".clone() } else { json_str(r.text("claim_expires_at")) }),
-            ("project_id", if r.is_null("project_id") { "null".clone() } else { json_num(r.int("project_id")) })])
-        tasks.push(obj_json)
+    for t in workspace_snapshot_tasks(workspace_id)? {
+        let assignee = match t.assignee_id { .Some(id) => json_num(id), .None => json_null() }
+        let claimed = match t.claimed_by_id { .Some(id) => json_num(id), .None => json_null() }
+        let claim_expires = match t.claim_expires_at { .Some(text) => json_str(text), .None => json_null() }
+        let project = match t.project_id { .Some(id) => json_num(id), .None => json_null() }
+        tasks.push(json_obj([
+            ("id", json_num(t.id)), ("title", json_str(t.title)), ("assignee_id", assignee),
+            ("claimed_by_id", claimed), ("claim_expires_at", claim_expires), ("project_id", project),
+        ]))
     }
-    let sf_rows = o.sql("SELECT sf.id, sf.name FROM boards_savedfilter sf JOIN boards_board b ON b.id = sf.board_id WHERE b.workspace_id = ? ORDER BY sf.id", [int_value(ws)])?
-    let sfs: Vec<str> = []
-    for r in sf_rows { sfs.push(json_obj([("id", json_num(r.int("id"))), ("name", json_str(r.text("name")))])) }
+    let saved_filters: Vec<str> = []
+    for sf in workspace_snapshot_saved_filters(workspace_id)? {
+        saved_filters.push(json_obj([("id", json_num(sf.id)), ("name", json_str(sf.name))]))
+    }
     json_ok([
-        ("workspace", json_obj([("id", json_num(ws)), ("name", json_str(wrow.text("name"))), ("kind", json_str(wrow.text("kind")))])),
-        ("members", json_list(mem)), ("projects", json_list(projs)), ("statuses", json_list(sts)),
-        ("fields", json_list(fs)), ("tasks", json_list(tasks)), ("saved_filters", json_list(sfs)), ("task_count", json_num(tasks.len().to_i64())),
+        ("workspace", json_obj([("id", json_num(workspace_id)), ("name", json_str(workspace.name)), ("kind", json_str(workspace.kind))])),
+        ("members", json_list(members)), ("projects", json_list(projects)), ("statuses", json_list(statuses)),
+        ("fields", json_list(fields)), ("tasks", json_list(tasks)), ("saved_filters", json_list(saved_filters)),
+        ("task_count", json_num(tasks.len().to_i64())),
     ])
 }
 
-pub fn test_pending_deletions(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let _ = args_json
-    let rows = o.sql("SELECT kind, target, attempts FROM attachments_pendingdeletion ORDER BY id", [])?
-    let out: Vec<str> = []
-    for r in rows {
-        out.push(json_obj([("kind", json_str(r.text("kind"))), ("target", json_str(r.text("target"))), ("attempts", json_num(r.int("attempts")))]))
+/// The operation `test_pending_deletions`.
+pub fn test_pending_deletions(_o: cf.Durable, _args_json: str) -> str needs { sql.Db } fails { sql.Error } {
+    let pending: Vec<str> = []
+    for d in pending_deletions_list()? {
+        pending.push(json_obj([("kind", json_str(d.kind)), ("target", json_str(d.target)), ("attempts", json_num(d.attempts))]))
     }
-    json_ok([("pending", json_list(out))])
+    json_ok([("pending", json_list(pending))])
 }
 
-pub fn test_add_attachment(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let task = i64_arg(args.clone(), "task_id", 0)
-    let file_id = str_arg(args.clone(), "file_id", "")
-    let owner = str_arg(args.clone(), "vupload_owner", "workspace:${ws}")
-    let now = str_arg(args.clone(), "now", "")
-    o.exec("INSERT INTO attachments_attachment (file_id, original_name, content_type, size, created_at, comment_id, task_id, uploaded_by_id, workspace_id, vupload_owner) VALUES (?,?,?,?,?,?,?,?,?,?)", [text_value(file_id), text_value("probe.txt"), text_value("text/plain"), cf.Value.Int { value: 5 }, text_value(now), cf.Value.Null, int_value(task), cf.Value.Null, int_value(ws), text_value(owner)])?
-    json_ok([("attachment_id", json_num(last_row_id(o)?))])
+/// The operation `test_add_attachment`.
+pub fn test_add_attachment(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<TestAddAttachmentIn>(args_json)?
+    let workspace_id = args.workspace_id
+    let owner = match args.vupload_owner {
+        .Some(value) => value,
+        .None => "workspace:${workspace_id}",
+    }
+    let attachment_id = insert_attachment_test(args.file_id, args.task_id, workspace_id, owner, args.now)?
+    json_ok([("attachment_id", json_num(attachment_id))])
 }
 
-pub fn test_add_saved_filter(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let name = str_arg(args.clone(), "name", "View")
-    let now = str_arg(args.clone(), "now", "")
-    let board = o.sql("SELECT id FROM boards_board WHERE workspace_id = ? LIMIT 1", [int_value(ws)])?
-    if board.len() == 0 { return json_err("board_not_found") }
-    o.exec("INSERT INTO boards_savedfilter (board_id, name, filter_config, created_at) VALUES (?,?,?,?)", [int_value(board[0].int("id")), text_value(name), text_value("{}"), text_value(now)])?
-    json_ok([("saved_filter_id", json_num(last_row_id(o)?))])
+/// The operation `test_add_saved_filter`.
+pub fn test_add_saved_filter(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<TestAddSavedFilterIn>(args_json)?
+    let .Some(board_id) = first_board_id_of_workspace(args.workspace_id)? else { return json_err("board_not_found") }
+    let saved_filter_id = insert_saved_filter_test(board_id, args.name, "{}", args.now)?
+    json_ok([("saved_filter_id", json_num(saved_filter_id))])
 }
 
-pub fn test_add_agent(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "id", 0)
-    let parent = i64_arg(args.clone(), "parent_id", 0)
-    let username = str_arg(args.clone(), "username", "agent")
-    let now = str_arg(args.clone(), "now", "")
-    o.exec("INSERT INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [int_value(id), text_value(""), cf.Value.Null, cf.Value.Int { value: 0 }, text_value(username.clone()), text_value(username), text_value(""), cf.Value.Int { value: 1 }, cf.Value.Int { value: 0 }, text_value(now.clone()), text_value("UTC"), text_value("agent"), int_value(parent)])?
-    json_ok([("agent_id", json_num(id))])
+/// The operation `test_add_agent`.
+pub fn test_add_agent(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<TestAddAgentIn>(args_json)?
+    let now = args.now
+    let person = PersonRow {
+        id: args.id, password: "", last_login: .None, is_superuser: false, username: args.username.clone(),
+        display_name: args.username, avatar_url: "", is_active: true, is_staff: false,
+        date_joined: now, timezone: "UTC", kind: "agent", parent_id: .Some(args.parent_id),
+    }
+    let _ = PersonRow.insert(person)?
+    json_ok([("agent_id", json_num(args.id))])
 }
 
-pub fn effective_memberships(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let urows = o.sql("SELECT id, kind, parent_id FROM users_user WHERE id = ?", [int_value(user)])?
-    if urows.len() == 0 { return json_err("user_not_found") }
-    let is_agent = urows[0].text("kind") == "agent"
-    let account = account_of(o, user)?
+/// The operation `effective_memberships`.
+pub fn effective_memberships(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<EffectiveMembershipsIn>(args_json)?
+    let user_id = args.user_id
+    let .Some(person) = PersonRow.find(user_id)? else { return json_err("user_not_found") }
+    let is_agent = person.kind == "agent"
+    let account = account_of(user_id)?
     if account <= 0 { return json_err("user_not_found") }
-    let spaces = workspaces_of(o, user)?
     let out: Vec<str> = []
-    for i in 0..spaces.len() {
-        let s = spaces[i].clone()
-        out.push(json_obj([("workspace_id", json_num(s.ws_id)), ("role", json_str(s.role.clone())), ("name", json_str(s.name.clone())), ("kind", json_str(s.kind.clone())), ("agent", json_bool(is_agent))]))
+    for space in workspaces_of(user_id)? {
+        out.push(json_obj([
+            ("workspace_id", json_num(space.ws_id)), ("role", json_str(space.role)),
+            ("name", json_str(space.name)), ("kind", json_str(space.kind)), ("agent", json_bool(is_agent)),
+        ]))
     }
     json_ok([("memberships", json_list(out)), ("account_id", json_num(account))])
 }
 
-pub fn resolve_workspace(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let user = i64_arg(args.clone(), "user_id", 0)
-    let stored = i64_arg(args.clone(), "stored_workspace_id", 0)
-    let urows = o.sql("SELECT id FROM users_user WHERE id = ?", [int_value(user)])?
-    if urows.len() == 0 { return json_err("user_not_found") }
-    let active = resolve_active_workspace(o, user, "", stored)?
+/// The operation `resolve_workspace`.
+pub fn resolve_workspace(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<ResolveWorkspaceIn>(args_json)?
+    let user_id = args.user_id
+    if PersonRow.find(user_id)? is .None { return json_err("user_not_found") }
+    let active = resolve_active_workspace(user_id, "", args.stored_workspace_id)?
     if !active.found { return json_err("no_personal_workspace") }
-    json_ok([("workspace_id", json_num(active.ws_id)), ("role", json_str(active.role.clone())), ("fallback", json_bool(active.changed))])
+    json_ok([("workspace_id", json_num(active.ws_id)), ("role", json_str(active.role)), ("fallback", json_bool(active.changed))])
 }

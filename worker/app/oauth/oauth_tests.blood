@@ -1,0 +1,345 @@
+namespace vtodo
+
+fn oauth_test_json(text: str) -> std.json.Value {
+    parse_json(text) ?? std.json.Value.Null
+}
+
+fn oauth_test_ok(text: str) -> bool {
+    value_bool(json_at(oauth_test_json(text), "ok")) ?? false
+}
+
+fn oauth_test_str(text: str, key: str) -> str {
+    str_arg(oauth_test_json(text), key, "")
+}
+
+fn oauth_test_int(text: str, key: str, fallback: i64 = 0) -> i64 {
+    i64_arg(oauth_test_json(text), key, fallback)
+}
+
+fn oauth_test_bool(text: str, key: str, fallback: bool = false) -> bool {
+    value_bool(json_at(oauth_test_json(text), key)) ?? fallback
+}
+
+fn oauth_test_setup() -> i64 needs { sql.Db } fails { sql.Error } {
+    make_tables()?
+    sql.exec_script("PRAGMA foreign_keys = OFF")?
+    ensure_site_settings()?
+    let uid = insert_human_person("ada", "Ada", "", "2026-01-01T00:00:00Z")?
+    let ws = insert_personal_workspace(uid, "2026-01-01T00:00:00Z")?
+    insert_bootstrap_membership(ws, uid, "owner", "2026-01-01T00:00:00Z")?
+    uid
+}
+
+fn oauth_test_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+fn oauth_test_register(o: cf.Durable, name: str, method: str, now: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    dcr_register(o, json_obj([
+        ("client_name", json_str(name)),
+        ("redirect_uris", json_list([json_str("https://client.example/cb")])),
+        ("grant_types", json_list([json_str("authorization_code"), json_str("refresh_token")])),
+        ("token_endpoint_auth_method", json_str(method)),
+        ("now", json_str(now)),
+    ]))?
+}
+
+fn oauth_test_authorize_args(client_id: str, redirect_uri: str, state: str, challenge: str, user_id: i64, now: str, now_epoch: i64, resource: str = "") -> str {
+    let pairs: Vec<(str, str)> = [
+        ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect_uri)),
+        ("response_type", json_str("code")), ("scope", json_str("tasks")),
+        ("state", json_str(state)), ("code_challenge", json_str(challenge)),
+        ("code_challenge_method", json_str("S256")), ("nonce", json_str("nonce-1")),
+        ("user_id", json_num(user_id)), ("now", json_str(now)), ("now_epoch", json_num(now_epoch)),
+    ]
+    if resource.len() > 0 { pairs.push(("resource", json_str(resource))) }
+    json_obj(pairs)
+}
+
+fn oauth_test_create_code(o: cf.Durable, client_id: str, redirect_uri: str, verifier: str, user_id: i64, now: str, now_epoch: i64, state: str = "st", resource: str = "") -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let challenge = oauth_test_challenge(verifier)
+    create_grant(o, oauth_test_authorize_args(client_id, redirect_uri, state, challenge, user_id, now, now_epoch, resource))?
+}
+
+fn oauth_test_code_args(client_id: str, client_secret: str, code: str, redirect_uri: str, verifier: str, now: str, now_epoch: i64, resource: str = "") -> str {
+    json_obj([
+        ("client_id", json_str(client_id)), ("client_secret", json_str(client_secret)), ("grant_type", json_str("authorization_code")),
+        ("code", json_str(code)), ("redirect_uri", json_str(redirect_uri)), ("code_verifier", json_str(verifier)),
+        ("refresh_token", json_str("")), ("device_code", json_str("")), ("resource", json_str(resource)),
+        ("code_present", json_bool(true)), ("redirect_uri_present", json_bool(true)), ("code_verifier_present", json_bool(true)),
+        ("refresh_token_present", json_bool(true)), ("basic_used", json_bool(false)), ("body_client_id", json_str("")),
+        ("now", json_str(now)), ("now_epoch", json_num(now_epoch)),
+    ])
+}
+
+fn oauth_test_refresh_args(client_id: str, client_secret: str, refresh_token: str, now: str, now_epoch: i64, resource: str = "") -> str {
+    json_obj([
+        ("client_id", json_str(client_id)), ("client_secret", json_str(client_secret)), ("grant_type", json_str("refresh_token")),
+        ("code", json_str("")), ("redirect_uri", json_str("")), ("code_verifier", json_str("")),
+        ("refresh_token", json_str(refresh_token)), ("device_code", json_str("")), ("resource", json_str(resource)),
+        ("code_present", json_bool(true)), ("redirect_uri_present", json_bool(true)), ("code_verifier_present", json_bool(true)),
+        ("refresh_token_present", json_bool(true)), ("basic_used", json_bool(false)), ("body_client_id", json_str("")),
+        ("now", json_str(now)), ("now_epoch", json_num(now_epoch)),
+    ])
+}
+
+fn oauth_test_api_args(token: str, now: str, path: str = "", api_old: str = "https://vtodo.crowdersoup.com/api/v1/", api_new: str = "https://todo.crowder.cloud/api/v1/", mcp_old: str = "https://mcp.vtodo.crowdersoup.com/mcp", mcp_new: str = "https://todo.crowder.cloud/mcp") -> str {
+    json_obj([
+        ("token", json_str(token)), ("session", json_str("")), ("now", json_str(now)), ("path", json_str(path)),
+        ("act_as", json_str("")), ("workspace_header", json_str("")), ("api_old", json_str(api_old)), ("api_new", json_str(api_new)),
+        ("mcp_old", json_str(mcp_old)), ("mcp_new", json_str(mcp_new)), ("skip_act_as", json_bool(false)),
+    ])
+}
+
+fn oauth_test_device_token_args(client_id: str, device_code: str, now: str, now_epoch: i64, allowed: str = "vchat") -> str {
+    json_obj([
+        ("client_id", json_str(client_id)), ("client_secret", json_str("")), ("grant_type", json_str(DEVICE_GRANT)),
+        ("code", json_str("")), ("redirect_uri", json_str("")), ("code_verifier", json_str("")),
+        ("refresh_token", json_str("")), ("device_code", json_str(device_code)), ("resource", json_str("")),
+        ("code_present", json_bool(true)), ("redirect_uri_present", json_bool(true)), ("code_verifier_present", json_bool(true)),
+        ("refresh_token_present", json_bool(true)), ("basic_used", json_bool(false)), ("body_client_id", json_str("")),
+        ("allowed_clients", json_str(allowed)), ("now", json_str(now)), ("now_epoch", json_num(now_epoch)),
+    ])
+}
+
+fn oauth_test_access_id(token: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = AccessTokenRow.c()
+    sql"SELECT ${c.id} FROM ${AccessTokenRow.table()} WHERE ${c.token} = ${token}".scalar<i64>()?
+}
+
+fn oauth_test_set_active(uid: i64, active: bool) needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    let _ = sql"UPDATE ${PersonRow.table()} SET ${c.is_active} = ${active} WHERE ${c.id} = ${uid}".exec()?
+}
+
+fn oauth_test_password_args(client_id: str, client_secret: str, now: str, now_epoch: i64, basic_used: bool = false, body_client_id: str = "") -> str {
+    json_obj([
+        ("client_id", json_str(client_id)), ("client_secret", json_str(client_secret)), ("grant_type", json_str("password")),
+        ("code", json_str("")), ("redirect_uri", json_str("")), ("code_verifier", json_str("")),
+        ("refresh_token", json_str("")), ("device_code", json_str("")), ("resource", json_str("")),
+        ("code_present", json_bool(true)), ("redirect_uri_present", json_bool(true)), ("code_verifier_present", json_bool(true)),
+        ("refresh_token_present", json_bool(true)), ("basic_used", json_bool(basic_used)), ("body_client_id", json_str(body_client_id)),
+        ("now", json_str(now)), ("now_epoch", json_num(now_epoch)),
+    ])
+}
+
+test "an authorization code works once and only for its client, address and verifier" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        let o = cf.Durable {}
+        let uid = oauth_test_setup()?
+        let now = "2026-01-01T00:00:00Z"
+        let t0 = epoch_at(now)?
+        let redirect = "https://client.example/cb"
+        let verifier = "verifier-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        let challenge = oauth_test_challenge(verifier)
+        // Dynamic client registration refuses malformed metadata and the device grant.
+        let bad_json = dcr_register(o, "{")?
+        assert oauth_test_str(bad_json, "error") == "invalid_client_metadata" && oauth_test_str(bad_json, "error_description") == "Metadata must be JSON."
+        let bad_grant = dcr_register(o, json_obj([
+            ("grant_types", json_list([json_str(DEVICE_GRANT)])),
+            ("redirect_uris", json_list([json_str(redirect)])), ("token_endpoint_auth_method", json_str("none")), ("now", json_str(now)),
+        ]))?
+        assert oauth_test_str(bad_grant, "error_description").contains("does not allow the device_code grant")
+        let bad_method = dcr_register(o, json_obj([
+            ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
+            ("token_endpoint_auth_method", json_str("bogus")), ("now", json_str(now)),
+        ]))?
+        assert oauth_test_str(bad_method, "error_description").contains("Unsupported token_endpoint_auth_method")
+        let no_redirect = dcr_register(o, json_obj([
+            ("grant_types", json_list([json_str("authorization_code")])), ("token_endpoint_auth_method", json_str("none")), ("now", json_str(now)),
+        ]))?
+        assert oauth_test_str(no_redirect, "error_description") == "redirect_uris is required for grant type 'authorization_code'"
+        let registered = oauth_test_register(o, "Test", "none", now)?
+        assert oauth_test_ok(registered)
+        let client_id = oauth_test_str(registered, "client_id")
+        let reg_token = oauth_test_str(registered, "registration_access_token")
+        let app_id = oauth_test_int(registered, "application_id", 0)
+        assert client_id.len() > 10 && reg_token.len() > 20 && app_id > 0
+        let app = oauth_app(client_id)?
+        assert app is .Some(_)
+        let .Some(app_row) = app else { assert false; return }
+        assert app_row.client_type == "public" && !app_row.hash_client_secret && app_row.registration_source == "dcr"
+        assert app_row.name == "Test" && app_row.redirect_uris == redirect && app_row.authorization_grant_type == "authorization-code"
+        let stored_reg = registration_token_for(sha256_hex(reg_token), reg_token)?
+        assert stored_reg is .Some(_)
+        let .Some(reg_row) = stored_reg else { assert false; return }
+        assert reg_row.scope == "oauth2_provider:registration" && reg_row.application_id == .Some(app_id) && reg_row.user_id is .None
+        // authorize_check checks the client and every redirect before it ever redirects.
+        let no_client = authorize_check(o, json_obj([("state", json_str("st"))]))?
+        assert oauth_test_bool(no_client, "fatal") && oauth_test_str(no_client, "error") == "invalid_request"
+        let unknown_client = authorize_check(o, json_obj([("client_id", json_str("nope")), ("state", json_str("st"))]))?
+        assert oauth_test_str(unknown_client, "error") == "invalid_client"
+        let bad_redirect = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str("not-a-uri")), ("state", json_str("st")),
+        ]))?
+        assert oauth_test_str(bad_redirect, "error_description") == "Invalid redirect URI." && oauth_test_bool(bad_redirect, "fatal")
+        let wrong_redirect = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str("https://evil.example/cb")), ("state", json_str("st")),
+        ]))?
+        assert oauth_test_str(wrong_redirect, "error_description") == "Mismatching redirect URI."
+        let multi = dcr_register(o, json_obj([
+            ("client_name", json_str("Multi")), ("redirect_uris", json_list([json_str("https://a.example/cb"), json_str("https://b.example/cb")])),
+            ("grant_types", json_list([json_str("authorization_code")])), ("token_endpoint_auth_method", json_str("none")), ("now", json_str(now)),
+        ]))?
+        let multi_id = oauth_test_str(multi, "client_id")
+        let missing_redirect = authorize_check(o, json_obj([("client_id", json_str(multi_id)), ("state", json_str("st"))]))?
+        assert oauth_test_str(missing_redirect, "error_description") == "Missing redirect URI."
+        let valid_base = oauth_test_authorize_args(client_id, redirect, "st", challenge, uid, now, t0);
+        // Drop parameters by parsing and rebuilding is noisy; direct JSON for each refusal is clearer.
+        let missing_response = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")),
+        ]))?
+        assert oauth_test_str(missing_response, "error") == "invalid_request" && oauth_test_str(missing_response, "error_description") == "Missing response_type parameter."
+        let empty_response = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("")),
+        ]))?
+        assert oauth_test_str(empty_response, "error") == "unsupported_response_type"
+        let token_response = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("token")),
+        ]))?
+        assert oauth_test_str(token_response, "error") == "unauthorized_client"
+        let odd_response = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("weird")),
+        ]))?
+        assert oauth_test_str(odd_response, "error") == "unsupported_response_type"
+        let missing_challenge = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("code")),
+        ]))?
+        assert oauth_test_str(missing_challenge, "error_description") == "Code challenge required."
+        let bad_challenge_method = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("code")),
+            ("code_challenge", json_str(challenge)), ("code_challenge_method", json_str("RS256")),
+        ]))?
+        assert oauth_test_str(bad_challenge_method, "error_description") == "Transform algorithm not supported."
+        let bad_scope = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("code")),
+            ("code_challenge", json_str(challenge)), ("code_challenge_method", json_str("S256")), ("scope", json_str("admin")),
+        ]))?
+        assert oauth_test_str(bad_scope, "error") == "invalid_scope"
+        let bad_resource = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("state", json_str("st")), ("response_type", json_str("code")),
+            ("code_challenge", json_str(challenge)), ("code_challenge_method", json_str("S256")), ("scope", json_str("tasks")),
+            ("resource", json_list([json_str("not a resource")])), ("pre_resource", json_bool(true)),
+        ]))?
+        assert oauth_test_str(bad_resource, "error") == "invalid_target" && oauth_test_str(bad_resource, "stage") == "resource"
+        assert oauth_test_str(bad_resource, "error_description").contains("not a valid resource indicator")
+        let no_redirect_arg = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("response_type", json_str("code")), ("scope", json_str("tasks")), ("state", json_str("st")),
+            ("code_challenge", json_str(challenge)), ("code_challenge_method", json_str("S256")), ("user_id", json_num(uid)),
+            ("now", json_str(now)), ("now_epoch", json_num(t0)),
+        ]))?
+        assert oauth_test_ok(no_redirect_arg) && oauth_test_str(no_redirect_arg, "redirect_uri") == redirect
+        assert oauth_test_str(no_redirect_arg, "scope") == "tasks" && oauth_test_str(no_redirect_arg, "code_challenge_method") == "S256"
+        assert !oauth_test_bool(no_redirect_arg, "auto_grant")
+        let checked = authorize_check(o, valid_base)?
+        assert oauth_test_ok(checked) && oauth_test_int(checked, "app_id", 0) == app_id && oauth_test_str(checked, "app_name") == "Test"
+        assert oauth_test_str(checked, "state") == "st"
+        // Only S256 grants are created, after a signed-in person agrees.
+        let plain_grant = create_grant(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("response_type", json_str("code")), ("scope", json_str("tasks")),
+            ("state", json_str("st")), ("code_challenge", json_str(challenge)), ("code_challenge_method", json_str("plain")),
+            ("user_id", json_num(uid)), ("now", json_str(now)), ("now_epoch", json_num(t0)),
+        ]))?
+        assert oauth_test_str(plain_grant, "error_description").contains("Unsupported \"plain\" code_challenge_method")
+        let anon_grant = create_grant(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("response_type", json_str("code")),
+            ("scope", json_str("tasks")), ("state", json_str("st")), ("code_challenge", json_str(challenge)),
+            ("code_challenge_method", json_str("S256")), ("now", json_str(now)), ("now_epoch", json_num(t0)),
+        ]))?
+        assert !oauth_test_ok(anon_grant) && oauth_test_str(anon_grant, "error") == "login_required"
+        let created = oauth_test_create_code(o, client_id, redirect, verifier, uid, now, t0)?
+        assert oauth_test_ok(created)
+        let code = oauth_test_str(created, "code")
+        assert oauth_test_str(created, "redirect_uri") == redirect && oauth_test_str(created, "state") == "st"
+        let grant = grant_for_code(code, app_id)?
+        assert grant is .Some(_)
+        let .Some(grant_row) = grant else { assert false; return }
+        assert grant_row.user_id == uid && grant_row.scope == "tasks" && grant_row.code_challenge == challenge
+        // A code is bound to its client, redirect, verifier and short life.
+        let no_verify = oauth_token(o, json_obj([
+            ("client_id", json_str(client_id)), ("client_secret", json_str("")), ("grant_type", json_str("authorization_code")),
+            ("code", json_str(code)), ("redirect_uri", json_str(redirect)), ("code_verifier", json_str("")),
+            ("refresh_token", json_str("")), ("device_code", json_str("")), ("resource", json_str("")),
+            ("code_present", json_bool(true)), ("redirect_uri_present", json_bool(true)), ("code_verifier_present", json_bool(false)),
+            ("refresh_token_present", json_bool(true)), ("basic_used", json_bool(false)), ("body_client_id", json_str("")),
+            ("now", json_str(now)), ("now_epoch", json_num(t0)),
+        ]))?
+        assert oauth_test_str(no_verify, "error") == "invalid_request" && oauth_test_str(no_verify, "error_description") == "Code verifier required."
+        let wrong_verify = oauth_token(o, oauth_test_code_args(client_id, "", code, redirect, "wrong-verifier", now, t0))?
+        assert oauth_test_str(wrong_verify, "error") == "invalid_grant"
+        let wrong_redirect = oauth_token(o, oauth_test_code_args(client_id, "", code, "https://client.example/other", verifier, now, t0))?
+        assert oauth_test_str(wrong_redirect, "error") == "invalid_request" && oauth_test_str(wrong_redirect, "error_description") == "Mismatching redirect URI."
+        let other_client = oauth_test_register(o, "Other", "none", now)?
+        let other_client_id = oauth_test_str(other_client, "client_id")
+        let stolen = oauth_token(o, oauth_test_code_args(other_client_id, "", code, redirect, verifier, now, t0))?
+        assert oauth_test_str(stolen, "error") == "invalid_grant"
+        let old_code = oauth_test_create_code(o, client_id, redirect, verifier, uid, now, t0 - 70)?
+        assert oauth_test_ok(old_code)
+        let expired = oauth_token(o, oauth_test_code_args(client_id, "", oauth_test_str(old_code, "code"), redirect, verifier, now, t0))?
+        assert oauth_test_str(expired, "error") == "invalid_grant"
+        let exchanged = oauth_token(o, oauth_test_code_args(client_id, "", code, redirect, verifier, now, t0))?
+        assert oauth_test_ok(exchanged) && oauth_test_int(exchanged, "expires_in", 0) == 3600
+        assert oauth_test_str(exchanged, "scope") == "tasks" && oauth_test_str(exchanged, "token_type") == "Bearer"
+        let access = oauth_test_str(exchanged, "access_token")
+        let refresh = oauth_test_str(exchanged, "refresh_token")
+        assert access.len() > 20 && refresh.len() > 20 && access != refresh
+        let stored_access = oauth_auth_by_token(access)?
+        assert stored_access is .Some(_)
+        let replay = oauth_token(o, oauth_test_code_args(client_id, "", code, redirect, verifier, now, t0))?
+        assert oauth_test_str(replay, "error") == "invalid_grant"
+        // Resource indicators cannot be widened when the code is exchanged.
+        let rcode = oauth_test_create_code(o, client_id, redirect, verifier, uid, now, t0, "st", "https://api.example/v1")?
+        assert oauth_test_ok(rcode)
+        let escalated = oauth_token(o, oauth_test_code_args(client_id, "", oauth_test_str(rcode, "code"), redirect, verifier, now, t0, "https://other.example/v1"))?
+        assert oauth_test_str(escalated, "error") == "invalid_target" && oauth_test_str(escalated, "error_description").contains("cannot escalate")
+        let bad_req_resource = oauth_token(o, oauth_test_code_args(client_id, "", oauth_test_str(rcode, "code"), redirect, verifier, now, t0, "not a resource"))?
+        assert oauth_test_str(bad_req_resource, "error") == "invalid_target"
+        let resource_exchange = oauth_token(o, oauth_test_code_args(client_id, "", oauth_test_str(rcode, "code"), redirect, verifier, now, t0, "https://api.example/v1"))?
+        assert oauth_test_ok(resource_exchange)
+        // An earlier token with the same scope lets the authorization page skip the consent screen.
+        let auto = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("response_type", json_str("code")),
+            ("scope", json_str("tasks")), ("state", json_str("st")), ("code_challenge", json_str(challenge)),
+            ("code_challenge_method", json_str("S256")), ("user_id", json_num(uid)), ("now", json_str(now)), ("now_epoch", json_num(t0)),
+            ("auto", json_bool(true)),
+        ]))?
+        assert oauth_test_ok(auto) && oauth_test_bool(auto, "auto_grant")
+        let auto_other = authorize_check(o, json_obj([
+            ("client_id", json_str(client_id)), ("redirect_uri", json_str(redirect)), ("response_type", json_str("code")),
+            ("scope", json_str("tasks")), ("state", json_str("st")), ("code_challenge", json_str(challenge)),
+            ("code_challenge_method", json_str("S256")), ("user_id", json_num(uid + 900)), ("now", json_str(now)), ("now_epoch", json_num(t0)),
+            ("auto", json_bool(true)),
+        ]))?
+        assert oauth_test_ok(auto_other) && !oauth_test_bool(auto_other, "auto_grant")
+    }
+}
+
+
+test "an inactive person's authorization code is refused like an unknown code and writes no tokens" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        let o = cf.Durable {}
+        let uid = oauth_test_setup()?
+        let now = "2026-01-01T00:00:00Z"
+        let t0 = epoch_at(now)?
+        let redirect = "https://client.example/cb"
+        let verifier = "verifier-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        let registered = oauth_test_register(o, "Inactive Code", "none", now)?
+        let cid = oauth_test_str(registered, "client_id")
+        let app_id = oauth_test_int(registered, "application_id", 0)
+        let created = oauth_test_create_code(o, cid, redirect, verifier, uid, now, t0)?
+        let code = oauth_test_str(created, "code")
+        let unknown = oauth_token(o, oauth_test_code_args(cid, "", "not-a-code", redirect, verifier, now, t0))?
+        assert oauth_test_str(unknown, "error") == "invalid_grant"
+        let accesses_before = sql"SELECT COUNT(*) FROM ${AccessTokenRow.table()}".scalar<i64>()?
+        let refreshes_before = sql"SELECT COUNT(*) FROM ${RefreshTokenRow.table()}".scalar<i64>()?
+        oauth_test_set_active(uid, false)?
+        let refused = oauth_token(o, oauth_test_code_args(cid, "", code, redirect, verifier, now, t0))?
+        assert refused == unknown
+        assert oauth_test_int(refused, "status", 0) == 400 && oauth_test_str(refused, "error") == "invalid_grant"
+        assert oauth_test_str(refused, "error_description") == ""
+        assert sql"SELECT COUNT(*) FROM ${AccessTokenRow.table()}".scalar<i64>()? == accesses_before
+        assert sql"SELECT COUNT(*) FROM ${RefreshTokenRow.table()}".scalar<i64>()? == refreshes_before
+        assert grant_for_code(code, app_id)? is .Some(_)
+    }
+}

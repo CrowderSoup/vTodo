@@ -1,0 +1,152 @@
+/// Small text, date, time and JSON helpers that tasks and fields share.
+namespace vtodo
+
+/// A JSON array of task ids, for queries and operations that take an id list as JSON.
+pub fn task_ids_json(ids: Vec<i64>) -> str {
+    let items: Vec<str> = []
+    for id in ids { items.push(json_num(id)) }
+    json_list(items)
+}
+
+pub fn python_text(v: std.json.Value) -> str { python_scalar_text(v) }
+
+pub fn is_iso_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    try { let _ = std.time.parse_date(s)? } catch { _ => return false }
+    true
+}
+
+/// A wall time as HH:MM:SS, dropping zero fractional seconds and padding other fractions to six digits.
+pub fn clean_time(raw: str) -> Option<str> {
+    let s = vsuite.trim(raw)
+    if s.len() < 5 || s.byte(2) != ':' { return .None }
+    let base = ""
+    let frac = ""
+    if s.len() == 5 { base = "${s}:00" } else {
+        if s.len() < 8 || s.byte(5) != ':' { return .None }
+        base = s[0..8].clone()
+        if s.len() > 8 {
+            if s.byte(8) != '.' || s.len() < 10 || s.len() > 15 { return .None }
+            let f = s[9..s.len()].clone()
+            let digits_ok = f.len() >= 1 && f.len() <= 6
+            for i in 0..f.len() { let c = f.byte(i); if c < 48 || c > 57 { digits_ok = false } }
+            if !digits_ok { return .None }
+            let nonzero = false
+            for i in 0..f.len() { if f.byte(i) != 48 { nonzero = true } }
+            if nonzero {
+                let padded = f.clone()
+                while padded.len() < 6 { padded.push("0") }
+                frac = ".${padded}"
+            }
+        }
+    }
+    .Some("${base}${frac}")
+}
+
+pub fn is_time(s: str) -> bool {
+    if s.len() < 8 { return false }
+    if s.len() != 8 && !(s.len() == 15 && s.byte(8) == '.') { return false }
+    if s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    let hh = try { std.num.parse_i64(s[0..2].clone())? } catch { _ => return false }
+    let mm = try { std.num.parse_i64(s[3..5].clone())? } catch { _ => return false }
+    let ss = try { std.num.parse_i64(s[6..8].clone())? } catch { _ => return false }
+    if s.len() == 15 {
+        for i in 9..15 { let c = s.byte(i); if c < 48 || c > 57 { return false } }
+    }
+    hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59
+}
+
+/// Django's DRF DateTimeField omits the fractional part when microseconds are zero.
+pub fn utc_text(s: str) -> str {
+    if s.ends_with(".000000Z") { return "${s[0..s.len() - 8]}Z" }
+    s.clone()
+}
+
+/// The first `max` characters of `s`.
+pub fn head_chars(s: str, max: u64) -> str {
+    if std.text.char_count(s) <= max { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.clone().chars() {
+        if n >= max { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+/// A value for a task's history: at most 255 characters, the rest marked with an ellipsis.
+pub fn cut_activity_value(s: str) -> str {
+    if std.text.char_count(s) <= 255 { return s.clone() }
+    let out = head_chars(s, 254)
+    out.push("…")
+    out
+}
+
+/// Tags as history shows them: comma separated, with each character of a string tag its own.
+pub fn tags_text(json_text: str) -> str {
+    let .Some(v) = parse_json(json_text) else { return "" }
+    match v {
+        .Null => "",
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(python_text(items[i].clone())) }
+            std.text.join(parts, ", ")
+        },
+        .Str { value } => {
+            let parts: Vec<str> = []
+            for c in value.chars() {
+                let one = ""
+                one.push_scalar(c)
+                parts.push(one)
+            }
+            std.text.join(parts, ", ")
+        },
+        _ => python_text(v),
+    }
+}
+
+/// Seconds since the epoch for YYYY-MM-DDTHH:MM:SSZ, 0 when it isn't one.
+pub fn iso_to_epoch(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let y = try { std.num.parse_i64(s[0..4].clone())? } catch { _ => return 0 }
+    let mo = try { std.num.parse_i64(s[5..7].clone())? } catch { _ => return 0 }
+    let d = try { std.num.parse_i64(s[8..10].clone())? } catch { _ => return 0 }
+    let h = try { std.num.parse_i64(s[11..13].clone())? } catch { _ => return 0 }
+    let mi = try { std.num.parse_i64(s[14..16].clone())? } catch { _ => return 0 }
+    let se = try { std.num.parse_i64(s[17..19].clone())? } catch { _ => return 0 }
+    let days: i64 = 0
+    if y >= 1970 {
+        for yy in 1970..y {
+            let leap = (yy % 4 == 0 && yy % 100 != 0) || (yy % 400 == 0)
+            days += if leap { 366 } else { 365 }
+        }
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    for m in 1..mo {
+        let mm = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+        days += mm
+    }
+    days += d - 1
+    days * 86400 + h * 3600 + mi * 60 + se
+}
+
+/// Adds `local_date` to an operation's arguments when a time zone makes the day differ from UTC.
+pub fn prepare_args(args_json: str) -> str needs { cf.Intl } {
+    let .Some(v) = parse_json(args_json) else { return args_json.clone() }
+    let .Object { keys, values } = v.clone() else { return args_json.clone() }
+    let has_local = false
+    for i in 0..keys.len() { if keys[i] == "local_date" { has_local = true } }
+    if has_local { return args_json.clone() }
+    let tz = vsuite.trim(str_arg(v, "timezone", ""))
+    let now = str_arg(v, "now", "")
+    if tz.len() == 0 || now.len() < 10 { return args_json.clone() }
+    let epoch = if has_arg(v, "now_epoch") { i64_arg(v, "now_epoch", 0) } else { iso_to_epoch(now) }
+    let wall = try { epoch_to_wall(tz, epoch)? } catch { _ => return args_json.clone() }
+    if wall.len() < 10 { return args_json.clone() }
+    let local = wall[0..10].clone()
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() { pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) }
+    pairs.push(("local_date", json_str(local)))
+    json_obj(pairs)
+}

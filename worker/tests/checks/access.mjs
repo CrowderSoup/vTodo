@@ -81,6 +81,10 @@ try {
 	eq(r.status, 404, "list nonexistent workspace 404");
 	r = await req(mf, `${base}/api/v1/tasks/`, { headers: { ...H(1), "x-workspace-id": "garbage", ...frozen } });
 	eq(r.status, 404, "garbage workspace header 404");
+	// One query may bind 100 values: many tags, with every other filter on, must stay under it.
+	const manyTags = Array.from({ length: 80 }, (_, n) => `exclude_tags=none${n}`).join("&");
+	r = await req(mf, `${base}/api/v1/tasks/?open=1&claimable=1&${manyTags}`, { headers: { ...H(1, ws), ...frozen } });
+	ok(r.status === 200 && r.json.some((t) => t.id === t1.id), `80 tag filters at once: ${r.status} ${r.text?.slice(0, 200)}`);
 	// ?format=api answers with a page: what people wrote is text in it, not HTML.
 	const odd = await create(1, ws, { title: "<script>alert(1)</script>" });
 	r = await req(mf, `${base}/api/v1/tasks/${odd.id}/?format=api`, { headers: { ...H(1, ws), ...frozen } });
@@ -179,6 +183,18 @@ try {
 	ok(!JSON.stringify(receipts).includes("9999-12-31"), "DCR PUT body _receipt_now is not used");
 	apps = await dumpTable("oauth2_provider_application");
 	ok(!JSON.stringify(apps).includes("1999-01-01"), "DCR PUT body now is not used");
+	// Outside clients may send null text fields and unknown metadata; our own PUT arguments always win.
+	const nullDcr = await req(mf, `${base}/o/register/`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: null, redirect_uris: ["https://client.example/null"], grant_types: ["authorization_code"], token_endpoint_auth_method: null, client_uri: "https://client.example", logo_uri: "https://client.example/logo.png" }) });
+	eq(nullDcr.status, 201, "DCR accepts null text fields and unknown metadata");
+	eq(nullDcr.json?.token_endpoint_auth_method, "client_secret_basic", "null token_endpoint_auth_method takes the default");
+	ok(!!nullDcr.json?.client_secret && !("client_name" in (nullDcr.json ?? {})), "null client_name is empty");
+	const nullPut = await req(mf, `${base}/o/register/${nullDcr.json.client_id}/`, { method: "PUT", headers: { authorization: `Bearer ${nullDcr.json.registration_access_token}`, "content-type": "application/json" }, body: JSON.stringify({ client_name: null, redirect_uris: ["https://client.example/null2"], grant_types: ["authorization_code"], token_endpoint_auth_method: null, client_uri: "https://client.example", logo_uri: "https://client.example/logo.png", path_client_id: "hijack", registration_access_token: "hijack", read_only: true, delete_application: true }) });
+	eq(nullPut.status, 200, "DCR PUT accepts null text fields and ignores our argument names");
+	eq(nullPut.json?.client_id, nullDcr.json.client_id, "DCR PUT keeps our client id");
+	ok(!!nullPut.json?.registration_access_token && nullPut.json.registration_access_token !== "hijack" && nullPut.json.registration_access_token !== nullDcr.json.registration_access_token, "DCR PUT rotates our registration token");
+	ok(!("delete" in (nullPut.json ?? {})), "DCR PUT ignores a client-supplied delete_application");
+	eq(JSON.stringify(nullPut.json?.redirect_uris), JSON.stringify(["https://client.example/null2"]), "DCR PUT still updates metadata beside nulls");
+	eq(nullPut.json?.token_endpoint_auth_method, "client_secret_basic", "DCR PUT null auth method takes the default");
 	const verifier = "verifier-" + "x".repeat(50);
 	const challenge = b64u(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
 	const cookie = "__Host-sessionid=sess-a";
@@ -228,6 +244,50 @@ try {
 	eq(rv.status, 200, "revoke endpoint 200");
 	me = await req(mf, `${base}/api/v1/me/`, { headers: { authorization: "Bearer " + refs[0].json.access_token } });
 	eq(me.status, 401, "revoked access token refused");
+
+	// A deactivated person's code is refused like an unknown code, their tokens introspect inactive, and reactivation restores the rule.
+	const inactiveSession = "sess-inactive";
+	const signed = await dom(mf, "sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-inactive", email: "inactive@example.com", email_verified: true, name: "Inactive", now: "2026-01-01T00:00:00Z", session_token: inactiveSession, expires_at: "2030-01-01T00:00:00Z" });
+	eq(signed.ok, true, "inactive check signs in");
+	const inactiveCookie = `__Host-sessionid=${inactiveSession}`;
+	const authorizeCode = async () => {
+		const res = await req(mf, `${base}/o/authorize/`, { method: "POST", headers: { cookie: inactiveCookie, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ ...q, allow: "Authorize" }) });
+		eq(res.status, 302, "inactive check authorizes code");
+		return new URL(res.headers.get("location")).searchParams.get("code");
+	};
+	const activeCode = await authorizeCode();
+	const activeTk = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: activeCode, redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	eq(activeTk.status, 200, "active token issued for introspection");
+	const pendingCode = await authorizeCode();
+	const introspect = (token) => req(mf, `${base}/o/introspect/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ client_id: app.client_id, token }) });
+	let intro = await introspect(activeTk.json.access_token);
+	eq(intro.status, 200, "valid token introspects 200");
+	eq(intro.json?.active, true, "valid token is active before deactivation");
+	const setActive = async (id, active, version) => {
+		const res = await req(mf, `${base}/_load/test/migration`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ migrations: JSON.stringify([{ version, name: active ? "person_active" : "person_inactive", statements: [`UPDATE users_user SET is_active = ${active ? 1 : 0} WHERE id = ${id}`] }]) }) });
+		ok(res.status === 200 && res.json?.ok === true, `set person active ${active}`);
+	};
+	await setActive(signed.account, false, 99302);
+	const accessBefore = (await dumpTable("oauth2_provider_accesstoken")).length;
+	const refreshBefore = (await dumpTable("oauth2_provider_refreshtoken")).length;
+	const deadExchange = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: pendingCode, redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	const unknownExchange = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: "not-a-code", redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	eq(deadExchange.status, unknownExchange.status, "inactive person's code is refused like an unknown code");
+	eq(deadExchange.text, unknownExchange.text, "inactive person's code gets the same words as an unknown code");
+	eq(deadExchange.status, 400, "inactive person's code returns 400");
+	eq(deadExchange.json?.error, "invalid_grant", "inactive person's code error is invalid_grant");
+	eq((await dumpTable("oauth2_provider_accesstoken")).length, accessBefore, "refused code exchange writes no access tokens");
+	eq((await dumpTable("oauth2_provider_refreshtoken")).length, refreshBefore, "refused code exchange writes no refresh tokens");
+	intro = await introspect(activeTk.json.access_token);
+	const unknownIntro = await introspect("not-a-token");
+	eq(intro.status, unknownIntro.status, "inactive owner token introspects with the unknown token status");
+	eq(intro.text, unknownIntro.text, "inactive owner token introspects with the unknown token answer");
+	eq(intro.json?.active, false, "inactive owner token is not active");
+	eq(JSON.stringify(intro.json), JSON.stringify({ active: false }), "inactive owner token answer has only active false");
+	await setActive(signed.account, true, 99303);
+	intro = await introspect(activeTk.json.access_token);
+	eq(intro.status, 200, "reactivated owner token introspects 200");
+	eq(intro.json?.active, true, "reactivated owner token is active again");
 } finally { await mf.dispose(); }
 
 console.log(`${checks} access checks, ${failed} failed`);

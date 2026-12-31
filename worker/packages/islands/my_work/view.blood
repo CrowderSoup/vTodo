@@ -1,0 +1,132 @@
+/// How My work's island draws what the server sent.
+namespace islands.my_work
+
+const NEW_TASK: str = "/board/tasks/panel/create/"
+
+pub fn draw_view(s: State, mut v: web.View<Msg>) {
+    v.div(class: "toast", role: "status") { v =>
+        if s.problem.len() == 0 && s.toast.len() == 0 { v.attr("hidden", "") }
+        if s.problem.len() > 0 { v.text(s.problem.clone()) } else { v.text(s.toast.clone()) }
+    }
+    v.header(class: "page-head") { v =>
+        v.div(class: "page-head-copy") { v =>
+            v.h1(class: "page-heading") { v => v.text("My work") }
+            v.p(class: "page-kicker", id: "my-work-kicker") { v => counts(s.work.clone(), mut v) }
+        }
+        if s.can_write {
+            v.el("button", class: "btn-primary new-task-btn", title: "Add task") { v =>
+                v.attr("type", "button")
+                v.attr("data-panel", NEW_TASK)
+                islands.icon("plus", "i sm", mut v)
+                v.text("New task")
+            }
+        }
+    }
+    v.div(id: "my-work-list") { v => groups(s, mut v) }
+}
+
+fn counts(work: Work, mut v: web.View<Msg>) {
+    v.text(work.today_label.clone())
+    if work.overdue_count > 0 {
+        v.text(" · ")
+        v.span(class: "text-danger") { v => v.text("${work.overdue_count} overdue") }
+    }
+    if work.today_count > 0 { v.text(" · ${work.today_count} due today") }
+}
+
+fn groups(s: State, mut v: web.View<Msg>) {
+    if s.work.groups.len() == 0 {
+        v.div(class: "task-empty list-empty") { v =>
+            v.text("Nothing on your plate. Tasks assigned to you, and the ones you add, show up here from every workspace.")
+        }
+        return
+    }
+    v.div(class: "task-list-view") { v =>
+        for group in s.work.groups.clone() {
+            if group.key == "later" {
+                later_group(s, group, mut v)
+            } else {
+                normal_group(s, group, mut v)
+            }
+        }
+    }
+}
+
+fn group_summary(key: str, label: str, count: i64, hint: str, mut v: web.View<Msg>) {
+    v.el("summary", class: "list-group-toggle") { v =>
+        v.on(web.CLICK, web.Listen { prevent: true }) { _ => .Some(.Group(key.clone())) }
+        v.span(class: "list-group-caret", decorative: true) { v => islands.icon("chevron-down", "i xs", mut v) }
+        v.span(class: "list-group-label") { v => v.text(label) }
+        v.span(class: "column-badge") { v => v.text("$count") }
+        if hint.len() > 0 { v.span(class: "list-group-hint") { v => v.text("· $hint") } }
+    }
+}
+
+fn normal_group(s: State, group: Group, mut v: web.View<Msg>) {
+    let key = group.key.clone()
+    let details_key = "group-${key}"
+    v.el("details", key: details_key.clone(), class: "list-group") { v =>
+        v.class("my-work-${key}")
+        v.attr("data-my-work-group", key.clone())
+        if !s.is_folded(key.clone()) { v.attr("open", "") }
+        group_summary(key.clone(), group.label.clone(), group.tasks.len().to_i64(), "", mut v)
+        v.ul(class: "list-rows") { v =>
+            for task in group.tasks { row_view(task, key != "doing", mut v) }
+        }
+    }
+}
+
+fn later_group(s: State, group: Group, mut v: web.View<Msg>) {
+    v.el("details", class: "list-group my-work-later lazy-group") { v =>
+        v.attr("data-lazy-group", "later")
+        if !s.is_folded("later") { v.attr("open", "") }
+        group_summary("later", group.label.clone(), group.count, "nothing due this week", mut v)
+        v.ul(class: "list-rows") { v =>
+            v.attr("data-lazy-rows", "")
+            v.attr("aria-live", "polite")
+            match s.later {
+                .None => { v.li(class: "lazy-loading muted") { v => v.text("Loading…") } },
+                .Some(list) => {
+                    for task in list.tasks { row_view(task, true, mut v) }
+                    if list.tasks.len() == 0 { v.li(class: "lazy-loading muted") { v => v.text("Nothing here now.") } }
+                    if list.more {
+                        v.li(class: "lazy-more") { v =>
+                            v.el("button", class: "btn-ghost btn-small") { v =>
+                                v.attr("type", "button")
+                                v.on_click(.MoreLater)
+                                v.text("Show more")
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn row_view(task: islands.row.Task, show_status: bool, mut v: web.View<Msg>) {
+    let key = "row-${task.id}"
+    let row = task.clone()
+    if !show_status { row.in_progress = false }
+    v.el("li", key: key.clone(), class: "task-row") { v =>
+        v.attr("data-task-id", "${task.id}")
+        if task.can_write {
+            v.el("button", class: "task-row-check", title: "Mark complete") { v =>
+                v.attr("type", "button")
+                v.attr("aria-label", "Mark “${task.title}” complete")
+                v.on_click(.Complete(task.id))
+                islands.icon("check", "i", mut v)
+            }
+        } else {
+            v.span(class: "task-row-check", decorative: true) { _ => }
+        }
+        v.div(class: "task-row-main") { v =>
+            islands.row.draw_title(row, mut v)
+            v.div(class: "task-row-meta") { v =>
+                islands.row.draw_meta(row, mut v)
+                for tag in row.tags { v.span(class: "tag-pill") { v => v.text(tag.clone()) } }
+            }
+        }
+        islands.row.draw_due(row, mut v)
+    }
+}

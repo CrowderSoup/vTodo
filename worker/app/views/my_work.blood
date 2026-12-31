@@ -1,4 +1,4 @@
-/// My work: the person's tasks from every workspace, by when they are due. The Calendar shows the same rows.
+/// My work: the person's tasks from every workspace, by when they are due.
 namespace vtodo
 
 @derive(std.Json)
@@ -45,171 +45,60 @@ pub fn MyWorkTask.address(t: MyWorkTask) -> str {
     "$place?task=${t.id}"
 }
 
-pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
-    v.section(class: "page-shell page-shell--narrow") { v =>
-        v.header(class: "page-head") { v =>
-            v.div(class: "page-head-copy") { v =>
-                v.h1(class: "page-heading") { v => v.text("My work") }
-                v.p(class: "page-kicker", id: "my-work-kicker") { v => my_work_counts(work, mut v) }
-            }
-            if can_write { add_task_button(mut v) }
-        }
-        v.div(id: "my-work-list") { v => my_work_list(work, mut v) }
+/// A task as a row, with its place and due date in words.
+pub fn my_work_row_task(task: MyWorkTask, today: str) -> islands.row.Task {
+    let due = task.due_date.len() > 0
+    let is_today = due && task.due_date == today
+    let at = if task.due_time.len() > 0 { time_label(task.due_time) } else { "" }
+    let overdue = due && before(task.due_date, today)
+    let due_text = if due {
+        "${if is_today { "Today" } else { short_date(task.due_date, today) }}${if at.len() > 0 { " · $at" } else { "" }}"
+    } else { "" }
+    let due_title = if due { "Due ${long_date(task.due_date)}${if at.len() > 0 { " at $at" } else { "" }}" } else { "" }
+    let tone = if overdue { "danger" } else if is_today { "warm" } else { "" }
+    let project = if task.project_id > 0 { task.project_name.clone() } else { "Inbox" }
+    let place_text = if task.workspace_kind != "personal" { "${task.workspace_name} · $project" } else { project.clone() }
+    let place_title = "${task.workspace_name} · $project"
+    let blocker_title = if task.blocker_count > 0 { blocked_text(task.blocker_count) } else { "" }
+    islands.row.Task {
+        id: task.id, title: task.title.clone(), href: task.address(), workspace_id: task.workspace_id,
+        can_write: task.can_write, project_id: task.project_id, project_color: task.project_color.clone(),
+        place_text, place_title, blocker_count: task.blocker_count, blocker_title, tags: task.tags.clone(),
+        in_progress: task.status == "in_progress", due_date: task.due_date.clone(),
+        due_pill_text: due_text, due_pill_title: due_title, due_pill_tone: tone,
     }
 }
 
-/// The parts that change with a task, to replace the ones on the page (htmx).
+pub fn my_work_work(work: MyWork) -> islands.my_work.Work {
+    let today = work.today.clone()
+    let words = date_words(work.today)
+    let groups: Vec<islands.my_work.Group> = []
+    for group in work.groups {
+        let tasks: Vec<islands.row.Task> = []
+        for task in group.tasks { tasks.push(my_work_row_task(task, today.clone())) }
+        groups.push(islands.my_work.Group { key: group.key.clone(), label: group.label.clone(), tasks, count: group.count })
+    }
+    islands.my_work.Work {
+        today_label: "${words.weekday}, ${words.month} ${words.day}",
+        groups, overdue_count: work.overdue_count, today_count: work.today_count,
+    }
+}
+
+pub fn my_work_later_page(rows: MyWorkLaterData) -> islands.my_work.LaterPage {
+    let tasks: Vec<islands.row.Task> = []
+    for task in rows.tasks { tasks.push(my_work_row_task(task, rows.today.clone())) }
+    islands.my_work.LaterPage { tasks, more: rows.more }
+}
+
+pub fn my_work_init(work: MyWork, can_write: bool) -> islands.my_work.Init {
+    islands.my_work.Init { work: my_work_work(work), can_write }
+}
+
+pub fn my_work_view(init: islands.my_work.Init, mut v: web.View<()>) {
+    v.mount(islands.my_work.app().with(init.clone()), tag: "section", class: "page-shell page-shell--narrow", src: static_url("islands.wasm"))
+}
+
+/// What else changed on My work for the task panel's answer: the encoded work, in hex.
 pub fn my_work_update(work: MyWork) -> str {
-    web.render_html { v =>
-        v.div(id: "my-work-list") { v => v.attr("hx-swap-oob", "innerHTML"); my_work_list(work, mut v) }
-        v.span(id: "my-work-kicker") { v => v.attr("hx-swap-oob", "innerHTML"); my_work_counts(work, mut v) }
-    }
-}
-
-/// Adds to the active workspace, which the panel names.
-pub fn add_task_button(mut v: web.View<()>) {
-    v.el("button", class: "btn-primary new-task-btn", title: "Add task") { v =>
-        v.attr("type", "button")
-        v.attr("data-panel", NEW_TASK)
-        icon("plus", "i sm", mut v)
-        v.text("New task")
-    }
-}
-
-fn my_work_counts(work: MyWork, mut v: web.View<()>) {
-    let today = date_words(work.today)
-    v.text("${today.weekday}, ${today.month} ${today.day}")
-    if work.overdue_count > 0 {
-        v.text(" · ")
-        v.span(class: "text-danger") { v => v.text("${work.overdue_count} overdue") }
-    }
-    if work.today_count > 0 { v.text(" · ${work.today_count} due today") }
-}
-
-fn my_work_list(work: MyWork, mut v: web.View<()>) {
-    if work.groups.len() == 0 {
-        v.div(class: "task-empty list-empty") { v =>
-            v.text("Nothing on your plate. Tasks assigned to you, and the ones you add, show up here from every workspace.")
-        }
-        return
-    }
-    v.div(class: "task-list-view") { v =>
-        for group in work.groups {
-            if group.key == "later" {
-                lazy_group("later", group.label, group.count, group.url, "nothing due this week", false, mut v)
-            } else {
-                v.el("details", class: "list-group") { v =>
-                    v.class("my-work-${group.key}")
-                    v.attr("open", "")
-                    v.attr("data-my-work-group", group.key)
-                    group_summary(group.label, group.tasks.len().to_i64(), "", mut v)
-                    v.ul(class: "list-rows") { v => for task in group.tasks { my_work_row_view(task, work.today, group.key, false, mut v) } }
-                }
-            }
-        }
-    }
-}
-
-fn group_summary(label: str, count: i64, hint: str, mut v: web.View<()>) {
-    v.el("summary", class: "list-group-toggle") { v =>
-        v.span(class: "list-group-caret", decorative: true) { v => icon("chevron-down", "i xs", mut v) }
-        v.span(class: "list-group-label") { v => v.text(label) }
-        v.span(class: "column-badge") { v => v.text("$count") }
-        if hint.len() > 0 { v.span(class: "list-group-hint") { v => v.text("· $hint") } }
-    }
-}
-
-/// A group that is only counted until it's opened: My work's Later, the Calendar's No due date. Opening it fetches the
-/// first rows (static/app.js, [data-lazy-group]), and the last row fetches the next ones. `url` has the page's filters.
-/// A card that is dropped on one with `takes_cards` loses its date.
-pub fn lazy_group(key: str, label: str, count: i64, url: str, hint: str, takes_cards: bool, mut v: web.View<()>) {
-    v.el("details", class: "list-group my-work-later lazy-group") { v =>
-        v.attr("data-lazy-group", key)
-        v.attr("data-lazy-url", url)
-        if takes_cards { v.class("calendar-drop-zone"); v.attr("data-date", "") }
-        group_summary(label, count, hint, mut v)
-        v.ul(class: "list-rows") { v =>
-            v.attr("data-lazy-rows", "")
-            v.attr("aria-live", "polite")
-            v.li(class: "lazy-loading muted") { v => v.text("Loading…") }
-        }
-    }
-}
-
-/// Some rows of a lazy_group.
-@derive(std.Json)
-pub struct LazyRows {
-    pub tasks: Vec<MyWorkTask> = []
-    pub more: bool = false
-    pub today: str = ""
-}
-
-pub fn lazy_rows(rows: LazyRows, next_url: str, draggable: bool) -> str {
-    web.render_html { v =>
-        for task in rows.tasks { my_work_row_view(task, rows.today, "", draggable, mut v) }
-        if rows.tasks.len() == 0 { v.li(class: "lazy-loading muted") { v => v.text("Nothing here now.") } }
-        if rows.more {
-            v.li(class: "lazy-more") { v =>
-                v.el("button", class: "btn-ghost btn-small") { v =>
-                    v.attr("type", "button")
-                    hx_get(next_url, "closest li", "outerHTML", mut v)
-                    v.text("Show more")
-                }
-            }
-        }
-    }
-}
-
-/// `group` is the key of the group that has the row, if it's one of My work's.
-pub fn my_work_row_view(task: MyWorkTask, today: str, group: str, draggable: bool, mut v: web.View<()>) {
-    v.li(class: "task-row") { v =>
-        v.attr("data-task-id", "${task.id}")
-        if draggable && task.can_write { v.attr("draggable", "true") }
-        if task.can_write {
-            v.el("button", class: "task-row-check", title: "Mark complete") { v =>
-                v.attr("type", "button")
-                v.attr("aria-label", "Mark “${task.title}” complete")
-                hx_post("/my-work/tasks/${task.id}/complete/", "closest li", "outerHTML", mut v)
-                icon("check", "i", mut v)
-            }
-        } else {
-            v.span(class: "task-row-check", decorative: true) { _ => }
-        }
-        v.div(class: "task-row-main") { v =>
-            v.link(task.address(), class: "task-row-title") { v =>
-                opens_panel(task, mut v)
-                v.text(task.title)
-            }
-            v.div(class: "task-row-meta") { v =>
-                task_place(task, mut v)
-                v.span(class: "task-card-id") { v => v.text("#${task.id}") }
-                blocked_chip(task.blocker_count, mut v)
-                if task.status == "in_progress" && group != "doing" {
-                    v.span(class: "task-row-status") { v => v.attr("style", "--status-color: var(--copper);"); v.text("In Progress") }
-                }
-                for tag in task.tags { v.span(class: "tag-pill") { v => v.text(tag) } }
-            }
-        }
-        if task.due_date.len() > 0 { v.div(class: "task-row-end") { v => due_pill(task.due_date, task.due_time, today, false, mut v) } }
-    }
-}
-
-/// A click opens the task in the panel, in its own workspace (static/app.js).
-pub fn opens_panel(task: MyWorkTask, mut v: web.View<()>) {
-    v.attr("data-panel", "/board/tasks/${task.id}/panel/")
-    v.attr("data-panel-workspace", "${task.workspace_id}")
-}
-
-/// The workspace, unless it is the person's own, and the project.
-fn task_place(task: MyWorkTask, mut v: web.View<()>) {
-    let project = if task.project_id > 0 { task.project_name } else { "Inbox" }
-    v.span(class: "project-chip") { v =>
-        v.attr("title", "${task.workspace_name} · $project")
-        if task.project_id > 0 {
-            v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", task.project_color) }
-        } else {
-            icon("inbox", "i xs", mut v)
-        }
-        v.text(if task.workspace_kind != "personal" { "${task.workspace_name} · $project" } else { project })
-    }
+    std.enc.hex_str(web.encode(islands.my_work.Answer.Work(my_work_work(work))))
 }

@@ -1,0 +1,201 @@
+/// What the API reads for workspaces, projects, statuses and assignees.
+namespace vtodo
+
+@derive(sql.Row)
+struct AssigneeRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub kind: str
+    pub parent_id: Option<i64>
+}
+
+@derive(std.Json)
+pub struct ApiAssigneeOut {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub parent: Option<i64> = .None
+}
+
+@derive(sql.Row)
+struct ProjectCountRow {
+    pub pid: i64
+    pub n: i64
+}
+
+@derive(std.Json)
+pub struct ApiProject {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub color: str = ""
+    pub is_archived: bool = false
+    pub open_tasks: i64 = 0
+    pub created_at: str = ""
+}
+
+@derive(std.Json)
+pub struct ApiOkProject {
+    pub ok: bool = true
+    pub project: ApiProject = ApiProject {}
+}
+
+@derive(std.Json)
+pub struct ApiOkStatus {
+    pub ok: bool = true
+    pub status: ViewStatus = ViewStatus {}
+}
+
+@derive(std.Json)
+pub struct ApiOkWorkspace {
+    pub ok: bool = true
+    pub workspace_id: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ApiOkDeleted {
+    pub ok: bool = true
+    pub deleted: bool = true
+}
+
+@derive(std.Json)
+pub struct ApiFieldOptionOut {
+    pub label: str = ""
+    pub color: str = ""
+}
+
+@derive(std.Json)
+pub struct ApiFieldOut {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub options: Vec<ApiFieldOptionOut> = []
+    pub ask_reason: bool = false
+    pub order: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ApiErrorOut {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+fn api_error_out(code: str) -> str { std.json.encode<ApiErrorOut>(ApiErrorOut { error: code.clone() }) }
+
+fn sort_assignee_rows(rows: Vec<AssigneeRow>) -> Vec<AssigneeRow> {
+    let keys = [Keyed {
+        idx: i.to_i64(), k1: sort_key(rows[i].kind.clone()),
+        k2: sort_key(rows[i].display_name.clone()), id: rows[i].id,
+    } for i in 0..rows.len()]
+    [rows[idx.to_u64()].clone() for idx in keyed_order(keys)]
+}
+
+/// Active people who are members of `ws`, or agents of members, by kind and display name.
+fn assignable_rows(ws: i64) -> Vec<AssigneeRow> needs { sql.Db } fails { sql.Error } {
+    let u = PersonRow.c()
+    let m = MembershipRow.c()
+    let member_ids = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = $ws AND ${m.role.of("m")} IN ('owner', 'member')"
+    let is_member = sql"${u.id.of("u")} IN (${member_ids.clone()})"
+    let is_agent = sql"${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${member_ids})"
+    let cols = sql"${u.id.of("u")} AS id, ${u.username.of("u")} AS username, ${u.display_name.of("u")} AS display_name, ${u.kind.of("u")} AS kind, ${u.parent_id.of("u")} AS parent_id"
+    let rows = sql"SELECT ${cols} FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${is_member} OR (${is_agent}))".query_as<AssigneeRow>()?
+    sort_assignee_rows(rows)
+}
+
+fn assignee_out(r: AssigneeRow) -> ApiAssigneeOut {
+    ApiAssigneeOut { id: r.id, name: assignee_display(r), kind: r.kind.clone(), parent: r.parent_id }
+}
+
+fn api_user_exists(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = PersonRow.c()
+    sql"SELECT ${c.id} FROM ${PersonRow.table()} WHERE ${c.id} = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+fn project_by_workspace(pid: i64, ws: i64) -> Option<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.id} = $pid AND ${c.workspace_id} = $ws".query_opt<ProjectRow>()?
+}
+
+fn project_by_id(pid: i64) -> Option<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.id} = $pid".query_opt<ProjectRow>()?
+}
+
+fn projects_of_workspace(ws: i64, archived: bool) -> Vec<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    if archived {
+        return sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${c.workspace_id.of("p")} = $ws ORDER BY ${c.id.of("p")}".query_as<ProjectRow>()?
+    }
+    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${c.workspace_id.of("p")} = $ws AND ${c.is_archived.of("p")} = 0 ORDER BY ${c.id.of("p")}".query_as<ProjectRow>()?
+}
+
+fn sort_projects_lower_name(rows: Vec<ProjectRow>) -> Vec<ProjectRow> {
+    let keys = [MyWorkName { id: i.to_i64(), key: sort_key_lower(rows[i].name.clone()) } for i in 0..rows.len()]
+    keys.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key, rows[a.id.to_u64()].id, b.key, rows[b.id.to_u64()].id) }
+    [rows[k.id.to_u64()].clone() for k in keys]
+}
+
+fn project_open_counts(ws: i64) -> Vec<ProjectCountRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sidebar_open_counts(std.json.encode<Vec<i64>>([ws]))?
+    [ProjectCountRow { pid: row.project_id ?? 0, n: row.n } for row in rows if row.project_id is .Some(_)]
+}
+
+fn project_open_count_of(counts: Vec<ProjectCountRow>, pid: i64) -> i64 {
+    for c in counts { if c.pid == pid { return c.n } }
+    0
+}
+
+fn project_open_count(ws: i64, pid: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    sql"SELECT count(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = $ws AND ${t.project_id.of("t")} = $pid AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0".scalar<i64>()?
+}
+
+fn api_project_out(r: ProjectRow, open_tasks: i64) -> ApiProject {
+    ApiProject {
+        id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived,
+        open_tasks: open_tasks, created_at: utc_text(r.created_at),
+    }
+}
+
+fn project_json_exact(r: ProjectRow) -> ApiProject needs { sql.Db } fails { sql.Error } {
+    api_project_out(r.clone(), project_open_count(r.workspace_id, r.id)?)
+}
+
+fn catalog_statuses(ws: i64) -> Vec<TaskStatusRow> needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.order}, ${c.id}".query_as<TaskStatusRow>()?
+}
+
+fn catalog_status_by_slug(ws: i64, slug: str) -> Option<TaskStatusRow> needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.slug} = $slug".query_opt<TaskStatusRow>()?
+}
+
+fn catalog_status_by_id(id: i64) -> TaskStatusRow needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${TaskStatusRow.cols()} FROM ${TaskStatusRow.table()} WHERE ${c.id} = $id".query_one<TaskStatusRow>()?
+}
+
+fn set_status_color(id: i64, color: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskStatusRow.c()
+    let _ = sql"UPDATE ${TaskStatusRow.table()} SET ${c.color} = $color WHERE ${c.id} = $id".exec()?
+}
+
+fn status_out(r: TaskStatusRow) -> ViewStatus {
+    ViewStatus { id: r.id, name: r.name.clone(), slug: r.slug.clone(), order: r.order, color: r.color.clone(), is_done: r.is_done }
+}
+
+@derive(std.Json)
+pub struct ApiWorkspaceOut {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+}
+
+fn assignee_display(r: AssigneeRow) -> str {
+    if r.display_name.len() > 0 { r.display_name.clone() } else { r.username.clone() }
+}

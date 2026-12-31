@@ -1,0 +1,85 @@
+/// One task as the API shows it.
+namespace vtodo
+
+fn task_links_json(rows: Vec<LinkedTaskRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        let open = !r.is_archived && r.completed_at is .None
+        out.push(json_obj([
+            ("id", json_num(r.id)), ("title", json_str(r.title)),
+            ("status", json_str(r.status)), ("is_done", json_bool(!open)),
+        ]))
+    }
+    out
+}
+
+fn is_task_mine(viewer: i64, owner_id: i64, assignee_id: i64, ws: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if viewer <= 0 { return false }
+    if assignee_id == viewer { return true }
+    if assignee_id != 0 { return false }
+    if owner_id == viewer { return true }
+    solo_workspace(ws)?
+}
+
+/// One task as JSON, with `mine` overriding who counts as its owner when an edit changed the assignee.
+pub fn task_json_mine(o: cf.Durable, row: TaskRow, viewer: i64, now: str, mine: Option<bool>) -> str needs { sql.Db } fails { sql.Error } {
+    let id = row.id
+    let ws = row.workspace_id
+    let proj_id = row.project_id ?? 0
+    let assignee_id = row.assignee_id ?? 0
+    let owner_id = row.user_id ?? 0
+    let claimed_id = row.claimed_by_id ?? 0
+    let claim_exp_raw = row.claim_expires_at ?? ""
+    let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && epoch_at(claim_exp_raw)? > epoch_at(now)?
+    let blocked_by = task_links_json(blockers_of(id)?)
+    let blocks = task_links_json(blocked_tasks_of(id)?)
+    let is_blocked = task_is_blocked(id)?
+    let is_mine = match mine {
+        .Some(v) => v,
+        .None => is_task_mine(viewer, owner_id, assignee_id, ws)?,
+    }
+    let tags = parse_json(row.tags) ?? std.json.Value.Null
+    let due_date: str = row.due_date ?? ""
+    let due_time: str = row.due_time ?? ""
+    let custom_fields_json = values_by_name(ws, row.field_values)?
+    let field_reasons_json = reasons_by_name(ws, row.field_reasons)?
+    let pairs: Vec<(str, str)> = [
+        ("id", json_num(id)), ("title", json_str(row.title)), ("notes", json_str(row.notes)),
+        ("status", json_str(row.status)), ("order", json_num(row.order)),
+        ("due_date", if due_date.len() > 0 { json_str(due_date) } else { json_null() }),
+        ("due_time", if due_time.len() > 0 { json_str(due_time) } else { json_null() }),
+        ("duration_minutes", if row.duration_minutes is .Some(d) { json_num(d) } else { json_null() }),
+        ("tags", json_encode_value(tags, false)),
+        ("is_archived", json_bool(row.is_archived)),
+        ("project", if proj_id > 0 { json_num(proj_id) } else { json_null() }),
+        ("project_name", if proj_id > 0 { json_str(project_name_of(proj_id)?) } else { json_null() }),
+        ("assignee", if assignee_id > 0 { json_num(assignee_id) } else { json_null() }),
+        ("assignee_name", if assignee_id > 0 { json_str(person_display_name(assignee_id)?) } else { json_null() }),
+        ("is_mine", json_bool(is_mine)),
+        ("claimed_by", if claim_live { json_num(claimed_id) } else { json_null() }),
+        ("claimed_by_name", if claim_live { json_str(person_display_name(claimed_id)?) } else { json_null() }),
+        ("claim_expires_at", if claim_live { json_str(utc_text(claim_exp_raw)) } else { json_null() }),
+        ("blocked_by", json_list(blocked_by)), ("blocks", json_list(blocks)), ("is_blocked", json_bool(is_blocked)),
+        ("recurrence_days", if row.recurrence_days is .Some(d) { json_num(d) } else { json_null() }),
+        ("recurrence_from", json_str(row.recurrence_from)),
+        ("created_at", json_str(utc_text(row.created_at))),
+        ("updated_at", json_str(utc_text(row.updated_at))),
+        ("completed_at", if row.completed_at is .Some(c) { json_str(utc_text(c)) } else { json_null() }),
+        ("custom_fields", custom_fields_json), ("field_reasons", field_reasons_json),
+    ]
+    json_obj(pairs)
+}
+
+pub fn saved_task_json(o: cf.Durable, row: TaskRow, viewer: i64, now: str) -> str needs { sql.Db } fails { sql.Error } {
+    task_json_mine(o, row, viewer, now, .None)?
+}
+
+fn task_json_by_id(o: cf.Durable, task_id: i64, viewer: i64, now: str, mine: Option<bool>) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = TaskRow.find(task_id)? else { return json_err("task_not_found") }
+    task_json_mine(o, row, viewer, now, mine)?
+}
+
+/// The task with this id as JSON, or an error when it doesn't exist.
+fn task_json_for(o: cf.Durable, task_id: i64, viewer: i64, now: str) -> str needs { sql.Db } fails { sql.Error } {
+    task_json_by_id(o, task_id, viewer, now, .None)?
+}

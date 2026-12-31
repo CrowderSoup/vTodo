@@ -1,0 +1,81 @@
+/// Saved filter views: saving the current filter, loading one, and deleting one.
+namespace vtodo
+
+fn saved_view_board(o: cf.Durable, who: ActionWho, board_id: i64) -> i64 needs { sql.Db } fails { Refused, sql.Error } {
+    let .Some(ws) = action_board_workspace(board_id)? else {
+        fail Refused { status: 404, message: "No such saved view." }
+    }
+    if !raw_member(o, who.uid, ws)? {
+        fail Refused { status: 404, message: "No such saved view." }
+    }
+    ws
+}
+
+struct SavedViewTarget {
+    pub board_id: i64 = 0
+    pub ws: i64 = 0
+}
+
+fn saved_view_target(o: cf.Durable, who: ActionWho, pk: i64) -> SavedViewTarget needs { sql.Db } fails { Refused, sql.Error } {
+    let .Some(board_id) = action_saved_filter_board(pk)? else {
+        fail Refused { status: 404, message: "No such saved view." }
+    }
+    let ws = saved_view_board(o, who, board_id)?
+    SavedViewTarget { board_id, ws }
+}
+
+fn require_saved_view_admin(o: cf.Durable, who: ActionWho, ws: i64) needs { sql.Db } fails { Refused, sql.Error } {
+    if !may_admin(who.uid, ws)? {
+        fail Refused { status: 403, message: "You can't change this workspace." }
+    }
+}
+
+fn saved_view_reply(o: cf.Durable, who: ActionWho, ws: i64, session_changed: bool) -> ActionAnswer needs { sql.Db } fails { sql.Error } {
+    let view = if who.view == "list" { "list" } else { "board" }
+    let snapshot = who.page(o, view, ws)?
+    ActionAnswer.Done(ActionReply {
+        body: .Page { toast: "", session_changed: session_changed },
+        snapshot: snapshot,
+    })
+}
+
+pub fn action_saved_view_save(o: cf.Durable, who: ActionWho, board_id: i64, raw_name: str) -> ActionAnswer needs { sql.Db } fails { Refused, sql.Error } {
+    let name = vsuite.trim(raw_name)
+    let ws = saved_view_board(o, who, board_id)?
+    require_saved_view_admin(o, who, ws)?
+    if name.len() > 0 {
+        let current = filter_from_session(who.session_doc, board_id)
+        let stored = current
+        stored.project = ""
+        stored.hidden_props = []
+        let cfg = filter_to_config(stored)
+        match action_saved_filter_id(board_id, name)? {
+            .Some(id) => action_saved_filter_update(id, cfg)?,
+            .None => action_saved_filter_insert(name, cfg, who.now, board_id)?,
+        }
+    }
+    let changed = who.session != who.original_session
+    saved_view_reply(o, who, ws, changed)?
+}
+
+pub fn action_saved_view_load(o: cf.Durable, mut who: ActionWho, pk: i64) -> ActionAnswer needs { sql.Db } fails { Refused, sql.Error } {
+    let target = saved_view_target(o, who, pk)?
+    let .Some(cfg) = action_saved_filter_config(pk)? else {
+        fail Refused { status: 404, message: "No such saved view." }
+    }
+    let current = filter_from_session(who.session_doc, target.board_id)
+    let loaded = filter_from_text(cfg)
+    loaded.project = current.project
+    loaded.hidden_props = current.hidden_props
+    let sess = save_filter_to_session(who.session_doc, target.board_id, loaded)
+    let changed = save_who_session(o, mut who, sess)?
+    saved_view_reply(o, who, target.ws, changed)?
+}
+
+pub fn action_saved_view_delete(o: cf.Durable, who: ActionWho, pk: i64) -> ActionAnswer needs { sql.Db } fails { Refused, sql.Error } {
+    let target = saved_view_target(o, who, pk)?
+    require_saved_view_admin(o, who, target.ws)?
+    action_saved_filter_delete(pk)?
+    let changed = who.session != who.original_session
+    saved_view_reply(o, who, target.ws, changed)?
+}

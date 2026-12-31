@@ -1,37 +1,7 @@
-/// The Calendar: a month as a grid, and as a list on a phone.
+/// The Calendar's page and the data its island draws.
 namespace vtodo
 
-/// What the object answers with (calendar_context).
-@derive(std.Json)
-pub struct Calendar {
-    pub year: i64 = 0
-    pub month: i64 = 0
-    pub today: str = ""
-    pub scope: str = ""
-    /// Everyone's tasks, not only the person's own.
-    pub everyone: bool = false
-    pub scope_groups: Vec<ScopeGroup> = []
-    /// The active workspace's.
-    pub statuses: Vec<ViewStatus> = []
-    pub can_write_workspace: bool = false
-    pub can_drop: bool = false
-    /// By day.
-    pub tasks: Vec<MyWorkTask> = []
-    pub undated_count: i64 = 0
-}
-
-/// A workspace in the picker, with its Inbox and projects.
-@derive(std.Json)
-pub struct ScopeGroup {
-    pub label: str = ""
-    pub options: Vec<islands.panel.Choice> = []
-}
-
-/// A day in the grid shows this many tasks; the rest are behind "+2 more".
-const DAY_TASKS: u64 = 3
-
-const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-
+/// A day in the grid with its tasks.
 struct CalendarDay {
     date: str
     in_month: bool
@@ -56,208 +26,86 @@ fn Calendar.days(cal: Calendar) -> Vec<CalendarDay> {
 /// "December 2026"
 fn Calendar.month_text(cal: Calendar) -> str { "${MONTHS[(cal.month - 1).to_u64()]} ${cal.year}" }
 
-/// The filters as a query, for the links on the page.
-pub fn calendar_filters(scope: str, everyone: bool) -> str {
-    let parts: Vec<str> = []
-    if scope.len() > 0 { parts.push("scope=${query_encode(scope)}") }
-    if everyone { parts.push("everyone=1") }
-    std.text.join(parts, "&")
-}
-
-/// The address of a month, with the same filters.
-fn Calendar.month_link(cal: Calendar, year: i64, month: i64) -> str {
-    let filters = calendar_filters(cal.scope, cal.everyone)
-    "?year=$year&month=$month${if filters.len() > 0 { "&$filters" } else { "" }}"
-}
-
-pub fn calendar_view(cal: Calendar, mut v: web.View<()>) {
-    v.section(class: "page-shell") { v =>
-        v.header(class: "page-head") { v =>
-            v.div(class: "page-head-copy") { v =>
-                v.h1(class: "page-heading") { v => v.text("Calendar") }
-                v.p(class: "page-kicker") { v =>
-                    v.text("${if cal.everyone { "Everyone's" } else { "Your" }} tasks, from ${if cal.scope.len() > 0 { "one" } else { "every" }} workspace, by due date.")
-                }
-            }
-            calendar_filter_form(cal, mut v)
-            if cal.can_write_workspace { add_task_button(mut v) }
+/// The Calendar page: every part is drawn by its island.
+pub fn calendar_view(month: islands.calendar.Month, mut v: web.View<()>) {
+    v.mount(islands.calendar.app().with(month.clone()), tag: "section", class: "page-shell", src: static_url("islands.wasm"))
+    v.el("noscript") { v =>
+        v.el("button", class: "btn-ghost btn-small") { v =>
+            v.attr("type", "submit")
+            v.attr("form", "calendar-filters")
+            v.text("Show")
         }
-        month_nav(cal, mut v)
-        v.div(id: "task-list-content", class: "calendar-layout") { v => calendar_body(cal, mut v) }
     }
 }
 
-/// The month, to replace the one on the page (htmx).
+/// What else changed on the Calendar for the task panel's answer: the encoded month, in hex.
 pub fn calendar_update(cal: Calendar) -> str {
-    web.render_html { v =>
-        v.div(id: "task-list-content", class: "calendar-layout") { v =>
-            v.attr("hx-swap-oob", "innerHTML")
-            calendar_body(cal, mut v)
-        }
-    }
+    let month = calendar_month(cal)
+    std.enc.hex_str(web.encode(islands.calendar.Answer.Month(month)))
 }
 
-/// Takes a deleted task off the page.
-pub fn card_removal(task_id: i64) -> str {
-    web.render_html { v => v.el("article") { v => v.attr("id", "task-$task_id"); v.attr("hx-swap-oob", "delete") } }
-}
-
-fn calendar_filter_form(cal: Calendar, mut v: web.View<()>) {
-    v.el("form", class: "calendar-filters page-tools") { v =>
-        v.attr("method", "get")
-        v.attr("action", "/calendar/")
-        hidden_input("year", "${cal.year}", mut v)
-        hidden_input("month", "${cal.month}", mut v)
-        v.label(class: "visually-hidden") { v => v.attr("for", "calendar-scope"); v.text("Show") }
-        v.el("select", id: "calendar-scope") { v =>
-            v.attr("name", "scope")
-            v.attr("data-submit-on-change", "")
-            v.value(cal.scope)
-            choice("", "All workspaces", mut v)
-            for group in cal.scope_groups {
-                v.el("optgroup") { v =>
-                    v.attr("label", group.label)
-                    for one in group.options { choice(one.value, one.label, mut v) }
-                }
-            }
-        }
-        v.label(class: "calendar-everyone") { v =>
-            v.el("input") { v =>
-                v.attr("type", "checkbox")
-                v.attr("name", "everyone")
-                v.attr("value", "1")
-                if cal.everyone { v.attr("checked", "") }
-                v.attr("data-submit-on-change", "")
-            }
-            v.text("Everyone's")
-        }
-        v.el("noscript") { v => v.submit("Show", class: "btn-ghost btn-small") }
-    }
-}
-
-fn month_nav(cal: Calendar, mut v: web.View<()>) {
-    let before = if cal.month == 1 { cal.month_link(cal.year - 1, 12) } else { cal.month_link(cal.year, cal.month - 1) }
-    let after = if cal.month == 12 { cal.month_link(cal.year + 1, 1) } else { cal.month_link(cal.year, cal.month + 1) }
+/// The month as the island draws it, with its dates and names in words.
+pub fn calendar_month(cal: Calendar) -> islands.calendar.Month {
     let (_, this_year, this_month, _) = parse_date(cal.today)
-    v.div(class: "calendar-nav") { v =>
-        v.h2(class: "calendar-month-label") { v => v.text(cal.month_text()) }
-        v.span(class: "calendar-nav-buttons") { v =>
-            v.link(before, class: "button-link btn-ghost btn-icon btn-small", label: "Previous month", title: "Previous month") { v => icon("collapse", "i sm", mut v) }
-            v.link(cal.month_link(this_year, this_month), class: "button-link btn-ghost btn-small") { v => v.text("Today") }
-            v.link(after, class: "button-link btn-ghost btn-icon btn-small", label: "Next month", title: "Next month") { v => icon("expand", "i sm", mut v) }
+    let scope_groups: Vec<islands.calendar.ScopeGroup> = []
+    for group in cal.scope_groups.clone() {
+        let options: Vec<islands.calendar.Choice> = []
+        for one in group.options.clone() {
+            options.push(islands.calendar.Choice { value: one.value.clone(), label: one.label.clone() })
         }
+        scope_groups.push(islands.calendar.ScopeGroup { label: group.label.clone(), options })
+    }
+    let days: Vec<islands.calendar.Day> = []
+    for day in cal.days() {
+        let words = date_words(day.date)
+        let cards: Vec<islands.calendar.Card> = []
+        for task in day.tasks.clone() { cards.push(calendar_card_data(task, cal.today.clone(), cal.statuses.clone())) }
+        let is_today = day.date == cal.today
+        days.push(islands.calendar.Day {
+            date: day.date.clone(), in_month: day.in_month, is_today, number: "${words.day}",
+            add_label: "Add a task due ${words.month_short()} ${words.day}",
+            add_href: "${NEW_TASK}?due_date=${day.date}",
+            agenda_label: "${if is_today { "Today · " } else { "" }}${words.weekday_short()}, ${words.month_short()} ${words.day}",
+            agenda_aria: "${words.weekday}, ${words.month} ${words.day}",
+            tasks: cards,
+        })
+    }
+    let weekdays: Vec<str> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    islands.calendar.Month {
+        year: cal.year, month: cal.month, scope: cal.scope.clone(), everyone: cal.everyone,
+        kicker: "${if cal.everyone { "Everyone's" } else { "Your" }} tasks, from ${if cal.scope.len() > 0 { "one" } else { "every" }} workspace, by due date.",
+        month_label: cal.month_text(),
+        can_write_workspace: cal.can_write_workspace, can_drop: cal.can_drop,
+        today: islands.calendar.View { year: this_year, month: this_month, scope: cal.scope.clone(), everyone: cal.everyone },
+        weekdays, scope_groups, days, undated_count: cal.undated_count,
     }
 }
 
-/// The month and the tasks without a date.
-pub fn calendar_body(cal: Calendar, mut v: web.View<()>) {
-    let days = cal.days()
-    v.div(class: "calendar-grid-wrap") { v =>
-        v.div(class: "calendar-month-grid") { v =>
-            v.div(class: "calendar-weekday-row") { v => for name in DAYS { v.span(class: "calendar-weekday") { v => v.text(name) } } }
-            for week in 0..days.len() / 7 {
-                v.div(class: "calendar-week-row") { v => for i in week * 7..week * 7 + 7 { day_cell(cal, days[i], mut v) } }
-            }
-        }
-    }
-    agenda(cal, days, mut v)
-    if cal.undated_count > 0 || cal.can_drop {
-        let filters = calendar_filters(cal.scope, cal.everyone)
-        v.div(class: "calendar-nodate") { v =>
-            lazy_group("undated", "No due date", cal.undated_count, "/calendar/undated/${if filters.len() > 0 { "?$filters" } else { "" }}",
-                "drag a card here to clear its date", cal.can_drop, mut v)
-        }
-    }
+/// A page of No due date.
+pub fn calendar_undated_page(rows: CalendarUndated) -> islands.calendar.UndatedPage {
+    let tasks: Vec<islands.calendar.Card> = []
+    let statuses: Vec<CalendarStatus> = []
+    for task in rows.tasks { tasks.push(calendar_card_data(task, rows.today.clone(), statuses.clone())) }
+    islands.calendar.UndatedPage { tasks, more: rows.more }
 }
 
-fn day_cell(cal: Calendar, day: CalendarDay, mut v: web.View<()>) {
-    let words = date_words(day.date)
-    v.div(class: "calendar-day-cell") { v =>
-        if !day.in_month { v.class("calendar-day-cell--outside") }
-        if day.date == cal.today { v.class("calendar-day-cell--today") }
-        v.div(class: "calendar-day-header") { v =>
-            v.span(class: "calendar-day-number") { v => v.text("${words.day}") }
-            if cal.can_write_workspace {
-                let add = "Add a task due ${words.month_short()} ${words.day}"
-                v.el("button", class: "calendar-day-add") { v =>
-                    v.attr("type", "button")
-                    v.attr("title", add)
-                    v.attr("aria-label", add)
-                    v.attr("data-panel", "$NEW_TASK?due_date=${day.date}")
-                    v.text("+")
-                }
-            }
-        }
-        v.div(class: "calendar-day-tasks") { v =>
-            if cal.can_drop { v.class("calendar-drop-zone") }
-            v.attr("data-date", day.date)
-            for i in 0..day.tasks.len() { if i < DAY_TASKS { calendar_card(cal, day.tasks[i], mut v) } }
-            if day.tasks.len() > DAY_TASKS {
-                let more = "more-${day.date}"
-                v.el("button", class: "calendar-day-more") { v =>
-                    v.attr("type", "button")
-                    v.attr("popovertarget", more)
-                    v.text("+${day.tasks.len() - DAY_TASKS} more")
-                }
-                v.div(id: more, class: "calendar-day-popover") { v =>
-                    v.attr("popover", "")
-                    for i in DAY_TASKS..day.tasks.len() { calendar_card(cal, day.tasks[i], mut v) }
-                }
-            }
-        }
+fn calendar_card_data(task: MyWorkTask, today: str, statuses: Vec<CalendarStatus>) -> islands.calendar.Card {
+    let color = "var(--accent)"
+    for status in statuses {
+        if status.slug == task.status { color = if status.color.len() > 0 { status.color.clone() } else { "var(--accent)" } }
     }
-}
-
-fn calendar_card(cal: Calendar, task: MyWorkTask, mut v: web.View<()>) {
-    let color = ""
-    for status in cal.statuses { if status.slug == task.status { color = or_else(status.color, "var(--accent)") } }
-    v.el("article", class: "task-card task-card--compact") { v =>
-        if before(task.due_date, cal.today) { v.class("task-card--overdue") }
-        v.attr("id", "task-${task.id}")
-        if task.can_write { v.attr("draggable", "true") }
-        v.attr("data-task-id", "${task.id}")
-        v.attr("data-status", task.status)
-        v.span(class: "cal-task-dot") { v => v.attr("style", "background: $color;") }
-        if task.blocker_count > 0 {
-            v.el("svg", class: "i xs cal-task-blocked", role: "img", label: "Blocked") { v =>
-                v.el("title") { v => v.text(blocked_text(task.blocker_count)) }
-                v.el("use") { v => v.attr("href", "#i-blocked") }
-            }
-        }
-        if task.due_time.len() > 0 { v.span(class: "cal-task-time") { v => v.text(time_label(task.due_time)) } }
-        v.link(task.address(), class: "task-title-btn") { v =>
-            opens_panel(task, mut v)
-            v.attr("title", "${task.title} · ${task.workspace_name}${if task.project_id > 0 { " · ${task.project_name}" } else { "" }}")
-            v.text(shorten(task.title, 28))
-        }
-    }
-}
-
-/// The days of the month that have tasks, for a phone: below 900px the grid is too narrow to read, and app.css shows
-/// this in its place.
-fn agenda(cal: Calendar, days: Vec<CalendarDay>, mut v: web.View<()>) {
-    let is_empty = true
-    for day in days { if day.in_month && day.tasks.len() > 0 { is_empty = false } }
-    v.div(class: "calendar-agenda") { v =>
-        for day in days { if day.in_month && day.tasks.len() > 0 { agenda_day(cal, day, mut v) } }
-        if is_empty { v.div(class: "task-empty list-empty") { v => v.text("Nothing due in ${cal.month_text()}.") } }
-    }
-}
-
-fn agenda_day(cal: Calendar, day: CalendarDay, mut v: web.View<()>) {
-    let words = date_words(day.date)
-    let is_today = day.date == cal.today
-    v.section(class: "list-group calendar-agenda-day") { v =>
-        if is_today { v.class("is-today") }
-        v.attr("aria-label", "${words.weekday}, ${words.month} ${words.day}")
-        v.h3(class: "list-group-heading") { v =>
-            v.span(class: "list-group-toggle") { v =>
-                v.span(class: "list-group-label") { v =>
-                    v.text("${if is_today { "Today · " } else { "" }}${words.weekday_short()}, ${words.month_short()} ${words.day}")
-                }
-                v.span(class: "column-badge") { v => v.text("${day.tasks.len()}") }
-            }
-        }
-        v.ul(class: "list-rows") { v => for task in day.tasks { my_work_row_view(task, cal.today, "", false, mut v) } }
+    let due = task.due_date.len() > 0
+    let overdue = due && before(task.due_date, today)
+    let at = if task.due_time.len() > 0 { time_label(task.due_time) } else { "" }
+    let row = my_work_row_task(task, today)
+    islands.calendar.Card {
+        id: row.id, title: task.title.clone(), short_title: shorten(task.title, 28),
+        full_title: "${task.title} · ${task.workspace_name}${if task.project_id > 0 { " · ${task.project_name}" } else { "" }}",
+        href: row.href, workspace_id: row.workspace_id, status: task.status.clone(), status_color: color,
+        due_date: row.due_date, time_text: at, overdue,
+        blocker_count: row.blocker_count, blocker_title: row.blocker_title, can_write: row.can_write, tags: row.tags,
+        project_id: row.project_id, project_color: row.project_color,
+        place_text: row.place_text, place_title: row.place_title, in_progress: row.in_progress,
+        due_pill_text: row.due_pill_text, due_pill_title: row.due_pill_title, due_pill_tone: row.due_pill_tone,
     }
 }

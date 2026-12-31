@@ -1,0 +1,186 @@
+/// Inline stashes, placeholders and unescaping for Markdown.
+namespace vtodo
+
+pub struct MdInline {
+    pub stash: Vec<MdStash>,
+}
+
+pub struct MdPatResult {
+    pub found: bool,
+    pub kind: i64,       // -1 reject, 0 node None (progress), 1 string, 2 node
+    pub text: str,
+    pub node: u64,
+    pub start: u64,
+    pub end: u64,
+    pub consumed: u64,
+}
+
+fn md_num_str(n_in: u64) -> str {
+    if n_in == 0 { return "0" }
+    let digits = "0123456789"
+    let buf = ""
+    let x = n_in
+    while x > 0 {
+        let d = x % 10
+        buf.push(digits[d..d + 1].clone())
+        x = x / 10
+    }
+    let out = ""
+    let i = buf.len()
+    while i > 0 { i -= 1; out.push(buf[i..i + 1].clone()) }
+    out
+}
+
+fn md_pad4(n_in: u64) -> str {
+    let s = md_num_str(n_in)
+    let out = ""
+    let pad = if s.len() >= 4 { 0 } else { 4 - s.len() }
+    for _ in 0..pad { out.push("0") }
+    out.push(s)
+    out
+}
+
+pub fn md_inline_ph(id: u64) -> str {
+    "\u{2}klzzwxh:${md_pad4(id)}\u{3}"
+}
+
+pub fn md_stash_str(mut inl: MdInline, text: str) -> str {
+    let id = inl.stash.len()
+    inl.stash.push(MdStash { is_node: false, text: text.clone(), node: 0 })
+    md_inline_ph(id)
+}
+
+pub fn md_stash_node(mut inl: MdInline, node: u64) -> str {
+    let id = inl.stash.len()
+    inl.stash.push(MdStash { is_node: true, text: "", node })
+    md_inline_ph(id)
+}
+
+fn md_parse_ph_at(data: str, at: u64) -> Option<(u64, u64)> {
+    let pre = "\u{2}klzzwxh:"
+    if !text_at(data, at, pre) { return .None }
+    let i = at + pre.len()
+    let ds = i
+    let id: u64 = 0
+    while i < data.len() {
+        let b = data.byte(i)
+        if b >= 48 && b <= 57 {
+            id = id * 10 + (b - 48).to_u64()
+            i += 1
+        } else { break }
+    }
+    if i == ds || i >= data.len() || data.byte(i) != 3 { return .None }
+    .Some((id, i + 1))
+}
+
+fn md_find_ph(data: str, from: u64) -> Option<(u64, u64)> {
+    let pre = "\u{2}klzzwxh:"
+    let pos = from
+    while pos < data.len() {
+        let found = data.find_from(pre.clone(), pos) ?? data.len()
+        if found >= data.len() { return .None }
+        if md_parse_ph_at(data, found) is .Some(x) { return .Some(x) }
+        pos = found + 1
+    }
+    .None
+}
+
+fn md_node_itertext(doc: MdDoc, id: u64) -> str {
+    let out = ""
+    let n = doc.nodes[id].clone()
+    out.push(n.text)
+    for i in 0..n.children.len() {
+        let c = n.children[i]
+        out.push(md_node_itertext(doc, c))
+        out.push(doc.nodes[c].tail.clone())
+    }
+    out
+}
+
+pub fn md_inline_unescape(doc: MdDoc, inl: MdInline, text: str) -> str {
+    if !text.contains("\u{2}klzzwxh:") { return text.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        if md_find_ph(text, pos) is .Some(ph) {
+            let at = text.find_from("\u{2}klzzwxh:", pos) ?? text.len()
+            if at > pos { out.push(text[pos..at].clone()) }
+            let idv = ph.0
+            if idv < inl.stash.len() {
+                let st = inl.stash[idv]
+                if st.is_node { out.push(md_node_itertext(doc, st.node)) }
+                else { out.push(st.text) }
+            } else { out.push(text[at..ph.1].clone()) }
+            pos = ph.1
+        } else {
+            out.push(text[pos..text.len()].clone())
+            pos = text.len()
+        }
+    }
+    out
+}
+
+fn md_backslash_unescape(text: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        if text.byte(pos) == 2 {
+            let i = pos + 1
+            let val: i64 = 0
+            let any = false
+            while i < text.len() {
+                let b = text.byte(i)
+                if b >= 48 && b <= 57 { val = val * 10 + (b - 48).to_i64(); any = true; i += 1 }
+                else { break }
+            }
+            if any && i < text.len() && text.byte(i) == 3 {
+                let cp = if val >= 0 && val <= 1114111 { val.to_u32() } else { 65533u32 }
+                out.push_scalar(cp)
+                pos = i + 1
+                continue
+            }
+        }
+        let n = md_clen(text, pos)
+        out.push(text[pos..pos + n].clone())
+        pos += n
+    }
+    out
+}
+
+fn md_html_inline_unescape(doc: MdDoc, inl: MdInline, text: str) -> str {
+    if !text.contains("\u{2}klzzwxh:") { return text.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        if md_find_ph(text, pos) is .Some(ph) {
+            let at = text.find_from("\u{2}klzzwxh:", pos) ?? text.len()
+            if at > pos { out.push(text[pos..at].clone()) }
+            let idv = ph.0
+            if idv < inl.stash.len() {
+                let st = inl.stash[idv]
+                if st.is_node {
+                    let ser = md_serialize_xhtml(doc, st.node)
+                    out.push(md_html_inline_unescape(doc, inl, ser))
+                } else { out.push(md_cat("\\", st.text)) }
+            } else { out.push(text[at..ph.1].clone()) }
+            pos = ph.1
+        } else {
+            out.push(text[pos..text.len()].clone())
+            pos = text.len()
+        }
+    }
+    md_backslash_unescape(out)
+}
+
+fn md_escaped_char(cp: u32) -> bool {
+    cp == 92 || cp == 96 || cp == 42 || cp == 95 || cp == 123 || cp == 125 || cp == 91 || cp == 93 || cp == 40 || cp == 41 || cp == 62 || cp == 35 || cp == 43 || cp == 45 || cp == 46 || cp == 33 || cp == 124
+}
+
+pub fn md_code_span_node(mut doc: MdDoc, content: str) -> u64 {
+    let code = md_node_new(mut doc, "code")
+    doc.nodes[code].text = md_code_escape(md_strip(content))
+    doc.nodes[code].text_atomic = true
+    code
+}
+
+pub struct MdLinkRes { pub ok: bool, pub href: str, pub title: str, pub has_title: bool, pub end: u64, pub neg_end: bool }

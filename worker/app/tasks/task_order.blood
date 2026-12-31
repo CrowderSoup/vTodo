@@ -1,0 +1,64 @@
+/// Putting tasks in the order someone dragged them into.
+namespace vtodo
+
+pub struct TaskOrder {
+    pub user_id: i64
+    pub workspace_id: i64 = 0
+    pub now: str = ""
+    pub order: Vec<i64>
+}
+
+/// Sets order numbers from a list of ids; later repeats of an id take the later place.
+fn set_task_order(o: cf.Durable, active: i64, ids: Vec<i64>, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let positions = Map.new<i64, i64>()
+    for i in 0..ids.len() { positions.insert(ids[i], i.to_i64()) }
+    if positions.len() == 0 { return }
+    let parts: Vec<(str, str)> = []
+    positions.for_each { id, pos => parts.push(("${id}", "${pos}")) }
+    let map_json = json_obj(parts)
+    if task_order_visible(active, map_json)? {
+        set_task_order_map(active, map_json)?
+        let _ = live_emit(o, active, "task", "reordered", 0, now)?
+    }
+}
+
+/// Saves a new task order for a workspace.
+pub fn apply_task_order(o: cf.Durable, ask: TaskOrder) needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let active = active_workspace_for_write(ask.user_id, ask.workspace_id)?
+    set_task_order(o, active, ask.order, ask.now)?
+}
+
+/// The operation `reorder_tasks`.
+pub fn reorder_tasks(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user_id = i64_arg(args, "user_id", 0)
+    let workspace_id = i64_arg(args, "workspace_id", 0)
+    let active = try { active_workspace_for_write(user_id, workspace_id)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_answer(code, message, detail),
+        _ => ?,
+    }
+    let order_val = json_at(args, "order")
+    let .List { items } = order_val else { return task_refused_json(task_no("bad_reorder")) }
+    let ids: Vec<i64> = []
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Number { value } => {
+                let txt = value.text.clone()
+                let is_float = txt.contains(".") || txt.contains("e") || txt.contains("E")
+                if is_float { return task_refused_json(task_no("bad_reorder")) }
+                match parse_i64_opt(txt) {
+                    .Some(v) => ids.push(v),
+                    .None => return task_refused_json(task_no("bad_reorder")),
+                }
+            },
+            _ => return task_refused_json(task_no("bad_reorder")),
+        }
+    }
+    let order_now = str_arg(args, "now", "")
+    set_task_order(o, active, ids, order_now)?
+    json_ok([("reordered", "true")])
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+}

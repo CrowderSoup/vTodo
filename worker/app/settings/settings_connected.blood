@@ -1,0 +1,157 @@
+/// The apps, devices and calendar connected to an account.
+namespace vtodo
+
+@derive(sql.Row)
+struct SettingsDeviceRow {
+    id: i64
+    name: str
+    created_at: str
+    last_used_at: Option<str>
+}
+
+@derive(sql.Row)
+struct OauthAppUsage {
+    id: i64
+    name: str
+    client_id: str
+    created: str
+    updated: str
+}
+
+@derive(std.Json)
+struct DeviceRevokeIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+}
+
+@derive(std.Json)
+struct OauthRevokeIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub pk: i64 = 0
+}
+
+fn devices_json(o: cf.Durable, uid: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let c = DeviceKeyRow.c()
+    let rows = sql"SELECT ${c.id}, ${c.name}, ${c.created_at}, ${c.last_used_at} FROM ${DeviceKeyRow.table()} WHERE ${c.user_id} = $uid ORDER BY ${c.created_at} DESC, ${c.id} DESC".query_as<SettingsDeviceRow>()?
+    let items: Vec<str> = []
+    for r in rows {
+        let last_used = match r.last_used_at {
+            .Some(value) => json_str(value),
+            .None => "null",
+        }
+        items.push(json_obj([
+            ("id", json_num(r.id)), ("name", json_str(r.name)),
+            ("since", json_str(r.created_at)), ("last_used_at", last_used),
+        ]))
+    }
+    json_list(items)
+}
+
+fn oauth_apps_json(o: cf.Durable, uid: i64, now_iso: str) -> str needs { sql.Db } fails { sql.Error } {
+    let app = OauthAppRow.c()
+    let rt = RefreshTokenRow.c()
+    let tok = AccessTokenRow.c()
+    let rows = sql"SELECT ${app.id.of("app")} AS id, ${app.name.of("app")} AS name, ${app.client_id.of("app")} AS client_id, MIN(${rt.created.of("rt")}) AS created, MAX(${rt.updated.of("rt")}) AS updated FROM ${RefreshTokenRow.table()} rt JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${rt.application_id.of("rt")} JOIN ${AccessTokenRow.table()} tok ON ${tok.id.of("tok")} = ${rt.access_token_id.of("rt")} WHERE ${rt.user_id.of("rt")} = $uid AND ${rt.revoked.of("rt")} IS NULL AND ${rt.application_id.of("rt")} IS NOT NULL AND ${rt.access_token_id.of("rt")} IS NOT NULL AND CAST(COALESCE(strftime('%s', ${tok.expires.of("tok")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now_iso), '0') AS INTEGER) - 2592000 GROUP BY ${rt.application_id.of("rt")}, ${app.name.of("app")}, ${app.client_id.of("app")} ORDER BY MAX(${rt.updated.of("rt")}) DESC".query_as<OauthAppUsage>()?
+    let items: Vec<str> = []
+    for r in rows {
+        let name = r.name.clone()
+        let display = if name.len() == 0 { r.client_id.clone() } else { name.clone() }
+        let last = if r.updated == r.created { "" } else { r.updated.clone() }
+        items.push(json_obj([
+            ("id", json_num(r.id)), ("name", json_str(display)),
+            ("since", json_str(r.created)), ("last_used_at", json_str(last)),
+        ]))
+    }
+    json_list(items)
+}
+
+fn social_label(provider: str) -> str {
+    if provider == "google" { return "Google" }
+    if provider == "oidc" { return "SSO" }
+    provider.clone()
+}
+
+/// Each kind of account once, Google first.
+fn social_accounts_json(o: cf.Durable, uid: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let c = SocialAccountRow.c()
+    let google = "google"
+    let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.provider} FROM ${SocialAccountRow.table()} WHERE ${c.user_id} = $uid GROUP BY ${c.provider} ORDER BY ${c.provider} <> $google, ${c.provider}")?
+    json_list([json_obj([("provider", json_str(rows[i])), ("label", json_str(social_label(rows[i])))]) for i in 0..rows.len()])
+}
+
+fn calendar_settings_json(o: cf.Durable, w: SettingsWorkspace) -> str needs { sql.Db } fails { sql.Error } {
+    let c = GoogleConnectionRow.c()
+    let uid = w.uid
+    let row = sql"SELECT ${GoogleConnectionRow.cols()} FROM ${GoogleConnectionRow.table()} WHERE ${c.user_id} = $uid LIMIT 1".query_opt<GoogleConnectionRow>()?
+    let .Some(connection) = row else { return json_obj([("connection", "null")]) }
+    let state = "healthy"
+    if !connection.is_active { state = "revoked" }
+    else if connection.calendar_id.len() == 0 { state = "connecting" }
+    else if connection.last_sync_error.len() > 0 { state = "failing" }
+    let last_synced = match connection.last_synced_at {
+        .Some(value) => json_str(value),
+        .None => "null",
+    }
+    json_obj([("connection", json_obj([
+        ("id", json_num(connection.id)), ("state", json_str(state)),
+        ("calendar_id", json_str(connection.calendar_id)), ("last_synced_at", last_synced),
+        ("last_sync_error", json_str(connection.last_sync_error)),
+        ("created_at", json_str(connection.created_at)),
+    ]))])
+}
+
+fn delete_device_token(device_id: i64, uid: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = DeviceKeyRow.c()
+    sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${c.id} = $device_id AND ${c.user_id} = $uid".exec()?
+}
+
+/// The operation `settings_device_revoke`.
+pub fn settings_device_revoke(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<DeviceRevokeIn>(args_json)?
+    let auth = site_visitor(o, args.token, args.now_iso, "")?
+    if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    let _ = delete_device_token(args.pk, auth.uid)?
+    settings_done("")
+}
+
+fn refresh_token_ids_for_app(uid: i64, app_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let c = RefreshTokenRow.c()
+    sql.column<i64>(sql"SELECT ${c.id.of("rt")} FROM ${RefreshTokenRow.table()} rt WHERE ${c.user_id.of("rt")} = $uid AND ${c.application_id.of("rt")} = $app_id AND ${c.revoked.of("rt")} IS NULL")?
+}
+
+fn revoke_refresh_token(token_id: i64, now_iso: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = RefreshTokenRow.c()
+    sql"UPDATE ${RefreshTokenRow.table()} SET ${c.revoked} = $now_iso, ${c.updated} = $now_iso WHERE ${c.id} = $token_id".exec()?
+}
+
+fn delete_access_tokens_for_app(uid: i64, app_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = AccessTokenRow.c()
+    sql"DELETE FROM ${AccessTokenRow.table()} WHERE ${c.user_id} = $uid AND ${c.application_id} = $app_id".exec()?
+}
+
+fn app_client_id(app_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let c = OauthAppRow.c()
+    sql"SELECT ${c.client_id} FROM ${OauthAppRow.table()} WHERE ${c.id} = $app_id LIMIT 1".scalar_opt<str>()?
+}
+
+fn delete_device_grants(uid: i64, client_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let c = DeviceGrantRow.c()
+    sql"DELETE FROM ${DeviceGrantRow.table()} WHERE ${c.user_id} = $uid AND ${c.client_id} = $client_id".exec()?
+}
+
+/// The operation `settings_oauth_revoke`.
+pub fn settings_oauth_revoke(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error, cf.BindingError } {
+    let args = args_as<OauthRevokeIn>(args_json)?
+    let auth = site_visitor(o, args.token, args.now_iso, "")?
+    if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
+    for token_id in refresh_token_ids_for_app(auth.uid, args.pk)? {
+        let _ = revoke_refresh_token(token_id, args.now_iso.clone())?
+    }
+    let _ = delete_access_tokens_for_app(auth.uid, args.pk)?
+    if app_client_id(args.pk)? is .Some(client_id) {
+        let _ = delete_device_grants(auth.uid, client_id)?
+    }
+    settings_done("")
+}

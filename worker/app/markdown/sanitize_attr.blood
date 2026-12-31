@@ -1,0 +1,139 @@
+/// HTML tag and attribute parsing for the cleaner.
+namespace vtodo
+
+fn san_attr_allowed(tag: str, attr: str) -> bool {
+    if tag == "a" { return attr == "href" || attr == "title" }
+    if tag == "abbr" { return attr == "title" }
+    if tag == "img" { return attr == "src" || attr == "alt" || attr == "title" }
+    if tag == "td" || tag == "th" { return attr == "align" }
+    if tag == "li" || tag == "p" || tag == "span" || tag == "code" { return attr == "class" || (tag == "span" && attr == "aria-hidden") }
+    false
+}
+
+fn san_code_class_ok(v: str) -> bool {
+    if !v.starts_with("language-") { return false }
+    let rest = v[9..v.len()].clone()
+    if rest.len() == 0 { return false }
+    let i: u64 = 0
+    while i < rest.len() {
+        let cp = md_cp(rest, i)
+        if !(md_is_word_cp(cp) || cp == 43 || cp == 35 || cp == 46 || cp == 45) { return false }
+        i = md_next(rest, i)
+    }
+    true
+}
+
+fn san_attr_filter(tag: str, attr: str, value: str) -> Option<str> {
+    if attr == "class" {
+        if tag == "code" { if san_code_class_ok(value) { return .Some(value.clone()) } else { return .None } }
+        let parts = md_py_split_ws(value)
+        if parts.len() == 0 { return .None }
+        for p in parts {
+            if p != "rendered-checkbox" && p != "rendered-checkbox-label" && p != "rendered-checkbox-line" && p != "rendered-checkbox-line--checked" { return .None }
+        }
+        return .Some(value.clone())
+    }
+    if attr == "aria-hidden" {
+        if value == "true" { return .Some(value.clone()) } else { return .None }
+    }
+    .Some(value.clone())
+}
+
+struct SanTagParse {
+    pub ok: bool,
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub selfclose: bool,
+    pub end_pos: u64,
+}
+
+fn san_parse_start(text: str, i: u64) -> SanTagParse {
+    let bad = SanTagParse { ok: false, tag: "", attrs: [], selfclose: false, end_pos: i }
+    let n = text.len()
+    if i + 1 >= n || !md_is_ascii_alpha_byte(text.byte(i + 1)) { return bad }
+    let j = i + 1
+    let tstart = j
+    while j < n {
+        let b = text.byte(j)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tag = md_ascii_lower(text[tstart..j])
+    let attrs: Vec<(str, str)> = []
+    let selfclose = false
+    while j < n {
+        let b = text.byte(j)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { j += 1; continue }
+        if b == 62 { return SanTagParse { ok: true, tag, attrs, selfclose, end_pos: j + 1 } }
+        if b == 47 {
+            if j + 1 < n && text.byte(j + 1) == 62 {
+                return SanTagParse { ok: true, tag, attrs, selfclose: true, end_pos: j + 2 }
+            }
+            j += 1
+            continue
+        }
+        // attr name (first char may be '=')
+        let astart = j
+        if j < n && text.byte(j) == 61 { j += 1 }
+        while j < n {
+            let c = text.byte(j)
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 47 || c == 62 || c == 61 { break }
+            j += 1
+        }
+        if j == astart { return bad }
+        let aname = md_ascii_lower(text[astart..j])
+        while j < n {
+            let c = text.byte(j)
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { j += 1 } else { break }
+        }
+        let aval = ""
+        if j < n && text.byte(j) == 61 {
+            j += 1
+            while j < n {
+                let c = text.byte(j)
+                if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 { j += 1 } else { break }
+            }
+            if j >= n { return bad }
+            let q = text.byte(j)
+            if q == 34 || q == 39 {
+                j += 1
+                let vstart = j
+                while j < n && text.byte(j) != q { j += 1 }
+                if j >= n { return bad }
+                aval = san_decode_entities(text[vstart..j].clone(), true)
+                j += 1
+            } else {
+                let vstart = j
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 62 { break }
+                    j += 1
+                }
+                aval = san_decode_entities(text[vstart..j].clone(), true)
+            }
+        }
+        // duplicate attribute: first wins
+        let dup = false
+        for a in attrs.clone() { if a.0 == aname { dup = true; break } }
+        if !dup { attrs.push((aname, aval)) }
+    }
+    bad
+}
+
+fn san_is_special(tag: str) -> bool {
+    for x in ["address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search", "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp"] {
+        if x == tag { return true }
+    }
+    false
+}
+
+fn san_is_fmt_tag(tag: str) -> bool {
+    tag == "a" || tag == "b" || tag == "big" || tag == "code" || tag == "em" || tag == "font" || tag == "i" || tag == "nobr" || tag == "s" || tag == "small" || tag == "strike" || tag == "strong" || tag == "tt" || tag == "u"
+}
+
+fn san_is_p_closer(tag: str) -> bool {
+    for x in ["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul"] {
+        if x == tag { return true }
+    }
+    false
+}

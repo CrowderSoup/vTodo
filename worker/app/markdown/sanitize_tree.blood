@@ -1,0 +1,365 @@
+/// The HTML tree builder the cleaner uses to rebuild safe tags.
+namespace vtodo
+
+fn san_close_named(stack: Vec<u64>, nodes: Vec<SanNode>, tag: str, barriers: Vec<str>) -> Vec<u64> {
+    // if tag open above any barrier, pop through it
+    let st = stack.clone()
+    let found: i64 = -1
+    let i = st.len()
+    while i > 1 {
+        i -= 1
+        let t = nodes[st[i]].tag.clone()
+        if t == tag { found = i.to_i64(); break }
+        let bar = false
+        for b in barriers.clone() { if t == b { bar = true; break } }
+        if bar { break }
+    }
+    if found >= 0 {
+        st = md_vu64_slice(st, 0, found.to_u64())
+        // found index excluded? if stack[..found] contains ancestors up to before element; element removed
+    }
+    st.clone()
+}
+
+fn san_append_node(mut nodes: Vec<SanNode>, parent: u64, id: u64) {
+    nodes[id].parent = parent
+    nodes[parent].children.push(id)
+}
+
+fn san_reparent(mut nodes: Vec<SanNode>, child: u64, newparent: u64) {
+    if nodes[child].parent == newparent { return }
+    let p = nodes[child].parent
+    let ch = nodes[p].children.clone()
+    let out: Vec<u64> = []
+    for c in ch { if c != child { out.push(c) } }
+    nodes[p].children = out
+    nodes[child].parent = newparent
+    nodes[newparent].children.push(child)
+}
+
+fn san_vu_remove(v: Vec<u64>, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for x in v {
+        if i != idx { out.push(x) }
+        i += 1
+    }
+    out
+}
+
+fn san_vi_remove(v: Vec<i64>, idx: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    for x in v {
+        if i != idx { out.push(x) }
+        i += 1
+    }
+    out
+}
+
+fn san_vu_insert(v: Vec<u64>, idx: u64, val: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let done = false
+    let i: u64 = 0
+    for x in v {
+        if !done && i == idx { out.push(val); done = true }
+        out.push(x)
+        i += 1
+    }
+    if !done { out.push(val) }
+    out
+}
+
+fn san_vi_insert(v: Vec<i64>, idx: u64, val: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let done = false
+    let i: u64 = 0
+    for x in v {
+        if !done && i == idx { out.push(val); done = true }
+        out.push(x)
+        i += 1
+    }
+    if !done { out.push(val) }
+    out
+}
+
+fn san_stack_index(stack: Vec<u64>, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < stack.len() {
+        if stack[i] == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn san_afe_index(afe: Vec<i64>, id: u64) -> i64 {
+    let i: u64 = 0
+    while i < afe.len() {
+        let e = afe[i]
+        if e >= 0 && e.to_u64() == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn san_afe_contains(afe: Vec<i64>, id: u64) -> bool {
+    san_afe_index(afe, id) >= 0
+}
+
+fn san_afe_last_tag(afe: Vec<i64>, nodes: Vec<SanNode>, tag: str) -> i64 {
+    let i = afe.len()
+    while i > 0 {
+        i -= 1
+        let e = afe[i]
+        if e < 0 { return -1 }
+        if nodes[e.to_u64()].tag == tag { return i.to_i64() }
+    }
+    -1
+}
+
+fn san_clear_to_marker(afe: Vec<i64>) -> Vec<i64> {
+    let i = afe.len()
+    while i > 0 {
+        i -= 1
+        if afe[i] < 0 {
+            let out: Vec<i64> = []
+            let k: u64 = 0
+            while k < i { out.push(afe[k]); k += 1 }
+            return out
+        }
+    }
+    []
+}
+
+fn san_reconstruct(mut stack: Vec<u64>, mut afe: Vec<i64>, mut nodes: Vec<SanNode>) {
+    if afe.len() == 0 { return }
+    let last = afe[afe.len() - 1]
+    if last < 0 { return }
+    if san_stack_index(stack, last.to_u64()) >= 0 { return }
+    let i: u64 = afe.len() - 1
+    let stop = false
+    while i > 0 && !stop {
+        let prev = afe[i - 1]
+        if prev < 0 { break }
+        if san_stack_index(stack, prev.to_u64()) >= 0 { break }
+        i -= 1
+    }
+    let k = i
+    while k < afe.len() {
+        let old = afe[k]
+        if old >= 0 {
+            let oid = old.to_u64()
+            let parent = stack[stack.len() - 1]
+            let nid = nodes.len()
+            nodes.push(SanNode { tag: nodes[oid].tag.clone(), attrs: nodes[oid].attrs.clone(), text: "", children: [], parent })
+            nodes[parent].children.push(nid)
+            stack.push(nid)
+            afe[k] = nid.to_i64()
+        }
+        k += 1
+    }
+}
+
+fn san_other_end(stack_in: Vec<u64>, nodes: Vec<SanNode>, tag: str) -> Vec<u64> {
+    let stack = stack_in.clone()
+    let i = stack.len()
+    while i > 1 {
+        i -= 1
+        let t = nodes[stack[i]].tag.clone()
+        if t == tag {
+            return md_vu64_slice(stack, 0, i)
+        }
+        if san_is_special(t) { return stack }
+    }
+    stack
+}
+
+fn san_aaa(mut stack: Vec<u64>, mut afe: Vec<i64>, mut nodes: Vec<SanNode>, subject: str) {
+    let cur = stack[stack.len() - 1]
+    if nodes[cur].tag == subject && !san_afe_contains(afe, cur) {
+        stack = md_vu64_slice(stack, 0, stack.len() - 1)
+        return
+    }
+    let outer: i64 = 0
+    while outer < 8 {
+        outer += 1
+        let ai = san_afe_last_tag(afe, nodes, subject.clone())
+        if ai < 0 {
+            stack = san_other_end(stack, nodes, subject)
+            return
+        }
+        let ai_u = ai.to_u64()
+        let fmt = afe[ai_u].to_u64()
+        let si = san_stack_index(stack, fmt)
+        if si < 0 {
+            afe = san_vi_remove(afe, ai_u)
+            return
+        }
+        let fbi: i64 = -1
+        let k = si.to_u64() + 1
+        while k < stack.len() {
+            if san_is_special(nodes[stack[k]].tag) { fbi = k.to_i64(); break }
+            k += 1
+        }
+        if fbi < 0 {
+            stack = md_vu64_slice(stack, 0, si.to_u64())
+            afe = san_vi_remove(afe, ai_u)
+            return
+        }
+        let fb_u = fbi.to_u64()
+        let fb_id = stack[fb_u]
+        let common = stack[si.to_u64() - 1]
+        let bookmark: i64 = ai
+        let inner: i64 = 0
+        let last_node = fb_id
+        let cur_si: u64 = fb_u
+        let done = false
+        while !done {
+            inner += 1
+            if cur_si == 0 { done = true; break }
+            cur_si -= 1
+            let nd = stack[cur_si]
+            if nd == fmt { done = true; break }
+            let na = san_afe_index(afe, nd)
+            if inner > 3 && na >= 0 {
+                afe = san_vi_remove(afe, na.to_u64())
+                if na.to_u64() < bookmark.to_u64() { bookmark -= 1 }
+            }
+            if na < 0 || (inner > 3 && na >= 0) {
+                stack = san_vu_remove(stack, cur_si)
+                continue
+            }
+            let new_id = nodes.len()
+            nodes.push(SanNode { tag: nodes[nd].tag.clone(), attrs: nodes[nd].attrs.clone(), text: "", children: [], parent: 0 })
+            afe[na.to_u64()] = new_id.to_i64()
+            stack[cur_si] = new_id
+            if last_node == fb_id {
+                let nai = san_afe_index(afe, new_id)
+                if nai >= 0 { bookmark = nai + 1 }
+            }
+            san_reparent(mut nodes, last_node, new_id)
+            last_node = new_id
+        }
+        san_reparent(mut nodes, last_node, common)
+        let new_id = nodes.len()
+        nodes.push(SanNode { tag: nodes[fmt].tag.clone(), attrs: nodes[fmt].attrs.clone(), text: "", children: [], parent: 0 })
+        let kids = nodes[fb_id].children.clone()
+        for kid in kids {
+            nodes[kid].parent = new_id
+            nodes[new_id].children.push(kid)
+        }
+        nodes[fb_id].children = []
+        san_append_node(mut nodes, fb_id, new_id)
+        let fai = san_afe_index(afe, fmt)
+        let bm = bookmark
+        if fai >= 0 {
+            if fai.to_u64() < bm.to_u64() { bm -= 1 }
+            afe = san_vi_remove(afe, fai.to_u64())
+        }
+        let bmu = if bm < 0 { 0u64 } else { bm.to_u64() }
+        let bmc = if bmu > afe.len() { afe.len() } else { bmu }
+        afe = san_vi_insert(afe, bmc, new_id.to_i64())
+        let fsi = san_stack_index(stack, fmt)
+        if fsi >= 0 { stack = san_vu_remove(stack, fsi.to_u64()) }
+        let fbidx = san_stack_index(stack, fb_id)
+        if fbidx >= 0 {
+            stack = san_vu_insert(stack, fbidx.to_u64() + 1, new_id)
+        } else {
+            stack = san_vu_insert(stack, stack.len(), new_id)
+        }
+    }
+}
+
+fn san_escape_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 160 { out.push("&nbsp;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn san_escape_attr(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 34 { out.push("&quot;") }
+        else if c == 160 { out.push("&nbsp;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+fn san_serialize(nodes: Vec<SanNode>, root: u64) -> str {
+    let out = ""
+    let stack: Vec<(u64, bool)> = []
+    stack.push((root, false))
+    let sp: u64 = 1
+    while sp > 0 {
+        sp -= 1
+        let act = stack[sp]
+        let id = act.0
+        if act.1 {
+            out.push("</${nodes[id].tag}>")
+            continue
+        }
+        let n = nodes[id].clone()
+        if n.tag == "#text" {
+            out.push(san_escape_text(n.text))
+            continue
+        }
+        if n.tag == "#root" {
+            let i = n.children.len()
+            while i > 0 {
+                i -= 1
+                let it = (n.children[i], false)
+                if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+                sp += 1
+            }
+            continue
+        }
+        if san_drop_content(n.tag) { continue }
+        if !san_is_allowed_tag(n.tag) {
+            let i = n.children.len()
+            while i > 0 {
+                i -= 1
+                let it = (n.children[i], false)
+                if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+                sp += 1
+            }
+            continue
+        }
+        let attrs_out: Vec<(str, str)> = []
+        for a in n.attrs.clone() {
+            if !san_attr_allowed(n.tag, a.0) { continue }
+            if (a.0 == "href" || a.0 == "src") && !san_url_ok(a.1) { continue }
+            if san_attr_filter(n.tag, a.0, a.1) is .Some(v) {
+                attrs_out.push((a.0.clone(), v))
+            }
+        }
+        if n.tag == "a" { attrs_out.push(("rel", "noopener noreferrer")) }
+        out.push("<${n.tag}")
+        for a in attrs_out {
+            out.push(" ${a.0}=\"${san_escape_attr(a.1)}\"")
+        }
+        out.push(">")
+        if !san_is_void(n.tag) {
+            let it = (id, true)
+            if sp < stack.len() { stack[sp] = it } else { stack.push(it) }
+            sp += 1
+            let i = n.children.len()
+            while i > 0 {
+                i -= 1
+                let it2 = (n.children[i], false)
+                if sp < stack.len() { stack[sp] = it2 } else { stack.push(it2) }
+                sp += 1
+            }
+        }
+    }
+    out
+}

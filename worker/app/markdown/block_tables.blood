@@ -1,0 +1,205 @@
+/// Table extension helpers for Markdown.
+namespace vtodo
+
+pub struct MdTableTest {
+    pub ok: bool,
+    pub border: i64,
+    pub separator: Vec<str>,
+}
+
+fn md_ends_unescaped_pipe(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(n - 1) != 124 { return false }
+    let i = n - 1
+    let bs: u64 = 0
+    while i > 0 && s.byte(i - 1) == 92 { i -= 1; bs += 1 }
+    bs % 2 == 0
+}
+
+fn md_strip_trailing_pipe(s: str) -> str {
+    if !md_ends_unescaped_pipe(s) { return s.clone() }
+    let n = s.len()
+    let i = n - 1
+    let bs: u64 = 0
+    while i > 0 && s.byte(i - 1) == 92 { i -= 1; bs += 1 }
+    // remove even number of backslash pairs and the pipe
+    let cut = i - bs
+    s[0..cut].clone()
+}
+
+fn md_table_split_row(s: str, border: i64) -> Vec<str> {
+    let row = s.clone()
+    if border != 0 {
+        if row.starts_with("|") { row = row[1..row.len()].clone() }
+        row = md_strip_trailing_pipe(row)
+    }
+    md_table_split(row)
+}
+
+struct MdTic {
+    size: i64,
+    start: u64,
+    end: u64,
+    esc: i64,
+}
+
+fn md_table_split(row: str) -> Vec<str> {
+    let n = row.len()
+    let tics: Vec<MdTic> = []
+    let pipes: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let b = row.byte(i)
+        if b == 92 { // backslash sequences
+            if i + 1 < n && row.byte(i + 1) == 92 {
+                i += 2
+                continue
+            }
+            if i + 1 < n && row.byte(i + 1) == 96 {
+                let st = i
+                let j = i + 1
+                while j < n && row.byte(j) == 96 { j += 1 }
+                tics.push(MdTic { size: (j - (i + 1)).to_i64(), start: st, end: j - 1, esc: 1 })
+                i = j
+                continue
+            }
+            if i + 1 < n && row.byte(i + 1) == 124 {
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == 96 {
+            let st = i
+            let j = i
+            while j < n && row.byte(j) == 96 { j += 1 }
+            tics.push(MdTic { size: (j - st).to_i64(), start: st, end: j - 1, esc: 0 })
+            i = j
+            continue
+        }
+        if b == 124 { pipes.push(i) }
+        i += 1
+    }
+    // pair tics
+    let regions: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while pos < tics.len() {
+        let tic_size = tics[pos].size - tics[pos].esc
+        if tic_size == 0 { pos += 1; continue }
+        let found: i64 = -1
+        let j = pos + 1
+        while j < tics.len() {
+            if tics[j].size == tic_size { found = j.to_i64(); break }
+            j += 1
+        }
+        if found >= 0 {
+            regions.push((tics[pos].start, tics[found.to_u64()].end))
+            pos = found.to_u64() + 1
+        } else { pos += 1 }
+    }
+    let good_pipes: Vec<u64> = []
+    for pipe in pipes {
+        let throw = false
+        for r in 0..regions.len() {
+            if pipe < regions[r].0 { break }
+            if regions[r].0 <= pipe && pipe <= regions[r].1 { throw = true; break }
+        }
+        if !throw { good_pipes.push(pipe) }
+    }
+    let out: Vec<str> = []
+    let prev: u64 = 0
+    for pipe in good_pipes {
+        out.push(row[prev..pipe].clone())
+        prev = pipe + 1
+    }
+    out.push(row[prev..n].clone())
+    out
+}
+
+pub fn md_table_test(block: str) -> MdTableTest {
+    let is_table = false
+    let border: i64 = 0
+    let separator: Vec<str> = []
+    let lines = block.split("\n")
+    let rows: Vec<str> = []
+    for line in lines { rows.push(md_strip_chars(line, 32)) }
+    if rows.len() > 1 {
+        let header0 = rows[0].clone()
+        if header0.starts_with("|") { border = border | 1 }
+        if md_ends_unescaped_pipe(header0) { border = border | 2 }
+        let row = md_table_split_row(header0, border)
+        let row0_len = row.len()
+        is_table = row0_len > 1
+        if !is_table && row0_len == 1 && border != 0 {
+            let idx: u64 = 1
+            while idx < rows.len() {
+                let r = rows[idx].clone()
+                let yes = r.starts_with("|") || md_ends_unescaped_pipe(r)
+                if !yes { is_table = false; break }
+                is_table = true
+                idx += 1
+            }
+            if rows.len() <= 1 { is_table = false }
+        }
+        if is_table {
+            let row2 = md_table_split_row(rows[1], border)
+            let ok = row2.len() == row0_len
+            if ok {
+                let joined = ""
+                for c in row2 { joined.push(c) }
+                for i in 0..joined.len() {
+                    let ch = joined.byte(i)
+                    if ch != 45 && ch != 58 && ch != 32 { ok = false }
+                }
+            }
+            if ok { return MdTableTest { ok: true, border: border, separator: row2 } }
+            is_table = false
+        }
+    }
+    MdTableTest { ok: is_table, border: border, separator }
+}
+
+fn md_table_build_row(mut doc: MdDoc, parent: u64, row: str, align: Vec<str>, border: i64) {
+    let tr = md_add_child(mut doc, parent, "tr")
+    let tag: str = if doc.nodes[parent].tag == "thead" { "th" } else { "td" }
+    let cells = md_table_split_row(row, border)
+    for i in 0..align.len() {
+        let c = md_add_child(mut doc, tr, tag.clone())
+        if i < cells.len() { doc.nodes[c].text = md_strip_chars(cells[i], 32) }
+        else { doc.nodes[c].text = "" }
+        if align[i].len() > 0 { md_attr_set(mut doc, c, "align", align[i].clone()) }
+    }
+}
+
+fn md_table_run(mut doc: MdDoc, parent: u64, blocks: Vec<str>, border: i64, separator: Vec<str>) -> Vec<str> {
+    let block = blocks[0].clone()
+    let rest = md_drop_first(blocks)
+    let lines = block.split("\n")
+    let header = md_strip_chars(lines[0], 32)
+    let rows: Vec<str> = if lines.len() < 3 { [] } else { md_vstr_slice(lines, 2, lines.len()) }
+    let align: Vec<str> = []
+    for c_in in separator {
+        let c = md_strip_chars(c_in, 32)
+        let l = c.starts_with(":")
+        let r = c.ends_with(":")
+        if l && r { align.push("center") }
+        else if l { align.push("left") }
+        else if r { align.push("right") }
+        else { align.push("") }
+    }
+    let table = md_add_child(mut doc, parent, "table")
+    let thead = md_add_child(mut doc, table, "thead")
+    md_table_build_row(mut doc, thead, header, align, border)
+    let tbody = md_add_child(mut doc, table, "tbody")
+    if rows.len() == 0 {
+        let tr = md_add_child(mut doc, tbody, "tr")
+        for _ in 0..align.len() { let _ = md_add_child(mut doc, tr, "td") }
+    } else {
+        for row in rows {
+            md_table_build_row(mut doc, tbody, md_strip_chars(row, 32), align, border)
+        }
+    }
+    rest
+}
+

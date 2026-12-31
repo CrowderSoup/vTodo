@@ -62,12 +62,6 @@ try {
 		const r = await request(mf, `${OLD}${p}`);
 		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `no host redirect old ${p}`);
 	}
-	// HTMX/partial GET at old host stays (no host redirect); a signed-out page redirects to login.
-	for (const p of ["/board/", "/settings/"]) {
-		const r = await request(mf, `${OLD}${p}`, { headers: { "hx-request": "true" } });
-		ok(r.res.status === 302 || r.res.status === 404 || r.res.status === 200, `old hx answered locally ${p}`);
-		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `old hx no host redirect ${p}`);
-	}
 	// Mutations at old host never host-redirect.
 	const post = await request(mf, `${OLD}/waitlist/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "email=x%40example.com" });
 	eq(post.res.status, 403, "old POST waitlist answers locally (not sent by a page of vTodo, no host redirect)");
@@ -247,7 +241,7 @@ try {
 	for (const [p, type, original] of [
 		["/", "text/html", null],
 		["/static/app.css", "text/css", fs.readFileSync(path.join(root, "static/app.css"))],
-		["/static/app.js", "text/javascript", fs.readFileSync(path.join(root, "static/app.js"))],
+		["/static/elements.js", "text/javascript", fs.readFileSync(path.join(root, "static/elements.js"))],
 	]) {
 		const got = await httpGet(real.url + p, { headers: { "accept-encoding": "gzip" } });
 		eq(got.status, 200, `real compression ${p} status`);

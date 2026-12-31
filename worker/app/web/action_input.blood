@@ -1,0 +1,161 @@
+/// Reading what the Worker sends a web action, and the posted form into typed input.
+namespace vtodo
+
+/// The fields of one request to `web_action`.
+pub struct ActionRequest {
+    pub raw_action: str = ""
+    pub action: Option<ActionKind> = .None
+    pub token: str = ""
+    pub method: str = "POST"
+    pub allowed: str = "POST, OPTIONS"
+    pub now_iso: str = ""
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+    pub workspace_header: str = ""
+    pub view: str = "board"
+    pub query: str = ""
+    pub admin: str = ""
+    pub page_url: str = ""
+    pub params: std.json.Value = .Null
+    pub form: PostedForm = PostedForm {}
+    pub attachments_enabled: bool = false
+    pub test_mode: bool = false
+    pub comment_after: CommentAfterInput = CommentAfterInput {}
+}
+
+pub struct CommentAfterInput {
+    pub task_id: i64 = 0
+    pub comment_id: i64 = 0
+    pub body: str = ""
+    pub error: str = ""
+}
+
+pub fn read_action_request(args_json: str) -> Option<ActionRequest> {
+    let .Some(args) = parse_json(args_json) else { return .None }
+    let raw_action = str_arg(args, "action", "")
+    let now_iso = str_arg(args, "now_iso", "")
+    let params = json_at(args, "params")
+    .Some(ActionRequest {
+        raw_action: raw_action,
+        action: ActionKind.parse(raw_action),
+        token: str_arg(args, "token", ""),
+        method: str_arg(args, "method", "POST"),
+        allowed: str_arg(args, "allowed", "POST, OPTIONS"),
+        now_iso: now_iso,
+        now: str_arg(args, "now", now_iso),
+        now_epoch: i64_arg(args, "now_epoch", 0),
+        workspace_header: vsuite.trim(str_arg(args, "workspace_header", "")),
+        view: str_arg(args, "view", "board"),
+        query: str_arg(args, "query", ""),
+        admin: str_arg(args, "admin_emails", ""),
+        page_url: str_arg(args, "page_url", ""),
+        form: PostedForm { doc: params.clone() },
+        params: params,
+        attachments_enabled: value_bool(json_at(args, "attachments_enabled")) ?? false,
+        test_mode: value_bool(json_at(args, "test_mode")) ?? false,
+        comment_after: CommentAfterInput {
+            task_id: i64_arg(args, "task_id", 0),
+            comment_id: i64_arg(args, "comment_id", 0),
+            body: str_arg(args, "body", ""),
+            error: str_arg(args, "comment_error", ""),
+        },
+    })
+}
+
+/// A posted form, each field kept as the browser sent it.
+pub struct PostedForm {
+    pub doc: std.json.Value = .Null
+}
+
+pub fn PostedForm.text(f: PostedForm, key: str) -> str { param_get(f.doc, key) }
+
+pub fn PostedForm.trimmed(f: PostedForm, key: str) -> str { vsuite.trim(f.text(key)) }
+
+pub fn PostedForm.has(f: PostedForm, key: str) -> bool { param_has(f.doc, key) }
+
+pub fn PostedForm.list(f: PostedForm, key: str) -> Vec<str> { param_list(f.doc, key) }
+
+pub fn PostedForm.int(f: PostedForm, key: str, fallback: i64) -> i64 {
+    parse_int(f.text(key), fallback)
+}
+
+pub fn PostedForm.task_id(f: PostedForm) -> i64 { f.int("task_id", 0) }
+
+pub struct TaskMoveInput {
+    pub task_id: i64 = 0
+    pub stays_in_panel: bool = false
+    pub new_status: str = ""
+    pub field_lane: str = ""
+}
+
+pub fn read_task_move(f: PostedForm) -> TaskMoveInput {
+    TaskMoveInput {
+        task_id: f.task_id(),
+        stays_in_panel: f.text("panel") == "show",
+        new_status: f.text("new_status"),
+        field_lane: f.text("field_lane"),
+    }
+}
+
+pub struct TaskWorkspaceInput {
+    pub task_id: i64 = 0
+    pub destination: str = ""
+}
+
+pub fn read_task_workspace(f: PostedForm) -> TaskWorkspaceInput {
+    let destination = f.text("destination")
+    let chosen = if destination.len() == 0 { f.text("workspace") } else { destination }
+    TaskWorkspaceInput { task_id: f.task_id(), destination: vsuite.trim(chosen) }
+}
+
+pub struct DependencyInput {
+    pub task_id: i64 = 0
+    pub op: str = "add"
+    pub direction: str = "blocked_by"
+    pub task: str = ""
+}
+
+pub fn read_dependency(f: PostedForm) -> DependencyInput {
+    DependencyInput {
+        task_id: f.task_id(),
+        op: if f.has("op") { f.text("op") } else { "add" },
+        direction: if f.has("direction") { f.text("direction") } else { "blocked_by" },
+        task: f.trimmed("task"),
+    }
+}
+
+pub struct CommentCreateInput {
+    pub task_id: i64 = 0
+    pub body: str = ""
+    pub file_ids: Vec<str> = []
+}
+
+pub fn read_comment_create(f: PostedForm) -> CommentCreateInput {
+    let body = f.trimmed("body")
+    let file_ids: Vec<str> = []
+    for v in f.list("file_ids") {
+        for part in v.split(",") {
+            if part.len() > 0 && file_ids.len() < 10 { file_ids.push(part.clone()) }
+        }
+    }
+    CommentCreateInput { task_id: f.task_id(), body: body, file_ids: file_ids }
+}
+
+pub struct CommentDeleteInput {
+    pub task_id: i64 = 0
+    pub comment_id: i64 = 0
+}
+
+pub fn read_comment_delete(f: PostedForm) -> CommentDeleteInput {
+    CommentDeleteInput { task_id: f.task_id(), comment_id: f.int("comment_id", 0) }
+}
+
+pub struct BulkInput {
+    pub board_id: i64 = 0
+    pub task_ids: Vec<i64> = []
+    pub action: islands.tasks.BulkAction = .Move,
+    pub destination: str = ""
+    pub due: str = ""
+    pub due_date: str = ""
+    pub status: str = ""
+}

@@ -57,7 +57,7 @@ pub struct LinkRefused { pub why: NoLink }
 pub fn link_tasks(o: cf.Durable, ask: LinkIn) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { LinkRefused, sql.Error, cf.BindingError } {
     let LinkIn { blocker_id: blocker, blocked_id: blocked, .. } = ask
     if blocker == blocked { fail LinkRefused { why: .Itself } }
-    let (first, second) = tasks_to_link(o, ask)?
+    let (first, second) = tasks_to_link(ask)?
     if first.workspace_id != second.workspace_id { fail LinkRefused { why: .OtherWorkspace } }
     if find_link(blocker, blocked)? is .Some(_) { fail LinkRefused { why: .Already { blocker, blocked } } }
     if waits_for(blocker, blocked)? { fail LinkRefused { why: .Loop { blocker, blocked } } }
@@ -69,22 +69,21 @@ pub fn link_tasks(o: cf.Durable, ask: LinkIn) -> i64 needs { sql.Db, cf.Storage,
 
 pub fn unlink_tasks(o: cf.Durable, ask: LinkIn) needs { sql.Db, cf.Storage, cf.Sockets } fails { LinkRefused, sql.Error, cf.BindingError } {
     let LinkIn { blocker_id: blocker, blocked_id: blocked, .. } = ask
-    let (first, second) = tasks_to_link(o, ask)?
+    let (first, second) = tasks_to_link(ask)?
     let .Some(link) = find_link(blocker, blocked)? else { fail LinkRefused { why: .NotLinked { blocker, blocked } } }
-    let _ = TaskLink.delete(link.id)?
+    let _ = TaskLinkRow.delete(link.id)?
     record_link(o, ask, "unlinked", second, "blocked_by", link_label(first), "")?
     record_link(o, ask, "unlinked", first, "blocks", link_label(second), "")?
 }
 
 /// The blocker and the blocked, if whoever asks may change them.
-fn tasks_to_link(o: cf.Durable, ask: LinkIn) -> (LinkEnd, LinkEnd) needs { sql.Db, cf.Storage } fails { LinkRefused, sql.Error, cf.BindingError } {
+fn tasks_to_link(ask: LinkIn) -> (LinkEnd, LinkEnd) needs { sql.Db } fails { LinkRefused, sql.Error } {
     let .Some(first) = LinkEnd.find(ask.blocker_id)? else { fail LinkRefused { why: .TaskNotFound } }
     let .Some(second) = LinkEnd.find(ask.blocked_id)? else { fail LinkRefused { why: .TaskNotFound } }
     if ask.workspace_id > 0 && ask.workspace_id != first.workspace_id { fail LinkRefused { why: .TaskNotFound } }
-    match membership_role(o, ask.actor_id, first.workspace_id)? {
-        "owner" | "member" => (first, second),
-        "" => fail LinkRefused { why: .TaskNotFound },
-        _ => fail LinkRefused { why: .Forbidden },
+    match role_in_workspace(ask.actor_id, first.workspace_id)? {
+        .Some(role) => if role.can_write() { (first, second) } else { fail LinkRefused { why: .Forbidden } },
+        .None => fail LinkRefused { why: .TaskNotFound },
     }
 }
 
@@ -104,7 +103,7 @@ fn link_label(t: LinkEnd) -> str { "#${t.id} ${t.title}" }
 
 /// Writes one side of a change into its task's history, and tells the open pages.
 fn record_link(o: cf.Durable, ask: LinkIn, action: str, task: LinkEnd, field: str, old: str, new: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
-    insert_activity(TaskActivity {
+    insert_activity(TaskActivityRow {
         id: 0, task_pk: task.id, task_id: .Some(task.id), workspace_id: task.workspace_id, user_id: task.user_id,
         actor_id: .Some(ask.actor_id), source: vsuite.lower(ask.source), created_at: ask.now.clone(),
         action: action.clone(), field: field.clone(), old_value: cut_activity_value(old), new_value: cut_activity_value(new),

@@ -1,399 +1,58 @@
-/// Doing what an MCP tool asks, through the REST API's own routes.
+/// MCP tools for tasks, workspaces and projects.
 namespace vtodo
 
-pub struct McpErr { pub status: i64 = 0, pub detail: str = "" }
-
-pub struct McpApiAnswer { pub status: i64 = 0, pub text: str = "" }
-
-pub struct McpToolOut { pub ok: bool = false, pub result: str = "", pub error: str = "" }
-
-pub fn mcp_api_error(resp: McpApiAnswer) -> McpErr {
-    let detail: str = match parse_json(resp.text.clone()) {
-        .Some(v) => {
-            match json_find(v.clone(), "detail") {
-                .Some(d) => {
-                    let truthy = match d.clone() {
-                        .Null => false, .Bool { value } => value, .Str { value } => value.len() > 0,
-                        .Number { value } => value.text != "0" && value.text.len() > 0,
-                        .List { items } => items.len() > 0, .Object { keys, .. } => keys.len() > 0,
-                    }
-                    if truthy {
-                        match d { .Str { value } => value, other => python_repr_long(other) }
-                    } else { python_repr_long(v) }
-                },
-                .None => python_repr_long(v),
-            }
-        },
-        .None => resp.text.clone(),
-    }
-    McpErr { status: resp.status, detail: detail }
-}
-
-fn mcp_err_text(e: McpErr) -> str { "Error ${e.status}: ${e.detail}" }
-
-fn api_route_inside(req: cf.Request, token: str, method: str, path_full: str, body: Vec<u8>, content_type: str, ws: i64, act_as: i64) -> McpApiAnswer needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let main = cf.Vars.get("VTODO_PUBLIC_URL") ?? "https://todo.crowder.cloud"
-    let h = cf.Headers.new()
-    h.set("authorization", "Bearer ${token}")
-    h.set("x-vtodo-client", "mcp")
-    if ws > 0 { h.set("x-workspace-id", "${ws}") }
-    if act_as > 0 { h.set("x-vtodo-act-as", "${act_as}") }
-    if content_type.len() > 0 { h.set("content-type", content_type.clone()) }
-    if req.header("x-vtodo-now") is .Some(v) { h.set("x-vtodo-now", v) }
-    if req.header("x-vtodo-now-iso") is .Some(v) { h.set("x-vtodo-now-iso", v) }
-    if req.header("x-vtodo-client-key") is .Some(v) {
-        if v.len() > 0 { h.set("x-vtodo-client-key", v) }
-    }
-    // A fresh child id per inner call: two equal calls inside one MCP request must not
-    // share a receipt. Retries of a client-keyed MCP request are scoped by that key in
-    // the route, not by this random id.
-    let child = new_request_id()?
-    h.set("x-vtodo-request-id", child)
-    let url = "${main}${path_full}"
-    let inner = cf.Request { method: method.clone(), url: url.clone(), headers: h, body: body.clone() }
-    let q_at: u64 = path_full.find("?") ?? path_full.len()
-    let path_only = path_full[0..q_at].clone()
-    let opt = task_route(inner.clone(), main.clone(), path_only.clone(), method.clone())?
-    let resp = match opt {
-        .Some(r) => r,
-        .None => {
-            if path_only.starts_with("/api/v1/agents/") {
-                match auth_route(inner.clone(), main.clone(), path_only.clone(), method.clone())? {
-                    .Some(r) => r,
-                    .None => return McpApiAnswer { status: 404, text: "{\"detail\":\"Not found.\"}".clone() },
-                }
-            } else { return McpApiAnswer { status: 404, text: "{\"detail\":\"Not found.\"}".clone() } }
-        },
-    }
-    McpApiAnswer { status: resp.status.to_i64(), text: std.text.from_utf8_lossy(resp.body.view_of()) }
-}
-
-pub fn mcp_api(req: cf.Request, token: str, method: str, path: str, body_json: str, ws: i64, act_as: i64) -> McpApiAnswer needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let body: Vec<u8> = if body_json.len() > 0 { std.bytes.of_str(body_json) } else { [] }
-    let ct = if body_json.len() > 0 { "application/json".clone() } else { "".clone() }
-    api_route_inside(req, token, method, path, body, ct, ws, act_as)?
-}
-
-fn mcp_api_json(req: cf.Request, token: str, method: str, path: str, body_json: str, ws: i64, act_as: i64) -> Result<std.json.Value, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let resp = mcp_api(req, token, method, path, body_json, ws, act_as)?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    match parse_json(resp.text.clone()) {
-        .Some(v) => .Ok(v),
-        .None => .Ok(std.json.Value.Null),
-    }
-}
-
-fn mcp_api_ok(req: cf.Request, token: str, method: str, path: str, body_json: str, ws: i64, act_as: i64) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let resp = mcp_api(req, token, method, path, body_json, ws, act_as)?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    .Ok(python_pretty(resp.text.clone()))
-}
-
-fn arg_str(args: std.json.Value, key: str) -> Option<str> {
-    match json_find(args, key) { .Some(.Str { value }) => .Some(value), _ => .None }
-}
-fn arg_int(args: std.json.Value, key: str) -> Option<i64> {
-    match json_find(args, key) { .Some(.Number { value }) => (try std.num.parse_i64(value.text)).ok(), _ => .None }
-}
-fn arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
-    match json_find(args, key) { .Some(.Bool { value }) => value, _ => fallback }
-}
-fn arg_is_null(args: std.json.Value, key: str) -> bool {
-    json_find(args, key) is .None || json_find(args, key) is .Some(.Null)
-}
-fn arg_str_list(args: std.json.Value, key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if json_find(args, key) is .Some(.List { items }) {
-        for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
-    }
-    out
-}
-fn arg_int_list(args: std.json.Value, key: str) -> Vec<i64> {
-    let out: Vec<i64> = []
-    if json_find(args, key) is .Some(.List { items }) {
-        for i in 0..items.len() {
-            match items[i] { .Number { value } => { if (try std.num.parse_i64(value.text.clone())).ok() is .Some(n) { out.push(n) } }, .Bool { value } => out.push(if value { 1 } else { 0 }), _ => {} }
-        }
-    }
-    out
-}
-
-fn python_lower(s: str) -> str { vsuite.lower(s.clone()) }
-
-fn same_name(a: str, b: str) -> bool { python_lower(a) == python_lower(b) }
-
-fn resolve_agent(req: cf.Request, token: str, args: std.json.Value) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let v = json_find(args.clone(), "act_as").unwrap_or(.Null)
-    match v.clone() {
-        .Null => return .Ok(0),
-        .Bool { .. } => return .Ok(0),
-        .Number { value } => {
-            let t = value.text.clone()
-            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
-                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
-            }
-            let s = t.clone()
-            return resolve_agent_text(req, token, s)?
-        },
-        .Str { value } => return resolve_agent_text(req, token, value)?,
-        _ => return .Ok(0),
-    }
-}
-
-fn resolve_agent_text(req: cf.Request, token: str, raw: str) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let text = vsuite.trim(raw.clone())
-    if text.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
-        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
-        return .Ok(n)
-    }
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/agents/", "", 0, 0)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let matches: Vec<i64> = []
-    if data is .List { items } {
-        for i in 0..items.len() {
-            let nm = str_arg(items[i].clone(), "name", "")
-            if same_name(nm, text.clone()) {
-                matches.push(i64_arg(items[i].clone(), "id", 0))
-            }
-        }
-    }
-    if matches.len() == 1 { return .Ok(matches[0]) }
-    if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "You have no agent named ${repr_str(text.clone())}. Call list_agents to see yours; add one in vtodo under Settings → API.".clone() })
-    }
-    .Err(McpErr { status: 400, detail: "More than one of your agents is named ${repr_str(text)}. Pass its id instead.".clone() })
-}
-
-fn mcp_resolve_workspace(req: cf.Request, token: str, args: std.json.Value, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let v = json_find(args, "workspace").unwrap_or(.Null)
-    match v.clone() {
-        .Null | .Bool { .. } => return .Ok(0),
-        .Number { value } => {
-            let t = value.text.clone()
-            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
-                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
-            }
-            return resolve_workspace_text(req, token, t, act_as)?
-        },
-        .Str { value } => return resolve_workspace_text(req, token, value, act_as)?,
-        _ => return .Ok(0),
-    }
-}
-
-fn resolve_workspace_text(req: cf.Request, token: str, raw: str, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let text = vsuite.trim(raw.clone())
-    if text.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
-        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
-        return .Ok(n)
-    }
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/workspaces/", "", 0, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let matches: Vec<i64> = []
-    if data is .List { items } {
-        for i in 0..items.len() {
-            if same_name(str_arg(items[i].clone(), "name", ""), text.clone()) {
-                matches.push(i64_arg(items[i].clone(), "id", 0))
-            }
-        }
-    }
-    if matches.len() == 1 { return .Ok(matches[0]) }
-    if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "No workspace named ${repr_str(text.clone())}. Call list_workspaces to see yours.".clone() })
-    }
-    .Err(McpErr { status: 400, detail: "More than one workspace is named ${repr_str(text)}. Pass its id instead.".clone() })
-}
-
-fn resolve_project_value(req: cf.Request, token: str, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    match v.clone() {
-        .Null => .Ok(0),
-        .Bool { value } => resolve_project_text(req, token, if value { "True".clone() } else { "False".clone() }, ws, act_as)?,
-        .Number { value } => {
-            let t = value.text.clone()
-            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
-                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
-            }
-            resolve_project_text(req, token, t, ws, act_as)?
-        },
-        .Str { value } => resolve_project_text(req, token, value, ws, act_as)?,
-        _ => resolve_project_text(req, token, "", ws, act_as)?,
-    }
-}
-
-fn resolve_project_text(req: cf.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let text = vsuite.trim(raw.clone())
-    let low = python_lower(text.clone())
-    if low == "inbox" || low == "none" || low.len() == 0 { return .Ok(0) }
-    if is_digits(text.clone()) {
-        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
-        return .Ok(n)
-    }
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/projects/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let matches: Vec<i64> = []
-    if data is .List { items } {
-        for i in 0..items.len() {
-            if same_name(str_arg(items[i].clone(), "name", ""), text.clone()) {
-                matches.push(i64_arg(items[i].clone(), "id", 0))
-            }
-        }
-    }
-    if matches.len() == 1 { return .Ok(matches[0]) }
-    .Err(McpErr { status: 404, detail: "No project named ${repr_str(text)} here. Call list_projects to see them.".clone() })
-}
-
-fn resolve_assignee(req: cf.Request, token: str, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    match v.clone() {
-        .Null => .Ok(0),
-        .Bool { value } => resolve_assignee_text(req, token, if value { "True".clone() } else { "False".clone() }, ws, act_as)?,
-        .Number { value } => {
-            let t = value.text.clone()
-            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
-                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
-            }
-            resolve_assignee_text(req, token, t, ws, act_as)?
-        },
-        .Str { value } => resolve_assignee_text(req, token, value, ws, act_as)?,
-        _ => resolve_assignee_text(req, token, "", ws, act_as)?,
-    }
-}
-
-fn resolve_assignee_text(req: cf.Request, token: str, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let text = vsuite.trim(raw.clone())
-    if is_digits(text.clone()) {
-        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
-        return .Ok(n)
-    }
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/assignees/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let matches: Vec<i64> = []
-    if data is .List { items } {
-        for i in 0..items.len() {
-            if same_name(str_arg(items[i].clone(), "name", ""), text.clone()) {
-                matches.push(i64_arg(items[i].clone(), "id", 0))
-            }
-        }
-    }
-    if matches.len() == 1 { return .Ok(matches[0]) }
-    if matches.len() == 0 {
-        return .Err(McpErr { status: 404, detail: "No one named ${repr_str(text.clone())} can be assigned here. Call list_assignees.".clone() })
-    }
-    .Err(McpErr { status: 400, detail: "More than one assignee is named ${repr_str(text)}. Pass their id instead.".clone() })
-}
-
-fn given_bool(b: bool) -> str { if b { "true".clone() } else { "false".clone() } }
-fn int_list_json(xs: Vec<i64>) -> str {
-    let parts: Vec<str> = []
-    for x in xs { parts.push(json_num(x)) }
-    json_list(parts)
-}
-
-fn client_ids(req: cf.Request, token: str, args: std.json.Value) -> Result<(i64, i64), McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let act_as = match resolve_agent(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let ws = match mcp_resolve_workspace(req, token, args, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    .Ok((ws, act_as))
-}
-
-fn json_pairs_set(pairs: Vec<(str, str)>, key: str, raw_val: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let mut_done: bool = false
-    for p in pairs {
-        if p.0 == key { out.push((key.clone(), raw_val.clone())); mut_done = true }
-        else { out.push(p.clone()) }
-    }
-    if !mut_done { out.push((key.clone(), raw_val.clone())) }
-    out
-}
-
-fn json_pairs_to_obj(pairs: Vec<(str, str)>) -> str {
-    let parts: Vec<str> = []
-    for p in pairs { parts.push("${json_str(p.0)}:${p.1}") }
-    "{${std.text.join(parts, ",")}}"
-}
-
-fn with_links(req: cf.Request, token: str, ws: i64, act_as: i64, task_id: i64, add_blocked_by: Vec<i64>, remove_blocked_by: Vec<i64>, add_blocks: Vec<i64>, remove_blocks: Vec<i64>) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let errors: Vec<str> = []
-    // remove blocked-by, remove blocks, add blocked-by, add blocks (server order)
-    let steps: Vec<(str, str, str, Vec<i64>)> = [
-        ("DELETE", "blocked-by", "remove blocked by", remove_blocked_by.clone()),
-        ("DELETE", "blocks", "remove blocks", remove_blocks.clone()),
-        ("POST", "blocked-by", "blocked by", add_blocked_by.clone()),
-        ("POST", "blocks", "blocks", add_blocks.clone()),
-    ]
-    for step in steps {
-        let method = step.0
-        let dir = step.1
-        let what = step.2
-        let ids = step.3
-        for other in ids {
-            let res = if method == "DELETE" {
-                mcp_api(req.clone(), token.clone(), "DELETE", "/api/v1/tasks/${task_id}/${dir}/${other}/", "", ws, act_as)?
-            } else {
-                mcp_api(req.clone(), token.clone(), "POST", "/api/v1/tasks/${task_id}/${dir}/", "{\"task\":${other}}", ws, act_as)?
-            }
-            if res.status >= 400 {
-                let e = mcp_api_error(res)
-                errors.push("${what} #${other}: ${mcp_err_text(e)}")
-            }
-        }
-    }
-    let task = match mcp_api_json(req, token, "GET", "/api/v1/tasks/${task_id}/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if errors.len() == 0 { return .Ok(python_pretty(json_encode_value(task, false))) }
-    let err_parts: Vec<str> = []
-    for e in errors { err_parts.push(json_str(e)) }
-    let combined = "{\"task\":${json_encode_value(task, false)},\"errors\":${json_list(err_parts)}}"
-    .Ok(python_pretty(combined))
-}
-
 fn tool_list_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let mut_project: i64 = -1
-    match json_find(args.clone(), "project") {
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let project_id: i64 = -1
+    match json_find(args, "project") {
         .Some(.Null) | .None => {},
         .Some(v) => {
-            let pid = match resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
-            mut_project = if pid == 0 { -2 } else { pid }
+            let pid = match resolve_project_value(req, token, v, ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+            project_id = if pid == 0 { -2 } else { pid }
         },
     }
     let pairs: Vec<(str, str)> = []
-    match json_find(args.clone(), "custom_fields") {
+    match json_find(args, "custom_fields") {
         .Some(.Object { keys, values }) => {
             if keys.len() > 0 {
                 for i in 0..keys.len() {
                     let val_str = match values[i].clone() {
-                        .Null => "".clone(),
+                        .Null => "",
                         .Str { value } => value,
-                        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+                        .Bool { value } => if value { "True" } else { "False" },
                         .Number { value } => value.text.clone(),
                         other => python_repr_long(other),
                     }
-                    pairs.push(("field".clone(), "${keys[i]}=${val_str}"))
+                    pairs.push(("field", "${keys[i]}=${val_str}"))
                 }
             }
         },
         _ => {},
     }
-    if mut_project != -1 {
-        if mut_project == -2 { pairs.push(("project".clone(), "inbox".clone())) }
-        else { pairs.push(("project".clone(), "${mut_project}")) }
+    if project_id != -1 {
+        if project_id == -2 { pairs.push(("project", "inbox")) }
+        else { pairs.push(("project", "${project_id}")) }
     }
-    if arg_str(args.clone(), "status") is .Some(st) { if st.len() > 0 { pairs.push(("status", st)) } }
-    let tags = arg_str_list(args.clone(), "tags")
+    if arg_str(args, "status") is .Some(st) { if st.len() > 0 { pairs.push(("status", st)) } }
+    let tags = arg_str_list(args, "tags")
     if tags.len() > 0 { for t in tags { pairs.push(("tags", t.clone())) } }
-    let ex = arg_str_list(args.clone(), "exclude_tags")
+    let ex = arg_str_list(args, "exclude_tags")
     if ex.len() > 0 { for t in ex { pairs.push(("exclude_tags", t.clone())) } }
-    if arg_str(args.clone(), "assignee") is .Some(a) { if a.len() > 0 { pairs.push(("assignee", a)) } }
-    if arg_bool(args.clone(), "claimable", false) { pairs.push(("claimable".clone(), "true".clone())) }
+    if arg_str(args, "assignee") is .Some(a) { if a.len() > 0 { pairs.push(("assignee", a)) } }
+    if arg_bool(args, "claimable", false) { pairs.push(("claimable", "true")) }
     let q = query_string(pairs)
-    let path = if q.len() > 0 { "/api/v1/tasks/?${q}" } else { "/api/v1/tasks/".clone() }
-    let data = match mcp_api_json(req.clone(), token.clone(), "GET", path, "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let include_archived = arg_bool(args.clone(), "include_archived", false)
-    let include_done = arg_bool(args.clone(), "include_done", false)
-    let status_arg = arg_str(args.clone(), "status").unwrap_or("".clone())
-    let mut_done_slugs: Vec<str> = []
+    let path = if q.len() > 0 { "/api/v1/tasks/?${q}" } else { "/api/v1/tasks/" }
+    let data = match mcp_api_json(req, token, "GET", path, "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let include_archived = arg_bool(args, "include_archived", false)
+    let include_done = arg_bool(args, "include_done", false)
+    let status_arg = arg_str(args, "status").unwrap_or("")
+    let done_slugs: Vec<str> = []
     if status_arg.len() == 0 && !include_done {
         let statuses = match mcp_api_json(req, token, "GET", "/api/v1/statuses/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
         if statuses is .List { items } {
             for i in 0..items.len() {
-                if value_bool(json_at(items[i].clone(), "is_done")) ?? false {
-                    mut_done_slugs.push(str_arg(items[i].clone(), "slug", ""))
+                if value_bool(json_at(items[i], "is_done")) ?? false {
+                    done_slugs.push(str_arg(items[i], "slug", ""))
                 }
             }
         }
@@ -402,12 +61,10 @@ fn tool_list_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<
     if data is .List { items } {
         for i in 0..items.len() {
             let it = items[i].clone()
-            if !include_archived && (value_bool(json_at(it.clone(), "is_archived")) ?? false) { continue }
+            if !include_archived && (value_bool(json_at(it, "is_archived")) ?? false) { continue }
             if status_arg.len() == 0 && !include_done {
-                let st = str_arg(it.clone(), "status", "")
-                let mut_is_done = false
-                for s in mut_done_slugs.clone() { if s == st { mut_is_done = true } }
-                if mut_is_done { continue }
+                let st = str_arg(it, "status", "")
+                if done_slugs.contains(st) { continue }
             }
             kept.push(json_encode_value(it, false))
         }
@@ -416,47 +73,47 @@ fn tool_list_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<
 }
 
 fn tool_create_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let mut_assignee: Option<i64> = .None
-    if !arg_is_null(args.clone(), "assignee".clone()) {
-        let v = json_at(args.clone(), "assignee")
-        match resolve_assignee(req.clone(), token.clone(), v, ws, act_as)? { .Ok(a) => mut_assignee = .Some(a), .Err(e) => return .Err(e) }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let assignee_id: Option<i64> = .None
+    if !arg_is_null(args, "assignee") {
+        let v = json_at(args, "assignee")
+        match resolve_assignee(req, token, v, ws, act_as)? { .Ok(a) => assignee_id = .Some(a), .Err(e) => return .Err(e) }
     }
-    let mut_project: Option<i64> = .None
-    if !arg_is_null(args.clone(), "project".clone()) {
-        let v = json_at(args.clone(), "project")
-        match resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? {
-            .Ok(p) => if p != 0 { mut_project = .Some(p) },
+    let project_id: Option<i64> = .None
+    if !arg_is_null(args, "project") {
+        let v = json_at(args, "project")
+        match resolve_project_value(req, token, v, ws, act_as)? {
+            .Ok(p) => if p != 0 { project_id = .Some(p) },
             .Err(e) => return .Err(e),
         }
     }
-    let mut_pairs: Vec<(str, str)> = [("title", json_str(arg_str(args.clone(), "title").unwrap_or("".clone())))]
+    let pairs: Vec<(str, str)> = [("title", json_str(arg_str(args, "title").unwrap_or("")))]
     // client payload order: title, custom_fields, field_reasons, project, notes, status, due_date, due_time, duration, tags, recurrence...
-    match json_find(args.clone(), "custom_fields") {
-        .Some(.Object { keys, .. }) => if keys.len() > 0 { mut_pairs.push(("custom_fields", json_encode_value(json_at(args.clone(), "custom_fields"), false))) },
+    match json_find(args, "custom_fields") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { pairs.push(("custom_fields", json_encode_value(json_at(args, "custom_fields"), false))) },
         _ => {},
     }
-    match json_find(args.clone(), "field_reasons") {
-        .Some(.Object { keys, .. }) => if keys.len() > 0 { mut_pairs.push(("field_reasons", json_encode_value(json_at(args.clone(), "field_reasons"), false))) },
+    match json_find(args, "field_reasons") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { pairs.push(("field_reasons", json_encode_value(json_at(args, "field_reasons"), false))) },
         _ => {},
     }
-    if mut_project is .Some(p) { mut_pairs.push(("project", json_num(p))) }
-    if arg_str(args.clone(), "notes") is .Some(s) { mut_pairs.push(("notes", json_str(s))) }
-    if arg_str(args.clone(), "status") is .Some(s) { mut_pairs.push(("status", json_str(s))) }
-    if arg_str(args.clone(), "due_date") is .Some(s) { mut_pairs.push(("due_date", json_str(s))) }
-    if arg_str(args.clone(), "due_time") is .Some(s) { mut_pairs.push(("due_time", json_str(s))) }
-    if arg_int(args.clone(), "duration_minutes") is .Some(n) { mut_pairs.push(("duration_minutes", json_num(n))) }
-    match json_find(args.clone(), "tags") {
-        .Some(.List { .. }) => mut_pairs.push(("tags", json_encode_value(json_at(args.clone(), "tags"), false))),
+    if project_id is .Some(p) { pairs.push(("project", json_num(p))) }
+    if arg_str(args, "notes") is .Some(s) { pairs.push(("notes", json_str(s))) }
+    if arg_str(args, "status") is .Some(s) { pairs.push(("status", json_str(s))) }
+    if arg_str(args, "due_date") is .Some(s) { pairs.push(("due_date", json_str(s))) }
+    if arg_str(args, "due_time") is .Some(s) { pairs.push(("due_time", json_str(s))) }
+    if arg_int(args, "duration_minutes") is .Some(n) { pairs.push(("duration_minutes", json_num(n))) }
+    match json_find(args, "tags") {
+        .Some(.List { .. }) => pairs.push(("tags", json_encode_value(json_at(args, "tags"), false))),
         _ => {},
     }
-    if arg_int(args.clone(), "recurrence_days") is .Some(n) { mut_pairs.push(("recurrence_days", json_num(n))) }
-    if arg_str(args.clone(), "recurrence_from") is .Some(s) { mut_pairs.push(("recurrence_from", json_str(s))) }
-    if mut_assignee is .Some(a) { mut_pairs.push(("assignee", json_num(a))) }
-    let body = json_pairs_to_obj(mut_pairs)
-    let task = match mcp_api_json(req.clone(), token.clone(), "POST", "/api/v1/tasks/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let blocked_by = arg_int_list(args.clone(), "blocked_by")
-    let blocks = arg_int_list(args.clone(), "blocks")
+    if arg_int(args, "recurrence_days") is .Some(n) { pairs.push(("recurrence_days", json_num(n))) }
+    if arg_str(args, "recurrence_from") is .Some(s) { pairs.push(("recurrence_from", json_str(s))) }
+    if assignee_id is .Some(a) { pairs.push(("assignee", json_num(a))) }
+    let body = json_pairs_to_obj(pairs)
+    let task = match mcp_api_json(req, token, "POST", "/api/v1/tasks/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let blocked_by = arg_int_list(args, "blocked_by")
+    let blocks = arg_int_list(args, "blocks")
     if blocked_by.len() == 0 && blocks.len() == 0 {
         return .Ok(python_pretty(json_encode_value(task, false)))
     }
@@ -465,81 +122,81 @@ fn tool_create_task(req: cf.Request, token: str, args: std.json.Value) -> Result
 }
 
 fn tool_update_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let task_id = arg_int(args.clone(), "id").unwrap_or(0)
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let task_id = arg_int(args, "id").unwrap_or(0)
     let fields: Vec<(str, str)> = []
-    if arg_str(args.clone(), "title") is .Some(s) { fields = json_pairs_set(fields, "title".clone(), json_str(s)) }
-    if arg_bool(args.clone(), "clear_notes", false) { fields = json_pairs_set(fields, "notes".clone(), json_str("")) }
-    else if arg_str(args.clone(), "notes") is .Some(s) { fields = json_pairs_set(fields, "notes".clone(), json_str(s)) }
-    if arg_str(args.clone(), "status") is .Some(s) { fields = json_pairs_set(fields, "status".clone(), json_str(s)) }
-    let clear_due_date = arg_bool(args.clone(), "clear_due_date", false)
-    if clear_due_date { fields = json_pairs_set(fields, "due_date".clone(), "null".clone()) }
-    else if arg_str(args.clone(), "due_date") is .Some(s) { fields = json_pairs_set(fields, "due_date".clone(), json_str(s)) }
-    if arg_bool(args.clone(), "clear_due_time", false) { fields = json_pairs_set(fields, "due_time".clone(), "null".clone()) }
-    else if arg_str(args.clone(), "due_time") is .Some(s) { fields = json_pairs_set(fields, "due_time".clone(), json_str(s)) }
+    if arg_str(args, "title") is .Some(s) { fields = json_pairs_set(fields, "title", json_str(s)) }
+    if arg_bool(args, "clear_notes", false) { fields = json_pairs_set(fields, "notes", json_str("")) }
+    else if arg_str(args, "notes") is .Some(s) { fields = json_pairs_set(fields, "notes", json_str(s)) }
+    if arg_str(args, "status") is .Some(s) { fields = json_pairs_set(fields, "status", json_str(s)) }
+    let clear_due_date = arg_bool(args, "clear_due_date", false)
+    if clear_due_date { fields = json_pairs_set(fields, "due_date", "null") }
+    else if arg_str(args, "due_date") is .Some(s) { fields = json_pairs_set(fields, "due_date", json_str(s)) }
+    if arg_bool(args, "clear_due_time", false) { fields = json_pairs_set(fields, "due_time", "null") }
+    else if arg_str(args, "due_time") is .Some(s) { fields = json_pairs_set(fields, "due_time", json_str(s)) }
     // clear_due_date wins over explicit due_time in same call
-    if clear_due_date { fields = json_pairs_set(fields, "due_time".clone(), "null".clone()) }
-    if arg_bool(args.clone(), "clear_duration", false) { fields = json_pairs_set(fields, "duration_minutes".clone(), "null".clone()) }
-    else if arg_int(args.clone(), "duration_minutes") is .Some(n) { fields = json_pairs_set(fields, "duration_minutes".clone(), json_num(n)) }
-    match json_find(args.clone(), "tags") {
-        .Some(.List { .. }) => fields = json_pairs_set(fields, "tags".clone(), json_encode_value(json_at(args.clone(), "tags"), false)),
+    if clear_due_date { fields = json_pairs_set(fields, "due_time", "null") }
+    if arg_bool(args, "clear_duration", false) { fields = json_pairs_set(fields, "duration_minutes", "null") }
+    else if arg_int(args, "duration_minutes") is .Some(n) { fields = json_pairs_set(fields, "duration_minutes", json_num(n)) }
+    match json_find(args, "tags") {
+        .Some(.List { .. }) => fields = json_pairs_set(fields, "tags", json_encode_value(json_at(args, "tags"), false)),
         _ => {},
     }
-    match json_find(args.clone(), "archived") {
-        .Some(.Bool { value }) => fields = json_pairs_set(fields, "is_archived".clone(), given_bool(value)),
+    match json_find(args, "archived") {
+        .Some(.Bool { value }) => fields = json_pairs_set(fields, "is_archived", given_bool(value)),
         _ => {},
     }
-    if arg_bool(args.clone(), "clear_recurrence", false) { fields = json_pairs_set(fields, "recurrence_days".clone(), "null".clone()) }
-    else if arg_int(args.clone(), "recurrence_days") is .Some(n) { fields = json_pairs_set(fields, "recurrence_days".clone(), json_num(n)) }
-    if arg_str(args.clone(), "recurrence_from") is .Some(s) { fields = json_pairs_set(fields, "recurrence_from".clone(), json_str(s)) }
-    if arg_bool(args.clone(), "clear_assignee", false) { fields = json_pairs_set(fields, "assignee".clone(), "null".clone()) }
-    else if !arg_is_null(args.clone(), "assignee".clone()) {
-        let v = json_at(args.clone(), "assignee")
-        match resolve_assignee(req.clone(), token.clone(), v, ws, act_as)? { .Ok(a) => fields = json_pairs_set(fields, "assignee".clone(), json_num(a)), .Err(e) => return .Err(e) }
+    if arg_bool(args, "clear_recurrence", false) { fields = json_pairs_set(fields, "recurrence_days", "null") }
+    else if arg_int(args, "recurrence_days") is .Some(n) { fields = json_pairs_set(fields, "recurrence_days", json_num(n)) }
+    if arg_str(args, "recurrence_from") is .Some(s) { fields = json_pairs_set(fields, "recurrence_from", json_str(s)) }
+    if arg_bool(args, "clear_assignee", false) { fields = json_pairs_set(fields, "assignee", "null") }
+    else if !arg_is_null(args, "assignee") {
+        let v = json_at(args, "assignee")
+        match resolve_assignee(req, token, v, ws, act_as)? { .Ok(a) => fields = json_pairs_set(fields, "assignee", json_num(a)), .Err(e) => return .Err(e) }
     }
-    if !arg_is_null(args.clone(), "project".clone()) {
-        let v = json_at(args.clone(), "project")
-        match resolve_project_value(req.clone(), token.clone(), v, ws, act_as)? { .Ok(p) => fields = json_pairs_set(fields, "project".clone(), if p > 0 { json_num(p) } else { "null".clone() }), .Err(e) => return .Err(e) }
+    if !arg_is_null(args, "project") {
+        let v = json_at(args, "project")
+        match resolve_project_value(req, token, v, ws, act_as)? { .Ok(p) => fields = json_pairs_set(fields, "project", if p > 0 { json_num(p) } else { "null" }), .Err(e) => return .Err(e) }
     }
-    match json_find(args.clone(), "custom_fields") {
-        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = json_pairs_set(fields, "custom_fields".clone(), json_encode_value(json_at(args.clone(), "custom_fields"), false)) },
+    match json_find(args, "custom_fields") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = json_pairs_set(fields, "custom_fields", json_encode_value(json_at(args, "custom_fields"), false)) },
         _ => {},
     }
-    match json_find(args.clone(), "field_reasons") {
-        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = json_pairs_set(fields, "field_reasons".clone(), json_encode_value(json_at(args.clone(), "field_reasons"), false)) },
+    match json_find(args, "field_reasons") {
+        .Some(.Object { keys, .. }) => if keys.len() > 0 { fields = json_pairs_set(fields, "field_reasons", json_encode_value(json_at(args, "field_reasons"), false)) },
         _ => {},
     }
-    let add_blocked = arg_int_list(args.clone(), "add_blocked_by")
-    let rem_blocked = arg_int_list(args.clone(), "remove_blocked_by")
-    let add_blocks = arg_int_list(args.clone(), "add_blocks")
-    let rem_blocks = arg_int_list(args.clone(), "remove_blocks")
+    let add_blocked = arg_int_list(args, "add_blocked_by")
+    let rem_blocked = arg_int_list(args, "remove_blocked_by")
+    let add_blocks = arg_int_list(args, "add_blocks")
+    let rem_blocks = arg_int_list(args, "remove_blocks")
     let linking = add_blocked.len() > 0 || rem_blocked.len() > 0 || add_blocks.len() > 0 || rem_blocks.len() > 0
     if fields.len() > 0 || !linking {
-        let body = json_pairs_to_obj(fields.clone())
-        let task = match mcp_api_json(req.clone(), token.clone(), "PATCH", "/api/v1/tasks/${task_id}/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let body = json_pairs_to_obj(fields)
+        let task = match mcp_api_json(req, token, "PATCH", "/api/v1/tasks/${task_id}/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
         if !linking { return .Ok(python_pretty(json_encode_value(task, false))) }
     }
     with_links(req, token, ws, act_as, task_id, add_blocked, rem_blocked, add_blocks, rem_blocks)?
 }
 
 fn tool_get_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     let id = arg_int(args, "id").unwrap_or(0)
     mcp_api_ok(req, token, "GET", "/api/v1/tasks/${id}/", "", ws, act_as)?
 }
 
 fn tool_delete_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     let id = arg_int(args, "id").unwrap_or(0)
     let r = mcp_api(req, token, "DELETE", "/api/v1/tasks/${id}/", "", ws, act_as)?
     if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Task ${id} deleted.".clone())
+    .Ok("Task ${id} deleted.")
 }
 
 fn tool_move_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args.clone(), "id").unwrap_or(0)
-    let st = arg_str(args, "new_status").unwrap_or("".clone())
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    let st = arg_str(args, "new_status").unwrap_or("")
     mcp_api_ok(req, token, "POST", "/api/v1/tasks/${id}/move/", json_obj([("new_status", json_str(st))]), ws, act_as)?
 }
 
@@ -547,29 +204,29 @@ fn first_personal_workspace(req: cf.Request, token: str, ws: i64, act_as: i64) -
     let data = match mcp_api_json(req, token, "GET", "/api/v1/workspaces/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     if data is .List { items } {
         for i in 0..items.len() {
-            if str_arg(items[i].clone(), "kind", "") == "personal" { return .Ok(i64_arg(items[i].clone(), "id", 0)) }
+            if str_arg(items[i], "kind", "") == "personal" { return .Ok(i64_arg(items[i], "id", 0)) }
         }
     }
-    .Err(McpErr { status: 500, detail: "No personal workspace found.".clone() })
+    .Err(McpErr { status: 500, detail: "No personal workspace found." })
 }
 
 fn tool_move_to_workspace(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let to_v = json_at(args.clone(), "to")
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let to_v = json_at(args, "to")
     let wargs = parse_json(json_obj([("workspace", json_encode_value(to_v, false))])) ?? std.json.Value.Null
-    let mut_target = match mcp_resolve_workspace(req.clone(), token.clone(), wargs, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if mut_target == 0 {
-        mut_target = match first_personal_workspace(req.clone(), token.clone(), ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let target = match mcp_resolve_workspace(req, token, wargs, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if target == 0 {
+        target = match first_personal_workspace(req, token, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     }
-    let mut_project: i64 = -1
-    if !arg_is_null(args.clone(), "project".clone()) {
-        let pv = json_at(args.clone(), "project")
-        match resolve_project_value(req.clone(), token.clone(), pv, mut_target, act_as)? { .Ok(p) => mut_project = p, .Err(e) => return .Err(e) }
+    let project_id: i64 = -1
+    if !arg_is_null(args, "project") {
+        let pv = json_at(args, "project")
+        match resolve_project_value(req, token, pv, target, act_as)? { .Ok(p) => project_id = p, .Err(e) => return .Err(e) }
     }
     let ids = arg_int_list(args, "ids")
-    let mut_pairs: Vec<(str, str)> = [("ids", int_list_json(ids.clone())), ("workspace", json_num(mut_target))]
-    if mut_project != -1 { mut_pairs.push(("project", json_num(mut_project))) }
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/move-workspace/", json_pairs_to_obj(mut_pairs), ws, act_as)?
+    let pairs: Vec<(str, str)> = [("ids", int_list_json(ids)), ("workspace", json_num(target))]
+    if project_id != -1 { pairs.push(("project", json_num(project_id))) }
+    mcp_api_ok(req, token, "POST", "/api/v1/tasks/move-workspace/", json_pairs_to_obj(pairs), ws, act_as)?
 }
 
 fn tool_list_workspaces(req: cf.Request, token: str) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
@@ -579,25 +236,25 @@ fn tool_list_agents(req: cf.Request, token: str) -> Result<str, McpErr> needs { 
     mcp_api_ok(req, token, "GET", "/api/v1/agents/", "", 0, 0)?
 }
 fn tool_list_projects(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let path = if arg_bool(args, "include_archived", false) { "/api/v1/projects/?archived=true".clone() } else { "/api/v1/projects/".clone() }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let path = if arg_bool(args, "include_archived", false) { "/api/v1/projects/?archived=true" } else { "/api/v1/projects/" }
     mcp_api_ok(req, token, "GET", path, "", ws, act_as)?
 }
 fn tool_create_project(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let name = arg_str(args.clone(), "name").unwrap_or("".clone())
-    let mut_pairs: Vec<(str, str)> = [("name", json_str(name))]
-    if arg_str(args.clone(), "color") is .Some(c) { if c.len() > 0 { mut_pairs.push(("color", json_str(c))) } }
-    mcp_api_ok(req, token, "POST", "/api/v1/projects/", json_pairs_to_obj(mut_pairs), ws, act_as)?
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let name = arg_str(args, "name").unwrap_or("")
+    let pairs: Vec<(str, str)> = [("name", json_str(name))]
+    if arg_str(args, "color") is .Some(c) { if c.len() > 0 { pairs.push(("color", json_str(c))) } }
+    mcp_api_ok(req, token, "POST", "/api/v1/projects/", json_pairs_to_obj(pairs), ws, act_as)?
 }
 fn tool_update_project(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let pid = match resolve_project_value(req.clone(), token.clone(), json_at(args.clone(), "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
-    if pid == 0 { return .Err(McpErr { status: 400, detail: "The Inbox isn't a project.".clone() }) }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid = match resolve_project_value(req, token, json_at(args, "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if pid == 0 { return .Err(McpErr { status: 400, detail: "The Inbox isn't a project." }) }
     let fields: Vec<(str, str)> = []
-    if arg_str(args.clone(), "name") is .Some(s) { fields.push(("name", json_str(s))) }
-    if arg_str(args.clone(), "color") is .Some(s) { fields.push(("color", json_str(s))) }
-    if let_colon_archived(args.clone(), fields) is .Some(f2) { fields = f2 }
+    if arg_str(args, "name") is .Some(s) { fields.push(("name", json_str(s))) }
+    if arg_str(args, "color") is .Some(s) { fields.push(("color", json_str(s))) }
+    if let_colon_archived(args, fields) is .Some(f2) { fields = f2 }
     mcp_api_ok(req, token, "PATCH", "/api/v1/projects/${pid}/", json_pairs_to_obj(fields), ws, act_as)?
 }
 fn let_colon_archived(args: std.json.Value, fields: Vec<(str, str)>) -> Option<Vec<(str, str)>> {
@@ -607,341 +264,10 @@ fn let_colon_archived(args: std.json.Value, fields: Vec<(str, str)>) -> Option<V
     }
 }
 fn tool_delete_project(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let pid = match resolve_project_value(req.clone(), token.clone(), json_at(args, "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
-    if pid == 0 { return .Err(McpErr { status: 400, detail: "The Inbox isn't a project.".clone() }) }
+    let (ws, act_as) = match client_ids(req, token, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid = match resolve_project_value(req, token, json_at(args, "project"), ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if pid == 0 { return .Err(McpErr { status: 400, detail: "The Inbox isn't a project." }) }
     let r = mcp_api(req, token, "DELETE", "/api/v1/projects/${pid}/", "", ws, act_as)?
     if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Project ${pid} deleted. Its tasks are in the Inbox.".clone())
-}
-fn tool_reorder_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let ids = arg_int_list(args, "ids")
-    let body = json_obj([("order", int_list_json(ids.clone()))])
-    let r = mcp_api(req, token, "POST", "/api/v1/tasks/reorder/", body, ws, act_as)?
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Reordered ${ids.len().to_i64()} task(s).".clone())
-}
-fn tool_export_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let r = mcp_api(req, token, "GET", "/api/v1/tasks/export/", "", ws, act_as)?
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok(r.text)
-}
-fn tool_import_tasks(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let ics = arg_str(args.clone(), "ics").unwrap_or("".clone())
-    let dry = arg_bool(args, "dry_run", true)
-    let body = json_obj([("ics", json_str(ics)), ("dry_run", given_bool(dry))])
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/import/", body, ws, act_as)?
-}
-fn tool_list_fields(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    mcp_api_ok(req, token, "GET", "/api/v1/fields/", "", ws, act_as)?
-}
-fn tool_list_assignees(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    mcp_api_ok(req, token, "GET", "/api/v1/assignees/", "", ws, act_as)?
-}
-fn tool_claim_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args.clone(), "id").unwrap_or(0)
-    let body = match arg_int(args, "lease_seconds") { .Some(n) => json_obj([("lease_seconds", json_num(n))]), .None => "{}".clone() }
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/${id}/claim/", body, ws, act_as)?
-}
-fn tool_release_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args, "id").unwrap_or(0)
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/${id}/release/", "", ws, act_as)?
-}
-fn tool_claim_next_task(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let body = match arg_int(args, "lease_seconds") { .Some(n) => json_obj([("lease_seconds", json_num(n))]), .None => "{}".clone() }
-    let r = mcp_api(req, token, "POST", "/api/v1/tasks/claim-next/", body, ws, act_as)?
-    if r.status == 204 { return .Ok("No assigned tasks are waiting.".clone()) }
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok(python_pretty(r.text))
-}
-fn tool_list_comments(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args, "task_id").unwrap_or(0)
-    mcp_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/comments/", "", ws, act_as)?
-}
-fn tool_add_comment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args.clone(), "task_id").unwrap_or(0)
-    let body = arg_str(args, "body").unwrap_or("".clone())
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/${tid}/comments/", json_obj([("body", json_str(body))]), ws, act_as)?
-}
-fn tool_delete_comment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args, "comment_id").unwrap_or(0)
-    let r = mcp_api(req, token, "DELETE", "/api/v1/comments/${id}/", "", ws, act_as)?
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Comment ${id} deleted.".clone())
-}
-fn tool_list_activity(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args, "task_id").unwrap_or(0)
-    mcp_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/activity/", "", ws, act_as)?
-}
-fn tool_list_statuses(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    mcp_api_ok(req, token, "GET", "/api/v1/statuses/", "", ws, act_as)?
-}
-fn tool_update_status(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let slug = arg_str(args.clone(), "slug").unwrap_or("".clone())
-    let color = arg_str(args, "color").unwrap_or("".clone())
-    mcp_api_ok(req, token, "PATCH", "/api/v1/statuses/${slug}/", json_obj([("color", json_str(color))]), ws, act_as)?
-}
-
-fn tool_list_attachments(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args, "task_id").unwrap_or(0)
-    mcp_api_ok(req, token, "GET", "/api/v1/tasks/${tid}/attachments/", "", ws, act_as)?
-}
-
-fn attachment_link(req: cf.Request, token: str, id: i64, ws: i64, act_as: i64) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/attachments/${id}/download/?redirect=false", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    match json_find(data, "url") { .Some(.Str { value }) => .Ok(value), _ => .Err(McpErr { status: 500, detail: "No url".clone() }) }
-}
-
-fn fetch_bytes(url: str, max_bytes: i64) -> Result<Vec<u8>, McpErr> needs { cf.Fetch } fails { cf.BindingError } {
-    let h = cf.Headers.new()
-    h.set("accept-encoding", "identity")
-    let res = try { cf.Fetch.send(cf.Request { method: "GET", url: url.clone(), headers: h })? } catch { cf.BindingError { .. } => return .Err(McpErr { status: 503, detail: "Couldn't reach storage.".clone() }) }
-    let st = res.status.to_i64()
-    if st >= 400 {
-        let text = res.text_body()
-        let detail: str = match parse_json(text.clone()) {
-            .Some(v) => match json_find(v.clone(), "detail") {
-                .Some(d) => match d { .Str { value } => value, other => python_repr_long(other) },
-                .None => python_repr_long(v),
-            },
-            .None => text,
-        }
-        return .Err(McpErr { status: st, detail: detail })
-    }
-    let data = res.body.into_vec()
-    if data.len().to_i64() > max_bytes { return .Err(McpErr { status: 413, detail: "The file is over ${max_bytes} bytes.".clone() }) }
-    .Ok(data)
-}
-
-fn tool_get_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args, "id").unwrap_or(0)
-    let info = match mcp_api_json(req.clone(), token.clone(), "GET", "/api/v1/attachments/${id}/", "", ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let pairs: Vec<(str, str)> = []
-    if info is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == "download_url" { continue }
-            pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false)))
-        }
-    }
-    let ct = str_arg(info.clone(), "content_type", "")
-    let size = i64_arg(info.clone(), "size", 0)
-    let is_text = ct == "text/plain" || ct == "text/markdown" || ct == "text/csv"
-    if is_text && size <= 262144 {
-        let url = match attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
-        let data = match fetch_bytes(url, 262144)? { .Ok(d) => d, .Err(e) => return .Err(e) }
-        let text = std.text.from_utf8_lossy(data.view_of())
-        pairs.push(("text".clone(), json_str(text)))
-    } else {
-        let url = match attachment_link(req, token, id, ws, act_as)? { .Ok(u) => u, .Err(e) => return .Err(e) }
-        pairs.push(("link".clone(), json_str(url)))
-    }
-    .Ok(python_pretty(json_pairs_to_obj(pairs)))
-}
-
-fn upload_headers_ctype(v: std.json.Value) -> str {
-    if v is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == "Content-Type" { if values[i] is .Str { value } { return value.clone() } }
-        }
-    }
-    "".clone()
-}
-
-fn tool_create_attachment_upload(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args.clone(), "task_id").unwrap_or(0)
-    let filename = arg_str(args.clone(), "filename").unwrap_or("".clone())
-    let size = arg_int(args.clone(), "size").unwrap_or(0)
-    let ct = arg_str(args.clone(), "content_type").unwrap_or("".clone())
-    let body = json_obj([("filename", json_str(filename.clone())), ("content_type", json_str(ct)), ("size", json_num(size))])
-    let up = match mcp_api_json(req.clone(), token.clone(), "POST", "/api/v1/tasks/${tid}/attachments/start/", body, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let upload_id = str_arg(up.clone(), "file_id", "")
-    let upload_url = str_arg(up.clone(), "upload_url", "")
-    let headers_v = json_at(up.clone(), "upload_headers")
-    let ctype = upload_headers_ctype(headers_v.clone())
-    let expires = str_arg(up, "expires_at", "")
-    let curl = "curl -sS --fail -T <path-to-${filename}> -H 'Content-Type: ${ctype}' '${upload_url}'"
-    let next = "attach(task_id=${tid}, upload_id=\"${upload_id}\")"
-    let out = json_obj([
-        ("upload_id", json_str(upload_id.clone())), ("upload_url", json_str(upload_url)),
-        ("upload_headers", json_encode_value(headers_v, false)), ("expires_at", json_str(expires)),
-        ("curl", json_str(curl)), ("next", json_str(next)),
-    ])
-    .Ok(python_pretty(out))
-}
-
-fn tool_attach(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args.clone(), "task_id").unwrap_or(0)
-    let upload_id = arg_str(args.clone(), "upload_id").unwrap_or("".clone())
-    let mut_pairs: Vec<(str, str)> = [("file_id", json_str(upload_id))]
-    if arg_int(args, "comment_id") is .Some(c) { mut_pairs.push(("comment", json_num(c))) }
-    mcp_api_ok(req, token, "POST", "/api/v1/tasks/${tid}/attachments/finish/", json_pairs_to_obj(mut_pairs), ws, act_as)?
-}
-
-fn b64_valid(s: str) -> bool {
-    let n = s.len()
-    if n == 0 { return true }
-    if n % 4 != 0 { return false }
-    let mut_pad: u64 = 0
-    for i in 0..n {
-        let c = s.byte(i)
-        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47
-        if c == 61 {
-            if i < n - 2 { return false }
-            mut_pad += 1
-        } else if mut_pad > 0 { return false }
-        else if !ok { return false }
-    }
-    true
-}
-
-fn tool_add_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let tid = arg_int(args.clone(), "task_id").unwrap_or(0)
-    let filename = arg_str(args.clone(), "filename").unwrap_or("".clone())
-    let b64 = arg_str(args.clone(), "content_base64").unwrap_or("".clone())
-    let ct = arg_str(args.clone(), "content_type").unwrap_or("".clone())
-    let comment_id = arg_int(args, "comment_id")
-    if std.text.char_count(b64.clone()) > (1048576 * 4) / 3 + 8 {
-        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.".clone())
-    }
-    if !b64_valid(b64.clone()) {
-        return .Ok("Error 400: content_base64 isn't valid base64.".clone())
-    }
-    let data = match try { std.enc.base64_decode_vec(b64.clone(), .Standard)? } catch { _ => return .Ok("Error 400: content_base64 isn't valid base64.".clone()) } { v => v }
-    if data.len().to_i64() > 1048576 {
-        return .Ok("Error 413: Inline files are limited to 1 MB. Use create_attachment_upload.".clone())
-    }
-    let boundary = "----vtodoMcpBoundary7MA4YWxkTrZu0gW"
-    let body = std.bytes.Bytes.new()
-    if comment_id is .Some(c) {
-        body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n${c}\r\n")
-    }
-    let ctype = if ct.len() > 0 { ct } else { "application/octet-stream".clone() }
-    body.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: ${ctype}\r\n\r\n")
-    body.push_bytes(data.clone())
-    body.push_str("\r\n--${boundary}--\r\n")
-    let resp = api_route_inside(req, token, "POST", "/api/v1/tasks/${tid}/attachments/", body.into_vec(), "multipart/form-data; boundary=${boundary}".clone(), ws, act_as)?
-    if resp.status >= 400 { return .Err(mcp_api_error(resp)) }
-    .Ok(python_pretty(resp.text))
-}
-
-fn tool_delete_attachment(req: cf.Request, token: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (ws, act_as) = match client_ids(req.clone(), token.clone(), args.clone())? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let id = arg_int(args, "id").unwrap_or(0)
-    let r = mcp_api(req, token, "DELETE", "/api/v1/attachments/${id}/", "", ws, act_as)?
-    if r.status >= 400 { return .Err(mcp_api_error(r)) }
-    .Ok("Attachment ${id} deleted.".clone())
-}
-
-pub fn account_tz(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let uid = i64_arg(args, "user_id", 0)
-    let rows = o.sql("SELECT kind, parent_id, timezone FROM users_user WHERE id = ?", [int_value(uid)])?
-    if rows.len() == 0 { return json_ok([("timezone", json_str("UTC"))]) }
-    if rows[0].text("kind") == "agent" && !rows[0].is_null("parent_id") {
-        let pid = rows[0].int("parent_id")
-        let prow = o.sql("SELECT timezone FROM users_user WHERE id = ?", [int_value(pid)])?
-        if prow.len() > 0 { return json_ok([("timezone", json_str(prow[0].text("timezone")))]) }
-    }
-    json_ok([("timezone", json_str(rows[0].text("timezone")))])
-}
-
-fn today_for(req: cf.Request, token: str, actor_id: i64) -> str needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let out = Data.call("account_tz", json_obj([("user_id", json_num(actor_id))]))?
-    let v = parse_json(out) ?? std.json.Value.Null
-    let mut_tz = str_arg(v, "timezone", "UTC")
-    if mut_tz.len() == 0 || !zone_valid(mut_tz.clone()) { mut_tz = "UTC".clone() }
-    let now_epoch = now_i64(req)
-    if now_epoch <= 0 { return "1970-01-01".clone() }
-    match try { epoch_to_wall(mut_tz, now_epoch)? } catch { _ => return "1970-01-01".clone() } {
-        wall => if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01".clone() },
-    }
-}
-
-pub fn resource_statuses(req: cf.Request, token: str) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    mcp_api_ok(req, token, "GET", "/api/v1/statuses/", "", 0, 0)?
-}
-
-fn resource_tasks(req: cf.Request, token: str, actor_id: i64, overdue: bool) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let today = today_for(req.clone(), token.clone(), actor_id)?;
-    let data = match mcp_api_json(req, token, "GET", "/api/v1/tasks/", "", 0, 0)? { .Ok(v) => v, .Err(e) => return .Err(e) }
-    let kept: Vec<str> = []
-    if data is .List { items } {
-        for i in 0..items.len() {
-            let it = items[i].clone()
-            let due = str_arg(it.clone(), "due_date", "")
-            if overdue {
-                let done = !(json_at(it.clone(), "completed_at") is .Null)
-                if due.len() > 0 && due < today && !done { kept.push(json_encode_value(it, false)) }
-            } else {
-                if due == today { kept.push(json_encode_value(it, false)) }
-            }
-        }
-    }
-    .Ok(python_pretty(json_list(kept)))
-}
-
-fn dispatch_tool_inner(req: cf.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> Result<str, McpErr> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if name == "list_workspaces" { return tool_list_workspaces(req, token)? }
-    if name == "list_tasks" { return tool_list_tasks(req, token, args)? }
-    if name == "get_task" { return tool_get_task(req, token, args)? }
-    if name == "create_task" { return tool_create_task(req, token, args)? }
-    if name == "update_task" { return tool_update_task(req, token, args)? }
-    if name == "delete_task" { return tool_delete_task(req, token, args)? }
-    if name == "move_task" { return tool_move_task(req, token, args)? }
-    if name == "move_to_workspace" { return tool_move_to_workspace(req, token, args)? }
-    if name == "list_projects" { return tool_list_projects(req, token, args)? }
-    if name == "create_project" { return tool_create_project(req, token, args)? }
-    if name == "update_project" { return tool_update_project(req, token, args)? }
-    if name == "delete_project" { return tool_delete_project(req, token, args)? }
-    if name == "reorder_tasks" { return tool_reorder_tasks(req, token, args)? }
-    if name == "export_tasks" { return tool_export_tasks(req, token, args)? }
-    if name == "import_tasks" { return tool_import_tasks(req, token, args)? }
-    if name == "list_agents" { return tool_list_agents(req, token)? }
-    if name == "list_fields" { return tool_list_fields(req, token, args)? }
-    if name == "list_assignees" { return tool_list_assignees(req, token, args)? }
-    if name == "claim_task" { return tool_claim_task(req, token, args)? }
-    if name == "release_task" { return tool_release_task(req, token, args)? }
-    if name == "claim_next_task" { return tool_claim_next_task(req, token, args)? }
-    if name == "list_comments" { return tool_list_comments(req, token, args)? }
-    if name == "add_comment" { return tool_add_comment(req, token, args)? }
-    if name == "delete_comment" { return tool_delete_comment(req, token, args)? }
-    if name == "list_attachments" { return tool_list_attachments(req, token, args)? }
-    if name == "get_attachment" { return tool_get_attachment(req, token, args)? }
-    if name == "create_attachment_upload" { return tool_create_attachment_upload(req, token, args)? }
-    if name == "attach" { return tool_attach(req, token, args)? }
-    if name == "add_attachment" { return tool_add_attachment(req, token, args)? }
-    if name == "delete_attachment" { return tool_delete_attachment(req, token, args)? }
-    if name == "list_activity" { return tool_list_activity(req, token, args)? }
-    if name == "list_statuses" { return tool_list_statuses(req, token, args)? }
-    if name == "update_status" { return tool_update_status(req, token, args)? }
-    if name == "resource_statuses" { return resource_statuses(req, token)? }
-    if name == "resource_tasks_today" { return resource_tasks(req, token, actor_id, false)? }
-    if name == "resource_tasks_overdue" { return resource_tasks(req, token, actor_id, true)? }
-    .Err(McpErr { status: 0, detail: "unknown tool" })
-}
-
-pub fn dispatch_tool(req: cf.Request, token: str, actor_id: i64, name: str, args: std.json.Value) -> McpToolOut needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    match dispatch_tool_inner(req, token, actor_id, name, args)? {
-        .Ok(s) => McpToolOut { ok: true, result: s, error: "" },
-        .Err(e) => McpToolOut { ok: true, result: mcp_err_text(e), error: "" },
-    }
+    .Ok("Project ${pid} deleted. Its tasks are in the Inbox.")
 }

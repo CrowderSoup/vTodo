@@ -1,0 +1,388 @@
+/// Finishing, bulk status moves, claims, ordering and rescheduling.
+namespace vtodo
+
+test "finishing sets completed_at and previous_status, clears the claim, and a repeating task makes its next one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_project(5, 20, "Proj", false)?
+        tasks_test_status(20, "done2", true)?
+        add_row("tasks_taskfield", [
+            ("id", "1"), ("workspace_id", "20"), ("name", "'Waiting on'"), ("kind", "'person'"),
+            ("options", "'[]'"), ("ask_reason", "1"), ("order", "0"), ("created_at", "''"),
+        ])?
+        add_row("tasks_taskfield", [
+            ("id", "2"), ("workspace_id", "20"), ("name", "'Priority'"), ("kind", "'text'"),
+            ("options", "'[]'"), ("ask_reason", "0"), ("order", "1"), ("created_at", "''"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "200"), ("title", "'Repeat me'"), ("notes", "'notes'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-200'"), ("tags", "'[\"x\"]'"), ("field_values", "'{\"f1\":\"who\",\"f2\":\"high\"}'"),
+            ("field_reasons", "'{\"f1\":\"needed\"}'"), ("status", "'todo'"), ("order", "0"),
+            ("due_date", "'2026-03-01'"), ("due_time", "'08:00:00'"), ("duration_minutes", "15"),
+            ("recurrence_days", "3"), ("recurrence_from", "'completion'"), ("project_id", "5"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let claimed = claim_task_by(o, TaskClaim { task_id: 200, actor_id: 2, workspace_id: 20, now: "2027-01-15T07:50:00Z", now_epoch: 1800000000, lease_seconds: 900 })?
+        assert claimed.claimed_by_id == .Some(2)
+        let moved = move_task_status(o, TaskStatusMove {
+            task_id: 200, actor_id: 1, workspace_id: 20, new_status: "done", source: "web",
+            now: "2027-01-15T08:00:00Z", local_date: "2027-01-15",
+        })?
+        assert moved.status == "done"
+        assert moved.previous_status == "todo"
+        assert moved.completed_at == .Some("2027-01-15T08:00:00Z")
+        assert moved.claimed_by_id is .None
+        assert moved.claim_expires_at is .None
+        let lines = tasks_test_lines(200)?
+        assert lines.len() == 2
+        assert lines[1].action == "moved" && lines[1].field == "status" && lines[1].old_value == "todo" && lines[1].new_value == "done"
+        // The next copy is made after the moved line, with its own created line, freeing the asking fields.
+        assert max_task_id()? == 201
+        let .Some(next) = TaskRow.find(201)? else { assert false; return }
+        assert next.title == "Repeat me"
+        assert next.notes == "notes"
+        assert next.status == "backlog"
+        assert next.order == 0
+        assert next.due_date == .Some("2027-01-18")
+        assert next.due_time == .Some("08:00:00")
+        assert next.duration_minutes == .Some(15)
+        assert next.workspace_id == 20
+        assert next.user_id == .Some(1)
+        assert next.assignee_id is .None
+        assert next.project_id == .Some(5)
+        assert next.recurrence_days == .Some(3)
+        assert next.recurrence_from == "completion"
+        assert next.previous_status == ""
+        assert next.completed_at is .None
+        assert next.tags == "[\"x\"]"
+        assert next.field_values == "{\"f2\":\"high\"}"
+        assert next.field_reasons == "{}"
+        assert next.ical_uid.len() == 36 && next.ical_uid != "uid-200"
+        assert next.created_at == "2027-01-15T08:00:00Z"
+        let created_lines = tasks_test_lines(201)?
+        assert created_lines.len() == 1
+        assert created_lines[0].action == "created" && created_lines[0].source == "system" && created_lines[0].new_value == "Repeat me"
+        assert created_lines[0].actor_id is .None && created_lines[0].user_id == .Some(1)
+        // While that copy is open, finishing another copy doesn't make a second open one.
+        add_row("tasks_task", [
+            ("id", "202"), ("title", "'Repeat me'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-202'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'todo'"), ("recurrence_days", "3"), ("recurrence_from", "'completion'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let _ = move_task_status(o, TaskStatusMove { task_id: 202, actor_id: 1, workspace_id: 20, new_status: "done", now: "2027-01-15T08:05:00Z", local_date: "2027-01-15" })?
+        assert max_task_id()? == 202
+        // Reopening clears completed_at and previous_status and makes no copy.
+        let reopened = move_task_status(o, TaskStatusMove { task_id: 200, actor_id: 1, workspace_id: 20, new_status: "todo", now: "2027-01-15T08:10:00Z", local_date: "2027-01-15" })?
+        assert reopened.status == "todo"
+        assert reopened.completed_at is .None
+        assert reopened.previous_status == ""
+        assert max_task_id()? == 202
+        // Moving between two done statuses keeps the old completion and previous status but clears a live claim.
+        add_row("tasks_task", [
+            ("id", "203"), ("title", "'Done'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-203'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'done'"), ("completed_at", "'2026-01-02T00:00:00Z'"), ("previous_status", "'todo'"),
+            ("claimed_by_id", "2"), ("claim_expires_at", "'2030-01-01T00:00:00Z'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let moved2 = move_task_status(o, TaskStatusMove { task_id: 203, actor_id: 1, workspace_id: 20, new_status: "done2", now: "2027-01-15T08:15:00Z", local_date: "2027-01-15" })?
+        assert moved2.status == "done2"
+        assert moved2.completed_at == .Some("2026-01-02T00:00:00Z")
+        assert moved2.previous_status == "todo"
+        assert moved2.claimed_by_id is .None
+        // A repeating task based on its due date adds days to that date.
+        add_row("tasks_task", [
+            ("id", "204"), ("title", "'By due'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-204'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'todo'"), ("due_date", "'2026-03-10'"), ("recurrence_days", "4"),
+            ("recurrence_from", "'due_date'"), ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let _ = move_task_status(o, TaskStatusMove { task_id: 204, actor_id: 1, workspace_id: 20, new_status: "done", now: "2027-01-15T08:20:00Z", local_date: "2027-01-15" })?
+        let .Some(by_due) = TaskRow.find(max_task_id()?)? else { assert false; return }
+        assert by_due.due_date == .Some("2026-03-14")
+        assert by_due.previous_status == ""
+    }
+}
+
+test "bulk status changes record moved lines in list order and finish repeating tasks one by one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_task(300, "Repeat A", 20, 1, "todo")?
+        tasks_test_task(301, "Plain A", 20, 1, "todo")?
+        tasks_test_task(302, "Repeat B", 20, 1, "todo")?
+        tasks_test_task(303, "Plain B", 20, 1, "todo")?
+        let _ = sql"UPDATE tasks_task SET recurrence_days = 2 WHERE id IN (300, 302)".exec()?
+        let _ = sql"UPDATE tasks_task SET claimed_by_id = 2, claim_expires_at = '2030-01-01T00:00:00Z' WHERE id IN (300, 301)".exec()?
+        tasks_test_clear_events()?
+        let ok = tasks_move_many(o, 20, 1, [302, 300, 301, 303], "done", "web", "2027-01-15T08:00:00Z", 1800000000, "2027-01-15")?
+        assert ok
+        let moved_ids: Vec<i64> = [300, 301, 302, 303]
+        for id in moved_ids {
+            let .Some(t) = TaskRow.find(id)? else { assert false; return }
+            assert t.status == "done"
+            assert t.previous_status == "todo"
+            assert t.completed_at == .Some("2027-01-15T08:00:00Z")
+            assert t.claimed_by_id is .None
+        }
+        // 302 (repeats): moved then created next; 300: moved then created next; 301, 303: moved.
+        assert max_task_id()? == 305
+        let .Some(n304) = TaskRow.find(304)? else { assert false; return }
+        let .Some(n305) = TaskRow.find(305)? else { assert false; return }
+        assert n304.title == "Repeat B" && n304.status == "backlog" && n304.due_date == .Some("2027-01-17")
+        assert n305.title == "Repeat A" && n305.status == "backlog" && n305.due_date == .Some("2027-01-17")
+        let refs = sql"SELECT task_pk, action FROM tasks_taskactivity ORDER BY id".query_as<TasksTestActivityRef>()?
+        assert refs.len() == 6
+        assert refs[0].task_pk == 302 && refs[0].action == "moved"
+        assert refs[1].task_pk == 304 && refs[1].action == "created"
+        assert refs[2].task_pk == 300 && refs[2].action == "moved"
+        assert refs[3].task_pk == 305 && refs[3].action == "created"
+        assert refs[4].task_pk == 301 && refs[4].action == "moved"
+        assert refs[5].task_pk == 303 && refs[5].action == "moved"
+        // Live events went out once per moved task, each to the workspace's three members.
+        let events = tasks_test_events()?
+        assert events.len() == 12
+        assert tasks_test_ev_str(events[0].clone(), "action") == "moved"
+        assert tasks_test_ev_i64(events[0].clone(), "id") == 302
+        // Moving to a non-done status in bulk leaves claims, and doesn't touch completion.
+        tasks_test_task(310, "Open A", 20, 1, "todo")?
+        tasks_test_task(311, "Open B", 20, 1, "todo")?
+        let _ = sql"UPDATE tasks_task SET claimed_by_id = 2, claim_expires_at = '2030-01-01T00:00:00Z' WHERE id = 310".exec()?
+        let ok2 = tasks_move_many(o, 20, 1, [311, 310], "in_progress", "web", "2027-01-15T08:10:00Z", 1800000000, "2027-01-15")?
+        assert ok2
+        let .Some(t310) = TaskRow.find(310)? else { assert false; return }
+        assert t310.status == "in_progress"
+        assert t310.claimed_by_id == .Some(2)
+        assert t310.completed_at is .None
+        let open_lines = tasks_test_lines(311)?
+        assert open_lines.len() == 1 && open_lines[0].action == "moved" && open_lines[0].old_value == "todo" && open_lines[0].new_value == "in_progress"
+        // A plain bulk complete uses the one-statement path.
+        tasks_test_task(320, "Bulk A", 20, 1, "todo")?
+        tasks_test_task(321, "Bulk B", 20, 1, "todo")?
+        let ok3 = tasks_move_many(o, 20, 1, [321, 320], "done", "web", "2027-01-15T08:20:00Z", 1800000000, "2027-01-15")?
+        assert ok3
+        let .Some(t321) = TaskRow.find(321)? else { assert false; return }
+        assert t321.status == "done" && t321.previous_status == "todo" && t321.completed_at == .Some("2027-01-15T08:20:00Z")
+        let bulk_refs = sql"SELECT task_pk, action FROM tasks_taskactivity WHERE task_pk IN (320, 321) ORDER BY id".query_as<TasksTestActivityRef>()?
+        assert bulk_refs.len() == 2 && bulk_refs[0].task_pk == 321 && bulk_refs[1].task_pk == 320
+        // Unknown slug changes nothing.
+        assert !tasks_move_many(o, 20, 1, [320], "nope", "web", "2027-01-15T08:30:00Z", 1800000000, "2027-01-15")?
+    }
+}
+
+test "claims last until their lease expires, renew without history, and agents can't release someone else's" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_agent(4, 1, "alice-agent", "Helper")?
+        tasks_test_task(400, "Claim me", 20, 1, "todo")?
+        let claimed = claim_task_by(o, TaskClaim { task_id: 400, actor_id: 2, workspace_id: 20, now: "2027-01-15T08:00:00Z", now_epoch: 1800000000, lease_seconds: 60 })?
+        assert claimed.claimed_by_id == .Some(2)
+        assert claimed.claim_expires_at == .Some("2027-01-15T08:01:00Z")
+        assert tasks_test_lines(400)?.len() == 1
+        assert tasks_test_events()?.len() == 3
+        // Renewing by the holder moves the expiry and leaves no new history line.
+        let renewed = claim_task_by(o, TaskClaim { task_id: 400, actor_id: 2, workspace_id: 20, now: "2027-01-15T08:00:30Z", now_epoch: 1800000030, lease_seconds: 900 })?
+        assert renewed.claim_expires_at == .Some("2027-01-15T08:15:30Z")
+        assert tasks_test_lines(400)?.len() == 1
+        assert tasks_test_events()?.len() == 6
+        // Someone else is told who holds it and until when.
+        try { let _ = claim_task_by(o, TaskClaim { task_id: 400, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:05:00Z", now_epoch: 1800000300, lease_seconds: 900 })?; assert false } catch {
+            TaskRefused { code, detail, .. } => {
+                assert code == "claimed"
+                assert detail == "Claimed by Bob until 2027-01-15T08:15:30Z."
+            },
+            _ => ?,
+        }
+        // Once it expires anyone may claim it, with a new history line.
+        let taken = claim_task_by(o, TaskClaim { task_id: 400, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:15:31Z", now_epoch: 1800000931, lease_seconds: 1 })?
+        assert taken.claimed_by_id == .Some(1)
+        assert taken.claim_expires_at == .Some("2027-01-15T08:16:01Z")
+        assert tasks_test_lines(400)?.len() == 2
+        // An agent acting in the workspace may not release a live claim held by someone else.
+        let _ = claim_task_by(o, TaskClaim { task_id: 400, actor_id: 2, workspace_id: 20, now: "2027-01-15T08:20:00Z", now_epoch: 1800001200, lease_seconds: 900 })?
+        try { let _ = release_task_by(o, TaskRelease { task_id: 400, actor_id: 4, workspace_id: 20, now: "2027-01-15T08:21:00Z" })?; assert false } catch {
+            TaskRefused { code, .. } => assert code == "claimed",
+            _ => ?,
+        }
+        // A person can release it, and that records the release once; releasing again is quiet.
+        let released = release_task_by(o, TaskRelease { task_id: 400, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:22:00Z" })?
+        assert released.claimed_by_id is .None
+        let lines_after = tasks_test_lines(400)?
+        assert lines_after.len() == 4
+        assert lines_after[3].action == "released"
+        let ev_count = tasks_test_events()?.len()
+        let again = release_task_by(o, TaskRelease { task_id: 400, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:23:00Z" })?
+        assert again.claimed_by_id is .None
+        assert tasks_test_events()?.len() == ev_count
+        assert tasks_test_lines(400)?.len() == 4
+        // Lease parsing accepts numbers, numeric text and empty as the default, and clamps the rest.
+        assert requested_lease(parse_json("{}") ?? std.json.Value.Null) == .Some(900)
+        assert requested_lease(parse_json("{\"lease_seconds\":null}") ?? std.json.Value.Null) == .Some(900)
+        assert requested_lease(parse_json("{\"lease_seconds\":10}") ?? std.json.Value.Null) == .Some(30)
+        assert requested_lease(parse_json("{\"lease_seconds\":100000}") ?? std.json.Value.Null) == .Some(86400)
+        assert requested_lease(parse_json("{\"lease_seconds\":\"60\"}") ?? std.json.Value.Null) == .Some(60)
+        assert requested_lease(parse_json("{\"lease_seconds\":\"1e3\"}") ?? std.json.Value.Null) is .None
+        assert requested_lease(parse_json("{\"lease_seconds\":1.5}") ?? std.json.Value.Null) == .Some(30)
+        assert requested_lease(parse_json("{\"lease_seconds\":\"\"}") ?? std.json.Value.Null) == .Some(900)
+        assert requested_lease(parse_json("{\"lease_seconds\":true}") ?? std.json.Value.Null) is .None
+        tasks_test_task(402, "Json claim", 20, 1, "todo")?
+        let claimed_json = claim_task(o, json_obj([
+            ("task_id", json_num(402)), ("actor_id", json_num(2)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:00:00Z")), ("now_epoch", json_num(1800000000)),
+        ]))?
+        let cjv = parse_json(claimed_json) ?? std.json.Value.Null
+        assert value_bool(json_at(cjv, "ok")) ?? false
+        let ctask = json_at(cjv, "task")
+        assert i64_arg(ctask, "claimed_by", 0) == 2
+        assert str_arg(ctask, "claim_expires_at", "") == "2027-01-15T08:15:00Z"
+        let conflict_json = claim_task(o, json_obj([
+            ("task_id", json_num(402)), ("actor_id", json_num(1)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:01:00Z")), ("now_epoch", json_num(1800000060)),
+        ]))?
+        assert conflict_json.contains("\"error\":\"claimed\"") && conflict_json.contains("Claimed by Bob until 2027-01-15T08:15:00Z.")
+        let released_json = release_task(o, json_obj([
+            ("task_id", json_num(402)), ("actor_id", json_num(2)), ("workspace_id", json_num(20)),
+            ("now", json_str("2027-01-15T08:02:00Z")),
+        ]))?
+        let rjv = parse_json(released_json) ?? std.json.Value.Null
+        assert value_bool(json_at(rjv, "ok")) ?? false
+        assert json_at(json_at(rjv, "task"), "claimed_by") is .Null
+        // Leases clamp to 30 seconds and a day; bad lease text is refused by the operation.
+        tasks_test_task(401, "Lease", 20, 1, "todo")?
+        let short = claim_task_by(o, TaskClaim { task_id: 401, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:00:00Z", now_epoch: 1800000000, lease_seconds: 1 })?
+        assert short.claim_expires_at == .Some("2027-01-15T08:00:30Z")
+        let long = claim_task_by(o, TaskClaim { task_id: 401, actor_id: 1, workspace_id: 20, now: "2027-01-15T08:00:00Z", now_epoch: 1800000000, lease_seconds: 999999 })?
+        assert long.claim_expires_at == .Some("2027-01-16T08:00:00Z")
+        let bad = claim_task(o, json_obj([("task_id", json_num(401)), ("actor_id", json_num(1)), ("now", json_str("2027-01-15T08:00:00Z")), ("lease_seconds", json_str("1.5"))]))?
+        assert bad.contains("bad_lease")
+        // Claim next takes the first claimable assigned task in board order.
+        tasks_test_task(410, "Next two", 20, 1, "todo")?
+        tasks_test_task(411, "Next one", 20, 1, "todo")?
+        tasks_test_task(412, "Next done", 20, 1, "done")?
+        let _ = sql"UPDATE tasks_task SET assignee_id = 2, \"order\" = 2 WHERE id = 410".exec()?
+        let _ = sql"UPDATE tasks_task SET assignee_id = 2, \"order\" = 1 WHERE id = 411".exec()?
+        let _ = sql"UPDATE tasks_task SET assignee_id = 2, completed_at = '2026-01-01T00:00:00Z' WHERE id = 412".exec()?
+        let picked = claim_next_for(o, TaskClaimNext { actor_id: 2, workspace_id: 20, now: "2027-01-15T09:00:00Z", now_epoch: 1800003600, lease_seconds: 900 })?
+        let .Some(first) = picked else { assert false; return }
+        assert first.id == 411
+        assert first.claimed_by_id == .Some(2)
+        assert first.claim_expires_at == .Some("2027-01-15T09:15:00Z")
+        // The operation shows the claimed next task as not mine.
+        let out = claim_next_task(o, json_obj([("actor_id", json_num(2)), ("workspace_id", json_num(20)), ("now", json_str("2027-01-15T09:00:00Z")), ("now_epoch", json_num(1800003600))]))?
+        let v = parse_json(out) ?? std.json.Value.Null
+        assert value_bool(json_at(v, "ok")) ?? false
+        let task_v = json_at(v, "task")
+        assert i64_arg(task_v, "id", 0) == 410
+        assert !(value_bool(json_at(task_v, "is_mine")) ?? true)
+        assert claim_next_for(o, TaskClaimNext { actor_id: 2, workspace_id: 20, now: "2027-01-15T09:01:00Z", now_epoch: 1800003660, lease_seconds: 900 })? is .None
+    }
+}
+
+test "ordering changes only visible tasks, takes the last place for an id, and refuses bad lists" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        tasks_test_task(600, "A", 20, 1, "todo")?
+        tasks_test_task(601, "B", 20, 1, "todo")?
+        tasks_test_task(602, "C", 20, 1, "todo")?
+        tasks_test_task(700, "Elsewhere", 30, 1, "todo")?
+        let _ = sql"UPDATE tasks_task SET \"order\" = 0 WHERE id = 600".exec()?
+        let _ = sql"UPDATE tasks_task SET \"order\" = 1 WHERE id = 601".exec()?
+        let _ = sql"UPDATE tasks_task SET \"order\" = 2 WHERE id = 602".exec()?
+        let _ = sql"UPDATE tasks_task SET \"order\" = 5 WHERE id = 700".exec()?
+        apply_task_order(o, TaskOrder { user_id: 1, workspace_id: 20, now: "2027-01-15T08:00:00Z", order: [602, 600, 600] })?
+        let .Some(a) = TaskRow.find(600)? else { assert false; return }
+        let .Some(b) = TaskRow.find(601)? else { assert false; return }
+        let .Some(c) = TaskRow.find(602)? else { assert false; return }
+        assert c.order == 0
+        assert b.order == 1
+        assert a.order == 2
+        let events = tasks_test_events()?
+        assert events.len() == 3
+        assert tasks_test_ev_str(events[0].clone(), "action") == "reordered"
+        assert tasks_test_ev_i64(events[0].clone(), "id") == 0
+        // A list naming only a task elsewhere changes nothing and wakes nobody.
+        tasks_test_clear_events()?
+        apply_task_order(o, TaskOrder { user_id: 1, workspace_id: 20, now: "2027-01-15T08:01:00Z", order: [700] })?
+        assert tasks_test_events()?.len() == 0
+        let .Some(other) = TaskRow.find(700)? else { assert false; return }
+        assert other.order == 5
+        // Bad lists and a viewer are refused.
+        let out = reorder_tasks(o, json_obj([("user_id", json_num(1)), ("workspace_id", json_num(20)), ("order", "[true]")]))?
+        assert out.contains("bad_reorder")
+        let out2 = reorder_tasks(o, json_obj([("user_id", json_num(1)), ("workspace_id", json_num(20)), ("order", "[1.5]")]))?
+        assert out2.contains("bad_reorder")
+        let out3 = reorder_tasks(o, json_obj([("user_id", json_num(3)), ("workspace_id", json_num(20)), ("order", "[600]")]))?
+        assert out3.contains("forbidden")
+    }
+}
+
+test "rescheduling a task records due_date before due_time, and clears time when the date is cleared" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, TasksTestSockets } {
+        tasks_test_world()?
+        let o = cf.Durable {}
+        add_row("tasks_task", [
+            ("id", "800"), ("title", "'Due'"), ("workspace_id", "20"), ("user_id", "1"),
+            ("ical_uid", "'uid-800'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+            ("status", "'todo'"), ("due_date", "'2026-05-01'"), ("due_time", "'09:00:00'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let t = reschedule_task(o, TaskSchedule { task_id: 800, actor_id: 1, workspace_id: 20, due_date: "2026-05-02", now: "2027-01-15T08:00:00Z" })?
+        assert t.due_date == .Some("2026-05-02")
+        assert t.due_time == .Some("09:00:00")
+        let lines = tasks_test_lines(800)?
+        assert lines.len() == 1
+        assert lines[0].field == "due_date" && lines[0].old_value == "2026-05-01" && lines[0].new_value == "2026-05-02"
+        let t2 = reschedule_task(o, TaskSchedule { task_id: 800, actor_id: 1, workspace_id: 20, due_date: "2026-05-02", due_time: .Some("10:15"), now: "2027-01-15T08:01:00Z" })?
+        assert t2.due_time == .Some("10:15:00")
+        let lines2 = tasks_test_lines(800)?
+        assert lines2.len() == 2
+        assert lines2[1].field == "due_time" && lines2[1].old_value == "09:00:00" && lines2[1].new_value == "10:15:00"
+        let t3 = reschedule_task(o, TaskSchedule { task_id: 800, actor_id: 1, workspace_id: 20, due_date: "", now: "2027-01-15T08:02:00Z" })?
+        assert t3.due_date is .None && t3.due_time is .None
+        let lines3 = tasks_test_lines(800)?
+        assert lines3.len() == 4
+        assert lines3[2].field == "due_date" && lines3[2].new_value == ""
+        assert lines3[3].field == "due_time" && lines3[3].new_value == ""
+        let code = try { let _ = reschedule_task(o, TaskSchedule { task_id: 800, actor_id: 1, workspace_id: 20, due_date: "bad", now: "2027-01-15T08:03:00Z" })?; "" } catch { TaskRefused { code, .. } => code, _ => ? }
+        assert code == "bad_due_date"
+        let code = try { let _ = reschedule_task(o, TaskSchedule { task_id: 800, actor_id: 1, workspace_id: 20, due_date: "2026-05-02", due_time: .Some("25:00"), now: "2027-01-15T08:03:00Z" })?; "" } catch { TaskRefused { code, .. } => code, _ => ? }
+        assert code == "bad_due_time"
+        // Bulk: only changed dates make due_date lines, and clearing adds due_time lines after each due_date.
+        add_row("tasks_task", [
+            ("id", "810"), ("title", "'One'"), ("workspace_id", "20"), ("user_id", "1"), ("ical_uid", "'uid-810'"),
+            ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"), ("status", "'todo'"),
+            ("due_date", "'2026-06-01'"), ("due_time", "'08:00:00'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        add_row("tasks_task", [
+            ("id", "811"), ("title", "'Two'"), ("workspace_id", "20"), ("user_id", "1"), ("ical_uid", "'uid-811'"),
+            ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"), ("status", "'todo'"),
+            ("due_date", "'2026-06-02'"), ("due_time", "'08:00:00'"),
+            ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+        ])?
+        let lines_before = sql"SELECT count(*) FROM tasks_taskactivity".scalar<i64>()?
+        tasks_reschedule_many(o, 20, 1, [811, 810], "", "2027-01-15T08:05:00Z")?
+        let l810 = tasks_test_lines(810)?
+        assert l810.len() == 2
+        assert l810[0].field == "due_date" && l810[0].old_value == "2026-06-01" && l810[0].new_value == ""
+        assert l810[1].field == "due_time" && l810[1].old_value == "08:00:00" && l810[1].new_value == ""
+        let .Some(u810) = TaskRow.find(810)? else { assert false; return }
+        assert u810.due_date is .None && u810.due_time is .None
+        // The bulk order is the list order: 811's lines come before 810's.
+        let refs = sql"SELECT task_pk, field FROM tasks_taskactivity WHERE id > $lines_before ORDER BY id".query_as<TasksTestFieldRef>()?
+        assert refs.len() == 4
+        assert refs[0].task_pk == 811 && refs[0].field == "due_date"
+        assert refs[1].task_pk == 811 && refs[1].field == "due_time"
+        assert refs[2].task_pk == 810 && refs[2].field == "due_date"
+        assert refs[3].task_pk == 810 && refs[3].field == "due_time"
+    }
+}
+
+// Helpers used only by these tests.
+@derive(sql.Row)
+struct TasksTestFieldRef { task_pk: i64, field: str }
+

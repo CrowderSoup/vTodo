@@ -1,0 +1,60 @@
+/// Rescheduling a task's due date, by itself and in bulk.
+namespace vtodo
+
+pub struct TaskSchedule {
+    pub task_id: i64
+    pub actor_id: i64
+    pub due_date: str
+    /// A new time; `None` keeps the old one (unless the date is cleared), `Some("")` clears it.
+    pub due_time: Option<str> = .None
+    pub workspace_id: i64 = 0
+    pub now: str = ""
+}
+
+/// Sets (or clears) one task's due date and time, with its history and a live update.
+pub fn reschedule_task(o: cf.Durable, ask: TaskSchedule) -> TaskRow needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let t = task_for_write(ask.task_id, ask.actor_id, ask.workspace_id)?
+    let ws = t.workspace_id
+    let old_due = t.due_date ?? ""
+    let old_time = t.due_time ?? ""
+    let raw = vsuite.trim(ask.due_date)
+    if raw.len() > 0 && !is_iso_date(raw) { fail task_no("bad_due_date") }
+    let time = old_time.clone()
+    if raw.len() == 0 { time = "" }
+    match ask.due_time {
+        .None => {},
+        .Some(tr) => {
+            let s = vsuite.trim(tr)
+            if s.len() == 0 { time = "" } else {
+                let .Some(norm) = clean_time(s) else { fail task_no("bad_due_time") }
+                if !is_time(norm) { fail task_no("bad_due_time") }
+                time = norm
+            }
+        },
+    }
+    save_task_due(ask.task_id, if raw.len() > 0 { .Some(raw.clone()) } else { .None }, if time.len() > 0 { .Some(time.clone()) } else { .None }, ask.now)?
+    let owner = t.user_id ?? 0
+    if old_due != raw {
+        record_activity(ActivityNote {
+            task_id: ask.task_id, task_owner: owner, workspace_id: ws, actor_id: ask.actor_id,
+            source: "web", action: "updated", field: "due_date", old: old_due, new: raw, now: ask.now.clone(),
+        })?
+    }
+    if old_time != time {
+        record_activity(ActivityNote {
+            task_id: ask.task_id, task_owner: owner, workspace_id: ws, actor_id: ask.actor_id,
+            source: "web", action: "updated", field: "due_time", old: old_time, new: time, now: ask.now.clone(),
+        })?
+    }
+    let _ = live_emit(o, ws, "task", "updated", ask.task_id, ask.now)?
+    let .Some(saved) = TaskRow.find(ask.task_id)? else { fail task_no("task_not_found") }
+    saved
+}
+
+/// Bulk due dates from the list: one update and its history, then one live update per task.
+pub fn tasks_reschedule_many(o: cf.Durable, ws: i64, actor: i64, ids: Vec<i64>, due: str, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let picked = task_ids_json(ids)
+    record_rescheduled_many(picked, due, now, actor, ws)?
+    set_many_due(picked, due, now, ws)?
+    let _ = live_emit_many(o, ws, "task", "updated", ids, now)?
+}

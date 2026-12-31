@@ -1,0 +1,99 @@
+/// What a page's island asks the server: one load at a time, and saves, which are never aborted. Every question has a
+/// number, so an answer that comes late never replaces what is newer.
+namespace islands.asks
+
+/// The panel broadcasts what its change did to the page beside it: the page's `Answer`, encoded and in hex.
+pub const PAGE_CHANGED: str = "page-changed"
+
+@derive(Copy, Eq, Show, web.Wire)
+pub struct Load {
+    pub id: web.RequestId,
+    pub seq: u64,
+}
+
+/// `what` is what the island wants to know about the save when its answer comes, such as how to undo it.
+@derive(Eq, Show, web.Wire)
+pub struct Save<T> {
+    pub id: web.RequestId,
+    pub seq: u64,
+    pub what: T,
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct Asks<T> {
+    /// The number of the last question.
+    pub seq: u64 = 0,
+    /// The number of what the page shows.
+    pub shown: u64 = 0,
+    /// The page shows less than the server has, until the next answer.
+    pub stale: bool = false,
+    pub load: Option<Load> = .None,
+    pub saves: Vec<Save<T>> = [],
+}
+
+/// Whose answer came.
+pub enum Asked<T> {
+    Load(u64)
+    Save(Save<T>)
+    /// One that nobody waits for any more.
+    Nothing
+}
+
+/// What to do with a page that the server sent.
+@derive(Copy, Eq, Show)
+pub enum News {
+    Show
+    /// The answer of a later save is still to come.
+    Wait
+    /// It is older than what the page shows: ask again.
+    Reload
+}
+
+fn Asks.next<T>(mut a: Asks<T>) -> u64 { a.seq += 1; a.seq }
+
+pub fn Asks.start_load<T, M>(mut a: Asks<T>, move request: web.Request, mut cmds: web.Cmds<M>) {
+    if a.load is .Some(old) { cmds.abort(old.id) }
+    a.load = .Some(Load { id: cmds.fetch(request), seq: a.next() })
+}
+
+pub fn Asks.start_save<T, M>(mut a: Asks<T>, move request: web.Request, move what: T, mut cmds: web.Cmds<M>) {
+    a.saves.push(Save { id: cmds.fetch(request), seq: a.next(), what })
+}
+
+/// Whose answer this is. It is no longer waited for after this.
+pub fn Asks.finish<T>(mut a: Asks<T>, id: web.RequestId) -> Asked<T> {
+    if a.load is .Some(load) && load.id == id {
+        a.load = .None
+        return .Load(load.seq)
+    }
+    let at = a.saves.find_index({ save => save.id == id })
+    match at { .Some(at) => try { .Save(a.saves.remove(at)?) } catch { _ => .Nothing }, .None => .Nothing }
+}
+
+/// Whether to show the page that answers question `seq`.
+pub fn Asks.news<T>(mut a: Asks<T>, seq: u64) -> News {
+    a.stale = true
+    for save in a.saves { if save.seq > seq { return .Wait } }
+    if seq < a.shown { return .Reload }
+    a.stale = false
+    a.shown = seq
+    .Show
+}
+
+/// The page shows something that no question here asked for: the task panel's change.
+pub fn Asks.show_now<T>(mut a: Asks<T>) {
+    a.shown = a.next()
+    a.stale = false
+}
+
+/// The server's answer, or why there is none, in words to show.
+pub fn answer_of<A: web.Wire>(move result: Result<web.Response, web.NetError>) -> Result<A, str> {
+    match move result {
+        // Another page came, such as the one for signing in, or the answer of a newer vTodo.
+        .Ok(response) => match try { web.decode<A>(response.body)? } { .Ok(answer) => .Ok(answer), .Err(_) => .Err("Reload the page to go on.") },
+        // The person went to another page.
+        .Err(.Aborted) => .Err(""),
+        .Err(.Status(_, text)) => .Err(if text.len() == 0 || text.contains("<") { "That didn't work. The task may have changed or be gone." } else { text }),
+        .Err(_) => .Err("vTodo can't be reached. Check your connection and try again."),
+    }
+}

@@ -22,7 +22,7 @@ if (new Set(ops.map((o) => o.name)).size !== ops.length) throw new Error("object
 // Every atomic operation that writes gets a receipt from the Worker's call wrapper (worker.js):
 // the answer is stored with the writes, and a lost answer is asked for again with the same id.
 // These keep their own receipt, written by the operation itself:
-const OWN_RECEIPT = ["web_action", "page_action", "my_work_complete", "calendar_reschedule"];
+const OWN_RECEIPT = ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "tasks_ask"];
 // And these need none, because doing them again changes nothing or they only keep what a page used up:
 const NO_RECEIPT = {
   api_auth: "who is asking; only notes when a token was last used",
@@ -36,27 +36,31 @@ const NO_RECEIPT = {
   test_apply_migrations: "a check", test_change_email: "a check", test_delete_waitlist: "a check", test_extra_waitlist: "a check",
 };
 
-// Which operations write, from the code: their function or one it calls changes rows or keys.
+// Which operations write, from the code: their function or one it calls changes rows or keys. Functions of different types
+// with the same name count as one, so this may find too many, and not too few.
 const fns = new Map();
 for (const f of files.filter((x) => x !== "object/operations.blood")) {
   let cur = null;
   for (const l of fs.readFileSync(path.join(root, "app", f), "utf8").split("\n")) {
-    const m = /^(?:pub |priv )?fn (\w+)\(/.exec(l);
-    if (m) { cur = { body: "" }; if (!fns.has(m[1])) fns.set(m[1], cur); }
+    const m = /^(?:pub |priv )?fn (?:\w+\.)?(\w+)\(/.exec(l);
+    if (m) { cur = fns.get(m[1]) ?? { body: "" }; fns.set(m[1], cur); }
     if (cur) cur.body += l + "\n";
     if (l === "}") cur = null;
   }
 }
+const CHANGES = [
+  /\bo\.(exec|put|delete)\((?!"PRAGMA)/, // the object's storage
+  /\bsql"+\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i, // a query in Blood's sql
+  /\bsql\.(exec|exec_script|insert_many|insert_many_chunked|patch_one|patch_opt)\(|\bsql\.Update\b/,
+  /\.(exec|returning_one|returning_opt|returning_all)(<\w+>)?\(\)/, // how a query runs that was put together before
+  /\b\w+Row\.(insert|update|delete)\(/, // a table's own functions
+];
 const known = new Map();
 function writes(name) {
   if (known.has(name)) return known.get(name);
   known.set(name, false);
-  const f = fns.get(name);
-  let w = false;
-  if (f) {
-    w = /\bo\.(exec|put|delete)\(/.test(f.body.replace(/o\.exec\("PRAGMA/g, ""));
-    if (!w) for (const m of f.body.matchAll(/(?<![.\w])(\w+)\(/g)) if (m[1] !== name && writes(m[1])) { w = true; break; }
-  }
+  const body = fns.get(name)?.body ?? "";
+  const w = CHANGES.some((change) => change.test(body)) || [...body.matchAll(/\b(\w+)\(/g)].some(([, called]) => called !== name && writes(called));
   known.set(name, w);
   return w;
 }

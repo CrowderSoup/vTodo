@@ -1,31 +1,16 @@
-/// Custom fields: definitions, options with stable ids, presets, a task's values, asking for a
-/// reason, and clearing values when a field or option goes.
+/// A workspace's own fields: their definitions, options and order, and the presets that add them.
 namespace vtodo
 
 pub struct FieldOption { pub id: str, pub label: str, pub color: str }
 pub struct TaskField { pub id: i64, pub name: str, pub kind: str, pub options: Vec<FieldOption>, pub options_json: str, pub ask_reason: bool, pub order: i64 }
 
-pub fn head_chars(s: str, max: u64) -> str {
-    if std.text.char_count(s.clone()) <= max { return s.clone() }
-    let out = ""
-    let n: u64 = 0
-    for c in s.clone().chars() {
-        if n >= max { break }
-        out.push_scalar(c)
-        n += 1
-    }
-    out
-}
 priv fn parse_options(text: str) -> Vec<FieldOption> {
     let out: Vec<FieldOption> = []
     let .Some(doc) = json_parse_text(text) else { return out }
     let .List { items } = doc else { return out }
     for i in 0..items.len() {
         let item = items[i].clone()
-        let id = str_arg(item.clone(), "id", "")
-        let label = str_arg(item.clone(), "label", "")
-        let color = str_arg(item.clone(), "color", "teal")
-        out.push(FieldOption { id: id, label: label, color: color })
+        out.push(FieldOption { id: str_arg(item, "id", ""), label: str_arg(item, "label", ""), color: str_arg(item, "color", "teal") })
     }
     out
 }
@@ -38,21 +23,15 @@ priv fn field_options_json(opts: Vec<FieldOption>) -> str {
     json_list(parts)
 }
 
-priv fn new_option_id(o: cf.Durable) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT lower(hex(randomblob(4))) AS id", [])?
-    if rows.len() == 0 { return "00000000" }
-    rows[0].text("id")
-}
-
 priv fn clean_labels(raw: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for part in raw {
         let t = part.trim()
-        let cut: str = head_chars(t.clone(), 60)
+        let cut: str = head_chars(t, 60)
         if cut.len() == 0 { continue }
-        let mut_dup: bool = false
-        for x in out { if fold_case(x.clone()) == fold_case(cut.clone()) { mut_dup = true } }
-        if !mut_dup { out.push(cut.clone()) }
+        let dup = false
+        for x in out { if fold_case(x) == fold_case(cut.clone()) { dup = true } }
+        if !dup { out.push(cut.clone()) }
     }
     out
 }
@@ -76,29 +55,29 @@ priv fn labels_of(v: std.json.Value) -> Vec<str> {
     }
 }
 
-priv fn merge_options(o: cf.Durable, current: Vec<FieldOption>, labels: Vec<str>) -> Vec<FieldOption> needs { cf.Storage } fails { cf.BindingError } {
+priv fn merge_options(current: Vec<FieldOption>, labels: Vec<str>) -> Vec<FieldOption> needs { sql.Db } fails { sql.Error } {
     let colors = color_names()
     let used: Vec<str> = []
     let out: Vec<FieldOption> = []
     for index in 0..labels.len() {
         let label = labels[index].clone()
-        let mut_found: Option<FieldOption> = .None
+        let found: Option<FieldOption> = .None
         for old in current.clone() {
-            if fold_case(old.label.clone()) == fold_case(label.clone()) { mut_found = .Some(old.clone()) }
+            if fold_case(old.label) == fold_case(label.clone()) { found = .Some(old.clone()) }
         }
-        if mut_found is .None && index < current.len() {
+        if found is .None && index < current.len() {
             let cand = current[index].clone()
-            let mut_taken: bool = false
-            for u in used.clone() { if u == cand.id { mut_taken = true } }
-            if !mut_taken { mut_found = .Some(cand) }
+            let taken = false
+            for u in used.clone() { if u == cand.id { taken = true } }
+            if !taken { found = .Some(cand) }
         }
-        match mut_found {
+        match found {
             .Some(opt) => {
                 used.push(opt.id.clone())
                 out.push(FieldOption { id: opt.id, label: label, color: if opt.color.len() > 0 { opt.color } else { colors[0].clone() } })
             },
             .None => {
-                let id = new_option_id(o)?
+                let id = new_option_id()?
                 let color = colors[out.len() % colors.len()].clone()
                 used.push(id.clone())
                 out.push(FieldOption { id: id, label: label, color: color })
@@ -108,31 +87,29 @@ priv fn merge_options(o: cf.Durable, current: Vec<FieldOption>, labels: Vec<str>
     out
 }
 
-pub fn field_from_row(row: cf.Row) -> TaskField {
-    let opts_json = row.text("options")
+pub fn field_from_row(row: TaskFieldRow) -> TaskField {
+    let opts_json = row.options.clone()
     TaskField {
-        id: row.int("id"), name: row.text("name"), kind: row.text("kind"),
-        options: parse_options(opts_json.clone()), options_json: opts_json,
-        ask_reason: row.int("ask_reason") != 0, order: row.int("order"),
+        id: row.id, name: row.name.clone(), kind: row.kind.clone(),
+        options: parse_options(opts_json), options_json: opts_json,
+        ask_reason: row.ask_reason, order: row.order,
     }
 }
 
-priv fn field_by_id(o: cf.Durable, id: i64) -> Option<TaskField> needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE id = ?", [int_value(id)])?
-    if rows.len() == 0 { return .None }
-    .Some(field_from_row(rows[0].clone()))
+fn field_by_id(id: i64) -> Option<TaskField> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = field_row_by_id(id)? else { return .None }
+    .Some(field_from_row(row))
 }
 
-pub fn fields_of(o: cf.Durable, workspace_id: i64) -> Vec<TaskField> needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(workspace_id)])?
+pub fn fields_of(workspace_id: i64) -> Vec<TaskField> needs { sql.Db } fails { sql.Error } {
     let out: Vec<TaskField> = []
-    for r in rows { out.push(field_from_row(r)) }
+    for row in field_rows_of(workspace_id)? { out.push(field_from_row(row)) }
     out
 }
 
 priv fn field_json(f: TaskField, extra: Vec<(str, str)>) -> str {
     let pairs: Vec<(str, str)> = [
-        ("id", json_num(f.id)), ("name", json_str(f.name.clone())), ("kind", json_str(f.kind.clone())),
+        ("id", json_num(f.id)), ("name", json_str(f.name)), ("kind", json_str(f.kind)),
         ("options", f.options_json.clone()), ("ask_reason", json_bool(f.ask_reason)), ("order", json_num(f.order)),
         ("key", json_str("f${f.id}")),
     ]
@@ -144,14 +121,21 @@ priv fn field_json(f: TaskField, extra: Vec<(str, str)>) -> str {
 
 pub fn find_field(fields: Vec<TaskField>, raw: str) -> Option<TaskField> {
     let key = raw.trim()
-    let id_num: i64 = try { std.num.parse_i64(key.clone())? } catch { _ => -1 }
-    let id_str: str = if id_num >= 0 { "$id_num" } else { "" }
+    let id_num = try { std.num.parse_i64(key)? } catch { _ => -1 }
+    let id_str = if id_num >= 0 { "$id_num" } else { "" }
     for f in fields {
-        if fold_case(f.name.clone()) == fold_case(key.clone()) { return .Some(f.clone()) }
+        if fold_case(f.name) == fold_case(key.clone()) { return .Some(f.clone()) }
         if id_str.len() > 0 && "${f.id}" == id_str { return .Some(f.clone()) }
         if "f${f.id}" == key { return .Some(f.clone()) }
     }
     .None
+}
+
+fn no_field_message(fields: Vec<TaskField>, name: str) -> str {
+    let names: Vec<str> = []
+    for f in fields { names.push(f.name.clone()) }
+    let ns = if names.len() == 0 { "none yet" } else { std.text.join(names, ", ") }
+    "No field called ${name}. This workspace's fields: ${ns}."
 }
 
 fn field_key(field_id: i64) -> str { "f${field_id}" }
@@ -169,23 +153,23 @@ pub fn json_obj_remove(text: str, key: str) -> (str, bool) {
     let .Some(v) = json_parse_text(text) else { return (text.clone(), false) }
     let .Object { keys, values } = v else { return (text.clone(), false) }
     let parts: Vec<str> = []
-    let mut_removed: bool = false
+    let removed = false
     for i in 0..keys.len() {
-        if keys[i] == key { mut_removed = true; continue }
+        if keys[i] == key { removed = true; continue }
         parts.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}")
     }
-    ("{${std.text.join(parts, ",")}}", mut_removed)
+    ("{${std.text.join(parts, ",")}}", removed)
 }
 
 pub fn json_obj_set(text: str, key: str, value_json: str) -> str {
-    let mut_found: bool = false
+    let found = false
     let parts: Vec<str> = []
     match json_parse_text(text) {
         .Some(v) => {
             let .Object { keys, values } = v else { return json_obj_fresh(key, value_json) }
             for i in 0..keys.len() {
                 if keys[i] == key {
-                    mut_found = true
+                    found = true
                     parts.push("${json_quote(keys[i].clone(), false)}:${value_json}")
                 } else {
                     parts.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}")
@@ -194,7 +178,7 @@ pub fn json_obj_set(text: str, key: str, value_json: str) -> str {
         },
         .None => { return json_obj_fresh(key, value_json) },
     }
-    if !mut_found { parts.push("${json_quote(key.clone(), false)}:${value_json}") }
+    if !found { parts.push("${json_quote(key, false)}:${value_json}") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -204,116 +188,105 @@ priv fn json_obj_fresh(key: str, value_json: str) -> str {
 
 // --- Provisioning -----------------------------------------------------------------------------
 
-pub fn add_default_fields(o: cf.Durable, workspace_id: i64, now: str) -> i64 needs { cf.Storage } fails { cf.BindingError } {
-    let count_row = o.sql("SELECT count(*) AS n FROM tasks_taskfield WHERE workspace_id = ?", [int_value(workspace_id)])?
-    if count_row.len() > 0 && count_row[0].int("n") > 0 { return 0 }
-    let opt1: Vec<FieldOption> = []
-    let o1 = new_option_id(o)?; opt1.push(FieldOption { id: o1, label: "Critical".clone(), color: "rose".clone() })
-    let o2 = new_option_id(o)?; opt1.push(FieldOption { id: o2, label: "Normal".clone(), color: "sky".clone() })
-    let o3 = new_option_id(o)?; opt1.push(FieldOption { id: o3, label: "Low".clone(), color: "slate".clone() })
-    o.exec("INSERT INTO tasks_taskfield (workspace_id,name,kind,options,ask_reason,\"order\",created_at) VALUES (?,?,?,?,?,?,?)", [int_value(workspace_id), text_value("Priority"), text_value("select"), text_value(field_options_json(opt1)), cf.Value.Int { value: 0 }, cf.Value.Int { value: 0 }, text_value(now.clone())])?
-    let opt2: Vec<FieldOption> = []
-    let s1 = new_option_id(o)?; opt2.push(FieldOption { id: s1, label: "S".clone(), color: "sage".clone() })
-    let s2 = new_option_id(o)?; opt2.push(FieldOption { id: s2, label: "M".clone(), color: "teal".clone() })
-    let s3 = new_option_id(o)?; opt2.push(FieldOption { id: s3, label: "L".clone(), color: "plum".clone() })
-    o.exec("INSERT INTO tasks_taskfield (workspace_id,name,kind,options,ask_reason,\"order\",created_at) VALUES (?,?,?,?,?,?,?)", [int_value(workspace_id), text_value("Size"), text_value("select"), text_value(field_options_json(opt2)), cf.Value.Int { value: 0 }, cf.Value.Int { value: 1 }, text_value(now.clone())])?
-    o.exec("INSERT INTO tasks_taskfield (workspace_id,name,kind,options,ask_reason,\"order\",created_at) VALUES (?,?,?,?,?,?,?)", [int_value(workspace_id), text_value("Waiting on"), text_value("person"), text_value("[]"), cf.Value.Int { value: 1 }, cf.Value.Int { value: 2 }, text_value(now)])?
+pub fn add_default_fields(workspace_id: i64, now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if count_fields_in(workspace_id)? > 0 { return 0 }
+    let priority: Vec<FieldOption> = []
+    priority.push(FieldOption { id: new_option_id()?, label: "Critical", color: "rose" })
+    priority.push(FieldOption { id: new_option_id()?, label: "Normal", color: "sky" })
+    priority.push(FieldOption { id: new_option_id()?, label: "Low", color: "slate" })
+    let _ = insert_field_row(workspace_id, "Priority", "select", field_options_json(priority), false, 0, now)?
+    let size: Vec<FieldOption> = []
+    size.push(FieldOption { id: new_option_id()?, label: "S", color: "sage" })
+    size.push(FieldOption { id: new_option_id()?, label: "M", color: "teal" })
+    size.push(FieldOption { id: new_option_id()?, label: "L", color: "plum" })
+    let _ = insert_field_row(workspace_id, "Size", "select", field_options_json(size), false, 1, now)?
+    let _ = insert_field_row(workspace_id, "Waiting on", "person", "[]", true, 2, now)?
     3
 }
 
 // --- Operations -------------------------------------------------------------------------------
 
-pub fn create_field(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn create_field(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let ws_rows = o.sql("SELECT id FROM workspaces_workspace WHERE id = ?", [int_value(ws)])?
-    if ws_rows.len() == 0 { return json_err("workspace_not_found") }
-    let raw_name = str_arg(args.clone(), "name", "").trim()
+    let ws = i64_arg(args, "workspace_id", 0)
+    if !workspace_exists(ws)? { return json_err("workspace_not_found") }
+    let raw_name = str_arg(args, "name", "").trim()
     if raw_name.len() == 0 { return json_err("name_required") }
-    if std.text.char_count(raw_name.clone()) > 60 { return json_err("name_too_long") }
-    let kind = str_arg(args.clone(), "kind", "")
+    if std.text.char_count(raw_name) > 60 { return json_err("name_too_long") }
+    let kind = str_arg(args, "kind", "")
     if kind != "select" && kind != "person" && kind != "number" && kind != "text" && kind != "date" && kind != "checkbox" { return json_err("bad_kind") }
-    let existing = fields_of(o, ws)?
-    for f in existing {
+    for f in fields_of(ws)? {
         if fold_case(f.name) == fold_case(raw_name.clone()) { return json_err("field_exists") }
     }
     let opts: Vec<FieldOption> = []
     if kind == "select" {
-        let labels = labels_of(json_at(args.clone(), "options"))
+        let labels = labels_of(json_at(args, "options"))
         if labels.len() == 0 { return json_err("select_needs_option") }
         let colors = color_names()
         for i in 0..labels.len() {
-            let id = new_option_id(o)?
+            let id = new_option_id()?
             opts.push(FieldOption { id: id, label: labels[i].clone(), color: colors[i % colors.len()].clone() })
         }
     }
-    let ask = match json_find(args.clone(), "ask_reason") { .Some(v) => value_bool(v) ?? false, .None => false }
-    let count_row = o.sql("SELECT count(*) AS n FROM tasks_taskfield WHERE workspace_id = ?", [int_value(ws)])?
-    let order_n: i64 = if count_row.len() > 0 { count_row[0].int("n") } else { 0 }
-    let now = str_arg(args.clone(), "now", "")
-    let ask_i: i64 = if ask { 1 } else { 0 }
-    o.exec("INSERT INTO tasks_taskfield (workspace_id,name,kind,options,ask_reason,\"order\",created_at) VALUES (?,?,?,?,?,?,?)", [int_value(ws), text_value(raw_name.clone()), text_value(kind.clone()), text_value(field_options_json(opts)), cf.Value.Int { value: ask_i }, cf.Value.Int { value: order_n }, text_value(now)])?
-    let id = last_row_id(o)?
-    let f = TaskField { id: id, name: raw_name, kind: kind, options: opts.clone(), options_json: field_options_json(opts), ask_reason: ask, order: order_n }
+    let ask = match json_find(args, "ask_reason") { .Some(v) => value_bool(v) ?? false, .None => false }
+    let order_n = count_fields_in(ws)?
+    let now = str_arg(args, "now", "")
+    let opts_json = field_options_json(opts)
+    let id = insert_field_row(ws, raw_name, kind, opts_json, ask, order_n, now)?
+    let f = TaskField { id: id, name: raw_name, kind: kind, options: opts, options_json: opts_json, ask_reason: ask, order: order_n }
     field_json(f, [])
 }
 
-pub fn update_field(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn update_field(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "field_id", 0)
-    let .Some(f) = field_by_id(o, id)? else { return json_err("not_found") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let mut_name = f.name.clone()
-    if has_arg(args.clone(), "name") {
-        let raw_name = str_arg(args.clone(), "name", "").trim()
+    let id = i64_arg(args, "field_id", 0)
+    let .Some(f) = field_by_id(id)? else { return json_err("not_found") }
+    let ws = i64_arg(args, "workspace_id", 0)
+    let name = f.name.clone()
+    if has_arg(args, "name") {
+        let raw_name = str_arg(args, "name", "").trim()
         if raw_name.len() == 0 { return json_err("name_required") }
-        if std.text.char_count(raw_name.clone()) > 60 { return json_err("name_too_long") }
-        let fields = fields_of(o, ws)?
-        for other in fields {
+        if std.text.char_count(raw_name) > 60 { return json_err("name_too_long") }
+        for other in fields_of(ws)? {
             if other.id != id && fold_case(other.name) == fold_case(raw_name.clone()) { return json_err("field_exists") }
         }
-        mut_name = raw_name
+        name = raw_name
     }
-    let mut_opts = f.options.clone()
-    let mut_opts_json = f.options_json.clone()
+    let opts = f.options.clone()
+    let opts_json = f.options_json.clone()
     let removed: Vec<str> = []
-    if has_arg(args.clone(), "options") {
+    if has_arg(args, "options") {
         if f.kind != "select" { return json_err("bad_kind") }
-        let labels = labels_of(json_at(args.clone(), "options"))
+        let labels = labels_of(json_at(args, "options"))
         if labels.len() == 0 { return json_err("select_needs_option") }
-        let merged = merge_options(o, f.options.clone(), labels)?
+        let merged = merge_options(f.options, labels)?
         for old in f.options.clone() {
-            let mut_keep: bool = false
-            for m in merged.clone() { if m.id == old.id { mut_keep = true } }
-            if !mut_keep { removed.push(old.id.clone()) }
+            let keep = false
+            for m in merged.clone() { if m.id == old.id { keep = true } }
+            if !keep { removed.push(old.id.clone()) }
         }
-        mut_opts = merged.clone()
-        mut_opts_json = field_options_json(merged)
+        opts = merged.clone()
+        opts_json = field_options_json(merged)
     }
-    let mut_ask = f.ask_reason
-    if json_find(args.clone(), "ask_reason") is .Some(v) { mut_ask = value_bool(v) ?? mut_ask }
-    let ask_i: i64 = if mut_ask { 1 } else { 0 }
-    o.exec("UPDATE tasks_taskfield SET name = ?, options = ?, ask_reason = ? WHERE id = ?", [text_value(mut_name.clone()), text_value(mut_opts_json.clone()), cf.Value.Int { value: ask_i }, int_value(id)])?
-    let mut_cleared: i64 = 0
+    let ask = f.ask_reason
+    if json_find(args, "ask_reason") is .Some(v) { ask = value_bool(v) ?? ask }
+    save_field_row(id, name, opts_json, ask)?
+    let cleared: i64 = 0
     if removed.len() > 0 {
         let key = field_key(id)
-        let ws_id = if ws > 0 { ws } else { workspace_of_field(o, id)? }
-        let tasks = o.sql("SELECT id, field_values, field_reasons FROM tasks_task WHERE workspace_id = ?", [int_value(ws_id)])?
-        for row in tasks {
-            let tid = row.int("id")
-            let fv = row.text("field_values")
-            let fr = row.text("field_reasons")
-            match json_obj_get(fv.clone(), key.clone()) {
+        let ws_id = if ws > 0 { ws } else { workspace_of_field(id)? }
+        for row in field_tasks(ws_id)? {
+            match json_obj_get(row.field_values, key.clone()) {
                 .Some(v) => {
-                    match value_str(v.clone()) {
+                    match value_str(v) {
                         .Some(vs) => {
-                            let mut_hit: bool = false
-                            for r in removed.clone() { if r == vs { mut_hit = true } }
-                            if mut_hit {
-                                let (nfv, _) = json_obj_remove(fv, key.clone())
-                                let (nfr, _) = json_obj_remove(fr, key.clone())
-                                o.exec("UPDATE tasks_task SET field_values = ?, field_reasons = ? WHERE id = ?", [text_value(nfv), text_value(nfr), int_value(tid)])?
-                                mut_cleared += 1
+                            let hit = false
+                            for r in removed.clone() { if r == vs { hit = true } }
+                            if hit {
+                                let (nfv, _) = json_obj_remove(row.field_values, key.clone())
+                                let (nfr, _) = json_obj_remove(row.field_reasons, key.clone())
+                                save_task_field_texts(row.id, nfv, nfr)?
+                                cleared += 1
                             }
                         },
                         .None => {},
@@ -323,84 +296,74 @@ pub fn update_field(o: cf.Durable, args_json: str) -> str needs { cf.Storage } f
             }
         }
     }
-    let f2 = TaskField { id: id, name: mut_name, kind: f.kind, options: mut_opts, options_json: mut_opts_json, ask_reason: mut_ask, order: f.order }
-    field_json(f2, [("cleared", json_num(mut_cleared))])
+    let f2 = TaskField { id: id, name: name, kind: f.kind, options: opts, options_json: opts_json, ask_reason: ask, order: f.order }
+    field_json(f2, [("cleared", json_num(cleared))])
 }
 
-priv fn workspace_of_field(o: cf.Durable, id: i64) -> i64 needs { cf.Storage } fails { cf.BindingError } {
-    let rows = o.sql("SELECT workspace_id FROM tasks_taskfield WHERE id = ?", [int_value(id)])?
-    if rows.len() == 0 { return 0 }
-    rows[0].int("workspace_id")
-}
-
-pub fn move_field(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn move_field(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "field_id", 0)
-    let direction = i64_arg(args.clone(), "direction", 0)
-    let ws = workspace_of_field(o, id)?
+    let id = i64_arg(args, "field_id", 0)
+    let direction = i64_arg(args, "direction", 0)
+    let ws = workspace_of_field(id)?
     if ws == 0 { return json_err("not_found") }
-    let fields = fields_of(o, ws)?
-    let index: i64 = -1
+    let fields = fields_of(ws)?
+    let index = -1
     for i in 0..fields.len() {
         if fields[i].id == id { index = i.to_i64() }
     }
     if index < 0 { return json_err("not_found") }
-    let other: i64 = index + direction
+    let other = index + direction
     if other < 0 || other >= fields.len().to_i64() { return json_err("edge") }
-    // Swap the two orders, then write sequential orders in the new order.
     let ids: Vec<i64> = []
     for i in 0..fields.len() {
         if i.to_i64() == index { ids.push(fields[other.to_u64()].id) }
         else if i.to_i64() == other { ids.push(fields[index.to_u64()].id) }
         else { ids.push(fields[i].id) }
     }
-    for i in 0..ids.len() {
-        o.exec("UPDATE tasks_taskfield SET \"order\" = ? WHERE id = ?", [cf.Value.Int { value: i.to_i64() }, int_value(ids[i])])?
-    }
+    for i in 0..ids.len() { set_field_order(ids[i], i.to_i64())? }
     json_ok([("order", json_num(other))])
 }
 
-pub fn delete_field(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
+pub fn delete_field(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let id = i64_arg(args.clone(), "field_id", 0)
-    let .Some(f) = field_by_id(o, id)? else { return json_err("not_found") }
-    let ws = workspace_of_field(o, id)?
+    let id = i64_arg(args, "field_id", 0)
+    let .Some(f) = field_by_id(id)? else { return json_err("not_found") }
+    let ws = workspace_of_field(id)?
     let key = field_key(id)
-    let mut_cleared: i64 = 0
-    let tasks = o.sql("SELECT id, field_values, field_reasons FROM tasks_task WHERE workspace_id = ?", [int_value(ws)])?
-    for row in tasks {
-        let fv = row.text("field_values")
-        let fr = row.text("field_reasons")
-        let (nfv, hit) = json_obj_remove(fv.clone(), key.clone())
+    let cleared: i64 = 0
+    for row in field_tasks(ws)? {
+        let (nfv, hit) = json_obj_remove(row.field_values, key.clone())
         if hit {
-            let (nfr, _) = json_obj_remove(fr, key.clone())
-            o.exec("UPDATE tasks_task SET field_values = ?, field_reasons = ? WHERE id = ?", [text_value(nfv), text_value(nfr), int_value(row.int("id"))])?
-            mut_cleared += 1
+            let (nfr, _) = json_obj_remove(row.field_reasons, key.clone())
+            save_task_field_texts(row.id, nfv, nfr)?
+            cleared += 1
         }
     }
-    o.exec("DELETE FROM tasks_taskfield WHERE id = ?", [int_value(id)])?
-    json_ok([("id", json_num(id)), ("name", json_str(f.name)), ("cleared", json_num(mut_cleared))])
+    delete_field_row(id)?
+    json_ok([("id", json_num(id)), ("name", json_str(f.name)), ("cleared", json_num(cleared))])
 }
 
-fn preset_colors(key: str, name: str) -> Vec<str> {
-    if key == "planning" && name == "Priority" { return ["rose".clone(),"sky".clone(),"slate".clone()].to_vec() }
-    if key == "planning" && name == "Size" { return ["sage".clone(),"teal".clone(),"plum".clone()].to_vec() }
-    if key == "planning" && name == "Type" { return ["teal".clone(),"rose".clone(),"slate".clone(),"marigold".clone(),"sky".clone(),"plum".clone()].to_vec() }
-    if key == "household" && name == "Where" { return ["sage".clone(),"marigold".clone(),"sky".clone(),"plum".clone()].to_vec() }
-    if key == "reading" && name == "Format" { return ["copper".clone(),"sky".clone(),"plum".clone()].to_vec() }
+priv fn preset_colors(key: str, name: str) -> Vec<str> {
+    if key == "planning" && name == "Priority" { return ["rose","sky","slate"].to_vec() }
+    if key == "planning" && name == "Size" { return ["sage","teal","plum"].to_vec() }
+    if key == "planning" && name == "Type" { return ["teal","rose","slate","marigold","sky","plum"].to_vec() }
+    if key == "household" && name == "Where" { return ["sage","marigold","sky","plum"].to_vec() }
+    if key == "reading" && name == "Format" { return ["copper","sky","plum"].to_vec() }
     color_names()
 }
 
-pub fn apply_preset(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let ws = i64_arg(args.clone(), "workspace_id", 0)
-    let key = str_arg(args.clone(), "preset", "")
-    let now = str_arg(args.clone(), "now", "")
-    let defs: Vec<(str, str, str)> = [] // name, kind, labels or "" ask
-    let label_opts: Vec<Vec<str>> = []
-    let asks: Vec<bool> = []
+struct PresetSpec {
+    names: Vec<str>
+    kinds: Vec<str>
+    label_opts: Vec<Vec<str>>
+    asks: Vec<bool>
+}
+
+fn preset_spec(key: str) -> Option<PresetSpec> {
     let names: Vec<str> = []
     let kinds: Vec<str> = []
+    let label_opts: Vec<Vec<str>> = []
+    let asks: Vec<bool> = []
     if key == "planning" {
         names = ["Priority", "Size", "Waiting on", "Type", "Firm deadline"]
         kinds = ["select", "select", "person", "select", "checkbox"]
@@ -416,379 +379,44 @@ pub fn apply_preset(o: cf.Durable, args_json: str) -> str needs { cf.Storage } f
         kinds = ["text", "select", "number"]
         label_opts = [[], ["Print","Ebook","Audiobook"], []]
         asks = [false, false, false]
-    } else { return json_err("bad_preset") }
-    let existing = fields_of(o, ws)?
-    let mut_order: i64 = existing.len().to_i64()
+    } else { return .None }
+    .Some(PresetSpec { names: names, kinds: kinds, label_opts: label_opts, asks: asks })
+}
+
+fn add_preset_fields(ws: i64, key: str, spec: PresetSpec, existing: Vec<TaskField>, now: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let order = existing.len().to_i64()
     let added: Vec<str> = []
-    for i in 0..names.len() {
-        let mut_exists: bool = false
-        for e in existing.clone() { if fold_case(e.name) == fold_case(names[i].clone()) { mut_exists = true } }
-        if mut_exists { continue }
+    for i in 0..spec.names.len() {
+        let exists = false
+        for e in existing.clone() { if fold_case(e.name) == fold_case(spec.names[i].clone()) { exists = true } }
+        if exists { continue }
         let opts: Vec<FieldOption> = []
-        if kinds[i] == "select" {
-            let colors = preset_colors(key.clone(), names[i].clone())
-            let labs = label_opts[i].clone()
+        if spec.kinds[i] == "select" {
+            let colors = preset_colors(key.clone(), spec.names[i].clone())
+            let labs = spec.label_opts[i].clone()
             for j in 0..labs.len() {
-                let oid = new_option_id(o)?
+                let oid = new_option_id()?
                 let col = colors[j % colors.len()].clone()
                 opts.push(FieldOption { id: oid, label: labs[j].clone(), color: col })
             }
         }
-        let ask_i: i64 = if asks[i] { 1 } else { 0 }
-        o.exec("INSERT INTO tasks_taskfield (workspace_id,name,kind,options,ask_reason,\"order\",created_at) VALUES (?,?,?,?,?,?,?)", [int_value(ws), text_value(names[i].clone()), text_value(kinds[i].clone()), text_value(field_options_json(opts)), cf.Value.Int { value: ask_i }, cf.Value.Int { value: mut_order }, text_value(now.clone())])?
-        let id = last_row_id(o)?
+        let id = insert_field_row(ws, spec.names[i].clone(), spec.kinds[i].clone(), field_options_json(opts), spec.asks[i], order, now.clone())?
         added.push(json_num(id))
-        mut_order += 1
+        order += 1
     }
+    added
+}
+
+pub fn apply_preset(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let ws = i64_arg(args, "workspace_id", 0)
+    let key = str_arg(args, "preset", "")
+    let now = str_arg(args, "now", "")
+    let spec = match preset_spec(key) {
+        .Some(spec) => spec,
+        .None => return json_err("bad_preset"),
+    }
+    let existing = fields_of(ws)?
+    let added = add_preset_fields(ws, key, spec, existing, now)?
     json_ok([("added", json_list(added))])
-}
-
-// --- Set task field values --------------------------------------------------------------------
-
-pub fn parse_field_value(o: cf.Durable, ws: i64, f: TaskField, raw: std.json.Value) -> (str, str) needs { cf.Storage } fails { cf.BindingError } {
-    // returns (stored JSON text or "" for clear, error code)
-    match raw {
-        std.json.Value.Null => return ("", ""),
-        _ => {}
-    }
-    if f.kind == "text" {
-        let mut_s: str = ""
-        match raw.clone() {
-            std.json.Value.Str { value } => { mut_s = value.clone() },
-            std.json.Value.Number { value } => { mut_s = value.text.clone() },
-            std.json.Value.Bool { value } => { mut_s = if value { "true" } else { "false" } },
-            _ => return ("", "bad_value"),
-        }
-        mut_s = mut_s.trim()
-        if mut_s.len() == 0 { return ("", "") }
-        let cut: str = head_chars(mut_s.clone(), 500)
-        return (json_str(cut), "")
-    }
-    if f.kind == "select" {
-        let text = match value_str(raw.clone()) { .Some(s) => s.trim(), .None => return ("", "bad_value") }
-        if text.len() == 0 { return ("", "") }
-        for o in f.options.clone() {
-            if text == o.id || fold_case(text.clone()) == fold_case(o.label.clone()) { return (json_str(o.id), "") }
-        }
-        return ("", "bad_select")
-    }
-    if f.kind == "person" {
-        if raw is std.json.Value.Null { return ("", "") }
-        let text = match value_str(raw.clone()) { .Some(s) => s.trim(), .None => return ("", "bad_value") }
-        if text.len() == 0 { return ("", "") }
-        // writers: members with role owner/member, plus their agents, active.
-        let is_id: Option<i64> = (try std.num.parse_i64(text.clone())).ok()
-        let rows = sort_rows(o.sql("SELECT u.id AS id, u.display_name, u.username, u.kind AS kind FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT user_id FROM workspaces_membership WHERE workspace_id = ? AND role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT user_id FROM workspaces_membership WHERE workspace_id = ? AND role IN ('owner','member'))))", [int_value(ws), int_value(ws)])?, "kind".clone(), false, "display_name".clone(), false)
-        let text_low = fold_case(text.clone())
-        let matches: Vec<i64> = []
-        for r in rows {
-            let uid = r.int("id")
-            let display = r.text("display_name")
-            let uname = r.text("username")
-            let pname = if display.len() > 0 { display } else { uname }
-            if (is_id is .Some(v) && v == uid) || (is_id is .None && fold_case(pname) == text_low) { matches.push(uid) }
-        }
-        if matches.len() == 1 { return (json_num(matches[0]), "") }
-        if matches.len() == 0 { return ("", "bad_person") }
-        return ("", "ambiguous_person")
-    }
-    if f.kind == "number" {
-        let text = match raw.clone() {
-            std.json.Value.Number { value } => value.text.clone(),
-            std.json.Value.Str { value } => value.trim(),
-            _ => return ("", "bad_number"),
-        }
-        if text.len() == 0 { return ("", "") }
-        match try { std.num.parse_i64(text.clone())? } catch { _ => {
-            match try { std.num.parse_f64(text.clone())? } catch { _ => return ("", "bad_number") } {
-                fv => return (normalize_float(fv), ""),
-            }
-        } } {
-            iv => return ("$iv", ""),
-        }
-    }
-    if f.kind == "date" {
-        let text = match value_str(raw.clone()) { .Some(s) => s.trim(), .None => return ("", "bad_date") }
-        if text.len() == 0 { return ("", "") }
-        if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' { return ("", "bad_date") }
-        try {
-            let d = std.time.parse_date(text.clone())?
-            return (json_str(std.time.format_date(d)), "")
-        } catch { _ => return ("", "bad_date") }
-    }
-    if f.kind == "checkbox" {
-        match raw {
-            std.json.Value.Bool { value } => return (if value { "true" } else { "" }, ""),
-            std.json.Value.Str { value } => {
-                let t = fold_case(value.trim())
-                if t == "yes" || t == "y" || t == "true" || t == "1" || t == "on" || t == "x" { return ("true", "") }
-                if t == "no" || t == "n" || t == "false" || t == "0" || t == "off" || t.len() == 0 { return ("", "") }
-                return ("", "bad_checkbox")
-            },
-            std.json.Value.Number { value } => {
-                if value.text == "1" { return ("true", "") }
-                if value.text == "0" { return ("", "") }
-                return ("", "bad_checkbox")
-            },
-            _ => return ("", "bad_checkbox"),
-        }
-    }
-    ("", "bad_value")
-}
-
-priv fn normalize_float(v: f64) -> str {
-    // Blood's display for f64 matches simple JSON decimals used by the app; integers become int text.
-    let iv = v.to_i64()
-    if v == iv.to_f64() { "$iv" } else { "$v" }
-}
-
-fn field_error_json(code: str, msg: str) -> str {
-    json_obj([("ok", "false"), ("error", json_str(code)), ("message", json_str(msg))])
-}
-
-pub fn field_parse_error(f: TaskField, code: str, raw: std.json.Value) -> str {
-    if code == "bad_select" {
-        let labels: Vec<str> = []
-        for opt in f.options { labels.push(opt.label.clone()) }
-        return "${f.name} is one of: ${std.text.join(labels, ", ")}."
-    }
-    if code == "bad_person" { return "${f.name}: pick someone who can work in this workspace." }
-    if code == "ambiguous_person" {
-        let text = value_str(raw.clone()) ?? ""
-        return "${f.name}: more than one person is called ${text}. Use their id."
-    }
-    if code == "bad_number" { return "${f.name} is a number." }
-    if code == "bad_date" { return "${f.name} is a date, like 2026-12-01." }
-    if code == "bad_checkbox" { return "${f.name} is yes or no." }
-    "${f.name} is not valid."
-}
-
-fn field_activity_value(s: str) -> str {
-    if std.text.char_count(s.clone()) <= 255 { return s.clone() }
-    let out = head_chars(s, 254)
-    out.push_scalar(0x2026)
-    out
-}
-
-pub fn set_task_fields(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args.clone(), "task_id", 0)
-    let rows = o.sql("SELECT id, workspace_id, field_values, field_reasons, user_id FROM tasks_task WHERE id = ?", [int_value(task_id)])?
-    if rows.len() == 0 { return json_err("task_not_found") }
-    let ws = rows[0].int("workspace_id")
-    let owner = rows[0].int("user_id")
-    let mut_fv = rows[0].text("field_values")
-    let mut_fr = rows[0].text("field_reasons")
-    let fields = fields_of(o, ws)?
-    let values_obj = json_at(args.clone(), "values")
-    let mut_reasons_obj = json_at(args.clone(), "reasons")
-    if mut_reasons_obj is .Null { mut_reasons_obj = parse_json("{}") ?? std.json.Value.Null }
-    let reasons_obj = mut_reasons_obj
-    let answers_obj = json_at(args.clone(), "answers")
-    let actor = i64_arg(args.clone(), "actor_id", 0)
-    let source = str_arg(args.clone(), "source", "web")
-    let now = str_arg(args.clone(), "now", "")
-    let history = value_bool(json_at(args.clone(), "history")) ?? true
-    let .Object { keys: vkeys, values: vvals } = values_obj else { return json_err("bad_values") }
-    let .Object { keys: rkeys, values: rvals } = reasons_obj.clone() else { return json_err("bad_reasons") }
-    // Validate reason field names up front (named_changes -> by_name).
-    let mut_names: Vec<(str, std.json.Value)> = []
-    for i in 0..vkeys.len() { mut_names.push((vkeys[i].clone(), vvals[i].clone())) }
-    for j in 0..rkeys.len() {
-        let rn = rkeys[j].clone()
-        let mut_seen: bool = false
-        for i in 0..vkeys.len() { if vkeys[i] == rn { mut_seen = true } }
-        let .Some(rf) = find_field(fields.clone(), rn.clone()) else {
-            let names: Vec<str> = []
-            for x in fields.clone() { names.push(x.name.clone()) }
-            let ns = if names.len() == 0 { "none yet".clone() } else { std.text.join(names, ", ") }
-            return field_error_json("unknown_field", "No field called ${rn}. This workspace's fields: ${ns}.")
-        }
-        if !mut_seen {
-            let key = field_key(rf.id)
-            let existing = json_obj_get(mut_fv.clone(), key) ?? std.json.Value.Null
-            mut_names.push((rn, existing))
-        }
-    }
-    let changes: Vec<(TaskField, str, str, str)> = []
-    let comments: Vec<str> = []
-    for i in 0..mut_names.len() {
-        let raw_name = mut_names[i].0.clone()
-        let raw_val = mut_names[i].1.clone()
-        let .Some(f) = find_field(fields.clone(), raw_name.clone()) else {
-            let names: Vec<str> = []
-            for x in fields.clone() { names.push(x.name.clone()) }
-            let ns = if names.len() == 0 { "none yet".clone() } else { std.text.join(names, ", ") }
-            return field_error_json("unknown_field", "No field called ${raw_name}. This workspace's fields: ${ns}.")
-        }
-        let key = field_key(f.id)
-        let reason = match json_find(reasons_obj.clone(), raw_name.clone()) { .Some(v) => (value_str(v) ?? "").trim(), .None => "" }
-        let answer = match json_find(answers_obj.clone(), raw_name.clone()) { .Some(v) => (value_str(v) ?? "").trim(), .None => "" }
-        let old_val = json_obj_get(mut_fv.clone(), key.clone())
-        let old_disp = match old_val.clone() {
-            .Some(v) => show_field_value(o, f.clone(), v)?,
-            .None => "".clone(),
-        }
-        let (new_json, err) = parse_field_value(o, ws, f.clone(), raw_val.clone())?
-        if err.len() > 0 {
-            return field_error_json(err.clone(), field_parse_error(f.clone(), err, raw_val.clone()))
-        }
-        let is_clear = new_json.len() == 0
-        if is_clear {
-            if old_val is .None { continue }
-        }
-        if !is_clear && new_json == (if old_val is .Some(v) { json_encode_value(v, false) } else { "".clone() }) {
-            if f.ask_reason && reason.len() > 0 {
-                let old_reason = value_str(json_obj_get(mut_fr.clone(), key.clone()) ?? std.json.Value.Null) ?? ""
-                if reason != old_reason {
-                    let (nfr, _) = json_obj_remove(mut_fr.clone(), key.clone())
-                    mut_fr = json_obj_set(nfr, key.clone(), json_str(head_chars(reason.clone(), 500)))
-                    comments.push("**${f.name}: ${old_disp}**: ${reason}")
-                }
-            }
-            continue
-        }
-        let new_val_obj = if is_clear { std.json.Value.Null } else { json_parse_text(new_json.clone()) ?? std.json.Value.Null }
-        let new_disp = match new_val_obj.clone() {
-            .Null => "".clone(),
-            _ => show_field_value(o, f.clone(), new_val_obj.clone())?,
-        }
-        if is_clear {
-            let (nfv, _) = json_obj_remove(mut_fv.clone(), key.clone())
-            mut_fv = nfv
-            let (nfr, _) = json_obj_remove(mut_fr.clone(), key.clone())
-            mut_fr = nfr
-            let ans = if answer.len() > 0 { answer.clone() } else { reason.clone() }
-            if ans.len() > 0 { comments.push("**${f.name}: ${old_disp}** (cleared): ${ans}") }
-            changes.push((f.clone(), key.clone(), old_disp, "".clone()))
-        } else {
-            if f.ask_reason && reason.len() == 0 {
-                return field_error_json("missing_reason", "Say why when you set ${f.name}: what's needed from ${new_disp}?")
-            }
-            mut_fv = json_obj_set(mut_fv.clone(), key.clone(), new_json.clone())
-            if f.ask_reason {
-                mut_fr = json_obj_set(mut_fr.clone(), key.clone(), json_str(head_chars(reason.clone(), 500)))
-                if reason.len() > 0 { comments.push("**${f.name}: ${new_disp}**: ${reason}") }
-            } else {
-                let (nfr, _) = json_obj_remove(mut_fr.clone(), key.clone())
-                mut_fr = nfr
-            }
-            changes.push((f.clone(), key.clone(), old_disp, new_disp))
-        }
-    }
-    if changes.len() == 0 && comments.len() == 0 {
-        return json_ok([("changed", json_num(0)), ("comments", json_num(0))])
-    }
-    o.exec("UPDATE tasks_task SET field_values = ?, field_reasons = ?, updated_at = ? WHERE id = ?", [text_value(mut_fv.clone()), text_value(mut_fr.clone()), text_value(now.clone()), int_value(task_id)])?
-    let mut_changed: i64 = 0
-    let mut_comments: i64 = 0
-    for ch in changes {
-        let f = ch.0
-        let key = ch.1
-        let oldd = ch.2
-        let newd = ch.3
-        if history {
-            o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [int_value(task_id), text_value(source.clone()), text_value("updated"), text_value("field:${f.id}"), text_value(field_activity_value(oldd.clone())), text_value(field_activity_value(newd.clone())), text_value(now.clone()), int_value(actor), int_value(task_id), int_value(ws), int_value(owner)])?
-        }
-        mut_changed += 1
-    }
-    for body in comments {
-        o.exec("INSERT INTO tasks_taskcomment (body, created_at, task_id, author_id) VALUES (?,?,?,?)", [text_value(body.clone()), text_value(now.clone()), int_value(task_id), int_value(actor)])?
-        let cid = last_row_id(o)?
-        o.exec("INSERT INTO tasks_taskactivity (task_pk, source, action, field, old_value, new_value, created_at, actor_id, task_id, workspace_id, user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)", [int_value(task_id), text_value(source.clone()), text_value("commented"), text_value(""), text_value(""), text_value("$cid"), text_value(now.clone()), int_value(actor), int_value(task_id), int_value(ws), int_value(owner)])?
-        mut_comments += 1
-    }
-    json_ok([("changed", json_num(mut_changed)), ("comments", json_num(mut_comments)), ("field_values", json_str(mut_fv)), ("field_reasons", json_str(mut_fr))])
-}
-
-pub fn person_name(o: cf.Durable, id: i64) -> str needs { cf.Storage } fails { cf.BindingError } {
-    if id <= 0 { return "" }
-    let rows = o.sql("SELECT display_name, username FROM users_user WHERE id = ? LIMIT 1", [int_value(id)])?
-    if rows.len() == 0 { return "" }
-    let d = rows[0].text("display_name")
-    if d.len() > 0 { d } else { rows[0].text("username") }
-}
-
-pub fn show_field_value(o: cf.Durable, f: TaskField, v: std.json.Value) -> str needs { cf.Storage } fails { cf.BindingError } {
-    if f.kind == "select" {
-        let id = value_str(v) ?? ""
-        if id.len() == 0 { return "" }
-        for opt in f.options { if opt.id == id { return opt.label.clone() } }
-        return ""
-    }
-    if f.kind == "checkbox" { return if (value_bool(v.clone()) ?? false) { "Yes" } else { "" } }
-    if f.kind == "person" {
-        let id = value_i64(v) ?? 0
-        if id > 0 { return person_name(o, id)? }
-        return ""
-    }
-    match v {
-        std.json.Value.Str { value } => value.clone(),
-        std.json.Value.Number { value } => value.text.clone(),
-        std.json.Value.Bool { value } => if value { "true".clone() } else { "false".clone() },
-        _ => "".clone(),
-    }
-}
-
-fn obj_index(keys: std.json.Value, want: str) -> Option<i64> {
-    let .Object { keys: ks, values: _vs } = keys else { return .None }
-    for i in 0..ks.len() { if ks[i] == want { return .Some(i.to_i64()) } }
-    .None
-}
-
-pub fn values_by_name(o: cf.Durable, ws: i64, fv_text: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let fields = fields_of(o, ws)?
-    let .Some(doc) = parse_json(fv_text.clone()) else { return "{}".clone() }
-    let .Object { keys, values } = doc.clone() else { return "{}".clone() }
-    let pairs: Vec<(str, str)> = []
-    for f in fields {
-        let key = field_key(f.id)
-        match obj_index(doc.clone(), key.clone()) {
-            .Some(i) => {
-                let v = values[i.to_u64()].clone()
-                if v is .Null { continue }
-                let disp = show_field_value(o, f.clone(), v)?
-                pairs.push((f.name.clone(), json_str(disp)))
-            },
-            .None => {},
-        }
-    }
-    json_obj(pairs)
-}
-
-pub fn reasons_by_name(o: cf.Durable, ws: i64, fr_text: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let fields = fields_of(o, ws)?
-    let .Some(doc) = parse_json(fr_text.clone()) else { return "{}".clone() }
-    let .Object { keys, values } = doc.clone() else { return "{}".clone() }
-    let pairs: Vec<(str, str)> = []
-    for f in fields {
-        let key = field_key(f.id)
-        match obj_index(doc.clone(), key.clone()) {
-            .Some(i) => {
-                let v = values[i.to_u64()].clone()
-                let reason = match v.clone() {
-                    std.json.Value.Str { value } => value.clone(),
-                    std.json.Value.Null => "".clone(),
-                    _ => json_encode_value(v.clone(), false),
-                }
-                if reason.len() > 0 { pairs.push((f.name.clone(), json_str(reason))) }
-            },
-            .None => {},
-        }
-    }
-    json_obj(pairs)
-}
-
-pub fn test_task_fields(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let task_id = i64_arg(args.clone(), "task_id", 0)
-    let rows = o.sql("SELECT id, workspace_id, field_values, field_reasons FROM tasks_task WHERE id = ?", [int_value(task_id)])?
-    if rows.len() == 0 { return json_err("task_not_found") }
-    let fv = rows[0].text("field_values")
-    let fr = rows[0].text("field_reasons")
-    let comments = o.sql("SELECT count(*) AS n FROM tasks_taskcomment WHERE task_id = ?", [int_value(task_id)])?
-    let activities = o.sql("SELECT count(*) AS n FROM tasks_taskactivity WHERE task_pk = ? AND action = 'updated' AND field LIKE 'field:%'", [int_value(task_id)])?
-    let cn = if comments.len() > 0 { comments[0].int("n") } else { 0 }
-    let an = if activities.len() > 0 { activities[0].int("n") } else { 0 }
-    json_ok([("field_values", json_str(fv)), ("field_reasons", json_str(fr)), ("comments", json_num(cn)), ("field_updates", json_num(an))])
 }

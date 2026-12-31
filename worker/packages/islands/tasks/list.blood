@@ -1,0 +1,306 @@
+/// The List: the same tasks as the Board, as rows in groups the person can fold.
+namespace islands.tasks
+
+/// Where the task is in the page's tasks, which are in the order of their ids.
+fn task_index(page: Page, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = page.tasks.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if page.tasks[middle].id == id { return .Some(middle) }
+        if page.tasks[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+fn task_at(page: Page, id: i64) -> Option<Task> {
+    let .Some(at) = task_index(page, id) else { return .None }
+    .Some(page.tasks[at].clone())
+}
+
+fn draw_list(s: State, mut v: web.View<Msg>) {
+    v.header(class: "page-head") { v =>
+        v.div(class: "page-head-copy") { v => scope_heading(s.page, mut v) }
+        v.div(id: "board-filter", class: "page-tools") { v => filter_tools(s, mut v) }
+        if s.page.can_write { new_task_button(mut v) }
+    }
+    if s.page.can_write { select_bar(s, mut v) }
+    v.div(id: "task-list-content", class: "task-list-view") { v => list_body(s, mut v) }
+    if s.page.can_write { bulk_bar(s, mut v) }
+}
+
+fn select_bar(s: State, mut v: web.View<Msg>) {
+    let visible = visible_ids(s.page)
+    let picked = s.selected.len()
+    let all = visible.len() > 0
+    for id in visible.clone() { if !s.selected.contains(id) { all = false } }
+    v.div(class: "select-bar", role: "toolbar", label: "Selection") { v =>
+        if !s.selecting { v.attr("hidden", "") }
+        v.attr("data-select-bar", "")
+        v.span(class: "select-count") { v =>
+            v.attr("data-bulk-count", "")
+            v.attr("aria-live", "polite")
+            v.text("$picked selected")
+        }
+        v.el("button", class: "btn-link") { v =>
+            v.attr("type", "button")
+            v.attr("data-select-all", "")
+            v.on_click(.SelectAll)
+            v.text(if all { "Select none" } else { "Select all ${visible.len()}" })
+        }
+        v.span(class: "select-bar-gap") { _ => }
+        v.el("button", class: "btn-secondary btn-small") { v =>
+            v.attr("type", "button")
+            v.attr("data-select-end", "")
+            v.on_click(.SelectEnd)
+            v.text("Done")
+        }
+    }
+}
+
+fn list_body(s: State, mut v: web.View<Msg>) {
+    if s.page.visible_tasks != 0 {
+        for group in s.page.groups.clone() { list_group(s, group, mut v) }
+    } else if s.page.total_tasks != 0 {
+        v.div(class: "task-empty list-empty") { v => v.text("No tasks match your filters.") }
+    } else {
+        v.div(class: "task-empty list-empty") { v =>
+            v.text("No tasks yet.${if s.page.can_write { " Add one with “New task”." } else { "" }}")
+        }
+    }
+}
+
+fn list_group(s: State, group: Group, mut v: web.View<Msg>) {
+    let group_key = "group-${group.key}".clone()
+    v.section(key: group_key.clone(), class: "list-group", id: group.dom_id.clone()) { v =>
+        if group.collapsed { v.class("is-collapsed") }
+        if group.color.len() > 0 { v.attr("style", "--group-accent: ${group.color.clone()};") }
+        if s.page.filter.group != "none" {
+            v.h2(class: "list-group-heading") { v =>
+                v.el("button", class: "list-group-toggle") { v =>
+                    v.attr("type", "button")
+                    v.attr("aria-expanded", if group.collapsed { "false" } else { "true" })
+                    v.on_click(.GroupToggle(group.key.clone()))
+                    v.span(class: "list-group-caret", decorative: true) { v => icon("chevron-down", "i xs", mut v) }
+                    v.span(class: "list-group-label") { v => v.text(group.label.clone()) }
+                    v.span(class: "column-badge") { v => v.text("${group.task_ids.len()}") }
+                }
+            }
+        }
+        if !group.collapsed {
+            v.ul(class: "list-rows") { v =>
+                for id in group.task_ids.clone() {
+                    if task_at(s.page, id) is .Some(task) { list_row(s, task, mut v) }
+                }
+            }
+        }
+    }
+}
+
+fn due_pill(task: Task, today: str, mut v: web.View<Msg>) {
+    let at = if task.due_time.len() > 0 { time_label(task.due_time) } else { "" }
+    v.span(class: "task-row-due meta-pill") { v =>
+        if task.completed { v.class("meta-pill--success") }
+        else if before(task.due_date.clone(), today.clone()) { v.class("meta-pill--danger") }
+        else if task.due_date == today { v.class("meta-pill--warm") }
+        v.attr("title", "Due ${long_date(task.due_date.clone())}${if at.len() > 0 { " at $at" } else { "" }}")
+        v.text("${if task.due_date == today { "Today" } else { short_date(task.due_date.clone(), today) }}${if at.len() > 0 { " · $at" } else { "" }}")
+    }
+}
+
+fn list_row(s: State, task: Task, mut v: web.View<Msg>) {
+    let assignee = if task.assignee_id > 0 { person_name(s.page.people, task.assignee_id) } else { "" }
+    let selecting = s.selecting
+    let row_key = "row-${task.id}".clone()
+    v.li(key: row_key.clone(), class: "task-row") { v =>
+        if s.page.can_write {
+            v.on(web.POINTER_DOWN) { e => if e.kind is .Touch { .Some(.PressStart(task.id)) } else { .None } }
+            v.on(web.POINTER_UP) { _ => .Some(.PressCancel) }
+            v.on(web.POINTER_CANCEL) { _ => .Some(.PressCancel) }
+            // The phone's own menu would open over a row that a long press just selected.
+            if s.suppress_click { v.on(web.CONTEXT_MENU, prevent: true) { _ => .None } }
+            if selecting {
+                v.on(web.CLICK, prevent: true, stop: true) { _ => .Some(.RowClick(task.id)) }
+            } else {
+                v.on(web.CLICK) { e => if e.shift { .Some(.RowClick(task.id)) } else { .None } }
+            }
+        }
+        if task.completed {
+            v.class("task-row--done")
+        } else if task.due_date.len() > 0 && before(task.due_date.clone(), s.page.today.clone()) {
+            v.class("task-row--overdue")
+        }
+        v.attr("data-task-id", "${task.id}")
+        if s.page.can_write {
+            v.span(class: "task-row-select") { v =>
+                v.on(web.CLICK, stop: true) { _ => .None }
+                v.checkbox("select", "Select “${task.title}”", s.selected.contains(task.id), { on => .SelectSet(task.id, on) })
+            }
+        }
+        if s.page.can_write {
+            if task.completed {
+                v.el("button", class: "task-row-check is-checked", title: "Move back to active") { v =>
+                    v.attr("aria-label", "“${task.title}” is done. Move back to active")
+                    v.attr("type", "button")
+                    v.on(web.CLICK) { e => if selecting || e.shift { .None } else { .Some(.Reopen(task.id)) } }
+                    icon("check", "i", mut v)
+                }
+            } else {
+                v.el("button", class: "task-row-check", title: "Mark complete") { v =>
+                    v.attr("aria-label", "Mark “${task.title}” complete")
+                    v.attr("type", "button")
+                    v.on(web.CLICK) { e => if selecting || e.shift { .None } else { .Some(.Complete(task.id)) } }
+                    icon("check", "i", mut v)
+                }
+            }
+        } else {
+            v.span(class: "task-row-check", decorative: true) { v =>
+                if task.completed {
+                    v.class("is-checked")
+                    icon("check", "i", mut v)
+                }
+            }
+        }
+        v.div(class: "task-row-main") { v =>
+            if selecting {
+                v.el("button", class: "task-row-title") { v =>
+                    v.attr("type", "button")
+                    v.text(task.title.clone())
+                }
+            } else {
+                v.el("button", class: "task-row-title") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-panel", "/board/tasks/${task.id}/panel/")
+                    v.text(task.title.clone())
+                }
+            }
+            row_facts(s, task, mut v)
+        }
+        if task.attach_count != 0 || task.due_date.len() > 0 || (assignee.len() > 0 && s.page.filter.group != "assignee") {
+            row_end(s.page, task, assignee, mut v)
+        }
+    }
+}
+
+fn row_facts(s: State, task: Task, mut v: web.View<Msg>) {
+    let fields = fields_of(task, s.page.fields, s.page.people)
+    v.div(class: "task-row-meta") { v =>
+        v.span(class: "task-card-id") { v => v.text("#${task.id}") }
+        blocked_chip(task.blocker_count, mut v)
+        if s.page.project_scope.len() == 0 {
+            if project_of(s.page.projects.clone(), task.project_id) is .Some(project) {
+                v.span(class: "project-chip") { v =>
+                    v.span(class: "project-dot", decorative: true) { v => v.attr("data-color", project.color.clone()) }
+                    v.text(project.name.clone())
+                }
+            }
+        }
+        if s.page.filter.group != "status" {
+            if status_of(s.page.statuses.clone(), task.status.clone()) is .Some(status) {
+                v.span(class: "task-row-status") { v =>
+                    if status.color.len() > 0 { v.attr("style", "--status-color: ${status.color.clone()};") }
+                    v.text(status.name.clone())
+                }
+            }
+        }
+        if fields.len() > 0 { field_chips(fields, mut v) }
+        if task.recurrence_days != 0 {
+            v.span(class: "meta-item") { v =>
+                v.attr("title", "Repeats every ${task.recurrence_days} day${s_if(task.recurrence_days)}")
+                icon("repeat", "i xs", mut v)
+                v.text("${task.recurrence_days}d")
+            }
+        }
+        for tag in task.tags.clone() {
+            if s.selecting {
+                v.span(class: "tag-pill") { v => v.text(tag.clone()) }
+            } else {
+                v.el("button", class: "tag-pill") { v =>
+                    v.attr("title", "Filter to tasks tagged “${tag}”")
+                    v.attr("type", "button")
+                    v.on(web.CLICK) { e => if e.shift { .None } else { .Some(.AddTag(tag.clone())) } }
+                    v.text(tag.clone())
+                }
+            }
+        }
+    }
+}
+
+fn row_end(page: Page, task: Task, assignee: str, mut v: web.View<Msg>) {
+    v.div(class: "task-row-end") { v =>
+        if task.attach_count != 0 {
+            v.span(class: "meta-item") { v =>
+                v.attr("title", "${task.attach_count} file${s_if(task.attach_count)}")
+                icon("attach", "i xs", mut v)
+                v.text("${task.attach_count}")
+            }
+        }
+        if task.due_date.len() > 0 { due_pill(task, page.today.clone(), mut v) }
+        if assignee.len() > 0 && page.filter.group != "assignee" {
+            v.span(class: "avatar-mini") { v =>
+                v.attr("title", "Assigned to ${assignee}")
+                v.text(initial(assignee.clone()))
+            }
+        }
+    }
+}
+
+fn bulk_bar(s: State, mut v: web.View<Msg>) {
+    v.el("form", key: "bulk-form", id: "bulk-form", class: "bulk-bar", label: "Do with the selected tasks") { v =>
+        if !s.selecting { v.attr("hidden", "") }
+        v.el("fieldset", class: "bulk-actions") { v =>
+            if s.selected.len() == 0 { v.attr("disabled", "") }
+            let move_key = "bulk-move-${s.bulk_round}".clone()
+            v.el("select", key: move_key, label: "Move the selected tasks to") { v =>
+                v.attr("name", "destination")
+                v.attr("data-bulk-action", "move")
+                v.el("option") { v => v.attr("value", ""); v.text("Move") }
+                for space in s.page.bulk_spaces.clone() {
+                    v.el("optgroup") { v =>
+                        v.attr("label", space.name.clone())
+                        v.el("option") { v => v.attr("value", "inbox:${space.ws_id}"); v.text("Inbox") }
+                        for project in space.projects.clone() {
+                            v.el("option") { v => v.attr("value", "project:${project.id}"); v.text(project.name.clone()) }
+                        }
+                    }
+                }
+                v.on(web.CHANGE) { e => .Some(.BulkMove(e.value.clone())) }
+            }
+            let due_key = "bulk-due-${s.bulk_round}".clone()
+            v.el("select", key: due_key, label: "Due date for the selected tasks") { v =>
+                v.attr("name", "due")
+                v.attr("data-bulk-action", "due")
+                v.el("option") { v => v.attr("value", ""); v.text("Due") }
+                v.el("option") { v => v.attr("value", "today"); v.text("Today") }
+                v.el("option") { v => v.attr("value", "tomorrow"); v.text("Tomorrow") }
+                v.el("option") { v => v.attr("value", "next_week"); v.text("In a week") }
+                v.el("option") { v => v.attr("value", "pick"); v.text("Pick a date…") }
+                v.el("option") { v => v.attr("value", "none"); v.text("No due date") }
+                v.on(web.CHANGE) { e => .Some(.BulkDue(e.value.clone())) }
+            }
+            v.el("input", key: "bulk-date", class: "bulk-date", label: "Pick a due date") { v =>
+                v.attr("type", "date")
+                v.attr("name", "due_date")
+                v.attr("data-bulk-date", "")
+                v.attr("tabindex", "-1")
+                v.on(web.CHANGE) { e => .Some(.BulkDate(e.value.clone())) }
+            }
+            let status_key = "bulk-status-${s.bulk_round}".clone()
+            v.el("select", key: status_key, label: "Status for the selected tasks") { v =>
+                v.attr("name", "status")
+                v.attr("data-bulk-action", "status")
+                v.el("option") { v => v.attr("value", ""); v.text("Status") }
+                for status in s.page.statuses.clone() {
+                    v.el("option") { v => v.attr("value", status.slug.clone()); v.text(status.name.clone()) }
+                }
+                v.on(web.CHANGE) { e => .Some(.BulkStatus(e.value.clone())) }
+            }
+            v.el("button", class: "btn-primary bulk-complete") { v =>
+                v.attr("type", "button")
+                v.attr("data-bulk-run", "complete")
+                v.on_click(.BulkComplete)
+                v.text("Complete")
+            }
+        }
+    }
+}

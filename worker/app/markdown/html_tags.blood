@@ -1,0 +1,215 @@
+/// HTML tag, comment and data helpers for the Markdown HTML block extractor.
+namespace vtodo
+
+pub struct MdHtmlEx {
+    pub inraw: bool,
+    pub intail: bool,
+    pub stack: Vec<str>,
+    pub cache: str,
+    pub cleandoc: str,
+    pub cdata_tag: str,
+}
+
+fn md_blank_line_at(text: str, pos: u64) -> bool {
+    let i = pos
+    let n = text.len()
+    for _ in 0..2 {
+        while i < n && text.byte(i) == 32 { i += 1 }
+        if i >= n || text.byte(i) != 10 { return false }
+        i += 1
+    }
+    true
+}
+
+fn md_at_line_start(text: str, pos: u64) -> bool {
+    let ls = pos
+    while ls > 0 && text.byte(ls - 1) != 10 { ls -= 1 }
+    let offset = pos - ls
+    if offset == 0 { return true }
+    if offset > 3 { return false }
+    md_strip(text[ls..pos].clone()).len() == 0
+}
+
+fn md_handle_data(mut ex: MdHtmlEx, data: str) {
+    if ex.intail && data.contains("\n") { ex.intail = false }
+    if ex.inraw { ex.cache = md_cat(ex.cache, data) }
+    else { ex.cleandoc = md_cat(ex.cleandoc, data) }
+}
+
+fn md_handle_empty_tag(mut doc: MdDoc, mut ex: MdHtmlEx, data_in: str, is_block: bool, token_start: u64, after_pos: u64, text: str) {
+    let data = data_in.clone()
+    if ex.inraw || ex.intail {
+        ex.cache = md_cat(ex.cache, data)
+        return
+    }
+    if md_at_line_start(text, token_start) && is_block {
+        if md_blank_line_at(text, after_pos) { data.push("\n") }
+        else { ex.intail = true }
+        let cd = ex.cleandoc
+        if !cd.ends_with("\n\n") && cd.ends_with("\n") { ex.cleandoc = md_cat(ex.cleandoc, "\n") }
+        let ph = md_html_store(mut doc, data)
+        ex.cleandoc = md_cat(md_cat(ex.cleandoc, ph), "\n\n")
+    } else {
+        ex.cleandoc = md_cat(ex.cleandoc, data)
+    }
+}
+
+fn md_html_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn md_parse_endtag_at(text: str, i: u64) -> Option<(str, u64)> {
+    // returns tag and raw_end_pos (exclusive) if this is a valid end tag
+    let n = text.len()
+    let j = i + 2
+    if j >= n || !md_is_ascii_alpha_byte(text.byte(j)) { return .None }
+    if (text.find_from(">", j) ?? n) >= n { return .None }
+    let tstart = j
+    while j < n {
+        let b = text.byte(j)
+        if b == 96 || b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tag = md_ascii_lower(text[tstart..j])
+    let k = j
+    while k < n {
+        let b = text.byte(k)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 { k += 1 } else { break }
+    }
+    let done = false
+    while !done && k < n {
+        // attribute name: lookbehind must be quote/ws/slash, first char not backtick/ws/slash/>
+        let prev_ok = k > 0 && {
+            let pv = text.byte(k - 1)
+            pv == 39 || pv == 34 || md_html_ws(pv) || pv == 47
+        }
+        let b0 = text.byte(k)
+        let first_ok = !(b0 == 96 || b0 == 47 || b0 == 62 || md_html_ws(b0))
+        if !prev_ok || !first_ok { done = true; break }
+        k += 1
+        while k < n {
+            let c = text.byte(k)
+            if md_html_ws(c) || c == 47 || c == 61 || c == 62 { break }
+            k += 1
+        }
+        if k < n && text.byte(k) == 61 {
+            k += 1
+            if k < n && (text.byte(k) == 39 || text.byte(k) == 34) {
+                let q = text.byte(k)
+                k += 1
+                while k < n && text.byte(k) != q { k += 1 }
+                if k >= n { return .None }
+                k += 1
+            } else {
+                while k < n && !md_html_ws(text.byte(k)) && text.byte(k) != 62 { k += 1 }
+            }
+        }
+        while k < n {
+            let b = text.byte(k)
+            if md_html_ws(b) || b == 47 { k += 1 } else { break }
+        }
+    }
+    if k < n && text.byte(k) == 62 { return .Some((tag, k + 1)) }
+    .None
+}
+
+struct MdStartTag { pub ok: bool, pub tag: str, pub raw: str, pub end_pos: u64, pub selfclose: bool }
+
+fn md_parse_starttag_at(text: str, i: u64) -> MdStartTag {
+    let bad = MdStartTag { ok: false, tag: "", raw: "", end_pos: i, selfclose: false }
+    let n = text.len()
+    if i + 1 >= n || !md_is_ascii_alpha_byte(text.byte(i + 1)) { return bad }
+    let j = i + 2
+    while j < n {
+        let b = text.byte(j)
+        if b == 96 || b == 9 || b == 10 || b == 13 || b == 12 || b == 32 || b == 47 || b == 62 { break }
+        j += 1
+    }
+    let tstart = i + 1
+    let tag = md_ascii_lower(text[tstart..j])
+    // tolerant attribute scan until unquoted '>'
+    let ok = false
+    let endpos = n
+    let selfclose = false
+    while j < n {
+        let b = text.byte(j)
+        if b == 62 {
+            // check if selfclosing: look back skipping? locatetagend leaves slash before >
+            let k = j
+            let only = true
+            // simple: if j>0 and previous char '/' immediately before '>' maybe selfclose
+            if j > i && text.byte(j - 1) == 47 { selfclose = true }
+            endpos = j + 1; ok = true; break
+        }
+        if b == 96 { return bad }
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 47 {
+            j += 1
+            continue
+        }
+        // attribute name (first char may be '=' per HTML5 tokenizer)
+        let astart = j
+        if j < n && text.byte(j) == 61 { j += 1 }
+        while j < n {
+            let c = text.byte(j)
+            if c == 96 || c == 9 || c == 10 || c == 13 || c == 12 || c == 32 || c == 47 || c == 62 || c == 61 { break }
+            j += 1
+        }
+        if j == astart { return bad }
+        // skip whitespace
+        while j < n && (text.byte(j) == 32 || text.byte(j) == 9 || text.byte(j) == 10 || text.byte(j) == 13 || text.byte(j) == 12) { j += 1 }
+        if j < n && text.byte(j) == 61 {
+            j += 1
+            while j < n && (text.byte(j) == 32 || text.byte(j) == 9 || text.byte(j) == 10 || text.byte(j) == 13 || text.byte(j) == 12) { j += 1 }
+            if j >= n { return bad }
+            let q = text.byte(j)
+            if q == 34 || q == 39 {
+                j += 1
+                let found = false
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 96 { return bad }
+                    if c == q { found = true; j += 1; break }
+                    j += 1
+                }
+                if !found { return bad }
+            } else {
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 96 || c == 9 || c == 10 || c == 13 || c == 12 || c == 32 || c == 62 { break }
+                    j += 1
+                }
+            }
+        }
+    }
+    if !ok { return bad }
+    let raw = text[i..endpos].clone()
+    MdStartTag { ok: true, tag, raw, end_pos: endpos, selfclose }
+}
+
+fn md_cdata_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" || tag == "noframes"
+}
+
+fn md_find_cdata_close(text: str, from: u64, tag: str) -> Option<(u64, u64)> {
+    // find '</tag' case-insensitive followed by whitespace, '/', or '>'
+    let n = text.len()
+    let i = from
+    let tl = tag.len()
+    while i + 2 + tl <= n {
+        if text.byte(i) == 60 && text.byte(i + 1) == 47 {
+            if text_at_any_case(text, i + 2, tag) {
+                let after = i + 2 + tl
+                if after >= n || text.byte(after) == 62 || text.byte(after) == 32 || text.byte(after) == 9 || text.byte(after) == 10 || text.byte(after) == 13 || text.byte(after) == 47 {
+                    return .Some((i, after))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn tag_in(v: Vec<str>, tag: str) -> bool {
+    for x in v { if x == tag { return true } }
+    false
+}

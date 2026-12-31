@@ -59,7 +59,7 @@ pub struct Person {
 /// The name they chose, or else their username.
 pub fn Person.name(p: Person) -> str { or_else(p.display_name, p.username) }
 
-/// What an element's `data-panel` says to open the form for a new task in the panel (static/app.js).
+/// What an element's `data-panel` says to open the form for a new task in the panel (static/elements.js).
 pub const NEW_TASK: str = "/board/tasks/panel/create/"
 
 /// A whole page of the app. `class` is for the styles that are only for this page.
@@ -70,15 +70,14 @@ pub fn app_page(ctx: PageCtx, title: str, shell: Shell, person: Person, class: s
         scripts.push(deferred_script("telemetry.js").attr("data-dsn", dsn).attr("data-release", cf.Vars.get("SENTRY_RELEASE") ?? "")
             .attr("data-environment", cf.Vars.get("SENTRY_ENVIRONMENT") ?? "production"))
     }
-    for name in ["vendor/htmx-2.0.4.min.js", "vendor/blood-web/blood-tap.min.js", "app.js", "elements.js"] { scripts.push(deferred_script(name)) }
+    scripts.push(deferred_script("vendor/blood-web/blood-tap.min.js"))
+    scripts.push(deferred_script("elements.js"))
     // The islands (packages/islands), which are ready by the time that a panel needs them.
     scripts.push(web.Head.Tag.script(static_url("vendor/blood-web/blood-boot.min.js"), true))
-    scripts.push(web.Head.Tag.link("prefetch", static_url("islands.wasm")).attr("as", "fetch"))
     page(title, move scripts) { v =>
         icon_set(mut v)
         v.div(class: "app-shell") { v =>
             sidebar(ctx, shell, person, mut v)
-            v.div(class: "sidebar-scrim") { v => v.attr("data-sidebar-close", "") }
             bottom_bar(ctx, shell.can_write_workspace, mut v)
             v.div(class: "app-main") { v =>
                 if shell.messages.len() > 0 {
@@ -91,18 +90,17 @@ pub fn app_page(ctx: PageCtx, title: str, shell: Shell, person: Person, class: s
         }
         v.div(id: "toast", class: "toast", role: "status", hidden: true) { v => v.attr("aria-live", "polite") }
         v.mount(islands.panel.app(), src: static_url("islands.wasm"))
-        confirm_modal(mut v)
     }
 }
 
-/// hx-boost: a click swaps in the next page's body; CSS, JS and fonts stay loaded (static/app.js: initPage).
+/// The sidebar is a dialog: always open on a laptop, and the phone's Browse sheet opened with commandfor.
 fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
     // Its address ends with a slash; "/" alone means that there is no vJournal.
     let journal = vsuite.trim(ctx.vjournal_url)
     let journal_url = if vsuite.trim(journal.replace("/", "")).len() == 0 { "" } else if journal.ends_with("/") { journal } else { "$journal/" }
     let workspace = if shell.active_workspace is .Some(w) { w.name } else { "" }
-    v.aside(class: "sidebar", id: "sidebar", label: "vTodo") { v =>
-        v.attr("hx-boost", "true")
+    v.el("dialog", class: "sidebar", id: "sidebar", label: "vTodo") { v =>
+        v.attr("data-close-on-backdrop", "")
         v.div(class: "sheet-handle", decorative: true) { _ => }
         v.div(class: "sidebar-top") { v =>
             v.link("/home/", class: "brand") { v =>
@@ -111,8 +109,7 @@ fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
             }
             if journal_url.len() > 0 { app_switcher(journal_url, mut v) }
             v.el("button", class: "round-btn sidebar-close", label: "Close") { v =>
-                v.attr("type", "button")
-                v.attr("data-sidebar-close", "")
+                dialog_command("sidebar", "close", mut v)
                 icon("close", "i", mut v)
             }
         }
@@ -157,12 +154,11 @@ fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
                 v.nav(class: "sidebar-group", label: "Saved views") { v =>
                     v.span(class: "menu-label") { v => v.text("Saved views") }
                     for sf in shell.saved_filters {
-                        v.el("button", class: "nav-link") { v =>
-                            v.attr("type", "button")
-                            hx_post("/board/filters/${sf.id}/load/", "#task-list-content", "innerHTML", mut v)
-                            v.attr("data-sidebar-close", "")
-                            icon("sliders", "i sm", mut v)
-                            v.span(class: "nav-text") { v => v.text(sf.name) }
+                        post_form("/board/filters/${sf.id}/load/", mut v) { v =>
+                            v.el("button", class: "nav-link") { v =>
+                                icon("sliders", "i sm", mut v)
+                                v.span(class: "nav-text") { v => v.text(sf.name) }
+                            }
                         }
                     }
                 }
@@ -175,7 +171,6 @@ fn sidebar(ctx: PageCtx, shell: Shell, person: Person, mut v: web.View<()>) {
 /// On a phone (below 900px): the floating bar. Browse is the sidebar, as a sheet from the bottom.
 fn bottom_bar(ctx: PageCtx, can_write: bool, mut v: web.View<()>) {
     v.nav(class: "bottombar", label: "vTodo") { v =>
-        v.attr("hx-boost", "true")
         v.link("/my-work/") { v =>
             if ctx.path == "/my-work/" { v.attr("aria-current", "page") }
             icon("sun", "i", mut v)
@@ -194,15 +189,14 @@ fn bottom_bar(ctx: PageCtx, can_write: bool, mut v: web.View<()>) {
             }
         }
         v.el("button") { v =>
-            v.attr("type", "button")
+            dialog_command("sidebar", "show-modal", mut v)
             v.attr("data-sidebar-search-open", "")
             v.attr("aria-controls", "sidebar")
             icon("search", "i", mut v)
             v.span { v => v.text("Search") }
         }
         v.el("button") { v =>
-            v.attr("type", "button")
-            v.attr("data-sidebar-toggle", "")
+            dialog_command("sidebar", "show-modal", mut v)
             v.attr("aria-controls", "sidebar")
             icon("grid", "i", mut v)
             v.span { v => v.text("Browse") }
@@ -210,28 +204,9 @@ fn bottom_bar(ctx: PageCtx, can_write: bool, mut v: web.View<()>) {
     }
 }
 
-/// The question before something is deleted. static/app.js fills it in (hx-confirm).
-fn confirm_modal(mut v: web.View<()>) {
-    v.el("dialog", id: "confirm-modal", class: "confirm-modal") { v =>
-        v.attr("aria-labelledby", "confirm-modal-title")
-        v.attr("aria-describedby", "confirm-modal-message")
-        v.div(class: "confirm-modal-card") { v =>
-            v.div(class: "confirm-modal-copy") { v =>
-                v.h2(id: "confirm-modal-title", class: "confirm-modal-title") { v => v.text("Are you sure?") }
-                v.p(id: "confirm-modal-message", class: "confirm-modal-message") { _ => }
-            }
-            v.div(class: "confirm-modal-actions") { v =>
-                v.el("button", id: "confirm-modal-cancel", class: "btn-ghost") { v => v.attr("type", "button"); v.text("Cancel") }
-                v.el("button", id: "confirm-modal-confirm", class: "btn-primary") { v => v.attr("type", "button"); v.text("Confirm") }
-            }
-        }
-    }
-}
-
 /// From vTodo to vJournal.
 fn app_switcher(journal_url: str, mut v: web.View<()>) {
     v.div(class: "app-switcher") { v =>
-        v.attr("hx-boost", "false")
         v.el("button", class: "round-btn app-switcher-toggle", label: "Switch app", title: "Switch app") { v =>
             v.attr("type", "button")
             v.attr("popovertarget", "app-menu")
@@ -255,10 +230,19 @@ fn app_switcher(journal_url: str, mut v: web.View<()>) {
     }
 }
 
+fn space_is_current(space: NavSpace) -> bool {
+    if space.all_current || space.inbox_current { return true }
+    for project in space.projects { if project.is_current { return true } }
+    false
+}
+
 /// A workspace with its Inbox and its projects.
 fn workspace_group(space: NavSpace, mut v: web.View<()>) {
     v.el("details", class: "sidebar-group project-group") { v =>
         v.attr("data-project-group", "${space.ws_id}")
+        v.attr("data-remember-id", "${space.ws_id}")
+        v.attr("data-remember-group", "workspaces")
+        if space_is_current(space.clone()) { v.attr("data-remember-keep-open", "") }
         v.attr("open", "")
         v.el("summary", class: "menu-label project-group-label") { v =>
             icon("chevron-down", "i xs chevron", mut v)
@@ -326,7 +310,6 @@ fn account_menu(ctx: PageCtx, person: Person, is_site_admin: bool, mut v: web.Vi
             v.el("form", class: "frame-popover-form") { v =>
                 v.attr("method", "post")
                 v.attr("action", "/login/logout/")
-                v.attr("hx-boost", "false")
                 v.el("button", class: "frame-popover-item frame-popover-danger", role: "menuitem") { v =>
                     v.attr("type", "submit")
                     icon("logout", "i sm", mut v)
@@ -354,6 +337,7 @@ pub fn theme_switch(class: str, mut v: web.View<()>) {
 
 fn new_project(space: NavSpace, mut v: web.View<()>) {
     v.el("details", class: "new-project") { v =>
+        v.attr("data-focus-on-open", "")
         v.el("summary", class: "nav-link nav-link--quiet") { v =>
             icon("plus", "i sm", mut v)
             v.span(class: "nav-text") { v => v.text("New project") }

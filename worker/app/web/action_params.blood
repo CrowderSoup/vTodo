@@ -1,6 +1,41 @@
 /// What the web actions share: reading their parameters, JSON as Python writes it, and paths.
 namespace vtodo
 
+fn param_get(p: std.json.Value, key: str) -> str {
+    match json_find(p, key) {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Number { value }) => value.text.clone(),
+        .Some(.Bool { value }) => if value { "1" } else { "0" },
+        .Some(.List { items }) => { if items.len() > 0 { param_item(items[items.len() - 1].clone()) } else { "" } },
+        _ => "",
+    }
+}
+
+fn param_item(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "1" } else { "0" },
+        _ => "",
+    }
+}
+
+fn param_has(p: std.json.Value, key: str) -> bool { json_find(p, key) is .Some(_) }
+
+fn param_list(p: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match json_find(p, key) {
+        .Some(.List { items }) => { for i in 0..items.len() { out.push(param_item(items[i].clone())) } },
+        .Some(v) => { let s = param_item(v); if s.len() > 0 { out.push(s.clone()) } },
+        .None => {},
+    }
+    out
+}
+
+fn parse_int(s: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { _ => fallback }
+}
+
 /// Python json.dumps(value) with default separators (", ", ": ") and ensure_ascii=True.
 pub fn python_json(v: std.json.Value) -> str {
     match v {
@@ -23,23 +58,14 @@ pub fn python_json(v: std.json.Value) -> str {
     }
 }
 
-pub fn action_json_header(pairs: Vec<(str, str)>) -> str {
-    // values are already JSON-encoded strings; keys escaped with Python formatting
-    let parts: Vec<str> = []
-    for p in pairs {
-        parts.push("${json_quote(p.0.clone(), true)}: ${p.1.clone()}")
-    }
-    "{${std.text.join(parts, ", ")}}"
-}
-
-/// Extract the path component of an HX-Current-URL (or absolute URL).
+/// The path in an address.
 pub fn path_of_url(url: str) -> str {
-    if url.len() == 0 { return "".clone() }
+    if url.len() == 0 { return "" }
     let s = url.clone()
     let scheme = s.find("://") ?? s.len()
     let from: u64 = if scheme < s.len() { scheme + 3 } else { 0 }
     let slash_at: u64 = s.find_from("/", from) ?? s.len()
-    if slash_at >= s.len() { return "/".clone() }
+    if slash_at >= s.len() { return "/" }
     let rest = s[slash_at..s.len()].clone()
     let q: u64 = rest.find("?") ?? rest.len()
     let h: u64 = rest.find("#") ?? rest.len()
@@ -51,24 +77,24 @@ pub fn path_of_url(url: str) -> str {
 /// Address values win; form keys not in address are kept (as arrays, so get = last and
 /// getlist = all values works for both when looked up through param_get / param_list).
 pub fn merge_params(form_json: str, addr_json: str) -> str {
-    let .Some(addr_doc) = parse_json(addr_json.clone()) else { return form_json.clone() }
-    let .Some(form_doc) = parse_json(form_json.clone()) else { return addr_json.clone() }
+    let .Some(addr_doc) = parse_json(addr_json) else { return form_json.clone() }
+    let .Some(form_doc) = parse_json(form_json) else { return addr_json.clone() }
     let out: Vec<(str, str)> = []
     match form_doc {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let k = keys[i].clone()
-                let mut_replaced = false
-                let mut_aval = ""
+                let replaced = false
+                let replaced_val = ""
                 match addr_doc.clone() {
                     .Object { keys: ak, values: av } => {
                         for j in 0..ak.len() {
-                            if ak[j] == k { mut_replaced = true; mut_aval = json_encode_value(av[j].clone(), false) }
+                            if ak[j] == k { replaced = true; replaced_val = json_encode_value(av[j].clone(), false) }
                         }
                     },
                     _ => {},
                 }
-                if mut_replaced { out.push((k.clone(), mut_aval)) }
+                if replaced { out.push((k.clone(), replaced_val)) }
                 else { out.push((k.clone(), json_encode_value(values[i].clone(), false))) }
             }
         },
@@ -78,54 +104,60 @@ pub fn merge_params(form_json: str, addr_json: str) -> str {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let k = keys[i].clone()
-                let mut_present = false
-                for p in out.clone() { if p.0 == k { mut_present = true } }
-                if !mut_present { out.push((k.clone(), json_encode_value(values[i].clone(), false))) }
+                let present_already = false
+                for p in out.clone() { if p.0 == k { present_already = true } }
+                if !present_already { out.push((k.clone(), json_encode_value(values[i].clone(), false))) }
             }
         },
         _ => {},
     }
     let parts: Vec<str> = []
-    for p in out { parts.push("${json_quote(p.0.clone(), false)}:${p.1.clone()}") }
+    for p in out { parts.push("${json_quote(p.0, false)}:${p.1.clone()}") }
     "{${std.text.join(parts, ",")}}"
 }
 
-/// Django's parse_lane_key: returns (kind, pk, value); kind "" when invalid.
+/// A lane key as (kind, pk, value); kind is "" when it is not one.
 pub fn parse_lane_key(key: str) -> (str, i64, str) {
     let colon: u64 = key.find(":") ?? key.len()
-    if colon >= key.len() { return ("".clone(), 0, "".clone()) }
+    if colon >= key.len() { return ("", 0, "") }
     let kind = key[0..colon].clone()
     let rest = key[colon + 1..key.len()].clone()
     if kind == "status" {
         if rest.len() > 0 {
-            let mut_ok = true
-            for i in 0..rest.len() { let c = rest.byte(i); if c < 48 || c > 57 { mut_ok = false } }
-            if mut_ok { return ("status".clone(), parse_int(rest, 0), "".clone()) }
+            let digits_ok = true
+            for i in 0..rest.len() { let c = rest.byte(i); if c < 48 || c > 57 { digits_ok = false } }
+            if digits_ok { return ("status", parse_int(rest, 0), "") }
         }
-        return ("".clone(), 0, "".clone())
+        return ("", 0, "")
     }
     if kind == "field" {
         let c2: u64 = rest.find(":") ?? rest.len()
-        if c2 >= rest.len() { return ("".clone(), 0, "".clone()) }
+        if c2 >= rest.len() { return ("", 0, "") }
         let pk_txt = rest[0..c2].clone()
         let val = rest[c2 + 1..rest.len()].clone()
-        if pk_txt.len() == 0 || val.len() > 64 { return ("".clone(), 0, "".clone()) }
-        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return ("".clone(), 0, "".clone()) } }
+        if pk_txt.len() == 0 || val.len() > 64 { return ("", 0, "") }
+        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return ("", 0, "") } }
         for i in 0..val.len() {
             let c = val.byte(i)
             let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
-            if !ok { return ("".clone(), 0, "".clone()) }
+            if !ok { return ("", 0, "") }
         }
-        return ("field".clone(), parse_int(pk_txt, 0), val)
+        return ("field", parse_int(pk_txt, 0), val)
     }
-    ("".clone(), 0, "".clone())
+    ("", 0, "")
 }
 
-pub fn raw_member(o: cf.Durable, user_id: i64, ws: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
-    // Django's user_can_access_board / lane membership check uses Membership.objects.filter(user=user):
-    // an agent has no Membership rows of its own, so those actions answer 404 for agents.
-    let rows = o.sql("SELECT 1 AS y FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [int_value(ws), int_value(user_id)])?
-    rows.len() > 0
+pub fn raw_member(_o: cf.Durable, user_id: i64, ws: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    // An agent has no membership rows of its own, so board and lane actions answer 404 for agents.
+    let c = MembershipRow.c()
+    sql"SELECT ${c.id} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.user_id} = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// Whether `s` is a calendar day as the task forms take it, YYYY-MM-DD.
+fn action_is_iso_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    try { let _ = std.time.parse_date(s)? } catch { _ => return false }
+    true
 }
 
 /// The posted value of a form's input: the last one, as a checkbox comes after its hidden "no".

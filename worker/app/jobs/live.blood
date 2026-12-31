@@ -2,6 +2,11 @@
 /// workspace. The Worker holds the stream; heartbeats never call the object.
 namespace vtodo
 
+@derive(sql.Row)
+struct LiveRecipientRow {
+    uid: i64,
+}
+
 fn decimal_12(n: i64) -> str {
     let s = "${n}"
     let out = s.clone()
@@ -11,24 +16,28 @@ fn decimal_12(n: i64) -> str {
 
 fn live_event_key(seq: i64) -> str { "${LIVE_EVENT_PREFIX}${decimal_12(seq)}" }
 
-fn live_access(o: cf.Durable, ws: i64, uid: i64) -> bool needs { cf.Storage } fails { cf.BindingError } {
+fn live_access(ws: i64, uid: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if ws <= 0 || uid <= 0 { return false }
-    let rows = o.sql("SELECT 1 AS y FROM workspaces_workspace WHERE id = ? AND owner_id = ? UNION SELECT 1 AS y FROM workspaces_membership WHERE workspace_id = ? AND user_id = ? LIMIT 1", [int_value(ws), int_value(uid), int_value(ws), int_value(uid)])?
-    rows.len() > 0
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let found = sql"SELECT 1 FROM ${WorkspaceRow.table()} WHERE ${w.id} = $ws AND ${w.owner_id} = $uid UNION SELECT 1 FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $ws AND ${m.user_id} = $uid LIMIT 1".scalar_opt<i64>()?
+    found is .Some(_)
 }
 
-fn live_recipients(o: cf.Durable, ws: i64) -> Vec<i64> needs { cf.Storage } fails { cf.BindingError } {
+fn live_recipients(ws: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = []
-    let rows = o.sql("SELECT owner_id AS uid FROM workspaces_workspace WHERE id = ? AND owner_id IS NOT NULL UNION SELECT user_id AS uid FROM workspaces_membership WHERE workspace_id = ? ORDER BY uid", [int_value(ws), int_value(ws)])?
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let rows = sql"SELECT ${w.owner_id} AS uid FROM ${WorkspaceRow.table()} WHERE ${w.id} = $ws AND ${w.owner_id} IS NOT NULL UNION SELECT ${m.user_id} AS uid FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $ws ORDER BY uid".query_as<LiveRecipientRow>()?
     for r in rows {
-        let uid = r.int("uid")
+        let uid = r.uid
         if uid > 0 && !out.contains(uid) { out.push(uid) }
     }
     out
 }
 
 /// Records one committed change and wakes the connected user channels for its workspace.
-pub fn live_emit(o: cf.Durable, workspace_id: i64, kind: str, action: str, ref_id: i64, now: str) -> i64 needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+pub fn live_emit(o: cf.Durable, workspace_id: i64, kind: str, action: str, ref_id: i64, now: str) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     if workspace_id <= 0 { return 0 }
     let prev_raw = o.get(LIVE_LAST_KEY)? ?? "0"
     let prev: i64 = try { std.num.parse_i64(prev_raw)? } catch { _ => 0 }
@@ -39,13 +48,13 @@ pub fn live_emit(o: cf.Durable, workspace_id: i64, kind: str, action: str, ref_i
         ("id", json_num(ref_id)), ("at", json_str(now)),
     ])
     o.put(LIVE_LAST_KEY, "${seq}")?
-    o.put(live_event_key(seq), ev.clone())?
+    o.put(live_event_key(seq), ev)?
     if seq > 500 {
         let old = seq - 500
         o.delete(live_event_key(old))?
     }
     let wire = "${ev}\nid: ${seq}"
-    for uid in live_recipients(o, workspace_id)? {
+    for uid in live_recipients(workspace_id)? {
         o.broadcast("user:${uid}", wire)?
     }
     seq
@@ -53,14 +62,14 @@ pub fn live_emit(o: cf.Durable, workspace_id: i64, kind: str, action: str, ref_i
 
 /// Records many changes in one pass: recipients and sequence loaded once. The replay
 /// ring keeps the latest 500 events, as single emits do, and live subscribers get those.
-pub fn live_emit_many(o: cf.Durable, workspace_id: i64, kind: str, action: str, ids: Vec<i64>, now: str) -> i64 needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+pub fn live_emit_many(o: cf.Durable, workspace_id: i64, kind: str, action: str, ids: Vec<i64>, now: str) -> i64 needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     if workspace_id <= 0 || ids.len() == 0 { return 0 }
     let prev_raw = o.get(LIVE_LAST_KEY)? ?? "0"
     let prev: i64 = try { std.num.parse_i64(prev_raw)? } catch { _ => 0 }
     let total = ids.len().to_i64()
     let final_seq = prev + total
     let first_keep = if final_seq > 500 { final_seq - 499 } else { 1 }
-    let recipients = live_recipients(o, workspace_id)?
+    let recipients = live_recipients(workspace_id)?
     for idx in 0..ids.len() {
         let seq = prev + idx.to_i64() + 1
         if seq < first_keep { continue }
@@ -70,7 +79,7 @@ pub fn live_emit_many(o: cf.Durable, workspace_id: i64, kind: str, action: str, 
             ("kind", json_str(kind.clone())), ("action", json_str(action.clone())),
             ("id", json_num(ref_id)), ("at", json_str(now.clone())),
         ])
-        o.put(live_event_key(seq), ev.clone())?
+        o.put(live_event_key(seq), ev)?
         let wire = "${ev}\nid: ${seq}"
         for uid in recipients.clone() {
             o.broadcast("user:${uid}", wire)?
@@ -88,37 +97,36 @@ pub fn live_emit_many(o: cf.Durable, workspace_id: i64, kind: str, action: str, 
     final_seq
 }
 
-fn live_replay_one(o: cf.Durable, uid: i64, reply_tag: str, ev: str) -> bool needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
-    let .Some(v) = parse_json(ev.clone()) else { return false }
-    let ws = i64_arg(v.clone(), "workspace_id", 0)
-    if !live_access(o, ws, uid)? { return false }
+fn live_replay_one(o: cf.Durable, uid: i64, reply_tag: str, ev: str) -> bool needs { sql.Db, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(v) = parse_json(ev) else { return false }
+    let ws = i64_arg(v, "workspace_id", 0)
+    if !live_access(ws, uid)? { return false }
     let seq = i64_arg(v, "seq", 0)
     let wire = "${ev}\nid: ${seq}"
     o.broadcast(if reply_tag.len() > 0 { reply_tag.clone() } else { "user:${uid}" }, wire)?
     true
 }
 
-pub fn live_replay(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
+pub fn live_replay(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let uid = i64_arg(args.clone(), "user_id", 0)
-    let cursor = i64_arg(args.clone(), "cursor", 0)
-    let reply_tag = str_arg(args.clone(), "reply_tag", "")
-    let mut_sent: i64 = 0
-    let mut_latest: i64 = 0
+    let uid = i64_arg(args, "user_id", 0)
+    let cursor = i64_arg(args, "cursor", 0)
+    let reply_tag = str_arg(args, "reply_tag", "")
+    let sent: i64 = 0
+    let latest: i64 = 0
     let list = o.list(LIVE_EVENT_PREFIX, 600)?
     for st in list {
-        let .Some(v) = parse_json(st.value.clone()) else { continue }
-        let seq = i64_arg(v.clone(), "seq", 0)
-        if seq > mut_latest { mut_latest = seq }
+        let .Some(v) = parse_json(st.value) else { continue }
+        let seq = i64_arg(v, "seq", 0)
+        if seq > latest { latest = seq }
         if seq <= cursor { continue }
-        if live_replay_one(o, uid, reply_tag.clone(), st.value.clone())? { mut_sent += 1 }
+        if live_replay_one(o, uid, reply_tag.clone(), st.value)? { sent += 1 }
     }
-    json_ok([("sent", json_num(mut_sent)), ("latest", json_num(mut_latest)), ("cursor", json_num(cursor))])
+    json_ok([("sent", json_num(sent)), ("latest", json_num(latest)), ("cursor", json_num(cursor))])
 }
 
 pub fn live_status(o: cf.Durable, args_json: str) -> str needs { cf.Storage, cf.Sockets } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let _ = args
+    if parse_json(args_json) is .None { return json_err("bad_json") }
     let seq_raw = o.get(LIVE_LAST_KEY)? ?? "0"
     let seq: i64 = try { std.num.parse_i64(seq_raw)? } catch { _ => 0 }
     let list = o.list(LIVE_EVENT_PREFIX, 600)?

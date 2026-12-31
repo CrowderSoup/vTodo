@@ -3,25 +3,8 @@
 /// may see. HTML is rendered in the Worker.
 namespace vtodo
 
-pub struct ViewWorkspace {
-    pub ws_id: i64 = 0
-    pub name: str = ""
-    pub kind: str = ""
-    pub role: str = ""
-    pub can_write: bool = false
-}
-
-pub struct SidebarProject {
-    pub id: i64 = 0
-    pub name: str = ""
-    pub color: str = ""
-    pub is_archived: bool = false
-    pub open_count: i64 = 0
-    pub is_current: bool = false
-}
-
 pub fn json_put(text: str, key: str, value_json: str) -> str {
-    let .Some(doc) = parse_json(text.clone()) else { return "{}".clone() }
+    let .Some(doc) = parse_json(text) else { return "{}" }
     match doc {
         .Object { keys, values } => {
             let out: Vec<str> = []
@@ -34,49 +17,51 @@ pub fn json_put(text: str, key: str, value_json: str) -> str {
                     out.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}")
                 }
             }
-            if !found { out.push("${json_quote(key.clone(), false)}:${value_json}") }
+            if !found { out.push("${json_quote(key, false)}:${value_json}") }
             "{${std.text.join(out, ",")}}"
         },
-        _ => "{}".clone(),
+        _ => "{}",
     }
 }
 
 /// Set one board's filter config in the session's board_filter map, keeping every other
-/// board and every unknown key. Returns the session text unchanged when nothing differs.
+/// board and every unknown key. Compares the normalized JSON first, so the same filter
+/// writes nothing.
 pub fn session_board_config(session_text: str, board_id: i64, config_json: str) -> str {
-    let .Some(doc) = parse_json(session_text.clone()) else { return session_text.clone() }
+    let .Some(doc) = parse_json(session_text) else { return session_text.clone() }
     let is_obj = match doc.clone() { .Object { .. } => true, _ => false }
     if !is_obj { return session_text.clone() }
-    let old_all = match json_find(doc.clone(), "board_filter") {
+    let old_all = match json_find(doc, "board_filter") {
         .Some(v) => json_encode_value(v, false),
-        .None => "".clone(),
+        .None => "",
     }
-    let old_cfg = match json_find(doc.clone(), "board_filter") {
+    let old_cfg = match json_find(doc, "board_filter") {
         .Some(bf) => match json_find(bf, "${board_id}") {
             .Some(cfg) => json_encode_value(cfg, false),
-            .None => "".clone(),
+            .None => "",
         },
-        .None => "".clone(),
+        .None => "",
     }
     if old_cfg == config_json { return session_text.clone() }
     if old_cfg.len() > 0 && config_json.len() > 0 {
-        let .Some(oa) = parse_json(old_cfg.clone()) else { return session_text.clone() }
-        let .Some(ob) = parse_json(config_json.clone()) else { return session_text.clone() }
+        let .Some(oa) = parse_json(old_cfg) else { return session_text.clone() }
+        let .Some(ob) = parse_json(config_json) else { return session_text.clone() }
         if json_same(oa, ob) { return session_text.clone() }
     }
-    let new_all = if old_all.len() > 0 { json_put(old_all.clone(), "${board_id}", config_json) } else { json_put("{}".clone(), "${board_id}", config_json) }
+    let new_all = if old_all.len() > 0 { json_put(old_all, "${board_id}", config_json) } else { json_put("{}", "${board_id}", config_json) }
     json_put(session_text, "board_filter", new_all)
 }
 
-/// Django TaskFilter.save_board_filter: compare the whole normalized filter config and write
-/// nothing when it is identical.
+/// Saves a board’s filter config; compares the whole normalized config and writes nothing
+/// when it is identical.
 pub fn session_save_filter(session_text: str, board_id: i64, config_json: str) -> str {
     session_board_config(session_text, board_id, config_json)
 }
 
-/// Remove a key from a JSON object, keeping the other keys (Django deletes _messages when used up).
+/// Remove a key from a JSON object, keeping the other keys. Drawing a page removes
+/// `_messages` this way once they have been shown.
 pub fn json_without(text: str, key: str) -> str {
-    let .Some(.Object { keys, values }) = parse_json(text.clone()) else { return text.clone() }
+    let .Some(.Object { keys, values }) = parse_json(text) else { return text.clone() }
     let out: Vec<str> = []
     for i in 0..keys.len() {
         if keys[i] != key { out.push("${json_quote(keys[i].clone(), false)}:${json_encode_value(values[i].clone(), false)}") }
@@ -87,7 +72,7 @@ pub fn json_without(text: str, key: str) -> str {
 fn trim_space(s: str) -> str { vsuite.trim(s) }
 
 fn session_scope(config_text: str) -> str {
-    let .Some(doc) = parse_json(config_text.clone()) else { return "" }
+    let .Some(doc) = parse_json(config_text) else { return "" }
     let raw = str_arg(doc, "project", "")
     let t = trim_space(raw)
     if t == "inbox" { return "inbox" }
@@ -96,35 +81,45 @@ fn session_scope(config_text: str) -> str {
     t
 }
 
-fn new_count(rows: Vec<cf.Row>, pid: i64) -> i64 {
+fn new_count(rows: Vec<SidebarCountRow>, pid: i64) -> i64 {
     for r in rows {
-        if r.is_null("project_id") {
-            if pid == 0 { return r.int("n") }
-        } else if r.int("project_id") == pid {
-            return r.int("n")
+        match r.project_id {
+            .None => if pid == 0 { return r.n },
+            .Some(p) => if p == pid { return r.n },
         }
     }
     0
 }
 
-fn sort_spaces(items: Vec<ViewWorkspace>) -> Vec<ViewWorkspace> {
-    let keys: Vec<Keyed> = []
-    for i in 0..items.len() {
-        let a_kind = if items[i].kind == "personal" { "0".clone() } else { "1".clone() }
-        keys.push(Keyed { idx: i.to_i64(), k1: a_kind, k2: lower_unicode(items[i].name.clone()), id: items[i].ws_id })
-    }
-    let out: Vec<ViewWorkspace> = []
-    for idx in keyed_order(keys) { out.push(items[idx.to_u64()].clone()) }
+/// Project order: by lowercased name in the same collation as my_work_projects.
+fn sort_projects(items: Vec<NavProject>) -> Vec<NavProject> {
+    let keys: Vec<MyWorkName> = []
+    for i in 0..items.len() { keys.push(MyWorkName { id: i.to_i64(), key: collate_key(items[i].name.clone()) }) }
+    keys.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key, items[a.id.to_u64()].id, b.key, items[b.id.to_u64()].id) }
+    let out: Vec<NavProject> = []
+    for k in keys { out.push(items[k.id.to_u64()].clone()) }
     out
 }
 
-/// Project.Meta: by Lower("name") in Postgres' collation, the same order as my_work_projects.
-fn sort_projects(items: Vec<SidebarProject>) -> Vec<SidebarProject> {
+fn sort_saved_filters(rows: Vec<SavedFilterRow>) -> Vec<SavedFilterRow> {
     let keys: Vec<MyWorkName> = []
-    for i in 0..items.len() { keys.push(MyWorkName { id: i.to_i64(), key: collate_key(items[i].name.clone()) }) }
-    keys.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key.clone(), items[a.id.to_u64()].id, b.key.clone(), items[b.id.to_u64()].id) }
-    let out: Vec<SidebarProject> = []
-    for k in keys { out.push(items[k.id.to_u64()].clone()) }
+    for i in 0..rows.len() { keys.push(MyWorkName { id: i.to_i64(), key: sort_key(rows[i].name.clone()) }) }
+    keys.sort_by { (a: MyWorkName, b: MyWorkName) -> std.Ordering => name_order(a.key, rows[a.id.to_u64()].id, b.key, rows[b.id.to_u64()].id) }
+    let out: Vec<SavedFilterRow> = []
+    for k in keys { out.push(rows[k.id.to_u64()].clone()) }
+    out
+}
+
+fn sort_page_users(rows: Vec<PageUserRow>) -> Vec<PageUserRow> {
+    let keys: Vec<Keyed> = []
+    for i in 0..rows.len() {
+        keys.push(Keyed {
+            idx: i.to_i64(), k1: sort_key(rows[i].kind.clone()),
+            k2: sort_key(rows[i].display_name.clone()), id: rows[i].id,
+        })
+    }
+    let out: Vec<PageUserRow> = []
+    for idx in keyed_order(keys) { out.push(rows[idx.to_u64()].clone()) }
     out
 }
 
@@ -138,479 +133,376 @@ pub fn cmp_utf8(a: str, b: str) -> i64 {
     if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
 }
 
-fn task_from_row(r: cf.Row) -> ViewTask {
-    let due_date: str = if r.is_null("due_date") { "".clone() } else { r.text("due_date") }
-    let due_time: str = if r.is_null("due_time") { "".clone() } else { r.text("due_time") }
-    let completed_at: str = if r.is_null("completed_at") { "".clone() } else { r.text("completed_at") }
-    let rec: i64 = if r.is_null("recurrence_days") { 0 } else { r.int("recurrence_days") }
-    let fv = r.text("field_values")
-    let fr = r.text("field_reasons")
+fn task_from_row(r: PageTaskRow) -> ViewTask {
+    let due_date = match r.due_date.clone() { .Some(s) => s, .None => "" }
+    let due_time = match r.due_time.clone() { .Some(s) => s, .None => "" }
+    let completed_at = match r.completed_at.clone() { .Some(s) => s, .None => "" }
+    let rec = r.recurrence_days ?? 0
     ViewTask {
-        id: r.int("id"), title: r.text("title"), notes: r.text("notes"), status: r.text("status"),
-        order: r.int("ord"), due_date: due_date, due_time: due_time,
-        tags: view_tags(r.text("tags")),
-        created_at: r.text("created_at"), updated_at: r.text("updated_at"),
+        id: r.id, title: r.title.clone(), notes: r.notes.clone(), status: r.status.clone(),
+        order: r.order, due_date, due_time,
+        tags: view_tags(r.tags),
+        created_at: r.created_at.clone(), updated_at: r.updated_at.clone(),
         completed: completed_at.len() > 0, completed_at: completed_at,
-        previous_status: r.text("previous_status"), recurrence_days: rec,
-        recurrence_from: r.text("recurrence_from"),
-        project_id: if r.is_null("project_id") { 0 } else { r.int("project_id") },
-        assignee_id: if r.is_null("assignee_id") { 0 } else { r.int("assignee_id") },
-        field_values: if fv.len() > 0 { fv } else { "{}".clone() },
-        field_reasons: if fr.len() > 0 { fr } else { "{}".clone() },
-        blocker_count: r.int("blocker_count"), attach_count: r.int("attach_count"),
+        previous_status: r.previous_status.clone(), recurrence_days: rec,
+        recurrence_from: r.recurrence_from.clone(),
+        project_id: r.project_id ?? 0,
+        assignee_id: r.assignee_id ?? 0,
+        field_values: if r.field_values.len() > 0 { r.field_values.clone() } else { "{}" },
+        field_reasons: if r.field_reasons.len() > 0 { r.field_reasons.clone() } else { "{}" },
+        blocker_count: r.blocker_count, attach_count: r.attach_count,
     }
 }
 
 /// Task JSON sent to the Worker. Notes are left out of every Board/List payload
 /// (they are never rendered there and can be very large); the object applies q
 /// against notes itself before returning rows.
-fn view_task_json(t: ViewTask) -> str {
-    let tags: Vec<str> = []
-    for tag in t.tags.clone() { tags.push(json_str(tag)) }
-    let tag_array = "[${std.text.join(tags, ",")}]"
-    json_obj([
-        ("id", json_num(t.id)), ("title", json_str(t.title.clone())),
-        ("notes", json_str("")), ("status", json_str(t.status.clone())),
-        ("order", json_num(t.order)),
-        ("due_date", if t.due_date.len() > 0 { json_str(t.due_date.clone()) } else { json_null() }),
-        ("due_time", if t.due_time.len() > 0 { json_str(t.due_time.clone()) } else { json_null() }),
-        ("tags", json_str(tag_array)),
-        ("created_at", json_str(t.created_at.clone())),
-        ("updated_at", json_str(t.updated_at.clone())),
-        ("completed_at", if t.completed_at.len() > 0 { json_str(t.completed_at.clone()) } else { json_null() }),
-        ("previous_status", json_str(t.previous_status.clone())),
-        ("recurrence_days", json_num(t.recurrence_days)),
-        ("recurrence_from", json_str(t.recurrence_from.clone())),
-        ("project_id", json_num(t.project_id)), ("assignee_id", json_num(t.assignee_id)),
-        ("field_values", json_str(t.field_values.clone())),
-        ("field_reasons", json_str(t.field_reasons.clone())),
-        ("blocker_count", json_num(t.blocker_count)),
-        ("attach_count", json_num(t.attach_count)),
-    ])
+fn page_task_from_view(t: ViewTask) -> PageTask {
+    PageTask {
+        id: t.id, title: t.title.clone(), notes: "", status: t.status.clone(), order: t.order,
+        due_date: if t.due_date.len() > 0 { .Some(t.due_date.clone()) } else { .None },
+        due_time: if t.due_time.len() > 0 { .Some(t.due_time.clone()) } else { .None },
+        tags: std.json.encode<Vec<str>>(t.tags.clone()),
+        created_at: t.created_at.clone(), updated_at: t.updated_at.clone(),
+        completed_at: if t.completed_at.len() > 0 { .Some(t.completed_at.clone()) } else { .None },
+        previous_status: t.previous_status.clone(), recurrence_days: t.recurrence_days,
+        recurrence_from: t.recurrence_from.clone(), project_id: t.project_id, assignee_id: t.assignee_id,
+        field_values: if t.field_values.len() > 0 { t.field_values.clone() } else { "{}" },
+        field_reasons: if t.field_reasons.len() > 0 { t.field_reasons.clone() } else { "{}" },
+        blocker_count: t.blocker_count, attach_count: t.attach_count,
+    }
 }
 
-fn field_token_sql(key: str) -> str {
-    let path = "'$.${key}'"
-    "(CASE WHEN json_type(t.field_values, ${path}) IS NULL THEN '' WHEN json_type(t.field_values, ${path}) = 'true' THEN 'yes' WHEN json_type(t.field_values, ${path}) = 'false' THEN 'False' WHEN json_type(t.field_values, ${path}) IN ('integer','real') THEN CAST(json_extract(t.field_values, ${path}) AS TEXT) WHEN json_type(t.field_values, ${path}) = 'text' THEN json_extract(t.field_values, ${path}) ELSE '' END)"
+fn page_auth_false() -> str {
+    std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, auth: .Some(false) })
 }
 
-fn project_sql(project: str, where: str, params: Vec<cf.Value>) -> (str, Vec<cf.Value>) {
-    let out = where.clone()
-    let ps = params.clone()
-    if project == "inbox" {
-        out = "${out} AND t.project_id IS NULL"
-    } else if project.len() > 0 {
-        let pid: i64 = try { std.num.parse_i64(project.clone())? } catch { _ => 0 }
-        out = "${out} AND t.project_id = ?"
-        ps.push(int_value(pid))
-    }
-    (out, ps)
+fn page_not_found() -> str {
+    std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, status: .Some(404) })
 }
 
-/// Filter and order in the object: scope stats and menu tags are small aggregate
-/// queries; only matching tasks (without notes) cross to the Worker, already sorted.
-fn query_tasks(o: cf.Durable, ws: i64, filter: TaskFilter, today: str, is_list: bool, only_task: i64 = 0) -> (Vec<cf.Row>, i64, i64, Vec<str>) needs { cf.Storage } fails { cf.BindingError } {
-    let (scope_sql, scope_params) = project_sql(filter.project.clone(), if only_task > 0 { "t.id = ? AND +t.workspace_id = ? AND t.is_archived = 0" } else { "t.workspace_id = ? AND t.is_archived = 0" }, if only_task > 0 { [int_value(only_task), int_value(ws)] } else { [int_value(ws)] })
-    let srows = o.sql("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN t.completed_at IS NOT NULL THEN 1 ELSE 0 END),0) AS done FROM tasks_task t WHERE ${scope_sql}", scope_params.clone())?
-    let mut_total: i64 = 0
-    let mut_done: i64 = 0
-    if srows.len() > 0 {
-        mut_total = srows[0].int("n")
-        mut_done = srows[0].int("done")
-    }
-    let tagrows = o.sql("SELECT DISTINCT je.value AS tag FROM tasks_task t, json_each(t.tags) je WHERE ${scope_sql} ORDER BY je.value", scope_params.clone())?
-    let scope_tags: Vec<str> = []
-    for r in tagrows { scope_tags.push(r.text("tag")) }
-
-    let mut_where = "${scope_sql}".clone()
-    let params: Vec<cf.Value> = []
-    for p in scope_params { params.push(p.clone()) }
-    if is_list && !filter.show_done { mut_where = "${mut_where} AND t.completed_at IS NULL" }
-
-    // Inclusive tags (AND) / excluded tags (OR) when parameter budget allows; the
-    // object-side filter_matches below is always the final exact check.
-    if filter.tags.len() > 0 && params.len() + filter.tags.len() < 90 {
-        for tag in filter.tags.clone() {
-            mut_where = "${mut_where} AND EXISTS (SELECT 1 FROM json_each(t.tags) WHERE json_each.value = ?)"
-            params.push(text_value(tag.clone()))
-        }
-    }
-    if filter.exclude_tags.len() > 0 && params.len() + filter.exclude_tags.len() < 90 {
-        for tag in filter.exclude_tags.clone() {
-            mut_where = "${mut_where} AND NOT EXISTS (SELECT 1 FROM json_each(t.tags) WHERE json_each.value = ?)"
-            params.push(text_value(tag.clone()))
-        }
-    }
-    if filter.due.len() > 0 {
-        let due_parts: Vec<str> = []
-        let week_end = date_add_days(today.clone(), 7)
-        for d in filter.due.clone() {
-            if d == "overdue" {
-                due_parts.push("(t.due_date IS NOT NULL AND t.due_date < ?)".clone())
-                params.push(text_value(today.clone()))
-            } else if d == "today" {
-                due_parts.push("t.due_date = ?".clone())
-                params.push(text_value(today.clone()))
-            } else if d == "this_week" {
-                due_parts.push("(t.due_date IS NOT NULL AND t.due_date >= ? AND t.due_date <= ?)".clone())
-                params.push(text_value(today.clone()))
-                params.push(text_value(week_end.clone()))
-            }
-        }
-        if due_parts.len() > 0 { mut_where = "${mut_where} AND (${std.text.join(due_parts, " OR ")})" }
-    }
-    for pair in filter.fields.clone() {
-        if params.len() + pair.1.len() >= 90 { continue }
-        let expr = field_token_sql(pair.0.clone())
-        let vals: Vec<str> = []
-        for v in pair.1.clone() {
-            vals.push("?".clone())
-            params.push(text_value(v.clone()))
-        }
-        if vals.len() > 0 { mut_where = "${mut_where} AND ${expr} IN (${std.text.join(vals, ", ")})" }
-    }
-    if filter.q.len() > 0 && params.len() + 2 < 95 {
-        let mut_ascii = true
-        for b in std.bytes.of_str(filter.q.clone()) { if b >= 128 { mut_ascii = false } }
-        if mut_ascii {
-            let pat = "%${lower_unicode(filter.q.clone())}%"
-            mut_where = "${mut_where} AND (LOWER(t.title) LIKE ? OR LOWER(t.notes) LIKE ?)"
-            params.push(text_value(pat.clone()))
-            params.push(text_value(pat.clone()))
-        }
-    }
-    let sql = "SELECT t.id AS id, t.title AS title, t.notes AS notes, t.status AS status, t.\"order\" AS ord, t.due_date AS due_date, t.due_time AS due_time, t.tags AS tags, t.created_at AS created_at, t.updated_at AS updated_at, t.completed_at AS completed_at, t.previous_status AS previous_status, t.recurrence_days AS recurrence_days, t.recurrence_from AS recurrence_from, t.project_id AS project_id, t.assignee_id AS assignee_id, t.field_values AS field_values, t.field_reasons AS field_reasons, COALESCE(dep.c, 0) AS blocker_count, COALESCE(att.c, 0) AS attach_count FROM tasks_task t LEFT JOIN (SELECT d.blocked_id AS id, COUNT(*) AS c FROM tasks_taskdependency d JOIN tasks_task b ON b.id = d.blocker_id WHERE b.workspace_id = ? AND b.is_archived = 0 AND b.completed_at IS NULL GROUP BY d.blocked_id) dep ON dep.id = t.id LEFT JOIN (SELECT a.task_id AS id, COUNT(*) AS c FROM attachments_attachment a JOIN tasks_task ta ON ta.id = a.task_id WHERE ta.workspace_id = ? GROUP BY a.task_id) att ON att.id = t.id WHERE ${mut_where} ORDER BY t.\"order\", t.created_at, t.id"
-    let all_params: Vec<cf.Value> = [int_value(ws), int_value(ws)]
-    for p in params { all_params.push(p.clone()) }
-    let rows = o.sql(sql, all_params)?
-    (rows, mut_total, mut_done, scope_tags)
+struct PageViewer {
+    pub key: str = ""
+    pub sess_raw: str = ""
+    pub sess_doc: std.json.Value = .Null
+    pub uid: i64 = 0
+    pub username: str = ""
+    pub display_name: str = ""
+    pub avatar_url: str = ""
+    pub timezone: str = ""
+    pub kind: str = ""
+    pub is_agent: bool = false
 }
 
-pub fn web_page(o: cf.Durable, args_json: str) -> str needs { cf.Storage } fails { cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let page = str_arg(args.clone(), "page", "")
-    let query = str_arg(args.clone(), "query", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let ws_header = vsuite.trim(str_arg(args.clone(), "workspace_header", ""))
-    if token.len() == 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token.clone())))
-    let srows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ?", [text_value(key.clone())])?
-    if srows.len() == 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let sess_raw = srows[0].text("session_data")
-    let inv = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS old", [text_value(srows[0].text("expire_date")), text_value(now_iso.clone())])?
-    if inv.len() > 0 && inv[0].int("old") != 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let .Some(sess_doc) = parse_json(sess_raw.clone()) else { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let uid = i64_arg(sess_doc.clone(), "user_id", 0)
-    if uid <= 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let urows = o.sql("SELECT id, password, username, display_name, avatar_url, is_active, kind, parent_id, timezone FROM users_user WHERE id = ?", [int_value(uid)])?
-    if urows.len() == 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let u = urows[0].clone()
-    if u.int("is_active") == 0 { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let is_agent = u.text("kind") == "agent"
+fn load_page_viewer(o: cf.Durable, args: std.json.Value) -> Option<PageViewer> needs { sql.Db } fails { sql.Error } {
+    let token = str_arg(args, "token", "")
+    if token.len() == 0 { return .None }
+    let now_iso = str_arg(args, "now_iso", "")
+    let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let .Some(srow) = page_session(key)? else { return .None }
+    let sess_raw = srow.session_data
+    if page_session_expired(srow.expire_date, now_iso)? { return .None }
+    let .Some(sess_doc) = parse_json(sess_raw) else { return .None }
+    let uid = i64_arg(sess_doc, "user_id", 0)
+    if uid <= 0 { return .None }
+    let .Some(u) = page_user(uid)? else { return .None }
+    if !u.is_active { return .None }
+    .Some(PageViewer {
+        key: key, sess_raw: sess_raw, sess_doc: sess_doc, uid: uid,
+        username: u.username.clone(), display_name: u.display_name.clone(),
+        avatar_url: u.avatar_url.clone(), timezone: u.timezone.clone(),
+        kind: u.kind.clone(), is_agent: u.kind == "agent",
+    })
+}
 
+fn page_spaces_for(o: cf.Durable, uid: i64) -> Vec<ViewWorkspace> needs { sql.Db } fails { sql.Error } {
     // Memberships: an agent acts in its parent's workspaces, at most as member.
     // The rules themselves live only in workspaces_of / resolve_active_workspace.
-    let shared_spaces = workspaces_of(o, uid)?
+    let shared_spaces = workspaces_of(uid)?
     let spaces: Vec<ViewWorkspace> = []
     for i in 0..shared_spaces.len() {
         let s = shared_spaces[i].clone()
         spaces.push(ViewWorkspace { ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write })
     }
-    let sorted_spaces = sort_spaces(spaces)
-    if sorted_spaces.len() == 0 { return json_obj([("ok", "false"), ("status", "404")]) }
+    sort_spaces(spaces)
+}
 
-    let mut_sess = sess_raw.clone()
-    let stored_raw = str_arg(sess_doc.clone(), "active_workspace_id", "")
-    let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
-    let active = resolve_active_workspace(o, uid, ws_header.clone(), stored)?
-    if !active.found || active.ws_id <= 0 { return json_obj([("ok", "false"), ("status", "404")]) }
-    let snapshot = value_bool(json_at(args.clone(), "snapshot")) ?? false
-    let target_ws = i64_arg(args.clone(), "target_workspace_id", 0)
-    let mut_active = active.ws_id
-    let mut_role = active.role.clone()
-    let mut_can_write = active.can_write
-    let mut_can_admin = active.can_admin
-    let active_ws_name = active.name.clone()
-    let active_kind = active.kind.clone()
-    if target_ws > 0 && target_ws != active.ws_id {
-        for sp in sorted_spaces.clone() {
-            if sp.ws_id == target_ws {
-                mut_active = sp.ws_id
-                mut_role = sp.role.clone()
-            }
-        }
-    }
-    if active.changed && ws_header.len() == 0 {
-        mut_sess = json_put(mut_sess, "active_workspace_id", json_num(active.ws_id))
-    }
-
-    let brows = o.sql("SELECT id, name FROM boards_board WHERE workspace_id = ? LIMIT 1", [int_value(mut_active)])?
-    if brows.len() == 0 { return json_obj([("ok", "false"), ("status", "404")]) }
-    let board_id = brows[0].int("id")
-    let board_name = brows[0].text("name")
-
+fn page_board_filter(sess_doc: std.json.Value, board_id: i64) -> str {
     // Session board filter config for this board.
-    let bf_raw = {
-        let mut_text = "{}".clone()
-        match json_find(sess_doc.clone(), "board_filter") {
-            .Some(bf) => match json_find(bf, "${board_id}") {
-                .Some(cfg) => { mut_text = json_encode_value(cfg, false) },
-                .None => {},
-            },
+    let cfg_text = "{}"
+    match json_find(sess_doc, "board_filter") {
+        .Some(bf) => match json_find(bf, "${board_id}") {
+            .Some(cfg) => { cfg_text = json_encode_value(cfg, false) },
             .None => {},
-        }
-        mut_text
+        },
+        .None => {},
     }
-    let mut_filter_cfg = bf_raw.clone()
-    if page == "list" && query.len() >= 0 {
-        // ?q= searches this workspace's list and is saved in this board's session filter.
-        // Other boards' filters and unknown keys stay untouched; identical config writes nothing.
-        let pairs = query_pairs(query.clone())
-        let mut_has_q = false
-        let mut_q = ""
-        for p in pairs {
-            if p.key == "q" { mut_has_q = true; mut_q = vsuite.trim(p.val.clone()) }
+    cfg_text
+}
+
+/// ?q= searches this workspace's list and is saved in this board's session filter.
+/// Other boards' filters and unknown keys stay untouched; identical config writes nothing.
+fn page_list_query(session_text: str, filter_cfg: str, board_id: i64, query: str) -> (str, str) {
+    let pairs = query_pairs(query)
+    let has_q = false
+    let query_text = ""
+    for p in pairs {
+        if p.key == "q" { has_q = true; query_text = vsuite.trim(p.val) }
+    }
+    if !has_q { return (session_text.clone(), filter_cfg.clone()) }
+    let old_filter = filter_from_text(filter_cfg)
+    let new_filter = filter_with_q(old_filter, query_text)
+    let new_cfg = filter_to_config(new_filter)
+    let old_sess = session_text.clone()
+    // Saves the whole normalized config, not just q; the filter only changes when it differs.
+    let next_sess = session_board_config(session_text, board_id, new_cfg)
+    if next_sess != old_sess { return (next_sess, new_cfg) }
+    (next_sess, filter_cfg.clone())
+}
+
+struct PageOpen {
+    pub spaces: Vec<ViewWorkspace> = []
+    pub active: ActiveWorkspace = ActiveWorkspace {}
+    pub board_ws: i64 = 0
+    pub board_id: i64 = 0
+    pub board_name: str = ""
+    pub session_changed: bool = false
+    pub filter_cfg: str = ""
+    pub on_page: bool = false
+    pub shown_scope: str = ""
+    pub current_project: Option<ViewProject> = .None
+    pub messages: Vec<str> = []
+}
+
+fn open_page(o: cf.Durable, args: std.json.Value, viewer: PageViewer) -> Option<PageOpen> needs { sql.Db } fails { sql.Error } {
+    let spaces = page_spaces_for(o, viewer.uid)?
+    if spaces.len() == 0 { return .None }
+    let page = str_arg(args, "page", "")
+    let query = str_arg(args, "query", "")
+    let ws_header = vsuite.trim(str_arg(args, "workspace_header", ""))
+    let stored_raw = str_arg(viewer.sess_doc, "active_workspace_id", "")
+    let stored: i64 = if stored_raw.len() > 0 { try { std.num.parse_i64(stored_raw)? } catch { _ => 0 } } else { 0 }
+    let active = resolve_active_workspace(viewer.uid, ws_header, stored)?
+    if !active.found || active.ws_id <= 0 { return .None }
+    let snapshot = value_bool(json_at(args, "snapshot")) ?? false
+    let target_ws = i64_arg(args, "target_workspace_id", 0)
+    let board_ws = active.ws_id
+    if target_ws > 0 && target_ws != active.ws_id {
+        for sp in spaces.clone() {
+            if sp.ws_id == target_ws { board_ws = sp.ws_id }
         }
-        if mut_has_q {
-            let old_filter = filter_from_text(mut_filter_cfg.clone())
-            let new_filter = filter_with_q(old_filter, mut_q)
-            let new_cfg = filter_to_config(new_filter)
-            // Django saves the whole normalized config, not just q; only when it differs.
-            let old_sess = mut_sess.clone()
-            mut_sess = session_board_config(mut_sess, board_id, new_cfg.clone())
-            if mut_sess != old_sess { mut_filter_cfg = new_cfg }
-        }
+    }
+    let sess_text = viewer.sess_raw.clone()
+    if active.changed && ws_header.len() == 0 {
+        sess_text = json_put(sess_text, "active_workspace_id", json_num(active.ws_id))
+    }
+    let .Some(board) = page_board(board_ws)? else { return .None }
+    let board_id = board.id
+    let board_name = board.name
+    let filter_cfg = page_board_filter(viewer.sess_doc, board_id)
+    if page == "list" {
+        let (sess_after_q, cfg_after_q) = page_list_query(sess_text, filter_cfg, board_id, query)
+        sess_text = sess_after_q
+        filter_cfg = cfg_after_q
     }
     // Board/List call remember_view; set when changed.
-    let last_view = str_arg(sess_doc.clone(), "vtodo_last_view", "")
+    let last_view = str_arg(viewer.sess_doc, "vtodo_last_view", "")
     if !snapshot && (page == "board" || page == "list") {
         if last_view != page {
-            mut_sess = json_put(mut_sess, "vtodo_last_view", json_str(page.clone()))
+            sess_text = json_put(sess_text, "vtodo_last_view", json_str(page))
         }
     }
-
-    // Messages are consumed when a page is drawn (Django's message storage marks them used).
-    let mut_messages: Vec<str> = []
-    match json_find(sess_doc.clone(), "_messages") {
+    // Messages are shown once: drawing a page uses them up.
+    let flash_messages: Vec<str> = []
+    match json_find(viewer.sess_doc, "_messages") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let txt = str_arg(items[i].clone(), "message", "")
-                mut_messages.push(json_str(txt))
+                flash_messages.push(txt)
             }
         },
         _ => {},
     }
-    if !snapshot && mut_messages.len() > 0 { mut_sess = json_without(mut_sess.clone(), "_messages") }
-
+    if !snapshot && flash_messages.len() > 0 { sess_text = json_without(sess_text, "_messages") }
     // Persist session only if changed.
-    let session_changed = mut_sess != sess_raw
-    if session_changed {
-        o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [text_value(mut_sess.clone()), text_value(key.clone())])?
-    }
+    let session_changed = sess_text != viewer.sess_raw
+    if session_changed { update_session_data(viewer.key, sess_text)? }
 
     // Current project scope (from the filter we will render with).
-    let scope = session_scope(mut_filter_cfg.clone())
+    let scope = session_scope(filter_cfg)
     let on_page = page == "board" || page == "list"
-    let mut_current_project_json = "null".clone()
-    let mut_project_scope = if on_page { scope.clone() } else { "" }
-    if mut_project_scope.len() > 0 {
-        let is_digits = mut_project_scope != "inbox"
-        let _ = is_digits
-        if mut_project_scope != "inbox" {
-            let pid: i64 = try { std.num.parse_i64(mut_project_scope.clone())? } catch { _ => 0 }
-            let pr = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ? AND id = ? LIMIT 1", [int_value(mut_active), int_value(pid)])?
-            if pr.len() > 0 {
-                let p = pr[0].clone()
-                mut_current_project_json = json_obj([
-                    ("id", json_num(p.int("id"))), ("name", json_str(p.text("name"))),
-                    ("color", json_str(p.text("color"))),
-                    ("is_archived", json_bool(p.int("is_archived") != 0)),
-                ])
-            } else {
-                mut_project_scope = ""
-            }
+    let shown_scope = if on_page { scope.clone() } else { "" }
+    let shown_project: Option<ViewProject> = .None
+    if shown_scope.len() > 0 && shown_scope != "inbox" {
+        let pid: i64 = try { std.num.parse_i64(shown_scope)? } catch { _ => 0 }
+        match project_by_workspace(pid, board_ws)? {
+            .Some(p) => {
+                shown_project = .Some(ViewProject { id: p.id, name: p.name.clone(), color: p.color.clone(), is_archived: p.is_archived })
+            },
+            .None => { shown_scope = "" },
         }
     }
+    .Some(PageOpen {
+        spaces: spaces, active: active, board_ws: board_ws, board_id: board_id, board_name: board_name,
+        session_changed: session_changed, filter_cfg: filter_cfg, on_page: on_page,
+        shown_scope: shown_scope, current_project: shown_project, messages: flash_messages,
+    })
+}
 
-    // Build sidebar project nav per workspace in two aggregate reads total
-    // (projects and open-task counts), instead of two queries per workspace.
-    let ws_list: Vec<str> = []
-    for sp in sorted_spaces.clone() { ws_list.push(json_num(sp.ws_id)) }
-    let ws_params: Vec<cf.Value> = [text_value(json_list(ws_list))]
-    let ws_in = "SELECT value FROM json_each(?)"
-    let all_projects = o.sql("SELECT workspace_id, id, name, color, is_archived FROM tasks_project WHERE is_archived = 0 AND workspace_id IN (${ws_in}) ORDER BY workspace_id, id", ws_params.clone())?
-    let all_counts = o.sql("SELECT t.workspace_id AS ws_id, t.project_id AS project_id, COUNT(*) AS n FROM tasks_task t LEFT JOIN tasks_taskstatus st ON st.workspace_id = t.workspace_id AND st.slug = t.status WHERE t.workspace_id IN (${ws_in}) AND t.is_archived = 0 AND t.completed_at IS NULL AND COALESCE(st.is_done, 0) = 0 GROUP BY t.workspace_id, t.project_id", ws_params.clone())?
-    let nav_parts: Vec<str> = []
-    for s in sorted_spaces.clone() {
-        let prows: Vec<cf.Row> = []
-        for i in 0..all_projects.len() { let r = all_projects[i].clone(); if r.int("workspace_id") == s.ws_id { prows.push(r) } }
-        let counts: Vec<cf.Row> = []
-        for i in 0..all_counts.len() { let r = all_counts[i].clone(); if r.int("ws_id") == s.ws_id { counts.push(r) } }
-        let plist: Vec<SidebarProject> = []
-        for i in 0..prows.len() {
-            let p = prows[i].clone()
-            let pid = p.int("id")
-            plist.push(SidebarProject {
-                id: pid, name: p.text("name"), color: p.text("color"),
-                is_archived: p.int("is_archived") != 0,
-                open_count: new_count(counts.clone(), pid),
-                is_current: on_page && s.ws_id == mut_active && mut_project_scope == "${pid}",
+/// Sidebar project nav per workspace in two aggregate reads total
+/// (projects and open-task counts), instead of two queries per workspace.
+fn page_nav_parts(spaces: Vec<ViewWorkspace>, board_ws: i64, on_page: bool, shown_scope: str) -> Vec<PageNavSpace> needs { sql.Db } fails { sql.Error } {
+    let ws_ids: Vec<i64> = []
+    for sp in spaces.clone() { ws_ids.push(sp.ws_id) }
+    let ids_json = std.json.encode<Vec<i64>>(ws_ids)
+    let all_projects = sidebar_projects(ids_json)?
+    let all_counts = sidebar_open_counts(ids_json)?
+    let nav_parts: Vec<PageNavSpace> = []
+    for s in spaces {
+        let prows: Vec<SidebarProjectRow> = []
+        for i in 0..all_projects.len() { let r = all_projects[i].clone(); if r.workspace_id == s.ws_id { prows.push(r) } }
+        let counts: Vec<SidebarCountRow> = []
+        for i in 0..all_counts.len() { let r = all_counts[i].clone(); if r.ws_id == s.ws_id { counts.push(r) } }
+        let plist: Vec<NavProject> = []
+        for p in prows {
+            plist.push(NavProject {
+                id: p.id, name: p.name.clone(), color: p.color.clone(),
+                open_count: new_count(counts, p.id),
+                is_current: on_page && s.ws_id == board_ws && shown_scope == "${p.id}",
             })
         }
         let sorted_p = sort_projects(plist)
-        let p_html: Vec<str> = []
-        for p in sorted_p {
-            p_html.push(json_obj([
-                ("id", json_num(p.id)), ("name", json_str(p.name)), ("color", json_str(p.color)),
-                ("open_count", json_num(p.open_count)), ("is_current", json_bool(p.is_current)),
-            ]))
-        }
-        let here = on_page && s.ws_id == mut_active
-        let nav_space = json_obj([
-            ("ws_id", json_num(s.ws_id)), ("name", json_str(s.name.clone())), ("kind", json_str(s.kind.clone())),
-            ("can_write", json_bool(s.can_write)),
-            ("projects", json_list(p_html)),
-            ("inbox_count", json_num(new_count(counts.clone(), 0))),
-            ("all_current", json_bool(here && mut_project_scope == "")),
-            ("inbox_current", json_bool(here && mut_project_scope == "inbox")),
-        ])
-        nav_parts.push(nav_space.clone())
+        let here = on_page && s.ws_id == board_ws
+        nav_parts.push(PageNavSpace {
+            ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), can_write: s.can_write,
+            projects: sorted_p, inbox_count: new_count(counts, 0),
+            all_current: here && shown_scope == "", inbox_current: here && shown_scope == "inbox",
+        })
     }
+    nav_parts
+}
 
-    // Saved views for this board.
-    let sfrows = sort_rows(o.sql("SELECT id, name, filter_config FROM boards_savedfilter WHERE board_id = ?", [int_value(board_id)])?, "name".clone(), false, "".clone(), false)
-    let saved_parts: Vec<str> = []
+fn page_saved_parts(board_id: i64) -> Vec<PageSavedFilter> needs { sql.Db } fails { sql.Error } {
+    let sfrows = sort_saved_filters(page_saved_filters(board_id)?)
+    let out: Vec<PageSavedFilter> = []
     for r in sfrows {
-        saved_parts.push(json_obj([
-            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("filter_config", json_str(r.text("filter_config"))),
-        ]))
+        out.push(PageSavedFilter { id: r.id, name: r.name.clone(), filter_config: r.filter_config.clone() })
     }
+    out
+}
 
-    // Statuses, custom fields and people.
-    let strows = o.sql("SELECT id, name, slug, \"order\", color, is_done FROM tasks_taskstatus WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(active.ws_id)])?
-    let st_parts: Vec<str> = []
+struct PageLists {
+    pub statuses: Vec<ViewStatus> = []
+    pub fields_json: Vec<FieldJson> = []
+    pub fields: Vec<ViewField> = []
+    pub users_json: Vec<UserJson> = []
+    pub users: Vec<ViewUser> = []
+    pub projects: Vec<ViewProject> = []
+}
+
+fn page_lists(active_ws: i64, board_ws: i64) -> PageLists needs { sql.Db } fails { sql.Error } {
     let st_typed: Vec<ViewStatus> = []
-    for i in 0..strows.len() {
-        let r = strows[i].clone()
-        st_parts.push(json_obj([
-            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("slug", json_str(r.text("slug"))), ("order", json_num(r.int("order"))),
-            ("color", json_str(r.text("color"))), ("is_done", json_bool(r.int("is_done") != 0)),
-        ]))
-        st_typed.push(ViewStatus { id: r.int("id"), name: r.text("name"), slug: r.text("slug"), order: r.int("order"), color: r.text("color"), is_done: r.int("is_done") != 0 })
-    }
-    let frows = o.sql("SELECT id, name, kind, options, ask_reason, \"order\" FROM tasks_taskfield WHERE workspace_id = ? ORDER BY \"order\", id", [int_value(mut_active)])?
-    let f_parts: Vec<str> = []
+    for r in catalog_statuses(active_ws)? { st_typed.push(status_out(r)) }
+    let f_parts: Vec<FieldJson> = []
     let f_typed: Vec<ViewField> = []
-    for i in 0..frows.len() {
-        let r = frows[i].clone()
-        f_parts.push(json_obj([
-            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("kind", json_str(r.text("kind"))), ("options", json_str(r.text("options"))),
-            ("ask_reason", json_bool(r.int("ask_reason") != 0)), ("order", json_num(r.int("order"))),
-        ]))
-        f_typed.push(ViewField { id: r.int("id"), name: r.text("name"), kind: r.text("kind"), options: view_options(r.text("options")), ask_reason: r.int("ask_reason") != 0, order: r.int("order") })
+    for r in field_rows_of(board_ws)? {
+        f_parts.push(FieldJson { id: r.id, name: r.name.clone(), kind: r.kind.clone(), options: r.options.clone(), ask_reason: r.ask_reason, order: r.order })
+        f_typed.push(ViewField { id: r.id, name: r.name.clone(), kind: r.kind.clone(), options: view_options(r.options), ask_reason: r.ask_reason, order: r.order })
     }
-    let urows2 = sort_rows(o.sql("SELECT DISTINCT u.id AS id, u.username AS username, u.display_name AS display_name, u.kind AS kind, CASE WHEN (u.kind = 'human' AND EXISTS (SELECT 1 FROM workspaces_membership m WHERE m.workspace_id = ? AND m.user_id = u.id AND m.role IN ('owner','member'))) OR (u.kind = 'agent' AND EXISTS (SELECT 1 FROM workspaces_membership m WHERE m.workspace_id = ? AND m.user_id = u.parent_id AND m.role IN ('owner','member'))) THEN 1 ELSE 0 END AS assignable FROM users_user u WHERE u.is_active = 1 AND (u.id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member')) OR (u.kind = 'agent' AND u.parent_id IN (SELECT m.user_id FROM workspaces_membership m WHERE m.workspace_id = ? AND m.role IN ('owner','member'))) OR u.id IN (SELECT t.assignee_id FROM tasks_task t WHERE t.workspace_id = ? AND t.is_archived = 0 AND t.assignee_id IS NOT NULL) OR u.id IN (SELECT CAST(je.value AS INTEGER) FROM tasks_task t JOIN json_each(t.field_values) je JOIN tasks_taskfield tf ON tf.workspace_id = t.workspace_id AND ('f' || tf.id) = je.key WHERE t.workspace_id = ? AND t.is_archived = 0 AND tf.kind = 'person' AND CAST(je.value AS INTEGER) > 0))", [int_value(mut_active), int_value(mut_active), int_value(mut_active), int_value(mut_active), int_value(mut_active), int_value(mut_active)])?, "kind".clone(), false, "display_name".clone(), false)
-    let u_parts: Vec<str> = []
+    let u_parts: Vec<UserJson> = []
     let u_typed: Vec<ViewUser> = []
-    for i in 0..urows2.len() {
-        let r = urows2[i].clone()
-        u_parts.push(json_obj([
-            ("id", json_num(r.int("id"))), ("username", json_str(r.text("username"))),
-            ("display_name", json_str(r.text("display_name"))), ("kind", json_str(r.text("kind"))),
-            ("assignable", json_bool(r.int("assignable") != 0)),
-        ]))
-        u_typed.push(ViewUser { id: r.int("id"), username: r.text("username"), display_name: r.text("display_name"), kind: r.text("kind"), assignable: r.int("assignable") != 0 })
+    for r in sort_page_users(page_users(board_ws)?) {
+        u_parts.push(UserJson { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: r.assignable })
+        u_typed.push(ViewUser { id: r.id, username: r.username.clone(), display_name: r.display_name.clone(), kind: r.kind.clone(), assignable: r.assignable })
     }
-
     // Active workspace's projects (including archived for task chips).
-    let aprops = o.sql("SELECT id, name, color, is_archived FROM tasks_project WHERE workspace_id = ?", [int_value(mut_active)])?
-    let aprops_parts: Vec<str> = []
-    for i in 0..aprops.len() {
-        let r = aprops[i].clone()
-        aprops_parts.push(json_obj([
-            ("id", json_num(r.int("id"))), ("name", json_str(r.text("name"))),
-            ("color", json_str(r.text("color"))), ("is_archived", json_bool(r.int("is_archived") != 0)),
-        ]))
+    let aprops_parts: Vec<ViewProject> = []
+    for r in projects_of_workspace(board_ws, true)? {
+        aprops_parts.push(ViewProject { id: r.id, name: r.name.clone(), color: r.color.clone(), is_archived: r.is_archived })
     }
+    PageLists {
+        statuses: st_typed, fields_json: f_parts, fields: f_typed,
+        users_json: u_parts, users: u_typed, projects: aprops_parts,
+    }
+}
 
-    // The Worker's filter: the object filters and orders rows (SQL narrows on
-    // JSON tags/fields/due/project/q; Blood applies the exact final predicate),
-    // leaves notes out, and returns scope counts/tags as aggregate rows.
-    let today = str_arg(args.clone(), "today", now_iso[0..10].clone())
-    let app_filter = filter_from_text(mut_filter_cfg.clone())
-    let (raw_rows, total_tasks, done_tasks, scope_tags) = query_tasks(o, mut_active, app_filter.clone(), today.clone(), page == "list", i64_arg(args.clone(), "only_task", 0))?
-    let mut_tasks_final: Vec<ViewTask> = []
-    for i in 0..raw_rows.len() {
-        let t = task_from_row(raw_rows[i].clone())
-        if !filter_matches(app_filter.clone(), t.clone(), today.clone()) { continue }
+struct PageTaskListing {
+    pub total: i64 = 0
+    pub done: i64 = 0
+    pub scope_tags: Vec<str> = []
+    pub tasks: Vec<PageTask> = []
+}
+
+fn page_task_list(board_ws: i64, app_filter: TaskFilter, today: str, page: str, lists: PageLists) -> PageTaskListing needs { sql.Db } fails { sql.Error } {
+    // Filter and order in the object: scope stats and menu tags are small aggregate
+    // queries; only tasks in scope cross, filtered and sorted here. q reads notes, which
+    // are then left out of the Board/List payload.
+    let found = query_page_tasks(board_ws, app_filter, today, page == "list")?
+    let tasks_final: Vec<ViewTask> = []
+    for i in 0..found.tasks.len() {
+        let t = task_from_row(found.tasks[i].clone())
+        if !filter_matches(app_filter.clone(), t, today.clone()) { continue }
         if page == "list" && !app_filter.show_done && t.completed { continue }
-        mut_tasks_final.push(t.clone())
+        tasks_final.push(t)
     }
     if page == "list" || app_filter.sort != "manual" {
-        mut_tasks_final = sort_tasks(mut_tasks_final, app_filter.sort.clone(), app_filter.sort_dir.clone(), st_typed.clone(), u_typed.clone(), f_typed.clone())
+        tasks_final = sort_tasks(tasks_final, app_filter.sort, app_filter.sort_dir, lists.statuses, lists.users, lists.fields)
     }
-    let t_parts: Vec<str> = []
-    for i in 0..mut_tasks_final.len() { t_parts.push(view_task_json(mut_tasks_final[i].clone())) }
-    let scope_tag_json: Vec<str> = []
-    for tag in scope_tags.clone() { scope_tag_json.push(json_str(tag)) }
+    let t_parts: Vec<PageTask> = []
+    for i in 0..tasks_final.len() { t_parts.push(page_task_from_view(tasks_final[i].clone())) }
+    PageTaskListing { total: found.total, done: found.done, scope_tags: found.tags, tasks: t_parts }
+}
 
+fn page_is_admin(uid: i64, admin_emails: str) -> bool needs { sql.Db } fails { sql.Error } {
     // Site admin: a verified EmailIdentity whose email is in ADMIN_EMAILS.
-    let admin_raw = str_arg(args.clone(), "admin_emails", "")
     let admins: Vec<str> = []
-    for part in admin_raw.split(",") { let t = std.text.ascii_lower_str(vsuite.trim(part.clone())); if t.len() > 0 { admins.push(t.clone()) } }
-    let mut_is_admin = false
-    if admins.len() > 0 {
-        let erows = o.sql("SELECT email FROM emailauth_emailidentity WHERE user_id = ? AND verified = 1", [int_value(uid)])?
-        for r in erows {
-            let e = std.text.ascii_lower_str(r.text("email"))
-            for a in admins.clone() { if a == e { mut_is_admin = true } }
-        }
+    for part in admin_emails.split(",") {
+        let t = std.text.ascii_lower_str(vsuite.trim(part))
+        if t.len() > 0 { admins.push(t.clone()) }
     }
+    if admins.len() == 0 { return false }
+    let is_admin = false
+    for r in verified_email_identities(uid)? {
+        let e = std.text.ascii_lower_str(r.email)
+        for a in admins.clone() { if a == e { is_admin = true } }
+    }
+    is_admin
+}
 
-    let user_json = json_obj([
-        ("id", json_num(uid)), ("username", json_str(u.text("username"))),
-        ("display_name", json_str(u.text("display_name"))),
-        ("avatar_url", json_str(u.text("avatar_url"))),
-        ("timezone", json_str(u.text("timezone"))),
-        ("kind", json_str(u.text("kind"))), ("is_agent", json_bool(is_agent)),
-    ])
-    let active_ws_json = json_obj([
-        ("id", json_num(mut_active)), ("name", json_str(active_ws_name)),
-        ("kind", json_str(active_kind.clone())),
-    ])
-    let shell = json_obj([
-        ("project_nav", json_list(nav_parts)),
-        ("active_workspace", active_ws_json),
-        ("project_scope", json_str(mut_project_scope.clone())),
-        ("current_project", mut_current_project_json.clone()),
-        ("saved_filters", json_list(saved_parts)),
-        ("can_write_workspace", json_bool(mut_can_write)),
-        ("can_admin_workspace", json_bool(mut_can_admin)),
-        ("is_site_admin", json_bool(mut_is_admin)),
-        ("messages", json_list(mut_messages)),
-    ])
-    let page_json = json_obj([
-        ("kind", json_str(page.clone())),
-        ("board_id", json_num(board_id)), ("board_name", json_str(board_name)),
-        ("filter_config", json_str(mut_filter_cfg.clone())),
-        ("statuses", json_list(st_parts)),
-        ("fields", json_list(f_parts)),
-        ("users", json_list(u_parts)),
-        ("projects", json_list(aprops_parts)),
-        ("tasks", json_list(t_parts)),
-        ("precomputed", json_bool(true)),
-        ("total_tasks", json_num(total_tasks)),
-        ("done_tasks", json_num(done_tasks)),
-        ("scope_tags", json_list(scope_tag_json)),
-    ])
-    json_obj([
-        ("ok", "true"), ("auth", "true"), ("session_changed", json_bool(session_changed)),
-        ("user", user_json),
-        ("shell", shell),
-        ("page", page_json),
-    ])
+pub fn web_page(o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(args) = parse_json(args_json) else {
+        return std.json.encode<PageAnswerOut>(PageAnswerOut { ok: false, error: .Some("bad_json") })
+    }
+    let .Some(viewer) = load_page_viewer(o, args)? else { return page_auth_false() }
+    let .Some(open) = open_page(o, args, viewer)? else { return page_not_found() }
+    let lists = page_lists(open.active.ws_id, open.board_ws)?
+    let nav_parts = page_nav_parts(open.spaces, open.board_ws, open.on_page, open.shown_scope)?
+    let saved_parts = page_saved_parts(open.board_id)?
+    let today = str_arg(args, "today", str_arg(args, "now_iso", "")[0..10].clone())
+    let app_filter = filter_from_text(open.filter_cfg)
+    let listing = page_task_list(open.board_ws, app_filter, today, str_arg(args, "page", ""), lists)?
+    let is_admin = page_is_admin(viewer.uid, str_arg(args, "admin_emails", ""))?
+    let user_out = PageUserOut {
+        id: viewer.uid, username: viewer.username.clone(), display_name: viewer.display_name.clone(),
+        avatar_url: viewer.avatar_url.clone(), timezone: viewer.timezone.clone(), kind: viewer.kind.clone(),
+        is_agent: viewer.is_agent,
+    }
+    let shell = PageShellOut {
+        project_nav: nav_parts,
+        active_workspace: PageWorkspaceRef { id: open.board_ws, name: open.active.name.clone(), kind: open.active.kind.clone() },
+        project_scope: open.shown_scope.clone(), current_project: open.current_project,
+        saved_filters: saved_parts,
+        can_write_workspace: open.active.can_write, can_admin_workspace: open.active.can_admin,
+        is_site_admin: is_admin, messages: open.messages,
+    }
+    let page_out = PageDataOut {
+        kind: str_arg(args, "page", ""), board_id: open.board_id, board_name: open.board_name,
+        filter_config: open.filter_cfg, statuses: lists.statuses, fields: lists.fields_json, users: lists.users_json,
+        projects: lists.projects, tasks: listing.tasks, precomputed: true,
+        total_tasks: listing.total, done_tasks: listing.done, scope_tags: listing.scope_tags,
+    }
+    std.json.encode<PageAnswerOut>(PageAnswerOut {
+        ok: true, auth: .Some(true), session_changed: .Some(open.session_changed),
+        user: .Some(user_out), shell: .Some(shell), page: .Some(page_out),
+    })
 }

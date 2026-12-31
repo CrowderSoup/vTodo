@@ -1,0 +1,300 @@
+/// How the Calendar island draws what the server sent.
+namespace islands.calendar
+
+const DAY_TASKS: u64 = 3
+const NEW_TASK: str = "/board/tasks/panel/create/"
+
+fn blocked_icon(title: str, mut v: web.View<Msg>) {
+    v.el("svg", class: "i xs cal-task-blocked", role: "img", label: "Blocked") { v =>
+        v.el("title") { v => v.text(title) }
+        v.el("use") { v => v.attr("href", "#i-blocked") }
+    }
+}
+
+pub fn draw_view(s: State, mut v: web.View<Msg>) {
+    v.el("drag-tasks") { v =>
+        v.attr("hidden", "")
+        v.on(web.CHANGE) { e => .Some(.Dropped(e.value.clone())) }
+    }
+    v.div(class: "toast", role: "status") { v =>
+        if s.problem.len() == 0 { v.attr("hidden", "") }
+        v.text(s.problem.clone())
+    }
+    page_head(s.month, mut v)
+    month_nav(s.month, mut v)
+    v.div(class: "calendar-layout") { v => calendar_body(s, mut v) }
+}
+
+fn page_head(month: Month, mut v: web.View<Msg>) {
+    v.header(class: "page-head") { v =>
+        v.div(class: "page-head-copy") { v =>
+            v.h1(class: "page-heading") { v => v.text("Calendar") }
+            v.p(class: "page-kicker") { v => v.text(month.kicker.clone()) }
+        }
+        filter_form(month, mut v)
+        if month.can_write_workspace {
+            v.el("button", class: "btn-primary new-task-btn", title: "Add task") { v =>
+                v.attr("type", "button")
+                v.attr("data-panel", NEW_TASK)
+                islands.icon("plus", "i sm", mut v)
+                v.text("New task")
+            }
+        }
+    }
+}
+
+fn filter_form(month: Month, mut v: web.View<Msg>) {
+    let everyone_key = "everyone-${month.everyone}"
+    v.el("form", id: "calendar-filters", class: "calendar-filters page-tools") { v =>
+        v.attr("method", "get")
+        v.attr("action", "/calendar/")
+        form_input("year", "${month.year}", mut v)
+        form_input("month", "${month.month}", mut v)
+        v.label(class: "visually-hidden") { v => v.attr("for", "calendar-scope"); v.text("Show") }
+        v.el("select", id: "calendar-scope") { v =>
+            v.attr("name", "scope")
+            v.value(month.scope.clone())
+            v.on(web.CHANGE) { e => .Some(.Scope(e.value.clone())) }
+            v.el("option") { v =>
+                v.attr("value", "")
+                if month.scope.len() == 0 { v.attr("selected", "") }
+                v.text("All workspaces")
+            }
+            for group in month.scope_groups {
+                v.el("optgroup") { v =>
+                    v.attr("label", group.label.clone())
+                    for one in group.options {
+                        v.el("option") { v =>
+                            v.attr("value", one.value.clone())
+                            if one.value == month.scope { v.attr("selected", "") }
+                            v.text(one.label.clone())
+                        }
+                    }
+                }
+            }
+        }
+        v.label(class: "calendar-everyone") { v =>
+            v.el("input", key: everyone_key.clone()) { v =>
+                v.attr("type", "checkbox")
+                v.attr("name", "everyone")
+                v.attr("value", "1")
+                if month.everyone { v.attr("checked", "") }
+                v.on(web.CHANGE) { e => .Some(.Everyone(e.checked)) }
+            }
+            v.text("Everyone's")
+        }
+    }
+}
+
+fn form_input(name: str, value: str, mut v: web.View<Msg>) {
+    v.el("input") { v => v.attr("type", "hidden"); v.attr("name", name); v.attr("value", value) }
+}
+
+fn month_nav(month: Month, mut v: web.View<Msg>) {
+    let prev_year: i64 = if month.month == 1 { month.year - 1 } else { month.year }
+    let prev_month: i64 = if month.month == 1 { 12 } else { month.month - 1 }
+    let next_year: i64 = if month.month == 12 { month.year + 1 } else { month.year }
+    let next_month: i64 = if month.month == 12 { 1 } else { month.month + 1 }
+    let prev = View { year: prev_year, month: prev_month, scope: month.scope.clone(), everyone: month.everyone }
+    let next = View { year: next_year, month: next_month, scope: month.scope.clone(), everyone: month.everyone }
+    v.div(class: "calendar-nav") { v =>
+        v.h2(class: "calendar-month-label") { v => v.text(month.month_label.clone()) }
+        v.span(class: "calendar-nav-buttons") { v =>
+            v.link(web.Route.href(prev), class: "button-link btn-ghost btn-icon btn-small", label: "Previous month", title: "Previous month") { v =>
+                islands.icon("collapse", "i sm", mut v)
+            }
+            v.link(web.Route.href(month.today.clone()), class: "button-link btn-ghost btn-small") { v => v.text("Today") }
+            v.link(web.Route.href(next), class: "button-link btn-ghost btn-icon btn-small", label: "Next month", title: "Next month") { v =>
+                islands.icon("expand", "i sm", mut v)
+            }
+        }
+    }
+}
+
+fn calendar_body(s: State, mut v: web.View<Msg>) {
+    let month = s.month.clone()
+    v.div(class: "calendar-grid-wrap") { v =>
+        v.div(class: "calendar-month-grid") { v =>
+            v.div(class: "calendar-weekday-row") { v =>
+                for name in month.weekdays { v.span(class: "calendar-weekday") { v => v.text(name.clone()) } }
+            }
+            for week in 0..month.days.len() / 7 {
+                v.div(class: "calendar-week-row") { v =>
+                    for i in week * 7..week * 7 + 7 { day_cell(month, month.days[i].clone(), mut v) }
+                }
+            }
+        }
+    }
+    agenda(month, mut v)
+    if month.undated_count > 0 || month.can_drop { undated(s, mut v) }
+}
+
+fn day_cell(month: Month, day: Day, mut v: web.View<Msg>) {
+    let key = "day-${day.date.clone()}"
+    v.div(key: key.clone(), class: "calendar-day-cell") { v =>
+        if !day.in_month { v.class("calendar-day-cell--outside") }
+        if day.is_today { v.class("calendar-day-cell--today") }
+        v.div(class: "calendar-day-header") { v =>
+            v.span(class: "calendar-day-number") { v => v.text(day.number.clone()) }
+            if month.can_write_workspace {
+                v.el("button", class: "calendar-day-add") { v =>
+                    v.attr("type", "button")
+                    v.attr("title", day.add_label.clone())
+                    v.attr("aria-label", day.add_label.clone())
+                    v.attr("data-panel", day.add_href.clone())
+                    v.text("+")
+                }
+            }
+        }
+        v.div(class: "calendar-day-tasks") { v =>
+            if month.can_drop {
+                v.class("calendar-drop-zone")
+                v.attr("data-drop", day.date.clone())
+            }
+            v.attr("data-date", day.date.clone())
+            for i in 0..day.tasks.len() { if i < DAY_TASKS { calendar_card(day.tasks[i].clone(), mut v) } }
+            if day.tasks.len() > DAY_TASKS {
+                let more = "more-${day.date.clone()}"
+                v.el("button", class: "calendar-day-more") { v =>
+                    v.attr("type", "button")
+                    v.attr("popovertarget", more.clone())
+                    v.text("+${day.tasks.len() - DAY_TASKS} more")
+                }
+                v.div(id: more, class: "calendar-day-popover") { v =>
+                    v.attr("popover", "")
+                    for i in DAY_TASKS..day.tasks.len() { calendar_card(day.tasks[i].clone(), mut v) }
+                }
+            }
+        }
+    }
+}
+
+fn calendar_card(card: Card, mut v: web.View<Msg>) {
+    let key = "card-${card.id}"
+    v.el("article", key: key.clone(), class: "task-card task-card--compact") { v =>
+        if card.overdue { v.class("task-card--overdue") }
+        v.attr("id", "task-${card.id}")
+        if card.can_write { v.attr("draggable", "true") }
+        v.attr("data-task-id", "${card.id}")
+        v.attr("data-status", card.status.clone())
+        v.span(class: "cal-task-dot") { v => v.attr("style", "background: ${card.status_color.clone()};") }
+        if card.blocker_count > 0 { blocked_icon(card.blocker_title.clone(), mut v) }
+        if card.time_text.len() > 0 { v.span(class: "cal-task-time") { v => v.text(card.time_text.clone()) } }
+        v.link(card.href.clone(), class: "task-title-btn") { v =>
+            v.attr("data-panel", "/board/tasks/${card.id}/panel/")
+            v.attr("data-panel-workspace", "${card.workspace_id}")
+            v.attr("data-native", "")
+            v.attr("title", card.full_title.clone())
+            v.text(card.short_title.clone())
+        }
+    }
+}
+
+fn agenda(month: Month, mut v: web.View<Msg>) {
+    let empty = true
+    for day in month.days {
+        if day.in_month && day.tasks.len() > 0 { empty = false }
+    }
+    v.div(class: "calendar-agenda") { v =>
+        for day in month.days {
+            if day.in_month && day.tasks.len() > 0 { agenda_day(day, mut v) }
+        }
+        if empty { v.div(class: "task-empty list-empty") { v => v.text("Nothing due in ${month.month_label.clone()}.") } }
+    }
+}
+
+fn agenda_day(day: Day, mut v: web.View<Msg>) {
+    let key = "agenda-${day.date.clone()}"
+    v.section(key: key.clone(), class: "list-group calendar-agenda-day") { v =>
+        if day.is_today { v.class("is-today") }
+        v.attr("aria-label", day.agenda_aria.clone())
+        v.h3(class: "list-group-heading") { v =>
+            v.span(class: "list-group-toggle") { v =>
+                v.span(class: "list-group-label") { v => v.text(day.agenda_label.clone()) }
+                v.span(class: "column-badge") { v => v.text("${day.tasks.len()}") }
+            }
+        }
+        v.ul(class: "list-rows") { v => for card in day.tasks { task_row(card, false, mut v) } }
+    }
+}
+
+fn Card.row(card: Card) -> islands.row.Task {
+    islands.row.Task {
+        id: card.id, title: card.title.clone(), href: card.href.clone(), workspace_id: card.workspace_id,
+        can_write: card.can_write, project_id: card.project_id, project_color: card.project_color.clone(),
+        place_text: card.place_text.clone(), place_title: card.place_title.clone(),
+        blocker_count: card.blocker_count, blocker_title: card.blocker_title.clone(), tags: card.tags.clone(),
+        in_progress: card.in_progress, due_date: card.due_date.clone(),
+        due_pill_text: card.due_pill_text.clone(), due_pill_title: card.due_pill_title.clone(),
+        due_pill_tone: card.due_pill_tone.clone(),
+    }
+}
+
+fn task_row(card: Card, draggable: bool, mut v: web.View<Msg>) {
+    let key = "row-${card.id}"
+    let row = card.row()
+    v.el("li", key: key.clone(), class: "task-row") { v =>
+        v.attr("data-task-id", "${card.id}")
+        if draggable && card.can_write { v.attr("draggable", "true") }
+        if card.can_write {
+            v.el("button", class: "task-row-check", title: "Mark complete") { v =>
+                v.attr("type", "button")
+                v.attr("aria-label", "Mark “${card.title}” complete")
+                v.on_click(.Complete(card.id))
+                islands.icon("check", "i", mut v)
+            }
+        } else {
+            v.span(class: "task-row-check", decorative: true) { _ => }
+        }
+        v.div(class: "task-row-main") { v =>
+            islands.row.draw_title(row, mut v)
+            v.div(class: "task-row-meta") { v =>
+                islands.row.draw_meta(row, mut v)
+                for tag in row.tags { v.span(class: "tag-pill") { v => v.text(tag.clone()) } }
+            }
+        }
+        islands.row.draw_due(row, mut v)
+    }
+}
+
+fn undated(s: State, mut v: web.View<Msg>) {
+    let month = s.month.clone()
+    let undated = s.undated.clone()
+    v.div(class: "calendar-nodate") { v =>
+        v.el("details", class: "list-group my-work-later lazy-group") { v =>
+            if month.can_drop {
+                v.class("calendar-drop-zone")
+                v.attr("data-drop", "")
+                v.attr("data-date", "")
+            }
+            v.attr("data-lazy-group", "undated")
+            v.el("summary", class: "list-group-toggle") { v =>
+                v.on_click(.UndatedOpen)
+                v.span(class: "list-group-caret", decorative: true) { v => islands.icon("chevron-down", "i xs", mut v) }
+                v.span(class: "list-group-label") { v => v.text("No due date") }
+                v.span(class: "column-badge") { v => v.text("${month.undated_count}") }
+                v.span(class: "list-group-hint") { v => v.text("· drag a card here to clear its date") }
+            }
+            v.ul(class: "list-rows") { v =>
+                v.attr("data-lazy-rows", "")
+                v.attr("aria-live", "polite")
+                match undated {
+                    .None => { v.li(class: "lazy-loading muted") { v => v.text("Loading…") } },
+                    .Some(list) => {
+                        for card in list.tasks { task_row(card, true, mut v) }
+                        if list.tasks.len() == 0 { v.li(class: "lazy-loading muted") { v => v.text("Nothing here now.") } }
+                        if list.more {
+                            v.li(class: "lazy-more") { v =>
+                                v.el("button", class: "btn-ghost btn-small") { v =>
+                                    v.attr("type", "button")
+                                    v.on_click(.MoreUndated)
+                                    v.text("Show more")
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}

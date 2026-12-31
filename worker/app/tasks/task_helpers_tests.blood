@@ -1,0 +1,163 @@
+/// In-memory world and helpers for the task tests.
+namespace vtodo
+
+// Helpers used only by the task tests; _tests files stay out of production builds.
+
+layer TasksTestSockets: cf.Sockets needs { sql.Db } {
+    fn broadcast(tag: str, text: str) fails { cf.BindingError } {
+        let _ = stored(try { sql"INSERT INTO tasks_test_events (tag, text) VALUES ($tag, $text)".exec()? })?;
+    }
+    fn count() -> i64 fails { cf.BindingError } { 0 }
+    fn close_all(_code: u32, _reason: str) fails { cf.BindingError } {}
+}
+
+
+@derive(sql.Row)
+struct TasksTestKvRow { key: str, value: str }
+
+/// The same as MemoryStorage, with a working list() for count refresh tests.
+layer TasksTestStorage: cf.Storage needs { sql.Db } {
+    fn get(key: str) -> Option<str> fails { cf.BindingError } { stored(try { sql"SELECT value FROM test_kv WHERE key = $key".scalar_opt<str>()? })? }
+    fn put(key: str, value: str) fails { cf.BindingError } { let _ = stored(try { sql"INSERT OR REPLACE INTO test_kv (key, value) VALUES ($key, $value)".exec()? })? }
+    fn delete(key: str) fails { cf.BindingError } { let _ = stored(try { sql"DELETE FROM test_kv WHERE key = $key".exec()? })? }
+    fn list(prefix: str, _limit: u32) -> Vec<cf.Stored> fails { cf.BindingError } {
+        let rows = stored(try { sql"SELECT key, value FROM test_kv WHERE substr(key, 1, length($prefix)) = $prefix ORDER BY key".query_as<TasksTestKvRow>()? })? 
+        let out: Vec<cf.Stored> = []
+        for r in rows { out.push(cf.Stored { key: r.key.clone(), value: r.value.clone() }) }
+        out
+    }
+    fn sql(query: str, params: Vec<cf.Value>) -> Vec<cf.Row> fails { cf.BindingError } { memory_rows(query, params)? }
+    fn exec(query: str, params: Vec<cf.Value>) fails { cf.BindingError } { let _ = memory_rows(query, params)? }
+    fn rollback() fails { cf.BindingError } { fail not_in_memory() }
+    fn set_alarm(_at_ms: u64) fails { cf.BindingError } { fail not_in_memory() }
+    fn cancel_alarm() fails { cf.BindingError } { fail not_in_memory() }
+}
+
+@derive(sql.Row)
+struct TasksTestEvent { tag: str, text: str }
+
+@derive(sql.Row)
+struct TasksTestActivity {
+    action: str
+    field: str
+    old_value: str
+    new_value: str
+    source: str
+    actor_id: Option<i64>
+    user_id: Option<i64>
+}
+
+@derive(sql.Row)
+struct TasksTestActivityRef {
+    task_pk: i64
+    action: str
+}
+
+fn tasks_test_person(id: i64, username: str, display: str) needs { sql.Db } fails { sql.Error } {
+    add_row("users_user", [
+        ("id", "$id"), ("username", "'$username'"), ("display_name", "'$display'"),
+        ("is_active", "1"), ("kind", "'human'"), ("timezone", "'UTC'"),
+    ])?
+}
+
+fn tasks_test_agent(id: i64, parent: i64, username: str, display: str) needs { sql.Db } fails { sql.Error } {
+    add_row("users_user", [
+        ("id", "$id"), ("username", "'$username'"), ("display_name", "'$display'"),
+        ("is_active", "1"), ("kind", "'agent'"), ("parent_id", "$parent"), ("timezone", "'UTC'"),
+    ])?
+}
+
+fn tasks_test_space(id: i64, name: str, kind: str, owner: i64) needs { sql.Db } fails { sql.Error } {
+    add_row("workspaces_workspace", [
+        ("id", "$id"), ("name", "'$name'"), ("kind", "'$kind'"),
+        ("owner_id", if owner > 0 { "$owner" } else { "NULL" }),
+    ])?
+}
+
+fn tasks_test_join(ws: i64, person: i64, role: str) needs { sql.Db } fails { sql.Error } {
+    add_row("workspaces_membership", [("workspace_id", "$ws"), ("user_id", "$person"), ("role", "'$role'")])?
+}
+
+fn tasks_test_status(ws: i64, slug: str, done: bool) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_taskstatus", [
+        ("workspace_id", "$ws"), ("name", "'$slug'"), ("slug", "'$slug'"),
+        ("order", "0"), ("is_done", if done { "1" } else { "0" }),
+    ])?
+}
+
+fn tasks_test_project(id: i64, ws: i64, name: str, archived: bool) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_project", [
+        ("id", "$id"), ("workspace_id", "$ws"), ("name", "'$name'"),
+        ("color", "'teal'"), ("is_archived", if archived { "1" } else { "0" }),
+    ])?
+}
+
+fn tasks_test_task(id: i64, title: str, ws: i64, owner: i64, status: str) needs { sql.Db } fails { sql.Error } {
+    add_row("tasks_task", [
+        ("id", "$id"), ("title", "'$title'"), ("workspace_id", "$ws"),
+        ("user_id", if owner > 0 { "$owner" } else { "NULL" }),
+        ("ical_uid", "'uid-$id'"), ("tags", "'[]'"), ("field_values", "'{}'"), ("field_reasons", "'{}'"),
+        ("status", "'$status'"), ("recurrence_from", "'completion'"),
+        ("created_at", "'2026-01-01T00:00:00Z'"), ("updated_at", "'2026-01-01T00:00:00Z'"),
+    ])?
+}
+
+fn tasks_test_world() needs { sql.Db } fails { sql.Error } {
+    make_tables()?
+    sql.exec_script("PRAGMA foreign_keys = ON")?
+    sql.exec_script("CREATE TABLE tasks_test_events (tag TEXT NOT NULL, text TEXT NOT NULL)")?
+    tasks_test_person(1, "alice", "Alice")?
+    tasks_test_person(2, "bob", "Bob")?
+    tasks_test_person(3, "carol", "Carol")?
+    tasks_test_space(10, "Personal", "personal", 1)?
+    tasks_test_space(20, "Team", "shared", 0)?
+    tasks_test_space(30, "Other", "shared", 0)?
+    tasks_test_join(10, 1, "owner")?
+    tasks_test_join(20, 1, "owner")?
+    tasks_test_join(20, 2, "member")?
+    tasks_test_join(20, 3, "viewer")?
+    tasks_test_join(30, 1, "owner")?
+    tasks_test_join(30, 2, "owner")?
+    tasks_test_status(10, "todo", false)?
+    tasks_test_status(10, "done", true)?
+    tasks_test_status(20, "backlog", false)?
+    tasks_test_status(20, "todo", false)?
+    tasks_test_status(20, "in_progress", false)?
+    tasks_test_status(20, "done", true)?
+    tasks_test_status(30, "todo", false)?
+    tasks_test_status(30, "done", true)?
+}
+
+fn tasks_test_lines(task_pk: i64) -> Vec<TasksTestActivity> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT action, field, old_value, new_value, source, actor_id, user_id FROM tasks_taskactivity WHERE task_pk = $task_pk ORDER BY id".query_as<TasksTestActivity>()?
+}
+
+fn tasks_test_events() -> Vec<TasksTestEvent> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT tag, text FROM tasks_test_events ORDER BY rowid".query_as<TasksTestEvent>()?
+}
+
+fn tasks_test_clear_events() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM tasks_test_events".exec()?
+}
+
+fn tasks_test_event_value(ev: TasksTestEvent, key: str) -> std.json.Value {
+    let line = ev.text.clone()
+    for i in 0..ev.text.len() {
+        if ev.text.byte(i) == 10 { line = ev.text[0..i].clone(); break }
+    }
+    let v = parse_json(line) ?? std.json.Value.Null
+    json_at(v, key)
+}
+
+fn tasks_test_ev_str(ev: TasksTestEvent, key: str) -> str {
+    value_str(tasks_test_event_value(ev, key)) ?? ""
+}
+
+fn tasks_test_ev_i64(ev: TasksTestEvent, key: str) -> i64 {
+    value_i64(tasks_test_event_value(ev, key)) ?? -1
+}
+
+fn tasks_test_ask(user: i64, title: str, ws: i64, now: str) -> TaskNew {
+    TaskNew { user_id: user, actor_id: user, title: title.clone(), workspace_id: ws, now: now.clone() }
+}
+

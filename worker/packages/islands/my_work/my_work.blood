@@ -1,0 +1,177 @@
+/// My work: a person's tasks by when they are due, and Later one page at a time, drawn in the browser.
+namespace islands.my_work
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct LaterList {
+    pub tasks: Vec<islands.row.Task> = [],
+    pub more: bool = false,
+    /// How many pages are in `tasks`; 0 means the next first page replaces them.
+    pub pages: i64 = 0,
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub work: Work = Work {},
+    pub can_write: bool = false,
+    /// The groups that are folded. Later starts folded and all the others open.
+    pub folded: Vec<str> = [],
+    /// None until the first page; Some keeps the old rows while a new first page loads.
+    pub later: Option<LaterList> = .None,
+    pub later_asking: Option<web.RequestId> = .None,
+    pub asks: islands.asks.Asks<()> = islands.asks.Asks {},
+    pub problem: str = "",
+    pub toast: str = "",
+}
+
+pub enum Msg {
+    Group(str),
+    MoreLater,
+    Complete(i64),
+    Update(str),
+    Answer(web.RequestId, Result<web.Response, web.NetError>),
+    HideProblem,
+    HideToast,
+}
+
+pub fn app() -> web.App<State, Msg, Init> { web.App.from("my_work", init, draw, on).listen(listen) }
+
+fn init(move page: Init) -> State {
+    let folded: Vec<str> = ["later"]
+    State { work: page.work, can_write: page.can_write, folded }
+}
+
+fn ask_request(ask: Ask) -> web.Request {
+    web.Request.post("/my-work/", .Bytes(web.encode(ask)))
+}
+
+fn State.is_folded(s: State, key: str) -> bool {
+    for one in s.folded { if one == key { return true } }
+    false
+}
+
+fn State.set_folded(mut s: State, key: str, closed: bool) {
+    if closed {
+        if !s.is_folded(key) { s.folded.push(key.clone()) }
+    } else {
+        s.folded.retain({ one => one != key })
+    }
+}
+
+fn State.later_open(s: State) -> bool { !s.is_folded("later") }
+
+fn State.request_later(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.later_asking is .Some(id) { cmds.abort(id) }
+    let page = match s.later { .Some(list) => list.pages + 1, .None => 1 }
+    let ask = LaterAsk { page }
+    s.later_asking = .Some(cmds.fetch(ask_request(.Later(ask))))
+}
+
+fn State.reset_later(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.later_asking is .Some(id) { cmds.abort(id) }
+    s.later_asking = .None
+    if s.later is .Some(list) {
+        s.later = .Some(LaterList { tasks: list.tasks.clone(), more: list.more, pages: 0 })
+    }
+    if s.later_open() { s.request_later(mut cmds) }
+}
+
+fn State.show_work(mut s: State, move work: Work, mut cmds: web.Cmds<Msg>) {
+    s.work = work
+    s.reset_later(mut cmds)
+}
+
+/// The work that answers question `seq`.
+fn State.take_work(mut s: State, seq: u64, move work: Work, mut cmds: web.Cmds<Msg>) {
+    match s.asks.news(seq) {
+        .Show => s.show_work(move work, mut cmds),
+        .Wait => {},
+        .Reload => s.asks.start_load(ask_request(.Refresh), mut cmds),
+    }
+}
+
+/// The next page of Later, or a new first one in the place of all the old.
+fn State.add_later(mut s: State, move page: LaterPage) {
+    let old = s.later ?? LaterList {}
+    let tasks: Vec<islands.row.Task> = if old.pages == 0 { [] } else { old.tasks.clone() }
+    for task in page.tasks { tasks.push(task.clone()) }
+    s.later = .Some(LaterList { tasks, more: page.more, pages: old.pages + 1 })
+}
+
+fn State.take_answer(mut s: State, id: web.RequestId, move result: Result<web.Response, web.NetError>, mut cmds: web.Cmds<Msg>) {
+    let answer = islands.asks.answer_of<Answer>(move result)
+    if s.later_asking == .Some(id) {
+        s.later_asking = .None
+        match move answer {
+            .Ok(.Later(page)) => s.add_later(move page),
+            .Ok(.Refused(message)) | .Err(message) => { s.problem = message },
+            .Ok(_) => {},
+        }
+        return
+    }
+    let asked = s.asks.finish(id)
+    let seq = match asked { .Load(seq) => seq, .Save(save) => save.seq, .Nothing => return }
+    match move answer {
+        .Ok(.Work(work)) => s.take_work(seq, move work, mut cmds),
+        .Ok(.Done { work, title }) => {
+            s.toast = "Done: $title"
+            s.take_work(seq, move work, mut cmds)
+        },
+        .Ok(.Refused(message)) | .Err(message) => {
+            s.problem = message
+            if asked is .Save(_) && s.asks.stale { s.asks.start_load(ask_request(.Refresh), mut cmds) }
+        },
+        .Ok(_) => {},
+    }
+}
+
+fn State.take_update(mut s: State, text: str, mut cmds: web.Cmds<Msg>) {
+    let .Some(bytes) = web.hex_decode(text) else { return }
+    match try { web.decode<Answer>(bytes)? } {
+        .Ok(.Work(work)) => {
+            s.asks.show_now()
+            s.show_work(move work, mut cmds)
+        },
+        .Ok(.Refused(message)) => { s.problem = message.clone() },
+        _ => {},
+    }
+}
+
+fn State.toggle_group(mut s: State, key: str, mut cmds: web.Cmds<Msg>) {
+    let was_folded = s.is_folded(key)
+    s.set_folded(key, !was_folded)
+    if key == "later" && was_folded {
+        let needs = match s.later { .Some(list) => list.pages == 0, .None => true }
+        if needs && s.later_asking is .None { s.request_later(mut cmds) }
+    }
+}
+
+fn State.complete(mut s: State, task_id: i64, mut cmds: web.Cmds<Msg>) {
+    s.problem = ""
+    s.toast = ""
+    s.asks.start_save(ask_request(.Complete { task_id }), (), mut cmds)
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .Group(key) => { s.toggle_group(key, mut cmds) },
+        .MoreLater => {
+            if s.later_asking is .None {
+                if s.later is .Some(list) && list.more { s.request_later(mut cmds) }
+            }
+        },
+        .Complete(task_id) => { s.complete(task_id, mut cmds) },
+        .Update(text) => { s.take_update(text, mut cmds) },
+        .Answer(id, result) => { s.take_answer(id, move result, mut cmds) },
+        .HideProblem => { s.problem = "" },
+        .HideToast => { s.toast = "" },
+    }
+}
+
+fn listen(s: State, mut subs: web.Subs<Msg>) {
+    subs.responses({ id, move result => .Answer(id, result) })
+    subs.broadcast(islands.asks.PAGE_CHANGED) { move text => .Update(text) }
+    if s.problem.len() > 0 { subs.after("problem", std.time.millis(4000), .HideProblem) }
+    if s.toast.len() > 0 { subs.after("toast", std.time.millis(3500), .HideToast) }
+}
+
+fn draw(s: State, mut v: web.View<Msg>) { draw_view(s, mut v) }
