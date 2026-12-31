@@ -1,0 +1,66 @@
+/// A new workspace: its owner, board, four statuses and default fields, shared with sign-up.
+namespace vtodo
+
+/// The default fields are the planning preset without its last two fields.
+fn default_fields() -> Vec<NewField> {
+    let fields = preset_fields("planning") ?? []
+    [fields[i].clone() for i in 0..fields.len() - 2]
+}
+
+/// All writes that make a workspace, with the ids of its owner, board, statuses and default fields.
+pub fn new_workspace_writes(name: str, kind: str, owner: sql.Query, now: str, mut trip: cf.Trip) -> Vec<sql.Query> {
+    let w = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let b = BoardRow.c()
+    let s = TaskStatusRow.c()
+    let owner_value = sql"(${owner})"
+    let workspace_owner = if kind == "personal" { owner_value.clone() } else { sql"NULL" }
+    let workspace = sql"(SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()})"
+    let board_name = if kind == "personal" { "My Board" } else { name }
+    let workspace_insert = sql"INSERT INTO ${WorkspaceRow.table()} (${w.name}, ${w.kind}, ${w.created_at}, ${w.owner_id}) VALUES ($name, $kind, $now, ${workspace_owner})"
+    let membership = sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id}) VALUES ('owner', $now, ${owner_value.clone()}, ${workspace.clone()})"
+    let board = sql"INSERT INTO ${BoardRow.table()} (${b.name}, ${b.created_at}, ${b.workspace_id}, ${b.user_id}) VALUES ($board_name, $now, ${workspace.clone()}, ${owner_value.clone()})"
+    let status_rows = [
+        json_obj([("name", json_str("Backlog")), ("slug", json_str("backlog")), ("order", json_num(0)), ("done", json_bool(false))]),
+        json_obj([("name", json_str("To Do")), ("slug", json_str("todo")), ("order", json_num(1)), ("done", json_bool(false))]),
+        json_obj([("name", json_str("In Progress")), ("slug", json_str("in_progress")), ("order", json_num(2)), ("done", json_bool(false))]),
+        json_obj([("name", json_str("Done")), ("slug", json_str("done")), ("order", json_num(3)), ("done", json_bool(true))]),
+    ]
+    let status_doc = json_list(status_rows.to_vec())
+    let statuses = sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) SELECT json_extract(value, '$.name'), json_extract(value, '$.slug'), CAST(json_extract(value, '$.order') AS INTEGER), '', CAST(json_extract(value, '$.done') AS INTEGER), ${workspace.clone()}, ${owner_value} FROM json_each($status_doc) ORDER BY CAST(key AS INTEGER)"
+    let fields = insert_fields_query(workspace, 0, now, default_fields(), mut trip)
+    [workspace_insert, membership, board, statuses, fields]
+}
+
+fn render_new_workspace(ctx: PageCtx, mut v: Visit, mut trip: cf.Trip, name: str, problem: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    v.shows_messages = true
+    let shell = v.shell()
+    let person = v.person()
+    let html = app_page(ctx, "New workspace — vTodo", shell, person) { view => new_workspace_view(name, problem, mut view) }
+    let res = html_page(200, html, ctx.origin, true)
+    v.finish(mut trip, res)?
+}
+
+/// GET /workspaces/new/.
+pub fn new_workspace_form(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    render_new_workspace(ctx, mut v, mut trip, "", "")?
+}
+
+/// POST /workspaces/new/.
+pub fn new_workspace(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx, mut trip, [])?
+    let form = form_text(ctx.req)
+    let name = python_strip(cf.form_param(form, "name") ?? "")
+    let problem = if name.len() == 0 { "Give the workspace a name." }
+        else if std.text.char_count(name) > 255 { "That name is too long." }
+        else { "" }
+    if problem.len() > 0 { return render_new_workspace(ctx, mut v, mut trip, name, problem)? }
+    let now = request_time(ctx.req)
+    let creator = v.visitor.id
+    let owner = sql"SELECT $creator"
+    let writes = new_workspace_writes(name, "shared", owner, now, mut trip)
+    v.say("Created ${name}. Invite people from Settings → Workspace.")
+    v.switch_to_new_workspace()
+    v.go(mut trip, "/settings/board/", [], [], writes)?
+}

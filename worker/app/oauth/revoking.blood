@@ -1,0 +1,95 @@
+/// Revoking OAuth access and refresh tokens for their client.
+namespace vtodo
+
+@derive(sql.Row)
+struct RefreshRevokeRow {
+    pub id: i64
+    pub revoked: Option<str>
+}
+
+fn ask_refresh_for_revoke(client_id: str, checksum: str, raw: str) -> sql.Query {
+    let c = RefreshTokenRow.c()
+    let app = OauthAppRow.c()
+    let app_id = sql"(SELECT ${app.id} FROM ${OauthAppRow.table()}
+        WHERE ${app.client_id} = $client_id)"
+    sql"SELECT ${c.id} AS id, ${c.revoked} AS revoked
+        FROM ${RefreshTokenRow.table()}
+        WHERE ${c.application_id} = ${app_id}
+            AND (${c.token_checksum} = $checksum OR ${c.token} = $raw)"
+}
+
+fn ask_access_for_revoke(client_id: str, checksum: str, raw: str) -> sql.Query {
+    let a = AccessTokenRow.c()
+    let r = RefreshTokenRow.c()
+    let app = OauthAppRow.c()
+    let app_id = sql"(SELECT ${app.id} FROM ${OauthAppRow.table()}
+        WHERE ${app.client_id} = $client_id)"
+    let bound = sql"(SELECT ${r.id.of("r")} FROM ${RefreshTokenRow.table()} r
+        WHERE ${r.access_token_id.of("r")} = ${a.id.of("a")}
+        LIMIT 1)"
+    sql"SELECT ${a.id.of("a")} AS id, ${bound} AS bound_refresh_id
+        FROM ${AccessTokenRow.table()} a
+        WHERE ${a.application_id.of("a")} = ${app_id}
+            AND (${a.token_checksum.of("a")} = $checksum OR ${a.token.of("a")} = $raw)"
+}
+
+/// Ends these access and refresh tokens, and the access token that each refresh token has by now: it may have got a new one
+/// since they were read.
+fn revoke_writes(access: Vec<i64>, refresh: Vec<i64>, now: str) -> Vec<sql.Query> {
+    let a = AccessTokenRow.c()
+    let r = RefreshTokenRow.c()
+    let no_access: Option<i64> = .None
+    let access_ids = std.json.encode<Vec<i64>>(access)
+    let refresh_ids = std.json.encode<Vec<i64>>(refresh)
+    [
+        sql"DELETE FROM ${AccessTokenRow.table()}
+            WHERE ${a.id} IN (SELECT value FROM json_each($access_ids))
+                OR ${a.id} IN (SELECT ${r.access_token_id} FROM ${RefreshTokenRow.table()}
+                    WHERE ${r.id} IN (SELECT value FROM json_each($refresh_ids)))",
+        sql"UPDATE ${RefreshTokenRow.table()} SET
+                ${r.revoked} = COALESCE(${r.revoked}, $now), ${r.updated} = $now, ${r.access_token_id} = $no_access
+            WHERE ${r.id} IN (SELECT value FROM json_each($refresh_ids))",
+    ]
+}
+
+fn revoke_fail(status: i64, err: str, desc: str = "") -> cf.Stop {
+    oauth_refuse(status, err, desc)
+}
+
+fn revoke_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    if cf.Request.query_string(ctx.req).len() > 0 {
+        fail revoke_fail(400, "invalid_request", "URL query parameters are not allowed")
+    }
+    let form = ctx.req.text()
+    let token = form_field(form, "token")
+    if token.len() == 0 {
+        fail revoke_fail(400, "invalid_request", "Missing token parameter.")
+    }
+    let creds = client_ask(ctx, form)
+    creds.body_client_id = ""
+    let hint_raw = form_field(form, "token_type_hint")
+    let hint = if hint_raw == "access_token" || hint_raw == "refresh_token" { hint_raw } else { "" }
+    let checksum = sha256_hex(token)
+    let queries: Vec<sql.Query> = [
+        ask_oauth_app(creds.client_id),
+        ask_refresh_for_revoke(creds.client_id, checksum.clone(), token.clone()),
+        ask_access_for_revoke(creds.client_id, checksum, token),
+    ]
+    let a = trip.ask(queries)?
+    let app_opt = a.first<OauthAppRow>()?
+    let refresh_rows = a.rows<RefreshRevokeRow>()?
+    let access_rows = a.rows<BoundAccessRow>()?
+    let _ = client_of(creds, app_opt, mut trip, |s: i64, e: str, d: str| oauth_refuse(s, e, d))?
+    let use_refresh = refresh_rows.len() > 0 && (hint == "refresh_token" || access_rows.len() == 0)
+    let access_ids = if use_refresh { [] } else { [row.id for row in access_rows] }
+    let refresh_ids: Vec<i64> = []
+    if use_refresh {
+        for row in refresh_rows { if (row.revoked ?? "").len() == 0 { refresh_ids.push(row.id) } }
+    } else {
+        for row in access_rows { if row.bound_refresh_id is .Some(id) { refresh_ids.push(id) } }
+    }
+    if access_ids.len() + refresh_ids.len() > 0 { let _ = trip.write([], revoke_writes(access_ids, refresh_ids, creds.now), [])? }
+    let r = cf.Response.text(200, "")
+    r.headers.set("content-type", "text/html; charset=utf-8")
+    r
+}

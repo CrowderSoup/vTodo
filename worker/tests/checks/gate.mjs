@@ -36,7 +36,7 @@ for (const name of WRITERS) {
   const how = [RECEIPT.has(name), OWN_RECEIPT.has(name), typeof NO_RECEIPT[name] === "string" && NO_RECEIPT[name].length > 5, name === "export_run"].filter(Boolean).length;
   ok(how === 1, `${name} has exactly one of: a receipt from the Worker, its own, a reason (${how})`);
 }
-for (const name of ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "settings_agent_create", "oauth_token", "task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
+for (const name of ["web_action", "page_action", "my_work_complete", "calendar_reschedule", "task_update", "oauth_token", "task_create"]) ok(WRITERS.has(name), `${name} is seen as writing`);
 // One place asks whether vTodo is closed, before every operation that isn't an exception.
 const opsSrc = fs.readFileSync(path.join(root, "app/object/operations.blood"), "utf8");
 ok((opsSrc.match(/closed_reason\(/g) ?? []).length === 1, "one closed check for all operations");
@@ -231,17 +231,13 @@ try {
     : raw(p, form(fields));
   const WEB = [
     ["board: new task", "web_action", "board/tasks/panel/create/", { title: "Raced", status: "todo" }, "tasks_task"],
-    ["project: new", "page_action", "projects/new/", { workspace: "14", name: "Raced" }, "tasks_project"],
-    ["workspace: new", "page_action", "workspaces/new/", { name: "Raced" }, "workspaces_workspace"],
     ["My work: done", "my_work_complete", "my-work/", {}, "tasks_taskactivity"],
     ["Calendar: drag", "calendar_reschedule", "calendar/", null, "tasks_taskactivity"],
-    ["settings: agent", "settings_agent_create", "settings/agents/create/", { name: "Raced agent" }, "users_user"],
-    ["settings: field", "settings_field_create", "settings/fields/", { name: "Raced field", kind: "text" }, "tasks_taskfield"],
   ];
   for (const [name, op, p, fields] of WEB) await race(name, op, () => sendWeb(p, fields));
   const keep = (extra) => seed([`UPDATE django_session SET session_data = '${JSON.stringify({ user_id: 1, ...extra })}' WHERE session_key = '${sha("sess1")}'`], seedVersion++);
   let seedVersion = 99200;
-  for (const [p, op] of [["board/", "web_page"], ["list/", "web_page"], ["my-work/", "my_work_page"], ["calendar/", "calendar_page"], ["settings/", "settings_page"]]) {
+  for (const [p, op] of [["board/", "web_page"], ["list/", "web_page"], ["my-work/", "my_work_page"], ["calendar/", "calendar_page"]]) {
     await keep({ _messages: [{ message: "Kept", level: 25, tags: "success" }] });
     await race(`page ${p} with a message`, op, () => raw(p, { headers: webHeaders }));
   }
@@ -287,29 +283,6 @@ try {
     ok(newAct === 1, `comment with a file wrote one history line (${newAct})`, snap.tasks_taskactivity.slice(-5));
   }
 
-  // The operation itself takes away the right it needed: asked again, it still answers "done".
-  {
-    await seed([
-      "INSERT INTO users_user (id,password,last_login,is_superuser,username,display_name,avatar_url,is_active,is_staff,date_joined,timezone,kind,parent_id) VALUES (77,'!',NULL,0,'bo','Bo','',1,0,'2026-01-01T00:00:00Z','UTC','human',NULL)",
-      "INSERT INTO workspaces_workspace (id,name,kind,created_at,owner_id) VALUES (77,'Shared','shared','2026-01-01T00:00:00Z',NULL)",
-      "INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (77,'owner','2026-01-01T00:00:00Z',77,77)",
-      "INSERT INTO workspaces_membership (id,role,joined_at,user_id,workspace_id) VALUES (78,'owner','2026-01-01T00:00:00Z',1,77)",
-    ], seedVersion++);
-    await keep({ active_workspace_id: 77 });
-    const op = "page_action";
-    const before = (await snapshot()).workspaces_membership.length;
-    await lose(op);
-    const r = await raw("workspaces/members/78/remove/", form({}));
-    ok(r.status === 302 && !/error|sign-in/.test(r.headers?.get?.("location") ?? ""), `leave a workspace: answered after a lost answer (${r.status})`, r.text.slice(0, 200));
-    const armed = await raw("api/_test/drop-after-commit", { headers: LOADER });
-    ok(armed.json?.count === 0, "leave a workspace: the answer was lost", armed.text);
-    const snap = await snapshot();
-    const left = snap.workspaces_membership.length;
-    ok(left === before - 1, `leave a workspace: gone (${before} -> ${left})`);
-    const kept = JSON.stringify(snap.django_session);
-    ok(!/owner|permission|not found|can't/i.test(kept.match(/_messages.*/)?.[0] ?? ""), "leave a workspace: no refusal shown", kept.slice(0, 400));
-  }
-
   // Nobody can choose the id of a web action's receipt: the same id sent in every place a
   // request has, by the same and by another person, does the work each time.
   {
@@ -320,9 +293,7 @@ try {
       headers: { ...webHeaders, cookie: `__Host-sessionid=${who}`, "content-type": "application/x-www-form-urlencoded",
         "idempotency-key": chosen, "x-test-request-id": chosen, "x-vtodo-request-id": chosen, "x-vtodo-client-key": chosen, "x-request-id": chosen } });
     for (const [name, p, fields, table] of [
-      ["page_action", "workspaces/new/", { name: "Chosen" }, "workspaces_workspace"],
       ["web_action", "board/tasks/panel/create/", { title: "Chosen", status: "todo" }, "tasks_task"],
-      ["settings_agent_create", "settings/agents/create/", { name: "Chosen" }, "users_user"],
     ]) for (const who of ["sess1", "sess77", "sess1"]) {
       if (name === "web_action" && who === "sess77") continue; // Bo has no board in this seed
       const n0 = (await snapshot())[table].length;

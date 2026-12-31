@@ -50,6 +50,7 @@ const { mf, db } = await startD1({
 	outside,
 	env: { VTODO_PUBLIC_URL: "https://todo.crowder.cloud", HEARTBEAT_URL: "https://monitor.test/beat", VUPLOAD_URL: "https://vupload.internal", VUPLOAD_APP_KEY: "vup-key", INTEGRATIONS_ENCRYPTION_KEY: KEY, GOOGLE_CLIENT_ID: "cid", GOOGLE_CLIENT_SECRET: "sec", GOOGLE_TOKEN_URL: "https://google.test/token", GOOGLE_CALENDAR_API_BASE: "https://google.test/api" },
 	rows: [
+		"INSERT INTO jobs (name) VALUES ('google'), ('files'), ('clean-up'), ('export')",
 		...person(1, "America/Denver", "cal-1", "rt-1"), ...person(2, "UTC", "cal-2", "rt-bad"), ...person(3, "UTC", "cal-fails", "rt-3"), ...person(4, "UTC", "cal-4", "rt-4"),
 		task(100, 1, "Summer", "'2026-07-04'", "'09:00:00'", 45), task(101, 1, "All day", "'2026-08-01'"), task(102, 1, "Winter", "'2027-01-15'", "'09:00:00'"), task(103, 1, "Done", "'2026-07-04'", "NULL", "NULL", "done"), task(104, 1, "Undated", "NULL"),
 		task(300, 3, "Never there", "'2026-07-04'"), task(400, 4, "Fine", "'2026-07-04'"),
@@ -135,13 +136,15 @@ try {
 	fs.rmSync(dir, { recursive: true });
 
 	// A job that fails waits longer each time, and tells nobody that all is well.
-	await db.prepare("INSERT INTO jobs (name) VALUES ('unknown')").run();
-	({ made, job } = await run("unknown", NOW));
-	assert.deepEqual([made, job.due, job.failures, job.last_error], [[], NOW + 60, 1, "nobody knows this job"]);
-	assert.equal((await run("unknown", NOW)).job.due, NOW + 120);
+	await db.prepare("ALTER TABLE attachments_pendingdeletion RENAME TO away").run();
+	({ made, job } = await run("files", NOW));
+	assert.deepEqual([made, job.due, job.failures], [[], NOW + 60, 1]);
+	assert.match(job.last_error, /no such table/);
+	assert.equal((await run("files", NOW)).job.due, NOW + 120);
+	await db.prepare("ALTER TABLE away RENAME TO attachments_pendingdeletion").run();
 
 	// Two minutes at once: each job goes to one of them.
-	await db.prepare("UPDATE jobs SET due = CASE name WHEN 'files' THEN 0 ELSE 99999999999 END").run();
+	await db.batch([db.prepare("UPDATE jobs SET due = 99999999999"), db.prepare("DELETE FROM jobs WHERE name = 'files'")]);
 	calls = [];
 	await Promise.all(Array.from({ length: 5 }, () => mf.dispatchFetch("https://todo.crowder.cloud/", { headers: { "x-clock": "1", "x-vtodo-now": String(NOW) } }).then((r) => r.text())));
 	assert.deepEqual(calls, ["POST monitor.test/beat"]);

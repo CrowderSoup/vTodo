@@ -1,0 +1,105 @@
+/// OAuth token introspection (RFC 7662).
+namespace vtodo
+
+@derive(sql.Row)
+struct IntrospectTokenRow {
+    pub scope: str
+    pub expires_epoch: i64
+    pub resource: Option<str>
+    pub client_id: Option<str>
+    pub username: Option<str>
+    pub user_id: Option<i64>
+    pub person_active: Option<bool>
+}
+
+fn ask_introspect_token(checksum: str, raw: str) -> sql.Query {
+    let a = AccessTokenRow.c()
+    let app = OauthAppRow.c()
+    let u = PersonRow.c()
+    sql"SELECT ${a.scope.of("a")} AS scope,
+            unixepoch(${a.expires.of("a")}) AS expires_epoch,
+            ${a.resource.of("a")} AS resource,
+            ${app.client_id.of("app")} AS client_id,
+            ${u.username.of("u")} AS username,
+            ${a.user_id.of("a")} AS user_id,
+            ${u.is_active.of("u")} AS person_active
+        FROM ${AccessTokenRow.table()} a
+        LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${a.application_id.of("a")}
+        LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.user_id.of("a")}
+        WHERE ${a.token_checksum.of("a")} = $checksum OR ${a.token.of("a")} = $raw
+        LIMIT 1"
+}
+
+fn introspect_denied() -> cf.Response {
+    let r = oauth_404()
+    r.status = 403
+    r
+}
+
+fn introspect_creds(ctx: PageCtx, raw: str, from_query: bool) -> ClientAsk {
+    let (bid, bsec) = basic_credentials(ctx.req)
+    let basic = bid.len() > 0
+    let cid = if from_query { param_last(raw, "client_id") ?? "" } else { form_field(raw, "client_id") }
+    let sec = if from_query { param_last(raw, "client_secret") ?? "" } else { form_field(raw, "client_secret") }
+    ClientAsk {
+        client_id: if basic { bid } else { cid },
+        client_secret: if basic { bsec } else { sec },
+        body_client_id: "",
+        basic_used: basic,
+        now: request_time(ctx.req),
+    }
+}
+
+fn introspect_scan(ctx: PageCtx, mut trip: cf.Trip, raw: str, from_query: bool) -> cf.Response fails { cf.Stop } {
+    let creds = introspect_creds(ctx, raw, from_query)
+    if creds.client_id.len() == 0 { return introspect_denied() }
+    let token_present = param_values(raw, "token").len() > 0
+    let token = if from_query { param_last(raw, "token") ?? "" } else { form_field(raw, "token") }
+    let queries: Vec<sql.Query> = [ask_oauth_app(creds.client_id)]
+    if token_present { queries.push(ask_introspect_token(sha256_hex(token), token)) }
+    let a = trip.ask(queries)?
+    let app_opt = a.first<OauthAppRow>()?
+    let found: Option<IntrospectTokenRow> = if token_present { a.first<IntrospectTokenRow>()? } else { .None }
+    let _ = client_of(creds, app_opt, mut trip, |_s: i64, _e: str, _d: str| cf.Stop.Answer { response: introspect_denied() })?
+    introspect_answer(ctx, token_present, found)
+}
+
+fn introspect_other(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response fails { cf.Stop } {
+    let raw = cf.Request.query_string(ctx.req)
+    let creds = introspect_creds(ctx, raw, true)
+    if creds.client_id.len() == 0 { return introspect_denied() }
+    let a = trip.ask([ask_oauth_app(creds.client_id)])?
+    let app_opt = a.first<OauthAppRow>()?
+    let _ = client_of(creds, app_opt, mut trip, |_s: i64, _e: str, _d: str| cf.Stop.Answer { response: introspect_denied() })?
+    oauth_405("GET, POST, HEAD, OPTIONS")
+}
+
+fn introspect_answer(ctx: PageCtx, token_present: bool, found: Option<IntrospectTokenRow>) -> cf.Response {
+    if !token_present {
+        let body = json_obj([
+            ("error", json_str("invalid_request")),
+            ("error_description", json_str("Token parameter is missing.")),
+        ])
+        return oauth_json(400, body, false)
+    }
+    let inactive = oauth_json(200, json_obj([("active", "false")]), false)
+    let .Some(row) = found else { return inactive }
+    if row.expires_epoch <= ctx.now_ms / 1000
+        || (row.user_id is .Some(_) && row.person_active != .Some(true))
+    {
+        return inactive
+    }
+    let pairs: Vec<(str, str)> = [
+        ("active", "true"),
+        ("scope", json_str(row.scope)),
+        ("exp", json_num(row.expires_epoch)),
+    ]
+    if row.client_id is .Some(cid) { pairs.push(("client_id", json_str(cid))) }
+    if row.username is .Some(username) { pairs.push(("username", json_str(username))) }
+    if row.resource is .Some(resource) {
+        let rv = parse_json(resource) ?? std.json.Value.Null
+        let aud = match rv { .List { items } => items.len() > 0, _ => false }
+        if aud { pairs.push(("aud", json_encode_value(rv, false))) }
+    }
+    oauth_json(200, json_obj(pairs), false)
+}

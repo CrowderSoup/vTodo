@@ -1,0 +1,137 @@
+/// The Workspace section's custom fields: adding, changing, ordering, presets and deleting.
+namespace vtodo
+
+fn workspace_query(id: i64) -> sql.Query { sql"SELECT $id" }
+
+fn find_field_row(fields: Vec<TaskFieldRow>, pk: i64) -> Option<TaskFieldRow> {
+    for f in fields { if f.id == pk { return .Some(f.clone()) } }
+    .None
+}
+
+/// POST /settings/fields/: add a field.
+pub fn field_create(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_fields(asked_workspace(ctx))])?
+    if !v.active.can_admin() { fail forbidden(ctx) }
+    let form = form_text(ctx.req)
+    let raw_name = cf.form_param(form, "name") ?? ""
+    let kind = cf.form_param(form, "kind") ?? ""
+    let options_raw = cf.form_param(form, "options") ?? ""
+    let ask = (cf.form_param(form, "ask_reason") ?? "") == "1"
+    let name_problem = field_name_problem(raw_name)
+    if name_problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", name_problem)? }
+    if !field_kind_known(kind) { fail v.problem(mut trip, "/settings/board/", "Pick a kind of field.")? }
+    let labels: Vec<str> = if kind == "select" { labels_from(.Str { value: options_raw }) } else { [] }
+    if kind == "select" && labels.len() == 0 { fail v.problem(mut trip, "/settings/board/", "A choice field needs at least one option.")? }
+    let fields = a.rows<TaskFieldRow>()?
+    if field_name_taken(fields, raw_name, 0) {
+        fail v.problem(mut trip, "/settings/board/", duplicate_name_message(raw_name))?
+    }
+    let now = request_time(ctx.req)
+    let ws = workspace_query(v.active.id)
+    let order = fields.len().to_i64()
+    let field = NewField { name: raw_name.trim(), kind: kind.clone(), labels: labels, colors: [], ask_reason: ask }
+    let writes: Vec<sql.Query> = [insert_fields_query(ws, order, now, [field], mut trip)]
+    v.go(mut trip, "/settings/board/", [v.active.clone()], [], writes)?
+}
+
+/// POST /settings/fields/:id/: change a field's name, choices or ask-reason setting.
+pub fn field_update(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ws = asked_workspace(ctx)
+    let (v, a) = visit(ctx, mut trip, [ask_fields(ws), ask_field_tasks(ws)])?
+    if !v.active.can_admin() { fail forbidden(ctx) }
+    let fields = a.rows<TaskFieldRow>()?
+    let tasks = a.rows<FieldTaskValue>()?
+    let .Some(field) = find_field_row(fields, pk) else { fail missing(ctx) }
+    let form = form_text(ctx.req)
+    let name_raw = cf.form_param(form, "name")
+    let options_raw = cf.form_param(form, "options")
+    let ask = (cf.form_param(form, "ask_reason") ?? "") == "1"
+    let name = field.name.clone()
+    if name_raw is .Some(raw) {
+        let problem = field_name_problem(raw)
+        if problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", problem)? }
+        if field_name_taken(fields, raw, pk) {
+            fail v.problem(mut trip, "/settings/board/", duplicate_name_message(raw))?
+        }
+        name = raw.trim()
+    }
+    let old_options = parse_options(field.options)
+    let new_options_json = field.options.clone()
+    let removed: Vec<str> = []
+    if options_raw is .Some(raw) && field.kind == "select" {
+        let labels = labels_from(.Str { value: raw })
+        if labels.len() == 0 { fail v.problem(mut trip, "/settings/board/", "A choice field needs at least one option.")? }
+        let merged = merged_options(old_options, labels, mut trip)
+        removed = removed_option_ids(old_options, merged)
+        new_options_json = options_text(merged)
+    }
+    let writes: Vec<sql.Query> = [update_field_query(pk, name, new_options_json, ask)]
+    let updates = if removed.len() > 0 { clear_removed(tasks, pk, removed) } else { [] }
+    let ats: Vec<TaskAt> = []
+    if updates.len() > 0 {
+        writes.push(update_task_fields_query(updates))
+        for u in updates { ats.push(TaskAt { id: u.id, revision: u.revision }) }
+    }
+    v.go(mut trip, "/settings/board/", [v.active.clone()], ats, writes)?
+}
+
+/// POST /settings/fields/:id/move/: swap a field with its neighbor.
+pub fn field_move(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_fields(asked_workspace(ctx))])?
+    if !v.active.can_admin() { fail forbidden(ctx) }
+    let fields = a.rows<TaskFieldRow>()?
+    let index: i64 = -1
+    for i in 0..fields.len() { if fields[i].id == pk { index = i.to_i64() } }
+    if index < 0 { fail missing(ctx) }
+    let form = form_text(ctx.req)
+    let direction: i64 = if (cf.form_param(form, "direction") ?? "") == "up" { -1 } else { 1 }
+    let other = index + direction
+    if other < 0 || other >= fields.len().to_i64() { return v.redirect("/settings/board/") }
+    let order: Vec<(i64, i64)> = []
+    for i in 0..fields.len() {
+        let id = if i.to_i64() == index { fields[other.to_u64()].id }
+            else if i.to_i64() == other { fields[index.to_u64()].id }
+            else { fields[i].id }
+        order.push((id, i.to_i64()))
+    }
+    let writes: Vec<sql.Query> = [order_fields_query(order)]
+    v.go(mut trip, "/settings/board/", [v.active.clone()], [], writes)?
+}
+
+/// POST /settings/fields/:id/delete/: remove a field and its values from tasks.
+pub fn field_delete(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let ws = asked_workspace(ctx)
+    let (v, a) = visit(ctx, mut trip, [ask_fields(ws), ask_field_tasks(ws)])?
+    if !v.active.can_admin() { fail forbidden(ctx) }
+    let fields = a.rows<TaskFieldRow>()?
+    let tasks = a.rows<FieldTaskValue>()?
+    if find_field_row(fields, pk) is .None { fail missing(ctx) }
+    let writes: Vec<sql.Query> = [delete_field_query(pk)]
+    let updates = clear_all(tasks, pk)
+    let ats: Vec<TaskAt> = []
+    if updates.len() > 0 {
+        writes.push(update_task_fields_query(updates))
+        for u in updates { ats.push(TaskAt { id: u.id, revision: u.revision }) }
+    }
+    v.go(mut trip, "/settings/board/", [v.active.clone()], ats, writes)?
+}
+
+/// POST /settings/fields/preset/: add the preset's missing fields.
+pub fn field_preset(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_fields(asked_workspace(ctx))])?
+    if !v.active.can_admin() { fail forbidden(ctx) }
+    let form = form_text(ctx.req)
+    let preset = cf.form_param(form, "preset") ?? ""
+    if preset_fields(preset) is .None { fail v.problem(mut trip, "/settings/board/", "Pick one of the presets.")? }
+    let existing = a.rows<TaskFieldRow>()?
+    let .Some(additions) = preset_additions(existing, preset) else {
+        fail v.problem(mut trip, "/settings/board/", "Pick one of the presets.")?
+    }
+    if additions.len() == 0 {
+        fail v.problem(mut trip, "/settings/board/", "This workspace already has every field in that preset.")?
+    }
+    let now = request_time(ctx.req)
+    let ws = workspace_query(v.active.id)
+    let writes: Vec<sql.Query> = [insert_fields_query(ws, existing.len().to_i64(), now, additions, mut trip)]
+    v.go(mut trip, "/settings/board/", [v.active.clone()], [], writes)?
+}

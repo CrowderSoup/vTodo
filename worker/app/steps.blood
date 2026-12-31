@@ -106,8 +106,10 @@ priv fn answer_steps(req: cf.Request, mut trip: cf.Trip) -> cf.Response needs { 
     let path = req.path()
     let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
     let ctx = page_ctx(req, origin, path, req.method)
-    if path.starts_with("/api/v1/") { return api_answer(ctx, method, mut trip)? }
     if !is_for_programs(path) && !from_this_site(req, origin) { return refused_page(origin) }
+    if sign_in_steps(ctx, method, mut trip)? is .Some(res) { return res }
+    if oauth_steps(ctx, method, mut trip)? is .Some(res) { return res }
+    if path.starts_with("/api/v1/") { return api_answer(ctx, method, mut trip)? }
     match (path, method) {
         ("/my-work/", "GET") => my_work_page(ctx, mut trip)?,
         ("/my-work/", "POST") => my_work_asked(ctx, mut trip)?,
@@ -115,16 +117,37 @@ priv fn answer_steps(req: cf.Request, mut trip: cf.Trip) -> cf.Response needs { 
         ("/calendar/", "GET") => calendar_page(ctx, mut trip)?,
         ("/calendar/", "POST") => calendar_asked(ctx, mut trip)?,
         ("/calendar/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
+        ("/integrations/google-calendar/connect/", "GET") => google_connect_page(ctx, mut trip)?,
+        ("/integrations/google-calendar/connect/", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("/integrations/google-calendar/callback/", "GET") => google_callback_page(ctx, mut trip)?,
+        ("/integrations/google-calendar/callback/", _) => other_method(ctx, "GET, HEAD, OPTIONS"),
+        ("/integrations/google-calendar/disconnect/", _) => google_disconnect_page(ctx, mut trip)?,
+        ("/settings/import/", _) => settings_import_page(ctx, mut trip)?,
+        ("/settings/export.ics", _) => settings_export_page(ctx, mut trip)?,
+        ("/list/", "GET") => list_get(ctx, mut trip, .List)?,
+        ("/list/", "POST") => list_ask(ctx, mut trip, .List)?,
+        ("/list/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
+        ("/board/", "GET") => list_get(ctx, mut trip, .Board)?,
+        ("/board/", "POST") => list_ask(ctx, mut trip, .Board)?,
+        ("/board/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
         (_, method) => {
-            let handled = list_steps(ctx, method, mut trip)?
-            if handled is .Some(res) { return res }
+            if list_steps(ctx.clone(), method, mut trip)? is .Some(res) { return res }
+            if settings_address(ctx.clone(), mut trip)? is .Some(res) { return res }
+            if spaces_address(ctx.clone(), mut trip)? is .Some(res) { return res }
             site_steps(ctx, method, mut trip)? ?? html_page(404, not_found_page(), origin, true)
         },
     }
 }
 
 /// Programs ask these, and say who they are with a token. All other addresses only take changes from our own pages.
-priv fn is_for_programs(path: str) -> bool { path.starts_with("/api/") || path == "/up" || path == "/up/" }
+priv fn is_for_programs(path: str) -> bool {
+    path.starts_with("/api/") || path == "/up" || path == "/up/"
+        || path == "/o/token/" || path == "/o/token"
+        || path == "/o/revoke_token/" || path == "/o/revoke"
+        || path == "/o/introspect/" || path == "/o/introspect"
+        || path == "/o/register/" || path == "/o/register" || path.starts_with("/o/register/")
+        || path == "/o/device-authorization/" || path == "/o/device-authorization"
+}
 
 /// An address that is there, asked in a way that it doesn't answer.
 pub fn other_method(ctx: PageCtx, allowed: str) -> cf.Response needs { cf.Vars } {

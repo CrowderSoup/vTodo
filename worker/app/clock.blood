@@ -16,6 +16,8 @@ struct Over {
     why: str = ""
 }
 
+const JOBS: [str; 4] = ["google", "files", "clean-up", "export"]
+
 /// Whoever takes a job has this long, in seconds. Then somebody else may: the one who had it is gone.
 const JOB_TIME: i64 = 900
 
@@ -86,9 +88,11 @@ priv fn do_job(name: str, now: i64, mut trip: cf.Trip, mut files: Vec<ExportFile
     }
 }
 
+/// A job gets its row when it is taken for the first time.
 priv fn take_job(now: i64) -> sql.Query {
     let j = JobRow.table()
-    sql"UPDATE $j SET due = ${now + JOB_TIME} WHERE name = (SELECT name FROM $j WHERE due <= $now ORDER BY due, name LIMIT 1) RETURNING name, failures"
+    let names = std.json.encode<Vec<str>>(JOBS.to_vec())
+    sql"INSERT INTO $j (name, due) SELECT n.value, ${now + JOB_TIME} FROM json_each($names) n LEFT JOIN $j j ON j.name = n.value WHERE COALESCE(j.due, 0) <= $now ORDER BY COALESCE(j.due, 0), n.value LIMIT 1 ON CONFLICT (name) DO UPDATE SET due = excluded.due RETURNING name, failures"
 }
 
 priv fn job_over(name: str, over: Over, now: i64) -> sql.Query {
@@ -108,7 +112,9 @@ priv fn wait_after(failures: i64) -> i64 {
 priv fn clean_up(now: i64, mut trip: cf.Trip) -> i64 fails { cf.Stop } {
     let _ = trip.ask([
         sql"DELETE FROM ${DeviceGrantRow.table()} WHERE unixepoch(expires) <= $now",
+        sql"DELETE FROM ${OauthGrantRow.table()} WHERE unixepoch(expires) <= $now",
         sql"DELETE FROM ${TriesRow.table()} WHERE until <= $now",
+        sql"DELETE FROM ${SessionRow.table()} WHERE unixepoch(${SessionRow.c().expire_date}) <= $now",
         // Whoever repeats a request does so soon.
         sql"DELETE FROM ${ReceiptRow.table()} WHERE unixepoch(created_at) < ${now - 600}",
     ])?

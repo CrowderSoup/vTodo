@@ -1,0 +1,114 @@
+/// Workspace member rules and pages.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct MemberLookup {
+    pub user_id: i64
+    pub workspace_id: Option<i64>
+    pub membership_id: Option<i64>
+    pub role: Option<str>
+    pub other_owners: i64
+}
+
+/// The person with this verified email and what they are in `ws`, in one query.
+pub fn ask_member_by_email(ws: sql.Query, email: str) -> sql.Query {
+    let e = EmailIdentityRow.c()
+    let m = MembershipRow.c()
+    let o = MembershipRow.c()
+    let verified = true
+    let owner = "owner"
+    let others = sql"(SELECT COUNT(*) FROM ${MembershipRow.table()} o WHERE ${o.workspace_id.of("o")} = (${ws.clone()}) AND ${o.role.of("o")} = $owner AND ${o.user_id.of("o")} <> ${e.user_id.of("e")})"
+    sql"SELECT ${e.user_id.of("e")} AS user_id, ${m.workspace_id.of("m")} AS workspace_id, ${m.id.of("m")} AS membership_id, ${m.role.of("m")} AS role, ${others} AS other_owners FROM ${EmailIdentityRow.table()} e LEFT JOIN ${MembershipRow.table()} m ON ${m.user_id.of("m")} = ${e.user_id.of("e")} AND ${m.workspace_id.of("m")} = (${ws}) WHERE ${e.verified.of("e")} = $verified AND lower(${e.email.of("e")}) = lower($email) ORDER BY ${e.id.of("e")} LIMIT 1"
+}
+
+/// One membership with how many other owners its workspace has.
+pub fn ask_member(pk: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    let o = MembershipRow.c()
+    let owner = "owner"
+    let others = sql"(SELECT COUNT(*) FROM ${MembershipRow.table()} o WHERE ${o.workspace_id.of("o")} = ${m.workspace_id.of("m")} AND ${o.role.of("o")} = $owner AND ${o.id.of("o")} <> ${m.id.of("m")})"
+    sql"SELECT ${m.user_id.of("m")} AS user_id, ${m.workspace_id.of("m")} AS workspace_id, ${m.id.of("m")} AS membership_id, ${m.role.of("m")} AS role, ${others} AS other_owners FROM ${MembershipRow.table()} m WHERE ${m.id.of("m")} = $pk"
+}
+
+/// "" when the role change is allowed, otherwise what to say.
+pub fn member_role_problem(old_role: Option<Role>, new_role: Role, other_owners: i64) -> str {
+    if old_role == .Some(.Owner) && !(new_role is .Owner) && other_owners <= 0 {
+        return "A workspace needs an owner."
+    }
+    ""
+}
+
+pub fn member_insert_query(ws: i64, user_id: i64, role: Role, now: str) -> sql.Query {
+    let m = MembershipRow.c()
+    let role_name = role.as_str()
+    sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id}) VALUES ($role_name, $now, $user_id, $ws)"
+}
+
+pub fn member_role_query(membership_id: i64, role: Role) -> sql.Query {
+    let m = MembershipRow.c()
+    let role_name = role.as_str()
+    sql"UPDATE ${MembershipRow.table()} SET ${m.role} = $role_name WHERE ${m.id} = $membership_id"
+}
+
+pub fn member_delete_query(membership_id: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"DELETE FROM ${MembershipRow.table()} WHERE ${m.id} = $membership_id"
+}
+
+/// POST /workspaces/members/add/.
+pub fn add_workspace_member(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let form = form_text(ctx.req)
+    let email = python_strip(cf.form_param(form, "email") ?? "")
+    let role_raw = cf.form_param(form, "role") ?? "member"
+    let (v, a) = visit(ctx, mut trip, [ask_member_by_email(asked_workspace(ctx), email)])?
+    let space = v.active.clone()
+    if !space.can_admin() { fail forbidden(ctx) }
+    if space.kind != "shared" { fail v.problem(mut trip, "/settings/board/", "People can only be added to a shared workspace.")? }
+    let .Some(new_role) = Role.parse(role_raw) else { fail v.problem(mut trip, "/settings/board/", "Pick a role.")? }
+    let .Some(found) = a.first<MemberLookup>()? else {
+        fail v.problem(mut trip, "/settings/board/", "No one with that email has signed in yet.")?
+    }
+    let old_role: Option<Role> = match found.role { .Some(name) => Role.parse(name), .None => .None }
+    let problem = member_role_problem(old_role, new_role, found.other_owners)
+    if problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", problem)? }
+    let now = request_time(ctx.req)
+    let writes: Vec<sql.Query> = []
+    match found.membership_id {
+        .None => writes.push(member_insert_query(space.id, found.user_id, new_role, now)),
+        .Some(id) => if old_role != .Some(new_role) { writes.push(member_role_query(id, new_role)) },
+    }
+    v.say("Added them to the workspace.")
+    v.go(mut trip, "/settings/board/", [space], [], writes)?
+}
+
+/// POST /workspaces/members/:id/role/.
+pub fn change_member_role(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_member(pk)])?
+    let space = v.active.clone()
+    if !space.can_admin() { fail forbidden(ctx) }
+    let .Some(member) = a.first<MemberLookup>()? else { fail missing(ctx) }
+    if member.workspace_id != .Some(space.id) { fail missing(ctx) }
+    let form = form_text(ctx.req)
+    let role_raw = cf.form_param(form, "role") ?? ""
+    let .Some(new_role) = Role.parse(role_raw) else { fail v.problem(mut trip, "/settings/board/", "Pick a role.")? }
+    let old_role: Option<Role> = match member.role { .Some(name) => Role.parse(name), .None => .None }
+    let problem = member_role_problem(old_role, new_role, member.other_owners)
+    if problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", problem)? }
+    let writes: Vec<sql.Query> = [member_role_query(pk, new_role)]
+    v.go(mut trip, "/settings/board/", [space], [], writes)?
+}
+
+/// POST /workspaces/members/:id/remove/.
+pub fn remove_workspace_member(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx, mut trip, [ask_member(pk)])?
+    let space = v.active.clone()
+    if !space.can_admin() { fail forbidden(ctx) }
+    let .Some(member) = a.first<MemberLookup>()? else { fail missing(ctx) }
+    if member.workspace_id != .Some(space.id) { fail missing(ctx) }
+    let old_role: Option<Role> = match member.role { .Some(name) => Role.parse(name), .None => .None }
+    let problem = member_role_problem(old_role, .Viewer, member.other_owners)
+    if problem.len() > 0 { fail v.problem(mut trip, "/settings/board/", problem)? }
+    v.say("Removed them from the workspace.")
+    let writes: Vec<sql.Query> = [member_delete_query(pk)]
+    v.go(mut trip, "/settings/board/", [space], [], writes)?
+}
