@@ -1,4 +1,4 @@
-// iCalendar import on D1: hundreds of tasks in bulk, dry runs, a repeated file and two imports at once.
+// iCalendar import on D1: files as large as the app promises, dry runs, a repeated file and two imports at once.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { startD1 } from "../d1.mjs";
@@ -48,21 +48,32 @@ try {
 	assert.ok(exported.includes("SUMMARY:First renamed") && exported.includes("DUE;VALUE=DATE:20261224") && exported.includes("X-VTODO-DURATION:PT1H"));
 	console.log("PASS an update changes the task and the export");
 
-	// Hundreds of tasks in one file, split into parts under D1's limits.
-	const many = [];
-	for (let i = 0; i < 420; i++) many.push(todo(`big-${i}`, `Task ${i}`, `DESCRIPTION:${"n".repeat(4200)}\r\n`));
-	const big = wrap(many.join(""));
-	assert.ok(big.length > 1_700_000 && big.length < 2_000_000, `big file size ${big.length}`);
-	const before = await countTasks();
-	r = await send("POST", "/api/v1/tasks/import/", { ics: big });
-	assert.equal(r.status, 200);
-	j = await r.json();
-	assert.equal(j.created, 420);
-	assert.equal((await countTasks()) - before, 420);
-	r = await send("POST", "/api/v1/tasks/import/", { ics: big });
-	j = await r.json();
-	assert.deepEqual([j.created, j.updated, j.skipped], [0, 0, 420]);
-	console.log("PASS 420 tasks in one 1.8 MB file, and the same file again changes nothing");
+	// A task that is too long for D1 is left out, and the rest of the file still comes in.
+	j = await (await send("POST", "/api/v1/tasks/import/", { ics: wrap(todo("huge", "Huge", `DESCRIPTION:${"n".repeat(1_500_000)}\r\n`) + todo("beside", "Beside it")) })).json();
+	assert.equal(j.summary, "1 new, 0 updated, 1 skipped");
+	assert.ok(j.warnings.some((w) => w.includes("too long")));
+	console.log("PASS a task over 1 MB is skipped with a warning");
+
+	// Files up to the 2 MB that the app promises.
+	const files = [
+		["long notes", 2097152, (i) => todo(`long-${i}`, `Long ${i}`, `DESCRIPTION:${"n".repeat(20500)}\r\n`)],
+		["many small tasks", 2097152, (i) => todo(`tiny-${i}`, `T ${i}`)],
+		["notes that JSON writes longer", 1_900_000, (i) => todo(`esc-${i}`, `Quoted ${i}`, `DESCRIPTION:${'"\\n'.repeat(5000)}\r\n`)],
+		["notes in Japanese", 1_900_000, (i) => todo(`ja-${i}`, `買い物 ${i}`, `DESCRIPTION:${"牛乳".repeat(3000)}\r\n`)],
+	];
+	for (const [name, size, one] of files) {
+		const parts = [];
+		for (let i = 0, n = Buffer.byteLength(wrap("")); (n += Buffer.byteLength(one(i))) <= size; i++) parts.push(one(i));
+		const ics = wrap(parts.join("")), before = await countTasks(), began = performance.now();
+		r = await send("POST", "/api/v1/tasks/import/", { ics });
+		assert.equal(r.status, 200, `${name}: ${r.status}`);
+		assert.equal((await r.json()).created, parts.length, name);
+		assert.equal((await countTasks()) - before, parts.length);
+		const took = Math.round(performance.now() - began);
+		j = await (await send("POST", "/api/v1/tasks/import/", { ics })).json();
+		assert.deepEqual([j.created, j.updated, j.skipped], [0, 0, parts.length]);
+		console.log(`PASS ${name}: ${parts.length} tasks in one file (${took} ms, ${r.headers.get("x-trips")} trips), and the same file again changes nothing`);
+	}
 
 	// Many tasks without UIDs: every one is kept, and a second import makes another set.
 	const noUid = wrap(Array.from({ length: 120 }, (_, i) => todo("", `No uid ${i}`)).join(""));

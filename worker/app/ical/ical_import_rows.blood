@@ -138,12 +138,13 @@ fn insert_calendar_tasks(part: str, ws: i64, now: str) -> sql.Query {
     sql"INSERT INTO ${TaskRow.table()} (${t.title}, ${t.notes}, ${t.status}, ${t.order}, ${t.due_date}, ${t.due_time}, ${t.duration_minutes}, ${t.tags}, ${t.field_values}, ${t.field_reasons}, ${t.ical_uid}, ${t.is_archived}, ${t.recurrence_days}, ${t.recurrence_from}, ${t.previous_status}, ${t.created_at}, ${t.updated_at}, ${t.completed_at}, ${t.user_id}, ${t.workspace_id}, ${t.assignee_id}, ${t.claim_expires_at}, ${t.claimed_by_id}, ${t.project_id}) SELECT json_extract(it.value, '$.title'), json_extract(it.value, '$.notes'), json_extract(it.value, '$.status'), CAST(json_extract(it.value, '$.ord') AS INTEGER), json_extract(it.value, '$.due_date'), json_extract(it.value, '$.due_time'), json_extract(it.value, '$.duration_minutes'), json_extract(it.value, '$.tags'), '{}', '{}', json_extract(it.value, '$.ical_uid'), json_extract(it.value, '$.is_archived'), json_extract(it.value, '$.recurrence_days'), json_extract(it.value, '$.recurrence_from'), json_extract(it.value, '$.previous_status'), json_extract(it.value, '$.created_at'), $now, json_extract(it.value, '$.completed_at'), json_extract(it.value, '$.user_id'), $ws, NULL, NULL, NULL, NULL FROM json_each($part) AS it ORDER BY CAST(it.key AS INTEGER)"
 }
 
-fn insert_created_activity(part: str, ws: i64, actor: i64, source_low: str, now: str) -> sql.Query {
+/// Says of the tasks that the statements before this one added, `count` of them, that they were created.
+fn created_activity(count: i64, ws: i64, actor: i64, source: str, now: str) -> sql.Query {
     let t = TaskRow.c()
     let a = TaskActivityRow.c()
-    let title = sql"json_extract(it.value, '$.title')"
-    let cut = sql"CASE WHEN length(${title}) > 255 THEN substr(${title}, 1, 254) || '…' ELSE ${title} END"
-    sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id}) SELECT ${t.id.of("t")}, $source_low, 'created', '', '', ${cut}, $now, $actor, ${t.id.of("t")}, $ws, $actor FROM json_each($part) AS it JOIN ${TaskRow.table()} AS t ON ${t.workspace_id.of("t")} = $ws AND ${t.ical_uid.of("t")} = json_extract(it.value, '$.ical_uid') ORDER BY CAST(it.key AS INTEGER)"
+    sql"INSERT INTO ${TaskActivityRow.table()} (${a.task_pk}, ${a.source}, ${a.action}, ${a.field}, ${a.old_value}, ${a.new_value}, ${a.created_at}, ${a.actor_id}, ${a.task_id}, ${a.workspace_id}, ${a.user_id})
+        SELECT ${t.id}, $source, 'created', '', '', CASE WHEN length(${t.title}) > 255 THEN substr(${t.title}, 1, 254) || '…' ELSE ${t.title} END, $now, $actor, ${t.id}, $ws, $actor
+        FROM ${TaskRow.table()} WHERE ${t.id} > (SELECT MAX(${t.id}) FROM ${TaskRow.table()}) - $count ORDER BY ${t.id}"
 }
 
 fn update_calendar_tasks(part: str, now: str) -> sql.Query {
@@ -181,10 +182,9 @@ pub fn plan_import(space: Space, actor: i64, parsed: IcalParsed, source: str, dr
     for item in parsed.items { draft.add(item, mut trip) }
     let work = draft.work
     if !draft.run.dry_run {
-        for part in pack_json_records([std.json.encode<CalendarTask>(t) for t in draft.new_tasks]) {
-            work.writes.push(insert_calendar_tasks(part, ws, draft.run.now))
-            work.writes.push(insert_created_activity(part, ws, actor, draft.run.source_low, draft.run.now))
-        }
+        let new_tasks = pack_json_records([std.json.encode<CalendarTask>(t) for t in draft.new_tasks])
+        for part in new_tasks { work.writes.push(insert_calendar_tasks(part, ws, draft.run.now)) }
+        if new_tasks.len() > 0 { work.writes.push(created_activity(draft.new_tasks.len().to_i64(), ws, actor, draft.run.source_low, draft.run.now)) }
         work.writes.append_move(add_activities(draft.lines))
         for part in pack_json_records([std.json.encode<CalendarTask>(t) for t in draft.updates]) {
             work.writes.push(update_calendar_tasks(part, draft.run.now))
