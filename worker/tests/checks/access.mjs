@@ -240,6 +240,50 @@ try {
 	eq(rv.status, 200, "revoke endpoint 200");
 	me = await req(mf, `${base}/api/v1/me/`, { headers: { authorization: "Bearer " + refs[0].json.access_token } });
 	eq(me.status, 401, "revoked access token refused");
+
+	// A deactivated person's code is refused like an unknown code, their tokens introspect inactive, and reactivation restores the rule.
+	const inactiveSession = "sess-inactive";
+	const signed = await dom(mf, "sign_in_session", { issuer: "https://id.crowder.cloud", sub: "ant-sub-inactive", email: "inactive@example.com", email_verified: true, name: "Inactive", now: "2026-01-01T00:00:00Z", session_token: inactiveSession, expires_at: "2030-01-01T00:00:00Z" });
+	eq(signed.ok, true, "inactive check signs in");
+	const inactiveCookie = `__Host-sessionid=${inactiveSession}`;
+	const authorizeCode = async () => {
+		const res = await req(mf, `${base}/o/authorize/`, { method: "POST", headers: { cookie: inactiveCookie, origin: "https://todo.crowder.cloud", "content-type": "application/x-www-form-urlencoded" }, body: form({ ...q, allow: "Authorize" }) });
+		eq(res.status, 302, "inactive check authorizes code");
+		return new URL(res.headers.get("location")).searchParams.get("code");
+	};
+	const activeCode = await authorizeCode();
+	const activeTk = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: activeCode, redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	eq(activeTk.status, 200, "active token issued for introspection");
+	const pendingCode = await authorizeCode();
+	const introspect = (token) => req(mf, `${base}/o/introspect/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ client_id: app.client_id, token }) });
+	let intro = await introspect(activeTk.json.access_token);
+	eq(intro.status, 200, "valid token introspects 200");
+	eq(intro.json?.active, true, "valid token is active before deactivation");
+	const setActive = async (id, active, version) => {
+		const res = await req(mf, `${base}/_load/test/migration`, { method: "POST", headers: { ...L, "content-type": "application/json" }, body: JSON.stringify({ migrations: JSON.stringify([{ version, name: active ? "person_active" : "person_inactive", statements: [`UPDATE users_user SET is_active = ${active ? 1 : 0} WHERE id = ${id}`] }]) }) });
+		ok(res.status === 200 && res.json?.ok === true, `set person active ${active}`);
+	};
+	await setActive(signed.account, false, 99302);
+	const accessBefore = (await dumpTable("oauth2_provider_accesstoken")).length;
+	const refreshBefore = (await dumpTable("oauth2_provider_refreshtoken")).length;
+	const deadExchange = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: pendingCode, redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	const unknownExchange = await tokenReq({ grant_type: "authorization_code", client_id: app.client_id, code: "not-a-code", redirect_uri: "https://client.example/cb", code_verifier: verifier });
+	eq(deadExchange.status, unknownExchange.status, "inactive person's code is refused like an unknown code");
+	eq(deadExchange.text, unknownExchange.text, "inactive person's code gets the same words as an unknown code");
+	eq(deadExchange.status, 400, "inactive person's code returns 400");
+	eq(deadExchange.json?.error, "invalid_grant", "inactive person's code error is invalid_grant");
+	eq((await dumpTable("oauth2_provider_accesstoken")).length, accessBefore, "refused code exchange writes no access tokens");
+	eq((await dumpTable("oauth2_provider_refreshtoken")).length, refreshBefore, "refused code exchange writes no refresh tokens");
+	intro = await introspect(activeTk.json.access_token);
+	const unknownIntro = await introspect("not-a-token");
+	eq(intro.status, unknownIntro.status, "inactive owner token introspects with the unknown token status");
+	eq(intro.text, unknownIntro.text, "inactive owner token introspects with the unknown token answer");
+	eq(intro.json?.active, false, "inactive owner token is not active");
+	eq(JSON.stringify(intro.json), JSON.stringify({ active: false }), "inactive owner token answer has only active false");
+	await setActive(signed.account, true, 99303);
+	intro = await introspect(activeTk.json.access_token);
+	eq(intro.status, 200, "reactivated owner token introspects 200");
+	eq(intro.json?.active, true, "reactivated owner token is active again");
 } finally { await mf.dispose(); }
 
 console.log(`${checks} access checks, ${failed} failed`);

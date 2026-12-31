@@ -236,3 +236,47 @@ test "introspection and the authorized apps list show only one person's active t
         assert oauth_test_str(bad_user, "error") == "not_found"
     }
 }
+
+
+test "introspection reports a token inactive while its owner is inactive or missing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
+        let o = cf.Durable {}
+        let uid = oauth_test_setup()?
+        let now = "2026-01-01T00:00:00Z"
+        let t0 = epoch_of(o, now.clone())?
+        let registered = oauth_test_register(o, "Owner", "none", now.clone())?
+        let cid = oauth_test_str(registered.clone(), "client_id")
+        let app_id = oauth_test_int(registered.clone(), "application_id", 0)
+        let reg_token = oauth_test_str(registered, "registration_access_token")
+        let pair = issue_token_pair(app_id, uid, "tasks", "[]", "", 0, now.clone(), t0)?
+        let active = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str(pair.access.clone())), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        assert value_bool(json_at(json_at(oauth_test_json(active), "body"), "active")) ?? false
+        // A registration token has no person and stays active by expiry alone.
+        let client_only = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str(reg_token)), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        assert value_bool(json_at(json_at(oauth_test_json(client_only), "body"), "active")) ?? false
+        let unknown = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str("not-a-token")), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        let unknown_body = json_at(oauth_test_json(unknown), "body")
+        oauth_test_set_active(uid, false)?
+        let inactive = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str(pair.access.clone())), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        assert oauth_test_ok(inactive.clone()) && oauth_test_int(inactive.clone(), "status", 0) == 200
+        let inactive_body = json_at(oauth_test_json(inactive), "body")
+        assert json_encode_value(inactive_body.clone(), false) == json_obj([("active", "false")])
+        assert json_encode_value(inactive_body, false) == json_encode_value(unknown_body, false)
+        oauth_test_set_active(uid, true)?
+        let active_again = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str(pair.access)), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        assert value_bool(json_at(json_at(oauth_test_json(active_again), "body"), "active")) ?? false
+        let missing_token = "missing-owner-token"
+        let _ = insert_access_token(AccessTokenRow {
+            id: 0, token: missing_token.clone(), expires: "9999-12-31T23:59:59Z", scope: "tasks",
+            application_id: .Some(app_id), user_id: .Some(uid + 999), created: now.clone(), updated: now.clone(),
+            source_refresh_token_id: .None, id_token_id: .None, token_checksum: sha256_hex(missing_token), resource: "[]",
+        })?
+        let missing = oauth_introspect(o, json_obj([("client_id", json_str(cid.clone())), ("client_secret", json_str("")), ("token", json_str(missing_token)), ("token_present", json_bool(true)), ("now", json_str(now.clone()))]))?
+        let missing_body = json_at(oauth_test_json(missing), "body")
+        assert json_encode_value(missing_body.clone(), false) == json_obj([("active", "false")])
+        let old_pair = issue_token_pair(app_id, uid, "tasks", "[]", "", 0, now.clone(), t0 - 7200)?
+        let expired = oauth_introspect(o, json_obj([("client_id", json_str(cid)), ("client_secret", json_str("")), ("token", json_str(old_pair.access)), ("token_present", json_bool(true)), ("now", json_str(now))]))?
+        let expired_body = json_at(oauth_test_json(expired), "body")
+        assert json_encode_value(missing_body, false) == json_encode_value(expired_body, false)
+    }
+}
