@@ -1,0 +1,31 @@
+/// Reading one task and listing tasks, as operations answer them.
+namespace vtodo
+
+/// One task as the viewer may see it in this workspace.
+pub fn read_task(o: cf.Durable, task_id: i64, viewer_id: i64, workspace_id: i64) -> TaskRow needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
+    if viewer_id <= 0 { fail task_no("task_not_found") }
+    let active = if workspace_id > 0 { workspace_id } else { personal_ws(o, viewer_id)? }
+    if active <= 0 || membership_role(o, viewer_id, active)? == "" { fail task_no("workspace_not_found") }
+    if active != t.workspace_id { fail task_no("task_not_found") }
+    t
+}
+
+/// The operation `task_get`.
+pub fn task_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let task_id = i64_arg(args.clone(), "task_id", 0)
+    let viewer = i64_arg(args.clone(), "viewer_id", 0)
+    let workspace_id = i64_arg(args.clone(), "workspace_id", 0)
+    let t = try { read_task(o, task_id, viewer, workspace_id)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    let now = str_arg(args.clone(), "now", "1970-01-01T00:00:00Z")
+    json_ok([("task", saved_task_json(o, t, viewer, now)?)])
+}
+
+/// The operation `tasks_all`: the filtered list as JSON.
+pub fn tasks_all(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    tasks_filtered(o, args_json)?
+}
