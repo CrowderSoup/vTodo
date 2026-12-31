@@ -1,0 +1,165 @@
+/// The task addresses on D1: lists, one task, history, links and comments.
+namespace vtodo
+
+pub fn api_tasks_collection(ctx: PageCtx, mut trip: cf.Trip, method: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method == "GET" || method == "HEAD" {
+        let now = request_time(ctx.req)
+        let qs = cf.Request.query_string(ctx.req.clone())
+        let wsval = api_workspace_value(ctx)
+        let questions = ask_task_list_questions(wsval, qs.clone(), now.clone(), 0)
+        let (v, a) = api_visit(ctx, mut trip, questions)?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        let (_, ws) = v.operation_workspace()
+        if ws <= 0 || v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "list"))?
+        }
+        match task_list_answer(mut a, ws, v.actor_id, now, qs)? {
+            .Ok(items) => return api_read_done(ctx, mut trip, v, api_json_reply(200, json_list(items)))?,
+            .Err(r) => return api_read_done(ctx, mut trip, v, api_refusal(r, "list"))?,
+        }
+    }
+    return api_task_create_route(ctx, mut trip, method)?
+}
+
+pub fn api_task_base(ctx: PageCtx, mut trip: cf.Trip, method: str, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method == "GET" || method == "HEAD" {
+        let now = request_time(ctx.req)
+        let questions = ask_task_json_queries(task_ref_id(pk))
+        let (v, a) = api_visit(ctx, mut trip, questions)?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        let row = a.first<TaskRow>()?
+        let .Some(task) = row else {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "get"))?
+        }
+        let (_, ws) = v.operation_workspace()
+        if ws <= 0 || v.role(ws) is .None {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "get"))?
+        }
+        if ws != task.workspace_id {
+            return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "get"))?
+        }
+        let body = read_task_json_rest(mut a, task, v.actor_id, now, .None)?
+        return api_read_done(ctx, mut trip, v, api_json_reply(200, body))?
+    }
+    return api_task_write_route(ctx, mut trip, method, pk)?
+}
+
+pub fn api_task_activity_get(ctx: PageCtx, mut trip: cf.Trip, method: str, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" && method != "HEAD" {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        return api_read_done(ctx, mut trip, v, api_method_not_allowed_reply(method))?
+    }
+    let wsval = api_workspace_value(ctx)
+    let questions: Vec<sql.Query> = [ask_task_activity(wsval.clone(), pk), ask_task_exists_in(wsval, pk)]
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if ws <= 0 || v.role(ws) is .None {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "activity"))?
+    }
+    let all_rows = a.rows<ActivityJoinRow>()?
+    let exists = a.first<AskIdRow>()?
+    // The first query keeps only rows whose task_id is this task; a deleted task's rows keep only task_pk.
+    let by_task: Vec<ActivityJoinRow> = []
+    for r in all_rows.clone() { if r.task_id is .Some(id) && id == pk { by_task.push(r.clone()) } }
+    let rows = if by_task.len() > 0 { by_task } else { all_rows }
+    if rows.len() == 0 && exists is .None {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "generic_not_found" }, "activity"))?
+    }
+    let items: Vec<str> = []
+    for r in rows {
+        let label = if r.field.starts_with("field:") {
+            r.field_name.clone() ?? "a field"
+        } else {
+            r.field.clone().replace("_", " ")
+        }
+        let actor_name = match r.dn {
+            .Some(d) => if d.len() > 0 { d } else { r.un ?? "" },
+            .None => "",
+        }
+        items.push(json_obj([
+            ("id", json_num(r.id)), ("task", json_num(r.task_pk)),
+            ("actor", if r.actor_id is .Some(_) { json_num(r.actor_id ?? 0) } else { json_null() }),
+            ("actor_name", if r.actor_id is .None { json_null() } else if actor_name.len() > 0 { json_str(actor_name) } else { json_null() }),
+            ("source", json_str(r.source)), ("action", json_str(r.action)),
+            ("field", json_str(r.field)), ("field_label", json_str(label)),
+            ("old_value", json_str(r.old_value)), ("new_value", json_str(r.new_value)),
+            ("created_at", json_str(r.created_at)),
+        ]))
+    }
+    api_read_done(ctx, mut trip, v, api_json_reply(200, json_list(items)))?
+}
+
+pub fn api_task_comments(ctx: PageCtx, mut trip: cf.Trip, method: str, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    if method != "GET" && method != "HEAD" {
+        return api_task_comment_create_route(ctx, mut trip, method, pk)?
+    }
+    let questions: Vec<sql.Query> = [ask_task_row_ref(task_ref_id(pk)), ask_task_comments(pk)]
+    let (v, a) = api_visit(ctx, mut trip, questions)?
+    let gate = api_task_gate(ctx, mut trip, v, true)?
+    if gate is .Some(r) { return r }
+    let (_, ws) = v.operation_workspace()
+    if ws <= 0 || v.role(ws) is .None {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "comments"))?
+    }
+    let task = a.first<TaskRow>()?
+    let .Some(task) = task else {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "comments"))?
+    }
+    if task.workspace_id != ws {
+        return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "comments"))?
+    }
+    let rows = a.rows<TaskCommentRow>()?
+    let items: Vec<ApiComment> = [ApiComment {
+        id: rows[i].id, task: rows[i].task_id, author: rows[i].author_id,
+        body: rows[i].body.clone(), created_at: utc_text(rows[i].created_at.clone()),
+    } for i in 0..rows.len()]
+    api_read_done(ctx, mut trip, v, api_json_reply(200, std.json.encode<Vec<ApiComment>>(items)))?
+}
+
+pub fn api_task_links(ctx: PageCtx, mut trip: cf.Trip, method: str, pk: i64, action: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let is_blocked_by = action.starts_with("blocked-by")
+    let slash = action.find("/") ?? action.len()
+    let other_txt = if slash < action.len() { action[slash + 1..action.len()].clone() } else { "" }
+    if other_txt.len() == 0 {
+        if method == "GET" || method == "HEAD" {
+            let questions: Vec<sql.Query> = [
+                ask_task_row_ref(task_ref_id(pk)), ask_task_blockers_ref(task_ref_id(pk)),
+                ask_task_blocks_ref(task_ref_id(pk)),
+            ]
+            let (v, a) = api_visit(ctx, mut trip, questions)?
+            let gate = api_task_gate(ctx, mut trip, v, true)?
+            if gate is .Some(r) { return r }
+            let row = a.first<TaskRow>()?
+            let .Some(task) = row else {
+                return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "get"))?
+            }
+            let (_, ws) = v.operation_workspace()
+            if ws <= 0 || v.role(ws) is .None {
+                return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "workspace_not_found" }, "get"))?
+            }
+            if ws != task.workspace_id {
+                return api_read_done(ctx, mut trip, v, api_refusal(TaskRefused { code: "task_not_found" }, "get"))?
+            }
+            let blockers = a.rows<TaskLinkItem>()?
+            let blocks = a.rows<TaskLinkItem>()?
+            let links = if is_blocked_by { blockers } else { blocks }
+            return api_read_done(ctx, mut trip, v, api_json_reply(200, json_list(link_items_json(links))))?
+        }
+        return api_task_link_change_route(ctx, mut trip, method, pk, is_blocked_by, 0, false)?
+    }
+    let other = parse_ascii_i64(other_txt) ?? -1
+    if other < 0 {
+        let (v, _) = api_visit(ctx, mut trip, [])?
+        let gate = api_task_gate(ctx, mut trip, v, true)?
+        if gate is .Some(r) { return r }
+        let _ = api_touch_device(mut trip, v)?
+        return api_not_found_html(ctx)
+    }
+    return api_task_link_change_route(ctx, mut trip, method, pk, is_blocked_by, other, true)?
+}

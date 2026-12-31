@@ -12,6 +12,8 @@ pub struct Space {
     pub is_own: bool
     /// With only one member, every unassigned task is theirs.
     pub is_solo: bool
+    /// Raised by every change of its members, projects and fields (app/tasks/changing.blood).
+    pub revision: i64
 }
 
 pub fn Space.can_write(s: Space) -> bool { if Role.parse(s.role) is .Some(role) { role.can_write() } else { false } }
@@ -42,6 +44,8 @@ pub struct Visit {
     pub shows_messages: bool = false
     /// The session as it is after this, but for its messages.
     priv session: str
+    /// The request made a workspace, and the next page should be in it.
+    priv opened_workspace: bool = false
     priv projects: Vec<SidebarProjectRow>
     priv counts: Vec<SidebarCountRow>
 }
@@ -59,11 +63,11 @@ pub fn visit_enter(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> Ent
     let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
     let spaces = workspaces_of_account(sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()} WHERE id = ${me.clone()} AND is_active = 1)")
     let mine = sql"SELECT id FROM (${spaces.clone()})"
-    let questions: Vec<sql.Query> = [ask_visitor(ctx, me), sql"${spaces} ORDER BY id", ask_sidebar_projects(mine.clone()), ask_sidebar_counts(mine)]
+    let questions: Vec<sql.Query> = [ask_visitor(ctx, me), sql"${spaces} ORDER BY id", ask_sidebar_projects(mine), ask_sidebar_counts(mine)]
     for q in more { questions.push(q.clone()) }
     let answers = trip.ask(questions)?
     let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
-    let of = answers.rows<Space>()?
+    let of = limited(answers.rows<Space>()?, visitor.kind)
     let projects = answers.rows<SidebarProjectRow>()?
     let counts = answers.rows<SidebarCountRow>()?
     let active = active_space(of, vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
@@ -93,10 +97,13 @@ pub struct SignedIn {
     pub display_name: str
 }
 
+/// The id of the person of this request's session, as a query.
+pub fn session_person(ctx: PageCtx) -> sql.Query { person_of_session(session_key_of(ctx), ctx.now_ms / 1000) }
+
 /// The person a session belongs to, as a query, and their name.
 pub fn ask_signed_in(ctx: PageCtx) -> sql.Query {
     let p = PersonRow.c()
-    sql"SELECT ${p.id} AS id, ${p.username} AS username, ${p.display_name} AS display_name FROM ${PersonRow.table()} WHERE ${p.id} = ${person_of_session(session_key_of(ctx), ctx.now_ms / 1000)} AND ${p.is_active} = 1"
+    sql"SELECT ${p.id} AS id, ${p.username} AS username, ${p.display_name} AS display_name FROM ${PersonRow.table()} WHERE ${p.id} = ${session_person(ctx)} AND ${p.is_active} = 1"
 }
 
 pub fn session_key_of(ctx: PageCtx) -> str { sha256_hex(ctx.session_token) }
@@ -122,12 +129,18 @@ priv fn ask_visitor(ctx: PageCtx, me: sql.Query) -> sql.Query needs { cf.Vars } 
 }
 
 /// The workspaces of `account`, a query for the person that a person or an agent acts as.
-priv fn workspaces_of_account(account: sql.Query) -> sql.Query {
+pub fn workspaces_of_account(account: sql.Query) -> sql.Query {
     let w = WorkspaceRow.c()
     let m = MembershipRow.c()
     let solo = sql"(SELECT COUNT(*) FROM ${MembershipRow.table()} o WHERE ${m.workspace_id.of("o")} = ${w.id.of("w")}) = 1"
     let own = sql"(${w.kind.of("w")} = 'personal' AND COALESCE(${w.owner_id.of("w")} = ${m.user_id.of("m")}, 0))"
-    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role, ${own} AS is_own, ${solo} AS is_solo FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = ${account}"
+    sql"SELECT ${w.id.of("w")} AS id, ${w.name.of("w")} AS name, ${w.kind.of("w")} AS kind, ${m.role.of("m")} AS role, ${own} AS is_own, ${solo} AS is_solo, w.revision AS revision FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${w.id.of("w")} = ${m.workspace_id.of("m")} WHERE ${m.user_id.of("m")} = ${account}"
+}
+
+/// An agent works in its person's workspaces, but never has more rights there than a member.
+pub fn limited(move spaces: Vec<Space>, kind: str) -> Vec<Space> {
+    if kind == "agent" { for i in 0..spaces.len() { if spaces[i].role == "owner" { spaces[i].role = "member" } } }
+    spaces
 }
 
 /// The workspace a request is about: the one it names, then the session's, then the person's own.
@@ -171,6 +184,9 @@ pub fn Visit.switch_to(mut v: Visit, id: i64) { v.put_session("active_workspace_
 
 pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) { v.session = json_put(v.session, key, value_json) }
 
+/// Makes the workspace that this request is making the active one, for the next page.
+pub fn Visit.switch_to_new_workspace(mut v: Visit) { v.opened_workspace = true }
+
 /// Takes a value out of the session.
 pub fn Visit.take_session(mut v: Visit, key: str) -> Option<std.json.Value> {
     let found = json_find(parse_json(v.session) ?? std.json.Value.Null, key)
@@ -184,18 +200,56 @@ priv fn Visit.session_after(v: Visit) -> str {
     if v.shows_messages && has_messages { json_without(v.session, "_messages") } else { v.session.clone() }
 }
 
-pub fn Visit.session_changed(v: Visit) -> bool { v.session_after() != v.visitor.session_data }
+pub fn Visit.session_changed(v: Visit) -> bool { v.opened_workspace || v.session_after() != v.visitor.session_data }
 
 /// What to write of the session. One that changed is good for another year, like a new one, here and in the browser (`renew_cookie`).
 pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
     if !v.session_changed() { return [] }
     let s = SessionRow.c()
+    let w = WorkspaceRow.c()
     let until = time_text(v.ctx.now_ms / 1000 + vsuite.SESSION_SECONDS)
-    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = ${v.session_after()}, ${s.expire_date} = $until WHERE ${s.session_key} = ${session_key_of(v.ctx)}"]
+    let key = session_key_of(v.ctx)
+    if v.opened_workspace {
+        let base = v.session_after()
+        return [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = json_set($base, '$.active_workspace_id', (SELECT MAX(${w.id}) FROM ${WorkspaceRow.table()})), ${s.expire_date} = $until WHERE ${s.session_key} = $key"]
+    }
+    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = ${v.session_after()}, ${s.expire_date} = $until WHERE ${s.session_key} = $key"]
 }
 
 pub fn Visit.renew_cookie(v: Visit, mut res: cf.Response) {
     if v.session_changed() { res.headers.add("set-cookie", vsuite.session_cookie(v.ctx.origin, v.ctx.session_token)) }
+}
+
+/// Goes to `to` after a change, with the changed session and its renewed cookie.
+pub fn Visit.go(mut v: Visit, mut trip: cf.Trip, to: str, spaces: Vec<Space>, tasks: Vec<TaskAt>, writes: Vec<sql.Query>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let all = writes.clone()
+    all.append_move(v.keep_session())
+    if all.len() > 0 || spaces.len() > 0 || tasks.len() > 0 {
+        let _ = change_spaces(spaces, tasks, mut trip, all, [])?
+    }
+    v.redirect(to)
+}
+
+/// Saves a changed session and renews its cookie on `res`.
+pub fn Visit.finish(v: Visit, mut trip: cf.Trip, move res: cf.Response) -> cf.Response fails { cf.Stop } {
+    let writes = v.keep_session()
+    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
+    v.renew_cookie(mut res)
+    res
+}
+
+/// Goes to `to`, with the session's cookie renewed if it changed.
+pub fn Visit.redirect(v: Visit, to: str) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect(iri_to_uri(to), v.ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+/// Stops the request with `message` shown on the next page, at `to`.
+pub fn Visit.problem(mut v: Visit, mut trip: cf.Trip, to: str, message: str) -> cf.Stop needs { cf.Vars } fails { cf.Stop } {
+    v.say_error(message)
+    let res = v.go(mut trip, to, [], [], [])?
+    .Answer { response: res }
 }
 
 pub fn Visit.person(v: Visit) -> Person {

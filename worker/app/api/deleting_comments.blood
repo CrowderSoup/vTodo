@@ -1,0 +1,30 @@
+/// DELETE /api/v1/comments/ID/
+namespace vtodo
+
+pub fn delete_comment(ctx: PageCtx, id: i64, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (c, a) = caller(ctx, mut trip, [ask_comment_delete_row(id), ask_comment_attachment_files(id)])?
+    let space = c.space_to_change()?
+    let comment = a.first<CommentDeleteRow>()? ?? fail not_found("TaskComment")
+    if comment.workspace_id != space.id { fail not_found("TaskComment") }
+    if space.role != "owner" && comment.author_id != .Some(c.shown.id) { fail refusal(403, "Only its author or an owner can delete this comment.") }
+    let files = [f.file_id.clone() for f in a.rows<AskFileRow>()?]
+    let now = request_time(ctx.req)
+    let answer = no_content()
+    let writes: Vec<sql.Query> = [
+        delete_files_later(files, now),
+        add_activity(TaskActivityRow {
+            id: 0, task_pk: comment.task_id, source: c.source(), action: "comment_deleted", field: "", old_value: "", new_value: "$id", created_at: now,
+            actor_id: .Some(c.shown.id), task_id: .Some(comment.task_id), workspace_id: space.id, user_id: comment.task_user_id,
+        }),
+        sql"DELETE FROM ${TaskCommentRow.table()} WHERE id = $id",
+    ]
+    writes.append_move(c.receipt(answer))
+    trip.write([], writes, [])?
+    answer
+}
+
+/// Files are deleted from storage by the clock (app/attachments/deleting.blood).
+pub fn delete_files_later(ids: Vec<str>, now: str) -> sql.Query {
+    let p = PendingDeletionRow.c()
+    sql"INSERT INTO ${PendingDeletionRow.table()} (${p.kind}, ${p.target}, ${p.attempts}, ${p.last_error}, ${p.created_at}) SELECT 'file', value, 0, '', $now FROM json_each(${std.json.encode<Vec<str>>(ids)})"
+}

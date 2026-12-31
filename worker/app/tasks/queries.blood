@@ -25,7 +25,7 @@ pub fn query_pairs(qs: str) -> Vec<QueryPair> {
     out
 }
 
-fn query_get(pairs: Vec<QueryPair>, key: str) -> Option<str> {
+pub fn query_get(pairs: Vec<QueryPair>, key: str) -> Option<str> {
     let found: Option<str> = .None
     for p in pairs { if p.key == key { found = .Some(p.val.clone()) } }
     found
@@ -496,4 +496,133 @@ pub fn tasks_filtered(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fa
         return json_obj([("ok", "true"), ("queries", json_num(query_count)), ("tasks", json_num(items.len().to_i64()))])
     }
     json_list(items)
+}
+
+
+@derive(sql.Row)
+pub struct ListSoloRow {
+    pub n: i64
+}
+
+/// Project ids and names of a workspace, for a task list.
+pub fn ask_list_projects(ws: sql.Query) -> sql.Query {
+    let c = ProjectRow.c()
+    sql"SELECT ${c.id} AS id, ${c.name} AS name FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = (${ws})"
+}
+
+/// The status kinds of a workspace.
+pub fn ask_list_status_kinds(ws: sql.Query) -> sql.Query {
+    let c = TaskStatusRow.c()
+    sql"SELECT ${c.slug} AS slug, ${c.is_done} AS is_done FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = (${ws})"
+}
+
+/// Every dependency with either side in `ws`, in the order they were made.
+pub fn ask_list_dependencies(ws: sql.Query) -> sql.Query {
+    let d = TaskLinkRow.c()
+    let bt = TaskRow.c()
+    let dt = TaskRow.c()
+    sql"SELECT ${d.blocker_id.of("d")} AS blocker_id, ${d.blocked_id.of("d")} AS blocked_id, ${bt.title.of("bt")} AS b_title, ${bt.status.of("bt")} AS b_status, ${bt.completed_at.of("bt")} AS b_completed_at, ${bt.is_archived.of("bt")} AS b_archived, ${dt.title.of("dt")} AS d_title, ${dt.status.of("dt")} AS d_status, ${dt.completed_at.of("dt")} AS d_completed_at, ${dt.is_archived.of("dt")} AS d_archived FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} bt ON ${bt.id.of("bt")} = ${d.blocker_id.of("d")} JOIN ${TaskRow.table()} dt ON ${dt.id.of("dt")} = ${d.blocked_id.of("d")} WHERE (${bt.workspace_id.of("bt")} = (${ws.clone()}) OR ${dt.workspace_id.of("dt")} = (${ws})) ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
+}
+
+/// How many people belong to `ws`.
+pub fn ask_list_member_count(ws: sql.Query) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws})"
+}
+
+/// The tasks of a workspace that a list's simple filters (everything but tags and custom fields) keep, in board order.
+fn ask_list_tasks(ws: sql.Query, qs: str, now: str, viewer: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let s = TaskStatusRow.c()
+    let pairs = query_pairs(qs)
+    let (proj_mode, proj_id) = match read_filter_project(pairs.clone()) { .Ok(v) => v, .Err(_) => ("all", 0i64) }
+    let (ass_mode, ass_id) = match read_filter_assignee(pairs.clone()) { .Ok(v) => v, .Err(_) => ("all", 0i64) }
+    let claimable_on = match query_get(pairs.clone(), "claimable") { .Some(v) => v == "1" || v == "true", .None => false }
+    let open_on = match query_get(pairs.clone(), "open") { .Some(v) => v == "1" || v == "true", .None => false }
+    let status_filter = query_get(pairs.clone(), "status") ?? ""
+    let conds: Vec<sql.Query> = [sql"${t.workspace_id.of("t")} = (${ws.clone()})"]
+    if proj_mode == "inbox" { conds.push(sql"${t.project_id.of("t")} IS NULL") }
+    else if proj_mode == "id" { conds.push(sql"${t.project_id.of("t")} = $proj_id") }
+    if ass_mode == "none" { conds.push(sql"${t.assignee_id.of("t")} IS NULL") }
+    else if ass_mode == "id" { conds.push(sql"${t.assignee_id.of("t")} = $ass_id") }
+    if claimable_on {
+        conds.push(sql"(${t.claimed_by_id.of("t")} IS NULL OR ${t.claimed_by_id.of("t")} = 0 OR ${t.claim_expires_at.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} = '' OR CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER))")
+    }
+    if open_on {
+        let done_statuses = sql"SELECT ${s.slug.of("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws.clone()}) AND ${s.is_done.of("s")} = 1"
+        conds.push(sql"(${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND ${t.status.of("t")} NOT IN (${done_statuses}))")
+    }
+    if status_filter.len() > 0 { conds.push(sql"${t.status.of("t")} = $status_filter") }
+    let whereq = sql.where_all(conds.view_of())
+    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t ${whereq} ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+/// The questions of a task list, in the order `task_list_answer` reads them.
+pub fn ask_task_list_questions(ws: sql.Query, qs: str, now: str, viewer: i64) -> Vec<sql.Query> {
+    [
+        ask_api_fields(ws.clone()), ask_api_people(), ask_list_projects(ws.clone()),
+        ask_list_status_kinds(ws.clone()), ask_list_dependencies(ws.clone()), ask_list_member_count(ws.clone()),
+        ask_api_assignees(ws.clone()), ask_list_tasks(ws, qs, now, viewer),
+    ]
+}
+
+/// The answered list filters, and the error to show instead.
+pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: str) -> Result<Vec<str>, TaskRefused> fails { cf.Stop } {
+    let field_rows = a.rows<TaskFieldRow>()?
+    let people_rows = a.rows<PersonShort>()?
+    let project_rows = a.rows<ProjectShort>()?
+    let status_rows = a.rows<StatusKind>()?
+    let dependency_rows = a.rows<DependencyJoin>()?
+    let solo_row = a.first<ListSoloRow>()?
+    let assignable_rows = a.rows<PersonRow>()?
+    let task_rows = a.rows<TaskRow>()?
+    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
+    let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
+    let tables = TaskListTables {
+        fields: fields.clone(), users: people_rows, projects: project_rows, statuses: status_rows,
+        dependencies: dependency_rows, solo: solo,
+    }
+    let pairs = query_pairs(qs)
+    let (proj_mode, proj_id) = match read_filter_project(pairs.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(task_no("bad_filter_project")),
+    }
+    let (ass_mode, ass_id) = match read_filter_assignee(pairs.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(task_no("bad_filter_assignee")),
+    }
+    let claimable_on = match query_get(pairs.clone(), "claimable") { .Some(v) => v == "1" || v == "true", .None => false }
+    let open_on = match query_get(pairs.clone(), "open") { .Some(v) => v == "1" || v == "true", .None => false }
+    let status_filter = query_get(pairs.clone(), "status") ?? ""
+    let tags = query_list(pairs.clone(), "tags")
+    let exclude_tags = query_list(pairs.clone(), "exclude_tags")
+    let field_filters: Vec<FieldFilter> = []
+    for spec in query_list(pairs.clone(), "field") {
+        let eq: u64 = spec.find("=") ?? spec.len()
+        if eq >= spec.len() {
+            return .Err(TaskRefused { code: "field_filter", message: "Use \"Name=Value\", e.g. \"Priority=Critical\"." })
+        }
+        let name = spec[0..eq].clone()
+        let raw_val = spec[eq + 1..spec.len()].clone()
+        let .Some(f) = find_field(fields.clone(), name.clone()) else {
+            return .Err(TaskRefused { code: "field_filter", message: no_field_message(fields.clone(), name.trim()) })
+        }
+        let raw_json = std.json.Value.Str { value: raw_val }
+        match parse_field_value_with(f.clone(), raw_json.clone(), assignable_rows.clone()) {
+            .Refused { code } => return .Err(TaskRefused { code: "field_filter", message: field_parse_error(f, code, raw_json) }),
+            .Clear => field_filters.push(FieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
+            .Value { json } => {
+                let want = parse_json(json) ?? std.json.Value.Null
+                field_filters.push(FieldFilter { key: "f${f.id}", want: want, missing: false })
+            },
+        }
+    }
+    let filters = TaskFilters {
+        proj_mode: proj_mode, proj_id: proj_id, ass_mode: ass_mode, ass_id: ass_id,
+        claimable_on: claimable_on, open_on: open_on, status: status_filter,
+        tags: tags, exclude_tags: exclude_tags, field_filters: field_filters, person_queries: 0,
+    }
+    let statuses = tables.statuses.clone()
+    let kept = filter_task_rows(task_rows, filters, statuses, viewer, now)
+    .Ok(task_list_items(kept, tables, viewer, now))
 }

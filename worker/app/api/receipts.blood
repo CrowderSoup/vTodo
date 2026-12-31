@@ -1,0 +1,31 @@
+/// A program that got no answer asks again with the same Idempotency-Key. The change is then not made twice: the first
+/// answer is kept in the same batch as the change, and comes back.
+namespace vtodo
+
+/// The same key with another token, address or body is another request. Empty without a key.
+priv fn answer_id(ctx: PageCtx) -> str {
+    let key = vsuite.trim(ctx.req.header("idempotency-key") ?? "")
+    if key.len() == 0 || key.len() > 200 { return "" }
+    let who = "${ctx.req.header("authorization") ?? ""}|${ctx.session_token}|${ctx.req.header("x-vtodo-act-as") ?? ""}|${ctx.workspace_header}"
+    let body = std.enc.hex_str(std.crypto.sha256(ctx.req.body.view_of()))
+    sha256_hex("$key|$who|${ctx.req.method}|${ctx.full_path}|$body")
+}
+
+/// Finds nothing for a request without a key.
+pub fn ask_receipt(ctx: PageCtx) -> sql.Query { sql"SELECT ${ReceiptRow.cols()} FROM ${ReceiptRow.table()} WHERE ${ReceiptRow.c().id} = ${answer_id(ctx)}" }
+
+/// Keeps `answer`: these go into the batch that makes the change. When the same request came twice at once, the second
+/// can't add its row, starts over and finds the first one's answer.
+pub fn Caller.receipt(c: Caller, answer: cf.Response) -> Vec<sql.Query> {
+    let id = answer_id(c.ctx)
+    if id.len() == 0 { return [] }
+    let r = ReceiptRow.c()
+    let kept = json_obj([("status", json_num(answer.status.to_i64())), ("body", json_str(answer.text_body()))])
+    [sql"INSERT INTO ${ReceiptRow.table()} (${r.id}, ${r.answer}, ${r.created_at}) VALUES ($id, $kept, ${request_time(c.ctx.req)})"]
+}
+
+pub fn answer_again(kept: str) -> cf.Response {
+    let v = parse_json(kept) ?? std.json.Value.Null
+    let status = i64_arg(v, "status", 200)
+    if status == 204 { no_content() } else { json_answer(status.to_u16(), str_arg(v, "body", "")) }
+}

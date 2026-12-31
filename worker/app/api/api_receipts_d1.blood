@@ -1,0 +1,133 @@
+/// Idempotency-Key receipts on D1: one unique key per client, credential, acting agent, path and body; the answer is
+/// kept in the same batch as the write, split into parts when it is too large for one D1 value.
+namespace vtodo
+
+@derive(sql.Row)
+pub struct ReceiptAnswerRow {
+    pub answer: Option<str>
+}
+
+fn api_idempotency_key(ctx: PageCtx) -> str {
+    let raw = vsuite.trim(ctx.req.header("idempotency-key") ?? "")
+    if raw.len() == 0 || raw.len() > 200 { return "" }
+    raw
+}
+
+fn api_receipt_path(url: str) -> str {
+    let from = url.find("://") ?? 0
+    let slash = url.find_from("/", from + 3) ?? url.len()
+    if from > 0 && slash < url.len() { url[slash..url.len()].clone() } else { url.clone() }
+}
+
+/// The receipt id for this operation and request, or "" when the request has no Idempotency-Key.
+pub fn api_receipt_key(ctx: PageCtx, op: str) -> str {
+    let ck = api_idempotency_key(ctx)
+    if ck.len() == 0 { return "" }
+    let auth = ctx.req.header("authorization") ?? ""
+    let cookie = ctx.req.header("cookie") ?? ""
+    let act = ctx.req.header("x-vtodo-act-as") ?? ""
+    let cred = sha256_hex("${auth}|${cookie}")
+    let path = api_receipt_path(ctx.req.url)
+    let body_bytes = ctx.req.body.view_of()
+    let body = std.enc.hex_str(std.crypto.sha256(body_bytes))
+    let scoped = sha256_hex("${ck}|${cred}|${act}|${path}|${body}")
+    "${op}:client:${scoped}"
+}
+
+fn api_receipt_role(v: ApiVisit, ws: i64) -> str {
+    for s in v.spaces {
+        if s.id == ws {
+            if v.is_agent && s.role == "owner" { return "member" }
+            return s.role.clone()
+        }
+    }
+    "none"
+}
+
+/// A hash of who is asking and what they may do in the named workspaces, so a receipt stops being valid when rights
+/// are taken away.
+pub fn api_receipt_rights(v: ApiVisit, ws_ids: Vec<i64>) -> str {
+    let parts: Vec<str> = []
+    let actor = v.actor_id
+    if actor > 0 {
+        let parent: i64 = if v.kind == "agent" { v.account_id } else { 0 }
+        let parent_active: i64 = if parent > 0 && v.kind == "agent" { 1 } else { 0 }
+        parts.push("u${actor}:1:${v.kind}:${parent}:${parent_active}")
+    }
+    let seen = std.Set.new<i64>()
+    let pos: Vec<i64> = []
+    for id in ws_ids {
+        if id > 0 && seen.insert(id) { pos.push(id) }
+    }
+    for ws in pos.clone() {
+        parts.push("w${ws}:${api_receipt_role(v, ws)}")
+    }
+    if pos.len() == 0 && actor > 0 {
+        for s in v.spaces {
+            if s.kind == "personal" && s.is_own {
+                parts.push("personal:${api_receipt_role(v, s.id)}")
+                break
+            }
+        }
+    }
+    sha256_hex(std.text.join(parts, ","))
+}
+
+/// The answer kept under `key`, with its parts joined, if any.
+pub fn ask_api_receipt(key: str) -> sql.Query {
+    let r = ReceiptRow.c()
+    let sub = sql"SELECT ${r.answer} FROM ${ReceiptRow.table()} WHERE substr(${r.id}, 1, length($key) + 1) = $key || '#' ORDER BY CAST(substr(${r.id}, length($key) + 2) AS INTEGER)"
+    sql"SELECT CASE WHEN ${r.answer} LIKE 'parts:%' THEN (SELECT group_concat(answer, '') FROM (${sub})) ELSE ${r.answer} END AS answer FROM ${ReceiptRow.table()} WHERE ${r.id} = $key LIMIT 1"
+}
+
+fn api_receipt_envelope(rights: str, res: cf.Response) -> str {
+    let body = std.text.from_utf8_lossy(res.body.view_of())
+    let st: i64 = res.status.to_i64()
+    json_obj([("rights", json_str(rights)), ("status", json_num(st)), ("body", json_str(body))])
+}
+
+/// A repeated request's kept answer, wrapped as it was the first time; touches the device, if that moved.
+pub fn api_receipt_replay(
+    ctx: PageCtx, mut trip: cf.Trip, v: ApiVisit, mut a: cf.Answers, key: str, rights: str,
+) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if key.len() == 0 { return .None }
+    let saved = a.first<ReceiptAnswerRow>()?
+    let .Some(row) = saved else { return .None }
+    let .Some(answer) = row.answer else { return .None }
+    let .Some(doc) = parse_json(answer) else { return .None }
+    if str_arg(doc, "rights", "") != rights { return .None }
+    let status = i64_arg(doc, "status", 200)
+    let body = str_arg(doc, "body", "")
+    let res: cf.Response = if status == 204 { api_no_content_reply() } else { api_json_reply(status.to_u16(), body) }
+    .Some(api_read_done(ctx, mut trip, v, res)?)
+}
+
+const API_RECEIPT_PART: u64 = 500_000
+
+/// Queries that keep `res` under `key` in the same batch as a write, or replace an older answer for it.
+pub fn api_receipt_writes(ctx: PageCtx, key: str, rights: str, res: cf.Response) -> Vec<sql.Query> {
+    if key.len() == 0 { return [] }
+    let now = request_time(ctx.req)
+    let r = ReceiptRow.c()
+    let envelope = api_receipt_envelope(rights, res)
+    let out: Vec<sql.Query> = []
+    out.push(sql"DELETE FROM ${ReceiptRow.table()} WHERE ${r.created_at} < strftime('%Y-%m-%dT%H:%M:%SZ', CASE $now WHEN '' THEN 'now' ELSE $now END, '-10 minutes')")
+    out.push(sql"DELETE FROM ${ReceiptRow.table()} WHERE substr(${r.id}, 1, length($key) + 1) = $key || '#'")
+    if envelope.len() <= API_RECEIPT_PART {
+        out.push(sql"INSERT OR REPLACE INTO ${ReceiptRow.table()} (${r.id}, ${r.answer}, ${r.created_at}) VALUES ($key, $envelope, $now)")
+        return out
+    }
+    let count: i64 = 0
+    let from: u64 = 0
+    while from < envelope.len() {
+        let to = if from + API_RECEIPT_PART < envelope.len() { envelope.floor_char_boundary(from + API_RECEIPT_PART) } else { envelope.len() }
+        let pid = "${key}#${count}"
+        let part = envelope[from..to].clone()
+        out.push(sql"INSERT OR REPLACE INTO ${ReceiptRow.table()} (${r.id}, ${r.answer}, ${r.created_at}) VALUES ($pid, $part, $now)")
+        count += 1
+        from = to
+    }
+    let marker = "parts:${count}"
+    out.push(sql"INSERT OR REPLACE INTO ${ReceiptRow.table()} (${r.id}, ${r.answer}, ${r.created_at}) VALUES ($key, $marker, $now)")
+    out
+}
