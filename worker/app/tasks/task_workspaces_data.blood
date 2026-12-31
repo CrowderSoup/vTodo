@@ -1,0 +1,145 @@
+/// Queries for moving tasks to another workspace or project, and folding a workspace into a project.
+namespace vtodo
+
+@derive(sql.Row)
+struct TaskMoveSource {
+    id: i64
+    user_id: Option<i64>
+    project_id: Option<i64>
+    workspace_id: i64
+    field_values: Option<str>
+    field_reasons: Option<str>
+    assignee_id: Option<i64>
+}
+
+@derive(sql.Row)
+struct CrossDependency {
+    id: i64
+    b: i64
+    d: i64
+    bw: i64
+    dw: i64
+    bt: str
+    dt: str
+    bu: Option<i64>
+    du: Option<i64>
+}
+
+@derive(sql.Row)
+struct FoldTask {
+    id: i64
+    pid: Option<i64>
+    pname: Option<str>
+    tags: Option<str>
+}
+
+@derive(std.Json)
+pub struct MovedTaskUpdate {
+    pub id: i64
+    pub order: i64
+    pub fv: str
+    pub fr: str
+    pub assignee: i64
+}
+
+@derive(std.Json)
+pub struct MoveActivity {
+    pub task: i64
+    pub owner: i64
+    pub action: str
+    pub field: str
+    pub old: str
+    pub new: str
+}
+
+fn task_move_rows(ids_json: str) -> Vec<TaskMoveSource> needs { sql.Db } fails { sql.Error } {
+    let t = TaskRow.c()
+    sql"SELECT ${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.user_id, "t")} AS user_id, ${sql.Col.of(t.project_id, "t")} AS project_id, ${sql.Col.of(t.workspace_id, "t")} AS workspace_id, ${sql.Col.of(t.field_values, "t")} AS field_values, ${sql.Col.of(t.field_reasons, "t")} AS field_reasons, ${sql.Col.of(t.assignee_id, "t")} AS assignee_id FROM ${TaskRow.table()} t WHERE CAST(${sql.Col.of(t.id, "t")} AS TEXT) IN (SELECT CAST(value AS TEXT) FROM json_each($ids_json)) ORDER BY ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.created_at, "t")}, ${sql.Col.of(t.id, "t")}".query_as<TaskMoveSource>()?
+}
+
+/// Every dependency across workspaces, in the order links were made.
+fn cross_dependencies() -> Vec<CrossDependency> needs { sql.Db } fails { sql.Error } {
+    let d = TaskLinkRow.c()
+    let tb = TaskRow.c()
+    let td = TaskRow.c()
+    sql"SELECT ${sql.Col.of(d.id, "d")} AS id, ${sql.Col.of(d.blocker_id, "d")} AS b, ${sql.Col.of(d.blocked_id, "d")} AS d, ${sql.Col.of(tb.workspace_id, "tb")} AS bw, ${sql.Col.of(td.workspace_id, "td")} AS dw, ${sql.Col.of(tb.title, "tb")} AS bt, ${sql.Col.of(td.title, "td")} AS dt, ${sql.Col.of(tb.user_id, "tb")} AS bu, ${sql.Col.of(td.user_id, "td")} AS du FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} tb ON ${sql.Col.of(tb.id, "tb")} = ${sql.Col.of(d.blocker_id, "d")} JOIN ${TaskRow.table()} td ON ${sql.Col.of(td.id, "td")} = ${sql.Col.of(d.blocked_id, "d")} ORDER BY ${sql.Col.of(d.created_at, "d")}, ${sql.Col.of(d.id, "d")}".query_as<CrossDependency>()?
+}
+
+fn set_task_project_only(task_id: i64, project_id: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let project: Option<i64> = if project_id > 0 { .Some(project_id) } else { .None }
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.project_id} = $project, ${c.updated_at} = $now WHERE ${c.id} = $task_id".exec()?
+}
+
+fn move_task_workspace_row(task_id: i64, target: i64, project_id: i64, order: i64, fv: str, fr: str, assignee: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let project: Option<i64> = if project_id > 0 { .Some(project_id) } else { .None }
+    let person: Option<i64> = if assignee > 0 { .Some(assignee) } else { .None }
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.workspace_id} = $target, ${c.project_id} = $project, ${c.order} = $order, ${c.claimed_by_id} = NULL, ${c.claim_expires_at} = NULL, ${c.field_values} = $fv, ${c.field_reasons} = $fr, ${c.assignee_id} = $person, ${c.updated_at} = $now WHERE ${c.id} = $task_id".exec()?
+}
+
+fn move_task_attachments(task_id: i64, target: i64) needs { sql.Db } fails { sql.Error } {
+    let c = AttachmentRow.c()
+    let _ = sql"UPDATE ${AttachmentRow.table()} SET ${c.workspace_id} = $target WHERE ${c.task_id} = $task_id".exec()?
+}
+
+fn move_task_history(task_id: i64, old_ws: i64, target: i64) needs { sql.Db } fails { sql.Error } {
+    let c = TaskActivityRow.c()
+    let _ = sql"UPDATE ${TaskActivityRow.table()} SET ${c.workspace_id} = $target WHERE ${c.workspace_id} = $old_ws AND ${c.task_pk} = $task_id".exec()?
+}
+
+/// Sets one project on a list of task ids, used when the workspace stays the same.
+fn set_moved_project(ids_json: str, project_id: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let project: Option<i64> = if project_id > 0 { .Some(project_id) } else { .None }
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.project_id} = $project, ${c.updated_at} = $now WHERE CAST(${c.id} AS TEXT) IN (SELECT CAST(value AS TEXT) FROM json_each($ids_json))".exec()?
+}
+
+/// Moves tasks from a JSON object keyed by "k<task id>" ({k1: {order, fv, fr, assignee}}).
+/// Reads the values with scalar json_extract so one statement works on every SQLite and stays fast for hundreds of tasks.
+fn update_moved_cross_ws(updates_json: str, target: i64, project_id: i64, now: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let project: Option<i64> = if project_id > 0 { .Some(project_id) } else { .None }
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.workspace_id} = $target, ${c.project_id} = $project, ${c.order} = CAST(json_extract($updates_json, '$.k' || ${c.id} || '.order') AS INTEGER), ${c.claimed_by_id} = NULL, ${c.claim_expires_at} = NULL, ${c.field_values} = json_extract($updates_json, '$.k' || ${c.id} || '.fv'), ${c.field_reasons} = json_extract($updates_json, '$.k' || ${c.id} || '.fr'), ${c.assignee_id} = CASE WHEN json_extract($updates_json, '$.k' || ${c.id} || '.assignee') > 0 THEN json_extract($updates_json, '$.k' || ${c.id} || '.assignee') ELSE NULL END, ${c.updated_at} = $now WHERE CAST(${c.id} AS TEXT) IN (SELECT substr(key, 2) FROM json_each($updates_json))".exec()?
+}
+
+fn insert_move_activities(act_json: str, source: str, now: str, actor: i64, ws: i64) needs { sql.Db } fails { sql.Error } {
+    let c = TaskActivityRow.c()
+    let source_low = vsuite.lower(source)
+    let _ = sql"INSERT INTO ${TaskActivityRow.table()} (${c.task_pk}, ${c.source}, ${c.action}, ${c.field}, ${c.old_value}, ${c.new_value}, ${c.created_at}, ${c.actor_id}, ${c.task_id}, ${c.workspace_id}, ${c.user_id}) SELECT json_extract(j.value, '$.task'), $source_low, json_extract(j.value, '$.action'), json_extract(j.value, '$.field'), json_extract(j.value, '$.old'), json_extract(j.value, '$.new'), $now, $actor, json_extract(j.value, '$.task'), $ws, CASE WHEN json_extract(j.value, '$.owner') > 0 THEN json_extract(j.value, '$.owner') ELSE NULL END FROM json_each($act_json) j ORDER BY CAST(j.key AS INTEGER)".exec()?
+}
+
+fn update_moved_attachments(target: i64, ids_json: str) needs { sql.Db } fails { sql.Error } {
+    let c = AttachmentRow.c()
+    let _ = sql"UPDATE ${AttachmentRow.table()} SET ${c.workspace_id} = $target WHERE ${c.task_id} IN (SELECT CAST(value AS TEXT) FROM json_each($ids_json))".exec()?
+}
+
+fn update_moved_history_workspace(target: i64, old_ws: i64, ids_json: str) needs { sql.Db } fails { sql.Error } {
+    let c = TaskActivityRow.c()
+    let _ = sql"UPDATE ${TaskActivityRow.table()} SET ${c.workspace_id} = $target WHERE ${c.workspace_id} = $old_ws AND ${c.task_pk} IN (SELECT CAST(value AS TEXT) FROM json_each($ids_json))".exec()?
+}
+
+fn set_task_tags(tags_json: str, task_id: i64) needs { sql.Db } fails { sql.Error } {
+    let c = TaskRow.c()
+    let _ = sql"UPDATE ${TaskRow.table()} SET ${c.tags} = $tags_json WHERE ${c.id} = $task_id".exec()?
+}
+
+fn active_project_names(ws: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let c = ProjectRow.c()
+    let archived = false
+    let out: Vec<str> = []
+    for r in sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.is_archived} = $archived".query_as<ProjectRow>()? { out.push(r.name.clone()) }
+    out
+}
+
+fn workspace_has_other_member(ws: i64, actor: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let c = MembershipRow.c()
+    let found = sql"SELECT ${c.id} FROM ${MembershipRow.table()} WHERE ${c.workspace_id} = $ws AND ${c.user_id} <> $actor LIMIT 1".scalar_opt<i64>()?
+    found is .Some(_)
+}
+
+fn fold_tasks(ws: i64) -> Vec<FoldTask> needs { sql.Db } fails { sql.Error } {
+    let t = TaskRow.c()
+    let p = ProjectRow.c()
+    sql"SELECT ${sql.Col.of(t.id, "t")} AS id, ${sql.Col.of(t.project_id, "t")} AS pid, ${sql.Col.of(p.name, "p")} AS pname, ${sql.Col.of(t.tags, "t")} AS tags FROM ${TaskRow.table()} t LEFT JOIN ${ProjectRow.table()} p ON ${sql.Col.of(p.id, "p")} = ${sql.Col.of(t.project_id, "t")} WHERE ${sql.Col.of(t.workspace_id, "t")} = $ws ORDER BY ${sql.Col.of(t.order, "t")}, ${sql.Col.of(t.created_at, "t")}, ${sql.Col.of(t.id, "t")}".query_as<FoldTask>()?
+}

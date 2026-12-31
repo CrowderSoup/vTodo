@@ -1,0 +1,202 @@
+/// Who may act where: accounts, membership roles, active workspaces and each workspace's task count.
+namespace vtodo
+
+pub struct WorkspaceAccess {
+    pub ws_id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+}
+
+pub struct ActiveWorkspace {
+    pub ws_id: i64 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub role: str = ""
+    pub can_write: bool = false
+    pub can_admin: bool = false
+    pub found: bool = false
+    pub changed: bool = false
+}
+
+@derive(sql.Row)
+struct RoleAndKind {
+    role: str
+    kind: str
+}
+
+@derive(sql.Row)
+struct WorkspaceRoleRow {
+    ws_id: i64
+    name: str
+    kind: str
+    role: str
+}
+
+/// The account a person acts as: an active agent acts as its parent.
+pub fn account_of(o: cf.Durable, user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = o
+    let .Some(p) = PersonRow.find(user_id)? else { return 0 }
+    if !p.is_active { return 0 }
+    if p.kind == "agent" { return p.parent_id ?? 0 }
+    user_id
+}
+
+pub fn membership_role(o: cf.Durable, user_id: i64, ws: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let acc = account_of(o, user_id)?
+    if acc <= 0 { return "" }
+    let m = MembershipRow.c()
+    let u = PersonRow.c()
+    let row = sql"SELECT ${sql.Col.of(m.role, "m")} AS role, ${sql.Col.of(u.kind, "u")} AS kind FROM ${MembershipRow.table()} m JOIN ${PersonRow.table()} u ON ${sql.Col.of(u.id, "u")} = $user_id WHERE ${sql.Col.of(m.workspace_id, "m")} = $ws AND ${sql.Col.of(m.user_id, "m")} = $acc LIMIT 1".query_opt<RoleAndKind>()?
+    match row {
+        .None => "",
+        .Some(r) => if r.kind == "agent" && r.role == "owner" { "member".clone() } else { r.role },
+    }
+}
+
+pub fn personal_ws(o: cf.Durable, user_id: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let acc = account_of(o, user_id)?
+    if acc <= 0 { return 0 }
+    let c = WorkspaceRow.c()
+    let kind = "personal"
+    let row = sql"SELECT ${WorkspaceRow.cols()} FROM ${WorkspaceRow.table()} WHERE ${c.kind} = $kind AND ${c.owner_id} = $acc LIMIT 1".query_opt<WorkspaceRow>()?
+    match row {
+        .Some(w) => w.id,
+        .None => 0,
+    }
+}
+
+fn ws_count_key(ws: i64) -> str { "${TASK_COUNT_PREFIX}${ws}" }
+
+fn ws_count_read(o: cf.Durable, ws: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let raw = o.get(ws_count_key(ws))? ?? ""
+    if raw.len() > 0 {
+        try { return std.num.parse_i64(raw)? } catch { _ => {} }
+    }
+    let n = count_tasks_in(ws)?
+    o.put(ws_count_key(ws), "${n}")?
+    n
+}
+
+fn ws_count_set(o: cf.Durable, ws: i64, n: i64) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let v = if n < 0 { 0 } else { n }
+    o.put(ws_count_key(ws), "${v}")?
+}
+
+fn ws_count_after_insert(o: cf.Durable, ws: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let raw = o.get(ws_count_key(ws))? ?? ""
+    if raw.len() > 0 {
+        let n = (try { std.num.parse_i64(raw)? } catch { _ => 0 }) + 1
+        o.put(ws_count_key(ws), "${n}")?
+        return n
+    }
+    let n = count_tasks_in(ws)?
+    o.put(ws_count_key(ws), "${n}")?
+    n
+}
+
+pub fn ws_counts_refresh(o: cf.Durable) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let existing = o.list(TASK_COUNT_PREFIX, 0)?
+    for st in existing { let _ = o.delete(st.key.clone())? }
+    for r in task_counts_by_workspace()? {
+        o.put(ws_count_key(r.workspace_id), "${r.n}")?
+    }
+}
+
+pub fn counts_refresh(o: cf.Durable) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    ws_counts_refresh(o)?
+    json_ok([])
+}
+
+pub fn role_can_read(role: str) -> bool { role == "owner" || role == "member" || role == "viewer" }
+pub fn role_can_write(role: str) -> bool { role == "owner" || role == "member" }
+pub fn role_can_admin(role: str) -> bool { role == "owner" }
+
+/// Every workspace the person (or their agent, as its parent's account) can act in.
+pub fn workspaces_of(o: cf.Durable, user_id: i64) -> Vec<WorkspaceAccess> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let acc = account_of(o, user_id)?
+    if acc <= 0 { return [] }
+    let agent = acc != user_id
+    let m = MembershipRow.c()
+    let w = WorkspaceRow.c()
+    let rows = sql"SELECT ${sql.Col.of(w.id, "w")} AS ws_id, ${sql.Col.of(w.name, "w")} AS name, ${sql.Col.of(w.kind, "w")} AS kind, ${sql.Col.of(m.role, "m")} AS role FROM ${MembershipRow.table()} m JOIN ${WorkspaceRow.table()} w ON ${sql.Col.of(w.id, "w")} = ${sql.Col.of(m.workspace_id, "m")} WHERE ${sql.Col.of(m.user_id, "m")} = $acc ORDER BY ${sql.Col.of(w.id, "w")}".query_as<WorkspaceRoleRow>()?
+    let out: Vec<WorkspaceAccess> = []
+    for r in rows {
+        let role = if agent && r.role == "owner" { "member".clone() } else { r.role.clone() }
+        out.push(WorkspaceAccess {
+            ws_id: r.ws_id, name: r.name.clone(), kind: r.kind.clone(), role: role.clone(),
+            can_write: role_can_write(role.clone()), can_admin: role_can_admin(role),
+        })
+    }
+    out
+}
+
+fn active_workspace_of(s: WorkspaceAccess, changed: bool) -> ActiveWorkspace {
+    ActiveWorkspace {
+        ws_id: s.ws_id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(),
+        can_write: s.can_write, can_admin: s.can_admin, found: true, changed,
+    }
+}
+
+/// The workspace a request acts in: an explicit header, then the stored one, then the person's own.
+pub fn resolve_active_workspace(o: cf.Durable, user_id: i64, ws_header: str, stored_id: i64) -> ActiveWorkspace needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let spaces = workspaces_of(o, user_id)?
+    if ws_header.len() > 0 {
+        let digits = ws_header.len() > 0
+        for i in 0..ws_header.len() { let c = ws_header.byte(i); if c < 48 || c > 57 { digits = false } }
+        if !digits { return ActiveWorkspace {} }
+        let wanted: i64 = try { std.num.parse_i64(ws_header.clone())? } catch { _ => 0 }
+        for i in 0..spaces.len() {
+            let s = spaces[i].clone()
+            if s.ws_id == wanted { return active_workspace_of(s, false) }
+        }
+        return ActiveWorkspace {}
+    }
+    if stored_id > 0 {
+        for i in 0..spaces.len() {
+            let s = spaces[i].clone()
+            if s.ws_id == stored_id { return active_workspace_of(s, false) }
+        }
+    }
+    let pid = personal_ws(o, user_id)?
+    for i in 0..spaces.len() {
+        let s = spaces[i].clone()
+        if s.ws_id == pid { return active_workspace_of(s, true) }
+    }
+    ActiveWorkspace {}
+}
+
+fn can_be_assigned(o: cf.Durable, ws: i64, user_id: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if user_id <= 0 { return false }
+    let .Some(p) = PersonRow.find(user_id)? else { return false }
+    if !p.is_active { return false }
+    role_can_write(membership_role(o, user_id, ws)?)
+}
+
+/// A task the actor may change, with the workspace the request is acting in checked first.
+fn task_for_write(o: cf.Durable, task_id: i64, actor_id: i64, ws_hint: i64) -> TaskRow needs { sql.Db, cf.Storage } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
+    let active = if ws_hint > 0 { ws_hint } else { personal_ws(o, actor_id)? }
+    if active <= 0 || membership_role(o, actor_id, active)? == "" { fail task_no("workspace_not_found") }
+    if active != t.workspace_id { fail task_no("task_not_found") }
+    let role = membership_role(o, actor_id, t.workspace_id)?
+    if role.len() == 0 { fail task_no("task_not_found") }
+    if !role_can_write(role) { fail task_no("forbidden") }
+    t
+}
+
+/// The operation `check_can_write`.
+pub fn check_can_write(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let user_id = i64_arg(args.clone(), "user_id", 0)
+    if user_id <= 0 { return json_err("workspace_not_found") }
+    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let active = if ws_hdr > 0 { ws_hdr } else { personal_ws(o, user_id)? }
+    if active <= 0 { return json_err("workspace_not_found") }
+    let role = membership_role(o, user_id, active)?
+    if role == "" { return json_err("workspace_not_found") }
+    if !role_can_write(role) { return json_err("forbidden") }
+    json_ok([("workspace_id", json_num(active))])
+}

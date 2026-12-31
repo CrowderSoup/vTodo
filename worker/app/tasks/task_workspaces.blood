@@ -1,0 +1,368 @@
+/// Moving tasks to another workspace or project.
+namespace vtodo
+
+/// Which tasks to move, where to, and who asks.
+pub struct TaskMoveRequest {
+    pub actor_id: i64
+    pub task_ids: Vec<i64>
+    pub target_workspace_id: i64 = 0
+    pub project_id: i64 = -1
+    pub source: str = "api"
+    pub now: str = ""
+    pub source_workspace_id: i64 = 0
+}
+
+/// The tasks that moved (changed project or workspace), and where they landed.
+pub struct TaskMoveDone {
+    pub moved: Vec<i64>
+    pub workspace_id: i64
+    pub project_id: i64
+}
+
+fn option_label(options_json: str, option_id: str) -> str {
+    for o in parse_options(options_json) { if o.id == option_id { return o.label.clone() } }
+    ""
+}
+
+fn option_id_for(options_json: str, label: str) -> str {
+    let want = fold_case(label)
+    for o in parse_options(options_json) { if fold_case(o.label) == want { return o.id.clone() } }
+    ""
+}
+
+/// Carries a task's field values into another workspace by matching field name and kind.
+fn carry_fields(old_ws: i64, new_ws: i64, fv_text: str, fr_text: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let old_fields = field_rows_of(old_ws)?
+    let new_fields = field_rows_of(new_ws)?
+    let .Some(fv_doc) = parse_json(fv_text.clone()) else { return ("{}".clone(), "{}".clone()) }
+    let .Object { keys, values } = fv_doc else { return ("{}".clone(), "{}".clone()) }
+    let .Some(fr_doc) = parse_json(fr_text.clone()) else { return ("{}".clone(), "{}".clone()) }
+    let .Object { keys: rkeys, values: rvals } = fr_doc else { return ("{}".clone(), "{}".clone()) }
+    let vparts: Vec<(str, str)> = []
+    let rparts: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !key.starts_with("f") { continue }
+        let id: i64 = try { std.num.parse_i64(key[1..key.len()].clone())? } catch { _ => -1 }
+        if id <= 0 { continue }
+        let old_row: Option<TaskFieldRow> = .None
+        for f in old_fields.clone() { if f.id == id { old_row = .Some(f.clone()) } }
+        let .Some(of) = old_row else { continue }
+        let kind = of.kind.clone()
+        let name_fold = fold_case(of.name.clone())
+        let new_row: Option<TaskFieldRow> = .None
+        for f in new_fields.clone() {
+            if fold_case(f.name.clone()) == name_fold && f.kind == kind { new_row = .Some(f.clone()) }
+        }
+        let .Some(nf) = new_row else { continue }
+        let new_key = "f${nf.id}"
+        if kind == "select" {
+            let opt_id = match values[i].clone() { .Str { value } => value, _ => "".clone() }
+            if opt_id.len() == 0 { continue }
+            let label = option_label(of.options.clone(), opt_id)
+            if label.len() == 0 { continue }
+            let new_opt = option_id_for(nf.options.clone(), label)
+            if new_opt.len() == 0 { continue }
+            vparts.push((new_key.clone(), json_str(new_opt)))
+        } else {
+            vparts.push((new_key.clone(), json_encode_value(values[i].clone(), false)))
+        }
+        for j in 0..rkeys.len() {
+            if rkeys[j] == key { rparts.push((new_key.clone(), json_encode_value(rvals[j].clone(), false))) }
+        }
+    }
+    (json_obj(vparts), json_obj(rparts))
+}
+
+fn cached_project_name(id: i64, mut cache: Vec<(i64, str)>) -> str needs { sql.Db } fails { sql.Error } {
+    if id <= 0 { return "" }
+    let hit = ""
+    let found = false
+    for p in cache.clone() { if p.0 == id { hit = p.1.clone(); found = true } }
+    if found && hit.len() > 0 { return hit }
+    let name = project_name_of(id)?
+    cache.push((id, name.clone()))
+    name
+}
+
+fn assignee_fits(o: cf.Durable, person: i64, target_ws: i64, mut cache: Vec<(i64, i64)>) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    for ac in cache.clone() { if ac.0 == person { return ac.1 != 0 } }
+    let fits: i64 = if membership_role(o, person, target_ws)? == "" { 0 } else { 1 }
+    cache.push((person, fits))
+    fits != 0
+}
+
+/// Moves one task, changing only its project when both workspaces are the same.
+fn move_one(o: cf.Durable, task_id: i64, actor_id: i64, target_ws: i64, project_id: i64, source: str, now: str) needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let .Some(t) = TaskRow.find(task_id)? else { fail task_no("task_not_found") }
+    let old_ws = t.workspace_id
+    let old_role = membership_role(o, actor_id, old_ws)?
+    let target_role = membership_role(o, actor_id, target_ws)?
+    if old_role == "" { fail task_no("workspace_not_found") }
+    if !(old_role == "owner" || old_role == "member") { fail task_no("forbidden") }
+    if target_role == "" { fail task_no("workspace_not_found") }
+    if !(target_role == "owner" || target_role == "member") { fail task_no("forbidden") }
+    if old_ws == target_ws {
+        let old_p = t.project_id ?? 0
+        if old_p == project_id { return }
+        if project_id > 0 {
+            let .Some(pr) = ProjectRow.find(project_id)? else { fail task_no("bad_project") }
+            if pr.workspace_id != target_ws { fail task_no("bad_project") }
+        }
+        set_task_project_only(task_id, project_id, now.clone())?
+        let owner = t.user_id ?? 0
+        let opn = if old_p > 0 { project_name_of(old_p)? } else { "".clone() }
+        let npn = if project_id > 0 { project_name_of(project_id)? } else { "".clone() }
+        add_activity(o, task_id, task_id, owner, target_ws, actor_id, source, "updated", "project", opn, npn, now.clone())?
+        let _ = live_emit(o, target_ws, "task", "moved", task_id, now)?
+        return
+    }
+    let .Some(trow) = WorkspaceRow.find(target_ws)? else { fail task_no("workspace_not_found") }
+    let .Some(orow) = WorkspaceRow.find(old_ws)? else { fail task_no("workspace_not_found") }
+    let old_name = orow.name.clone()
+    let new_name = trow.name.clone()
+    if project_id > 0 {
+        let .Some(pr) = ProjectRow.find(project_id)? else { fail task_no("bad_project") }
+        if pr.workspace_id != target_ws { fail task_no("bad_project") }
+    }
+    let old_project = t.project_id ?? 0
+    let (nfv, nfr) = carry_fields(old_ws, target_ws, t.field_values.clone(), t.field_reasons.clone())?
+    let next_order = max_order_in(target_ws)? + 1
+    let old_assignee = t.assignee_id ?? 0
+    let new_assignee = old_assignee
+    if old_assignee > 0 && membership_role(o, old_assignee, target_ws)? == "" { new_assignee = 0 }
+    let old_count = ws_count_read(o, old_ws)?
+    let target_count = ws_count_read(o, target_ws)?
+    move_task_workspace_row(task_id, target_ws, project_id, next_order, nfv, nfr, new_assignee, now.clone())?
+    move_task_attachments(task_id, target_ws)?
+    move_task_history(task_id, old_ws, target_ws)?
+    ws_count_set(o, old_ws, old_count - 1)?
+    ws_count_set(o, target_ws, target_count + 1)?
+    let owner = t.user_id ?? 0
+    add_activity(o, task_id, task_id, owner, target_ws, actor_id, source.clone(), "updated", "workspace", old_name, new_name, now.clone())?
+    if old_project != project_id {
+        let opn = if old_project > 0 { project_name_of(old_project)? } else { "".clone() }
+        let npn = if project_id > 0 { project_name_of(project_id)? } else { "".clone() }
+        add_activity(o, task_id, task_id, owner, target_ws, actor_id, source.clone(), "updated", "project", opn, npn, now.clone())?
+    }
+    if new_assignee != old_assignee {
+        let oname = person_display_name(old_assignee)?
+        add_activity(o, task_id, task_id, owner, target_ws, actor_id, source, "updated", "assignee", oname, "", now.clone())?
+    }
+    let _ = live_emit(o, target_ws, "task", "moved", task_id, now)?
+}
+
+/// Unlinks dependencies whose two tasks ended up in different workspaces, writing both histories.
+fn drop_cross_dependencies(o: cf.Durable, pks: Vec<i64>, actor_id: i64, source: str, now: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    if pks.len() == 0 { return }
+    for dep in cross_dependencies()? {
+        if dep.bw == dep.dw { continue }
+        let hit: bool = false
+        for p in pks.clone() { if p == dep.b || p == dep.d { hit = true } }
+        if !hit { continue }
+        let _ = TaskLinkRow.delete(dep.id)?
+        let blabel = "#${dep.b} ${dep.bt}"
+        let dlabel = "#${dep.d} ${dep.dt}"
+        add_activity(o, dep.d, dep.d, dep.du ?? 0, dep.dw, actor_id, source.clone(), "unlinked", "blocked_by", blabel, "", now.clone())?
+        add_activity(o, dep.b, dep.b, dep.bu ?? 0, dep.bw, actor_id, source, "unlinked", "blocks", dlabel, "", now)?
+    }
+}
+
+/// Moves tasks to a project or workspace, keeping their order and dropping cross-workspace links.
+pub fn move_tasks_to(o: cf.Durable, ask: TaskMoveRequest) -> TaskMoveDone needs { sql.Db, cf.Storage, cf.Sockets } fails { TaskRefused, sql.Error, cf.BindingError } {
+    let target = ask.target_workspace_id
+    let out_project = if ask.project_id > 0 { ask.project_id } else { 0 }
+    if ask.project_id == 0 { fail task_no("no_project") }
+    if ask.project_id > 0 {
+        let .Some(pr) = ProjectRow.find(ask.project_id)? else { fail task_no("no_project") }
+        if pr.is_archived { fail task_no("no_project") }
+        target = pr.workspace_id
+    }
+    if target <= 0 { fail task_no("no_workspace") }
+    let trole = membership_role(o, ask.actor_id, target)?
+    if trole.len() == 0 { fail task_no("no_workspace") }
+    if !(trole == "owner" || trole == "member") { fail task_no("cannot_add") }
+    let tid_list = ask.task_ids.clone()
+    if tid_list.len() == 0 {
+        return TaskMoveDone { moved: [], workspace_id: target, project_id: out_project }
+    }
+    let id_parts: Vec<str> = []
+    for tid in tid_list.clone() { id_parts.push("${tid}") }
+    let ids_json = "[${std.text.join(id_parts, ",")}]"
+    let rows = task_move_rows(ids_json)?
+    if rows.len() != tid_list.len() { fail task_no("task_not_found") }
+    let seen_ws: Vec<(i64, str)> = []
+    let all_same_source = ask.source_workspace_id > 0
+    for r in rows.clone() {
+        let tws = r.workspace_id
+        if ask.source_workspace_id > 0 && tws != ask.source_workspace_id { fail task_no("task_not_found") }
+        let cached = false
+        for pw in seen_ws.clone() {
+            if pw.0 == tws {
+                cached = true
+                if pw.1.len() == 0 { fail task_no("workspace_not_found") }
+                if !(pw.1 == "owner" || pw.1 == "member") { fail task_no("forbidden") }
+            }
+        }
+        if !cached {
+            let role = membership_role(o, ask.actor_id, tws)?
+            seen_ws.push((tws, role.clone()))
+            if role.len() == 0 { fail task_no("workspace_not_found") }
+            if !(role == "owner" || role == "member") { fail task_no("forbidden") }
+        }
+    }
+    let wanted_proj = out_project
+    let moved: Vec<i64> = []
+    let moved_ids: Vec<i64> = []
+    if all_same_source && rows.len() > 0 {
+        let old_ws = ask.source_workspace_id
+        let same_ws = old_ws == target
+        let old_name = match WorkspaceRow.find(old_ws)? { .Some(w) => w.name, .None => "".clone() }
+        let target_name = if same_ws { old_name.clone() } else { match WorkspaceRow.find(target)? { .Some(w) => w.name, .None => "".clone() } }
+        let old_count = ws_count_read(o, old_ws)?
+        let target_count = ws_count_read(o, target)?
+        let next_order = if same_ws { 0 } else { max_order_in(target)? + 1 }
+        let assignee_cache: Vec<(i64, i64)> = []
+        let proj_names: Vec<(i64, str)> = []
+        let cross_updates: Vec<MovedTaskUpdate> = []
+        let act_items: Vec<MoveActivity> = []
+        let live_ids: Vec<i64> = []
+        let moved_n: i64 = 0
+        for r in rows {
+            let tid = r.id
+            let tproj = r.project_id ?? 0
+            let owner = r.user_id ?? 0
+            if same_ws {
+                if tproj == wanted_proj { continue }
+                let opn = cached_project_name(tproj, mut proj_names)?
+                let npn = cached_project_name(wanted_proj, mut proj_names)?
+                act_items.push(MoveActivity {
+                    task: tid, owner: owner, action: "updated".clone(), field: "project".clone(),
+                    old: cut_activity_value(opn), new: cut_activity_value(npn),
+                })
+                live_ids.push(tid)
+                moved.push(tid)
+                moved_ids.push(tid)
+                continue
+            }
+            let fv = r.field_values ?? "{}"
+            let fr = r.field_reasons ?? "{}"
+            let nfv = "{}".clone()
+            let nfr = "{}".clone()
+            if fv != "{}" || fr != "{}" {
+                let (a1, a2) = carry_fields(old_ws, target, fv, fr)?
+                nfv = a1
+                nfr = a2
+            }
+            let old_assignee = r.assignee_id ?? 0
+            let new_assignee = old_assignee
+            if old_assignee > 0 {
+                if !assignee_fits(o, old_assignee, target, mut assignee_cache)? { new_assignee = 0 }
+            }
+            cross_updates.push(MovedTaskUpdate {
+                id: tid, order: next_order, fv: nfv, fr: nfr, assignee: new_assignee,
+            })
+            next_order += 1
+            act_items.push(MoveActivity {
+                task: tid, owner: owner, action: "updated".clone(), field: "workspace".clone(),
+                old: cut_activity_value(old_name.clone()), new: cut_activity_value(target_name.clone()),
+            })
+            if tproj != wanted_proj {
+                let opn = cached_project_name(tproj, mut proj_names)?
+                let npn = cached_project_name(wanted_proj, mut proj_names)?
+                act_items.push(MoveActivity {
+                    task: tid, owner: owner, action: "updated".clone(), field: "project".clone(),
+                    old: cut_activity_value(opn), new: cut_activity_value(npn),
+                })
+            }
+            if new_assignee != old_assignee {
+                let oname = person_display_name(old_assignee)?
+                act_items.push(MoveActivity {
+                    task: tid, owner: owner, action: "updated".clone(), field: "assignee".clone(),
+                    old: cut_activity_value(oname), new: "".clone(),
+                })
+            }
+            live_ids.push(tid)
+            moved.push(tid)
+            moved_ids.push(tid)
+            moved_n += 1
+        }
+        if same_ws {
+            if moved_ids.len() > 0 {
+                let parts: Vec<str> = []
+                for id in moved_ids.clone() { parts.push("${id}") }
+                set_moved_project("[${std.text.join(parts, ",")}]", wanted_proj, ask.now.clone())?
+            }
+        } else if cross_updates.len() > 0 {
+            let pairs: Vec<(str, str)> = []
+            for u in cross_updates { pairs.push(("k${u.id}", std.json.encode<MovedTaskUpdate>(u))) }
+            update_moved_cross_ws(json_obj(pairs), target, wanted_proj, ask.now.clone())?
+        }
+        if act_items.len() > 0 {
+            let act_json = std.json.encode<Vec<MoveActivity>>(act_items)
+            insert_move_activities(act_json, ask.source.clone(), ask.now.clone(), ask.actor_id, target)?
+        }
+        if live_ids.len() > 0 {
+            let _ = live_emit_many(o, target, "task", "moved", live_ids, ask.now.clone())?
+        }
+        if !same_ws {
+            if moved_ids.len() > 0 {
+                let parts: Vec<str> = []
+                for id in moved_ids.clone() { parts.push("${id}") }
+                let mjson = "[${std.text.join(parts, ",")}]"
+                update_moved_attachments(target, mjson.clone())?
+                update_moved_history_workspace(target, old_ws, mjson)?
+            }
+            ws_count_set(o, old_ws, old_count - moved_n)?
+            ws_count_set(o, target, target_count + moved_n)?
+        }
+        drop_cross_dependencies(o, moved_ids, ask.actor_id, ask.source.clone(), ask.now.clone())?
+        return TaskMoveDone { moved: moved, workspace_id: target, project_id: out_project }
+    }
+    for r in rows {
+        let tid = r.id
+        let tws = r.workspace_id
+        let tproj = r.project_id ?? 0
+        if tws == target && tproj == wanted_proj { continue }
+        try { move_one(o, tid, ask.actor_id, target, wanted_proj, ask.source.clone(), ask.now.clone())? } catch {
+            TaskRefused { code, message, detail } => {
+                o.rollback()?
+                fail TaskRefused { code: code, message: message, detail: detail }
+            },
+            _ => ?,
+        }
+        moved.push(tid)
+        moved_ids.push(tid)
+    }
+    drop_cross_dependencies(o, moved_ids, ask.actor_id, ask.source.clone(), ask.now.clone())?
+    TaskMoveDone { moved: moved, workspace_id: target, project_id: out_project }
+}
+
+/// The operation `move_tasks`.
+pub fn move_tasks(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage, cf.Sockets } fails { sql.Error, cf.BindingError } {
+    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
+    let actor_id = i64_arg(args.clone(), "actor_id", 0)
+    let target_workspace_id = i64_arg(args.clone(), "target_workspace_id", 0)
+    let project_id = i64_arg(args.clone(), "project_id", -1)
+    let source = str_arg(args.clone(), "source", "api")
+    let now = str_arg(args.clone(), "now", "")
+    let source_workspace_id = i64_arg(args.clone(), "source_workspace_id", 0)
+    let ids: Vec<std.json.Value> = list_items(json_at(args.clone(), "task_ids"))
+    let task_ids: Vec<i64> = []
+    for i in 0..ids.len() {
+        let tid = value_i64(ids[i].clone()) ?? -999999
+        if tid == -999999 { continue }
+        task_ids.push(tid)
+    }
+    let ask = TaskMoveRequest {
+        actor_id: actor_id, task_ids: task_ids, target_workspace_id: target_workspace_id,
+        project_id: project_id, source: source, now: now, source_workspace_id: source_workspace_id,
+    }
+    let done = try { move_tasks_to(o, ask)? } catch {
+        TaskRefused { code, message, detail } => return task_refused_json(TaskRefused { code: code, message: message, detail: detail }),
+        _ => ?,
+    }
+    let moved: Vec<str> = []
+    for id in done.moved { moved.push(json_num(id)) }
+    json_ok([("moved", json_list(moved)), ("workspace_id", json_num(done.workspace_id)), ("project_id", json_num(done.project_id))])
+}
