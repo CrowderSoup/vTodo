@@ -96,3 +96,6 @@ CREATE INDEX "workspaces_membership_workspace_id_03c7ef39" ON "workspaces_member
 CREATE INDEX "workspaces_workspace_owner_id_d8b120c0" ON "workspaces_workspace" ("owner_id");
 -- Refuses a batch: it takes only a 1, and nothing stays in it (packages/cf/trip.blood).
 CREATE TABLE "vtodo_sure" ("ok" INTEGER NOT NULL, CONSTRAINT "vtodo_sure" CHECK ("ok" = 1));
+-- What the Worker does by itself, and when next, in seconds (app/clock.blood).
+CREATE TABLE "jobs" ("name" TEXT NOT NULL PRIMARY KEY, "due" INTEGER NOT NULL DEFAULT 0, "failures" INTEGER NOT NULL DEFAULT 0, "last_error" TEXT NOT NULL DEFAULT '', "last_success" TEXT NULL);
+INSERT INTO "jobs" ("name") VALUES ('google'), ('files'), ('clean-up'), ('export');

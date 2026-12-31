@@ -7,6 +7,43 @@ const MOST_BODY: u32 = 30_000_000u32
 /// How often a request starts over because somebody else changed what it was working on.
 const MOST_TRIES: i64 = 3
 
+/// What the Worker is working on: somebody's request, or something of its own.
+pub enum Work {
+    Request { running: Running }
+    Clock { clock: Clock }
+    /// It is being worked on right now.
+    Away
+}
+
+pub fn start_request(move event: web.worker.FetchEvent) -> (Work, web.worker.Step) {
+    let (running, step) = Running.start(event)
+    (.Request { running }, step)
+}
+
+pub fn start_scheduled(move event: web.worker.ScheduledEvent) -> (Work, web.worker.Step) {
+    let clock = Clock.start(event)
+    let step = clock.run()
+    (.Clock { clock }, step)
+}
+
+pub fn go_on(mut work: Work, move outcome: web.worker.Outcome) -> web.worker.Step {
+    match std.mem.replace(mut work, .Away) {
+        .Request { running } => {
+            let r = running
+            let step = r.hear(outcome)
+            work = .Request { running: r }
+            step
+        },
+        .Clock { clock } => {
+            let c = clock
+            let step = c.hear(outcome)
+            work = .Clock { clock: c }
+            step
+        },
+        .Away => unavailable("an answer came for nothing"),
+    }
+}
+
 pub struct Running {
     /// The Worker's variables and secrets.
     vars: Vec<(str, str)>
@@ -15,7 +52,7 @@ pub struct Running {
     tries: i64 = 1
 }
 
-pub fn start_request(move event: web.worker.FetchEvent) -> (Running, web.worker.Step) {
+priv fn Running.start(move event: web.worker.FetchEvent) -> (Running, web.worker.Step) {
     let req = cf.Request.from_event(event)
     // The time goes along as headers of our own, in place of any that came with these names.
     req.headers.set("x-vtodo-now", "${event.now_ms / 1000}")
@@ -25,7 +62,7 @@ pub fn start_request(move event: web.worker.FetchEvent) -> (Running, web.worker.
     (r, step)
 }
 
-pub fn step_request(mut r: Running, move outcome: web.worker.Outcome) -> web.worker.Step {
+priv fn Running.hear(mut r: Running, move outcome: web.worker.Outcome) -> web.worker.Step {
     match outcome {
         .Body(.Ok(body)) => r.req.body = body.clone(),
         .Body(.Err(why)) => return cf.Response.text(if why is .TooLarge { 413 } else { 400 }, if why is .TooLarge { "That is too large.\n" } else { "Bad Request\n" }).step(),

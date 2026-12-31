@@ -3,8 +3,20 @@
 import module from "./build/steps.wasm";
 import { createWorker } from "./host/blood-worker.js";
 
+/** Asks vUpload, which only our own Workers can reach (app/attachments/deleting.blood). */
+async function vupload(payload, { env }) {
+	const { method, path, body } = JSON.parse(new TextDecoder().decode(payload));
+	const headers = { authorization: `Bearer ${env.VUPLOAD_APP_KEY}`, accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) };
+	const answer = await env.VUPLOAD.fetch(`https://vupload.internal${path}`, { method, headers, body: body || undefined, redirect: "manual", signal: AbortSignal.timeout(10000) });
+	return answer.status + (await answer.text());
+}
+
 const app = createWorker(module, {
-	envKeys: ["VTODO_PUBLIC_URL", "VTODO_OLD_ORIGIN", "VUPLOAD_UPLOAD_ORIGIN", "SENTRY_BROWSER_DSN", "VJOURNAL_URL", "TIME_ZONE", "ADMIN_EMAILS"],
+	envKeys: ["VTODO_PUBLIC_URL", "VTODO_OLD_ORIGIN", "VUPLOAD_UPLOAD_ORIGIN", "SENTRY_BROWSER_DSN", "VJOURNAL_URL", "TIME_ZONE", "ADMIN_EMAILS", "VUPLOAD_URL", "VUPLOAD_APP_KEY",
+		"GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_AUTH_URL", "GOOGLE_TOKEN_URL", "GOOGLE_REVOKE_URL", "GOOGLE_CALENDAR_API_BASE", "INTEGRATIONS_ENCRYPTION_KEY", "HEARTBEAT_URL"],
+	// The nightly export takes two steps for each of its files.
+	maxScheduledSteps: 1000,
+	actions: { vupload },
 });
 
 /**
