@@ -110,7 +110,8 @@ fn Move.next_copy(m: Move, by: Mover, mut trip: cf.Trip) -> Option<TaskRow> {
     let t = m.task
     let days = t.recurrence_days ?? 0
     if days <= 0 { return .None }
-    let from = if t.recurrence_from == "due_date" { t.due_date.clone() ?? by.today.clone() } else { by.today.clone() }
+    let from = if t.recurrence_from == "due_date" { t.due_date.clone() ?? "" } else { by.today.clone() }
+    if from.len() == 0 { from = by.today.clone() }
     let (values, _) = without_fields(m.reason_fields, t.field_values, t.field_reasons)
     // SQLite's date() has no date past year 9999.
     let due = date_add_days(from, days)
@@ -158,4 +159,99 @@ pub fn move_task_in(mut a: cf.Answers, ask: StatusMoveInput, mut trip: cf.Trip) 
         fail Refused { status: 422, message: "Invalid status slug." }
     }
     TaskPlan { row: row, extras: extras, writes: writes, mine: .None }
+}
+
+/// A task that is open now, for deciding whether completing a repeating one makes a copy.
+@derive(sql.Row)
+pub struct MoveCopyRow {
+    pub id: i64
+    pub title: str
+    pub recurrence_days: Option<i64>
+    pub recurrence_from: str
+}
+
+/// The answers a bulk status move reads.
+pub struct BulkMoveRead {
+    pub rows: Vec<TaskRow> = []
+    pub reason_fields: Vec<i64> = []
+    pub open_rows: Vec<MoveCopyRow> = []
+    pub next_id: i64 = 1
+}
+
+/// Asks the selected tasks of `ws` in board order, the reason fields, open tasks, and the next task id.
+pub fn ask_move_many(ws: sql.Query, ids_json: str) -> Vec<sql.Query> {
+    let t = TaskRow.c()
+    let f = TaskFieldRow.c()
+    let s = TaskStatusRow.c()
+    [
+        sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t
+            WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.id.of("t")} IN (SELECT value FROM json_each($ids_json))
+            ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}",
+        sql"SELECT ${f.id} AS id FROM ${TaskFieldRow.table()} WHERE ${f.workspace_id} = (${ws.clone()}) AND ${f.ask_reason} = 1",
+        sql"SELECT ${t.id.of("t")} AS id, ${t.title.of("t")} AS title, ${t.recurrence_days.of("t")} AS recurrence_days,
+                ${t.recurrence_from.of("t")} AS recurrence_from
+            FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s
+                ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")}
+            WHERE ${t.workspace_id.of("t")} = (${ws.clone()}) AND ${t.is_archived.of("t")} = 0
+                AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0
+            ORDER BY ${t.id.of("t")}",
+        ask_next_id("tasks_task"),
+    ]
+}
+
+pub fn read_move_many(mut a: cf.Answers) -> BulkMoveRead fails { cf.Stop } {
+    let rows = a.rows<TaskRow>()?
+    let reason_fields = [f.id for f in a.rows<FieldId>()?]
+    let open_rows = a.rows<MoveCopyRow>()?
+    let next_id = a.first<NextIdRow>()? ?? NextIdRow { id: 1 }
+    BulkMoveRead { rows, reason_fields, open_rows, next_id: next_id.id }
+}
+
+fn status_update_many(ids_json: str, slug: str, now: str, to_done: bool) -> sql.Query {
+    let t = TaskRow.c()
+    if to_done {
+        sql"UPDATE ${TaskRow.table()} SET ${t.status} = $slug,
+                ${t.previous_status} = CASE WHEN ${t.completed_at} IS NULL THEN ${t.status} ELSE ${t.previous_status} END,
+                ${t.completed_at} = COALESCE(${t.completed_at}, $now),
+                ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL, ${t.updated_at} = $now
+            WHERE ${t.id} IN (SELECT value FROM json_each($ids_json))"
+    } else {
+        sql"UPDATE ${TaskRow.table()} SET ${t.status} = $slug,
+                ${t.previous_status} = CASE WHEN ${t.completed_at} IS NULL THEN ${t.previous_status} ELSE '' END,
+                ${t.completed_at} = NULL, ${t.updated_at} = $now
+            WHERE ${t.id} IN (SELECT value FROM json_each($ids_json))"
+    }
+}
+
+/// Moves the tasks that aren't in `slug` yet. A repeating one that gets done leaves its next copy, unless there is one already.
+pub fn move_many_writes(read: BulkMoveRead, slug: str, to_done: bool, by: Mover, mut trip: cf.Trip) -> (Vec<TaskAt>, Vec<sql.Query>) {
+    let moved = [r.clone() for r in read.rows if r.status != slug]
+    if moved.len() == 0 { return ([], []) }
+    let closed = std.Set.new<i64>()
+    let copies: Vec<TaskRow> = []
+    let acts: Vec<TaskActivityRow> = []
+    for t in moved {
+        closed.insert(t.id)
+        acts.push(ActivityNote {
+            task_id: t.id, task_owner: t.user_id ?? 0, workspace_id: t.workspace_id, actor_id: by.person, source: by.source.clone(),
+            action: "moved", field: "status", old: t.status.clone(), new: slug.clone(), now: by.now.clone(),
+        }.row())
+        if !to_done || t.completed_at is .Some(_) || (t.recurrence_days ?? 0) <= 0 { continue }
+        let twins = [o.id for o in read.open_rows
+            if o.title == t.title && o.recurrence_days == t.recurrence_days && o.recurrence_from == t.recurrence_from && !closed.contains(o.id)]
+        let twin_copies = [c.id for c in copies
+            if c.title == t.title && c.recurrence_days == t.recurrence_days && c.recurrence_from == t.recurrence_from]
+        if twins.len() + twin_copies.len() > 0 { continue }
+        let one = Move { at: t.at(), task: t.clone(), is_done: .Some(true), has_copy: false, reason_fields: read.reason_fields.clone() }
+        let .Some(copy) = one.next_copy(by, mut trip) else { continue }
+        acts.push(ActivityNote {
+            task_id: read.next_id + copies.len().to_i64(), task_owner: copy.user_id ?? 0, workspace_id: copy.workspace_id,
+            actor_id: 0, source: "system", action: "created", new: copy.title.clone(), now: by.now.clone(),
+        }.row())
+        copies.push(copy)
+    }
+    let writes: Vec<sql.Query> = [status_update_many(task_ids_json([t.id for t in moved]), slug, by.now, to_done)]
+    if copies.len() > 0 { writes.push(insert_tasks_query(copies, read.next_id)) }
+    writes.append_move(add_activities(acts))
+    ([t.at() for t in moved], writes)
 }
