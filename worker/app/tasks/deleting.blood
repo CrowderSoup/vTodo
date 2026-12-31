@@ -7,31 +7,34 @@ pub struct DeletePlan {
     pub writes: Vec<sql.Query>
 }
 
-/// Asks the task, its revision and its files.
+/// Asks the task and its files.
 pub fn ask_delete_task(id: i64) -> Vec<sql.Query> {
-    [ask_task_row_ref(task_ref_id(id)), ask_task_at(id), ask_task_attachment_files(id)]
+    [ask_task_row_ref(task_ref_id(id)), ask_task_attachment_files(id)]
+}
+
+/// The files on a task, in order.
+pub fn ask_task_attachment_files(task_id: i64) -> sql.Query {
+    let a = AttachmentRow.c()
+    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.task_id} = $task_id ORDER BY ${a.id}"
 }
 
 /// Deleting a task from the workspace it belongs to.
 pub fn delete_task_in(mut a: cf.Answers, id: i64, workspace_id: i64, actor_id: i64, source: str, now: str) -> DeletePlan fails { Refused, cf.Stop } {
     let task_opt = a.first<TaskRow>()?
-    let at = a.first<TaskAt>()? ?? TaskAt { id: id, revision: 0 }
     let files = a.rows<FileIdRow>()?
     let .Some(task) = task_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
     if task.workspace_id != workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
-    let owner: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
-    let activity = TaskActivityRow {
-        id: 0, task_pk: id, source: vsuite.lower(source), action: "deleted", field: "",
-        old_value: cut_activity_value(task.title.clone()), new_value: "", created_at: now.clone(),
-        actor_id: if actor_id > 0 { .Some(actor_id) } else { .None }, task_id: .Some(id),
-        workspace_id: workspace_id, user_id: owner,
-    }
+    let at = TaskAt { id: task.id, revision: task.revision }
+    let activity = ActivityNote {
+        task_id: id, task_owner: task.user_id ?? 0, workspace_id: workspace_id,
+        actor_id: actor_id, source: source.clone(), action: "deleted", old: task.title.clone(), now: now.clone(),
+    }.row()
     let writes: Vec<sql.Query> = [add_activity(activity)]
     if files.len() > 0 {
         let names: Vec<str> = [f.file_id.clone() for f in files]
-        writes.push(delete_files_later(names, now))
+        writes.push(delete_files_later(names, now.clone()))
     }
     let t = TaskRow.c()
     writes.push(sql"DELETE FROM ${TaskRow.table()} WHERE ${t.id} = ${id}")
-    DeletePlan { at, writes }
+    DeletePlan { at: at, writes: writes }
 }

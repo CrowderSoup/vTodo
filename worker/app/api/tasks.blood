@@ -1,95 +1,77 @@
 /// The REST API's task addresses: reading, making, changing and following tasks.
 namespace vtodo
 
-fn catch_refused(r: Refused) -> cf.Stop { refused_stop(r) }
-
 fn task_json_response(c: Caller, status: u16, plan: TaskPlan, now: str) -> cf.Response {
     c.json(status, task_json_from(plan.row, plan.extras, c.shown.id, now, plan.mine))
 }
 
-fn conflict_response(c: Caller, plan: ClaimPlan) -> cf.Response {
+fn conflict_response(c: Caller, detail: str, holder: i64, until: str) -> cf.Response {
     let body = json_obj([
-        ("detail", json_str(plan.conflict_detail)),
-        ("claimed_by", if plan.conflict_holder > 0 { json_num(plan.conflict_holder) } else { json_null() }),
-        ("claim_expires_at", if plan.conflict_until.len() > 0 { json_str(plan.conflict_until) } else { json_null() }),
+        ("detail", json_str(detail)),
+        ("claimed_by", if holder > 0 { json_num(holder) } else { json_null() }),
+        ("claim_expires_at", if until.len() > 0 { json_str(until) } else { json_null() }),
     ])
     c.json(409, body)
 }
 
 /// GET /api/v1/tasks/
-pub fn tasks_list(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn tasks_list(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let qs = cf.Request.query_string(ctx.req.clone())
+    let filters = task_filters(qs)
     let ws = asked_workspace(ctx)
-    let questions = ask_task_list_questions(ws, qs.clone(), now.clone(), 0)
+    let actor = candidate_actor(ctx)
+    let questions = ask_task_list_questions(ws, actor, now.clone(), filters.clone())
     let (c, a) = caller(ctx, mut trip, questions)?
-    let space = c.space()?
-    let items = try { task_list_answer(mut a, space.id, c.shown.id, now, qs)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    c.space()?;
+    let items = task_list_answer(mut a, c.shown.id, now, filters)?
     c.json(200, json_list(items))
 }
 
 /// GET /api/v1/tasks/ID/
-pub fn task_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let questions = ask_task_json_queries(task_ref_id(pk))
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
+    let space = c.space()?
     let row = a.first<TaskRow>()?
     let .Some(task) = row else { fail not_found("Task") }
-    let space = c.space()?
     if task.workspace_id != space.id { fail not_found("Task") }
     let extras = read_task_extras(mut a)?
     c.json(200, task_json_from(task, extras, c.shown.id, now, .None))
 }
 
 /// POST /api/v1/tasks/
-pub fn task_create_one(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_create_one(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let body = request_json_value(ctx.req)
-    let preview_pid = value_i64(json_at(body.clone(), "project")) ?? 0
+    let ask = task_new_from(body)
+    let preview_pid = if ask.project_id > 0 { ask.project_id } else { 0 }
+    let preview_aid = if ask.assignee_id > 0 { ask.assignee_id } else { 0 }
     let ws = asked_workspace(ctx)
-    let questions = ask_new_task(ws, preview_pid)
+    let questions = ask_new_task(ws, preview_pid, preview_aid)
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
-    let ask = task_new_from(body)
     ask.workspace_id = space.id
     ask.actor_id = c.shown.id
     ask.source = c.source()
     ask.now = now.clone()
-    let plan = try { create_task_in(mut a, ask, mut trip)? } catch {
-        Refused { status, name, message } => {
-            // The old operation inserted the task and its history line before a field value was refused, so
-            // SQLite's AUTOINCREMENT spent their ids.
-            if name == "custom_fields" {
-                let seq: Vec<sql.Query> = advance_sequence("tasks_task", 1)
-                for q in advance_sequence("tasks_taskactivity", 1) { seq.push(q.clone()) }
-                let _ = trip.write([], seq, [])?
-            }
-            fail catch_refused(Refused { status, name, message })
-        },
-        _ => ?,
-    }
+    let plan = create_task_in(mut a, ask, mut trip)?
     let answer = task_json_response(c, 201, plan, now)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = trip.write([], writes, [])?
-    answer
+    c.finish(mut trip, [space], [], writes, answer)?
 }
 
 /// PATCH /api/v1/tasks/ID/
-pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let now_epoch = now_i64(ctx.req)
     let body = request_json_value(ctx.req)
     let edit = body_task_edit_from(body)
     edit.task_id = pk
     let ws = asked_workspace(ctx)
-    let questions = ask_edit_task(edit, ws)
+    let questions = ask_edit_task(edit.clone(), ws)
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space_to_change()?
     edit.workspace_id = space.id
     edit.actor_id = c.shown.id
@@ -97,38 +79,32 @@ pub fn task_patch_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response n
     edit.now = now.clone()
     edit.now_epoch = now_epoch
     edit.local_date = local_date_for(c.shown.timezone.clone(), now.clone(), now_epoch)
-    let plan = try { edit_task_in(mut a, edit, mut trip)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    let touches_space = edit_touches_space(edit.clone())
+    let plan = edit_task_in(mut a, edit, mut trip)?
     let answer = task_json_response(c, 200, plan, now)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let at = plan.at ?? TaskAt { id: pk, revision: 0 }
-    let _ = change_tasks([at], mut trip, writes, [])?
-    answer
+    let .Some(at) = plan.at else { fail refusal(500, "No task revision.") }
+    if touches_space {
+        c.finish(mut trip, [space], [at], writes, answer)?
+    } else {
+        c.finish(mut trip, [], [at], writes, answer)?
+    }
 }
 
 /// DELETE /api/v1/tasks/ID/
-pub fn task_delete_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_delete_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let questions = ask_delete_task(pk)
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space_to_change()?
-    let plan = try { delete_task_in(mut a, pk, space.id, c.shown.id, c.source(), now)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    let plan = delete_task_in(mut a, pk, space.id, c.shown.id, c.source(), now)?
     let answer = no_content()
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = change_tasks([plan.at], mut trip, writes, [])?
-    answer
+    c.finish(mut trip, [], [plan.at], writes, answer)?
 }
 
 /// POST /api/v1/tasks/ID/move/
-pub fn task_move_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_move_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let body = request_json_value(ctx.req)
     let status = new_status_from(body)
@@ -136,60 +112,48 @@ pub fn task_move_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response ne
     let extras_q = ask_task_extras_queries(task_ref_id(pk))
     for q in extras_q { questions.push(q.clone()) }
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space_to_change()?
     let ask = StatusMoveInput {
         task_id: pk, workspace_id: space.id, actor_id: c.shown.id, source: c.source(),
         now: now.clone(), today: local_date_for(c.shown.timezone.clone(), now.clone(), now_i64(ctx.req)),
         new_status: status,
     }
-    let plan = try { move_task_in(mut a, ask, mut trip)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    let plan = move_task_in(mut a, ask, mut trip)?
     let answer = task_json_response(c, 200, plan, now)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let at = plan.at ?? TaskAt { id: pk, revision: 0 }
-    let _ = change_tasks([at], mut trip, writes, [])?
-    answer
+    let .Some(at) = plan.at else { fail refusal(500, "No task revision.") }
+    c.finish(mut trip, [], [at], writes, answer)?
 }
 
 /// POST /api/v1/tasks/ID/claim/ and /release/
-pub fn task_claim_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, is_claim: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_claim_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, is_claim: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let now_epoch = now_i64(ctx.req)
-    let lease = if is_claim { lease_from(request_json_value(ctx.req)) } else { LeaseValue {} }
     let questions = ask_claim(pk)
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
-    if lease.bad { fail refused_stop(Refused { status: 400, name: "lease_seconds", message: "lease_seconds must be a whole number of seconds." }) }
+    let lease = if is_claim { lease_from(request_json_value(ctx.req))? } else { 900 }
     let space = c.space_to_change()?
     let ask = ClaimInput {
         task_id: pk, workspace_id: space.id, actor_id: c.shown.id, actor_kind: c.shown.kind.clone(),
-        source: c.source(), now: now.clone(), now_epoch: now_epoch, lease_seconds: lease.seconds, lease_bad: lease.bad,
+        source: c.source(), now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
     }
-    let plan = try {
-        if is_claim { claim_task_in(mut a, ask)? } else { release_task_in(mut a, ask)? }
-    } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
+    let result = if is_claim { claim_task_in(mut a, ask)? } else { release_task_in(mut a, ask)? }
+    match result {
+        .Claimed { row, extras, at, writes } => {
+            let answer = c.json(200, task_json_from(row, extras, c.shown.id, now, .None))
+            c.finish(mut trip, [], [at], writes, answer)?
+        },
+        .Taken { detail, holder, until } => conflict_response(c, detail, holder, until),
+        .Nothing => no_content(),
     }
-    if plan.conflict { return conflict_response(c, plan) }
-    let answer = c.json(200, task_json_from(plan.row, plan.extras, c.shown.id, now, .None))
-    let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = change_tasks([plan.at], mut trip, writes, [])?
-    answer
 }
 
 /// GET /api/v1/tasks/ID/activity/
-pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
-    let questions: Vec<sql.Query> = [ask_task_activity(ws, pk), ask_task_exists_in(asked_workspace(ctx), pk)]
+    let questions: Vec<sql.Query> = [ask_task_activity(ws.clone(), pk), ask_task_exists_in(ws, pk)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    activity_id_present(pk)?
-    let space = c.space()?
+    c.space()?;
     let all_rows = a.rows<ActivityJoinRow>()?
     let exists = a.first<TaskIdRow>()?
     let by_task: Vec<ActivityJoinRow> = []
@@ -215,15 +179,13 @@ pub fn task_activity_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Respons
             ("created_at", json_str(r.created_at)),
         ]))
     }
-    let _ = space
     c.json(200, json_list(items))
 }
 
 /// GET /api/v1/tasks/ID/comments/
-pub fn task_comments_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_comments_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let questions: Vec<sql.Query> = [ask_task_row_ref(task_ref_id(pk)), ask_task_comments(pk)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space()?
     let task = a.first<TaskRow>()? ?? fail not_found("Task")
     if task.workspace_id != space.id { fail not_found("Task") }
@@ -236,16 +198,12 @@ pub fn task_comments_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Res
 }
 
 /// POST /api/v1/tasks/ID/comments/
-pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let questions = ask_comment_create(pk)
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space_to_change()?
-    let target = try { comment_task_in(mut a, pk, space.id)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    let target = comment_task_in(mut a, space.id)?
     let ct_raw = ctx.req.header("content-type") ?? ""
     let ct = vsuite.lower(ct_raw)
     let input = match read_comment_body(ctx.req.clone(), ct, ct_raw) {
@@ -262,9 +220,7 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
         body: input.body, has_attachments: input.has_attachments, attachments_allowed: uploads_enabled(),
         files_count: files_count, body_problem: problem,
     }
-    let plan = try { comment_create_from(target.0, target.1, ask)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-    }
+    let plan = comment_create_from(target.0, target.1, ask)?
     let row = plan.comment
     let body_json = json_obj([
         ("id", json_num(row.id)), ("task", json_num(row.task_id)), ("author", json_num(c.shown.id)),
@@ -273,19 +229,17 @@ pub fn task_comments_post_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Re
     ])
     let answer = c.json(201, body_json)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = trip.write([], writes, [])?
-    answer
+    let at = TaskAt { id: target.0.id, revision: target.0.revision }
+    c.finish(mut trip, [], [at], writes, answer)?
 }
 
 /// GET /api/v1/tasks/ID/blocked-by/ or /blocks/
-pub fn task_links_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_links_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let questions = ask_task_json_queries(task_ref_id(pk))
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
+    let space = c.space()?
     let row = a.first<TaskRow>()?
     let .Some(task) = row else { fail not_found("Task") }
-    let space = c.space()?
     if task.workspace_id != space.id { fail not_found("Task") }
     let extras = read_task_extras(mut a)?
     let links = if blocked_by { extras.blockers } else { extras.blocks }
@@ -293,116 +247,93 @@ pub fn task_links_get_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: 
 }
 
 /// POST /api/v1/tasks/ID/blocked-by/ or /blocks/
-pub fn task_links_add_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn task_links_add_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let body = request_json_value(ctx.req)
     let other = dependency_task_id(json_at(body, "task"))
     let questions = ask_link_change(pk, other, asked_workspace(ctx))
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
     let space = c.space_to_change()?
+    let now = request_time(ctx.req)
     let edit = LinkEdit {
         task_id: pk, other_id: other, is_blocked_by: blocked_by, removing: false, workspace_id: space.id,
-        actor_id: c.shown.id, source: c.source(), now: request_time(ctx.req),
+        actor_id: c.shown.id, source: c.source(), now: now.clone(),
     }
-    let plan = try { link_change_in(mut a, edit)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
-    let answer = task_json_response(c, 201, plan, edit.now)
+    let plan = link_change_in(mut a, edit)?
+    let answer = task_json_response(c, 201, plan, now)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = trip.write([], writes, [])?
-    answer
+    c.finish(mut trip, [space], [], writes, answer)?
 }
 
 /// DELETE /api/v1/tasks/ID/blocked-by/OTHER/ or /blocks/OTHER/
-pub fn task_links_remove_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, other: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let questions = ask_link_change(pk, other, asked_workspace(ctx))
+pub fn task_links_remove_one(ctx: PageCtx, mut trip: cf.Trip, pk: i64, other: i64, blocked_by: bool) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    let questions = ask_link_change(pk, .Some(other), asked_workspace(ctx))
     let (c, a) = caller(ctx, mut trip, questions)?
-    task_id_present(pk)?
-    if other < 0 { fail refusal(404, "Not found.") }
     let space = c.space_to_change()?
+    let now = request_time(ctx.req)
     let edit = LinkEdit {
-        task_id: pk, other_id: other, is_blocked_by: blocked_by, removing: true, workspace_id: space.id,
-        actor_id: c.shown.id, source: c.source(), now: request_time(ctx.req),
+        task_id: pk, other_id: .Some(other), is_blocked_by: blocked_by, removing: true, workspace_id: space.id,
+        actor_id: c.shown.id, source: c.source(), now: now.clone(),
     }
-    let plan = try { link_change_in(mut a, edit)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
-    let answer = task_json_response(c, 200, plan, edit.now)
+    let plan = link_change_in(mut a, edit)?
+    let answer = task_json_response(c, 200, plan, now)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = trip.write([], writes, [])?
-    answer
+    c.finish(mut trip, [space], [], writes, answer)?
 }
 
 /// POST /api/v1/tasks/reorder/
-pub fn tasks_reorder_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn tasks_reorder_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let body = request_json_value(ctx.req)
     let (ids, bad) = reorder_ids(body)
     let questions = ask_reorder(asked_workspace(ctx))
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
     let ask = ReorderInput { workspace_id: space.id, ids: ids, bad: bad }
-    let plan = try { reorder_in(mut a, ask)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
-    if plan.ats.len() == 0 { return no_content() }
+    let plan = reorder_in(mut a, ask)?
+    if plan.revisions.len() == 0 { return no_content() }
     let answer = no_content()
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = change_tasks(plan.ats, mut trip, writes, [])?
-    answer
+    c.finish(mut trip, [], plan.revisions, writes, answer)?
 }
 
 /// POST /api/v1/tasks/claim-next/
-pub fn tasks_claim_next_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn tasks_claim_next_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let now_epoch = now_i64(ctx.req)
     let body = request_json_value(ctx.req)
-    let lease = lease_from(body)
     let ws = asked_workspace(ctx)
     let actor = candidate_actor(ctx)
     let questions = ask_claim_next(ws, actor, now.clone())
     let (c, a) = caller(ctx, mut trip, questions)?
-    if lease.bad { fail refused_stop(Refused { status: 400, name: "lease_seconds", message: "lease_seconds must be a whole number of seconds." }) }
+    let lease = lease_from(body)?
     let space = c.space_to_change()?
-    let ask = ClaimNextInput {
-        workspace_id: space.id, actor_id: c.shown.id, source: c.source(), now: now.clone(), now_epoch: now_epoch,
-        lease_seconds: lease.seconds, lease_bad: lease.bad,
+    let ask = ClaimInput {
+        task_id: 0, workspace_id: space.id, actor_id: c.shown.id, actor_kind: c.shown.kind.clone(),
+        source: c.source(), now: now.clone(), now_epoch: now_epoch, lease_seconds: lease,
     }
-    let plan = try { claim_next_in(mut a, ask)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
+    match claim_next_in(mut a, ask)? {
+        .Claimed { row, extras, at, writes } => {
+            let answer = c.json(200, task_json_from(row, extras, c.shown.id, now, .Some(false)))
+            c.finish(mut trip, [], [at], writes, answer)?
+        },
+        .Taken { detail, holder, until } => conflict_response(c, detail, holder, until),
+        .Nothing => no_content(),
     }
-    if !plan.claimed { return no_content() }
-    let answer = c.json(200, task_json_from(plan.row, plan.extras, c.shown.id, now, .Some(false)))
-    let writes = plan.writes
-    writes.append_move(c.receipt(answer))
-    let _ = change_tasks([plan.at], mut trip, writes, [])?
-    answer
 }
 
-
 /// POST /api/v1/tasks/move-workspace/
-pub fn tasks_move_workspace_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn tasks_move_workspace_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let body = request_json_value(ctx.req)
     let input = move_to_from(body)
     let ws = asked_workspace(ctx)
-    let questions = ask_move_workspace(ws, input)
+    let questions = ask_move_workspace(ws, input.clone())
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
     let req = MoveWorkspaceInput {
         input: input, active_space: space.clone(), spaces: c.spaces.clone(), actor_id: c.shown.id,
         source: c.source(), now: now.clone(),
     }
-    let plan = try { move_workspace_in(mut a, req)? } catch {
-        Refused { status, name, message } => fail catch_refused(Refused { status, name, message }),
-        _ => ?,
-    }
+    let plan = move_workspace_in(mut a, req)?
     let body_json = json_obj([
         ("moved", json_list([json_num(id) for id in plan.moved.clone()])),
         ("workspace", json_num(plan.target_ws)),
@@ -410,15 +341,13 @@ pub fn tasks_move_workspace_post(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response
     ])
     let answer = c.json(200, body_json)
     let writes = plan.writes
-    writes.append_move(c.receipt(answer))
     let checks: Vec<Space> = [space.clone()]
     if plan.target_ws != space.id {
         for s in c.spaces.clone() { if s.id == plan.target_ws { checks.push(s.clone()) } }
     }
-    if plan.ats.len() > 0 {
-        let _ = change_spaces(checks, plan.ats, mut trip, writes, [])?
-    } else if writes.len() > 0 {
-        let _ = trip.write([], writes, [])?
+    if plan.revisions.len() > 0 {
+        c.finish(mut trip, checks, plan.revisions, writes, answer)?
+    } else {
+        c.finish(mut trip, [], [], writes, answer)?
     }
-    answer
 }

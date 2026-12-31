@@ -66,10 +66,10 @@ async function checkRefusals() {
 		["a cross-site form with a session is refused", "POST", "/api/v1/tasks/", { cookie: "__Host-sessionid=browser-owner; sessionid=browser-owner", body: { title: "Nope" }, headers: { origin: "https://evil.example", "sec-fetch-site": "cross-site" } }, 403, '{"detail":"A browser\'s request has to come from a page of vTodo."}'],
 		["a bad act-as is refused", "GET", "/api/v1/tasks/", { who: "owner", headers: { "x-vtodo-act-as": "x" }, body: undefined }, 400, '{"detail":"X-Vtodo-Act-As must be an agent\'s id."}'],
 		["an agent cannot act as another agent", "GET", "/api/v1/tasks/", { who: "agent", headers: { "x-vtodo-act-as": "5" } }, 403, '{"detail":"An agent can\'t act as another agent."}'],
-		["an invalid task id still asks who calls first", "GET", "/api/v1/tasks/0/", { token: "Token bad" }, 401, '{"detail":"Invalid token."}'],
+		["a bad task id is refused before asking who calls first", "GET", "/api/v1/tasks/0/", { token: "Token bad" }, 404, '{"detail":"No Task matches the given query."}'],
 		["a zero task id is not a task", "GET", "/api/v1/tasks/0/", { who: "owner" }, 404, '{"detail":"No Task matches the given query."}'],
 		["a non-numeric task id is not found", "GET", "/api/v1/tasks/abc/", { who: "owner" }, 404, '{"detail":"Not found."}'],
-		["a bad task id on another method still asks first", "PUT", "/api/v1/tasks/0/", { token: "Token bad" }, 401, '{"detail":"Invalid token."}'],
+		["a bad task id on another method is refused before asking first", "PUT", "/api/v1/tasks/0/", { token: "Token bad" }, 404, '{"detail":"No Task matches the given query."}'],
 		["a bad task id on another method has no task", "PUT", "/api/v1/tasks/0/", { who: "owner" }, 404, '{"detail":"No Task matches the given query."}'],
 		["a bad activity task id is not found", "GET", "/api/v1/tasks/0/activity/", { who: "owner" }, 404, '{"detail":"Not found."}'],
 		["a zero comment id has no comment", "DELETE", "/api/v1/comments/0/", { who: "owner" }, 404, '{"detail":"No TaskComment matches the given query."}'],
@@ -136,6 +136,62 @@ async function checkReceiptsAndRaces() {
 	assert.equal(once.json.title, "Written once");
 	assert.equal(await history(), h0 + 1);
 	console.log("PASS a task edited under it starts over or writes nothing");
+
+	// A link checks the workspace revision: a change under it starts over or writes nothing.
+	const linkTarget = await call("POST", "/api/v1/tasks/", { who: "owner", headers: { "x-workspace-id": "14" }, body: { title: "Race link target" } });
+	assert.equal(linkTarget.status, 201);
+	const linkId = linkTarget.json.id;
+	const bumpSpace = "UPDATE workspaces_workspace SET revision = revision + 1 WHERE id = 14";
+	const linkBusy = await call("POST", `/api/v1/tasks/${id}/blocked-by/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace, "x-meanwhile-times": "9" }, body: { task: linkId } });
+	assert.equal(linkBusy.status, 503);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskdependency WHERE blocked_id = ? AND blocker_id = ?", id, linkId)).n, 0);
+	const linkOnce = await call("POST", `/api/v1/tasks/${id}/blocked-by/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace }, body: { task: linkId } });
+	assert.equal(linkOnce.status, 201);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskdependency WHERE blocked_id = ? AND blocker_id = ?", id, linkId)).n, 1);
+	console.log("PASS a link written under a workspace change starts over or writes nothing");
+
+	// Comments and their deletion check the task revision.
+	const commentsBefore = (await one("SELECT COUNT(*) AS n FROM tasks_taskcomment WHERE task_id = ?", id)).n;
+	const commentBusy = await call("POST", `/api/v1/tasks/${id}/comments/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bump, "x-meanwhile-times": "9" }, body: { body: "Never kept" } });
+	assert.equal(commentBusy.status, 503);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskcomment WHERE task_id = ?", id)).n, commentsBefore);
+	const commentOnce = await call("POST", `/api/v1/tasks/${id}/comments/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bump }, body: { body: "Kept once" } });
+	assert.equal(commentOnce.status, 201);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_taskcomment WHERE task_id = ?", id)).n, commentsBefore + 1);
+	const commentId = commentOnce.json.id;
+	const deleteBusy = await call("DELETE", `/api/v1/comments/${commentId}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bump, "x-meanwhile-times": "9" } });
+	assert.equal(deleteBusy.status, 503);
+	assert.equal((await one("SELECT id FROM tasks_taskcomment WHERE id = ?", commentId)).id, commentId);
+	const deleteOnce = await call("DELETE", `/api/v1/comments/${commentId}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bump } });
+	assert.equal(deleteOnce.status, 204);
+	assert.equal(await one("SELECT id FROM tasks_taskcomment WHERE id = ?", commentId), null);
+	console.log("PASS a comment and its deletion check the task's revision");
+
+	// Creating a task and changing project, assignee or custom fields check the workspace revision.
+	const title = "Race space create";
+	const createBusy = await call("POST", "/api/v1/tasks/", { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace, "x-meanwhile-times": "9" }, body: { title } });
+	assert.equal(createBusy.status, 503);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_task WHERE title = ?", title)).n, 0);
+	const createOnce = await call("POST", "/api/v1/tasks/", { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace }, body: { title } });
+	assert.equal(createOnce.status, 201);
+	assert.equal((await one("SELECT COUNT(*) AS n FROM tasks_task WHERE title = ?", title)).n, 1);
+	const spaceTask = createOnce.json.id;
+	const spaceBusy = await call("PATCH", `/api/v1/tasks/${spaceTask}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace, "x-meanwhile-times": "9" }, body: { project: 32 } });
+	assert.equal(spaceBusy.status, 503);
+	assert.equal((await one("SELECT project_id FROM tasks_task WHERE id = ?", spaceTask)).project_id, null);
+	const spaceOnce = await call("PATCH", `/api/v1/tasks/${spaceTask}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace }, body: { project: 32 } });
+	assert.equal(spaceOnce.status, 200);
+	assert.equal((await one("SELECT project_id FROM tasks_task WHERE id = ?", spaceTask)).project_id, 32);
+	const customBusy = await call("PATCH", `/api/v1/tasks/${spaceTask}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace, "x-meanwhile-times": "9" }, body: { custom_fields: { Priority: "Critical" } } });
+	assert.equal(customBusy.status, 503);
+	assert.equal((await one("SELECT field_values FROM tasks_task WHERE id = ?", spaceTask)).field_values, "{}");
+	const assigneeBusy = await call("PATCH", `/api/v1/tasks/${spaceTask}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace, "x-meanwhile-times": "9" }, body: { assignee: 2 } });
+	assert.equal(assigneeBusy.status, 503);
+	assert.equal((await one("SELECT assignee_id FROM tasks_task WHERE id = ?", spaceTask)).assignee_id, null);
+	const plainEdit = await call("PATCH", `/api/v1/tasks/${spaceTask}/`, { who: "owner", headers: { "x-workspace-id": "14", "x-meanwhile": bumpSpace }, body: { notes: "Only my own fields" } });
+	assert.equal(plainEdit.status, 200);
+	assert.equal(plainEdit.json.notes, "Only my own fields");
+	console.log("PASS task creation and space-reading edits check the workspace revision; a plain edit does not");
 
 	// Two claims at once by two people: one wins.
 	await db.prepare("UPDATE tasks_task SET claimed_by_id = NULL, claim_expires_at = NULL WHERE id = ?").bind(id).run();

@@ -107,23 +107,28 @@ priv fn ask_credential(ctx: PageCtx) -> sql.Query {
         let s = SessionRow.c()
         let key = sha256_hex(ctx.session_token)
         let owner = sql"CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.user_id') END"
-        return sql"SELECT 'session' AS how, $owner AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource, unixepoch(${s.expire_date}) AS ends FROM ${SessionRow.table()} WHERE ${s.session_key} = $key"
+        return sql"SELECT 'session' AS how, $owner AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource,
+                unixepoch(${s.expire_date}) AS ends
+            FROM ${SessionRow.table()} WHERE ${s.session_key} = $key"
     }
     if token.starts_with("vtd_") {
         let d = DeviceKeyRow.c()
-        return sql"SELECT 'device' AS how, ${d.user_id} AS owner_id, ${d.id} AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends FROM ${DeviceKeyRow.table()} WHERE ${d.key_hash} = ${sha256_hex(token)}"
+        return sql"SELECT 'device' AS how, ${d.user_id} AS owner_id, ${d.id} AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends
+            FROM ${DeviceKeyRow.table()} WHERE ${d.key_hash} = ${sha256_hex(token)}"
     }
     let k = ApiKeyRow.c()
     let t = AccessTokenRow.c()
     let app = OauthAppRow.c()
-    sql"SELECT 'token' AS how, ${k.user_id} AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends FROM ${ApiKeyRow.table()} WHERE ${k.key} = $token
+    sql"SELECT 'token' AS how, ${k.user_id} AS owner_id, 0 AS device_id, '' AS grant_type, '' AS scope, '' AS resource, NULL AS ends
+            FROM ${ApiKeyRow.table()} WHERE ${k.key} = $token
         UNION ALL SELECT 'oauth', ${t.user_id.of("t")}, 0, COALESCE(${app.authorization_grant_type.of("app")}, ''), ${t.scope.of("t")}, COALESCE(${t.resource.of("t")}, ''), unixepoch(${t.expires.of("t")})
         FROM ${AccessTokenRow.table()} t LEFT JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${t.application_id.of("t")} WHERE ${t.token.of("t")} = $token"
 }
 
 /// Whose workspaces these are: the owner's of what was shown, or of the agent that it belongs to.
 pub fn account(ctx: PageCtx) -> sql.Query {
-    sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()} WHERE id = (SELECT owner_id FROM (${ask_credential(ctx)}) LIMIT 1))"
+    sql"(SELECT CASE WHEN kind = 'agent' THEN parent_id ELSE id END FROM ${PersonRow.table()}
+        WHERE id = (SELECT owner_id FROM (${ask_credential(ctx)}) LIMIT 1))"
 }
 
 /// The workspace that a request is about, as a query: the one it names, or else the one that is open in the browser, or
@@ -137,7 +142,8 @@ pub fn asked_workspace(ctx: PageCtx) -> sql.Query {
     }
     let s = SessionRow.c()
     let key = if bearer_token(ctx.req).len() == 0 { sha256_hex(ctx.session_token) } else { "" }
-    let open = sql"(SELECT CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.active_workspace_id') END FROM ${SessionRow.table()} WHERE ${s.session_key} = $key)"
+    let open = sql"(SELECT CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.active_workspace_id') END
+        FROM ${SessionRow.table()} WHERE ${s.session_key} = $key)"
     sql"(SELECT id FROM ($spaces) WHERE id = $open OR (kind = 'personal' AND is_own = 1) ORDER BY id = $open DESC LIMIT 1)"
 }
 
@@ -157,7 +163,8 @@ pub fn candidate_actor(ctx: PageCtx) -> sql.Query {
 priv fn ask_shown(ctx: PageCtx, agent: i64) -> sql.Query {
     let p = PersonRow.c()
     let o = PersonRow.c()
-    let theirs = sql"(SELECT id FROM ${PersonRow.table()} WHERE id = $agent AND kind = 'agent' AND parent_id = s.owner_id AND is_active = 1 AND s.grant_type <> $DEVICE_GRANT)"
+    let theirs = sql"(SELECT id FROM ${PersonRow.table()} WHERE id = $agent AND kind = 'agent'
+        AND parent_id = s.owner_id AND is_active = 1 AND s.grant_type <> $DEVICE_GRANT)"
     sql"SELECT s.how, s.owner_id, ${o.kind.of("o")} AS owner_kind, ${o.is_active.of("o")} AS active, s.device_id, s.grant_type, s.scope, s.resource, s.ends,
             ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.kind.of("p")} AS kind, ${p.parent_id.of("p")} AS parent_id,
             ${p.timezone.of("p")} AS timezone, ${asked_workspace(ctx)} AS workspace_id
@@ -167,7 +174,8 @@ priv fn ask_shown(ctx: PageCtx, agent: i64) -> sql.Query {
 /// Notes once an hour that a phone is still in use. Other tokens are in no such row.
 priv fn note_device_use(token: str, now: str) -> sql.Query {
     let d = DeviceKeyRow.c()
-    sql"UPDATE ${DeviceKeyRow.table()} SET ${d.last_used_at} = $now WHERE ${d.key_hash} = ${sha256_hex(token)} AND substr(COALESCE(${d.last_used_at}, ''), 1, 13) <> substr($now, 1, 13)"
+    sql"UPDATE ${DeviceKeyRow.table()} SET ${d.last_used_at} = $now WHERE ${d.key_hash} = ${sha256_hex(token)}
+        AND substr(COALESCE(${d.last_used_at}, ''), 1, 13) <> substr($now, 1, 13)"
 }
 
 /// Whether a token for `resource` may be used at this address. One for MCP may, since MCP asks the API.
@@ -181,4 +189,17 @@ priv fn is_for_address(resource: str, path: str) -> bool needs { cf.Vars } {
         if !is_mcp && (!is_api || path.starts_with("/api/v1/mcp/")) { return false }
     }
     true
+}
+
+/// Ends a change: adds its receipt, writes it with the revision checks it needs, and gives back the answer.
+pub fn Caller.finish(c: Caller, mut trip: cf.Trip, spaces: Vec<Space>, tasks: Vec<TaskAt>, writes: Vec<sql.Query>, answer: cf.Response) -> cf.Response fails { cf.Stop } {
+    let all: Vec<sql.Query> = writes.clone()
+    all.append_move(c.receipt(answer))
+    if all.len() == 0 && spaces.len() == 0 && tasks.len() == 0 { return answer.clone() }
+    if spaces.len() > 0 {
+        change_spaces(spaces, tasks, mut trip, all, [])?;
+    } else {
+        change_tasks(tasks, mut trip, all, [])?;
+    }
+    answer.clone()
 }

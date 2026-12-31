@@ -28,12 +28,11 @@ pub fn ask_comment_create(task_id: i64) -> Vec<sql.Query> {
 }
 
 /// Reads the task and next comment id, refusing when the task isn't in the workspace.
-pub fn comment_task_in(mut a: cf.Answers, task_id: i64, workspace_id: i64) -> (TaskRow, Option<NextIdRow>) fails { Refused, cf.Stop } {
+pub fn comment_task_in(mut a: cf.Answers, workspace_id: i64) -> (TaskRow, Option<NextIdRow>) fails { Refused, cf.Stop } {
     let task_opt = a.first<TaskRow>()?
     let next = a.first<NextIdRow>()?
     let .Some(task) = task_opt else { fail Refused { status: 404, message: "No Task matches the given query." } }
     if task.workspace_id != workspace_id { fail Refused { status: 404, message: "No Task matches the given query." } }
-    let _ = task_id
     (task, next)
 }
 
@@ -55,13 +54,12 @@ pub fn comment_create_from(task: TaskRow, next_opt: Option<NextIdRow>, ask: NewC
     }
     let c = TaskCommentRow.c()
     let comment = TaskCommentRow { id: next.id, body: trimmed.clone(), created_at: ask.now.clone(), task_id: ask.task_id, author_id: if ask.actor_id > 0 { .Some(ask.actor_id) } else { .None } }
-    let insert = sql"INSERT INTO ${TaskCommentRow.table()} (${c.id}, ${c.body}, ${c.created_at}, ${c.task_id}, ${c.author_id}) VALUES (${comment.id}, ${comment.body}, ${comment.created_at}, ${comment.task_id}, ${comment.author_id})"
-    let owner: Option<i64> = if (task.user_id ?? 0) > 0 { task.user_id } else { .None }
-    let act = TaskActivityRow {
-        id: 0, task_pk: ask.task_id, source: vsuite.lower(ask.source), action: "commented", field: "",
-        old_value: "", new_value: "${next.id}", created_at: ask.now.clone(), actor_id: if ask.actor_id > 0 { .Some(ask.actor_id) } else { .None },
-        task_id: .Some(ask.task_id), workspace_id: ask.workspace_id, user_id: owner,
-    }
+    let insert = sql"INSERT INTO ${TaskCommentRow.table()} (${c.id}, ${c.body}, ${c.created_at}, ${c.task_id}, ${c.author_id})
+        VALUES (${comment.id}, ${comment.body}, ${comment.created_at}, ${comment.task_id}, ${comment.author_id})"
+    let act = ActivityNote {
+        task_id: ask.task_id, task_owner: task.user_id ?? 0, workspace_id: ask.workspace_id,
+        actor_id: ask.actor_id, source: ask.source.clone(), action: "commented", new: "${next.id}", now: ask.now.clone(),
+    }.row()
     CommentPlanned { comment: comment, writes: [insert, add_activity(act)] }
 }
 
@@ -69,8 +67,10 @@ pub fn comment_create_from(task: TaskRow, next_opt: Option<NextIdRow>, ask: NewC
 pub fn ask_comment_delete_row(comment_id: i64) -> sql.Query {
     let c = TaskCommentRow.c()
     let t = TaskRow.c()
-    let cols = sql"${c.id.of("c")} AS id, ${c.task_id.of("c")} AS task_id, ${c.author_id.of("c")} AS author_id, ${t.workspace_id.of("t")} AS workspace_id, ${t.user_id.of("t")} AS task_user_id"
-    sql"SELECT ${cols} FROM ${TaskCommentRow.table()} c JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${c.task_id.of("c")} WHERE ${c.id.of("c")} = $comment_id LIMIT 1"
+    let cols = sql"${c.id.of("c")} AS id, ${c.task_id.of("c")} AS task_id, ${c.author_id.of("c")} AS author_id,
+        ${t.workspace_id.of("t")} AS workspace_id, ${t.user_id.of("t")} AS task_user_id, ${t.revision.of("t")} AS task_revision"
+    sql"SELECT ${cols} FROM ${TaskCommentRow.table()} c JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${c.task_id.of("c")}
+        WHERE ${c.id.of("c")} = $comment_id LIMIT 1"
 }
 
 /// The files attached to a comment, in order.
@@ -78,7 +78,6 @@ pub fn ask_comment_attachment_files(comment_id: i64) -> sql.Query {
     let a = AttachmentRow.c()
     sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.comment_id} = $comment_id ORDER BY ${a.id}"
 }
-
 
 /// A comment row to add in a batch: its id and body.
 @derive(std.Json)
@@ -91,5 +90,13 @@ pub struct CommentWrite {
 pub fn insert_comments(task_id: i64, actor: i64, now: str, rows: Vec<CommentWrite>) -> sql.Query {
     let text = std.json.encode<Vec<CommentWrite>>(rows)
     let cc = TaskCommentRow.c()
-    sql"INSERT INTO ${TaskCommentRow.table()} (${cc.id}, ${cc.body}, ${cc.created_at}, ${cc.task_id}, ${cc.author_id}) SELECT json_extract(j.value, '$.id'), json_extract(j.value, '$.body'), $now, $task_id, $actor FROM json_each($text) j ORDER BY CAST(j.key AS INTEGER)"
+    sql"INSERT INTO ${TaskCommentRow.table()} (${cc.id}, ${cc.body}, ${cc.created_at}, ${cc.task_id}, ${cc.author_id})
+        SELECT json_extract(j.value, '$.id'), json_extract(j.value, '$.body'), $now, $task_id, $actor
+        FROM json_each($text) j ORDER BY CAST(j.key AS INTEGER)"
+}
+
+/// The comments of a task, oldest first.
+pub fn ask_task_comments(task_id: i64) -> sql.Query {
+    let c = TaskCommentRow.c()
+    sql"SELECT ${TaskCommentRow.cols()} FROM ${TaskCommentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.created_at}, ${c.id}"
 }

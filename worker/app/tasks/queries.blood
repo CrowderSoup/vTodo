@@ -6,7 +6,7 @@ pub struct QueryPair {
     pub val: str
 }
 
-struct FieldFilter {
+struct LegacyFieldFilter {
     key: str
     want: std.json.Value
     missing: bool
@@ -37,25 +37,6 @@ fn query_list(pairs: Vec<QueryPair>, key: str) -> Vec<str> {
     out
 }
 
-fn name_of_user(users: Vec<PersonShort>, id: i64) -> str {
-    if id <= 0 { return "" }
-    for r in users {
-        if r.id == id {
-            if r.display_name.len() > 0 { return r.display_name.clone() }
-            return r.username.clone()
-        }
-    }
-    ""
-}
-
-fn name_of_project(projects: Vec<ProjectShort>, id: i64) -> str {
-    if id <= 0 { return "" }
-    for r in projects {
-        if r.id == id { return r.name.clone() }
-    }
-    ""
-}
-
 fn json_field_text(doc: std.json.Value, key: str) -> Option<std.json.Value> {
     let .Object { keys, values } = doc else { return .None }
     for i in 0..keys.len() {
@@ -83,150 +64,7 @@ fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-fn field_value_text(f: TaskField, val: std.json.Value, users: Vec<PersonShort>) -> str {
-    if f.kind == "select" {
-        let id = match val.clone() { .Str { value } => value, .Number { value } => value.text, _ => "" }
-        if id.len() == 0 { return "" }
-        for opt in f.options { if opt.id == id { return opt.label.clone() } }
-        return ""
-    }
-    if f.kind == "checkbox" {
-        match val {
-            .Bool { value } => return if value { "Yes" } else { "" },
-            .Number { value } => return if value.text != "0" { "Yes" } else { "" },
-            .Str { value } => return if value.len() > 0 { "Yes" } else { "" },
-            _ => return "",
-        }
-    }
-    if f.kind == "person" {
-        let id = match val {
-            .Number { value } => try { std.num.parse_i64(value.text)? } catch { _ => 0 },
-            .Str { value } => try { std.num.parse_i64(value)? } catch { _ => 0 },
-            _ => 0,
-        }
-        if id > 0 { return name_of_user(users, id) }
-        return ""
-    }
-    match val {
-        .Str { value } => value.clone(),
-        .Number { value } => value.text.clone(),
-        .Bool { value } => if value { "true" } else { "false" },
-        _ => "",
-    }
-}
-
-struct DependencyMaps {
-    blocked_by: Map<i64, Vec<str>>,
-    blocks: Map<i64, Vec<str>>,
-    blocked: Map<i64, bool>,
-}
-
-fn build_dep_maps(deps: Vec<DependencyJoin>) -> DependencyMaps {
-    // Build each task's dependency answers once, in the query's created_at/id order,
-    // instead of scanning every dependency of the workspace for every task.
-    let blocked_by = Map.new<i64, Vec<str>>()
-    let blocks = Map.new<i64, Vec<str>>()
-    let blocked = Map.new<i64, bool>()
-    for r in deps {
-        let bid = r.blocked_id
-        let kid = r.blocker_id
-        let b_open = !r.b_archived && r.b_completed_at is .None
-        let b_item = json_obj([
-            ("id", json_num(kid)), ("title", json_str(r.b_title)),
-            ("status", json_str(r.b_status)), ("is_done", json_bool(!b_open)),
-        ])
-        let bd: Vec<str> = match blocked_by.lookup(bid) { .Some(v) => v.clone(), .None => [] }
-        bd.push(b_item)
-        blocked_by.insert(bid, bd)
-        if b_open { blocked.insert(bid, true) }
-        let d_open = !r.d_archived && r.d_completed_at is .None
-        let d_item = json_obj([
-            ("id", json_num(bid)), ("title", json_str(r.d_title)),
-            ("status", json_str(r.d_status)), ("is_done", json_bool(!d_open)),
-        ])
-        let bl: Vec<str> = match blocks.lookup(kid) { .Some(v) => v.clone(), .None => [] }
-        bl.push(d_item)
-        blocks.insert(kid, bl)
-    }
-    DependencyMaps { blocked_by: blocked_by, blocks: blocks, blocked: blocked }
-}
-
-fn listed_field_pairs(fields: Vec<TaskField>, fv_doc: std.json.Value, fr_doc: std.json.Value, users: Vec<PersonShort>) -> (Vec<(str, str)>, Vec<(str, str)>) {
-    let cf_parts: Vec<(str, str)> = []
-    let fr_parts: Vec<(str, str)> = []
-    for f in fields {
-        let key = "f${f.id}"
-        match json_field_text(fv_doc.clone(), key) {
-            .Some(v) => {
-                if !(v is .Null) {
-                    cf_parts.push((f.name.clone(), json_str(field_value_text(f, v, users.clone()))))
-                }
-            },
-            .None => {},
-        }
-        match json_field_text(fr_doc.clone(), key) {
-            .Some(v) => {
-                let reason = match v {
-                    .Str { value } => value,
-                    .Null => "",
-                    _ => json_encode_value(v, false),
-                }
-                if reason.len() > 0 { fr_parts.push((f.name.clone(), json_str(reason))) }
-            },
-            .None => {},
-        }
-    }
-    (cf_parts, fr_parts)
-}
-
-fn listed_task_json(row: TaskRow, viewer: i64, now: str, fields: Vec<TaskField>, users: Vec<PersonShort>, projects: Vec<ProjectShort>, deps: DependencyMaps, solo: bool) -> str {
-    let id = row.id
-    let proj_id = row.project_id ?? 0
-    let assignee_id = row.assignee_id ?? 0
-    let owner_id = row.user_id ?? 0
-    let claimed_id = row.claimed_by_id ?? 0
-    let claim_exp_raw = row.claim_expires_at ?? ""
-    let claim_live = claimed_id > 0 && claim_exp_raw.len() > 0 && iso_to_epoch(claim_exp_raw) > iso_to_epoch(now)
-    let blocked_by: Vec<str> = match deps.blocked_by.lookup(id) { .Some(v) => v.clone(), .None => [] }
-    let blocks: Vec<str> = match deps.blocks.lookup(id) { .Some(v) => v.clone(), .None => [] }
-    let is_blocked = deps.blocked.lookup(id) ?? false
-    let is_mine = if assignee_id == viewer { viewer > 0 }
-        else if assignee_id != 0 { false }
-        else { owner_id == viewer || solo }
-    let tags = parse_json(row.tags) ?? std.json.Value.Null
-    let due_date = row.due_date ?? ""
-    let due_time = row.due_time ?? ""
-    let fv_doc = parse_json(row.field_values) ?? std.json.Value.Null
-    let fr_doc = parse_json(row.field_reasons) ?? std.json.Value.Null
-    let (cf_parts, fr_parts) = listed_field_pairs(fields, fv_doc, fr_doc, users)
-    let pairs: Vec<(str, str)> = [
-        ("id", json_num(id)), ("title", json_str(row.title)), ("notes", json_str(row.notes)),
-        ("status", json_str(row.status)), ("order", json_num(row.order)),
-        ("due_date", if due_date.len() > 0 { json_str(due_date) } else { json_null() }),
-        ("due_time", if due_time.len() > 0 { json_str(due_time) } else { json_null() }),
-        ("duration_minutes", if row.duration_minutes is .Some(d) { json_num(d) } else { json_null() }),
-        ("tags", json_encode_value(tags, false)),
-        ("is_archived", json_bool(row.is_archived)),
-        ("project", if proj_id > 0 { json_num(proj_id) } else { json_null() }),
-        ("project_name", if proj_id > 0 { json_str(name_of_project(projects, proj_id)) } else { json_null() }),
-        ("assignee", if assignee_id > 0 { json_num(assignee_id) } else { json_null() }),
-        ("assignee_name", if assignee_id > 0 { json_str(name_of_user(users, assignee_id)) } else { json_null() }),
-        ("is_mine", json_bool(is_mine)),
-        ("claimed_by", if claim_live { json_num(claimed_id) } else { json_null() }),
-        ("claimed_by_name", if claim_live { json_str(name_of_user(users, claimed_id)) } else { json_null() }),
-        ("claim_expires_at", if claim_live { json_str(utc_text(row.claim_expires_at ?? "")) } else { json_null() }),
-        ("blocked_by", json_list(blocked_by)), ("blocks", json_list(blocks)), ("is_blocked", json_bool(is_blocked)),
-        ("recurrence_days", if row.recurrence_days is .Some(d) { json_num(d) } else { json_null() }),
-        ("recurrence_from", json_str(row.recurrence_from)),
-        ("created_at", json_str(utc_text(row.created_at))),
-        ("updated_at", json_str(utc_text(row.updated_at))),
-        ("completed_at", if row.completed_at is .Some(c) { json_str(utc_text(c)) } else { json_null() }),
-        ("custom_fields", json_obj(cf_parts)), ("field_reasons", json_obj(fr_parts)),
-    ]
-    json_obj(pairs)
-}
-
-fn task_field_eq(row: TaskRow, key: str, target: std.json.Value) -> bool {
+pub fn task_field_eq(row: TaskRow, key: str, target: std.json.Value) -> bool {
     let .Some(doc) = parse_json(row.field_values) else { return false }
     match json_field_text(doc, key) {
         .Some(v) => json_equal(v, target),
@@ -234,7 +72,7 @@ fn task_field_eq(row: TaskRow, key: str, target: std.json.Value) -> bool {
     }
 }
 
-fn task_has_field(row: TaskRow, key: str) -> bool {
+pub fn task_has_field(row: TaskRow, key: str) -> bool {
     let .Some(doc) = parse_json(row.field_values) else { return false }
     json_field_text(doc, key) is .Some(_)
 }
@@ -249,14 +87,14 @@ fn query_error(code: str, message: str) -> str {
 
 struct TaskListTables {
     fields: Vec<TaskField>
-    users: Vec<PersonShort>
-    projects: Vec<ProjectShort>
+    users: Vec<PersonRow>
+    projects: Vec<ProjectRow>
     statuses: Vec<StatusKind>
     dependencies: Vec<DependencyJoin>
     solo: bool
 }
 
-struct TaskFilters {
+struct LegacyTaskFilters {
     proj_mode: str
     proj_id: i64
     ass_mode: str
@@ -266,12 +104,12 @@ struct TaskFilters {
     status: str
     tags: Vec<str>
     exclude_tags: Vec<str>
-    field_filters: Vec<FieldFilter>
+    field_filters: Vec<LegacyFieldFilter>
     person_queries: i64
 }
 
 enum FilterRead {
-    Ready(TaskFilters)
+    Ready(LegacyTaskFilters)
     Failed(str)
 }
 
@@ -322,7 +160,7 @@ fn read_task_filters(pairs: Vec<QueryPair>, tables: TaskListTables, ws: i64) -> 
     let tags = query_list(pairs, "tags")
     let exclude_tags = query_list(pairs, "exclude_tags")
     let field_specs = query_list(pairs, "field")
-    let field_filters: Vec<FieldFilter> = []
+    let field_filters: Vec<LegacyFieldFilter> = []
     let person_queries: i64 = 0
     for spec in field_specs {
         let eq: u64 = spec.find("=") ?? spec.len()
@@ -338,21 +176,21 @@ fn read_task_filters(pairs: Vec<QueryPair>, tables: TaskListTables, ws: i64) -> 
         if f.kind == "person" { person_queries += 1 }
         match parse_field_value(ws, f, raw_json)? {
             .Refused { code } => return .Failed(query_error("field_filter", field_parse_error(f, code, raw_json))),
-            .Clear => field_filters.push(FieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
+            .Clear => field_filters.push(LegacyFieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
             .Value { json } => {
                 let want = parse_json(json) ?? std.json.Value.Null
-                field_filters.push(FieldFilter { key: "f${f.id}", want: want, missing: false })
+                field_filters.push(LegacyFieldFilter { key: "f${f.id}", want: want, missing: false })
             },
         }
     }
-    .Ready(TaskFilters {
+    .Ready(LegacyTaskFilters {
         proj_mode: proj_mode, proj_id: proj_id, ass_mode: ass_mode, ass_id: ass_id,
         claimable_on: claimable_on, open_on: open_on, status: status_filter,
         tags: tags, exclude_tags: exclude_tags, field_filters: field_filters, person_queries: person_queries,
     })
 }
 
-fn filter_conditions(ws: i64, viewer: i64, now: str, filters: TaskFilters) -> Vec<sql.Query> {
+fn filter_conditions(ws: i64, viewer: i64, now: str, filters: LegacyTaskFilters) -> Vec<sql.Query> {
     let c = TaskRow.c()
     let s = TaskStatusRow.c()
     let conds: Vec<sql.Query> = [sql.eq(c.workspace_id, ws)]
@@ -373,11 +211,15 @@ fn filter_conditions(ws: i64, viewer: i64, now: str, filters: TaskFilters) -> Ve
         bound_values += 1
     }
     if filters.claimable_on {
-        conds.push(sql"(${c.claimed_by_id} IS NULL OR ${c.claimed_by_id} = 0 OR ${c.claim_expires_at} IS NULL OR ${c.claim_expires_at} = '' OR CAST(COALESCE(strftime('%s', ${c.claim_expires_at}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER))")
+        conds.push(sql"(${c.claimed_by_id} IS NULL OR ${c.claimed_by_id} = 0
+            OR ${c.claim_expires_at} IS NULL OR ${c.claim_expires_at} = ''
+            OR CAST(COALESCE(strftime('%s', ${c.claim_expires_at}), '0') AS INTEGER)
+                <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER))")
         bound_values += 1
     }
     if filters.open_on {
-        conds.push(sql"(${c.is_archived} = 0 AND ${c.completed_at} IS NULL AND ${c.status} NOT IN (SELECT ${s.slug} FROM ${TaskStatusRow.table()} WHERE ${s.workspace_id} = $ws AND ${s.is_done} = 1))")
+        conds.push(sql"(${c.is_archived} = 0 AND ${c.completed_at} IS NULL
+            AND ${c.status} NOT IN (SELECT ${s.slug} FROM ${TaskStatusRow.table()} WHERE ${s.workspace_id} = $ws AND ${s.is_done} = 1))")
         bound_values += 1
     }
     if filters.status.len() > 0 {
@@ -387,23 +229,25 @@ fn filter_conditions(ws: i64, viewer: i64, now: str, filters: TaskFilters) -> Ve
     // One query takes at most 100 bound values; past that the loop below does the tag checks alone.
     if bound_values + filters.tags.len().to_i64() + filters.exclude_tags.len().to_i64() <= 90 {
         for tag in filters.tags.clone() {
-            conds.push(sql"EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${c.tags}) THEN ${c.tags} ELSE '[]' END) je WHERE CAST(je.value AS TEXT) = $tag)")
+            conds.push(sql"EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${c.tags}) THEN ${c.tags} ELSE '[]' END) je
+                WHERE CAST(je.value AS TEXT) = $tag)")
         }
         for tag in filters.exclude_tags.clone() {
-            conds.push(sql"NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${c.tags}) THEN ${c.tags} ELSE '[]' END) je WHERE CAST(je.value AS TEXT) = $tag)")
+            conds.push(sql"NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(${c.tags}) THEN ${c.tags} ELSE '[]' END) je
+                WHERE CAST(je.value AS TEXT) = $tag)")
         }
     }
     conds
 }
 
-fn read_filtered_tasks(ws: i64, viewer: i64, now: str, filters: TaskFilters) -> Vec<TaskRow> needs { sql.Db } fails { sql.Error } {
+fn read_filtered_tasks(ws: i64, viewer: i64, now: str, filters: LegacyTaskFilters) -> Vec<TaskRow> needs { sql.Db } fails { sql.Error } {
     let conds = filter_conditions(ws, viewer, now, filters)
     let where = sql.where_all(conds.view_of())
     let c = TaskRow.c()
     sql"SELECT ${TaskRow.cols()} FROM ${TaskRow.table()} ${where} ORDER BY ${c.order}, ${c.created_at}, ${c.id}".query_as<TaskRow>()?
 }
 
-fn task_matches_filters(row: TaskRow, filters: TaskFilters, statuses: Vec<StatusKind>, viewer: i64, now: str) -> bool {
+fn task_matches_filters(row: TaskRow, filters: LegacyTaskFilters, statuses: Vec<StatusKind>, viewer: i64, now: str) -> bool {
     let proj_null = row.project_id is .None
     let tproj = row.project_id ?? 0
     if filters.proj_mode == "inbox" && !proj_null { return false }
@@ -448,7 +292,7 @@ fn task_matches_filters(row: TaskRow, filters: TaskFilters, statuses: Vec<Status
     true
 }
 
-fn filter_task_rows(move rows: Vec<TaskRow>, filters: TaskFilters, statuses: Vec<StatusKind>, viewer: i64, now: str) -> Vec<TaskRow> {
+fn filter_task_rows(move rows: Vec<TaskRow>, filters: LegacyTaskFilters, statuses: Vec<StatusKind>, viewer: i64, now: str) -> Vec<TaskRow> {
     let kept: Vec<TaskRow> = []
     for row in move rows {
         if task_matches_filters(row, filters, statuses.clone(), viewer, now.clone()) { kept.push(row) }
@@ -457,14 +301,10 @@ fn filter_task_rows(move rows: Vec<TaskRow>, filters: TaskFilters, statuses: Vec
 }
 
 fn task_list_items(kept: Vec<TaskRow>, tables: TaskListTables, viewer: i64, now: str) -> Vec<str> {
-    // Build each task's dependency answers once, in the query's created_at/id order,
-    // instead of scanning every dependency of the workspace for every task.
-    let dep_maps = build_dep_maps(tables.dependencies)
-    let items: Vec<str> = []
-    for row in kept {
-        items.push(listed_task_json(row, viewer, now.clone(), tables.fields.clone(), tables.users.clone(), tables.projects.clone(), dep_maps, tables.solo))
-    }
-    items
+    list_tasks_json(kept, TaskListJSON {
+        fields: tables.fields.clone(), people: tables.users.clone(), projects: tables.projects.clone(),
+        deps: tables.dependencies.clone(), solo: tables.solo, viewer: viewer, now: now.clone(),
+    })
 }
 
 pub fn tasks_filtered(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -496,311 +336,4 @@ pub fn tasks_filtered(_o: cf.Durable, args_json: str) -> str needs { sql.Db } fa
         return json_obj([("ok", "true"), ("queries", json_num(query_count)), ("tasks", json_num(items.len().to_i64()))])
     }
     json_list(items)
-}
-
-
-@derive(sql.Row)
-pub struct ListSoloRow {
-    pub n: i64
-}
-
-/// Project ids and names of a workspace, for a task list.
-pub fn ask_list_projects(ws: sql.Query) -> sql.Query {
-    let c = ProjectRow.c()
-    sql"SELECT ${c.id} AS id, ${c.name} AS name FROM ${ProjectRow.table()} WHERE ${c.workspace_id} = (${ws})"
-}
-
-/// The status kinds of a workspace.
-pub fn ask_list_status_kinds(ws: sql.Query) -> sql.Query {
-    let c = TaskStatusRow.c()
-    sql"SELECT ${c.slug} AS slug, ${c.is_done} AS is_done FROM ${TaskStatusRow.table()} WHERE ${c.workspace_id} = (${ws})"
-}
-
-/// Every dependency with either side in `ws`, in the order they were made.
-pub fn ask_list_dependencies(ws: sql.Query) -> sql.Query {
-    let d = TaskLinkRow.c()
-    let bt = TaskRow.c()
-    let dt = TaskRow.c()
-    sql"SELECT ${d.blocker_id.of("d")} AS blocker_id, ${d.blocked_id.of("d")} AS blocked_id, ${bt.title.of("bt")} AS b_title, ${bt.status.of("bt")} AS b_status, ${bt.completed_at.of("bt")} AS b_completed_at, ${bt.is_archived.of("bt")} AS b_archived, ${dt.title.of("dt")} AS d_title, ${dt.status.of("dt")} AS d_status, ${dt.completed_at.of("dt")} AS d_completed_at, ${dt.is_archived.of("dt")} AS d_archived FROM ${TaskLinkRow.table()} d JOIN ${TaskRow.table()} bt ON ${bt.id.of("bt")} = ${d.blocker_id.of("d")} JOIN ${TaskRow.table()} dt ON ${dt.id.of("dt")} = ${d.blocked_id.of("d")} WHERE (${bt.workspace_id.of("bt")} = (${ws.clone()}) OR ${dt.workspace_id.of("dt")} = (${ws})) ORDER BY ${d.created_at.of("d")}, ${d.id.of("d")}"
-}
-
-/// How many people belong to `ws`.
-pub fn ask_list_member_count(ws: sql.Query) -> sql.Query {
-    let m = MembershipRow.c()
-    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${ws})"
-}
-
-/// The tasks of a workspace that a list's simple filters (everything but tags and custom fields) keep, in board order.
-fn ask_list_tasks(ws: sql.Query, qs: str, now: str, viewer: i64) -> sql.Query {
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    let pairs = query_pairs(qs)
-    let (proj_mode, proj_id) = match read_filter_project(pairs.clone()) { .Ok(v) => v, .Err(_) => ("all", 0i64) }
-    let (ass_mode, ass_id) = match read_filter_assignee(pairs.clone()) { .Ok(v) => v, .Err(_) => ("all", 0i64) }
-    let claimable_on = match query_get(pairs.clone(), "claimable") { .Some(v) => v == "1" || v == "true", .None => false }
-    let open_on = match query_get(pairs.clone(), "open") { .Some(v) => v == "1" || v == "true", .None => false }
-    let status_filter = query_get(pairs.clone(), "status") ?? ""
-    let conds: Vec<sql.Query> = [sql"${t.workspace_id.of("t")} = (${ws.clone()})"]
-    if proj_mode == "inbox" { conds.push(sql"${t.project_id.of("t")} IS NULL") }
-    else if proj_mode == "id" { conds.push(sql"${t.project_id.of("t")} = $proj_id") }
-    if ass_mode == "none" { conds.push(sql"${t.assignee_id.of("t")} IS NULL") }
-    else if ass_mode == "id" { conds.push(sql"${t.assignee_id.of("t")} = $ass_id") }
-    if claimable_on {
-        conds.push(sql"(${t.claimed_by_id.of("t")} IS NULL OR ${t.claimed_by_id.of("t")} = 0 OR ${t.claim_expires_at.of("t")} IS NULL OR ${t.claim_expires_at.of("t")} = '' OR CAST(COALESCE(strftime('%s', ${t.claim_expires_at.of("t")}), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', $now), '0') AS INTEGER))")
-    }
-    if open_on {
-        let done_statuses = sql"SELECT ${s.slug.of("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws.clone()}) AND ${s.is_done.of("s")} = 1"
-        conds.push(sql"(${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND ${t.status.of("t")} NOT IN (${done_statuses}))")
-    }
-    if status_filter.len() > 0 { conds.push(sql"${t.status.of("t")} = $status_filter") }
-    let whereq = sql.where_all(conds.view_of())
-    sql"SELECT ${TaskRow.cols_as("t")} FROM ${TaskRow.table()} t ${whereq} ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
-}
-
-/// The questions of a task list, in the order `task_list_answer` reads them.
-pub fn ask_task_list_questions(ws: sql.Query, qs: str, now: str, viewer: i64) -> Vec<sql.Query> {
-    [
-        ask_fields(ws.clone()), ask_people(), ask_list_projects(ws.clone()),
-        ask_list_status_kinds(ws.clone()), ask_list_dependencies(ws.clone()), ask_list_member_count(ws.clone()),
-        ask_assignable_people(ws.clone()), ask_list_tasks(ws, qs, now, viewer),
-    ]
-}
-
-/// The answered list filters; fails with the value to show beside its name.
-pub fn task_list_answer(mut a: cf.Answers, ws: i64, viewer: i64, now: str, qs: str) -> Vec<str> fails { Refused, cf.Stop } {
-    let field_rows = a.rows<TaskFieldRow>()?
-    let people_rows = a.rows<PersonShort>()?
-    let project_rows = a.rows<ProjectShort>()?
-    let status_rows = a.rows<StatusKind>()?
-    let dependency_rows = a.rows<DependencyJoin>()?
-    let solo_row = a.first<ListSoloRow>()?
-    let assignable_rows = a.rows<PersonRow>()?
-    let task_rows = a.rows<TaskRow>()?
-    let fields: Vec<TaskField> = [field_from_row(field_rows[i].clone()) for i in 0..field_rows.len()]
-    let solo = if solo_row is .Some(s) { s.n == 1 } else { false }
-    let tables = TaskListTables {
-        fields: fields.clone(), users: people_rows, projects: project_rows, statuses: status_rows,
-        dependencies: dependency_rows, solo: solo,
-    }
-    let pairs = query_pairs(qs)
-    let (proj_mode, proj_id) = match read_filter_project(pairs.clone()) {
-        .Ok(v) => v,
-        .Err(_) => fail Refused { status: 400, name: "project", message: "Use a project id or \"inbox\"." },
-    }
-    let (ass_mode, ass_id) = match read_filter_assignee(pairs.clone()) {
-        .Ok(v) => v,
-        .Err(_) => fail Refused { status: 400, name: "assignee", message: "Use a user id, \"me\" or \"none\"." },
-    }
-    let claimable_on = match query_get(pairs.clone(), "claimable") { .Some(v) => v == "1" || v == "true", .None => false }
-    let open_on = match query_get(pairs.clone(), "open") { .Some(v) => v == "1" || v == "true", .None => false }
-    let status_filter = query_get(pairs.clone(), "status") ?? ""
-    let tags = query_list(pairs.clone(), "tags")
-    let exclude_tags = query_list(pairs.clone(), "exclude_tags")
-    let field_filters: Vec<FieldFilter> = []
-    for spec in query_list(pairs.clone(), "field") {
-        let eq: u64 = spec.find("=") ?? spec.len()
-        if eq >= spec.len() {
-            fail Refused { status: 400, name: "field", message: "Use \"Name=Value\", e.g. \"Priority=Critical\"." }
-        }
-        let name = spec[0..eq].clone()
-        let raw_val = spec[eq + 1..spec.len()].clone()
-        let .Some(f) = find_field(fields.clone(), name.clone()) else {
-            fail Refused { status: 400, name: "field", message: no_field_message(fields.clone(), name.trim()) }
-        }
-        let raw_json = std.json.Value.Str { value: raw_val }
-        match parse_field_value_with(f.clone(), raw_json.clone(), assignable_rows.clone()) {
-            .Refused { code } => fail Refused { status: 400, name: "field", message: field_parse_error(f, code, raw_json) },
-            .Clear => field_filters.push(FieldFilter { key: "f${f.id}", want: std.json.Value.Null, missing: true }),
-            .Value { json } => {
-                let want = parse_json(json) ?? std.json.Value.Null
-                field_filters.push(FieldFilter { key: "f${f.id}", want: want, missing: false })
-            },
-        }
-    }
-    let filters = TaskFilters {
-        proj_mode: proj_mode, proj_id: proj_id, ass_mode: ass_mode, ass_id: ass_id,
-        claimable_on: claimable_on, open_on: open_on, status: status_filter,
-        tags: tags, exclude_tags: exclude_tags, field_filters: field_filters, person_queries: 0,
-    }
-    let statuses = tables.statuses.clone()
-    let kept = filter_task_rows(task_rows, filters, statuses, viewer, now)
-    task_list_items(kept, tables, viewer, now)
-}
-
-
-@derive(sql.Row)
-pub struct TaskIdRow {
-    pub id: i64
-}
-
-
-@derive(sql.Row)
-pub struct FileIdRow {
-    pub file_id: str
-}
-
-@derive(sql.Row)
-pub struct MemberRoleRow {
-    pub user_id: i64
-    pub role: str
-}
-
-@derive(sql.Row)
-pub struct ProjectOpenCount {
-    pub project_id: Option<i64>
-    pub n: i64
-}
-
-@derive(sql.Row)
-pub struct ActivityJoinRow {
-    pub id: i64
-    pub task_pk: i64
-    pub task_id: Option<i64>
-    pub actor_id: Option<i64>
-    pub source: str
-    pub action: str
-    pub field: str
-    pub old_value: str
-    pub new_value: str
-    pub created_at: str
-    pub dn: Option<str>
-    pub un: Option<str>
-    pub field_name: Option<str>
-}
-
-/// The statuses of `ws`, in their order.
-pub fn ask_statuses(ws: sql.Query) -> sql.Query {
-    let s = TaskStatusRow.c()
-    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) ORDER BY ${s.order.of("s")}, ${s.id.of("s")}"
-}
-
-/// One status of `ws` by its slug.
-pub fn ask_status_by_slug(ws: sql.Query, slug: str) -> sql.Query {
-    let s = TaskStatusRow.c()
-    sql"SELECT ${TaskStatusRow.cols_as("s")} FROM ${TaskStatusRow.table()} s WHERE ${s.workspace_id.of("s")} = (${ws}) AND ${s.slug.of("s")} = $slug LIMIT 1"
-}
-
-
-/// The names of all people, for task JSON.
-pub fn ask_people() -> sql.Query {
-    let u = PersonRow.c()
-    sql"SELECT ${u.id} AS id, ${u.username} AS username, ${u.display_name} AS display_name FROM ${PersonRow.table()} ORDER BY ${u.id}"
-}
-
-/// People who can work in `ws`, or agents of theirs.
-pub fn ask_assignable_people(ws: sql.Query) -> sql.Query {
-    let u = PersonRow.c()
-    let m = MembershipRow.c()
-    let members = sql"SELECT ${m.user_id.of("m")} FROM ${MembershipRow.table()} m WHERE ${m.workspace_id.of("m")} = (${ws}) AND ${m.role.of("m")} IN ('owner', 'member')"
-    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.is_active.of("u")} = 1 AND (${u.id.of("u")} IN (${members.clone()}) OR (${u.kind.of("u")} = 'agent' AND ${u.parent_id.of("u")} IN (${members}))) ORDER BY ${u.id.of("u")}"
-}
-
-
-/// Open tasks per project of `ws`.
-pub fn ask_project_counts(ws: sql.Query) -> sql.Query {
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    sql"SELECT ${t.project_id.of("t")} AS project_id, COUNT(*) AS n FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (${ws}) AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 AND ${t.project_id.of("t")} IS NOT NULL GROUP BY ${t.project_id.of("t")}"
-}
-
-
-/// One project of `ws` by its id.
-pub fn ask_project_in(ws: sql.Query, id: i64) -> sql.Query {
-    let p = ProjectRow.c()
-    sql"SELECT ${ProjectRow.cols_as("p")} FROM ${ProjectRow.table()} p WHERE ${p.id.of("p")} = $id AND ${p.workspace_id.of("p")} = (${ws}) LIMIT 1"
-}
-
-
-/// The agents of a person, by id.
-pub fn ask_agents(account: sql.Query) -> sql.Query {
-    let u = PersonRow.c()
-    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u WHERE ${u.parent_id.of("u")} = (${account}) AND ${u.kind.of("u")} = 'agent' ORDER BY ${u.id.of("u")}"
-}
-
-/// Whether task `id` exists in `ws`.
-pub fn ask_task_exists_in(ws: sql.Query, id: i64) -> sql.Query {
-    let t = TaskRow.c()
-    sql"SELECT ${t.id} AS id FROM ${TaskRow.table()} WHERE ${t.id} = $id AND ${t.workspace_id} = (${ws}) LIMIT 1"
-}
-
-/// One task's history in `ws`, with the actor's names and the field's name when the field is known.
-pub fn ask_task_activity(ws: sql.Query, id: i64) -> sql.Query {
-    let a = TaskActivityRow.c()
-    let u = PersonRow.c()
-    let f = TaskFieldRow.c()
-    let field_id = sql"CASE WHEN ${a.field.of("a")} LIKE 'field:%' THEN CAST(substr(${a.field.of("a")}, 7) AS INTEGER) ELSE NULL END"
-    sql"SELECT ${a.id.of("a")} AS id, ${a.task_pk.of("a")} AS task_pk, ${a.task_id.of("a")} AS task_id, ${a.actor_id.of("a")} AS actor_id, ${a.source.of("a")} AS source, ${a.action.of("a")} AS action, ${a.field.of("a")} AS field, ${a.old_value.of("a")} AS old_value, ${a.new_value.of("a")} AS new_value, ${a.created_at.of("a")} AS created_at, ${u.display_name.of("u")} AS dn, ${u.username.of("u")} AS un, ${f.name.of("f")} AS field_name FROM ${TaskActivityRow.table()} a LEFT JOIN ${PersonRow.table()} u ON ${u.id.of("u")} = ${a.actor_id.of("a")} LEFT JOIN ${TaskFieldRow.table()} f ON ${f.id.of("f")} = ${field_id} WHERE ${a.workspace_id.of("a")} = (${ws}) AND (${a.task_id.of("a")} = $id OR ${a.task_pk.of("a")} = $id) ORDER BY ${a.created_at.of("a")}, ${a.id.of("a")}"
-}
-
-/// The comments of a task, oldest first.
-pub fn ask_task_comments(task_id: i64) -> sql.Query {
-    let c = TaskCommentRow.c()
-    sql"SELECT ${TaskCommentRow.cols()} FROM ${TaskCommentRow.table()} WHERE ${c.task_id} = $task_id ORDER BY ${c.created_at}, ${c.id}"
-}
-
-/// The files on a task, in order.
-pub fn ask_task_attachment_files(task_id: i64) -> sql.Query {
-    let a = AttachmentRow.c()
-    sql"SELECT ${a.file_id} AS file_id FROM ${AttachmentRow.table()} WHERE ${a.task_id} = $task_id ORDER BY ${a.id}"
-}
-
-/// The revisions of the tasks of a workspace, for a reorder.
-pub fn ask_workspace_task_revisions(ws: sql.Query) -> sql.Query {
-    let t = TaskRow.c()
-    sql"SELECT ${t.id} AS id, revision FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws}) ORDER BY ${t.id}"
-}
-
-/// How many tasks `ws` has, for a new task's order.
-pub fn ask_count_tasks_in(ws: sql.Query) -> sql.Query {
-    let t = TaskRow.c()
-    sql"SELECT COUNT(*) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${ws})"
-}
-
-pub fn ask_workspace_by_value(expr: sql.Query) -> sql.Query {
-    sql"SELECT ${WorkspaceRow.cols()} FROM ${WorkspaceRow.table()} WHERE id = (${expr}) LIMIT 1"
-}
-
-pub fn ask_workspace_member_roles(expr: sql.Query) -> sql.Query {
-    let m = MembershipRow.c()
-    sql"SELECT ${m.user_id} AS user_id, ${m.role} AS role FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = (${expr}) ORDER BY ${m.id}"
-}
-
-pub fn ask_max_order_in(expr: sql.Query) -> sql.Query {
-    let t = TaskRow.c()
-    sql"SELECT COALESCE(MAX(${t.order}), 0) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = (${expr})"
-}
-
-pub fn ask_all_people_full() -> sql.Query {
-    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} ORDER BY id"
-}
-
-pub fn ask_all_projects_rows() -> sql.Query {
-    sql"SELECT ${ProjectRow.cols()} FROM ${ProjectRow.table()} ORDER BY id"
-}
-
-/// The open copy a repeating task already has waiting, if any.
-pub fn ask_open_copy(pk: i64) -> sql.Query {
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = (SELECT title FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_days.of("t")} = (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.recurrence_from.of("t")} = (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
-}
-
-/// The open copy after an edit, matching the values the edit will leave (NULL means keep the stored value).
-pub fn ask_open_copy_for(pk: i64, title: Option<str>, days: Option<i64>, from: Option<str>) -> sql.Query {
-    let t = TaskRow.c()
-    let s = TaskStatusRow.c()
-    let title_q = sql"COALESCE($title, (SELECT title FROM ${TaskRow.table()} WHERE id = $pk))"
-    let days_q = sql"COALESCE($days, (SELECT recurrence_days FROM ${TaskRow.table()} WHERE id = $pk))"
-    let from_q = sql"COALESCE($from, (SELECT recurrence_from FROM ${TaskRow.table()} WHERE id = $pk))"
-    sql"SELECT ${t.id.of("t")} AS id FROM ${TaskRow.table()} t LEFT JOIN ${TaskStatusRow.table()} s ON ${s.workspace_id.of("s")} = ${t.workspace_id.of("t")} AND ${s.slug.of("s")} = ${t.status.of("t")} WHERE ${t.workspace_id.of("t")} = (SELECT workspace_id FROM ${TaskRow.table()} WHERE id = $pk) AND ${t.title.of("t")} = ${title_q} AND ${t.recurrence_days.of("t")} = ${days_q} AND ${t.recurrence_from.of("t")} = ${from_q} AND ${t.id.of("t")} <> $pk AND ${t.is_archived.of("t")} = 0 AND ${t.completed_at.of("t")} IS NULL AND COALESCE(${s.is_done.of("s")}, 0) = 0 LIMIT 1"
-}
-
-
-/// Advances an AUTOINCREMENT sequence as if `n` rows had been inserted and then removed.
-pub fn advance_sequence(name: str, n: i64) -> Vec<sql.Query> {
-    if n <= 0 { return [] }
-    [
-        sql"UPDATE sqlite_sequence SET seq = seq + $n WHERE name = $name",
-        sql"INSERT INTO sqlite_sequence (name, seq) SELECT $name, $n WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = $name)",
-    ]
 }

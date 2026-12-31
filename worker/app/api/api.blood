@@ -9,146 +9,181 @@ pub fn api_answer(asked: PageCtx, method: str, mut trip: cf.Trip) -> cf.Response
     ctx.path = path
     let format = if suffix.len() > 0 { suffix.clone() } else { asked.req.query("format") ?? "" }
     if format.len() > 0 && format != "json" && format != "api" { fail refusal(404, "Not found.") }
-    let answer = try { api_address(ctx, method, suffix, mut trip)? } catch { cf.Stop.Answer { response } => response, other => fail other }
+    let answer = try { api_address(ctx, method, suffix, mut trip)? } catch {
+        cf.Stop.Answer { response } => response,
+        Refused { status, name, message } => refused_response(Refused { status, name, message }),
+        other => fail other,
+    }
     if format == "api" { browsable_response(asked.req.clone(), answer) } else { answer }
 }
 
-pub fn api_address(ctx: PageCtx, method: str, suffix: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn api_address(ctx: PageCtx, method: str, suffix: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let rest: str = ctx.path["/api/v1/".len()..].clone()
     let parts = [p.clone() for p in rest.split("/") if p.len() > 0]
     if parts.len() > 4 { fail refusal(404, "Not found.") }
     while parts.len() < 4 { parts.push("") }
-    let account = api_account_address(ctx.clone(), method, parts.clone(), suffix, mut trip)?
-    if account is .Some(res) { return res }
-    let catalog = api_catalog_address(ctx.clone(), method, parts.clone(), mut trip)?
-    if catalog is .Some(res) { return res }
-    let comments = api_comments_address(ctx.clone(), method, parts.clone(), mut trip)?
-    if comments is .Some(res) { return res }
-    let tasks = api_tasks_address(ctx.clone(), method, parts.clone(), mut trip)?
-    if tasks is .Some(res) { return res }
-    let attachments = api_attachments_address(ctx, method, parts, mut trip)?
-    if attachments is .Some(res) { return res }
-    fail refusal(404, "Not found.")
-}
-
-fn api_account_address(ctx: PageCtx, method: str, parts: Vec<str>, suffix: str, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    let p0 = parts[0].clone()
-    if p0 != "" && p0 != "me" && p0 != "mcp" && p0 != "auth" { return .None }
-    match (p0, parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
-        ("", "", "", "", "GET") => .Some(root_get(ctx, suffix.clone(), mut trip)?),
-        ("", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("me", "", "", "", "GET") => .Some(api_me(ctx, mut trip)?),
-        ("me", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("mcp", "whoami", "", "", "GET") => .Some(api_whoami(ctx, mut trip)?),
-        ("mcp", "whoami", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("auth", "sign-out", "", "", "POST") => .Some(api_sign_out(ctx, mut trip)?),
-        ("auth", "sign-out", "", "", _) => .Some(not_allowed(ctx, "POST, OPTIONS")),
-        ("auth", "google", "", "", "GET") => .Some(google_config(ctx)),
-        ("auth", "google", "", "", "POST") => .Some(google_signin(ctx, mut trip)?),
-        ("auth", "google", "", "", _) => .Some(not_allowed(ctx, "GET, POST, HEAD, OPTIONS")),
-        _ => .None,
+    match parts[0].clone() {
+        "" => api_root_address(ctx, method, suffix, parts, mut trip)?,
+        "me" => api_account_address(ctx, method, parts, mut trip)?,
+        "mcp" => api_account_address(ctx, method, parts, mut trip)?,
+        "auth" => api_account_address(ctx, method, parts, mut trip)?,
+        "agents" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "workspaces" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "assignees" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "fields" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "statuses" => api_catalog_address(ctx, method, parts, mut trip)?,
+        "projects" => api_projects_address(ctx, method, parts, mut trip)?,
+        "comments" => api_comments_address(ctx, method, parts, mut trip)?,
+        "tasks" => api_tasks_address(ctx, method, parts, mut trip)?,
+        "attachments" => api_attachments_address(ctx, method, parts, mut trip)?,
+        _ => fail refusal(404, "Not found."),
     }
 }
 
-fn api_catalog_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    let p0 = parts[0].clone()
-    if p0 != "agents" && p0 != "workspaces" && p0 != "assignees" && p0 != "fields" && p0 != "statuses" && p0 != "projects" { return .None }
-    match (p0, parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
-        ("agents", "", "", "", "GET") => .Some(agents_get(ctx, mut trip)?),
-        ("agents", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("workspaces", "", "", "", "GET") => .Some(workspaces_get(ctx, mut trip)?),
-        ("workspaces", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("assignees", "", "", "", "GET") => .Some(assignees_get(ctx, mut trip)?),
-        ("assignees", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("fields", "", "", "", "GET") => .Some(fields_get(ctx, mut trip)?),
-        ("fields", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("statuses", "", "", "", "GET") => .Some(statuses_get(ctx, mut trip)?),
-        ("statuses", "", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("statuses", slug, "", "", "GET") => .Some(status_get_one(ctx, mut trip, slug)?),
-        ("statuses", slug, "", "", "PATCH") => .Some(status_patch_one(ctx, mut trip, slug)?),
-        ("statuses", slug, "", "", _) if slug.len() > 0 => .Some(not_allowed(ctx, "GET, PATCH, HEAD, OPTIONS")),
-        ("projects", "", "", "", "GET") => .Some(projects_get(ctx, mut trip)?),
-        ("projects", "", "", "", "POST") => .Some(project_create_route(ctx, mut trip)?),
-        ("projects", "", "", "", _) => .Some(not_allowed(ctx, "GET, POST, HEAD, OPTIONS")),
-        ("projects", id, "", "", "GET") => .Some(project_get_one(ctx, mut trip, project_route_id(id))?),
-        ("projects", id, "", "", "PATCH") => .Some(project_patch_route(ctx, mut trip, project_route_id(id))?),
-        ("projects", id, "", "", "DELETE") => .Some(project_delete_route(ctx, mut trip, project_route_id(id))?),
-        ("projects", id, "", "", _) if id.len() > 0 => .Some(not_allowed(ctx, "GET, PATCH, DELETE, HEAD, OPTIONS")),
-        _ => .None,
-    }
-}
-
-fn api_comments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if parts[0] != "comments" { return .None }
-    let id = parts[1].clone()
-    match (parts[2].clone(), parts[3].clone(), method) {
-        ("", "", "DELETE") => .Some(delete_comment(ctx, comment_route_id(id), mut trip)?),
-        ("", "", _) if id.len() > 0 => .Some(not_allowed(ctx, "DELETE, OPTIONS")),
-        _ => .None,
-    }
-}
-
-fn api_tasks_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if parts[0] != "tasks" { return .None }
-    let id = parts[1].clone()
-    match (id, parts[2].clone(), parts[3].clone(), method) {
-        ("", "", "", "GET") => .Some(tasks_list(ctx, mut trip)?),
-        ("", "", "", "POST") => .Some(task_create_one(ctx, mut trip)?),
-        ("", "", "", _) => .Some(not_allowed(ctx, "GET, POST, HEAD, OPTIONS")),
-        ("reorder", "", "", "POST") => .Some(tasks_reorder_post(ctx, mut trip)?),
-        ("reorder", "", "", _) => .Some(not_allowed(ctx, "POST, OPTIONS")),
-        ("claim-next", "", "", "POST") => .Some(tasks_claim_next_post(ctx, mut trip)?),
-        ("claim-next", "", "", _) => .Some(not_allowed(ctx, "POST, OPTIONS")),
-        ("export", "", "", "GET") => .Some(api_tasks_export(ctx, mut trip)?),
-        ("export", "", "", _) => .Some(not_allowed(ctx, "GET, HEAD, OPTIONS")),
-        ("import", "", "", "POST") => .Some(api_tasks_import(ctx, mut trip)?),
-        ("import", "", "", _) => .Some(not_allowed(ctx, "POST, OPTIONS")),
-        ("move-workspace", "", "", "POST") => .Some(tasks_move_workspace_post(ctx, mut trip)?),
-        ("move-workspace", "", "", _) => .Some(not_allowed(ctx, "POST, OPTIONS")),
-        (id, "attachments", "", "GET") => .Some(api_task_attachments_list(ctx, task_id_in(id)?, mut trip)?),
-        (id, "attachments", "", "POST") => .Some(api_task_attachment_upload(ctx, task_id_in(id)?, mut trip)?),
-        (id, "attachments", "start", "POST") => .Some(api_task_attachment_start(ctx, task_id_in(id)?, mut trip)?),
-        (id, "attachments", "finish", "POST") => .Some(api_task_attachment_finish(ctx, task_id_in(id)?, mut trip)?),
-        (id, "attachments", sub, _) => .Some(api_task_attachment_other(ctx, id.clone(), sub.clone())?),
-        (id, "", "", "GET") => .Some(task_get_one(ctx, mut trip, task_route_id(id))?),
-        (id, "", "", "PATCH") => .Some(task_patch_one(ctx, mut trip, task_route_id(id))?),
-        (id, "", "", "DELETE") => .Some(task_delete_one(ctx, mut trip, task_route_id(id))?),
-        (id, "", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "GET, PATCH, DELETE, HEAD, OPTIONS")?),
-        (id, "move", "", "POST") => .Some(task_move_one(ctx, mut trip, task_route_id(id))?),
-        (id, "move", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "POST, OPTIONS")?),
-        (id, "claim", "", "POST") => .Some(task_claim_one(ctx, mut trip, task_route_id(id), true)?),
-        (id, "claim", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "POST, OPTIONS")?),
-        (id, "release", "", "POST") => .Some(task_claim_one(ctx, mut trip, task_route_id(id), false)?),
-        (id, "release", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "POST, OPTIONS")?),
-        (id, "activity", "", "GET") => .Some(task_activity_one(ctx, mut trip, activity_route_id(id))?),
-        (id, "activity", "", _) if id.len() > 0 => .Some(activity_method_not_allowed(ctx, mut trip, activity_route_id(id))?),
-        (id, "comments", "", "GET") => .Some(task_comments_get_one(ctx, mut trip, task_route_id(id))?),
-        (id, "comments", "", "POST") => .Some(task_comments_post_one(ctx, mut trip, task_route_id(id))?),
-        (id, "comments", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "GET, POST, HEAD, OPTIONS")?),
-        (id, "blocked-by", "", "GET") => .Some(task_links_get_one(ctx, mut trip, task_route_id(id), true)?),
-        (id, "blocked-by", "", "POST") => .Some(task_links_add_one(ctx, mut trip, task_route_id(id), true)?),
-        (id, "blocked-by", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "GET, POST, HEAD, OPTIONS")?),
-        (id, "blocks", "", "GET") => .Some(task_links_get_one(ctx, mut trip, task_route_id(id), false)?),
-        (id, "blocks", "", "POST") => .Some(task_links_add_one(ctx, mut trip, task_route_id(id), false)?),
-        (id, "blocks", "", _) if id.len() > 0 => .Some(task_method_not_allowed(ctx, mut trip, task_route_id(id), "GET, POST, HEAD, OPTIONS")?),
-        (id, "blocked-by", other, "DELETE") => .Some(task_links_remove_one(ctx, mut trip, task_route_id(id), link_other_route_id(other), true)?),
-        (id, "blocked-by", other, _) if other.len() > 0 && link_other_route_id(other) >= 0 => .Some(not_allowed(ctx, "DELETE, OPTIONS")),
-        (id, "blocks", other, "DELETE") => .Some(task_links_remove_one(ctx, mut trip, task_route_id(id), link_other_route_id(other), false)?),
-        (id, "blocks", other, _) if other.len() > 0 && link_other_route_id(other) >= 0 => .Some(not_allowed(ctx, "DELETE, OPTIONS")),
-        (id, _, _, _) if id.len() > 0 => .Some(task_unknown_route(ctx, mut trip, task_route_id(id))?),
-        _ => .None,
-    }
-}
-
-fn api_attachments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
-    if parts[0] != "attachments" { return .None }
+fn api_root_address(ctx: PageCtx, method: str, suffix: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     match (parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
-        ("", "", "", _) => fail refusal(404, "Not found."),
-        (id, "", "", "GET") => .Some(api_attachment_get(ctx, attachment_id_in(id, "Attachment")?, mut trip)?),
-        (id, "", "", "DELETE") => .Some(api_attachment_delete(ctx, attachment_id_in(id, "Attachment")?, mut trip)?),
-        (id, "download", "", "GET") => .Some(api_attachment_download(ctx, attachment_id_in(id, "Attachment")?, mut trip)?),
-        (id, tail, "", _) => .Some(api_attachment_other(ctx, id.clone(), tail.clone())?),
-        (_, _, _, _) => fail refusal(404, "Not found."),
+        ("", "", "", "GET") => root_get(ctx, suffix, mut trip)?,
+        ("", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn api_account_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    match (parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        ("me", "", "", "", "GET") => api_me(ctx, mut trip)?,
+        ("me", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("mcp", "whoami", "", "", "GET") => api_whoami(ctx, mut trip)?,
+        ("mcp", "whoami", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("auth", "sign-out", "", "", "POST") => api_sign_out(ctx, mut trip)?,
+        ("auth", "sign-out", "", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("auth", "google", "", "", "GET") => google_config(ctx),
+        ("auth", "google", "", "", "POST") => google_signin(ctx, mut trip)?,
+        ("auth", "google", "", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn task_id_address(part: str, action: str, sub: str) -> i64 fails { cf.Stop } {
+    if !looks_like_task_pk(part) { fail refusal(404, "Not found.") }
+    let id = parse_signed_ascii_i64(part) ?? 0
+    if id <= 0 {
+        if action == "activity" || sub == "activity" { fail refusal(404, "Not found.") }
+        fail not_found("Task")
+    }
+    id
+}
+
+fn link_target_id(part: str) -> i64 fails { cf.Stop } {
+    let .Some(id) = parse_ascii_i64(part) else { fail refusal(404, "Not found.") }
+    id
+}
+
+fn api_tasks_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    let first = parts[1].clone()
+    let second = parts[2].clone()
+    let third = parts[3].clone()
+    if second.len() == 0 && third.len() == 0 {
+        match first.clone() {
+            "" => {
+                return match method {
+                    "GET" => tasks_list(ctx, mut trip)?,
+                    "POST" => task_create_one(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+                }
+            },
+            "reorder" => {
+                return match method {
+                    "POST" => tasks_reorder_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "claim-next" => {
+                return match method {
+                    "POST" => tasks_claim_next_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "export" => {
+                return match method {
+                    "GET" => api_tasks_export(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+                }
+            },
+            "import" => {
+                return match method {
+                    "POST" => api_tasks_import(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            "move-workspace" => {
+                return match method {
+                    "POST" => tasks_move_workspace_post(ctx, mut trip)?,
+                    _ => not_allowed(ctx, "POST, OPTIONS"),
+                }
+            },
+            _ => {},
+        }
+    }
+    let pk = task_id_address(first, second.clone(), third.clone())?
+    match (second.clone(), third.clone(), method) {
+        ("", "", "GET") => task_get_one(ctx, mut trip, pk)?,
+        ("", "", "PATCH") => task_patch_one(ctx, mut trip, pk)?,
+        ("", "", "DELETE") => task_delete_one(ctx, mut trip, pk)?,
+        ("", "", _) => not_allowed(ctx, "GET, PATCH, DELETE, HEAD, OPTIONS"),
+        ("move", "", "POST") => task_move_one(ctx, mut trip, pk)?,
+        ("move", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("claim", "", "POST") => task_claim_one(ctx, mut trip, pk, true)?,
+        ("claim", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("release", "", "POST") => task_claim_one(ctx, mut trip, pk, false)?,
+        ("release", "", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("activity", "", "GET") => task_activity_one(ctx, mut trip, pk)?,
+        ("activity", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("comments", "", "GET") => task_comments_get_one(ctx, mut trip, pk)?,
+        ("comments", "", "POST") => task_comments_post_one(ctx, mut trip, pk)?,
+        ("comments", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("attachments", "", "GET") => api_task_attachments_list(ctx, pk, mut trip)?,
+        ("attachments", "", "POST") => api_task_attachment_upload(ctx, pk, mut trip)?,
+        ("attachments", "start", "POST") => api_task_attachment_start(ctx, pk, mut trip)?,
+        ("attachments", "finish", "POST") => api_task_attachment_finish(ctx, pk, mut trip)?,
+        ("attachments", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("attachments", "start", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("attachments", "finish", _) => not_allowed(ctx, "POST, OPTIONS"),
+        ("attachments", _, _) => fail refusal(404, "Not found."),
+        ("blocked-by", "", "GET") => task_links_get_one(ctx, mut trip, pk, true)?,
+        ("blocked-by", "", "POST") => task_links_add_one(ctx, mut trip, pk, true)?,
+        ("blocked-by", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("blocks", "", "GET") => task_links_get_one(ctx, mut trip, pk, false)?,
+        ("blocks", "", "POST") => task_links_add_one(ctx, mut trip, pk, false)?,
+        ("blocks", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        ("blocked-by", other, _) if other.len() > 0 => {
+            let target = link_target_id(other)?;
+            match method {
+                "DELETE" => task_links_remove_one(ctx, mut trip, pk, target, true)?,
+                _ => not_allowed(ctx, "DELETE, OPTIONS"),
+            }
+        },
+        ("blocks", other, _) if other.len() > 0 => {
+            let target = link_target_id(other)?;
+            match method {
+                "DELETE" => task_links_remove_one(ctx, mut trip, pk, target, false)?,
+                _ => not_allowed(ctx, "DELETE, OPTIONS"),
+            }
+        },
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
+fn api_attachments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    let id = parts[1].clone()
+    let tail = parts[2].clone()
+    let tail2 = parts[3].clone()
+    match (id, tail, tail2, method) {
+        (id, "", "", "GET") if id.len() > 0 => api_attachment_get(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        (id, "", "", "DELETE") if id.len() > 0 => api_attachment_delete(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        (id, "download", "", "GET") if id.len() > 0 => api_attachment_download(ctx, attachment_id_in(id, "Attachment")?, mut trip)?,
+        ("", _, _, _) => fail refusal(404, "Not found."),
+        (id, tail, "", _) => api_attachment_other(ctx, id, tail)?,
+        _ => fail refusal(404, "Not found."),
     }
 }
 
@@ -156,80 +191,4 @@ fn api_attachments_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip:
 pub fn root_get(ctx: PageCtx, suffix: str, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let (c, _) = caller(ctx, mut trip, [])?
     api_root_links(c.ctx.origin.clone(), suffix, c.ctx.req.clone())
-}
-
-fn task_method_not_allowed(ctx: PageCtx, mut trip: cf.Trip, id: i64, allowed: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (c, _) = caller(ctx, mut trip, [])?
-    let _ = c
-    task_id_present(id)?
-    not_allowed(ctx, allowed)
-}
-
-fn activity_method_not_allowed(ctx: PageCtx, mut trip: cf.Trip, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (c, _) = caller(ctx, mut trip, [])?
-    let _ = c
-    activity_id_present(id)?
-    not_allowed(ctx, "GET, HEAD, OPTIONS")
-}
-
-fn task_unknown_route(ctx: PageCtx, mut trip: cf.Trip, id: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let (c, _) = caller(ctx, mut trip, [])?
-    let _ = c
-    task_id_present(id)?
-    fail refusal(404, "Not found.")
-}
-
-/// The id in a task address: a positive id, or a sentinel the handler refuses after asking who calls.
-fn task_route_id(part: str) -> i64 {
-    if is_ascii_digits(part.clone()) {
-        let n = parse_ascii_i64(part) ?? 0
-        return if n > 0 { n } else { -1 }
-    }
-    if looks_like_task_pk(part) { -1 } else { -2 }
-}
-
-fn activity_route_id(part: str) -> i64 {
-    let n = parse_ascii_i64(part) ?? 0
-    if n > 0 { n } else { -1 }
-}
-
-fn link_other_route_id(part: str) -> i64 {
-    let n = parse_ascii_i64(part) ?? -1
-    if n < 0 { -1 } else { n }
-}
-
-fn project_route_id(part: str) -> i64 {
-    if part == "0" { return 0 }
-    let n = parse_ascii_i64(part) ?? 0
-    if n > 0 { n } else { -1 }
-}
-
-fn comment_route_id(part: str) -> i64 {
-    let t = vsuite.trim(part)
-    let start: u64 = if t.len() > 0 && t.byte(0) == 45 { 1 } else { 0 }
-    let numeric = t.len() > 0 && start < t.len() && is_ascii_digits_at(t.clone(), start, t.len())
-    if !numeric { return -2 }
-    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
-    match parsed {
-        .Some(n) => if n > 0 { n } else { -1 },
-        .None => -1,
-    }
-}
-
-fn task_id_present(id: i64) fails { cf.Stop } {
-    if id == -1 { fail not_found("Task") }
-    if id == -2 { fail refusal(404, "Not found.") }
-}
-
-fn activity_id_present(id: i64) fails { cf.Stop } {
-    if id <= 0 { fail refusal(404, "Not found.") }
-}
-
-fn project_id_present(id: i64) fails { cf.Stop } {
-    if id < 0 { fail refusal(404, "Not found.") }
-}
-
-fn comment_id_present(id: i64) fails { cf.Stop } {
-    if id == -2 { fail refusal(404, "Not found.") }
-    if id == -1 { fail not_found("TaskComment") }
 }

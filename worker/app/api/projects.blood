@@ -13,6 +13,30 @@ fn project_open_num(counts: Vec<ProjectOpenCount>, pid: i64) -> i64 {
     0
 }
 
+fn project_id_in(part: str) -> i64 fails { cf.Stop } {
+    let .Some(id) = parse_ascii_i64(part) else { fail refusal(404, "Not found.") }
+    if id == 0 && part != "0" { fail refusal(404, "Not found.") }
+    id
+}
+
+pub fn api_projects_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    match (parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        ("", "", "", "GET") => projects_get(ctx, mut trip)?,
+        ("", "", "", "POST") => project_create_route(ctx, mut trip)?,
+        ("", "", "", _) => not_allowed(ctx, "GET, POST, HEAD, OPTIONS"),
+        (id, "", "", _) if id.len() > 0 => {
+            let pid = project_id_in(id)?
+            match method {
+                "GET" => project_get_one(ctx, mut trip, pid)?,
+                "PATCH" => project_patch_route(ctx, mut trip, pid)?,
+                "DELETE" => project_delete_route(ctx, mut trip, pid)?,
+                _ => not_allowed(ctx, "GET, PATCH, DELETE, HEAD, OPTIONS"),
+            }
+        },
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
 /// The name and color of a new project, or why it can't be made.
 fn project_create_values(val: ProjectInput, active_rows: Vec<ProjectRow>) -> (str, str) fails { Refused } {
     let name = clean_name(val.name.clone())
@@ -58,14 +82,14 @@ fn project_updated_row(project: ProjectRow, val: ProjectInput, active_rows: Vec<
 }
 
 /// GET /api/v1/projects/
-pub fn projects_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn projects_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let pairs = query_pairs(cf.Request.query_string(ctx.req.clone()))
     let archived = match query_get(pairs, "archived") { .Some(v) => v == "1" || v == "true", .None => false }
     let ws = asked_workspace(ctx)
     let projects_q = if archived { ask_projects_all(ws.clone()) } else { ask_projects(ws.clone()) }
     let questions: Vec<sql.Query> = [projects_q, ask_project_counts(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    let _ = c.space()?
+    c.space()?;
     let rows = sort_project_rows(a.rows<ProjectRow>()?)
     let counts = a.rows<ProjectOpenCount>()?
     let items: Vec<ApiProject> = []
@@ -76,24 +100,21 @@ pub fn projects_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.V
 }
 
 /// GET /api/v1/projects/ID/
-pub fn project_get_one(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn project_get_one(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_project_in(ws.clone(), pid), ask_project_counts(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    project_id_present(pid)?
-    let _ = c.space()?
+    c.space()?;
     let row = a.first<ProjectRow>()? ?? fail not_found("Project")
     let counts = a.rows<ProjectOpenCount>()?
     c.json(200, std.json.encode<ApiProject>(project_json_out(row.clone(), project_open_num(counts, row.id))))
 }
 
 /// POST /api/v1/projects/
-pub fn project_create_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn project_create_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let now = request_time(ctx.req)
     let ws = asked_workspace(ctx)
-    let keyed = wants_receipt(ctx.req.clone())
-    let questions: Vec<sql.Query> = [ask_projects(ws.clone())]
-    if keyed { questions.push(ask_next_id("tasks_project")) }
+    let questions: Vec<sql.Query> = [ask_projects(ws), ask_next_id("tasks_project")]
     let (c, a) = caller(ctx, mut trip, questions)?
     let space = c.space_to_change()?
     let space_id = space.id
@@ -101,38 +122,23 @@ pub fn project_create_route(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response need
     let val = validate_project(body, false)
     if val.err_json.len() > 0 { fail cf.Stop.Answer { response: json_answer(400, val.err_json.clone()) } }
     let active_rows = a.rows<ProjectRow>()?
-    let (name, color) = try { project_create_values(val, active_rows)? } catch {
-        Refused { status, name, message } => fail refused_stop(Refused { status, name, message }),
-    }
+    let (name, color) = project_create_values(val, active_rows)?
     let created_by: Option<i64> = if c.shown.id > 0 { .Some(c.shown.id) } else { .None }
-    if keyed {
-        let id = (a.first<NextIdRow>()? ?? NextIdRow { id: 1 }).id
-        let row = ProjectRow {
-            id: id, name: name.clone(), color: color.clone(), is_archived: false,
-            created_at: now.clone(), created_by_id: created_by, workspace_id: space_id,
-        }
-        let answer = c.json(201, std.json.encode<ApiProject>(project_json_out(row, 0)))
-        let writes: Vec<sql.Query> = [insert_project_with_id_query(id, space_id, name, color, c.shown.id, now)]
-        writes.append_move(c.receipt(answer))
-        let _ = change_spaces([space], [], mut trip, writes, [])?
-        return answer
-    }
-    let writes: Vec<sql.Query> = [insert_project_query(space_id, name.clone(), color.clone(), c.shown.id, now.clone())]
-    let after = change_spaces([space], [], mut trip, writes, [last_project_query()])?
-    let id = (after.first<LastIdRow>()? ?? LastIdRow { id: 0 }).id
+    let id = (a.first<NextIdRow>()? ?? NextIdRow { id: 1 }).id
     let row = ProjectRow {
-        id: id, name: name, color: color, is_archived: false,
-        created_at: now, created_by_id: created_by, workspace_id: space_id,
+        id: id, name: name.clone(), color: color.clone(), is_archived: false,
+        created_at: now.clone(), created_by_id: created_by, workspace_id: space_id,
     }
-    c.json(201, std.json.encode<ApiProject>(project_json_out(row, 0)))
+    let answer = c.json(201, std.json.encode<ApiProject>(project_json_out(row, 0)))
+    let writes: Vec<sql.Query> = [insert_project_with_id_query(id, space_id, name, color, c.shown.id, now)]
+    c.finish(mut trip, [space], [], writes, answer)?
 }
 
 /// PATCH /api/v1/projects/ID/
-pub fn project_patch_route(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn project_patch_route(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_project(pid), ask_projects(ws.clone()), ask_project_counts(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    project_id_present(pid)?
     let space = c.space_to_change()?
     let project = a.first<ProjectRow>()? ?? fail not_found("Project")
     if project.workspace_id != space.id { fail not_found("Project") }
@@ -141,28 +147,21 @@ pub fn project_patch_route(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Resp
     let body = api_body(ctx.req.clone()) ?? fail refusal(400, "JSON parse error.")
     let val = validate_project(body, true)
     if val.err_json.len() > 0 { fail cf.Stop.Answer { response: json_answer(400, val.err_json.clone()) } }
-    let updated = try { project_updated_row(project, val, active_rows)? } catch {
-        Refused { status, name, message } => fail refused_stop(Refused { status, name, message }),
-    }
+    let updated = project_updated_row(project, val, active_rows)?
     let answer = c.json(200, std.json.encode<ApiProject>(project_json_out(updated.clone(), project_open_num(counts, pid))))
     let writes: Vec<sql.Query> = [update_project_query(pid, updated.name.clone(), updated.color.clone(), updated.is_archived)]
-    writes.append_move(c.receipt(answer))
-    let _ = change_spaces([space], [], mut trip, writes, [])?
-    answer
+    c.finish(mut trip, [space], [], writes, answer)?
 }
 
 /// DELETE /api/v1/projects/ID/
-pub fn project_delete_route(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn project_delete_route(ctx: PageCtx, mut trip: cf.Trip, pid: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let questions: Vec<sql.Query> = [ask_project(pid), project_task_revisions(pid)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    project_id_present(pid)?
     let space = c.space_to_change()?
     let project = a.first<ProjectRow>()? ?? fail not_found("Project")
     if project.workspace_id != space.id { fail not_found("Project") }
     let tasks = a.rows<TaskAt>()?
     let answer = no_content()
     let writes: Vec<sql.Query> = [unassign_tasks_query(pid), delete_project_query(pid)]
-    writes.append_move(c.receipt(answer))
-    let _ = change_spaces([space], tasks, mut trip, writes, [])?
-    answer
+    c.finish(mut trip, [space], tasks, writes, answer)?
 }

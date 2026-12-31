@@ -1,8 +1,10 @@
 /// The API's catalog addresses: agents, workspaces, assignees, fields and statuses.
 namespace vtodo
 
-fn assignee_name_of(username: str, display_name: str) -> str {
-    if display_name.len() > 0 { display_name.clone() } else { username.clone() }
+fn ask_agents(account: sql.Query) -> sql.Query {
+    let u = PersonRow.c()
+    sql"SELECT ${PersonRow.cols_as("u")} FROM ${PersonRow.table()} u
+        WHERE ${u.parent_id.of("u")} = (${account}) AND ${u.kind.of("u")} = 'agent' ORDER BY ${u.id.of("u")}"
 }
 
 fn sort_people_rows(rows: Vec<PersonRow>) -> Vec<PersonRow> {
@@ -29,8 +31,27 @@ fn status_view(r: TaskStatusRow) -> ViewStatus {
     ViewStatus { id: r.id, name: r.name.clone(), slug: r.slug.clone(), order: r.order, color: r.color.clone(), is_done: r.is_done }
 }
 
+pub fn api_catalog_address(ctx: PageCtx, method: str, parts: Vec<str>, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
+    match (parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone(), method) {
+        ("agents", "", "", "", "GET") => agents_get(ctx, mut trip)?,
+        ("agents", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("workspaces", "", "", "", "GET") => workspaces_get(ctx, mut trip)?,
+        ("workspaces", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("assignees", "", "", "", "GET") => assignees_get(ctx, mut trip)?,
+        ("assignees", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("fields", "", "", "", "GET") => fields_get(ctx, mut trip)?,
+        ("fields", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("statuses", "", "", "", "GET") => statuses_get(ctx, mut trip)?,
+        ("statuses", "", "", "", _) => not_allowed(ctx, "GET, HEAD, OPTIONS"),
+        ("statuses", slug, "", "", "GET") if slug.len() > 0 => status_get_one(ctx, mut trip, slug)?,
+        ("statuses", slug, "", "", "PATCH") if slug.len() > 0 => status_patch_one(ctx, mut trip, slug)?,
+        ("statuses", slug, "", "", _) if slug.len() > 0 => not_allowed(ctx, "GET, PATCH, HEAD, OPTIONS"),
+        _ => fail refusal(404, "Not found."),
+    }
+}
+
 /// GET /api/v1/agents/
-pub fn agents_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn agents_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let questions: Vec<sql.Query> = [ask_agents(account(ctx))]
     let (c, a) = caller(ctx, mut trip, questions)?
     let account_id = if c.shown.kind == "agent" { c.shown.parent_id ?? 0 } else { c.shown.id }
@@ -44,7 +65,7 @@ pub fn agents_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Var
         let r = rows[idx.to_u64()].clone()
         items.push(json_obj([
             ("id", json_num(r.id)),
-            ("name", json_str(assignee_name_of(r.username.clone(), r.display_name.clone()))),
+            ("name", json_str(person_label(r.username.clone(), r.display_name.clone()))),
             ("kind", json_str("agent")),
             ("parent", json_num(r.parent_id ?? 0)),
         ]))
@@ -53,7 +74,7 @@ pub fn agents_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Var
 }
 
 /// GET /api/v1/workspaces/
-pub fn workspaces_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn workspaces_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let (c, _) = caller(ctx, mut trip, [])?
     let spaces = c.spaces.clone()
     spaces.sort_by { (a: Space, b: Space) -> std.Ordering => {
@@ -75,17 +96,16 @@ pub fn workspaces_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf
 }
 
 /// GET /api/v1/assignees/
-pub fn assignees_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn assignees_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_assignable_people(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    let space = c.space()?
-    let _ = space
+    c.space()?;
     let rows = sort_people_rows(a.rows<PersonRow>()?)
     let items: Vec<ApiAssigneeOut> = []
     for r in rows {
         items.push(ApiAssigneeOut {
-            id: r.id, name: assignee_name_of(r.username.clone(), r.display_name.clone()),
+            id: r.id, name: person_label(r.username.clone(), r.display_name.clone()),
             kind: r.kind.clone(), parent: r.parent_id,
         })
     }
@@ -93,19 +113,18 @@ pub fn assignees_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.
 }
 
 /// GET /api/v1/fields/
-pub fn fields_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn fields_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_fields(ws.clone()), ask_assignable_people(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    let space = c.space()?
-    let _ = space
+    c.space()?;
     let field_rows = a.rows<TaskFieldRow>()?
     let people = sort_people_rows(a.rows<PersonRow>()?)
     let items: Vec<ApiFieldOut> = []
     for row in field_rows {
         let f = field_from_row(row)
         let options: Vec<ApiFieldOptionOut> = if f.kind == "person" {
-            [ApiFieldOptionOut { label: assignee_name_of(people[i].username.clone(), people[i].display_name.clone()), color: "" } for i in 0..people.len()]
+            [ApiFieldOptionOut { label: person_label(people[i].username.clone(), people[i].display_name.clone()), color: "" } for i in 0..people.len()]
         } else if f.kind == "select" {
             [ApiFieldOptionOut { label: f.options[i].label.clone(), color: f.options[i].color.clone() } for i in 0..f.options.len()]
         } else { [] }
@@ -115,59 +134,42 @@ pub fn fields_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Var
 }
 
 /// GET /api/v1/statuses/
-pub fn statuses_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn statuses_get(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
-    let questions: Vec<sql.Query> = [ask_statuses(ws)]
+    let questions: Vec<sql.Query> = [ask_statuses_in_workspace(ws)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    let _ = c.space()?
+    c.space()?;
     let items: Vec<ViewStatus> = [status_view(r) for r in a.rows<TaskStatusRow>()?]
     c.json(200, std.json.encode<Vec<ViewStatus>>(items))
 }
 
 /// GET /api/v1/statuses/SLUG/
-pub fn status_get_one(ctx: PageCtx, mut trip: cf.Trip, slug: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn status_get_one(ctx: PageCtx, mut trip: cf.Trip, slug: str) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_status_by_slug(ws, slug)]
     let (c, a) = caller(ctx, mut trip, questions)?
-    let _ = c.space()?
+    c.space()?;
     let row = a.first<TaskStatusRow>()? ?? fail not_found("TaskStatus")
     c.json(200, std.json.encode<ViewStatus>(status_view(row)))
 }
 
-fn status_color_ok(color: str) -> bool {
-    if color.len() == 0 { return true }
-    if color.len() != 7 || color.byte(0) != 35 { return false }
-    for i in 1..7 {
-        let c = color.byte(i)
-        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
-        if !ok { return false }
-    }
-    true
-}
-
 fn status_color_patch(body: std.json.Value) -> std.FieldPatch<str> fails { Refused } {
-    let .Object { keys, values } = body else { return .Unchanged }
-    let has_color = false
-    let color_v = std.json.Value.Null
-    for i in 0..keys.len() {
-        if keys[i] == "color" { has_color = true; color_v = values[i].clone() }
-    }
-    if !has_color { return .Unchanged }
-    let color_s = match color_v.clone() {
+    let .Some(color_v) = json_find(body, "color") else { return .Unchanged }
+    let color_s = match color_v {
         .Null => fail Refused { status: 400, name: "color", message: "This field may not be null." },
         .Str { value } => value,
         .Number { value } => value.text,
         .Bool { value } => if value { "True" } else { "False" },
         _ => fail Refused { status: 400, name: "color", message: "Not a valid string." },
     }
-    if !status_color_ok(color_s.clone()) {
+    if !status_color_valid(color_s.clone()) {
         fail Refused { status: 400, name: "color", message: "Enter a valid color: empty or #RRGGBB." }
     }
     .Set(color_s)
 }
 
 /// PATCH /api/v1/statuses/SLUG/
-pub fn status_patch_one(ctx: PageCtx, mut trip: cf.Trip, slug: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn status_patch_one(ctx: PageCtx, mut trip: cf.Trip, slug: str) -> cf.Response needs { cf.Vars } fails { cf.Stop, Refused } {
     let ws = asked_workspace(ctx)
     let questions: Vec<sql.Query> = [ask_status_by_slug(ws, slug)]
     let (c, a) = caller(ctx, mut trip, questions)?
@@ -176,18 +178,14 @@ pub fn status_patch_one(ctx: PageCtx, mut trip: cf.Trip, slug: str) -> cf.Respon
     let row = a.first<TaskStatusRow>()? ?? fail not_found("TaskStatus")
     let body = api_body(ctx.req.clone()) ?? fail refusal(400, "JSON parse error.")
     if !(body is .Object { .. }) { fail refusal(400, "Invalid data.") }
-    let patch = try { status_color_patch(body)? } catch {
-        Refused { status, name, message } => fail refused_stop(Refused { status, name, message }),
-    }
-    let color = match patch { .Set(v) => v.clone(), _ => row.color.clone() }
+    let patch = status_color_patch(body)?
+    let color = match patch.clone() { .Set(v) => v.clone(), _ => row.color.clone() }
     let out = ViewStatus { id: row.id, name: row.name.clone(), slug: row.slug.clone(), order: row.order, color: color.clone(), is_done: row.is_done }
     let answer = c.json(200, std.json.encode<ViewStatus>(out))
     let writes: Vec<sql.Query> = []
     if patch is .Set(_) {
-        let c2 = TaskStatusRow.c()
-        writes.push(sql"UPDATE ${TaskStatusRow.table()} SET ${c2.color} = ${color} WHERE ${c2.id} = ${row.id}")
+        writes.push(status_update_color_query(row.id, space.id, color))
     }
-    writes.append_move(c.receipt(answer))
-    if writes.len() > 0 { let _ = trip.write([], writes, [])? }
-    answer
+    let spaces: Vec<Space> = if patch is .Set(_) { [space.clone()] } else { [] }
+    c.finish(mut trip, spaces, [], writes, answer)?
 }
