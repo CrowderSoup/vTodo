@@ -1,14 +1,76 @@
 /// Inside the object: rate limits, the waitlist, and invites from the site's admins.
 namespace vtodo
 
+@derive(std.Json)
+struct WaitlistPrepareIn {
+    pub email: str = ""
+    pub ip: str = "127.0.0.1"
+    pub now_epoch: i64 = 0
+}
+
+@derive(std.Json)
+struct WaitlistConfirmIn {
+    pub email: str = ""
+    pub now_iso: str = ""
+}
+
+@derive(std.Json)
+struct SetSignupModeIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub admin_emails: str = ""
+    pub mode: str = ""
+}
+
+@derive(std.Json)
+struct InvitePrepareIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub now_epoch: i64 = 0
+    pub admin_emails: str = ""
+    pub email: str = ""
+    pub expires_iso: str = ""
+}
+
+@derive(std.Json)
+struct InviteCommitIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub now_epoch: i64 = 0
+    pub admin_emails: str = ""
+    pub email: str = ""
+}
+
+@derive(std.Json)
+struct InviteRollbackIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub admin_emails: str = ""
+    pub invite_id: i64 = 0
+}
+
+@derive(std.Json)
+struct SitePageIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub admin_emails: str = ""
+}
+
+@derive(std.Json)
+struct SiteAdminCheckIn {
+    pub token: str = ""
+    pub now_iso: str = ""
+    pub admin_emails: str = ""
+}
+
 pub struct SiteVisitor {
-    pub logged: bool = false,
-    pub admin: bool = false,
-    pub uid: i64 = 0,
-    pub key: str = "",
-    pub raw: str = "",
-    pub display: str = "",
-    pub username: str = "",
+    pub logged: bool = false
+    pub admin: bool = false
+    pub uid: i64 = 0
+    pub key: str = ""
+    pub raw: str = ""
+    pub display: str = ""
+    pub username: str = ""
 }
 
 fn site_admins(admin_emails: str) -> Vec<str> {
@@ -21,33 +83,32 @@ fn site_admins(admin_emails: str) -> Vec<str> {
 }
 
 pub fn site_visitor(o: cf.Durable, token: str, now_iso: str, admin_emails: str) -> SiteVisitor needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = o
     if token.len() == 0 { return SiteVisitor {} }
     let key = sha256_hex(token)
-    let rows = o.sql("SELECT session_data, expire_date FROM django_session WHERE session_key = ?", [text_value(key.clone())])?
-    if rows.len() == 0 { return SiteVisitor {} }
-    let inv = o.sql("SELECT CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) <= CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) AS old", [text_value(rows[0].text("expire_date")), text_value(now_iso.clone())])?
-    if inv.len() > 0 && inv[0].int("old") != 0 { return SiteVisitor {} }
-    let raw = rows[0].text("session_data")
-    let .Some(sess) = parse_json(raw.clone()) else { return SiteVisitor {} }
+    let .Some(session) = session_by_key(key.clone())? else { return SiteVisitor {} }
+    if time_lapsed(session.expire_date, now_iso.clone())? { return SiteVisitor {} }
+    let .Some(sess) = parse_json(session.session_data.clone()) else { return SiteVisitor {} }
     let uid = i64_arg(sess, "user_id", 0)
     if uid <= 0 { return SiteVisitor {} }
-    let urows = o.sql("SELECT id, username, display_name, is_active FROM users_user WHERE id = ?", [int_value(uid)])?
-    if urows.len() == 0 || urows[0].int("is_active") == 0 { return SiteVisitor {} }
-    let username = urows[0].text("username")
-    let display = urows[0].text("display_name")
+    let .Some(person) = person_by_id(uid)? else { return SiteVisitor {} }
+    if !person.is_active { return SiteVisitor {} }
     let admins = site_admins(admin_emails)
     let admin = false
     if admins.len() > 0 {
-        let erows = o.sql("SELECT email FROM emailauth_emailidentity WHERE user_id = ? AND verified = 1", [int_value(uid)])?
-        for er in erows {
-            let e = std.text.ascii_lower_str(er.text("email"))
-            for a in admins.clone() { if a == e { admin = true } }
+        for email in verified_emails_for(uid)? {
+            let lower = std.text.ascii_lower_str(email)
+            if admins.contains(lower) { admin = true }
         }
     }
-    SiteVisitor { logged: true, admin: admin, uid: uid, key: key, raw: raw, display: display, username: username }
+    SiteVisitor {
+        logged: true, admin: admin, uid: uid, key: key, raw: session.session_data.clone(),
+        display: person.display_name.clone(), username: person.username.clone(),
+    }
 }
 
 pub fn session_flash(o: cf.Durable, auth: SiteVisitor, msg: str, level: i64, tags: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = o
     if !auth.logged || auth.key.len() == 0 { return }
     let .Some(sess) = parse_json(auth.raw.clone()) else { return }
     let items: Vec<str> = []
@@ -59,7 +120,7 @@ pub fn session_flash(o: cf.Durable, auth: SiteVisitor, msg: str, level: i64, tag
     }
     items.push(json_obj([("message", json_str(msg)), ("level", json_num(level)), ("tags", json_str(tags))]))
     let next = json_put(auth.raw.clone(), "_messages", json_list(items))
-    o.exec("UPDATE django_session SET session_data = ? WHERE session_key = ?", [text_value(next), text_value(auth.key.clone())])?
+    update_session_data(auth.key.clone(), next)?
 }
 
 fn rate_count(o: cf.Durable, key: str, now_epoch: i64) -> i64 needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
@@ -75,156 +136,134 @@ fn rate_count(o: cf.Durable, key: str, now_epoch: i64) -> i64 needs { sql.Db, cf
 
 fn rate_hit(o: cf.Durable, key: str, limit: i64, window: i64, now_epoch: i64) -> bool needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let raw = o.get(key.clone())? ?? ""
-    let mut_end: i64 = now_epoch + window
-    let mut_count: i64 = 1
+    let end: i64 = now_epoch + window
+    let count: i64 = 1
     if raw.len() > 0 {
         let parts = raw.split(":")
         if parts.len() == 2 {
             let old_end: i64 = try { std.num.parse_i64(parts[0].clone())? } catch { _ => 0 }
             let old_count: i64 = try { std.num.parse_i64(parts[1].clone())? } catch { _ => 0 }
             if now_epoch < old_end {
-                mut_end = old_end.clone()
-                mut_count = old_count + 1
+                end = old_end.clone()
+                count = old_count + 1
             }
         }
     }
-    o.put(key, "${mut_end}:${mut_count}")?
-    mut_count <= limit
+    o.put(key, "${end}:${count}")?
+    count <= limit
 }
 
 pub fn waitlist_prepare(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let raw_email = str_arg(args.clone(), "email", "")
-    let ip = str_arg(args.clone(), "ip", "127.0.0.1")
-    let now_epoch = i64_arg(args, "now_epoch", 0)
-    let email = vsuite.normalize_email(raw_email.clone())
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<WaitlistPrepareIn>(args_json)?
+    let email = vsuite.normalize_email(ask.email.clone())
     if email.len() == 0 || email.len() > 254 || !vsuite.is_email(email.clone()) {
         return json_obj([("ok", "false"), ("code", json_str("invalid")), ("error", json_str("Enter a valid email address."))])
     }
-    if !rate_hit(o, "${RATE_PREFIX}waitlist_ip:${ip}", 8, 3600, now_epoch)? {
+    if !rate_hit(o, "${RATE_PREFIX}waitlist_ip:${ask.ip}", 8, 3600, ask.now_epoch)? {
         return json_obj([("ok", "false"), ("code", json_str("rate")), ("error", json_str("Too many tries. Give it a while, then try again."))])
     }
-    if !rate_hit(o, "${RATE_PREFIX}waitlist_email:${email}", 3, 86400, now_epoch)? {
+    if !rate_hit(o, "${RATE_PREFIX}waitlist_email:${email}", 3, 86400, ask.now_epoch)? {
         return json_obj([("ok", "false"), ("code", json_str("rate")), ("error", json_str("Too many tries. Give it a while, then try again."))])
     }
-    let erows = o.sql("SELECT 1 AS y FROM emailauth_emailidentity WHERE lower(email) = lower(?) LIMIT 1", [text_value(email.clone())])?
-    let mut_kind = "new".clone()
-    if erows.len() > 0 { mut_kind = "account".clone() } else {
-        let wrows = o.sql("SELECT 1 AS y FROM waitlist_waitlistentry WHERE email = ? LIMIT 1", [text_value(email.clone())])?
-        if wrows.len() > 0 { mut_kind = "already".clone() }
+    let kind = "new".clone()
+    if email_identity_for(email.clone())? is .Some(_) { kind = "account".clone() } else {
+        if waitlist_entry_exists(email.clone())? { kind = "already".clone() }
     }
-    json_obj([("ok", "true"), ("kind", json_str(mut_kind)), ("email", json_str(email))])
+    json_obj([("ok", "true"), ("kind", json_str(kind)), ("email", json_str(email))])
 }
 
 pub fn waitlist_confirm(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let email = vsuite.normalize_email(str_arg(args.clone(), "email", ""))
-    let now_iso = str_arg(args, "now_iso", "")
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<WaitlistConfirmIn>(args_json)?
+    let email = vsuite.normalize_email(ask.email)
     if email.len() == 0 { return json_err("bad_email") }
-    o.exec("INSERT OR IGNORE INTO waitlist_waitlistentry (email, joined_at) VALUES (?, ?)", [text_value(email.clone()), text_value(now_iso)])?
+    insert_waitlist_entry(email.clone(), ask.now_iso)?
     json_ok([("email", json_str(email))])
 }
 
 pub fn set_signup_mode(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let admin_emails = str_arg(args.clone(), "admin_emails", "")
-    let mode = vsuite.trim(str_arg(args.clone(), "mode", ""))
-    let auth = site_visitor(o, token, now_iso, admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SetSignupModeIn>(args_json)?
+    let mode = vsuite.trim(ask.mode.clone())
+    let auth = site_visitor(o, ask.token, ask.now_iso, ask.admin_emails)?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     if !auth.admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
     if mode != "private" && mode != "invite_only" && mode != "open" {
         session_flash(o, auth, "Not a valid signup mode.".clone(), 40, "error".clone())?
         return json_ok([("auth", "true"), ("saved", "false")])
     }
-    o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
-    o.exec("UPDATE siteadmin_sitesettings SET signup_mode = ? WHERE id = 1", [text_value(mode.clone())])?
+    ensure_site_settings()?
+    set_site_signup_mode(mode.clone())?
     session_flash(o, auth, "Signup mode updated.".clone(), 25, "success".clone())?
     json_ok([("auth", "true"), ("saved", "true")])
 }
 
 pub fn invite_prepare(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let now_epoch = i64_arg(args.clone(), "now_epoch", 0)
-    let admin_emails = str_arg(args.clone(), "admin_emails", "")
-    let email = std.text.ascii_lower_str(vsuite.trim(str_arg(args.clone(), "email", "")))
-    let expires = str_arg(args.clone(), "expires_iso", "")
-    let auth = site_visitor(o, token, now_iso, admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<InvitePrepareIn>(args_json)?
+    let email = std.text.ascii_lower_str(vsuite.trim(ask.email.clone()))
+    let auth = site_visitor(o, ask.token, ask.now_iso.clone(), ask.admin_emails)?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     if !auth.admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
     if email.len() == 0 {
         session_flash(o, auth, "Enter an email address to invite.".clone(), 40, "error".clone())?
         return json_ok([("auth", "true"), ("sent", "false")])
     }
-    let count = rate_count(o, "${RATE_PREFIX}invite:${email}", now_epoch)?
+    let count = rate_count(o, "${RATE_PREFIX}invite:${email}", ask.now_epoch)?
     if count >= 5 {
         session_flash(o, auth, "Too many invites sent to that address. Try again later.".clone(), 40, "error".clone())?
         return json_ok([("auth", "true"), ("sent", "false")])
     }
-    o.exec("INSERT INTO siteadmin_siteinvite (email, invited_by_id, created_at, expires_at, accepted_at) VALUES (?,?,?,?,NULL)", [text_value(email.clone()), int_value(auth.uid), text_value(now_iso.clone()), text_value(expires.clone())])?
-    let id = last_row_id(o)?
+    let id = insert_site_invite(email.clone(), auth.uid, ask.now_iso, ask.expires_iso)?
     let inviter = if auth.display.len() > 0 { auth.display.clone() } else { auth.username.clone() }
     json_ok([("auth", "true"), ("sent", "true"), ("invite_id", json_num(id)), ("email", json_str(email)), ("inviter", json_str(inviter))])
 }
 
 pub fn invite_commit(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let now_epoch = i64_arg(args.clone(), "now_epoch", 0)
-    let admin_emails = str_arg(args.clone(), "admin_emails", "")
-    let email = std.text.ascii_lower_str(vsuite.trim(str_arg(args.clone(), "email", "")))
-    let auth = site_visitor(o, token, now_iso, admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<InviteCommitIn>(args_json)?
+    let email = std.text.ascii_lower_str(vsuite.trim(ask.email))
+    let auth = site_visitor(o, ask.token, ask.now_iso, ask.admin_emails)?
     if !auth.logged || !auth.admin { return json_ok([("auth", "false")]) }
     let key = "${RATE_PREFIX}invite:${email}"
-    let count = rate_count(o, key.clone(), now_epoch)?
-    o.put(key, "${now_epoch + 3600}:${count + 1}")?
+    let count = rate_count(o, key.clone(), ask.now_epoch)?
+    o.put(key, "${ask.now_epoch + 3600}:${count + 1}")?
     session_flash(o, auth, "Invited ${email}.".clone(), 25, "success".clone())?
     json_ok([("auth", "true"), ("invited", json_str(email))])
 }
 
 pub fn invite_rollback(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let admin_emails = str_arg(args.clone(), "admin_emails", "")
-    let invite_id = i64_arg(args, "invite_id", 0)
-    let auth = site_visitor(o, token, now_iso, admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<InviteRollbackIn>(args_json)?
+    let auth = site_visitor(o, ask.token, ask.now_iso, ask.admin_emails)?
     if !auth.logged || !auth.admin { return json_ok([("auth", "false")]) }
-    if invite_id > 0 { o.exec("DELETE FROM siteadmin_siteinvite WHERE id = ?", [int_value(invite_id)])? }
+    if ask.invite_id > 0 { delete_site_invite(ask.invite_id)? }
     session_flash(o, auth, "Failed to send invite email. Please try again later.".clone(), 40, "error".clone())?
-    json_ok([("auth", "true"), ("deleted", json_bool(invite_id > 0))])
+    json_ok([("auth", "true"), ("deleted", json_bool(ask.invite_id > 0))])
 }
 
 pub fn site_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let admin_emails = str_arg(args.clone(), "admin_emails", "")
-    let auth = site_visitor(o, token, now_iso.clone(), admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SitePageIn>(args_json)?
+    let auth = site_visitor(o, ask.token, ask.now_iso.clone(), ask.admin_emails)?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     if !auth.admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
     let base_raw = web_page(o, args_json)?
     let .Some(base) = parse_json(base_raw.clone()) else { return json_err("bad_page") }
     if !(value_bool(json_at(base.clone(), "ok")) ?? false) { return base_raw.clone() }
-    o.exec("INSERT OR IGNORE INTO siteadmin_sitesettings (id, signup_mode) VALUES (1, 'open')", [])?
-    let srows = o.sql("SELECT signup_mode FROM siteadmin_sitesettings WHERE id = 1", [])?
-    let mode = if srows.len() > 0 { srows[0].text("signup_mode") } else { "open".clone() }
-    let inv_rows = o.sql("SELECT email, expires_at FROM siteadmin_siteinvite WHERE accepted_at IS NULL AND CAST(COALESCE(strftime('%s', expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER) ORDER BY created_at DESC", [text_value(now_iso.clone())])?
+    ensure_site_settings()?
+    let mode = site_signup_mode()?
     let inv_items: Vec<str> = []
-    for r in inv_rows {
-        inv_items.push(json_obj([("email", json_str(r.text("email"))), ("expires_at", json_str(r.text("expires_at")))]))
+    for invite in pending_site_invites(ask.now_iso.clone())? {
+        inv_items.push(json_obj([("email", json_str(invite.email)), ("expires_at", json_str(invite.expires_at))]))
     }
-    let w_rows = o.sql("SELECT w.email AS email, w.joined_at AS joined_at, EXISTS (SELECT 1 FROM siteadmin_siteinvite i WHERE lower(i.email) = lower(w.email) AND i.accepted_at IS NULL AND CAST(COALESCE(strftime('%s', i.expires_at), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', ?), '0') AS INTEGER)) AS invite_pending, EXISTS (SELECT 1 FROM siteadmin_siteinvite i WHERE lower(i.email) = lower(w.email)) AS invited_before FROM waitlist_waitlistentry w WHERE NOT EXISTS (SELECT 1 FROM emailauth_emailidentity e WHERE lower(e.email) = lower(w.email)) ORDER BY w.joined_at, w.id", [text_value(now_iso.clone())])?
     let w_items: Vec<str> = []
-    for r in w_rows {
+    for row in waitlist_with_invite_state(ask.now_iso.clone())? {
         w_items.push(json_obj([
-            ("email", json_str(r.text("email"))), ("joined_at", json_str(r.text("joined_at"))),
-            ("invite_pending", json_bool(r.int("invite_pending") != 0)),
-            ("invited_before", json_bool(r.int("invited_before") != 0)),
+            ("email", json_str(row.email)), ("joined_at", json_str(row.joined_at)),
+            ("invite_pending", json_bool(row.invite_pending)),
+            ("invited_before", json_bool(row.invited_before)),
         ]))
     }
     let admin_json = json_obj([
@@ -244,11 +283,9 @@ pub fn site_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storag
 }
 
 pub fn site_admin_check(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let token = str_arg(args.clone(), "token", "")
-    let now_iso = str_arg(args.clone(), "now_iso", "")
-    let admin_emails = str_arg(args, "admin_emails", "")
-    let auth = site_visitor(o, token, now_iso, admin_emails)?
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<SiteAdminCheckIn>(args_json)?
+    let auth = site_visitor(o, ask.token, ask.now_iso, ask.admin_emails)?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     if !auth.admin { return json_obj([("ok", "false"), ("auth", "true"), ("forbidden", "true")]) }
     json_obj([("ok", "true"), ("auth", "true")])

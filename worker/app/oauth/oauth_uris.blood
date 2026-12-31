@@ -1,0 +1,192 @@
+/// Checking redirect addresses and resource indicators for OAuth requests.
+namespace vtodo
+
+struct UriParts {
+    pub ok: bool = false
+    pub scheme: str = ""
+    pub host: str = ""
+    pub port: str = ""
+    pub has_port: bool = false
+    pub path: str = ""
+    pub has_query: bool = false
+    pub query: str = ""
+    pub userinfo: bool = false
+}
+
+fn uri_parts(uri: str) -> UriParts {
+    if uri.contains("#") { return UriParts { ok: false, userinfo: uri.contains("@") } }
+    let sep = uri.find("://") ?? uri.len()
+    if sep >= uri.len() || sep == 0 { return UriParts { ok: false, userinfo: uri.contains("@") } }
+    let scheme = std.text.ascii_lower_str(uri[0..sep].clone())
+    let rest = uri[sep + 3..uri.len()].clone()
+    if rest.len() == 0 { return UriParts { ok: false } }
+    let slash = rest.find("/") ?? rest.len()
+    let qm = rest.find("?") ?? rest.len()
+    let auth_end = if slash < qm { slash } else { qm }
+    let auth = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rest.len()].clone()
+    let has_at = auth.contains("@")
+    let host_raw = ""
+    let port_raw = ""
+    let has_port = false
+    if auth.starts_with("[") {
+        let close = auth.find("]") ?? auth.len()
+        if close >= auth.len() { return UriParts { ok: false, userinfo: has_at } }
+        host_raw = auth[1..close].clone()
+        let after = auth[close + 1..auth.len()].clone()
+        if after.len() > 0 {
+            if after.byte(0) != 58 { return UriParts { ok: false, userinfo: has_at } }
+            has_port = true
+            port_raw = after[1..after.len()].clone()
+        }
+    } else {
+        let colon = auth.find(":") ?? auth.len()
+        host_raw = auth[0..colon].clone()
+        if colon < auth.len() {
+            has_port = true
+            port_raw = auth[colon + 1..auth.len()].clone()
+        }
+    }
+    let path = ""
+    let has_query = false
+    let query = ""
+    let qpos = tail.find("?") ?? tail.len()
+    if qpos < tail.len() {
+        path = tail[0..qpos].clone()
+        has_query = true
+        query = tail[qpos + 1..tail.len()].clone()
+    } else {
+        path = tail.clone()
+    }
+    UriParts {
+        ok: host_raw.len() > 0,
+        scheme: scheme,
+        host: std.text.ascii_lower_str(host_raw),
+        port: port_raw,
+        has_port: has_port,
+        path: path,
+        has_query: has_query,
+        query: query,
+        userinfo: has_at,
+    }
+}
+
+fn port_equal(a_has: bool, a: str, b_has: bool, b: str) -> bool {
+    if !a_has && !b_has { return true }
+    if a_has != b_has { return false }
+    if a.len() == 0 && b.len() == 0 { return true }
+    if a.len() == 0 || b.len() == 0 { return false }
+    let pa: i64 = try { std.num.parse_i64(a.clone())? } catch { _ => return false }
+    let pb: i64 = try { std.num.parse_i64(b.clone())? } catch { _ => return false }
+    pa >= 0 && pb >= 0 && pa <= 65535 && pb <= 65535 && pa == pb
+}
+
+fn redirect_allowed(redirect_uris: str, uri: str) -> bool {
+    let want = uri_parts(uri.clone())
+    if !want.ok || want.userinfo || uri.contains("#") { return false }
+    for raw in redirect_uris.split(" ") {
+        let x = vsuite.trim(raw)
+        if x.len() == 0 || x.contains("#") { continue }
+        let cand = uri_parts(x.clone())
+        if !cand.ok || cand.userinfo { continue }
+        if cand.scheme != want.scheme { continue }
+        if cand.host != want.host { continue }
+        // RFC 8252: http loopback IP redirects may use any port; everything else matches exactly.
+        let loopback = cand.scheme == "http" && (cand.host == "127.0.0.1" || cand.host == "::1")
+        if !loopback {
+            if !port_equal(cand.has_port, cand.port.clone(), want.has_port, want.port.clone()) { continue }
+        }
+        if cand.path != want.path { continue }
+        if cand.has_query != want.has_query { continue }
+        if cand.query != want.query { continue }
+        return true
+    }
+    false
+}
+
+fn scheme_ok(scheme: str) -> bool {
+    if scheme.len() == 0 { return false }
+    let first = scheme.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
+    for i in 0..scheme.len() {
+        let c = scheme.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_absolute_uri(uri: str) -> bool {
+    if uri.contains(" ") || uri.contains("#") { return false }
+    let pos = uri.find("://") ?? uri.len()
+    if pos >= uri.len() || pos == 0 { return false }
+    let scheme = uri[0..pos].clone()
+    if !scheme_ok(scheme) { return false }
+    let rest = uri[pos + 3..uri.len()].clone()
+    if rest.len() == 0 { return false }
+    let slash = rest.find("/") ?? rest.len()
+    let q = rest.find("?") ?? rest.len()
+    let host_end = if slash < q { slash } else { q }
+    host_end > 0
+}
+
+fn valid_resource(uri: str) -> bool {
+    if uri.len() == 0 || uri.contains("#") { return false }
+    let pos = uri.find("://") ?? uri.len()
+    if pos >= uri.len() || pos == 0 { return false }
+    let scheme = uri[0..pos].clone()
+    if !scheme_ok(scheme) { return false }
+    let rest = uri[pos + 3..uri.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let q = rest.find("?") ?? rest.len()
+    let auth_end = if slash < q { slash } else { q }
+    if auth_end == 0 { return false }
+    let auth = rest[0..auth_end].clone()
+    if auth.contains("@") || auth.contains(" ") { return false }
+    let host_pick = auth.clone()
+    if auth.starts_with("[") {
+        let close = auth.find("]") ?? auth.len()
+        if close >= auth.len() { return false }
+        host_pick = auth[0..close + 1].clone()
+    } else {
+        let colon = auth.find(":") ?? auth.len()
+        if colon < auth.len() {
+            let port = auth[colon + 1..auth.len()].clone()
+            if port.len() == 0 { return false }
+            for i in 0..port.len() { let c = port.byte(i); if c < 48 || c > 57 { return false } }
+            let p: i64 = try { std.num.parse_i64(port)? } catch { _ => 65536 }
+            if p > 65535 { return false }
+            host_pick = auth[0..colon].clone()
+        }
+    }
+    host_pick.len() > 0
+}
+
+fn resource_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        std.json.Value.Str { value } => {
+            for raw in value.replace("\t", " ").replace("\n", " ").split(" ") {
+                let x = vsuite.trim(raw)
+                if x.len() > 0 { out.push(x) }
+            }
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if item is .Str { value } {
+                    let x = vsuite.trim(value.clone())
+                    if x.len() > 0 { out.push(x) }
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+fn resources_json(rs: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for r in rs { items.push(json_str(r)) }
+    json_list(items)
+}

@@ -1,0 +1,177 @@
+/// The authorize endpoint: checking a request and issuing an authorization code.
+namespace vtodo
+
+@derive(std.Json)
+struct AuthorizeIn {
+    pub client_id: Option<str> = .None
+    pub redirect_uri: Option<str> = .None
+    pub response_type: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub state: str = ""
+    pub code_challenge: Option<str> = .None
+    pub code_challenge_method: str = ""
+    pub nonce: str = ""
+    pub resource: std.json.Value = .Null
+    pub pre_resource: bool = false
+    pub auto: bool = false
+    pub user_id: i64 = 0
+    pub now: str = ""
+    pub now_epoch: i64 = 0
+}
+
+fn auth_validate(ask: AuthorizeIn) -> str needs { sql.Db } fails { sql.Error } {
+    let client_id: str = match ask.client_id { .Some(v) => v, .None => "".clone() }
+    let state = ask.state.clone()
+    if client_id.len() == 0 {
+        return authorize_error(true, "fatal", "invalid_request", "Missing client_id parameter.", "", state)
+    }
+    let .Some(app) = oauth_app(client_id.clone())? else {
+        return authorize_error(true, "fatal", "invalid_client", "Invalid client_id parameter value.", "", state)
+    }
+    let redirect_uri = match ask.redirect_uri {
+        .None => {
+            let uris: Vec<str> = []
+            for raw in app.redirect_uris.split(" ") {
+                let x = vsuite.trim(raw)
+                if x.len() > 0 { uris.push(x) }
+            }
+            if uris.len() != 1 {
+                return authorize_error(true, "fatal", "invalid_request", "Missing redirect URI.", "", state)
+            }
+            uris[0].clone()
+        },
+        .Some(requested) => {
+            if requested.len() == 0 || !is_absolute_uri(requested.clone()) {
+                return authorize_error(true, "fatal", "invalid_request", "Invalid redirect URI.", "", state)
+            }
+            if !redirect_allowed(app.redirect_uris.clone(), requested.clone()) {
+                return authorize_error(true, "fatal", "invalid_request", "Mismatching redirect URI.", "", state)
+            }
+            requested
+        },
+    }
+    let response_type: str = match ask.response_type {
+        .None => { return authorize_error(false, "validate", "invalid_request", "Missing response_type parameter.", redirect_uri, state) },
+        .Some(v) => v,
+    }
+    if response_type == "" {
+        return authorize_error(false, "validate", "unsupported_response_type", "", redirect_uri, state)
+    }
+    if response_type == "token" || response_type == "id_token" || response_type == "id_token token" || response_type == "code token" || response_type == "code id_token" || response_type == "code id_token token" {
+        return authorize_error(false, "validate", "unauthorized_client", "", redirect_uri, state)
+    }
+    if response_type != "code" && response_type != "none" {
+        return authorize_error(false, "validate", "unsupported_response_type", "", redirect_uri, state)
+    }
+    if response_type == "code" && app.authorization_grant_type != "authorization-code" {
+        return authorize_error(false, "validate", "unauthorized_client", "", redirect_uri, state)
+    }
+    let challenge: str = match ask.code_challenge {
+        .None => { return authorize_error(false, "validate", "invalid_request", "Code challenge required.", redirect_uri, state) },
+        .Some(v) => v,
+    }
+    if challenge.len() == 0 {
+        return authorize_error(false, "validate", "invalid_request", "Code challenge required.", redirect_uri, state)
+    }
+    let method = ask.code_challenge_method.clone()
+    let method_pick = if method.len() == 0 { "plain".clone() } else { method }
+    if method_pick != "S256" && method_pick != "plain" {
+        return authorize_error(false, "validate", "invalid_request", "Transform algorithm not supported.", redirect_uri, state)
+    }
+    let scope = "tasks".clone()
+    if ask.scope is .Some(requested_scope) {
+        let raw = vsuite.trim(requested_scope)
+        let parts = raw.split(" ")
+        let bad = false
+        for p in parts { if p != "tasks" { bad = true } }
+        if bad || raw.len() == 0 {
+            return authorize_error(false, "validate", "invalid_scope", "", redirect_uri, state)
+        }
+        scope = raw
+    }
+    let rs = resource_list(ask.resource.clone())
+    for r in rs.clone() {
+        if !valid_resource(r.clone()) {
+            let desc = "The resource '${r}' is not a valid resource indicator: it must be an absolute URI with a scheme and host."
+            let stage = if ask.pre_resource { "resource".clone() } else { "validate".clone() }
+            return authorize_error(false, stage, "invalid_target", desc, redirect_uri, state)
+        }
+    }
+    let auto_found = false
+    if ask.auto {
+        if ask.user_id > 0 && ask.now.len() > 0 {
+            let now_ep = epoch_at(ask.now.clone())?
+            let rows = access_tokens_for_auto_grant(app.id, ask.user_id)?
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                let ex = epoch_at(row.expires.clone())?
+                if ex > now_ep {
+                    let ok = true
+                    for want in scope.split(" ") {
+                        if want.len() > 0 {
+                            let has = false
+                            for have in row.scope.split(" ") {
+                                if have == want { has = true }
+                            }
+                            if !has { ok = false }
+                        }
+                    }
+                    if ok { auto_found = true }
+                }
+            }
+        }
+    }
+    json_obj([
+        ("ok", "true"),
+        ("app_id", json_num(app.id)),
+        ("app_name", json_str(app.name)),
+        ("client_id", json_str(client_id)),
+        ("redirect_uri", json_str(redirect_uri)),
+        ("scope", json_str(scope)),
+        ("state", json_str(state)),
+        ("code_challenge", json_str(challenge)),
+        ("code_challenge_method", json_str(method_pick)),
+        ("nonce", json_str(ask.nonce)),
+        ("response_type", json_str(response_type)),
+        ("resource", json_str(vsuite.trim(value_str(ask.resource) ?? "".clone()))),
+        ("resources_json", json_str(resources_json(rs))),
+        ("auto_grant", json_bool(auto_found)),
+    ])
+}
+
+pub fn authorize_check(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = o
+    let .Some(_) = parse_json(args_json) else { return authorize_error(true, "fatal", "invalid_request", "Bad parameters.", "", "") }
+    let ask = args_as<AuthorizeIn>(args_json)?
+    auth_validate(ask)?
+}
+
+pub fn create_grant(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let _ = o
+    let .Some(_) = parse_json(args_json) else { return authorize_error(true, "fatal", "invalid_request", "Bad parameters.", "", "") }
+    let ask = args_as<AuthorizeIn>(args_json)?
+    if ask.user_id <= 0 { return oauth_error(401, "login_required", "Sign in first.") }
+    let validated = auth_validate(ask.clone())?
+    let v = parse_json(validated.clone()) ?? std.json.Value.Null
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return validated }
+    let method = str_arg(v.clone(), "code_challenge_method", "")
+    if method != "S256" {
+        let desc = "Unsupported \"plain\" code_challenge_method; use \"S256\"."
+        return authorize_error(false, "create", "invalid_request", desc, str_arg(v.clone(), "redirect_uri", ""), str_arg(v, "state", ""))
+    }
+    let app_id = i64_arg(v.clone(), "app_id", 0)
+    let grant_code = random_hex(32)?
+    let expires = time_from_epoch(ask.now_epoch + 60)?
+    let redirect_uri = str_arg(v.clone(), "redirect_uri", "")
+    let challenge = str_arg(v.clone(), "code_challenge", "")
+    let nonce = str_arg(v.clone(), "nonce", "")
+    let scope = str_arg(v.clone(), "scope", "tasks")
+    let resource_json = str_arg(v, "resources_json", "[]")
+    insert_oauth_grant(OauthGrantRow {
+        id: 0, code: grant_code.clone(), expires: expires, redirect_uri: redirect_uri.clone(), scope: scope.clone(),
+        application_id: app_id, user_id: ask.user_id, created: ask.now.clone(), updated: ask.now.clone(),
+        code_challenge: challenge, code_challenge_method: method, nonce: nonce, claims: "{}".clone(),
+        resource: resource_json,
+    })?
+    json_ok([("code", json_str(grant_code)), ("redirect_uri", json_str(redirect_uri)), ("state", json_str(ask.state))])
+}

@@ -1,25 +1,31 @@
 /// /o/authorized_tokens/: a person's own OAuth access tokens, and revoking one.
 namespace vtodo
 
+@derive(std.Json)
+struct AuthorizedTokensIn {
+    pub user_id: i64 = 0
+    pub action: str = "list"
+    pub token_id: i64 = 0
+    pub now: str = ""
+}
+
 /// One operation for the page, the question and the answer, all about the person's own tokens.
 /// Revoking takes the refresh token with it, or the app would just get a new one.
 pub fn authorized_tokens(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let uid = i64_arg(args.clone(), "user_id", 0)
-    let action = str_arg(args.clone(), "action", "list")
-    if uid <= 0 { return json_err("not_found") }
-    if action == "list" {
-        let rows = o.sql("SELECT t.id AS id, t.scope AS scope, t.application_id AS application_id, COALESCE(a.name, '') AS name, COALESCE(a.client_id, '') AS client_id FROM oauth2_provider_accesstoken t LEFT JOIN oauth2_provider_application a ON a.id = t.application_id WHERE t.user_id = ? ORDER BY t.id", [int_value(uid)])?
+    let _ = o
+    let .Some(_) = parse_json(args_json) else { return json_err("bad_json") }
+    let ask = args_as<AuthorizedTokensIn>(args_json)?
+    if ask.user_id <= 0 { return json_err("not_found") }
+    if ask.action == "list" {
         let out: Vec<str> = []
-        for r in rows {
-            let app = if r.is_null("application_id") { "None" } else if r.text("name").len() > 0 { r.text("name") } else { r.text("client_id") }
-            out.push(json_obj([("id", json_num(r.int("id"))), ("app", json_str(app)), ("scope", json_str(r.text("scope")))]))
+        for token in authorized_tokens_for(ask.user_id)? {
+            let app = if token.application_id is .None { "None".clone() } else if token.name.len() > 0 { token.name.clone() } else { token.client_id.clone() }
+            out.push(json_obj([("id", json_num(token.id)), ("app", json_str(app)), ("scope", json_str(token.scope))]))
         }
         return json_ok([("tokens", json_list(out))])
     }
-    let rows = o.sql("SELECT id FROM oauth2_provider_accesstoken WHERE id = ? AND user_id = ?", [int_value(i64_arg(args.clone(), "token_id", 0)), int_value(uid)])?
-    if rows.len() == 0 { return json_err("not_found") }
-    if action == "revoke" { revoke_access_rows(o, rows, str_arg(args, "now", ""))? }
+    if !authorized_token_exists(ask.token_id, ask.user_id)? { return json_err("not_found") }
+    if ask.action == "revoke" { revoke_access_rows([ask.token_id], ask.now)? }
     json_ok([])
 }
 
