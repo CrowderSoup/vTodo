@@ -11,15 +11,15 @@ fn looks_like_task_pk(s: str) -> bool {
 }
 
 fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
-    let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "".clone() }
+    let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "" }
     let base = "${origin}/api/v1/"
     let keys = [
         ("tasks", "tasks"), ("statuses", "statuses"), ("workspaces", "workspaces"),
         ("projects", "projects"), ("agents", "agents"), ("fields", "fields"), ("assignees", "assignees"),
     ]
     let qs = cf.Request.query_string(req)
-    let qtail = if qs.len() > 0 { "?${qs}" } else { "".clone() }
-    let pairs = [(kv.0.clone(), json_str("${base}${kv.1}${if suffix.len() > 0 { suffix.clone() } else { "/".clone() }}${qtail}")) for kv in keys]
+    let qtail = if qs.len() > 0 { "?${qs}" } else { "" }
+    let pairs = [(kv.0.clone(), json_str("${base}${kv.1}${if suffix.len() > 0 { suffix.clone() } else { "/" }}${qtail}")) for kv in keys]
     api_json(200, json_obj(pairs))
 }
 
@@ -82,13 +82,13 @@ fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: 
     let out = if action == "claim" { Data.call("claim_task", receipt_args(req.clone(), args))? } else { Data.call("release_task", receipt_args(req, args))? }
     let (ok, v) = is_ok_result(out)
     if !ok {
-        if str_arg(v.clone(), "error", "") == "claimed" {
+        if str_arg(v, "error", "") == "claimed" {
             let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
             let fresh = Data.call("task_get", get_args)?
             let (fok, fv) = is_ok_result(fresh)
             let task = if fok { json_at(fv, "task") } else { std.json.Value.Null }
-            let holder_name = str_arg(task.clone(), "claimed_by_name", "")
-            let exp_s = str_arg(task.clone(), "claim_expires_at", "")
+            let holder_name = str_arg(task, "claimed_by_name", "")
+            let exp_s = str_arg(task, "claim_expires_at", "")
             let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
                 "Claimed by ${holder_name} until ${py_iso(exp_s)}."
             } else {
@@ -96,7 +96,7 @@ fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: 
             }
             let body_json = json_obj([
                 ("detail", json_str(detail)),
-                ("claimed_by", json_encode_value(json_at(task.clone(), "claimed_by"), false)),
+                ("claimed_by", json_encode_value(json_at(task, "claimed_by"), false)),
                 ("claim_expires_at", json_encode_value(json_at(task, "claim_expires_at"), false)),
             ])
             return .Some(api_json(409, body_json))
@@ -187,7 +187,7 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
         return .Some(api_detail(404, "Not found."))
     }
     let raw_auth = call_api_auth(req.clone(), origin.clone(), eff_path, "")?
-    let .Some(auth) = parse_json(raw_auth.clone()) else { return .Some(auth_fail_default(req, raw_auth)) }
+    let .Some(auth) = parse_json(raw_auth) else { return .Some(auth_fail_default(req, raw_auth)) }
     if !(value_bool(json_at(auth, "ok")) ?? false) { return .Some(auth_fail_default(req, raw_auth)) }
     if !has_scope(auth) { return .Some(api_detail(403, "You do not have permission to perform this action.")) }
     let (ws_ok, ws_hdr_raw) = requested_workspace(req)
@@ -195,7 +195,7 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
     let ws_hdr = if !ws_ok { 0 } else if ws_hdr_raw > 0 { ws_hdr_raw } else { i64_arg(auth, "active_workspace_id", 0) }
     if is_attach {
         if norm == "/api/v1/attachments" { return .Some(api_detail(404, "Not found.")) }
-        // custom action download with format suffix hits the same DRF TypeError 500 as other custom actions.
+        // A format suffix on a task custom action answers with a server error page.
         if path_fmt.len() > 0 && norm.ends_with("/download") && (method == "GET" || method == "HEAD") {
             return .Some(cf.Response.html(500, error_page()))
         }
@@ -232,7 +232,7 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
     if rest == "move-workspace" { return move_workspace_route(req, auth, ws_hdr, method)? }
     let first = rest.find("/") ?? rest.len()
     let pk_txt = rest[0..first].clone()
-    let pk = parse_ascii_i64(pk_txt.clone()) ?? -1
+    let pk = parse_ascii_i64(pk_txt) ?? -1
     if pk <= 0 {
         if norm.ends_with("/activity") || norm.contains("/activity/") { return .Some(api_detail(404, "Not found.")) }
         if looks_like_task_pk(pk_txt) { return .Some(api_detail(404, "No Task matches the given query.")) }

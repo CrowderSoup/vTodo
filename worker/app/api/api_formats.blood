@@ -1,76 +1,58 @@
 /// REST API formats, browsable answers, schema and docs.
 namespace vtodo
 
+fn api_format_child(base: str, prefix: str) -> bool {
+    let rest = base[prefix.len()..base.len()].clone()
+    rest.len() > 1 && rest.ends_with("/") && !rest[0..rest.len() - 1].contains("/")
+}
+
 fn api_format_allowed(base: str) -> bool {
     if base == "/api/v1/" { return true }
     if base == "/api/v1/workspaces/" || base == "/api/v1/agents/" || base == "/api/v1/fields/" || base == "/api/v1/assignees/" { return true }
     if base == "/api/v1/statuses/" { return true }
-    if base == "/api/v1/statuses/" || base.starts_with("/api/v1/statuses/") {
-        let rest = base["/api/v1/statuses/".len()..base.len()].clone()
-        if rest.len() > 1 && rest.ends_with("/") {
-            let mid = rest[0..rest.len() - 1].clone()
-            return !mid.contains("/")
-        }
-    }
+    if base.starts_with("/api/v1/statuses/") { return api_format_child(base, "/api/v1/statuses/") }
     if base.starts_with("/api/v1/tasks/") { return true }
     if base == "/api/v1/projects/" { return true }
-    if base.starts_with("/api/v1/projects/") {
-        let rest = base["/api/v1/projects/".len()..base.len()].clone()
-        if rest.len() > 1 && rest.ends_with("/") {
-            let mid = rest[0..rest.len() - 1].clone()
-            return !mid.contains("/")
-        }
-    }
-    if base.starts_with("/api/v1/comments/") {
-        let rest = base["/api/v1/comments/".len()..base.len()].clone()
-        if rest.len() > 1 && rest.ends_with("/") {
-            let mid = rest[0..rest.len() - 1].clone()
-            return !mid.contains("/")
-        }
-    }
+    if base.starts_with("/api/v1/projects/") { return api_format_child(base, "/api/v1/projects/") }
+    if base.starts_with("/api/v1/comments/") { return api_format_child(base, "/api/v1/comments/") }
     if base.starts_with("/api/v1/attachments/") { return true }
     false
 }
 
-/// Splits a DRF router format suffix from a path. Returns (effective path with trailing slash, format).
+/// Splits a format suffix such as .json from an API path. Returns (effective path with trailing slash, format).
 pub fn api_format_path(path: str) -> (str, str) {
-    if !path.starts_with("/api/v1/") { return (path.clone(), "".clone()) }
+    if !path.starts_with("/api/v1/") { return (path.clone(), "") }
     let trimmed = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
-    let slash: u64 = trimmed.find_from("/", 8) ?? 0
-    // find last slash
-    let last_slash: u64 = 0
-    for i in 0..trimmed.len() { if trimmed.byte(i) == 47 { last_slash = i } }
+    let last_slash: u64 = trimmed.rfind("/") ?? 0
     let segment = trimmed[last_slash + 1..trimmed.len()].clone()
-    if segment.contains("/") { return (path.clone(), "".clone()) }
+    if segment.contains("/") { return (path.clone(), "") }
     let dot: u64 = segment.find(".") ?? segment.len()
-    if dot >= segment.len() { return (path.clone(), "".clone()) }
-    if dot == 0 && last_slash != 7 { return (path.clone(), "".clone()) }
+    if dot >= segment.len() { return (path.clone(), "") }
+    if dot == 0 && last_slash != 7 { return (path.clone(), "") }
     // exactly one dot
     let prefix = segment[0..dot].clone()
     let suffix = segment[dot + 1..segment.len()].clone()
-    if prefix.contains(".") || suffix.len() == 0 { return (path.clone(), "".clone()) }
+    if prefix.contains(".") || suffix.len() == 0 { return (path.clone(), "") }
     for i in 0..suffix.len() {
         let c = suffix.byte(i)
-        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { return (path.clone(), "".clone()) }
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { return (path.clone(), "") }
     }
     let dir = trimmed[0..last_slash + 1].clone()
     // root: /api/v1/.json has segment .json and dir /api/v1/
     if last_slash == 7 && prefix.len() == 0 {
         let base = dir.clone()
         if api_format_allowed(base.clone()) { return (base, suffix) }
-        return (path.clone(), "".clone())
+        return (path.clone(), "")
     }
-    if prefix.len() == 0 { return (path.clone(), "".clone()) }
+    if prefix.len() == 0 { return (path.clone(), "") }
     let base = "${dir}${prefix}/"
     if api_format_allowed(base.clone()) { return (base, suffix) }
-    (path.clone(), "".clone())
+    (path.clone(), "")
 }
 
 pub fn api_query_format(qs: str) -> str {
-    let pairs = query_pairs(qs)
-    let found_format = ""
-    for p in pairs { if p.key == "format" { found_format = p.val.clone() } }
-    found_format
+    let found = [p.val.clone() for p in query_pairs(qs) if p.key == "format"]
+    if found.len() > 0 { found[found.len() - 1].clone() } else { "" }
 }
 
 /// The answer as a page, for ?format=api.
@@ -90,7 +72,7 @@ pub fn browsable_response(req: cf.Request, move res: cf.Response) -> cf.Response
 pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Response> needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
     let norm = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
     if norm != "/api/schema" && norm != "/api/docs" && norm != "/api/redoc" { return .None }
-    let allow = "GET, HEAD, OPTIONS".clone()
+    let allow = "GET, HEAD, OPTIONS"
     if norm == "/api/schema" {
         if method == "OPTIONS" {
             let r = cf.Response.text(200, schema_options())
@@ -109,7 +91,7 @@ pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Respo
         let want_json = false
         let fmtq_raw = api_query_format(cf.Request.query_string(req.clone()))
         let fmtq = fmtq_raw.clone()
-        let json_ct = "application/vnd.oai.openapi+json".clone()
+        let json_ct = "application/vnd.oai.openapi+json"
         if fmtq.len() > 0 {
             if fmtq == "json" { want_json = true }
             else if fmtq == "yaml" { want_json = false }
@@ -126,8 +108,8 @@ pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Respo
                 r.headers.set("allow", allow)
                 return .Some(r)
             }
-            if accept.contains("application/json") { want_json = true; json_ct = "application/json".clone() }
-            else if accept.contains("+json") { want_json = true; json_ct = "application/vnd.oai.openapi+json".clone() }
+            if accept.contains("application/json") { want_json = true; json_ct = "application/json" }
+            else if accept.contains("+json") { want_json = true; json_ct = "application/vnd.oai.openapi+json" }
         }
         let body = if want_json { schema_json() } else { schema_yaml() }
         let r = cf.Response.text(200, body)
@@ -161,6 +143,6 @@ pub fn handle_schema(req: cf.Request, path: str, method: str) -> Option<cf.Respo
         r.headers.set("allow", allow)
         return .Some(r)
     }
-    // Redoc's page, from when there were two. It stays for old links.
+    // The Redoc address redirects to the docs page.
     .Some(cf.Response.redirect("/api/docs/"))
 }

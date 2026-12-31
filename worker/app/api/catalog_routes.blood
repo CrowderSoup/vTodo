@@ -1,28 +1,19 @@
 /// REST API routes: request bodies, catalog routes, formats, docs and schema.
 namespace vtodo
 
-// ── Body parsing and serializer-equivalent validation ───────────────────────
+// Reading request bodies and checking their fields.
 
 pub fn api_body(req: cf.Request) -> Option<std.json.Value> {
     let ct_raw = req.header("content-type") ?? ""
-    let ct = vsuite.lower(ct_raw.clone())
+    let ct = vsuite.lower(ct_raw)
     if ct.starts_with("multipart/form-data") || ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
         let parts = if ct.starts_with("multipart/form-data") {
             multipart_parts(req.body.clone(), ct_raw.clone())
         } else {
             urlencoded_parts(req.text())
         }
-        let pairs: Vec<(str, str)> = []
-        for p in parts {
-            if p.is_file { continue }
-            let replaced = false
-            for k in 0..pairs.len() {
-                if pairs[k].0 == p.name { pairs[k] = (p.name.clone(), p.text.clone()); replaced = true }
-            }
-            if !replaced { pairs.push((p.name.clone(), p.text.clone())) }
-        }
-        let json_parts: Vec<(str, str)> = []
-        for kv in pairs { json_parts.push((kv.0.clone(), json_str(kv.1))) }
+        let fields = form_fields(parts)
+        let json_parts: Vec<(str, str)> = [(fields[i].0.clone(), json_str(fields[i].1.clone())) for i in 0..fields.len()]
         return .Some(parse_json(json_obj(json_parts)) ?? std.json.Value.Null)
     }
     parse_json(req.text())
@@ -75,59 +66,58 @@ fn validate_project(input: std.json.Value, partial: bool) -> ProjectInput {
     // name
     let name_error = ""
     if !has_key_name {
-        if !partial { name_error = "This field is required.".clone() }
+        if !partial { name_error = "This field is required." }
     } else {
         match text_field_error(name_input, 100, false) {
             .Ok(t) => { got_name = true; name_text = t },
             .Err(msg) => name_error = msg,
         }
     }
-    if name_error.len() > 0 { errs.push(("name".clone(), name_error)) }
+    if name_error.len() > 0 { errs.push(("name", name_error)) }
     // color
     let color_error = ""
     if has_key_color {
         match color_input.clone() {
-            .Null => color_error = "This field may not be null.".clone(),
+            .Null => color_error = "This field may not be null.",
             other => {
                 let s = python_text(other.clone())
                 let valid = s == "marigold" || s == "teal" || s == "copper" || s == "rose" || s == "plum" || s == "sky" || s == "sage" || s == "slate"
                 if valid { got_color = true; color_choice = s }
-                else { color_error = "\"${s}\" is not a valid choice.".clone() }
+                else { color_error = "\"${s}\" is not a valid choice." }
             },
         }
     }
-    if color_error.len() > 0 { errs.push(("color".clone(), color_error)) }
+    if color_error.len() > 0 { errs.push(("color", color_error)) }
     // is_archived
     let arch_error = ""
     if has_key_arch {
         match arch_input.clone() {
-            .Null => arch_error = "This field may not be null.".clone(),
+            .Null => arch_error = "This field may not be null.",
             .Bool { value } => { got_arch = true; arch_value = value },
             .Number { value } => {
                 if value.text == "1" || value.text == "1.0" { got_arch = true; arch_value = true }
                 else if value.text == "0" || value.text == "0.0" { got_arch = true; arch_value = false }
-                else { arch_error = "Must be a valid boolean.".clone() }
+                else { arch_error = "Must be a valid boolean." }
             },
             .Str { value } => {
                 let l = vsuite.lower(value.clone().trim())
                 if l == "true" || l == "1" || l == "yes" || l == "y" || l == "t" || l == "on" { got_arch = true; arch_value = true }
                 else if l == "false" || l == "0" || l == "no" || l == "n" || l == "f" || l == "off" || l.len() == 0 { got_arch = true; arch_value = false }
-                else { arch_error = "Must be a valid boolean.".clone() }
+                else { arch_error = "Must be a valid boolean." }
             },
-            _ => arch_error = "Must be a valid boolean.".clone(),
+            _ => arch_error = "Must be a valid boolean.",
         }
     }
-    if arch_error.len() > 0 { errs.push(("is_archived".clone(), arch_error)) }
-    let err_json: str = if errs.len() == 0 { "".clone() } else {
-        let parts: Vec<(str, str)> = []
-        for ei in 0..errs.len() { let e = errs[ei].clone(); parts.push((e.0, json_list([json_str(e.1)]))) }
+    if arch_error.len() > 0 { errs.push(("is_archived", arch_error)) }
+    let err_json: str = if errs.len() == 0 { "" } else {
+        let parts: Vec<(str, str)> = [(errs[i].0.clone(), json_list([json_str(errs[i].1.clone())])) for i in 0..errs.len()]
         json_obj(parts)
     }
     ProjectInput { has_name: got_name, name: name_text, has_color: got_color, color: color_choice, has_arch: got_arch, arch: arch_value, err_json: err_json }
 }
 
 pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, norm: str) -> Option<cf.Response> needs { Data } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     // Workspaces
     if norm == "/api/v1/workspaces" {
         if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
@@ -144,7 +134,7 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
             let (_, v) = is_ok_result(out)
             return .Some(map_domain_error(v, "catalog"))
         }
-        // write permission checked before 405 (WorkspaceRolePermission)
+        // A write method needs permission even when the method itself is refused.
         let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
         let (wok, wv) = is_ok_result(wr)
         if !wok { return .Some(map_domain_error(wv, "catalog")) }
@@ -155,14 +145,14 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
     if norm == "/api/v1/projects" {
         if method == "GET" || method == "HEAD" {
             let pairs = query_pairs(req.query_string())
-            let archived = match query_get(pairs, "archived".clone()) { .Some(v) => v == "1" || v == "true", .None => false }
+            let archived = match query_get(pairs, "archived") { .Some(v) => v == "1" || v == "true", .None => false }
             let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("archived", json_bool(archived))])
             let out = Data.call("projects_list", args)?
             if out.starts_with("[") { return .Some(api_json(200, out)) }
             let (_, v) = is_ok_result(out)
             return .Some(map_domain_error(v, "catalog"))
         }
-        // unsafe requires write role before anything else
+        // A write method needs permission first.
         let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
         let (wok, wv) = is_ok_result(wr)
         if !wok { return .Some(map_domain_error(wv, "catalog")) }
@@ -177,9 +167,9 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
         ]
         if val.has_color { build_args.push(("color", json_str(val.color.clone()))) }
         let out = Data.call("project_create", json_obj(with_receipt(req.clone(), build_args)))?
-        let .Some(v) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-            let err = str_arg(v.clone(), "error", "")
+        let .Some(v) = parse_json(out) else { return .Some(api_detail(400, "Validation failed.")) }
+        if !(value_bool(json_at(v, "ok")) ?? false) {
+            let err = str_arg(v, "error", "")
             if err == "project_exists" {
                 let msg = str_arg(v, "message", "There's already a project called ${val.name}.")
                 return .Some(api_json(400, json_obj([("name", json_list([json_str(msg)]))])))
@@ -192,9 +182,9 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
     if norm.starts_with("/api/v1/projects/") {
         let rest = norm["/api/v1/projects/".len()..norm.len()].clone()
         if rest.contains("/") || rest.len() == 0 { return .None }
-        let pid = parse_ascii_i64(rest.clone()) ?? -1
+        let pid = parse_ascii_i64(rest) ?? -1
         if pid <= 0 && rest != "0" { return .Some(api_detail(404, "Not found.")) }
-        // permission: GET safe any member; unsafe write
+        // Reading needs membership; changing needs write access.
         if method == "GET" || method == "HEAD" {
             let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("project_id", json_num(pid))])
             let out = Data.call("project_get", args)?
@@ -207,13 +197,12 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
         if !wok { return .Some(map_domain_error(wv, "catalog")) }
         let active_ws = i64_arg(wv, "workspace_id", 0)
         if method != "PATCH" && method != "DELETE" { return .Some(method_not_allowed(method.clone())) }
-        // view get_object before serializer validation
+        // Check the project exists before reading the body.
         let gargs = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])
         let gout = Data.call("project_get", gargs)?
         let (gok, gv) = is_ok_result(gout)
         if !gok { return .Some(map_domain_error(gv, "catalog")) }
         if method == "DELETE" {
-            let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])
             let out = Data.call("project_delete", json_obj(with_receipt(req.clone(), [("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("project_id", json_num(pid))])))?
             let (ok, v) = is_ok_result(out)
             if !ok { return .Some(map_domain_error(v, "catalog")) }
@@ -229,9 +218,9 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
         if val.has_color { build_args.push(("color", json_str(val.color.clone()))) }
         if val.has_arch { build_args.push(("is_archived", json_bool(val.arch))) }
         let out = Data.call("project_update", json_obj(with_receipt(req.clone(), build_args)))?
-        let .Some(v) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
-        if !(value_bool(json_at(v.clone(), "ok")) ?? false) {
-            let err = str_arg(v.clone(), "error", "")
+        let .Some(v) = parse_json(out) else { return .Some(api_detail(400, "Validation failed.")) }
+        if !(value_bool(json_at(v, "ok")) ?? false) {
+            let err = str_arg(v, "error", "")
             if err == "project_exists" || err == "restore_conflict" || err == "name_required" || err == "name_too_long" {
                 let msg = str_arg(v, "message", "There's already a project called ${val.name}.")
                 return .Some(api_json(400, json_obj([("detail", json_list([json_str(msg)]))])))
@@ -269,8 +258,8 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
         if !cok { return .Some(map_domain_error(cv, "catalog")) }
         let active_ws = i64_arg(cv, "workspace_id", 0)
         if method != "PATCH" { return .Some(method_not_allowed(method.clone())) }
-        // get_object before serializer validation
-        let gout = Data.call("status_read", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("slug", json_str(slug.clone()))]))?
+        // Check the status exists before reading the body.
+        let gout = Data.call("status_read", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("slug", json_str(slug))]))?
         let (gok, gv) = is_ok_result(gout)
         if !gok { return .Some(map_domain_error(gv, "catalog")) }
         let .Some(body) = api_body(req.clone()) else { return .Some(api_detail(400, "JSON parse error.")) }
@@ -281,24 +270,15 @@ pub fn handle_catalog(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method
         let color_s = ""
         if has_color {
             match color_v.clone() {
-                .Null => {
-                    // ModelSerializer CharField allow_null false
-                    return .Some(api_json(400, json_obj([("color", json_list([json_str("This field may not be null.")]))])))
-                },
+                .Null => return .Some(api_json(400, json_obj([("color", json_list([json_str("This field may not be null.")]))]))),
                 .Str { value } => color_s = value,
                 .Number { value } => color_s = value.text,
-                .Bool { value } => color_s = if value { "True".clone() } else { "False".clone() },
+                .Bool { value } => color_s = if value { "True" } else { "False" },
                 _ => return .Some(api_json(400, json_obj([("color", json_list([json_str("Not a valid string.")]))])))
             }
         }
-        // DRF CharField max_length=7 error before our colour rule; port rule also rejects >7 as colour error.
-        if has_color {
-            if std.text.char_count(color_s.clone()) > 7 {
-                // BUGS #3: validate as colour, 400 (storing it was 500).
-            }
-            if !valid_color(color_s.clone()) {
-                return .Some(api_json(400, json_obj([("color", json_list([json_str("Enter a valid color: empty or #RRGGBB.")]))])))
-            }
+        if has_color && !valid_color(color_s.clone()) {
+            return .Some(api_json(400, json_obj([("color", json_list([json_str("Enter a valid color: empty or #RRGGBB.")]))])))
         }
         let out = Data.call("status_patch", json_obj(with_receipt(req.clone(), [
             ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)),

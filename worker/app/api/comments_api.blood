@@ -91,7 +91,7 @@ pub fn comment_create(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     })?
     let .Some(row) = comment_by_id(cid)? else { return api_error_out("task_not_found") }
     let answer = std.json.encode<ApiCommentCreateOut>(ApiCommentCreateOut { data: comment_create_data(row) })
-    let _ = live_emit(o, ask.workspace_id, "comment".clone(), "created".clone(), cid, ask.now.clone())?
+    let _ = live_emit(o, ask.workspace_id, "comment", "created", cid, ask.now.clone())?
     answer
 }
 
@@ -117,17 +117,13 @@ pub fn comment_delete(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.S
     })?
     queue_comment_attachments(ask.comment_id, ask.now.clone())?
     delete_comment_row(ask.comment_id)?
-    let _ = live_emit(o, access.workspace_id, "comment".clone(), "deleted".clone(), ask.comment_id, ask.now.clone())?
+    let _ = live_emit(o, access.workspace_id, "comment", "deleted", ask.comment_id, ask.now.clone())?
     std.json.encode<ApiOkDeleted>(ApiOkDeleted {})
 }
 
 fn ids_from_str(raw: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in raw.split(",") {
-        let t = vsuite.trim(part)
-        if t.len() > 0 { out.push(t.clone()) }
-    }
-    out
+    let trimmed = [vsuite.trim(part) for part in raw.split(",")]
+    [t.clone() for t in trimmed if t.len() > 0]
 }
 
 fn ids_from_json(v: std.json.Value) -> Vec<str> {
@@ -159,18 +155,16 @@ struct CommentInput {
 }
 
 fn json_comment_body(doc: std.json.Value) -> CommentInput {
-    let body = ""
-    let is_str = true
-    match json_at(doc.clone(), "body") {
-        .Null => {},
-        .Str { value } => body = value,
-        .Number { value } => if value.text == "0" { body = "" } else { is_str = false },
-        .Bool { value } => if !value { body = "" } else { is_str = false },
-        .List { items } => if items.len() == 0 { body = "" } else { is_str = false },
-        .Object { keys, values } => if keys.len() == 0 { body = "" } else { is_str = false },
+    let pair: (str, bool) = match json_at(doc, "body") {
+        .Null => ("", true),
+        .Str { value } => (value, true),
+        .Number { value } => if value.text == "0" { ("", true) } else { ("", false) },
+        .Bool { value } => if !value { ("", true) } else { ("", false) },
+        .List { items } => if items.len() == 0 { ("", true) } else { ("", false) },
+        .Object { keys, values } => if keys.len() == 0 { ("", true) } else { ("", false) },
     }
     let file_ids = ids_from_json(json_at(doc, "file_ids"))
-    CommentInput { body, body_is_str: is_str, files: [], file_ids: file_ids.clone(), has_attachments: file_ids.len() > 0 }
+    CommentInput { body: pair.0, body_is_str: pair.1, files: [], file_ids: file_ids.clone(), has_attachments: file_ids.len() > 0 }
 }
 
 fn read_comment_body(req: cf.Request, ct: str, ct_raw: str) -> Result<CommentInput, cf.Response> {
@@ -192,7 +186,7 @@ fn read_comment_body(req: cf.Request, ct: str, ct_raw: str) -> Result<CommentInp
             return .Err(api_json(400, json_obj([("detail", json_str("JSON parse error - Expecting value."))])))
         }
         if !(doc is .Object { .. }) {
-            // A non-object JSON body has no fields to read; reading .get from it was an AttributeError, answered as 500.
+            // A non-object JSON body has no fields to read.
             return .Err(cf.Response.html(500, error_page()))
         }
         .Ok(json_comment_body(doc))
@@ -213,7 +207,7 @@ fn read_comment_body(req: cf.Request, ct: str, ct_raw: str) -> Result<CommentInp
 }
 
 pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, task_id: i64, origin: str) -> Option<cf.Response> needs { Data, cf.Fetch, cf.Vars } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     if method == "GET" || method == "HEAD" {
         let args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))])
         let out = Data.call("comments_list", args)?
@@ -222,7 +216,7 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
         return .Some(map_domain_error(v, "comments"))
     }
     if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-    // permissions and task visibility before parsing the body (DRF order)
+    // Check permission and task visibility before reading the body.
     let chk_args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr)), ("task_id", json_num(task_id))])
     let chk = Data.call("comment_task_check", chk_args)?
     let (cok, cv) = is_ok_result(chk)
@@ -230,7 +224,7 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
     let active_ws = i64_arg(cv, "workspace_id", 0)
 
     let ct_raw = req.header("content-type") ?? ""
-    let ct = vsuite.lower(ct_raw.clone())
+    let ct = vsuite.lower(ct_raw)
     let input = match read_comment_body(req, ct, ct_raw) {
         .Ok(input) => input,
         .Err(response) => return .Some(response),
@@ -250,19 +244,19 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
     let now = request_time(req.clone())
     let args = json_obj(with_receipt(req.clone(), [
         ("user_id", json_num(user_id)), ("workspace_id", json_num(active_ws)), ("task_id", json_num(task_id)),
-        ("body", json_str(trimmed.clone())), ("source", json_str(source)), ("now", json_str(now.clone())),
+        ("body", json_str(trimmed)), ("source", json_str(source)), ("now", json_str(now)),
     ]))
     let out = Data.call("comment_create", args)?
     let .Some(v) = parse_json(out) else { return .Some(api_detail(400, "Validation failed.")) }
-    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return .Some(map_domain_error(v, "comments")) }
+    if !(value_bool(json_at(v, "ok")) ?? false) { return .Some(map_domain_error(v, "comments")) }
     let data = json_at(v, "data")
     if !input.has_attachments {
         return .Some(api_json(201, json_encode_value(data, false)))
     }
-    let comment_id = i64_arg(data.clone(), "id", 0)
+    let comment_id = i64_arg(data, "id", 0)
     // Attach multipart files in order, then direct-upload file_ids.
     for fpart in input.files {
-        let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload".clone() }
+        let fname = if fpart.filename.len() > 0 { fpart.filename.clone() } else { "upload" }
         let (ok, res) = upload_bytes(req.clone(), auth.clone(), ws_hdr, task_id, fname, fpart.content_type.clone(), fpart.data.clone(), comment_id, origin.clone())?
         if !ok {
             if trimmed.len() == 0 { drop_empty_comment(origin.clone(), comment_id)? }
@@ -280,7 +274,7 @@ pub fn handle_comments(req: cf.Request, auth: std.json.Value, ws_hdr: i64, metho
             return .Some(res)
         }
     }
-    let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin.clone()))]))?
+    let atts = Data.call("comment_attachments", json_obj([("comment_id", json_num(comment_id)), ("origin", json_str(origin))]))?
     let base = json_encode_value(data, false)
     let marker = ",\"attachments\":[]}"
     let replaced: str = if base.ends_with(marker.clone()) { "${base[0..base.len() - marker.len()]},\"attachments\":${atts}}" } else { base }
@@ -295,7 +289,7 @@ pub fn handle_comment_delete(req: cf.Request, auth: std.json.Value, ws_hdr: i64,
     if !numeric { return .Some(api_detail(404, "Not found.")) }
     let comment_id: i64 = try { std.num.parse_i64(t)? } catch { _ => return .Some(api_detail(404, "No TaskComment matches the given query.")) }
     if comment_id <= 0 { return .Some(api_detail(404, "No TaskComment matches the given query.")) }
-    let actor = i64_arg(auth.clone(), "id", 0)
+    let actor = i64_arg(auth, "id", 0)
     let source = source_of(req.clone(), auth)
     let args = json_obj(with_receipt(req.clone(), [
         ("user_id", json_num(actor)), ("workspace_id", json_num(ws_hdr)), ("comment_id", json_num(comment_id)),
