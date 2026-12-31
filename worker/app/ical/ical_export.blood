@@ -8,10 +8,10 @@ struct CalendarExportTask {
 
 pub fn export_calendar_data(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let .Some(args) = parse_json(args_json) else { return json_err("bad_json") }
-    let viewer = i64_arg(args.clone(), "viewer_id", 0)
-    let ws_hdr = i64_arg(args.clone(), "workspace_id", 0)
+    let viewer = i64_arg(args, "viewer_id", 0)
+    let ws_hdr = i64_arg(args, "workspace_id", 0)
     let ws = if ws_hdr > 0 { ws_hdr } else { personal_ws(viewer)? }
-    if ws <= 0 || membership_role(viewer, ws)? == "" { return json_err("workspace_not_found") }
+    if ws <= 0 || role_in_workspace(viewer, ws)? is .None { return json_err("workspace_not_found") }
     let w = WorkspaceRow.c()
     let ws_name = sql"SELECT ${w.name} FROM ${WorkspaceRow.table()} WHERE ${w.id} = $ws".scalar_opt<str>()? ?? ""
     // SQLite writes each task's JSON itself: 20,000 tasks have to fit in a call under 100 ms.
@@ -19,7 +19,6 @@ pub fn export_calendar_data(o: cf.Durable, args_json: str) -> str needs { sql.Db
     let c = TaskRow.c()
     let opt = sql"CASE WHEN COALESCE(${c.due_date}, '') <> '' THEN ',\"due_date\":' || json_quote(${c.due_date}) ELSE '' END || CASE WHEN COALESCE(${c.due_time}, '') <> '' THEN ',\"due_time\":' || json_quote(${c.due_time}) ELSE '' END || CASE WHEN ${c.completed_at} IS NOT NULL THEN ',\"completed_at\":' || json_quote(${c.completed_at}) ELSE '' END || CASE WHEN ${c.duration_minutes} IS NOT NULL THEN ',\"duration_minutes\":' || ${c.duration_minutes} ELSE '' END || CASE WHEN ${c.recurrence_days} IS NOT NULL THEN ',\"recurrence_days\":' || ${c.recurrence_days} || ',\"recurrence_from\":' || json_quote(${c.recurrence_from}) ELSE '' END || CASE WHEN ${c.is_archived} <> 0 THEN ',\"is_archived\":true' ELSE '' END || CASE WHEN COALESCE(${c.tags}, '[]') <> '[]' THEN ',\"tags\":' || ${c.tags} ELSE '' END || CASE WHEN ${c.notes} <> '' THEN ',\"notes\":' || json_quote(${c.notes}) ELSE '' END"
     let rows = sql"SELECT '{\"title\":' || json_quote(${c.title}) || ',\"ical_uid\":' || json_quote(${c.ical_uid}) || ',\"created_at\":' || json_quote(${c.created_at}) || ',\"updated_at\":' || json_quote(${c.updated_at}) || ${opt} || '}' AS task FROM ${TaskRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.created_at}, ${c.id}".query_as<CalendarExportTask>()?
-    let tasks: Vec<str> = []
-    for r in rows { tasks.push(r.task.clone()) }
+    let tasks = [r.task.clone() for r in rows]
     json_ok([("workspace_name", json_str(ws_name)), ("tasks", json_list(tasks))])
 }
