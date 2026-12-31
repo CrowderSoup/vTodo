@@ -57,16 +57,27 @@ priv fn Trip.rewind(mut t: Trip) {
     t.drawn = 0
 }
 
+/// The answer to `what`, which can be anything that blood-web's Worker does.
+pub fn Trip.perform(mut t: Trip, what: web.worker.Call) -> web.worker.Outcome fails { Stop } {
+    if t.used == t.heard.len() { fail Stop.Ask { what: what.clone() } }
+    t.used += 1
+    t.heard[t.used - 1].clone()
+}
+
+/// What another site says, or why it said nothing. Redirects aren't followed.
+pub fn Trip.fetch(mut t: Trip, r: Request, timeout_ms: u32 = 10_000u32) -> Result<Response, str> fails { Stop } {
+    let options = web.worker.FetchOptions { method: r.method.clone(), url: r.url.clone(), headers: r.headers.items.clone(), body: r.body.clone(), timeout_ms, max_bytes: 10_000_000u32 }
+    let .Fetch(reply) = t.perform(.Fetch(options))? else { fail Stop.Broken { why: "the answer was to something else" } }
+    if reply.status == 0 { return .Err(reply.error) }
+    .Ok(Response { status: reply.status, headers: Headers { items: reply.headers }, body: std.bytes.Bytes.from_vec(reply.body) })
+}
+
 /// Asks D1 all of `queries` in one trip and one transaction.
 pub fn Trip.ask(mut t: Trip, queries: Vec<sql.Query>) -> Answers fails { Stop } {
-    if t.used == t.heard.len() {
-        let what = try { batch_of(queries)? } catch { e => fail Stop.Broken { why: "a query can't be written: $e" } }
-        fail Stop.Ask { what }
-    }
-    t.used += 1
-    let .D1Batch(results) = t.heard[t.used - 1] else { fail Stop.Broken { why: "the answer was to something else" } }
+    let what = try { batch_of(queries)? } catch { e => fail Stop.Broken { why: "a query can't be written: $e" } }
+    let .D1Batch(results) = t.perform(what)? else { fail Stop.Broken { why: "the answer was to something else" } }
     for r in results { if !r.ok { fail stop_for(r.error) } }
-    Answers { results: results.clone() }
+    Answers { results }
 }
 
 /// Writes all of `writes`, or nothing when one of `sure` isn't true any more: those say what this was decided from.
