@@ -1,0 +1,534 @@
+/// Workspace and project pages and member actions on D1.
+namespace vtodo
+
+pub struct SpaceRoute {
+    pub kind: str = ""
+    pub id: i64 = 0
+    pub allow: str = ""
+}
+
+@derive(sql.Row)
+struct SpaceIdRow { pub id: i64 }
+
+@derive(sql.Row)
+struct SpaceUserIdRow { pub user_id: i64 }
+
+@derive(sql.Row)
+struct SpaceCountRow { pub n: i64 }
+
+@derive(sql.Row)
+struct SpaceOwnerCountRow {
+    pub workspace_id: i64
+    pub n: i64
+}
+
+fn space_path_segs(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let t2 = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed.clone() }
+    if t2.len() == 0 { return out }
+    for part in t2.split("/") { out.push(part.clone()) }
+    out
+}
+
+fn space_path_id(seg: str) -> i64 {
+    if !is_ascii_digits(seg) { return -1 }
+    python_int(seg) ?? -1
+}
+
+fn space_route_of(path: str, real_method: str) -> Option<SpaceRoute> {
+    if !path.ends_with("/") { return .None }
+    let segs = space_path_segs(path)
+    let n = segs.len()
+    if n < 2 { return .None }
+    let reads = "GET, HEAD, OPTIONS"
+    let post = "POST, OPTIONS"
+    let pk = space_path_id(segs[1].clone())
+    if segs[0] == "projects" {
+        if n == 2 && segs[1] == "new" { return .Some(SpaceRoute { kind: "project_create", allow: post }) }
+        if pk < 0 { return .None }
+        if n == 2 { return .Some(SpaceRoute { kind: "project_open", id: pk, allow: reads }) }
+        if n == 3 && (segs[2] == "edit" || segs[2] == "archive" || segs[2] == "delete") {
+            return .Some(SpaceRoute { kind: "project_${segs[2]}", id: pk, allow: post })
+        }
+        return .None
+    }
+    if segs[0] == "workspaces" {
+        if n == 2 && segs[1] == "switch" { return .Some(SpaceRoute { kind: "ws_switch", allow: post }) }
+        if n == 2 && segs[1] == "fold" { return .Some(SpaceRoute { kind: "ws_fold", allow: post }) }
+        if n == 2 && segs[1] == "new" {
+            return .Some(SpaceRoute { kind: if real_method == "POST" { "ws_new" } else { "ws_new_form" }, allow: "GET, POST, HEAD, OPTIONS" })
+        }
+        if n == 2 && pk >= 0 { return .Some(SpaceRoute { kind: "ws_open", id: pk, allow: reads }) }
+        if n == 3 && pk >= 0 && segs[2] == "inbox" { return .Some(SpaceRoute { kind: "ws_inbox", id: pk, allow: reads }) }
+        if n >= 3 && segs[1] == "members" {
+            if n == 3 && segs[2] == "add" { return .Some(SpaceRoute { kind: "member_add", allow: post }) }
+            let mid = space_path_id(segs[2].clone())
+            if n == 4 && mid >= 0 && (segs[3] == "role" || segs[3] == "remove") {
+                return .Some(SpaceRoute { kind: "member_${segs[3]}", id: mid, allow: post })
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+fn space_allow_has(allow: str, method: str) -> bool {
+    for w in allow.split(", ") { if w == method { return true } }
+    false
+}
+
+fn space_form_pairs(ctx: PageCtx, real_method: str) -> Vec<(str, str)> {
+    if real_method != "POST" { return [] }
+    let ct = std.text.ascii_lower_str(ctx.req.header("content-type") ?? "")
+    if ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data") {
+        return form_pairs(form_text(ctx.req))
+    }
+    []
+}
+
+pub fn space_param(pairs: Vec<(str, str)>, key: str) -> str {
+    let found = ""
+    for pair in pairs { if pair.0 == key { found = pair.1.clone() } }
+    found
+}
+
+pub fn space_param_has(pairs: Vec<(str, str)>, key: str) -> bool {
+    for pair in pairs { if pair.0 == key { return true } }
+    false
+}
+
+fn space_query_param(pairs: Vec<QueryPair>, key: str) -> str {
+    let found = ""
+    for p in pairs { if p.key == key { found = p.val.clone() } }
+    found
+}
+
+fn space_ask_raw_member(session_key: str, ws: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    let s = SessionRow.c()
+    let user_id = sql"(SELECT CAST(json_extract(${s.session_data}, '$.user_id') AS INTEGER) FROM ${SessionRow.table()} WHERE ${s.session_key} = $session_key)"
+    sql"SELECT ${m.id} AS id FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $ws AND ${m.user_id} = ${user_id} LIMIT 1"
+}
+
+fn space_ask_first_board(ws: i64) -> sql.Query {
+    let c = BoardRow.c()
+    sql"SELECT ${c.id} AS id FROM ${BoardRow.table()} WHERE ${c.workspace_id} = $ws ORDER BY ${c.id} LIMIT 1"
+}
+
+fn space_ask_first_board_for_project(project_id: i64) -> sql.Query {
+    let c = BoardRow.c()
+    sql"SELECT ${c.id} AS id FROM ${BoardRow.table()} WHERE ${c.workspace_id} = (SELECT workspace_id FROM ${ProjectRow.table()} WHERE id = $project_id) ORDER BY ${c.id} LIMIT 1"
+}
+
+fn space_workspace_next_id() -> sql.Query {
+    sql"SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'workspaces_workspace'), (SELECT COALESCE(MAX(id), 0) FROM ${WorkspaceRow.table()}), 0) + 1 AS id"
+}
+
+fn space_ask_identity(email: str) -> sql.Query {
+    let c = EmailIdentityRow.c()
+    let verified = true
+    sql"SELECT ${c.user_id} AS user_id FROM ${EmailIdentityRow.table()} WHERE ${c.verified} = $verified AND lower(${c.email}) = lower($email) ORDER BY ${c.id} LIMIT 1"
+}
+
+fn space_ask_memberships_for_email(email: str) -> sql.Query {
+    let m = MembershipRow.c()
+    let e = EmailIdentityRow.c()
+    let verified = true
+    let user_id = sql"(SELECT ${e.user_id} FROM ${EmailIdentityRow.table()} WHERE ${e.verified} = $verified AND lower(${e.email}) = lower($email) ORDER BY ${e.id} LIMIT 1)"
+    sql"SELECT ${MembershipRow.cols()} FROM ${MembershipRow.table()} WHERE ${m.user_id} = ${user_id}"
+}
+
+fn space_ask_owner_counts() -> sql.Query {
+    let m = MembershipRow.c()
+    let owner = "owner"
+    sql"SELECT ${m.workspace_id} AS workspace_id, COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.role} = $owner GROUP BY ${m.workspace_id}"
+}
+
+fn space_ask_membership(pk: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT ${MembershipRow.cols()} FROM ${MembershipRow.table()} WHERE ${m.id} = $pk"
+}
+
+fn space_ask_other_owner_count(pk: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    let owner = "owner"
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.role} = $owner AND ${m.workspace_id} = (SELECT workspace_id FROM ${MembershipRow.table()} WHERE id = $pk) AND ${m.id} <> $pk"
+}
+
+fn space_session_save(ctx: PageCtx, v: Visit, mut trip: cf.Trip) -> bool needs { cf.Vars } fails { cf.Stop } {
+    let writes = v.keep_session()
+    if writes.len() == 0 { return false }
+    let _ = trip.write([], writes, [])?
+    true
+}
+
+fn space_redirect(ctx: PageCtx, v: Visit, mut trip: cf.Trip, location: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let _ = space_session_save(ctx, v, mut trip)?
+    let res = page_redirect(iri_to_uri(location), ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn space_redirect_now(ctx: PageCtx, v: Visit, location: str) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect(iri_to_uri(location), ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn space_status(ctx: PageCtx, v: Visit, mut trip: cf.Trip, status: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let _ = space_session_save(ctx, v, mut trip)?
+    let res = if status == 403 { html_page(403, forbidden_page(), ctx.origin, true) }
+        else { html_page(404, not_found_page(), ctx.origin, true) }
+    v.renew_cookie(mut res)
+    res
+}
+
+fn space_allow_answer(ctx: PageCtx, status: u16, allow: str) -> cf.Response needs { cf.Vars } {
+    let res = html_page(status, "", ctx.origin, true)
+    res.headers.set("allow", allow)
+    res
+}
+
+fn space_trailing_slash(ctx: PageCtx) -> Option<cf.Response> needs { cf.Vars } {
+    let p = ctx.path.clone()
+    if p.ends_with("/") { return .None }
+    if !p.starts_with("/workspaces/") && !p.starts_with("/projects/") { return .None }
+    if space_route_of("${p}/", "GET") is .None { return .None }
+    let loc = if ctx.query.len() > 0 { "${p}/?${ctx.query}" } else { "${p}/" }
+    let res = cf.Response { status: 301, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
+    res.headers.set("location", loc)
+    res.headers.set("content-type", "text/html; charset=utf-8")
+    res.headers.set("content-length", "0")
+    set_vary(mut res, true, false, false)
+    security_headers(mut res, ctx.origin, false)
+    .Some(res)
+}
+
+fn space_visit_queries(route: SpaceRoute, params: Vec<(str, str)>, ctx: PageCtx) -> Vec<sql.Query> {
+    let kind = route.kind.clone()
+    if kind == "ws_new" { return [space_workspace_next_id()] }
+    if kind == "ws_switch" {
+        let ws = python_digits(space_param(params, "workspace"))
+        if ws is .Some(id) {
+            let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(ctx.session_token)))
+            return [space_ask_raw_member(key, id)]
+        }
+        return []
+    }
+    if kind == "ws_open" || kind == "ws_inbox" { return [space_ask_first_board(route.id)] }
+    if kind == "member_add" {
+        let email = python_strip(space_param(params, "email"))
+        return [space_ask_identity(email.clone()), space_ask_memberships_for_email(email), space_ask_owner_counts()]
+    }
+    if kind == "member_role" || kind == "member_remove" {
+        return [space_ask_membership(route.id), space_ask_other_owner_count(route.id)]
+    }
+    if kind == "project_create" {
+        let ws = python_digits(space_param(params, "workspace"))
+        if ws is .Some(id) { return [ask_projects_in_workspace(id), project_next_id()] }
+        return []
+    }
+    if kind == "project_open" {
+        return [ask_project_by_id(route.id), space_ask_first_board_for_project(route.id)]
+    }
+    if kind == "project_edit" || kind == "project_archive" {
+        return [ask_project_by_id(route.id), ask_projects_for_project(route.id)]
+    }
+    if kind == "project_delete" { return [ask_project_by_id(route.id), ask_project_tasks(route.id)] }
+    []
+}
+
+/// Every workspace and project address on D1. None for other addresses.
+pub fn spaces_step(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> needs { cf.Vars } fails { cf.Stop } {
+    if space_trailing_slash(ctx.clone()) is .Some(res) { return .Some(res) }
+    let real = std.text.ascii_upper_str(ctx.req.method)
+    let .Some(route) = space_route_of(ctx.path.clone(), real.clone()) else {
+        if ctx.path.starts_with("/workspaces/") || ctx.path.starts_with("/projects/") {
+            return .Some(html_page(404, not_found_page(), ctx.origin, true))
+        }
+        return .None
+    }
+    if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
+    let params = space_form_pairs(ctx.clone(), real.clone())
+    let queries = space_visit_queries(route.clone(), params.clone(), ctx.clone())
+    let (v, a) = visit(ctx.clone(), mut trip, queries)?
+    if real == "OPTIONS" || !space_allow_has(route.allow.clone(), real.clone()) {
+        let status: u16 = if real == "OPTIONS" { 200 } else { 405 }
+        return .Some(space_allow_answer(ctx, status, route.allow.clone()))
+    }
+    let kind = route.kind.clone()
+    if kind.starts_with("project_") {
+        return .Some(project_d1_action(ctx, mut trip, route, params, mut v, mut a)?)
+    }
+    if kind == "ws_switch" { return .Some(ws_d1_switch(ctx, mut trip, params, mut v, mut a)?) }
+    if kind == "ws_open" || kind == "ws_inbox" { return .Some(ws_d1_open(ctx, mut trip, route, params, mut v, mut a)?) }
+    if kind == "ws_new_form" || kind == "ws_new" { return .Some(ws_d1_new(ctx, mut trip, kind, params, mut v, mut a)?) }
+    if kind == "member_add" { return .Some(ws_d1_member_add(ctx, mut trip, params, mut v, mut a)?) }
+    if kind == "member_role" { return .Some(ws_d1_member_role(ctx, mut trip, route, params, mut v, mut a)?) }
+    if kind == "member_remove" { return .Some(ws_d1_member_remove(ctx, mut trip, route, mut v, mut a)?) }
+    if kind == "ws_fold" { return .Some(ws_d1_fold(ctx, mut trip, params, mut v, mut a)?) }
+    .None
+}
+
+fn ws_d1_switch(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let .Some(ws) = python_digits(space_param(params.clone(), "workspace")) else { return html_page(404, not_found_page(), ctx.origin, true) }
+    let .Some(_) = a.first<SpaceIdRow>()? else { return html_page(404, not_found_page(), ctx.origin, true) }
+    let next = space_param(params, "next")
+    let to = if next.starts_with("/") && !next.starts_with("//") { next.clone() } else { "/home/".clone() }
+    v.switch_to(ws)
+    space_redirect(ctx, v, mut trip, to)?
+}
+
+fn space_open_scope(ctx: PageCtx, mut trip: cf.Trip, mut v: Visit, ws: i64, project: str, board: Option<SpaceIdRow>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    v.switch_to(ws)
+    if board is .Some(row) {
+        let doc = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+        let f = filter_with_project(filter_from_session(doc, row.id), project)
+        let next = save_filter_to_session(doc, row.id, f)
+        let bf = json_at(parse_json(next) ?? std.json.Value.Null, "board_filter")
+        v.put_session("board_filter", json_encode_value(bf, false))
+    }
+    let pairs = query_pairs(ctx.query.clone())
+    let view = space_query_param(pairs.clone(), "view")
+    let view_now = if view.len() == 0 {
+        let doc = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+        str_arg(doc, "vtodo_last_view", "list")
+    } else { view }
+    let url = if view_now == "board" { "/board/".clone() } else { "/list/".clone() }
+    let task = space_query_param(pairs, "task")
+    if python_isdigit(task.clone()) { url = "${url}?task=${task}" }
+    space_redirect(ctx, v, mut trip, url)?
+}
+
+fn ws_d1_open(ctx: PageCtx, mut trip: cf.Trip, route: SpaceRoute, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let .Some(space) = v.space(route.id) else { return html_page(404, not_found_page(), ctx.origin, true) }
+    if Role.parse(space.role.clone()) is .None { return html_page(404, not_found_page(), ctx.origin, true) }
+    let board = a.first<SpaceIdRow>()?
+    let project = if route.kind == "ws_inbox" { "inbox".clone() } else { "".clone() }
+    space_open_scope(ctx, mut trip, mut v, space.id, project, board)?
+}
+
+fn ws_d1_new_page(ctx: PageCtx, mut v: Visit, mut trip: cf.Trip, name: str, problem: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let bound = v.active.clone()
+    v.shows_messages = true
+    let shell = v.shell()
+    let person = v.person()
+    let html = app_page(ctx.clone(), "New workspace — vTodo", shell, person) { view =>
+        new_workspace_view(name.clone(), problem.clone(), mut view)
+    }
+    let _ = space_session_save(ctx.clone(), v, mut trip)?
+    let res = html_page(200, html, ctx.origin, true)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn ws_d1_new(ctx: PageCtx, mut trip: cf.Trip, kind: str, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let name = python_strip(space_param(params.clone(), "name"))
+    if kind == "ws_new_form" {
+        return ws_d1_new_page(ctx, mut v, mut trip, "".clone(), "".clone())?
+    }
+    let problem = if name.len() == 0 { "Give the workspace a name.".clone() }
+        else if std.text.char_count(name.clone()) > 255 { "That name is too long.".clone() }
+        else { "".clone() }
+    if problem.len() > 0 {
+        return ws_d1_new_page(ctx, mut v, mut trip, name, problem)?
+    }
+    let .Some(next) = a.first<NextRowId>()? else { return html_page(500, error_page(), ctx.origin, true) }
+    let now_iso = request_time(ctx.req)
+    let ws_id = next.id
+    let creator = v.visitor.id
+    let c = WorkspaceRow.c()
+    let m = MembershipRow.c()
+    let b = BoardRow.c()
+    let s = TaskStatusRow.c()
+    let shared = "shared"
+    let owner: Option<i64> = .None
+    let writes: Vec<sql.Query> = [
+        sql"INSERT INTO ${WorkspaceRow.table()} (${c.id}, ${c.name}, ${c.kind}, ${c.created_at}, ${c.owner_id}) VALUES ($ws_id, $name, $shared, $now_iso, $owner)",
+        sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id}) VALUES ('owner', $now_iso, $creator, $ws_id)",
+        sql"INSERT INTO ${BoardRow.table()} (${b.name}, ${b.created_at}, ${b.workspace_id}, ${b.user_id}) VALUES ($name, $now_iso, $ws_id, $creator)",
+        sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) VALUES ('Backlog', 'backlog', 0, '', 0, $ws_id, $creator)",
+        sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) VALUES ('To Do', 'todo', 1, '', 0, $ws_id, $creator)",
+        sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) VALUES ('In Progress', 'in_progress', 2, '', 0, $ws_id, $creator)",
+        sql"INSERT INTO ${TaskStatusRow.table()} (${s.name}, ${s.slug}, ${s.order}, ${s.color}, ${s.is_done}, ${s.workspace_id}, ${s.user_id}) VALUES ('Done', 'done', 3, '', 1, $ws_id, $creator)",
+    ]
+    // The three default fields, with the same options new workspaces always get.
+    let p_opts: Vec<FieldOption> = [
+        FieldOption { id: field_new_option_id(mut trip), label: "Critical".clone(), color: "rose".clone() },
+        FieldOption { id: field_new_option_id(mut trip), label: "Normal".clone(), color: "sky".clone() },
+        FieldOption { id: field_new_option_id(mut trip), label: "Low".clone(), color: "slate".clone() },
+    ]
+    let s_opts: Vec<FieldOption> = [
+        FieldOption { id: field_new_option_id(mut trip), label: "S".clone(), color: "sage".clone() },
+        FieldOption { id: field_new_option_id(mut trip), label: "M".clone(), color: "teal".clone() },
+        FieldOption { id: field_new_option_id(mut trip), label: "L".clone(), color: "plum".clone() },
+    ]
+    let adds: Vec<FieldPresetAdd> = [
+        FieldPresetAdd { name: "Priority".clone(), kind: "select".clone(), options_json: field_options_text(p_opts), ask_reason: false, order: 0 },
+        FieldPresetAdd { name: "Size".clone(), kind: "select".clone(), options_json: field_options_text(s_opts), ask_reason: false, order: 1 },
+        FieldPresetAdd { name: "Waiting on".clone(), kind: "person".clone(), options_json: "[]".clone(), ask_reason: true, order: 2 },
+    ]
+    writes.push(fields_insert_many_query(ws_id, now_iso.clone(), adds))
+    v.switch_to(ws_id)
+    v.say("Created ${name}. Invite people from Settings → Workspace.")
+    writes.append_move(v.keep_session())
+    let sure: Vec<sql.Query> = [workspace_id_free_sure(ws_id)]
+    let _ = trip.write(sure, writes, [])?
+    let res = page_redirect(iri_to_uri("/settings/board/"), ctx.origin)
+    v.renew_cookie(mut res)
+    res
+}
+
+fn workspace_id_free_sure(ws_id: i64) -> sql.Query {
+    let c = WorkspaceRow.c()
+    sql"SELECT CASE WHEN EXISTS (SELECT 1 FROM ${WorkspaceRow.table()} WHERE ${c.id} = $ws_id) THEN 0 ELSE 1 END"
+}
+
+fn space_member_message(err: str) -> str {
+    if err == "not_shared" { return "People can only be added to a shared workspace." }
+    if err == "bad_role" { return "Pick a role." }
+    if err == "last_owner" { return "A workspace needs an owner." }
+    "No one with that email has signed in yet."
+}
+
+fn space_other_owner_exists_sure(ws: i64, user_id: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    let owner = "owner"
+    sql"SELECT CASE WHEN EXISTS (SELECT 1 FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $ws AND ${m.role} = $owner AND ${m.user_id} <> $user_id) THEN 1 ELSE 0 END"
+}
+
+fn ws_d1_member_add(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let bound = v.active.clone()
+    if !bound.can_admin() { return space_status(ctx, v, mut trip, 403)? }
+    let role_raw = if space_param_has(params.clone(), "role") { space_param(params.clone(), "role") } else { "member".clone() }
+    let identity = a.first<SpaceUserIdRow>()?
+    let members = a.rows<MembershipRow>()?
+    let owners = a.rows<SpaceOwnerCountRow>()?
+    let err = ""
+    let user_id: i64 = 0
+    let existing: Option<MembershipRow> = .None
+    let new_role: Option<Role> = Role.parse(role_raw.clone())
+    if bound.kind != "shared" { err = "not_shared".clone() }
+    else if new_role is .None { err = "bad_role".clone() }
+    else {
+        match identity.clone() {
+            .None => { err = "user_not_found".clone() }
+            .Some(found) => {
+                user_id = found.user_id
+                for m in members.clone() {
+                    if m.workspace_id == bound.id && m.user_id == user_id { existing = .Some(m.clone()) }
+                }
+                if existing is .Some(old) {
+                    let old_role = Role.parse(old.role.clone())
+                    match new_role {
+                        .Some(new_one) => match old_role {
+                            .Some(.Owner) => if !(new_one is .Owner) {
+                                let total: i64 = 0
+                                for row in owners.clone() { if row.workspace_id == bound.id { total = row.n } }
+                                if total <= 1 { err = "last_owner".clone() }
+                            },
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    if err.len() > 0 {
+        v.say_error(space_member_message(err))
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    let now_iso = request_time(ctx.req)
+    let m = MembershipRow.c()
+    let ws = bound.id
+    let sure: Vec<sql.Query> = []
+    let writes: Vec<sql.Query> = []
+    let new_one = new_role ?? .Member
+    let role_name = Role.as_str(new_one)
+    match existing.clone() {
+        .None => {
+            writes.push(sql"INSERT INTO ${MembershipRow.table()} (${m.role}, ${m.joined_at}, ${m.user_id}, ${m.workspace_id}) VALUES ($role_name, $now_iso, $user_id, $ws)")
+        },
+        .Some(old) => {
+            let old_role = Role.parse(old.role.clone())
+            let old_id = old.id
+            if old_role != new_role {
+                writes.push(sql"UPDATE ${MembershipRow.table()} SET ${m.role} = $role_name WHERE ${m.id} = $old_id")
+                match old_role {
+                    .Some(.Owner) => if !(new_one is .Owner) {
+                        sure.push(space_other_owner_exists_sure(ws, user_id))
+                    },
+                    _ => {},
+                }
+            }
+        },
+    }
+    v.say("Added them to the workspace.")
+    let all = writes.clone()
+    all.append_move(v.keep_session())
+    let _ = trip.write(sure, all, [])?
+    space_redirect_now(ctx, v, "/settings/board/")
+}
+
+fn ws_d1_member_role(ctx: PageCtx, mut trip: cf.Trip, route: SpaceRoute, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let bound = v.active.clone()
+    if !bound.can_admin() { return space_status(ctx, v, mut trip, 403)? }
+    let target = a.first<MembershipRow>()?
+    let other = (a.first<SpaceCountRow>()? ?? SpaceCountRow { n: 0 }).n
+    let .Some(member) = target else { return space_status(ctx, v, mut trip, 404)? }
+    if member.workspace_id != bound.id { return space_status(ctx, v, mut trip, 404)? }
+    let role_raw = space_param(params.clone(), "role")
+    let new_role = Role.parse(role_raw)
+    let old_role = Role.parse(member.role.clone())
+    let err = ""
+    match new_role {
+        .None => { err = "bad_role".clone() },
+        .Some(new_one) => match old_role {
+            .Some(.Owner) => if !(new_one is .Owner) && other == 0 { err = "last_owner".clone() },
+            _ => {},
+        },
+    }
+    if err.len() > 0 {
+        v.say_error(space_member_message(err))
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    let new_one = new_role ?? .Member
+    let m = MembershipRow.c()
+    let now_iso = request_time(ctx.req)
+    let pk = route.id
+    let role_name = Role.as_str(new_one)
+    let sure: Vec<sql.Query> = if old_role is .Some(.Owner) && !(new_one is .Owner) { [space_other_owner_exists_sure(bound.id, member.user_id)] } else { [] }
+    let writes: Vec<sql.Query> = [sql"UPDATE ${MembershipRow.table()} SET ${m.role} = $role_name WHERE ${m.id} = $pk"]
+    writes.append_move(v.keep_session())
+    let _ = trip.write(sure, writes, [])?
+    space_redirect_now(ctx, v, "/settings/board/")
+}
+
+fn ws_d1_member_remove(ctx: PageCtx, mut trip: cf.Trip, route: SpaceRoute, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let bound = v.active.clone()
+    if !bound.can_admin() { return space_status(ctx, v, mut trip, 403)? }
+    let target = a.first<MembershipRow>()?
+    let other = (a.first<SpaceCountRow>()? ?? SpaceCountRow { n: 0 }).n
+    let .Some(member) = target else { return space_status(ctx, v, mut trip, 404)? }
+    if member.workspace_id != bound.id { return space_status(ctx, v, mut trip, 404)? }
+    let old_role = Role.parse(member.role.clone())
+    if old_role is .Some(.Owner) && other == 0 {
+        v.say_error(space_member_message("last_owner"))
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    let m = MembershipRow.c()
+    let now_iso = request_time(ctx.req)
+    let pk = route.id
+    let sure: Vec<sql.Query> = if old_role is .Some(.Owner) { [space_other_owner_exists_sure(bound.id, member.user_id)] } else { [] }
+    v.say("Removed them from the workspace.")
+    let writes: Vec<sql.Query> = [sql"DELETE FROM ${MembershipRow.table()} WHERE ${m.id} = $pk"]
+    writes.append_move(v.keep_session())
+    let _ = trip.write(sure, writes, [])?
+    space_redirect_now(ctx, v, "/settings/board/")
+}
+
+fn ws_d1_fold(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    html_page(501, "", ctx.origin, true)
+}

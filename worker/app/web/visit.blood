@@ -42,23 +42,11 @@ pub struct Visit {
     priv projects: Vec<SidebarProjectRow>
     priv counts: Vec<SidebarCountRow>
     priv original_session: str = ""
-    priv session_forced: bool = false
-    priv cookie_wanted: bool = false
-    priv remember_active: bool = true
     priv switched: bool = false
 }
 
 /// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
 pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
-    visit_in(ctx, mut trip, more, true)?
-}
-
-/// The same for an action that doesn't choose its workspace by the X-Workspace-Id header.
-pub fn visit_acting(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
-    visit_in(ctx, mut trip, more, false)?
-}
-
-priv fn visit_in(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>, use_header: bool) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
     let to_sign_in = page_login_redirect(ctx)
     if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: to_sign_in } }
     let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
@@ -70,7 +58,7 @@ priv fn visit_in(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>, use_head
     let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
     let rows = answers.rows<Space>()?
     let of: Vec<Space> = []
-    // An agent acts through its owner, and at most as a member.
+    // An agent acts as its owner, at most as a member.
     for s in rows {
         let one = s.clone()
         if visitor.kind == "agent" && one.role == "owner" { one.role = "member" }
@@ -78,8 +66,7 @@ priv fn visit_in(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>, use_head
     }
     let projects = answers.rows<SidebarProjectRow>()?
     let counts = answers.rows<SidebarCountRow>()?
-    let named = if use_header { vsuite.trim(ctx.workspace_header) } else { "" }
-    let active = active_space(of.clone(), named, stored_space(visitor.session_data))
+    let active = active_space(of.clone(), vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
     let active = active ?? fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) }
     let zone = if zone_valid(visitor.timezone) { visitor.timezone.clone() } else { "UTC" }
     let today = epoch_to_wall(zone, ctx.now_ms / 1000)[0..10].clone()
@@ -120,7 +107,9 @@ priv fn workspaces_of_account(account: sql.Query) -> sql.Query {
 /// The workspace a request is about: the one it names, then the session's, then the person's own.
 priv fn active_space(spaces: Vec<Space>, named: str, stored: i64) -> Option<Space> {
     if named.len() > 0 {
-        for s in spaces { if named == "${s.id}" { return .Some(s.clone()) } }
+        if !is_ascii_digits(named) { return .None }
+        let .Some(wanted) = parse_ascii_i64(named) else { return .None }
+        for s in spaces { if s.id == wanted { return .Some(s.clone()) } }
         return .None
     }
     let own: Option<Space> = .None
@@ -141,87 +130,60 @@ pub fn Visit.space(v: Visit, id: i64) -> Option<Space> {
     .None
 }
 
-/// The session as it is after this, when that is different.
-priv fn Visit.session_after(v: Visit) -> Option<str> {
-    let data = v.visitor.session_data.clone()
-    if v.remember_active && !v.switched && v.ctx.workspace_header.len() == 0 && stored_space(data) != v.active.id {
-        data = json_put(data, "active_workspace_id", json_num(v.active.id))
-    }
-    if v.shows_messages && has_arg(parse_json(data) ?? std.json.Value.Null, "_messages") { data = json_without(data, "_messages") }
-    if data == v.original_session && !v.session_forced { .None } else { .Some(data) }
-}
-
-/// Whether this request changes the session in a way that renews the browser's cookie.
-pub fn Visit.cookie_changed(v: Visit) -> bool {
-    if v.cookie_wanted { return true }
-    if v.remember_active && !v.switched && v.ctx.workspace_header.len() == 0 && stored_space(v.original_session) != v.active.id { return true }
-    v.shows_messages && has_arg(parse_json(v.original_session) ?? std.json.Value.Null, "_messages")
-}
-
-/// An action whose old code didn't settle the stored workspace by itself.
-pub fn Visit.as_action(mut v: Visit) {
-    v.remember_active = false
-}
-
-/// Adds a message to show on the next page.
-pub fn Visit.say(mut v: Visit, level: i64, text: str) {
+/// A success message, shown on the next page.
+pub fn Visit.say(mut v: Visit, text: str) {
     let data = v.visitor.session_data.clone()
     let items: Vec<str> = []
     for item in list_items(json_at(parse_json(data) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(item, false)) }
-    let tag = if level == 40 { "error" } else { "success" }
-    items.push(json_obj([("message", json_str(text)), ("level", json_num(level)), ("tags", json_str(tag))]))
+    items.push(json_obj([("message", json_str(text)), ("level", json_num(25)), ("tags", json_str("success"))]))
     v.visitor.session_data = json_put(data, "_messages", json_list(items))
-    v.session_forced = true
-    v.cookie_wanted = true
+}
+
+/// A problem, shown on the next page.
+pub fn Visit.say_error(mut v: Visit, text: str) {
+    let data = v.visitor.session_data.clone()
+    let items: Vec<str> = []
+    for item in list_items(json_at(parse_json(data) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(item, false)) }
+    items.push(json_obj([("message", json_str(text)), ("level", json_num(40)), ("tags", json_str("error"))]))
+    v.visitor.session_data = json_put(data, "_messages", json_list(items))
 }
 
 /// Makes another workspace the active one in the session.
 pub fn Visit.switch_to(mut v: Visit, id: i64) {
     v.visitor.session_data = json_put(v.visitor.session_data, "active_workspace_id", json_num(id))
-    v.session_forced = true
-    v.cookie_wanted = true
     v.switched = true
 }
 
-/// Replaces the session with `data`, as a workspace or project page does when it sets up its filter.
-pub fn Visit.replace_session(mut v: Visit, data: str) {
-    v.visitor.session_data = data.clone()
-    v.session_forced = true
-    v.cookie_wanted = true
-    v.switched = true
-}
-
-/// Sets a session value without renewing the cookie, as agent tokens are kept.
 pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) {
     v.visitor.session_data = json_put(v.visitor.session_data, key, value_json)
 }
 
-/// Removes a session value and gives what it held.
 pub fn Visit.take_session(mut v: Visit, key: str) -> Option<std.json.Value> {
     let found = json_find(parse_json(v.visitor.session_data) ?? std.json.Value.Null, key)
     if found is .Some(_) { v.visitor.session_data = json_without(v.visitor.session_data, key) }
     found
 }
 
-/// What to write of the session.
+/// The session as it is after this, when that is different.
+priv fn Visit.session_after(v: Visit) -> Option<str> {
+    let data = v.visitor.session_data.clone()
+    if !v.switched && vsuite.trim(v.ctx.workspace_header).len() == 0 && stored_space(data) != v.active.id { data = json_put(data, "active_workspace_id", json_num(v.active.id)) }
+    if v.shows_messages && has_arg(parse_json(data) ?? std.json.Value.Null, "_messages") { data = json_without(data, "_messages") }
+    if data == v.original_session { .None } else { .Some(data) }
+}
+
+/// What to write of the session, and its expiry two weeks on.
 pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
     let .Some(data) = v.session_after() else { return [] }
     let s = SessionRow.c()
     let key = session_key_of(v.ctx)
-    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = $data WHERE ${s.session_key} = $key"]
-}
-
-/// What a page action writes of the session: its data, and two more weeks before it expires.
-pub fn Visit.keep_session_action(v: Visit, now_iso: str) -> Vec<sql.Query> {
-    let .Some(data) = v.session_after() else { return [] }
-    let s = SessionRow.c()
-    let key = session_key_of(v.ctx)
-    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = $data, ${s.expire_date} = strftime('%Y-%m-%dT%H:%M:%S.000000Z', $now_iso, '+14 days') WHERE ${s.session_key} = $key"]
+    let sec = v.ctx.now_ms / 1000
+    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = $data, ${s.expire_date} = strftime('%Y-%m-%dT%H:%M:%S.000000Z', $sec, 'unixepoch', '+14 days') WHERE ${s.session_key} = $key"]
 }
 
 /// The browser keeps a session that changed for another two weeks.
 pub fn Visit.renew_cookie(v: Visit, mut res: cf.Response) {
-    if v.cookie_changed() { res.headers.add("set-cookie", session_cookie_header(v.ctx.origin, v.ctx.session_token, v.ctx.now_ms)) }
+    if v.session_after() is .Some(_) { res.headers.add("set-cookie", session_cookie_header(v.ctx.origin, v.ctx.session_token, v.ctx.now_ms)) }
 }
 
 pub fn Visit.person(v: Visit) -> Person {
@@ -239,13 +201,19 @@ pub fn Visit.shell(v: Visit) -> Shell {
     }
 }
 
-/// Their own workspace first, and the others by name. Projects go by name, like Postgres sorted them.
-priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
-    let spaces: Vec<ViewWorkspace> = []
-    for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
+/// The projects of their workspaces, by name, like Postgres sorted them.
+pub fn Visit.sorted_projects(v: Visit) -> Vec<MyWorkProject> {
     let projects: Vec<MyWorkProject> = []
     for p in v.projects { projects.push(MyWorkProject { id: p.id, ws_id: p.workspace_id, name: p.name.clone(), color: p.color.clone(), key: collate_key(p.name) }) }
     projects.sort_by { (a: MyWorkProject, b: MyWorkProject) -> std.Ordering => name_order(a.key, a.id, b.key, b.id) }
+    projects
+}
+
+/// Their own workspace first, and the others by name.
+priv fn Visit.sidebar(v: Visit) -> Vec<NavSpace> {
+    let spaces: Vec<ViewWorkspace> = []
+    for s in v.spaces { spaces.push(ViewWorkspace { ws_id: s.id, name: s.name.clone(), kind: s.kind.clone(), role: s.role.clone(), can_write: s.can_write() }) }
+    let projects = v.sorted_projects()
     let out: Vec<NavSpace> = []
     for s in sort_spaces(spaces) {
         let items: Vec<NavProject> = []
