@@ -38,7 +38,7 @@ const PICTURES = {
 	"my-work": { dark: true, to: (p) => go(p, "/my-work/") },
 	"my-work-later": { to: async (p) => { await go(p, "/my-work/"); await lazy(p, "later"); } },
 	"my-work-task": { to: async (p) => { await go(p, "/my-work/"); await openTask(p, 400); } },
-	"account-menu": { dark: true, to: async (p) => { await go(p, "/my-work/"); if (await p.locator("[data-sidebar-toggle]").isVisible()) await p.locator("[data-sidebar-toggle]").click(); await p.getByRole("button", { name: "Account menu" }).click(); } },
+	"account-menu": { dark: true, to: async (p) => { await go(p, "/my-work/"); const browse = p.getByRole("button", { name: "Browse" }); if (await browse.isVisible()) await browse.click(); await p.getByRole("button", { name: "Account menu" }).click(); } },
 	calendar: { dark: true, to: (p) => go(p, NOVEMBER) },
 	"calendar-everyone": { to: (p) => go(p, `${NOVEMBER}&everyone=1`) },
 	"calendar-undated": { to: async (p) => { await go(p, NOVEMBER); await lazy(p, "undated"); } },

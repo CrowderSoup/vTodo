@@ -1,54 +1,121 @@
 /// The addresses of Settings.
 namespace vtodo
 
-fn settings_login_redirect(req: cf.Request, origin: str, path: str) -> cf.Response needs { cf.Vars } {
-    let qs = cf.Request.query_string(req)
-    let full = if qs.len() > 0 { "${path}?${qs}" } else { path.clone() }
-    page_redirect("/login/?next=${cf.url_encode(full)}", origin)
+/// The request already has its answer: a refusal, a redirect or an error page.
+struct Answered { pub answer: cf.Response }
+
+pub fn settings_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
+    let ctx = page_ctx(req, origin, path, std.text.ascii_upper_str(method))?
+    try { settings_answer(ctx)? } catch { Answered { answer } => .Some(answer), _ => ? }
 }
 
-fn has_method(allow: str, method: str) -> bool {
-    for p in allow.split(",") { if p.trim() == method { return true } }
-    false
+fn settings_answer(ctx: PageCtx) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let answer = match ctx.path {
+        "/settings/" => {
+            settings_guard(ctx, ["GET", "POST"])?
+            if ctx.method == "POST" { save_profile(ctx)? } else { settings_tab(ctx, "general", "General")? }
+        },
+        "/settings/board/" => { settings_guard(ctx, ["GET"])?; settings_tab(ctx, "board", "Workspace")? },
+        "/settings/api/" => { settings_guard(ctx, ["GET"])?; settings_tab(ctx, "api", "API & Agents")? },
+        "/settings/calendar/" => { settings_guard(ctx, ["GET"])?; settings_tab(ctx, "calendar", "Integrations")? },
+        "/settings/import/" => {
+            settings_guard(ctx, ["GET", "POST"])?
+            if ctx.method == "POST" { import_tasks(ctx)? } else { page_redirect("/settings/board/", ctx.origin) }
+        },
+        "/settings/export.ics" => { settings_guard(ctx, ["GET"])?; export_tasks(ctx)? },
+        _ => {
+            let .Some(change) = settings_change(ctx.path) else { return .None }
+            settings_guard(ctx, ["POST"])?
+            save_change(ctx, change)?
+        },
+    }
+    .Some(answer)
 }
 
-/// Same site, login and method guard for a Settings page. Returns an early answer, or the session's token.
-fn settings_guard(req: cf.Request, origin: str, path: str, method: str, allow_header: str, check_methods: str) -> (Option<cf.Response>, str) needs { cf.Vars, cf.Crypto } fails { cf.BindingError } {
-    let m = std.text.ascii_upper_str(method)
-    let unsafe_m = !(m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "TRACE")
-    if unsafe_m {
-        if !from_this_site(req, origin) { return (.Some(refused_page(origin)?), "") }
-    }
-    let token = req.cookie(vsuite.session_cookie_name(origin)) ?? ""
-    if token.len() == 0 {
-        return (.Some(settings_login_redirect(req, origin, path)), "")
-    }
-    if m == "OPTIONS" {
-        let r = html_page(200, "", origin, true)
-        r.headers.set("allow", allow_header)
-        return (.Some(r), token.clone())
-    }
-    let method_ok = if m == "HEAD" { has_method(check_methods, "GET") } else { has_method(check_methods, m) }
-    if !method_ok {
-        let r = html_page(405, "", origin, true)
-        r.headers.set("allow", allow_header)
-        return (.Some(r), token)
-    }
-    (.None, token)
+/// Lets a request through that is sent from this site, signed in and one of `methods`.
+fn settings_guard(ctx: PageCtx, methods: Vec<str>) needs { cf.Vars, cf.Crypto } fails { Answered, cf.BindingError } {
+    let method = ctx.method
+    let safe = method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+    if !safe && !from_this_site(ctx.req, ctx.origin) { fail Answered { answer: refused_page(ctx.origin)? } }
+    if ctx.session_token.len() == 0 { fail Answered { answer: page_login_redirect(ctx) } }
+    if methods.contains(if method == "HEAD" { "GET" } else { method }) { return }
+    let res = html_page(if method == "OPTIONS" { 200 } else { 405 }, "", ctx.origin, true)
+    res.headers.set("allow", "${std.text.join(methods, ", ")}${if methods.contains("GET") { ", HEAD" } else { "" }}, OPTIONS")
+    fail Answered { answer: res }
 }
 
-fn today_from_ms(tz: str, now_ms: i64) -> str needs { cf.Intl } fails { cf.BindingError } {
-    let mut_tz = tz.clone()
-    if mut_tz.len() == 0 { mut_tz = "UTC" }
-    try { today_in(mut_tz, now_ms)? } catch { _ => "1970-01-01" }
+/// What the object answered, for a person who is signed in and may do this.
+fn settings_call(ctx: PageCtx, operation: str, args: Vec<(str, str)>) -> std.json.Value needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let all = args.clone()
+    all.push(("token", json_str(ctx.session_token)))
+    all.push(("now_iso", json_str(request_time(ctx.req))))
+    let .Some(v) = parse_json(Data.call(operation, json_obj(all))?) else {
+        fail Answered { answer: html_page(500, error_page(), ctx.origin, false) }
+    }
+    if !says(v, "auth") { fail Answered { answer: page_login_redirect(ctx) } }
+    if says(v, "forbidden") { fail Answered { answer: html_page(403, forbidden_page(), ctx.origin, true) } }
+    v
 }
 
-fn settings_page_args(token: str, page: str, now_iso: str, workspace_header: str, admin_emails: str) -> str {
-    json_obj([
-        ("token", json_str(token)), ("page", json_str(page)), ("now_iso", json_str(now_iso)),
-        ("workspace_header", json_str(workspace_header)), ("admin_emails", json_str(admin_emails)),
-        ("query", json_str("")),
-    ])
+fn says(v: std.json.Value, key: str) -> bool { value_bool(json_at(v, key)) ?? false }
+
+/// Goes on to `address`, with the session's cookie renewed.
+fn settings_go(ctx: PageCtx, address: str) -> cf.Response needs { cf.Vars } {
+    let res = page_redirect(address, ctx.origin)
+    res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
+    res
+}
+
+/// Goes to `address`, which shows `problem` once.
+fn settings_problem(ctx: PageCtx, address: str, problem: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let message = json_obj([("message", json_str(problem)), ("level", json_num(40)), ("tags", json_str("error"))])
+    settings_call(ctx, "flash_message", [("messages_json", json_str(json_list([message])))])?
+    settings_go(ctx, address)
+}
+
+/// A page of Settings inside the frame. `body` draws what the operation `settings_page` answered for `page`.
+fn settings_page_of(ctx: PageCtx, page: str, tab: str, title: str, body: (Settings, Person, mut web.View<()>) -> ()) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let v = settings_call(ctx, "settings_page", [
+        ("page", json_str(page)), ("workspace_header", json_str(ctx.workspace_header)),
+        ("admin_emails", json_str(cf.Vars.get("ADMIN_EMAILS") ?? "")), ("query", json_str("")),
+    ])?
+    if !says(v, "ok") {
+        if i64_arg(v, "status", 500) == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
+        return html_page(500, error_page(), ctx.origin, false)
+    }
+    let shell: Shell = read_as(json_at(v, "shell"))?
+    let person: Person = read_as(json_at(v, "user"))?
+    let of = settings_of(json_at(v, "settings"), person.timezone, request_time(ctx.req), ctx.now_ms)?
+    let html = app_page(ctx, "$title — vTodo", shell, person, "page-settings") { v =>
+        settings_view(tab, shell.is_site_admin, mut v) { v => body(of, person, mut v) }
+    }
+    let res = html_page(200, html, ctx.origin, true)
+    renew_session_cookie(ctx, v, mut res)
+    res
+}
+
+fn settings_tab(ctx: PageCtx, tab: str, title: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    settings_page_of(ctx, "settings_$tab", tab, title) { of, person, v =>
+        match tab {
+            "board" => workspace_view(of, mut v),
+            "api" => api_view(of, mut v),
+            "calendar" => integrations_view(of, mut v),
+            _ => general_view(of, person, mut v),
+        }
+    }?
+}
+
+fn save_profile(ctx: PageCtx) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let form = form_text(ctx.req)
+    settings_call(ctx, "profile_update", [
+        ("display_name", json_str(cf.form_param(form, "display_name") ?? "")), ("timezone", json_str(cf.form_param(form, "timezone") ?? "")),
+    ])?
+    settings_go(ctx, "/settings/")
+}
+
+/// The day that it is for a person in `tz`.
+pub fn today_from_ms(tz: str, now_ms: i64) -> str needs { cf.Intl } fails { cf.BindingError } {
+    try { today_in(or_else(tz, "UTC"), now_ms)? } catch { _ => "1970-01-01" }
 }
 
 /// What the object answered with, and its moments in words. `tz` is the person's time zone.
@@ -71,281 +138,20 @@ fn connected_in_words(rows: Vec<Connected>, tz: str, today: str, now: str) -> Ve
     out
 }
 
-fn serve_settings_page(ctx: PageCtx, now_iso: str, tab: str) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { cf.BindingError } {
-    let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
-    let args = settings_page_args(ctx.session_token, "settings_$tab", now_iso, ctx.workspace_header, admin_emails)
-    let out = Data.call("settings_page", args)?
-    let .Some(v) = parse_json(out) else { return html_page(500, error_page(), ctx.origin, false) }
-    if !(value_bool(json_at(v, "auth")) ?? false) {
-        return settings_login_redirect(ctx.req, ctx.origin, ctx.path)
-    }
-    if !(value_bool(json_at(v, "ok")) ?? false) {
-        let status = i64_arg(v, "status", 500)
-        if status == 404 { return html_page(404, not_found_page(), ctx.origin, true) }
-        return html_page(500, error_page(), ctx.origin, false)
-    }
-    let shell: Shell = read_as(json_at(v, "shell"))?
-    let person: Person = read_as(json_at(v, "user"))?
-    let of = settings_of(json_at(v, "settings"), person.timezone, now_iso, ctx.now_ms)?
-    let title = match tab { "board" => "Workspace", "api" => "API & Agents", "calendar" => "Integrations", _ => "General" }
-    let html = app_page(ctx, "$title — vTodo", shell, person, "page-settings") { v =>
-        settings_view(tab, shell.is_site_admin, mut v) { v =>
-            match tab {
-                "board" => workspace_view(of, mut v),
-                "api" => api_view(of, mut v),
-                "calendar" => integrations_view(of, mut v),
-                _ => general_view(of, person, mut v),
-            }
-        }
-    }
-    let res = html_page(200, html, ctx.origin, true)
-    if value_bool(json_at(parse_json(out) ?? std.json.Value.Null, "session_changed")) ?? false {
-        res.headers.add("set-cookie", session_cookie_header(ctx.origin, ctx.session_token, ctx.now_ms))
-    }
-    res
-}
-
-fn id_between(path: str, prefix: str, suffix: str) -> Option<i64> {
-    if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
-    if path.len() <= prefix.len() + suffix.len() { return .None }
-    let mid = path[prefix.len()..path.len() - suffix.len()].clone()
-    if mid.len() == 0 || mid.len() > 18 { return .None }
-    for i in 0..mid.len() {
-        let c = mid.byte(i)
-        if c < 48 || c > 57 { return .None }
-    }
-    let n: i64 = try { std.num.parse_i64(mid)? } catch { _ => return .None }
-    .Some(n)
-}
-
-fn is_signed_in(v: std.json.Value) -> bool { value_bool(json_at(v, "auth")) ?? false }
-fn is_ok_answer(v: std.json.Value) -> bool { value_bool(json_at(v, "ok")) ?? false }
-
-pub fn settings_route(req: cf.Request, origin: str, path: str, method_in: str, now_iso: str, now_epoch: i64, now_ms: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let method = std.text.ascii_upper_str(method_in)
-
-    // ---- pages -----------------------------------------------------------------------------
-    if path == "/settings/" || path == "/settings/board/" || path == "/settings/api/" || path == "/settings/calendar/" {
-        let (early, token) = settings_guard(req.clone(), origin.clone(), path.clone(), method.clone(), "GET, POST, HEAD, OPTIONS", if path == "/settings/" { "GET,POST" } else { "GET" })?;
-        if early is .Some(er) { return .Some(er) }
-        if path == "/settings/" && method == "POST" {
-            let body = form_text(req)
-            let display = cf.form_param(body, "display_name") ?? ""
-            let tzname = cf.form_param(body, "timezone") ?? ""
-            let args = json_obj([
-                ("token", json_str(token)), ("now_iso", json_str(now_iso)),
-                ("display_name", json_str(display)), ("timezone", json_str(tzname)),
-            ])
-            let out = Data.call("profile_update", args)?
-            let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin, false)) }
-            if !is_signed_in(v) { return .Some(settings_login_redirect(req, origin, path)) }
-            let res = page_redirect("/settings/", origin)
-            res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms))
-            return .Some(res)
-        }
-        let tab = match path { "/settings/board/" => "board", "/settings/api/" => "api", "/settings/calendar/" => "calendar", _ => "general" }
-        return .Some(serve_settings_page(page_ctx(req, origin, path, method)?, now_iso, tab)?)
-    }
-
-    if path == "/settings/import/" {
-        let (early, token) = settings_guard(req, origin, path, method, "GET, POST, HEAD, OPTIONS", "GET,POST")?;
-        if early is .Some(er) { return .Some(er) }
-        if method == "GET" || method == "HEAD" {
-            return .Some(page_redirect("/settings/board/", origin))
-        }
-        // Ensure write access first, so a viewer gets 403 before the file is read.
-        let chk_args = json_obj([("token", json_str(token)), ("now_iso", json_str(now_iso))])
-        let chk_out = Data.call("settings_session_check", chk_args)?
-        let .Some(ck) = parse_json(chk_out) else { return .Some(html_page(500, error_page(), origin, false)) }
-        if !is_signed_in(ck) { return .Some(settings_login_redirect(req, origin, path)) }
-        if value_bool(json_at(ck, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
-        let tz = str_arg(ck, "tz", "UTC")
-        let ct_raw = req.header("content-type") ?? ""
-        let ct = std.text.ascii_lower_str(ct_raw)
-        let body = req.text()
-        let confirm = (cf.form_param(body, "confirm") ?? "") == "1"
-        let mut_text = ""
-        let mut_filename = ""
-        let mut_err = ""
-        if confirm {
-            mut_text = cf.form_param(body, "ics") ?? ""
-            mut_filename = cf.form_param(body, "filename") ?? ""
-        } else {
-            let boundary = content_type_param(ct_raw, "boundary")
-            let mut_utf8_ok = true
-            try { let _ = std.text.from_utf8(req.body)? } catch { _ => mut_utf8_ok = false }
-            if !mut_utf8_ok {
-                mut_err = "That file isn't UTF-8 text, so it can't be an .ics file."
-            } else if boundary.len() == 0 {
-                mut_err = "Choose an .ics file to import."
-            } else {
-                let parts = text_form_parts(body, boundary)
-                let fopt = form_file(parts, "file")
-                if fopt is .Some(fp) {
-                    let fsize = std.bytes.of_str(fp.text).len().to_i64()
-                    mut_filename = fp.filename.clone()
-                    if fsize > 2097152 {
-                        mut_err = "That file is too big. The limit is 2 MB."
-                    } else {
-                        let ft = if fp.text.starts_with("\u{feff}") { fp.text[3..fp.text.len()].clone() } else { fp.text.clone() }
-                        mut_text = ft
-                    }
-                } else {
-                    mut_err = "Choose an .ics file to import."
-                }
-            }
-        }
-        let mut_fail = mut_err.len() > 0
-        if !mut_fail {
-            let parsed = try { ical_parse(mut_text, tz)? } catch { _ => "{\"ok\":false}" }
-            let pv = parse_json(parsed) ?? std.json.Value.Null
-            if pv is .Null { mut_fail = true; mut_err = "That isn't an iCalendar (.ics) file." }
-            if !mut_fail {
-                let pok = value_bool(json_at(pv, "ok")) ?? false
-                if !pok {
-                    mut_fail = true
-                    mut_err = "That isn't an iCalendar (.ics) file."
-                } else if !confirm {
-                    let items_json = json_encode_value(json_at(pv, "items"), false)
-                    let warnings_json = json_encode_value(json_at(pv, "warnings"), false)
-                    let iargs = json_obj([
-                        ("token", json_str(token)), ("now_iso", json_str(now_iso)),
-                        ("dry_run", json_bool(true)), ("items_json", json_str(items_json)),
-                        ("warnings_json", json_str(warnings_json)), ("filename", json_str(mut_filename)),
-                    ])
-                    let iout = Data.call("web_import", iargs)?
-                    let .Some(iv) = parse_json(iout) else { return .Some(html_page(500, error_page(), origin, false)) }
-                    if !is_signed_in(iv) { return .Some(settings_login_redirect(req, origin, path)) }
-                    if value_bool(json_at(iv, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
-                    if !(is_ok_answer(iv)) {
-                        mut_fail = true
-                        mut_err = "That isn't an iCalendar (.ics) file."
-                    } else {
-                        let result_raw = str_arg(iv, "result", "{}")
-                        let rv = parse_json(result_raw) ?? std.json.Value.Null
-                        let admin_emails = cf.Vars.get("ADMIN_EMAILS") ?? ""
-                        let page_args = settings_page_args(token.clone(), "settings_import", now_iso.clone(), req.header("x-workspace-id") ?? "", admin_emails)
-                        let page_out = Data.call("settings_page", page_args)?
-                        let .Some(pv2) = parse_json(page_out) else { return .Some(html_page(500, error_page(), origin, false)) }
-                        if !is_signed_in(pv2) { return .Some(settings_login_redirect(req, origin, path)) }
-                        let shell: Shell = read_as(json_at(pv2, "shell"))?
-                        let person: Person = read_as(json_at(pv2, "user"))?
-                        let ctx = page_ctx(req, origin, path, method)?
-                        let of = settings_of(json_at(pv2, "settings"), person.timezone, now_iso, now_ms)?
-                        let preview: ImportPreview = read_as(rv)?
-                        let html = app_page(ctx, "Import preview — vTodo", shell, person, "page-settings") { v =>
-                            settings_view("board", shell.is_site_admin, mut v) { v => import_view(preview, mut_filename, mut_text, of, mut v) }
-                        }
-                        let res = html_page(200, html, origin, true)
-                        if value_bool(json_at(pv2, "session_changed")) ?? false {
-                            res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms))
-                        }
-                        return .Some(res)
-                    }
-                } else {
-                    // confirm: apply the import
-                    let items_json = json_encode_value(json_at(pv, "items"), false)
-                    let warnings_json = json_encode_value(json_at(pv, "warnings"), false)
-                    let iargs = json_obj([
-                        ("token", json_str(token)), ("now_iso", json_str(now_iso)),
-                        ("dry_run", json_bool(false)), ("items_json", json_str(items_json)),
-                        ("warnings_json", json_str(warnings_json)), ("filename", json_str(mut_filename)),
-                    ])
-                    let iout = Data.call("web_import", iargs)?
-                    let .Some(iv) = parse_json(iout) else { return .Some(html_page(500, error_page(), origin, false)) }
-                    if !is_signed_in(iv) { return .Some(settings_login_redirect(req, origin, path)) }
-                    if value_bool(json_at(iv, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
-                    if !(is_ok_answer(iv)) {
-                        mut_fail = true
-                        mut_err = "That isn't an iCalendar (.ics) file."
-                    } else {
-                        let res = page_redirect("/settings/board/", origin)
-                        if value_bool(json_at(iv, "session_changed")) ?? false {
-                            res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms))
-                        }
-                        return .Some(res)
-                    }
-                }
-            }
-        }
-        if mut_fail {
-            let msgs = json_obj([("message", json_str(mut_err)), ("level", json_num(40)), ("tags", json_str("error"))])
-            let fargs = json_obj([
-                ("token", json_str(token)), ("now_iso", json_str(now_iso)),
-                ("messages_json", json_str(json_list([msgs]))),
-            ])
-            let fout = Data.call("flash_message", fargs)?
-            let .Some(fv) = parse_json(fout) else { return .Some(html_page(500, error_page(), origin, false)) }
-            if !is_signed_in(fv) { return .Some(settings_login_redirect(req, origin, path)) }
-            let res = page_redirect("/settings/board/", origin)
-            res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms))
-            return .Some(res)
-        }
-        return .Some(page_redirect("/settings/board/", origin))
-    }
-
-    if path == "/settings/export.ics" {
-        let (early, token) = settings_guard(req, origin, path, method, "GET, HEAD, OPTIONS", "GET")?;
-        if early is .Some(er) { return .Some(er) }
-        let args = json_obj([("token", json_str(token)), ("now_iso", json_str(now_iso))])
-        let out = Data.call("web_export", args)?
-        let .Some(v) = parse_json(out) else { return .Some(html_page(500, error_page(), origin, false)) }
-        if !is_signed_in(v) { return .Some(settings_login_redirect(req, origin, path)) }
-        if !(is_ok_answer(v)) { return .Some(html_page(404, not_found_page(), origin, true)) }
-        let rv = json_at(v, "result")
-        let ws_name = str_of(rv, "workspace_name")
-        let zone = str_arg(v, "timezone", "UTC")
-        let mut_tz = zone.clone()
-        if mut_tz.len() == 0 { mut_tz = "UTC" }
-        let today = today_from_ms(mut_tz, now_ms)?
-        let mut_tasks: Vec<std.json.Value> = []
-        let tv = json_at(rv, "tasks")
-        if tv is .List { items: xs } { for i in 0..xs.len() { mut_tasks.push(xs[i].clone()) } }
-        let body = ical_render(mut_tasks, mut_tz, today)
-        let mut_slug = slugify(ws_name)
-        if mut_slug.len() == 0 { mut_slug = "tasks" }
-        let res = text_page(200, body, "text/calendar; charset=utf-8", origin, true, true, "")
-        res.headers.set("content-disposition", "attachment; filename=\"vtodo-${mut_slug}-${today}.ics\"")
-        return .Some(res)
-    }
-
-    let .Some(change) = settings_change(path) else { return .None }
-    let (early, token) = settings_guard(req, origin, path, method, "POST, OPTIONS", "POST")?
-    if early is .Some(answer) { return .Some(answer) }
-    let form = form_text(req)
-    let args: Vec<(str, str)> = [("token", json_str(token)), ("now_iso", json_str(now_iso)), ("pk", json_num(change.id))]
-    for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form.clone(), name) ?? ""))) }
+fn save_change(ctx: PageCtx, change: SettingsChange) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Intl } fails { Answered, cf.BindingError } {
+    let form = form_text(ctx.req)
+    let args: Vec<(str, str)> = [("pk", json_num(change.id))]
+    for name in change.inputs { args.push((name.clone(), json_str(cf.form_param(form, name) ?? ""))) }
     if change.field_form {
         args.push(("ask_reason", json_bool((cf.form_param(form, "ask_reason") ?? "") == "1")))
-        for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form.clone(), name)))) }
+        for name in ["name", "options"] { args.push(("has_$name", json_bool(has_form_field(form, name)))) }
     }
-    let .Some(v) = parse_json(Data.call(change.operation, json_obj(args))?) else { return .Some(html_page(500, error_page(), origin, false)) }
-    if !is_signed_in(v) { return .Some(settings_login_redirect(req, origin, path)) }
-    if value_bool(json_at(v, "forbidden")) ?? false { return .Some(html_page(403, forbidden_page(), origin, true)) }
-    if value_bool(json_at(v, "not_found")) ?? false { return .Some(html_page(404, not_found_page(), origin, true)) }
-    if value_bool(json_at(v, "invalid")) ?? false { return .Some(html_page(422, "", origin, true)) }
-    let mut_changed = value_bool(json_at(v, "session_changed")) ?? false
-    if str_arg(v, "new_token", "").len() > 0 { mut_changed = true }
-    let operation = change.operation.clone()
-    let error = if operation == "settings_agent_create" || operation == "settings_agent_rename" {
-        str_arg(v, "agent_error", "")
-    } else if operation.starts_with("settings_field_") {
-        str_arg(v, "error", "")
-    } else { "" }
-    if error.len() > 0 {
-        let msgs = json_obj([("message", json_str(error)), ("level", json_num(40)), ("tags", json_str("error"))])
-        let fargs = json_obj([
-            ("token", json_str(token)), ("now_iso", json_str(now_iso)),
-            ("messages_json", json_str(json_list([msgs]))),
-        ])
-        let fout = Data.call("flash_message", fargs)?
-        let .Some(fv) = parse_json(fout) else { return .Some(html_page(500, error_page(), origin, false)) }
-        if !is_signed_in(fv) { return .Some(settings_login_redirect(req, origin, path)) }
-        mut_changed = true
-    }
-    let res = page_redirect(change.section, origin)
-    if mut_changed { res.headers.add("set-cookie", session_cookie_header(origin, token, now_ms)) }
-    .Some(res)
+    let v = settings_call(ctx, change.operation, args)?
+    if says(v, "not_found") { return html_page(404, not_found_page(), ctx.origin, true) }
+    if says(v, "invalid") { return html_page(422, "", ctx.origin, true) }
+    let problem = str_arg(v, "error", "")
+    if problem.len() > 0 { return settings_problem(ctx, change.section, problem)? }
+    if session_changed(v) { settings_go(ctx, change.section) } else { page_redirect(change.section, ctx.origin) }
 }
 
 /// A form in Settings: what it calls in the object, and the section it goes back to.
@@ -383,4 +189,17 @@ fn has_form_field(body: str, key: str) -> bool {
         if k == key { return true }
     }
     false
+}
+
+fn id_between(path: str, prefix: str, suffix: str) -> Option<i64> {
+    if !path.starts_with(prefix) || !path.ends_with(suffix) { return .None }
+    if path.len() <= prefix.len() + suffix.len() { return .None }
+    let mid = path[prefix.len()..path.len() - suffix.len()].clone()
+    if mid.len() == 0 || mid.len() > 18 { return .None }
+    for i in 0..mid.len() {
+        let c = mid.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let n: i64 = try { std.num.parse_i64(mid)? } catch { _ => return .None }
+    .Some(n)
 }

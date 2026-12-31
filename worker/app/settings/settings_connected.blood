@@ -73,38 +73,12 @@ fn social_label(provider: str) -> str {
     provider.clone()
 }
 
-fn social_item(provider: str) -> str {
-    json_obj([("provider", json_str(provider)), ("label", json_str(social_label(provider)))])
-}
-
+/// Each kind of account once, Google first.
 fn social_accounts_json(o: cf.Durable, uid: i64) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
     let c = SocialAccountRow.c()
-    let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.provider} FROM ${SocialAccountRow.table()} WHERE ${c.user_id} = $uid ORDER BY ${c.id}")?
-    let providers: Vec<str> = []
-    for p in rows {
-        let seen = false
-        for x in providers.clone() { if x == p { seen = true } }
-        if !seen { providers.push(p.clone()) }
-    }
-    let out: Vec<str> = []
-    let has_google = false
-    for p in providers.clone() { if p == "google" { has_google = true } }
-    if has_google { out.push(social_item("google")) }
-    let rest: Vec<str> = []
-    for p in providers { if p != "google" { rest.push(p.clone()) } }
-    while rest.len() > 0 {
-        let best: u64 = 0
-        for i in 1..rest.len() {
-            if rest[i] < rest[best] { best = i }
-        }
-        out.push(social_item(rest[best].clone()))
-        let next: Vec<str> = []
-        for i in 0..rest.len() {
-            if i != best { next.push(rest[i].clone()) }
-        }
-        rest = next
-    }
-    json_list(out)
+    let google = "google"
+    let rows: Vec<str> = sql.column<str>(sql"SELECT ${c.provider} FROM ${SocialAccountRow.table()} WHERE ${c.user_id} = $uid GROUP BY ${c.provider} ORDER BY ${c.provider} <> $google, ${c.provider}")?
+    json_list([json_obj([("provider", json_str(rows[i])), ("label", json_str(social_label(rows[i])))]) for i in 0..rows.len()])
 }
 
 fn calendar_settings_json(o: cf.Durable, w: SettingsWorkspace) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
@@ -139,7 +113,7 @@ pub fn settings_device_revoke(o: cf.Durable, args_json: str) -> str needs { sql.
     let auth = site_visitor(o, args.token, args.now_iso, "")?
     if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
     let _ = delete_device_token(args.pk, auth.uid)?
-    json_obj([("ok", "true"), ("auth", "true"), ("devices", devices_json(o, auth.uid)?), ("tz", json_str(user_tz(o, auth.uid)?))])
+    settings_done("")
 }
 
 fn refresh_token_ids_for_app(uid: i64, app_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
@@ -179,9 +153,5 @@ pub fn settings_oauth_revoke(o: cf.Durable, args_json: str) -> str needs { sql.D
     if app_client_id(args.pk)? is .Some(client_id) {
         let _ = delete_device_grants(auth.uid, client_id)?
     }
-    json_obj([
-        ("ok", "true"), ("auth", "true"),
-        ("oauth_apps", oauth_apps_json(o, auth.uid, args.now_iso)?),
-        ("tz", json_str(user_tz(o, auth.uid)?)),
-    ])
+    settings_done("")
 }

@@ -45,7 +45,7 @@ test("the phone's Browse sheet opens, closes, and Search focuses the search box"
 	const sidebar = page.locator("#sidebar");
 	const search = page.locator("[data-sidebar-search]");
 	await expect(sidebar).toBeHidden();
-	await page.locator("[data-sidebar-toggle]").click();
+	await page.getByRole("button", { name: "Browse" }).click();
 	await expect(sidebar).toBeVisible();
 	await page.keyboard.press("Escape");
 	await expect(sidebar).toBeHidden();

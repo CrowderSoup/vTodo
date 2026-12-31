@@ -105,6 +105,12 @@ fn settings_test_set_calendar(uid: i64, calendar_id: str, active: bool, synced: 
     let _ = sql"UPDATE ${GoogleConnectionRow.table()} SET ${c.calendar_id} = $calendar_id, ${c.is_active} = $active, ${c.last_synced_at} = $synced, ${c.last_sync_error} = $error WHERE ${c.user_id} = $uid".exec()?
 }
 
+/// What a page of Settings loads for the person with this session.
+fn settings_test_page(token: str, page: str) -> std.json.Value needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let info = settings_session(cf.Durable {}, token, SETTINGS_TESTS_NOW)?
+    settings_test_value(settings_payload(cf.Durable {}, info, page, SETTINGS_TESTS_NOW)?)
+}
+
 test "a profile, its tokens and agents keep their rules" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, MemoryStorage, NobodyListens } {
         workspaces_test_tables()?
@@ -165,13 +171,12 @@ test "a profile, its tokens and agents keep their rules" {
         assert !(value_bool(json_at(settings_test_value(not_logged), "auth")) ?? true)
 
         // The API token is created once, kept, and replaced on regenerate.
-        let got = api_token_get(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW))]))?
-        let token1 = str_arg(settings_test_value(got), "api_token", "")
+        let token1 = str_arg(settings_test_page("tok-ada", "settings_api")?, "api_token", "")
         assert token1.len() == 40
-        let got_again = api_token_get(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW))]))?
-        assert str_arg(settings_test_value(got_again), "api_token", "") == token1
+        assert str_arg(settings_test_page("tok-ada", "settings_api")?, "api_token", "") == token1
         let regen = api_token_regen(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW))]))?
-        let token2 = str_arg(settings_test_value(regen), "api_token", "")
+        assert settings_test_ok(regen)
+        let token2 = str_arg(settings_test_page("tok-ada", "settings_api")?, "api_token", "")
         assert token2.len() == 40 && token2 != token1
         let check = settings_session_check(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW))]))?
         assert value_bool(json_at(settings_test_value(check), "ok")) ?? false
@@ -180,10 +185,14 @@ test "a profile, its tokens and agents keep their rules" {
 
         // Agents belong to a person; an agent can't make agents of its own.
         let empty_name = settings_agent_create(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("name", json_str(" "))]))?
-        assert str_arg(settings_test_value(empty_name), "agent_error", "") == "Give the agent a name."
+        assert settings_test_error(empty_name) == "Give the agent a name."
         let made = settings_agent_create(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("name", json_str("Spotter"))]))?
-        assert settings_test_ok(made) && str_arg(settings_test_value(made), "new_token_agent", "") == "Spotter"
-        let made_agents = list_items(json_at(settings_test_value(made), "agents"))
+        assert settings_test_ok(made)
+        // The next page shows its token, and only that one.
+        let .Some(shown) = take_agent_token(cf.Durable {}, "tok-ada", SETTINGS_TESTS_NOW)? else { assert false }
+        assert shown.agent == "Spotter" && shown.token.len() > 20
+        assert take_agent_token(cf.Durable {}, "tok-ada", SETTINGS_TESTS_NOW)? is .None
+        let made_agents = list_items(json_at(settings_test_page("tok-ada", "settings_api")?, "agents"))
         assert made_agents.len() == 1 && str_arg(made_agents[0].clone(), "name", "") == "Spotter"
         let agent_id = i64_arg(made_agents[0].clone(), "id", 0)
         let api_page = settings_test_value(settings_payload(cf.Durable {}, info, "settings_api", SETTINGS_TESTS_NOW)?)
@@ -191,17 +200,19 @@ test "a profile, its tokens and agents keep their rules" {
         assert api_agents.len() == 1 && str_arg(api_agents[0].clone(), "name", "") == "Spotter"
         settings_test_login(agent_id, "tok-spotter", 0)?
         let nested = settings_agent_create(cf.Durable {}, json_obj([("token", json_str("tok-spotter")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("name", json_str("Sub"))]))?
-        assert str_arg(settings_test_value(nested), "agent_error", "") == "An agent can't have agents of its own."
+        assert settings_test_error(nested) == "An agent can't have agents of its own."
         let renamed = settings_agent_rename(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(agent_id)), ("name", json_str("Spot"))]))?
-        assert str_arg(settings_test_value(renamed), "agent_error", "") == ""
-        let renamed_agents = list_items(json_at(settings_test_value(renamed), "agents"))
+        assert settings_test_error(renamed) == ""
+        let renamed_agents = list_items(json_at(settings_test_page("tok-ada", "settings_api")?, "agents"))
         assert renamed_agents.len() == 1 && str_arg(renamed_agents[0].clone(), "name", "") == "Spot"
         let missing = settings_agent_rename(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(99999)), ("name", json_str("X"))]))?
         assert value_bool(json_at(settings_test_value(missing), "not_found")) ?? false
         let fresh = settings_agent_token(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(agent_id))]))?
-        assert settings_test_ok(fresh) && str_arg(settings_test_value(fresh), "new_token_agent", "") == "Spot"
+        assert settings_test_ok(fresh)
+        let .Some(replaced) = take_agent_token(cf.Durable {}, "tok-ada", SETTINGS_TESTS_NOW)? else { assert false }
+        assert replaced.agent == "Spot" && replaced.token != shown.token
         let deleted = settings_agent_delete(cf.Durable {}, json_obj([("token", json_str("tok-ada")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(agent_id))]))?
-        assert list_items(json_at(settings_test_value(deleted), "agents")).len() == 0
+        assert list_items(json_at(settings_test_page("tok-ada", "settings_api")?, "agents")).len() == 0
         assert PersonRow.find(agent_id)? is .None
         let _ = new_device
     }
@@ -287,7 +298,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
         assert value_bool(json_at(settings_test_value(other_color), "not_found")) ?? false
         let colored = settings_status_color(cf.Durable {}, json_obj([("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(status_id)), ("color", json_str("#ff0000"))]))?
         assert settings_test_ok(colored)
-        let colored_list = list_items(json_at(settings_test_value(colored), "statuses"))
+        let colored_list = list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "statuses"))
         assert str_of(colored_list[0].clone(), "color") == "#ff0000"
 
         let viewer_create = settings_field_create(cf.Durable {}, json_obj([
@@ -300,7 +311,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
             ("name", json_str("Status")), ("kind", json_str("select")), ("options", json_str("Todo, Doing, Done")),
         ]))?
         assert settings_test_error(created_field) == ""
-        let field_list = list_items(json_at(settings_test_value(created_field), "fields"))
+        let field_list = list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "fields"))
         assert field_list.len() == 4
         let field_id = i64_arg(field_list[3].clone(), "id", 0)
         assert str_of(field_list[3].clone(), "name") == "Status"
@@ -326,7 +337,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
             ("has_options", json_bool(true)), ("options", json_str("One, Two")), ("ask_reason", json_bool(true)),
         ]))?
         assert settings_test_error(updated_field) == ""
-        let after_update = list_items(json_at(settings_test_value(updated_field), "fields"))
+        let after_update = list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "fields"))
         assert str_of(after_update[3].clone(), "name") == "Stage" && bool_of(after_update[3].clone(), "ask_reason")
         let missing_field = settings_field_update(cf.Durable {}, json_obj([
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(99999)),
@@ -338,7 +349,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(field_id)), ("direction", json_str("up")),
         ]))?
         assert settings_test_error(moved) == ""
-        let after_move = list_items(json_at(settings_test_value(moved), "fields"))
+        let after_move = list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "fields"))
         let ids: Vec<i64> = []
         for row in after_move { ids.push(i64_arg(row, "id", 0)) }
         let old_index = before_move.index_of(field_id) ?? 0
@@ -352,7 +363,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(field_id)),
         ]))?
         assert settings_test_error(deleted_field) == ""
-        assert list_items(json_at(settings_test_value(deleted_field), "fields")).len() == 3
+        assert list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "fields")).len() == 3
         let deleted_missing = settings_field_delete(cf.Durable {}, json_obj([
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(field_id)),
         ]))?
@@ -361,7 +372,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("preset", json_str("household")),
         ]))?
         assert settings_test_error(preset) == ""
-        assert list_items(json_at(settings_test_value(preset), "fields")).len() == 4
+        assert list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "fields")).len() == 4
         let preset_again = settings_field_preset(cf.Durable {}, json_obj([
             ("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("preset", json_str("household")),
         ]))?
@@ -381,7 +392,7 @@ test "workspace settings keep statuses, fields, saved views and fold targets in 
         assert value_bool(json_at(settings_test_value(wrong_ws), "not_found")) ?? false
         let deleted_view = saved_view_delete(cf.Durable {}, json_obj([("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(zeta_id))]))?
         assert settings_test_ok(deleted_view)
-        let remaining_views = list_items(json_at(settings_test_value(deleted_view), "saved_filters"))
+        let remaining_views = list_items(json_at(settings_test_page("tok-ada-ws", "settings_board")?, "saved_filters"))
         assert remaining_views.len() == 1 && str_of(remaining_views[0].clone(), "name") == "Alpha view"
         let missing_view = saved_view_delete(cf.Durable {}, json_obj([("token", json_str("tok-ada-ws")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(zeta_id))]))?
         assert value_bool(json_at(settings_test_value(missing_view), "not_found")) ?? false
@@ -413,7 +424,7 @@ test "connected apps revoke, devices sign out, and the calendar connection repor
         let other = settings_test_add_device(1002, "Other", "2026-01-03T00:00:00Z", .None)?
         let revoked = settings_device_revoke(cf.Durable {}, json_obj([("token", json_str("tok-ada-c")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(d1))]))?
         assert settings_test_ok(revoked)
-        let left_devices = list_items(json_at(settings_test_value(revoked), "devices"))
+        let left_devices = list_items(json_at(settings_test_page("tok-ada-c", "settings_general")?, "devices"))
         assert left_devices.len() == 1 && i64_arg(left_devices[0].clone(), "id", 0) == d2
         assert DeviceKeyRow.find(d1)? is .None
         assert DeviceKeyRow.find(other)? is .Some(_)
@@ -427,7 +438,7 @@ test "connected apps revoke, devices sign out, and the calendar connection repor
         let _ = settings_test_add_refresh(kept_app, kept_access, 1001, "refresh-kept", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", .None)?
         let unlinked = settings_oauth_revoke(cf.Durable {}, json_obj([("token", json_str("tok-ada-c")), ("now_iso", json_str(SETTINGS_TESTS_NOW)), ("pk", json_num(app))]))?
         assert settings_test_ok(unlinked)
-        let apps_after = list_items(json_at(settings_test_value(unlinked), "oauth_apps"))
+        let apps_after = list_items(json_at(settings_test_page("tok-ada-c", "settings_general")?, "oauth_apps"))
         assert apps_after.len() == 1 && str_arg(apps_after[0].clone(), "name", "") == "Kept"
         let .Some(refresh_row) = RefreshTokenRow.find(refresh)? else { assert false }
         assert refresh_row.revoked is .Some(_)

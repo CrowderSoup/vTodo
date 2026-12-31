@@ -125,29 +125,19 @@ pub fn settings_page(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.St
         ws_name: str_of(aws, "name"), ws_kind: str_of(aws, "kind"),
         role: role.as_str(), can_admin: can_admin, can_write: can_write,
     }
-    let extra = settings_payload(o, w, args.page, args.now_iso)?
-    let mut_extra = extra.clone()
-    let mut_changed = false
+    let settings = settings_payload(o, w, args.page, args.now_iso)?
     if args.page == "settings_api" {
-        let sess = settings_session(o, args.token, args.now_iso)?
-        if sess.logged {
-            if json_find(parse_json(sess.raw) ?? std.json.Value.Null, "_agent_token") is .Some(token_doc) {
-                mut_extra = json_put(mut_extra, "new_token", json_str(str_of(token_doc, "token")))
-                mut_extra = json_put(mut_extra, "new_token_agent", json_str(str_of(token_doc, "agent")))
-                let cleaned = json_without(sess.raw, "_agent_token")
-                update_session_data(sess.key, cleaned)?
-                mut_changed = true
-            }
+        if take_agent_token(o, args.token, args.now_iso)? is .Some(made) {
+            settings = json_put(json_put(settings, "new_token", json_str(made.token)), "new_token_agent", json_str(made.agent))
         }
     }
-    let shell = json_encode_value(shell_v, false)
-    shell = json_put(shell, "saved_filters", "[]")
+    let shell = json_put(json_encode_value(shell_v, false), "saved_filters", "[]")
     json_obj([
         ("ok", "true"), ("auth", "true"),
-        ("session_changed", json_bool((value_bool(json_at(base, "session_changed")) ?? false) || mut_changed)),
+        ("session_changed", json_bool(value_bool(json_at(base, "session_changed")) ?? false)),
         ("user", json_encode_value(json_at(base, "user"), false)),
         ("shell", shell),
-        ("settings", mut_extra),
+        ("settings", settings),
     ])
 }
 
@@ -177,6 +167,9 @@ fn add_flash(o: cf.Durable, key: str, raw: str, msg: str, level: i64, tags: str)
     update_session_data(key, next)?
     next
 }
+
+/// The answer to a change in Settings, with what was wrong with it, if anything.
+fn settings_done(error: str) -> str { json_obj([("ok", "true"), ("auth", "true"), ("error", json_str(error))]) }
 
 /// The operation `flash_message`.
 pub fn flash_message(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {

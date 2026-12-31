@@ -106,21 +106,19 @@ fn api_token_ensure(o: cf.Durable, uid: i64, now_iso: str) -> str needs { sql.Db
     }
 }
 
-/// The operation `api_token_get`.
-pub fn api_token_get(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    let args = args_as<ApiTokenIn>(args_json)?
-    let auth = site_visitor(o, args.token, args.now_iso, "")?
-    if !auth.logged { return json_obj([("ok", "false"), ("auth", "false")]) }
-    let key = api_token_ensure(o, auth.uid, args.now_iso)?
-    json_obj([("ok", "true"), ("auth", "true"), ("api_token", json_str(key))])
+/// An agent's new token, which the next Settings page shows once.
+@derive(std.Json)
+pub struct MadeToken { pub token: str = "", pub agent: str = "" }
+
+fn keep_agent_token(o: cf.Durable, session: SiteVisitor, made: MadeToken) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    update_session_data(session.key, json_put(session.raw, "_agent_token", std.json.encode<MadeToken>(made)))?
 }
 
-/// Keeps a new agent token in the session so the next settings page shows it once.
-fn remember_agent_token(o: cf.Durable, key: str, raw: str, token: str, agent: str) needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
-    if token.len() == 0 || key.len() == 0 { return }
-    if parse_json(raw) is .None { return }
-    let next = json_put(raw, "_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(agent))]))
-    let _ = update_session_data(key, next)?
+fn take_agent_token(o: cf.Durable, token: str, now_iso: str) -> Option<MadeToken> needs { sql.Db, cf.Storage } fails { sql.Error, cf.BindingError } {
+    let session = site_visitor(o, token, now_iso, "")?
+    let .Some(kept) = json_find(parse_json(session.raw) ?? std.json.Value.Null, "_agent_token") else { return .None }
+    update_session_data(session.key, json_without(session.raw, "_agent_token"))?
+    .Some(read_as<MadeToken>(kept)?)
 }
 
 /// The operation `api_token_regen`.
@@ -131,7 +129,7 @@ pub fn api_token_regen(o: cf.Durable, args_json: str) -> str needs { sql.Db, cf.
     let _ = delete_api_tokens(auth.uid)?
     let fresh = new_token_key()?
     let _ = insert_api_token(fresh, args.now_iso, auth.uid)?
-    json_obj([("ok", "true"), ("auth", "true"), ("api_token", json_str(fresh))])
+    settings_done("")
 }
 
 fn agent_belongs_to(parent: i64, agent: i64) -> bool needs { sql.Db } fails { sql.Error } {
@@ -164,25 +162,12 @@ pub fn settings_agent_create(o: cf.Durable, args_json: str) -> str needs { sql.D
     if is_agent { error = "An agent can't have agents of its own." }
     else if name.len() == 0 { error = "Give the agent a name." }
     else if workspace_name_too_long(name, 255) { error = "That name is too long." }
-    let new_token = ""
-    let new_agent = ""
-    if error.len() == 0 {
-        let pargs = json_obj([
-            ("parent_id", json_num(auth.uid)), ("name", json_str(name)), ("now", json_str(args.now_iso)),
-        ])
-        let out = agent_create(o, pargs)?
-        let .Some(v) = parse_json(out) else { return json_err("agent_create_failed") }
-        new_token = str_arg(v, "token", "")
-        new_agent = str_arg(v, "name", name)
-        remember_agent_token(o, auth.key, auth.raw, new_token, new_agent)?
-    }
-    let agents = settings_agents_json(o, auth.uid)?
-    let agent_field = if new_token.len() > 0 { json_str(new_agent) } else { "null" }
-    json_obj([
-        ("ok", "true"), ("auth", "true"), ("agent_error", json_str(error)),
-        ("new_token", if new_token.len() > 0 { json_str(new_token) } else { "null" }),
-        ("new_token_agent", agent_field), ("agents", agents), ("tz", json_str(user_tz(o, auth.uid)?)),
-    ])
+    if error.len() > 0 { return settings_done(error) }
+    let made = parse_json(agent_create(o, json_obj([
+        ("parent_id", json_num(auth.uid)), ("name", json_str(name)), ("now", json_str(args.now_iso)),
+    ]))?) ?? std.json.Value.Null
+    keep_agent_token(o, auth, MadeToken { token: str_arg(made, "token", ""), agent: name })?
+    settings_done("")
 }
 
 /// The operation `settings_agent_rename`.
@@ -196,7 +181,7 @@ pub fn settings_agent_rename(o: cf.Durable, args_json: str) -> str needs { sql.D
     if name.len() == 0 { error = "Give the agent a name." }
     else if workspace_name_too_long(name, 255) { error = "That name is too long." }
     else { let _ = rename_person(args.pk, name)? }
-    json_obj([("ok", "true"), ("auth", "true"), ("agent_error", json_str(error)), ("agents", settings_agents_json(o, auth.uid)?), ("tz", json_str(user_tz(o, auth.uid)?))])
+    settings_done(error)
 }
 
 /// The operation `settings_agent_token`.
@@ -209,17 +194,11 @@ pub fn settings_agent_token(o: cf.Durable, args_json: str) -> str needs { sql.Db
         .Some(person) => if person.display_name.len() > 0 { person.display_name } else { person.username },
         .None => "",
     }
-    let pargs = json_obj([
+    let made = parse_json(agent_reissue(o, json_obj([
         ("parent_id", json_num(auth.uid)), ("agent_id", json_num(args.pk)), ("now", json_str(args.now_iso)),
-    ])
-    let out = agent_reissue(o, pargs)?
-    let .Some(v) = parse_json(out) else { return json_err("agent_token_failed") }
-    let raw = str_arg(v, "token", "")
-    remember_agent_token(o, auth.key, auth.raw, raw, name)?
-    json_obj([
-        ("ok", "true"), ("auth", "true"), ("new_token", json_str(raw)), ("new_token_agent", json_str(name)),
-        ("agents", settings_agents_json(o, auth.uid)?), ("tz", json_str(user_tz(o, auth.uid)?)),
-    ])
+    ]))?) ?? std.json.Value.Null
+    keep_agent_token(o, auth, MadeToken { token: str_arg(made, "token", ""), agent: name })?
+    settings_done("")
 }
 
 /// The operation `settings_agent_delete`.
@@ -230,5 +209,5 @@ pub fn settings_agent_delete(o: cf.Durable, args_json: str) -> str needs { sql.D
     if agent_belongs_to(auth.uid, args.pk)? {
         let _ = PersonRow.delete(args.pk)?
     }
-    json_obj([("ok", "true"), ("auth", "true"), ("agents", settings_agents_json(o, auth.uid)?), ("tz", json_str(user_tz(o, auth.uid)?))])
+    settings_done("")
 }

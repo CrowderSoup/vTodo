@@ -276,7 +276,7 @@
   document.addEventListener("change", function (event) {
     var target = event.target;
     if (target.matches && target.matches("select[data-submit-on-change], input[data-submit-on-change]") && target.form) {
-      target.form.submit();
+      target.form.requestSubmit();
     }
   });
 
@@ -338,6 +338,19 @@
       }
     });
   });
+
+  // For browsers without commandfor yet, such as Safari before 26.2: a button opens or closes its dialog.
+  if (!("command" in HTMLButtonElement.prototype)) {
+    document.addEventListener("click", function (event) {
+      var button = event.target.closest("button[commandfor]");
+      var dialog = button && document.getElementById(button.getAttribute("commandfor"));
+      if (dialog && button.getAttribute("command") === "close") {
+        dialog.close();
+      } else if (dialog) {
+        dialog.showModal();
+      }
+    });
+  }
 
   // Dialogs that a button opens (data-open-modal) or closes (data-close-modal), and one that closes when its
   // backdrop is clicked (data-close-on-backdrop).
