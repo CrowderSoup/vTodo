@@ -7,16 +7,16 @@ struct IcalImportInput {
     pub dry_run: bool = false
 }
 
-fn ical_import_missing() -> cf.Stop {
+fn need_ics() -> cf.Stop {
     bad_value("ics", "Send the .ics text as `ics`, or upload it as `file`.")
 }
 
-fn ical_form_input(parts: Vec<FormPart>) -> IcalImportInput fails { cf.Stop } {
+fn form_input(parts: Vec<FormPart>) -> IcalImportInput fails { cf.Stop } {
     let text = match form_last_field(parts, "ics") {
         .Some(s) => if s.trim().len() > 0 { s } else { "" },
         .None => "",
     }
-    if text.len() == 0 { fail ical_import_missing() }
+    if text.len() == 0 { fail need_ics() }
     let dry = match form_last_field(parts, "dry_run") {
         .Some(s) => dry_run_str(s),
         .None => false,
@@ -24,13 +24,13 @@ fn ical_form_input(parts: Vec<FormPart>) -> IcalImportInput fails { cf.Stop } {
     IcalImportInput { text, dry_run: dry }
 }
 
-fn ical_multipart_input(req: cf.Request, ct_raw: str) -> IcalImportInput fails { cf.Stop } {
+fn multipart_input(req: cf.Request, ct_raw: str) -> IcalImportInput fails { cf.Stop } {
     let boundary = content_type_param(ct_raw, "boundary")
     if boundary.len() == 0 { fail bad_value("file", "That file isn't UTF-8 text.") }
     let valid = try { let _ = std.text.from_utf8(req.body)?; true } catch { _ => false }
     if !valid { fail bad_value("file", "The file isn't UTF-8 text.") }
     let parts = multipart_parts(req.body, ct_raw)
-    match form_file(parts.clone(), "file") {
+    match form_file(parts, "file") {
         .Some(fpart) => {
             if fpart.data.len().to_i64() > ICAL_MAX_BYTES { fail bad_value("file", "That file is too big.") }
             let text = std.text.from_utf8_lossy(fpart.data.view_of())
@@ -41,11 +41,11 @@ fn ical_multipart_input(req: cf.Request, ct_raw: str) -> IcalImportInput fails {
             }
             IcalImportInput { text: stripped, dry_run: dry }
         },
-        .None => ical_form_input(parts)?,
+        .None => form_input(parts)?,
     }
 }
 
-fn ical_json_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
+fn json_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
     let body = req.text()
     let .Some(doc) = parse_json(body) else { fail refusal(400, json_parse_error_message(body)) }
     if !(doc is .Object { .. }) { fail refusal(400, "JSON parse error - Expecting a JSON object.") }
@@ -53,23 +53,23 @@ fn ical_json_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
         .Str { value } => if value.trim().len() > 0 { value } else { "" },
         _ => "",
     }
-    if ics.len() == 0 { fail ical_import_missing() }
+    if ics.len() == 0 { fail need_ics() }
     IcalImportInput { text: ics, dry_run: dry_run_value(json_at(doc, "dry_run")) }
 }
 
-fn ical_import_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
+fn read_input(req: cf.Request) -> IcalImportInput fails { cf.Stop } {
     let ct_raw = req.header("content-type") ?? ""
     let ct = std.text.ascii_lower_str(ct_raw)
-    if ct.starts_with("multipart/form-data") { return ical_multipart_input(req, ct_raw)? }
-    if ct.starts_with("application/json") { return ical_json_input(req)? }
+    if ct.starts_with("multipart/form-data") { return multipart_input(req, ct_raw)? }
+    if ct.starts_with("application/json") { return json_input(req)? }
     if ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
-        return ical_form_input(urlencoded_parts(req.text()))?
+        return form_input(urlencoded_parts(req.text()))?
     }
     let mt = ct.split(";")[0].trim()
     fail refusal(415, "Unsupported media type \"${mt}\" in request.")
 }
 
-fn import_plan_json(p: ImportPlan) -> str {
+fn plan_json(p: ImportPlan) -> str {
     let uid = if p.uid_present { json_str(p.uid) } else { "null" }
     json_obj([
         ("action", json_str(p.action)), ("title", json_str(p.title)), ("uid", uid),
@@ -77,13 +77,12 @@ fn import_plan_json(p: ImportPlan) -> str {
     ])
 }
 
-fn import_answer_json(plans: Vec<ImportPlan>, warnings_in: Vec<str>, created: i64, updated: i64, skipped: i64, dry_run: bool) -> str {
-    let summary = "${created} new, ${updated} updated, ${skipped} skipped"
-    let warnings = [json_str(w) for w in warnings_in]
-    let tasks = [import_plan_json(p) for p in plans]
+fn answer_json(work: ImportWork, dry_run: bool) -> str {
+    let warnings = [json_str(w) for w in work.warnings]
+    let tasks = [plan_json(p) for p in work.plans]
     json_obj([
-        ("dry_run", json_bool(dry_run)), ("created", json_num(created)), ("updated", json_num(updated)),
-        ("skipped", json_num(skipped)), ("summary", json_str(summary)),
+        ("dry_run", json_bool(dry_run)), ("created", json_num(work.created)), ("updated", json_num(work.updated)),
+        ("skipped", json_num(work.skipped)), ("summary", json_str(work.summary())),
         ("warnings", json_list(warnings)), ("tasks", json_list(tasks)),
     ])
 }
@@ -93,16 +92,10 @@ pub fn api_tasks_export(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { 
     let (c, a) = caller(ctx, mut trip, [ask_export_tasks_in(asked_workspace(ctx))])?
     let space = c.space()?
     let tasks = a.rows<IcalTask>()?
-    let raw_zone = c.shown.timezone.clone()
-    let zone = if raw_zone.len() > 0 && zone_valid(raw_zone.clone()) { raw_zone } else { "UTC" }
-    let wall = epoch_to_wall(zone.clone(), ctx.now_ms / 1000)
-    let today = if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01" }
-    let body = ical_render_tasks(tasks, zone, today)
-    let raw_slug = slugify(space.name)
-    let slug = if raw_slug.len() == 0 { "tasks" } else { raw_slug }
+    let (filename, body) = calendar_file(tasks, space.name, c.shown.timezone, ctx.now_ms)
     let res = cf.Response.text(200, body)
     res.headers.set("content-type", ICAL_CONTENT_TYPE)
-    res.headers.set("content-disposition", "attachment; filename=\"vtodo-${slug}-${today}.ics\"")
+    res.headers.set("content-disposition", "attachment; filename=\"${filename}\"")
     res
 }
 
@@ -112,28 +105,13 @@ pub fn api_tasks_import(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { 
     let (c, _) = caller(ctx, mut trip, [])?
     let space = c.space_to_change()?
     let raw_zone = c.shown.timezone.clone()
-    let zone = if raw_zone.len() > 0 && zone_valid(raw_zone.clone()) { raw_zone } else { "UTC" }
-    let input = ical_import_input(ctx.req)?
-    if std.bytes.of_str(input.text.clone()).len().to_i64() > ICAL_MAX_BYTES { fail refusal(400, "That file is too big. The limit is 2 MB.") }
+    let zone = if raw_zone.len() > 0 && zone_valid(raw_zone) { raw_zone } else { "UTC" }
+    let input = read_input(ctx.req)?
+    if std.bytes.of_str(input.text).len().to_i64() > ICAL_MAX_BYTES { fail refusal(400, "That file is too big. The limit is 2 MB.") }
     let parsed = ical_parse_typed(input.text, zone)
-    if !parsed.ok { fail refusal(400, "That isn't an iCalendar (.ics) file.") }
-    // The file is read in the caller's time zone before its UIDs can be asked about.
-    let ws = space.id
-    let uid_values: Vec<str> = []
-    for item in parsed.items.clone() { if item.uid is .Some(uid) { uid_values.push(json_str(uid)) } }
-    let parts = pack_json_records(uid_values)
-    let queries: Vec<sql.Query> = [ask_import_statuses(ws), ask_import_count(ws)]
-    for part in parts.clone() { queries.push(ask_import_existing(ws, part.clone())) }
-    let a = trip.ask(queries)?
-    let statuses = a.rows<TaskStatusRow>()?
-    let order_i = read_import_count(mut a)?
-    let existing: Vec<ImportTaskRow> = []
-    for _ in parts { existing.append_move(a.rows<ImportTaskRow>()?) }
-    let work = import_work(ImportRun {
-        items: parsed.items, warnings: parsed.warnings, ws, ws_name: space.name, statuses, existing_rows: existing,
-        order_i, actor: c.shown.id, source: c.source(), now: request_time(ctx.req), dry_run: input.dry_run,
-    }, mut trip)
-    let body = import_answer_json(work.plans.clone(), work.warnings.clone(), work.created, work.updated, work.skipped, input.dry_run)
+    if !parsed.ok { fail refusal(400, ICAL_NOT_FILE) }
+    let work = plan_import(space, c.shown.id, parsed, c.source(), input.dry_run, request_time(ctx.req), mut trip)?
+    let body = answer_json(work, input.dry_run)
     let answer = c.json(200, body)
     let receipt = c.receipt(answer)
     if input.dry_run {

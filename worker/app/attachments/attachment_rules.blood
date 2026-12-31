@@ -18,21 +18,11 @@ pub struct AttachmentCompleted {
     pub owner: str = ""
 }
 
-/// The row and history line for a new attachment.
-pub struct NewAttachmentRow {
-    pub id: i64
-    pub task_id: i64
-    pub owner_id: i64
-    pub workspace_id: i64
-    pub actor: i64
-    pub comment_id: i64
-    pub file_id: str
-    pub original_name: str
-    pub content_type: str
-    pub size: i64
-    pub vupload_owner: str
-    pub source: str
-    pub now: str
+fn upload_unavailable() -> cf.Stop { refusal(503, "Attachments aren't available right now. Try again in a moment.") }
+
+fn vupload_stop(e: VuploadErr) -> cf.Stop {
+    let (message, status) = vupload_error_detail(e)
+    refusal(status.to_u16(), message)
 }
 
 fn header_pairs(headers: std.json.Value) -> Vec<(str, str)> {
@@ -49,85 +39,82 @@ fn header_pairs(headers: std.json.Value) -> Vec<(str, str)> {
 }
 
 /// Starts an upload at vUpload for an owner, filename, type and size.
-pub fn attachment_upload_create(owner: str, filename: str, content_type: str, size: i64, mut trip: cf.Trip) -> Result<AttachmentUpload, VuploadErr> fails { cf.Stop } {
+pub fn attachment_upload_create(owner: str, filename: str, content_type: str, size: i64, mut trip: cf.Trip) -> AttachmentUpload fails { cf.Stop } {
     let body = upload_create_json(owner, filename, content_type, size)
     let answer = match ask_vupload("POST", "/v1/uploads", body, mut trip)? {
         .Ok(text) => text,
-        .Err(e) => return .Err(e),
+        .Err(e) => fail vupload_stop(e),
     }
-    let .Some(v) = parse_json(answer) else { return .Err(VuploadErr { status: 500, code: "error", message: "" }) }
+    let .Some(v) = parse_json(answer) else { fail upload_unavailable() }
     let file_id = str_arg(json_at(v, "file"), "id", "")
-    if file_id.len() == 0 { return .Err(VuploadErr { status: 500, code: "error", message: "" }) }
-    .Ok(AttachmentUpload {
+    if file_id.len() == 0 { fail upload_unavailable() }
+    AttachmentUpload {
         file_id,
         upload_url: str_arg(v, "upload_url", ""),
         upload_method: str_arg(v, "upload_method", ""),
         upload_headers: header_pairs(json_at(v, "upload_headers")),
         expires_at: str_arg(v, "expires_at", ""),
-    })
+    }
 }
 
 /// Sends the bytes to the upload's address.
-pub fn attachment_upload_put(upload: AttachmentUpload, move data: Vec<u8>, mut trip: cf.Trip) -> Result<(), VuploadErr> fails { cf.Stop } {
+pub fn attachment_upload_put(upload: AttachmentUpload, move data: Vec<u8>, mut trip: cf.Trip) fails { cf.Stop } {
     let h = cf.Headers.new()
     for pair in upload.upload_headers { h.set(pair.0, pair.1) }
     let method = if upload.upload_method.len() > 0 { upload.upload_method.clone() } else { "PUT" }
     match trip.fetch(cf.Request { method, url: upload.upload_url.clone(), headers: h, body: data })? {
-        .Ok(r) => if r.status < 300 { .Ok(()) } else { .Err(VuploadErr { status: 0, code: "put_failed", message: "" }) },
-        .Err(_) => .Err(VuploadErr { status: 0, code: "put_failed", message: "" }),
+        .Ok(r) => if r.status >= 300 { fail refusal(503, "The upload failed. Try again.") },
+        .Err(_) => fail refusal(503, "The upload failed. Try again."),
     }
 }
 
 /// Checks that an upload belongs to the workspace, then marks it ready.
-pub fn attachment_upload_complete(file_id: str, workspace_id: i64, mut trip: cf.Trip) -> Result<AttachmentCompleted, VuploadErr> fails { cf.Stop } {
+pub fn attachment_upload_complete(file_id: str, workspace_id: i64, mut trip: cf.Trip) -> AttachmentCompleted fails { cf.Stop } {
     let found = match ask_vupload("GET", "/v1/files/${file_id}", "", mut trip)? {
         .Ok(text) => text,
-        .Err(e) => return .Err(e),
+        .Err(e) => fail vupload_stop(e),
     }
-    let .Some(info) = parse_json(found) else { return .Err(VuploadErr { status: 500, code: "error", message: "" }) }
-    if str_arg(info, "owner", "") != attachment_owner(workspace_id) {
-        return .Err(VuploadErr { status: 404, code: "owner_mismatch", message: "That upload wasn't found." })
-    }
+    let .Some(info) = parse_json(found) else { fail upload_unavailable() }
+    if str_arg(info, "owner", "") != attachment_owner(workspace_id) { fail refusal(404, "That upload wasn't found.") }
     let answer = match ask_vupload("POST", "/v1/files/${file_id}/complete", "", mut trip)? {
         .Ok(text) => text,
-        .Err(e) => return .Err(e),
+        .Err(e) => fail vupload_stop(e),
     }
-    let .Some(done) = parse_json(answer) else { return .Err(VuploadErr { status: 500, code: "error", message: "" }) }
-    .Ok(AttachmentCompleted {
+    let .Some(done) = parse_json(answer) else { fail upload_unavailable() }
+    AttachmentCompleted {
         filename: str_arg(done, "filename", ""), content_type: str_arg(done, "content_type", ""),
         size: i64_arg(done, "size", 0), owner: str_arg(done, "owner", ""),
-    })
+    }
 }
 
 /// The address vUpload makes for downloading a file.
-pub fn attachment_download_url(file_id: str, inline: bool, mut trip: cf.Trip) -> Result<str, VuploadErr> fails { cf.Stop } {
+pub fn attachment_download_url(file_id: str, inline: bool, mut trip: cf.Trip) -> str fails { cf.Stop } {
     let disp = if inline { "inline" } else { "attachment" }
     let answer = match ask_vupload("GET", "/v1/files/${file_id}/url?disposition=${disp}", "", mut trip)? {
         .Ok(text) => text,
-        .Err(e) => return .Err(e),
+        .Err(e) => fail vupload_stop(e),
     }
     let v = parse_json(answer) ?? std.json.Value.Null
     match json_at(v, "url") {
-        .Str { value } => .Ok(value),
-        _ => .Err(VuploadErr { status: 500, code: "error", message: "" }),
+        .Str { value } => value,
+        _ => fail upload_unavailable(),
     }
 }
 
-/// A file that was attached, and its history line.
-pub fn attachment_add_writes(a: NewAttachmentRow) -> Vec<sql.Query> {
+fn insert_attachment(row: AttachmentRow) -> sql.Query {
     let c = AttachmentRow.c()
-    let comment: Option<i64> = if a.comment_id > 0 { .Some(a.comment_id) } else { .None }
-    let uploader: Option<i64> = if a.actor > 0 { .Some(a.actor) } else { .None }
+    sql"INSERT INTO ${AttachmentRow.table()} (${c.id}, ${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES (${row.id}, ${row.file_id}, ${row.original_name}, ${row.content_type}, ${row.size}, ${row.created_at}, ${row.comment_id}, ${row.task_id}, ${row.uploaded_by_id}, ${row.workspace_id}, ${row.vupload_owner})"
+}
+
+/// A file that was attached, and its history line.
+pub fn attachment_add_writes(row: AttachmentRow, owner_id: i64, source: str) -> Vec<sql.Query> {
     let line = TaskActivityRow {
-        id: 0, task_pk: a.task_id, source: vsuite.lower(a.source.clone()), action: "attached", field: "",
-        old_value: "", new_value: cut_activity_value(a.original_name.clone()), created_at: a.now.clone(),
-        actor_id: uploader, task_id: .Some(a.task_id), workspace_id: a.workspace_id,
-        user_id: if a.owner_id > 0 { .Some(a.owner_id) } else { .None },
+        id: 0, task_pk: row.task_id, source: vsuite.lower(source), action: "attached", field: "",
+        old_value: "", new_value: cut_activity_value(row.original_name), created_at: row.created_at.clone(),
+        actor_id: row.uploaded_by_id, task_id: .Some(row.task_id), workspace_id: row.workspace_id,
+        user_id: if owner_id > 0 { .Some(owner_id) } else { .None },
     }
-    [
-        sql"INSERT INTO ${AttachmentRow.table()} (${c.id}, ${c.file_id}, ${c.original_name}, ${c.content_type}, ${c.size}, ${c.created_at}, ${c.comment_id}, ${c.task_id}, ${c.uploaded_by_id}, ${c.workspace_id}, ${c.vupload_owner}) VALUES (${a.id}, ${a.file_id}, ${a.original_name}, ${a.content_type}, ${a.size}, ${a.now}, ${comment}, ${a.task_id}, ${uploader}, ${a.workspace_id}, ${a.vupload_owner})",
-        add_activity(line),
-    ]
+    [insert_attachment(row), add_activity(line)]
 }
 
 /// The attachment can still be saved: its task, comment and file are still right.
@@ -139,17 +126,17 @@ pub fn attachment_save_sure(file_id: str, task_id: i64, workspace_id: i64, comme
 }
 
 /// Deleting an attachment: its history line, the file in the queue, and the row.
-pub fn attachment_delete_writes(row: AttachmentView, actor: i64, workspace_id: i64, source: str, now: str) -> Vec<sql.Query> {
+pub fn attachment_delete_writes(row: AttachmentRow, owner_id: i64, actor: i64, source: str, now: str) -> Vec<sql.Query> {
     let c = AttachmentRow.c()
     let line = TaskActivityRow {
         id: 0, task_pk: row.task_id, source: vsuite.lower(source), action: "attachment_deleted", field: "",
-        old_value: "", new_value: cut_activity_value(row.original_name.clone()), created_at: now.clone(),
+        old_value: "", new_value: cut_activity_value(row.original_name), created_at: now.clone(),
         actor_id: if actor > 0 { .Some(actor) } else { .None }, task_id: .Some(row.task_id),
-        workspace_id, user_id: if row.task_user_id > 0 { .Some(row.task_user_id) } else { .None },
+        workspace_id: row.workspace_id, user_id: if owner_id > 0 { .Some(owner_id) } else { .None },
     }
     [
         add_activity(line),
-        delete_file_later(row.file_id.clone(), now),
+        delete_file_later(row.file_id, now),
         sql"DELETE FROM ${AttachmentRow.table()} WHERE ${c.id} = ${row.id}",
     ]
 }
