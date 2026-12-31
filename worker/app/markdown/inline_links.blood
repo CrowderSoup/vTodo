@@ -1,0 +1,277 @@
+/// Inline link and image parsing for Markdown.
+namespace vtodo
+
+fn md_dequote(s: str) -> str {
+    let n = s.len()
+    if n >= 1 && ((s.byte(0) == 34 && s.byte(n - 1) == 34) || (s.byte(0) == 39 && s.byte(n - 1) == 39)) {
+        if n == 1 { return "" }
+        return s[1..n - 1].clone()
+    }
+    s.clone()
+}
+
+fn md_ws_to_space(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if md_is_py_ws(c) { out.push(" ") } else { out.push_scalar(c) } }
+    out
+}
+
+fn md_ws_run_to_space(s: str) -> str {
+    let out = ""
+    let prev_ws = false
+    for c in s.chars() {
+        if md_is_py_ws(c) {
+            if !prev_ws { out.push(" ") }
+            prev_ws = true
+        } else { out.push_scalar(c); prev_ws = false }
+    }
+    out
+}
+
+fn md_link_get_text(data: str, index_in: u64) -> (bool, str, u64) {
+    let index = index_in
+    let bracket_count: i64 = 1
+    let text = ""
+    while index < data.len() {
+        let cp = md_cp(data, index)
+        if cp == 93 { bracket_count -= 1 }
+        else if cp == 91 { bracket_count += 1 }
+        let next = md_next(data, index)
+        if bracket_count == 0 { return (true, text, next) }
+        text.push(data[index..next].clone())
+        index = next
+    }
+    (false, text, index)
+}
+
+fn md_link_get_link(doc: MdDoc, inl: MdInline, data: str, index: u64) -> MdLinkRes {
+    let bad = MdLinkRes { ok: false, href: "", title: "", has_title: false, end: index, neg_end: false }
+    if index >= data.len() || data.byte(index) != 40 { return bad }
+    let j = index + 1
+    while j < data.len() {
+        let cp = md_cp(data, j)
+        if md_is_py_ws(cp) { j = md_next(data, j) } else { break }
+    }
+    if j < data.len() && data.byte(j) == 60 {
+        let k = j + 1
+        let angle_valid = true
+        while k < data.len() && data.byte(k) != 62 {
+            if data.byte(k) == 60 { angle_valid = false; break }
+            k = md_next(data, k)
+        }
+        if angle_valid && k < data.len() && data.byte(k) == 62 {
+            let href_angle = data[j + 1..k].clone()
+            k += 1
+            while k < data.len() {
+                let cp = md_cp(data, k)
+                if md_is_py_ws(cp) { k = md_next(data, k) } else { break }
+            }
+            let title_v = ""
+            let has_title = false
+            let title_ok = true
+            if k < data.len() && (data.byte(k) == 39 || data.byte(k) == 34) {
+                let q = data.byte(k)
+                let e = k + 1
+                while e < data.len() && data.byte(e) != q { e = md_next(data, e) }
+                if e < data.len() && data.byte(e) == q {
+                    title_v = data[k + 1..e].clone()
+                    has_title = true
+                    k = e + 1
+                    while k < data.len() {
+                        let cp = md_cp(data, k)
+                        if md_is_py_ws(cp) { k = md_next(data, k) } else { break }
+                    }
+                } else { title_ok = false }
+            }
+            if title_ok && k < data.len() && data.byte(k) == 41 {
+                let href = md_strip(md_inline_unescape(doc, inl, md_strip(href_angle)))
+                let title = if has_title { md_ws_to_space(md_dequote(md_inline_unescape(doc, inl, md_strip(title_v)))) } else { "" }
+                return MdLinkRes { ok: true, href, title, has_title, end: k + 1, neg_end: false }
+            }
+        }
+    }
+    let start_index = j
+    let index = start_index
+    let bracket_count: i64 = 1
+    let backtrack_count: i64 = 1
+    let last_bracket: i64 = -1
+    let quote: u8 = 0
+    let start_quote: i64 = -1
+    let exit_quote: i64 = -1
+    let ignore_matches = false
+    let alt_quote: u8 = 0
+    let start_alt_quote: i64 = -1
+    let exit_alt_quote: i64 = -1
+    let last: u32 = 0
+    let href = ""
+    let title = ""
+    let has_title = false
+    let done = false
+    while index < data.len() && !done {
+        let cp = md_cp(data, index)
+        if cp == 40 {
+            if !ignore_matches { bracket_count += 1 }
+            else if backtrack_count > 0 { backtrack_count -= 1 }
+        } else if cp == 41 {
+            if (exit_quote != -1 && quote.to_u32() == last) || (exit_alt_quote != -1 && alt_quote.to_u32() == last) {
+                bracket_count = 0
+            } else if !ignore_matches {
+                bracket_count -= 1
+            } else if backtrack_count > 0 {
+                backtrack_count -= 1
+                if backtrack_count == 0 { last_bracket = index.to_i64() + 1 }
+            }
+        } else if cp == 39 || cp == 34 {
+            if quote == 0 {
+                ignore_matches = true
+                backtrack_count = bracket_count
+                bracket_count = 1
+                start_quote = index.to_i64() + 1
+                quote = cp.to_u8()
+            } else if cp != quote.to_u32() && alt_quote == 0 {
+                start_alt_quote = index.to_i64() + 1
+                alt_quote = cp.to_u8()
+            } else if cp == quote.to_u32() {
+                exit_quote = index.to_i64() + 1
+            } else if alt_quote != 0 && cp == alt_quote.to_u32() {
+                exit_alt_quote = index.to_i64() + 1
+            }
+        }
+        let next_pos = md_next(data, index)
+        if bracket_count == 0 {
+            if exit_quote >= 0 && quote.to_u32() == last {
+                href = md_py_slice(data.clone(), start_index.to_i64(), start_quote - 1)
+                title = md_py_slice(data.clone(), start_quote, exit_quote - 1)
+                has_title = true
+            } else if exit_alt_quote >= 0 && alt_quote.to_u32() == last {
+                href = md_py_slice(data.clone(), start_index.to_i64(), start_alt_quote - 1)
+                title = md_py_slice(data.clone(), start_alt_quote, exit_alt_quote - 1)
+                has_title = true
+            } else {
+                href = md_py_slice(data.clone(), start_index.to_i64(), next_pos.to_i64() - 1)
+            }
+            index = next_pos
+            done = true
+            break
+        }
+        if cp != 32 { last = cp }
+        index = next_pos
+    }
+    let neg_end = false
+    if bracket_count != 0 && backtrack_count == 0 {
+        if last_bracket >= 0 {
+            href = md_py_slice(data.clone(), start_index.to_i64(), last_bracket - 1)
+            index = last_bracket.to_u64()
+        } else {
+            href = md_py_slice(data.clone(), start_index.to_i64(), -2)
+            neg_end = true
+        }
+        bracket_count = 0
+    }
+    if bracket_count != 0 { return bad }
+    let unesc = md_inline_unescape(doc, inl, href)
+    href = md_strip(unesc)
+    if has_title {
+        let ut = md_inline_unescape(doc, inl, md_strip(title))
+        title = md_ws_to_space(md_dequote(ut))
+    }
+    MdLinkRes { ok: true, href, title, has_title, end: index, neg_end }
+}
+
+fn md_make_link(mut doc: MdDoc, href: str, title: str, has_title: bool, text: str, is_image: bool, inl: MdInline) -> u64 {
+    let el = md_node_new(mut doc, if is_image { "img" } else { "a" })
+    if is_image {
+        md_attr_set(mut doc, el, "src", href)
+        if has_title { md_attr_set(mut doc, el, "title", title) }
+        md_attr_set(mut doc, el, "alt", md_inline_unescape(doc, inl, text))
+    } else {
+        md_attr_set(mut doc, el, "href", href)
+        if has_title { md_attr_set(mut doc, el, "title", title) }
+        doc.nodes[el].text = text.clone()
+    }
+    el
+}
+
+fn md_reference_eval_full(data: str, index_in: u64, text: str) -> (bool, str, u64) {
+    let index = index_in
+    if index >= data.len() { return (false, "", index) }
+    let first_cp = md_cp(data, index)
+    let marker = index
+    if first_cp == 91 { marker = index }
+    else if md_is_py_ws(first_cp) {
+        let nx = md_next(data, index)
+        if nx < data.len() && data.byte(nx) == 91 { marker = nx } else { return (false, "", index) }
+    } else { return (false, "", index) }
+    let start = marker + 1
+    let j = start
+    while j < data.len() && data.byte(j) != 93 { j = md_next(data, j) }
+    if j >= data.len() { return (false, "", index) }
+    let id = md_py_lower(data[start..j])
+    if id.len() == 0 {
+        let id2 = md_py_lower(text)
+        return (true, id2, j + 1)
+    }
+    (true, id, j + 1)
+}
+
+fn md_find_bracket_start(data: str, from: u64, image: bool) -> Option<u64> {
+    let pos = from
+    while pos < data.len() {
+        let b = data.byte(pos)
+        if image {
+            if b == 33 && pos + 1 < data.len() && data.byte(pos + 1) == 91 { return .Some(pos) }
+        } else if b == 91 {
+            if !(pos > 0 && data.byte(pos - 1) == 33) { return .Some(pos) }
+        }
+        pos = md_next(data, pos)
+    }
+    .None
+}
+
+fn md_pat_reference(mut doc: MdDoc, inl: MdInline, data: str, from: u64, image: bool, short: bool) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    if md_find_bracket_start(data, from, image) is .Some(mstart) {
+        let mend = mstart + (if image { 2 } else { 1 })
+        let closepos = data.find_from("]", mend) ?? data.len()
+        if closepos >= data.len() { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: data.len() } }
+        let gt = md_link_get_text(data, mend)
+        if !gt.0 { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: mend } }
+        let text = gt.1
+        let index = gt.2
+        let id = ""
+        let end = index
+        let handled = true
+        if short { id = md_py_lower(text) }
+        else {
+            let ev = md_reference_eval_full(data, index, text.clone())
+            handled = ev.0; id = ev.1; end = ev.2
+        }
+        if !handled { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: mend } }
+        id = md_ws_run_to_space(id)
+        if doc.refs.lookup(id.clone()) is .Some(rf) {
+            let has_title = rf.has_title && rf.title.len() > 0
+            let el = md_make_link(mut doc, rf.href.clone(), rf.title.clone(), has_title, text.clone(), image, inl)
+            return MdPatResult { found: true, kind: 2, text: "", node: el, start: mstart, end: end, consumed: mend }
+        }
+        return MdPatResult { found: true, kind: 0, text: "", node: 0, start: mstart, end: end, consumed: mend }
+    }
+    none
+}
+
+fn md_pat_link(mut doc: MdDoc, inl: MdInline, data: str, from: u64, image: bool) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    if md_find_bracket_start(data, from, image) is .Some(mstart) {
+        let mend = mstart + (if image { 2 } else { 1 })
+        let closepos = data.find_from("]", mend) ?? data.len()
+        if closepos >= data.len() { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: data.len() } }
+        let gt = md_link_get_text(data, mend)
+        if !gt.0 { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: mend } }
+        let text = gt.1
+        let lr = md_link_get_link(doc, inl, data.clone(), gt.2)
+        if !lr.ok { return MdPatResult { found: true, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: mend } }
+        let el = md_make_link(mut doc, lr.href.clone(), lr.title.clone(), lr.has_title, text.clone(), image, inl)
+        let real_end = if lr.neg_end { if data.len() > 0 { md_prev(data, data.len()) } else { 0 } } else { lr.end }
+        return MdPatResult { found: true, kind: 2, text: "", node: el, start: mstart, end: real_end, consumed: mend }
+    }
+    none
+}

@@ -1,0 +1,349 @@
+/// Inline pattern handlers for Markdown.
+namespace vtodo
+
+fn md_pat_autolink(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let _ = inl
+    let pos = from
+    while pos < data.len() {
+        if data.byte(pos) == 60 {
+            let s = pos + 1
+            let n = data.len()
+            let ok_proto = false
+            let after_proto: u64 = 0
+            if s + 2 <= n {
+                let b0 = data.byte(s)
+                if (b0 == 70 || b0 == 102) && s + 3 <= n && (data.byte(s + 1) == 84 || data.byte(s + 1) == 116) && (data.byte(s + 2) == 80 || data.byte(s + 2) == 112) {
+                    after_proto = s + 3
+                    if after_proto < n && (data.byte(after_proto) == 83 || data.byte(after_proto) == 115) { after_proto += 1 }
+                    ok_proto = true
+                } else if s + 4 <= n && (b0 == 72 || b0 == 104) && (data.byte(s + 1) == 84 || data.byte(s + 1) == 116) && (data.byte(s + 2) == 84 || data.byte(s + 2) == 116) && (data.byte(s + 3) == 80 || data.byte(s + 3) == 112) {
+                    after_proto = s + 4
+                    if after_proto < n && (data.byte(after_proto) == 83 || data.byte(after_proto) == 115) { after_proto += 1 }
+                    ok_proto = true
+                }
+            }
+            if ok_proto && md_match_at(data, after_proto, "://") {
+                let j = after_proto + 3
+                let found_gt = false
+                while j < n {
+                    let b = data.byte(j)
+                    if b == 60 { break }
+                    if b == 62 { found_gt = true; break }
+                    j += 1
+                }
+                if found_gt {
+                    let group = data[s..j].clone()
+                    let el = md_node_new(mut doc, "a")
+                    md_attr_set(mut doc, el, "href", md_inline_unescape(doc, inl, group.clone()))
+                    doc.nodes[el].text = group.clone()
+                    doc.nodes[el].text_atomic = true
+                    return MdPatResult { found: true, kind: 2, text: "", node: el, start: pos, end: j + 1, consumed: j + 1 }
+                }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_num_entity(cp: u32) -> str {
+    "\u{2}amp\u{3}#${cp};"
+}
+
+fn md_pat_automail(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let pos = from
+    while pos < data.len() {
+        if data.byte(pos) == 60 {
+            let j = pos + 1
+            let gt = -1i64
+            while j < data.len() {
+                let b = data.byte(j)
+                if b == 60 { break }
+                if b == 62 { gt = j.to_i64(); break }
+                j += 1
+            }
+            if gt >= 0 {
+                let group = data[pos + 1..gt.to_u64()].clone()
+                // valid if exists split '@': left [^<> !]+ nonempty, right [^@<> ]+ nonempty
+                let ok = false
+                let n = group.len()
+                let i = 0u64
+                while i < n {
+                    if group.byte(i) == 64 {
+                        let left_ok = i > 0
+                        for k in 0..i {
+                            let b = group.byte(k)
+                            if b == 60 || b == 62 || b == 32 || b == 33 { left_ok = false; break }
+                        }
+                        let right_ok = i + 1 < n
+                        if right_ok {
+                            for k in i + 1..n {
+                                let b = group.byte(k)
+                                if b == 60 || b == 62 || b == 32 || b == 64 { right_ok = false; break }
+                            }
+                        }
+                        if left_ok && right_ok { ok = true; break }
+                    }
+                    i += 1
+                }
+                if ok {
+                    let email = md_inline_unescape(doc, inl, group.clone())
+                    if email.starts_with("mailto:") { email = email[7..email.len()].clone() }
+                    let text_e = ""
+                    let href_e = ""
+                    let mail = "mailto:${email}"
+                    // text: codepoint2name if known else numeric; numeric always decodes same in nh3
+                    for c: u32 in email.chars() { text_e.push(md_num_entity(c)) }
+                    for c: u32 in mail.chars() { href_e.push(md_num_entity(c)) }
+                    let el = md_node_new(mut doc, "a")
+                    md_attr_set(mut doc, el, "href", href_e)
+                    doc.nodes[el].text = text_e
+                    doc.nodes[el].text_atomic = true
+                    return MdPatResult { found: true, kind: 2, text: "", node: el, start: pos, end: gt.to_u64() + 1, consumed: gt.to_u64() + 1 }
+                }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_html_tag_match_at(data: str, i: u64) -> Option<u64> {
+    let n = data.len()
+    if i >= n || data.byte(i) != 60 { return .None }
+    // comment
+    if md_match_at(data, i, "<!--") {
+        let j = i + 4
+        while j < n {
+            if md_match_at(data, j, "<!--") { return .None }
+            if md_match_at(data, j, "-->") { return .Some(j + 3) }
+            j += 1
+        }
+        return .None
+    }
+    if md_match_at(data, i, "<![CDATA[") {
+        let j = i + 9
+        while j < n {
+            if md_match_at(data, j, "<![CDATA[") { return .None }
+            if md_match_at(data, j, "]]>") { return .Some(j + 3) }
+            j += 1
+        }
+        return .None
+    }
+    if md_match_at(data, i, "<?") {
+        let j = i + 2
+        while j < n {
+            if md_match_at(data, j, "<?") { return .None }
+            if md_match_at(data, j, "?>") { return .Some(j + 2) }
+            j += 1
+        }
+        return .None
+    }
+    // tag
+    let j = i + 1
+    if j < n && data.byte(j) == 47 { j += 1 }
+    if j >= n || !md_is_ascii_alpha_byte(data.byte(j)) { return .None }
+    j += 1
+    while j < n {
+        let b = data.byte(j)
+        if b == 60 || b == 62 || b == 64 || b == 32 { break }
+        j += 1
+    }
+    if j < n && data.byte(j) == 32 {
+        while j < n && data.byte(j) != 60 && data.byte(j) != 62 { j += 1 }
+    }
+    if j < n && data.byte(j) == 62 { return .Some(j + 1) }
+    .None
+}
+
+fn md_pat_html(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let pos = from
+    while pos < data.len() {
+        if data.byte(pos) == 60 {
+            if md_html_tag_match_at(data, pos) is .Some(me) {
+                let raw = data[pos..me].clone();
+                let stored = md_html_inline_unescape(doc, inl, raw)
+                let idx = doc.html_blocks.len()
+                doc.html_blocks.push(stored)
+                let ph = "\u{2}wzxhzdk:${idx}\u{3}"
+                return MdPatResult { found: true, kind: 1, text: ph, node: 0, start: pos, end: me, consumed: me }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_entity_match_end(data: str, i: u64) -> i64 {
+    let n = data.len()
+    if i >= n || data.byte(i) != 38 { return -1 }
+    let j = i + 1
+    if j < n && data.byte(j) == 35 {
+        j += 1
+        if j < n && (data.byte(j) == 120 || data.byte(j) == 88) {
+            j += 1
+            let st = j
+            while j < n && md_is_ascii_hex_byte(data.byte(j)) { j += 1 }
+            if j > st && j < n && data.byte(j) == 59 { return (j + 1).to_i64() }
+            return -1
+        }
+        let st = j
+        while j < n && md_is_ascii_digit_byte(data.byte(j)) { j += 1 }
+        if j > st && j < n && data.byte(j) == 59 { return (j + 1).to_i64() }
+        return -1
+    }
+    if j < n && md_is_ascii_alnum_byte(data.byte(j)) {
+        let st = j
+        while j < n && md_is_ascii_alnum_byte(data.byte(j)) { j += 1 }
+        if j > st && j < n && data.byte(j) == 59 { return (j + 1).to_i64() }
+    }
+    -1
+}
+
+fn md_pat_entity(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let pos = from
+    while pos < data.len() {
+        if data.byte(pos) == 38 {
+            let me = md_entity_match_end(data, pos)
+            if me > 0 {
+                let end = me.to_u64()
+                let raw = data[pos..end].clone()
+                let stored = md_html_inline_unescape(doc, inl, raw)
+                let idx = doc.html_blocks.len()
+                doc.html_blocks.push(stored)
+                let ph = "\u{2}wzxhzdk:${idx}\u{3}"
+                return MdPatResult { found: true, kind: 1, text: ph, node: 0, start: pos, end, consumed: end }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_pat_not_strong(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let _ = doc; let _ = inl
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let n = data.len()
+    let pos = from
+    while pos < n {
+        let cp = md_cp(data, pos)
+        if cp == 42 || cp == 95 {
+            let prev_ok = if pos == 0 { true } else {
+                let pp = md_prev(data, pos)
+                md_is_py_ws(md_cp(data, pp))
+            }
+            if prev_ok {
+                let e = pos
+                let run: u64 = 0
+                while e < n && data.byte(e) == cp.to_u8() { run += 1; e += 1 }
+                if run >= 1 && run <= 3 {
+                    let next_ok = if e >= n { true } else { md_is_py_ws(md_cp(data, e)) }
+                    if next_ok {
+                        let marker = data[pos..e].clone()
+                        return MdPatResult { found: true, kind: 1, text: marker, node: 0, start: pos, end: e, consumed: e }
+                    }
+                }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_pat_backtick(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let _ = inl
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let n = data.len()
+    let pos = from
+    while pos < n {
+        let b = data.byte(pos)
+        let prev_bs = pos > 0 && data.byte(md_prev(data, pos)) == 92
+        if b == 92 && !prev_bs {
+            let j = pos
+            while j < n && data.byte(j) == 92 { j += 1 }
+            if (j - pos) % 2 == 0 && j > pos && j < n && data.byte(j) == 96 {
+                let bs = data[pos..j].clone()
+                let out = ""
+                let k: u64 = 0
+                while k < bs.len() {
+                    out.push("\u{2}92\u{3}")
+                    k += 2
+                }
+                return MdPatResult { found: true, kind: 1, text: out, node: 0, start: pos, end: j, consumed: j }
+            }
+        } else if b == 96 && !prev_bs {
+            let k = pos
+            while k < n && data.byte(k) == 96 { k += 1 }
+            let open_len = k - pos
+            let try_len = open_len
+            while try_len >= 1 {
+                let content_start = pos + try_len
+                let j = content_start
+                let close = -1i64
+                while j < n {
+                    if data.byte(j) == 96 {
+                        let run_start = j
+                        let e = j
+                        while e < n && data.byte(e) == 96 { e += 1 }
+                        let run_len = e - run_start
+                        let preceded_tick = run_start > content_start && data.byte(run_start - 1) == 96
+                        if run_len == try_len && !preceded_tick && run_start > content_start {
+                            close = run_start.to_i64()
+                            break
+                        }
+                        j = e
+                    } else {
+                        j = md_next(data, j)
+                    }
+                }
+                if close >= 0 {
+                    let c = close.to_u64()
+                    let content = data[content_start..c].clone()
+                    let node = md_code_span_node(mut doc, content)
+                    return MdPatResult { found: true, kind: 2, text: "", node, start: pos, end: c + try_len, consumed: c + try_len }
+                }
+                try_len -= 1
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_pat_escape(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let _ = doc; let _ = inl
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    let n = data.len()
+    let pos = from
+    while pos < n {
+        if data.byte(pos) == 92 && pos + 1 < n {
+            let nxt = md_next(data, pos)
+            let cp = md_cp(data, pos + 1)
+            let end = md_next(data, pos + 1)
+            if md_escaped_char(cp) {
+                let text = "\u{2}${cp}\u{3}"
+                return MdPatResult { found: true, kind: 1, text, node: 0, start: pos, end, consumed: end }
+            } else {
+                return MdPatResult { found: true, kind: 0, text: "", node: 0, start: pos, end, consumed: end }
+            }
+        }
+        pos = md_next(data, pos)
+    }
+    none
+}
+
+fn md_pat_linebreak(mut doc: MdDoc, inl: MdInline, data: str, from: u64) -> MdPatResult {
+    let _ = inl
+    let none = MdPatResult { found: false, kind: -1, text: "", node: 0, start: 0, end: 0, consumed: 0 }
+    if from >= data.len() { return none }
+    let pos = data.find_from("  \n", from) ?? data.len()
+    if pos < data.len() {
+        let br = md_node_new(mut doc, "br")
+        return MdPatResult { found: true, kind: 2, text: "", node: br, start: pos, end: pos + 3, consumed: pos + 3 }
+    }
+    none
+}
