@@ -5,72 +5,72 @@ test "client secrets are verified safely, and old hashes are upgraded" {
         let o = cf.Durable {}
         let _ = oauth_test_setup()?
         let now = "2026-01-01T00:00:00Z"
-        let t0 = epoch_of(o, now.clone())?
-        let registered = oauth_test_register(o, "Secret".clone(), "client_secret_basic".clone(), now.clone())?
-        assert oauth_test_ok(registered.clone())
-        let cid = oauth_test_str(registered.clone(), "client_id")
+        let t0 = epoch_of(o, now)?
+        let registered = oauth_test_register(o, "Secret", "client_secret_basic", now)?
+        assert oauth_test_ok(registered)
+        let cid = oauth_test_str(registered, "client_id")
         let secret = oauth_test_str(registered, "client_secret")
         assert secret.len() > 20
-        let app = oauth_app(cid.clone())?
+        let app = oauth_app(cid)?
         assert app is .Some(_)
         let .Some(app_row) = app else { assert false; return }
         assert app_row.hash_client_secret && app_row.client_secret != secret
         assert app_row.client_secret.starts_with("client_secret_pbkdf2_sha256$")
         assert app_row.client_secret.split("$").len() == 4
         // The right secret passes authentication and reaches the grant-type refusal.
-        let right = oauth_token(o, oauth_test_password_args(cid.clone(), secret.clone(), now.clone(), t0))?
-        assert !oauth_test_ok(right.clone()) && oauth_test_int(right.clone(), "status", 0) == 400 && oauth_test_str(right, "error") == "unauthorized_client"
-        let wrong = oauth_token(o, oauth_test_password_args(cid.clone(), "wrong-secret".clone(), now.clone(), t0))?
-        assert oauth_test_int(wrong.clone(), "status", 0) == 401 && oauth_test_str(wrong, "error") == "invalid_client"
-        let empty = oauth_token(o, oauth_test_password_args(cid.clone(), "".clone(), now.clone(), t0))?
-        assert oauth_test_str(empty.clone(), "error") == "invalid_client" && oauth_test_int(empty, "status", 0) == 401
-        let mismatch = oauth_token(o, oauth_test_password_args(cid.clone(), secret.clone(), now.clone(), t0, true, "body-other".clone()))?
-        assert oauth_test_int(mismatch.clone(), "status", 0) == 400 && oauth_test_str(mismatch.clone(), "error") == "server_error"
+        let right = oauth_token(o, oauth_test_password_args(cid, secret, now, t0))?
+        assert !oauth_test_ok(right) && oauth_test_int(right, "status", 0) == 400 && oauth_test_str(right, "error") == "unauthorized_client"
+        let wrong = oauth_token(o, oauth_test_password_args(cid, "wrong-secret", now, t0))?
+        assert oauth_test_int(wrong, "status", 0) == 401 && oauth_test_str(wrong, "error") == "invalid_client"
+        let empty = oauth_token(o, oauth_test_password_args(cid, "", now, t0))?
+        assert oauth_test_str(empty, "error") == "invalid_client" && oauth_test_int(empty, "status", 0) == 401
+        let mismatch = oauth_token(o, oauth_test_password_args(cid, secret, now, t0, true, "body-other"))?
+        assert oauth_test_int(mismatch, "status", 0) == 400 && oauth_test_str(mismatch, "error") == "server_error"
         assert oauth_test_str(mismatch, "error_description") == "Discrepency found between client identifier"
-        let matching = oauth_token(o, oauth_test_password_args(cid.clone(), secret.clone(), now.clone(), t0, true, cid.clone()))?
+        let matching = oauth_token(o, oauth_test_password_args(cid, secret, now, t0, true, cid))?
         assert oauth_test_str(matching, "error") == "unauthorized_client"
         // A public client needs no secret, but an invented one is still wrong.
-        let public = oauth_test_register(o, "Public".clone(), "none".clone(), now.clone())?
+        let public = oauth_test_register(o, "Public", "none", now)?
         let public_cid = oauth_test_str(public, "client_id")
-        let public_ok = oauth_token(o, oauth_test_password_args(public_cid.clone(), "".clone(), now.clone(), t0))?
+        let public_ok = oauth_token(o, oauth_test_password_args(public_cid, "", now, t0))?
         assert oauth_test_str(public_ok, "error") == "unauthorized_client"
-        let public_bad = oauth_token(o, oauth_test_password_args(public_cid, "invented".clone(), now.clone(), t0))?
+        let public_bad = oauth_token(o, oauth_test_password_args(public_cid, "invented", now, t0))?
         assert oauth_test_str(public_bad, "error") == "invalid_client"
         // A legacy unhashed secret still works.
         let plain = insert_oauth_app(OauthAppRow {
-            id: 0, redirect_uris: "https://client.example/cb".clone(), client_type: "confidential".clone(),
-            authorization_grant_type: "authorization-code".clone(), client_secret: "plain-secret".clone(), name: "Plain".clone(),
-            user_id: .None, skip_authorization: false, created: now.clone(), updated: now.clone(), algorithm: "".clone(),
-            post_logout_redirect_uris: "".clone(), hash_client_secret: false, allowed_origins: "".clone(),
-            registration_source: "manual".clone(), cimd_expires_at: .None, client_id: "plain-client".clone(),
+            id: 0, redirect_uris: "https://client.example/cb", client_type: "confidential",
+            authorization_grant_type: "authorization-code", client_secret: "plain-secret", name: "Plain",
+            user_id: .None, skip_authorization: false, created: now.clone(), updated: now.clone(), algorithm: "",
+            post_logout_redirect_uris: "", hash_client_secret: false, allowed_origins: "",
+            registration_source: "manual", cimd_expires_at: .None, client_id: "plain-client",
         })?
         assert plain > 0
-        let plain_ok = oauth_token(o, oauth_test_password_args("plain-client".clone(), "plain-secret".clone(), now.clone(), t0))?
+        let plain_ok = oauth_token(o, oauth_test_password_args("plain-client", "plain-secret", now, t0))?
         assert oauth_test_str(plain_ok, "error") == "unauthorized_client"
-        let plain_bad = oauth_token(o, oauth_test_password_args("plain-client".clone(), "not-plain".clone(), now.clone(), t0))?
+        let plain_bad = oauth_token(o, oauth_test_password_args("plain-client", "not-plain", now, t0))?
         assert oauth_test_str(plain_bad, "error") == "invalid_client"
         // An older PBKDF2 hash is accepted once and replaced by the current hash.
-        let old_hash = django_pbkdf2_hash("oldpass".clone(), "old-salt".clone(), 1000)
+        let old_hash = django_pbkdf2_hash("oldpass", "old-salt", 1000)
         let legacy_id = insert_oauth_app(OauthAppRow {
-            id: 0, redirect_uris: "https://client.example/cb".clone(), client_type: "confidential".clone(),
-            authorization_grant_type: "authorization-code".clone(), client_secret: old_hash.clone(), name: "Legacy".clone(),
-            user_id: .None, skip_authorization: false, created: "2020-01-01T00:00:00Z".clone(), updated: "2020-01-01T00:00:00Z".clone(),
-            algorithm: "".clone(), post_logout_redirect_uris: "".clone(), hash_client_secret: true, allowed_origins: "".clone(),
-            registration_source: "manual".clone(), cimd_expires_at: .None, client_id: "legacy-client".clone(),
+            id: 0, redirect_uris: "https://client.example/cb", client_type: "confidential",
+            authorization_grant_type: "authorization-code", client_secret: old_hash.clone(), name: "Legacy",
+            user_id: .None, skip_authorization: false, created: "2020-01-01T00:00:00Z", updated: "2020-01-01T00:00:00Z",
+            algorithm: "", post_logout_redirect_uris: "", hash_client_secret: true, allowed_origins: "",
+            registration_source: "manual", cimd_expires_at: .None, client_id: "legacy-client",
         })?
         assert legacy_id > 0
-        let legacy_ok = oauth_token(o, oauth_test_password_args("legacy-client".clone(), "oldpass".clone(), now.clone(), t0))?
+        let legacy_ok = oauth_token(o, oauth_test_password_args("legacy-client", "oldpass", now, t0))?
         assert oauth_test_str(legacy_ok, "error") == "unauthorized_client"
-        let legacy = oauth_app("legacy-client".clone())?
+        let legacy = oauth_app("legacy-client")?
         assert legacy is .Some(_)
         let .Some(legacy_row) = legacy else { assert false; return }
         assert legacy_row.client_secret.starts_with("client_secret_pbkdf2_sha256$") && legacy_row.client_secret != old_hash
         assert legacy_row.updated == now
-        let legacy_again = oauth_token(o, oauth_test_password_args("legacy-client".clone(), "oldpass".clone(), now.clone(), t0))?
+        let legacy_again = oauth_token(o, oauth_test_password_args("legacy-client", "oldpass", now, t0))?
         assert oauth_test_str(legacy_again, "error") == "unauthorized_client"
-        let legacy_bad = oauth_token(o, oauth_test_password_args("legacy-client".clone(), "wrong".clone(), now.clone(), t0))?
+        let legacy_bad = oauth_token(o, oauth_test_password_args("legacy-client", "wrong", now, t0))?
         assert oauth_test_str(legacy_bad, "error") == "invalid_client"
-        let unknown = oauth_token(o, oauth_test_password_args("nope".clone(), "".clone(), now.clone(), t0))?
+        let unknown = oauth_token(o, oauth_test_password_args("nope", "", now, t0))?
         assert oauth_test_str(unknown, "error") == "invalid_client"
     }
 }
@@ -80,30 +80,30 @@ test "client registration can be read and updated only with its own token" {
         let o = cf.Durable {}
         let _ = oauth_test_setup()?
         let now = "2026-01-01T00:00:00Z"
-        let registered = oauth_test_register(o, "Original".clone(), "none".clone(), now.clone())?
-        assert oauth_test_ok(registered.clone())
-        let cid = oauth_test_str(registered.clone(), "client_id")
-        let reg = oauth_test_str(registered.clone(), "registration_access_token")
+        let registered = oauth_test_register(o, "Original", "none", now)?
+        assert oauth_test_ok(registered)
+        let cid = oauth_test_str(registered, "client_id")
+        let reg = oauth_test_str(registered, "registration_access_token")
         let app_id = oauth_test_int(registered, "application_id", 0)
-        let other = oauth_test_register(o, "Other".clone(), "none".clone(), now.clone())?
+        let other = oauth_test_register(o, "Other", "none", now)?
         let other_cid = oauth_test_str(other, "client_id")
         // Reading with the registration token returns the client as it is.
         let read = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())),
-            ("now", json_str(now.clone())), ("read_only", json_bool(true)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)),
+            ("now", json_str(now)), ("read_only", json_bool(true)),
         ]))?
-        assert oauth_test_ok(read.clone()) && oauth_test_str(read.clone(), "client_name") == "Original"
-        assert oauth_test_str(read.clone(), "registration_access_token") == reg
-        assert oauth_test_str(read.clone(), "token_endpoint_auth_method") == "none"
+        assert oauth_test_ok(read) && oauth_test_str(read, "client_name") == "Original"
+        assert oauth_test_str(read, "registration_access_token") == reg
+        assert oauth_test_str(read, "token_endpoint_auth_method") == "none"
         assert !oauth_test_bool(read, "delete")
-        let missing_token = dcr_update(o, json_obj([("path_client_id", json_str(cid.clone())), ("now", json_str(now))]))?
-        assert oauth_test_str(missing_token.clone(), "error") == "invalid_token" && oauth_test_str(missing_token, "error_description") == "Registration access token required"
+        let missing_token = dcr_update(o, json_obj([("path_client_id", json_str(cid)), ("now", json_str(now))]))?
+        assert oauth_test_str(missing_token, "error") == "invalid_token" && oauth_test_str(missing_token, "error_description") == "Registration access token required"
         let bad_token = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str("bad")), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str("bad")), ("now", json_str(now)),
         ]))?
         assert oauth_test_str(bad_token, "error_description") == "Invalid registration access token"
         let wrong_client = dcr_update(o, json_obj([
-            ("path_client_id", json_str(other_cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(other_cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
         ]))?
         assert oauth_test_str(wrong_client, "error_description") == "Token does not match client_id"
         // An expired registration token is refused; a token for a manual app is not a DCR token.
@@ -111,87 +111,87 @@ test "client registration can be read and updated only with its own token" {
         let reg_scope = "oauth2_provider:registration"
         let _ = sql"UPDATE ${AccessTokenRow.table()} SET ${ac.expires} = ${"2020-01-01T00:00:00Z"} WHERE ${ac.application_id} = ${app_id} AND ${ac.scope} = ${reg_scope}".exec()?
         let expired = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
         ]))?
         assert oauth_test_str(expired, "error_description") == "Registration access token is expired or invalid"
         let _ = sql"UPDATE ${AccessTokenRow.table()} SET ${ac.expires} = ${"9999-12-31T23:59:59Z"} WHERE ${ac.application_id} = ${app_id} AND ${ac.scope} = ${reg_scope}".exec()?
         let manual = insert_oauth_app(OauthAppRow {
-            id: 0, redirect_uris: "".clone(), client_type: "public".clone(), authorization_grant_type: "authorization-code".clone(),
-            client_secret: "".clone(), name: "Manual".clone(), user_id: .None, skip_authorization: false, created: now.clone(),
-            updated: now.clone(), algorithm: "".clone(), post_logout_redirect_uris: "".clone(), hash_client_secret: false,
-            allowed_origins: "".clone(), registration_source: "manual".clone(), cimd_expires_at: .None, client_id: "manual-client".clone(),
+            id: 0, redirect_uris: "", client_type: "public", authorization_grant_type: "authorization-code",
+            client_secret: "", name: "Manual", user_id: .None, skip_authorization: false, created: now.clone(),
+            updated: now.clone(), algorithm: "", post_logout_redirect_uris: "", hash_client_secret: false,
+            allowed_origins: "", registration_source: "manual", cimd_expires_at: .None, client_id: "manual-client",
         })?
         let _ = insert_access_token(AccessTokenRow {
-            id: 0, token: "manual-reg".clone(), expires: "9999-12-31T23:59:59Z".clone(), scope: reg_scope.clone(),
+            id: 0, token: "manual-reg", expires: "9999-12-31T23:59:59Z", scope: reg_scope,
             application_id: .Some(manual), user_id: .None, created: now.clone(), updated: now.clone(), source_refresh_token_id: .None,
-            id_token_id: .None, token_checksum: sha256_hex("manual-reg".clone()), resource: "[]".clone(),
+            id_token_id: .None, token_checksum: sha256_hex("manual-reg"), resource: "[]",
         })?
         let manual_update = dcr_update(o, json_obj([
             ("path_client_id", json_str("manual-client")), ("registration_access_token", json_str("manual-reg")), ("now", json_str(now)),
         ]))?
         assert oauth_test_str(manual_update, "error_description") == "Token was not issued by the registration endpoint"
         let bad_json = dcr_update(o, "{")?
-        assert oauth_test_str(bad_json.clone(), "error") == "invalid_client_metadata" && oauth_test_str(bad_json, "error_description") == "Bad parameters."
+        assert oauth_test_str(bad_json, "error") == "invalid_client_metadata" && oauth_test_str(bad_json, "error_description") == "Bad parameters."
         // Updates validate grants, redirects and auth methods.
         let device_update = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
             ("grant_types", json_list([json_str("authorization_code"), json_str(DEVICE_GRANT)])),
             ("redirect_uris", json_list([json_str("https://client.example/new")])), ("token_endpoint_auth_method", json_str("none")),
         ]))?
         assert oauth_test_str(device_update, "error_description") == "Dynamic client registration does not allow the device_code grant."
         let bad_method = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
             ("grant_types", json_list([json_str("authorization_code")])),
             ("redirect_uris", json_list([json_str("https://client.example/new")])), ("token_endpoint_auth_method", json_str("weird")),
         ]))?
         assert oauth_test_str(bad_method, "error_description").contains("Unsupported token_endpoint_auth_method")
         let no_redirect = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str(now)),
             ("grant_types", json_list([json_str("authorization_code")])),
             ("redirect_uris", json_list([])), ("token_endpoint_auth_method", json_str("none")),
         ]))?
         assert oauth_test_str(no_redirect, "error_description") == "redirect_uris is required for grant type 'authorization_code'"
         // A real update changes the client and rotates its registration token.
         let updated = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg.clone())), ("now", json_str("2026-01-02T00:00:00Z")),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str("2026-01-02T00:00:00Z")),
             ("client_name", json_str("Updated")), ("redirect_uris", json_list([json_str("https://client.example/new")])),
             ("grant_types", json_list([json_str("authorization_code"), json_str("refresh_token")])),
             ("token_endpoint_auth_method", json_str("none")), ("delete_application", json_bool(true)),
         ]))?
-        assert oauth_test_ok(updated.clone()) && oauth_test_str(updated.clone(), "client_name") == "Updated"
-        let new_reg = oauth_test_str(updated.clone(), "registration_access_token")
-        assert new_reg != reg && oauth_test_bool(updated.clone(), "delete")
+        assert oauth_test_ok(updated) && oauth_test_str(updated, "client_name") == "Updated"
+        let new_reg = oauth_test_str(updated, "registration_access_token")
+        assert new_reg != reg && oauth_test_bool(updated, "delete")
         let updated_redirects = list_items(json_at(oauth_test_json(updated), "redirect_uris"))
         assert updated_redirects.len() == 1
         let .Str { value: updated_redirect } = updated_redirects[0].clone() else { assert false; return }
         assert updated_redirect == "https://client.example/new"
         let old_dead = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg)), ("now", json_str("2026-01-02T00:00:00Z")),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg)), ("now", json_str("2026-01-02T00:00:00Z")),
         ]))?
         assert oauth_test_str(old_dead, "error_description") == "Invalid registration access token"
-        let app = oauth_app(cid.clone())?
+        let app = oauth_app(cid)?
         assert app is .Some(_)
         let .Some(app_row) = app else { assert false; return }
         assert app_row.name == "Updated" && app_row.redirect_uris == "https://client.example/new"
         let refreshed = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(new_reg.clone())), ("now", json_str("2026-01-03T00:00:00Z")), ("read_only", json_bool(true)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(new_reg)), ("now", json_str("2026-01-03T00:00:00Z")), ("read_only", json_bool(true)),
         ]))?
-        assert oauth_test_ok(refreshed.clone()) && oauth_test_str(refreshed.clone(), "registration_access_token") == new_reg
+        assert oauth_test_ok(refreshed) && oauth_test_str(refreshed, "registration_access_token") == new_reg
         // A confidential client's post auth method is reported as basic.
-        let conf = oauth_test_register(o, "Conf".clone(), "client_secret_basic".clone(), now.clone())?
-        let conf_cid = oauth_test_str(conf.clone(), "client_id")
+        let conf = oauth_test_register(o, "Conf", "client_secret_basic", now)?
+        let conf_cid = oauth_test_str(conf, "client_id")
         let conf_reg = oauth_test_str(conf, "registration_access_token")
         let conf_update = dcr_update(o, json_obj([
-            ("path_client_id", json_str(conf_cid.clone())), ("registration_access_token", json_str(conf_reg)), ("now", json_str(now)),
+            ("path_client_id", json_str(conf_cid)), ("registration_access_token", json_str(conf_reg)), ("now", json_str(now)),
             ("client_name", json_str("Conf2")), ("redirect_uris", json_list([json_str("https://client.example/cb")])),
             ("grant_types", json_list([json_str("authorization_code")])), ("token_endpoint_auth_method", json_str("client_secret_post")),
         ]))?
-        assert oauth_test_ok(conf_update.clone()) && oauth_test_str(conf_update.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_ok(conf_update) && oauth_test_str(conf_update, "token_endpoint_auth_method") == "client_secret_basic"
         let conf_new_reg = oauth_test_str(conf_update, "registration_access_token")
         let conf_read = dcr_update(o, json_obj([
             ("path_client_id", json_str(conf_cid)), ("registration_access_token", json_str(conf_new_reg)), ("now", json_str(now)), ("read_only", json_bool(true)),
         ]))?
-        assert oauth_test_ok(conf_read.clone()) && oauth_test_str(conf_read, "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_ok(conf_read) && oauth_test_str(conf_read, "token_endpoint_auth_method") == "client_secret_basic"
     }
 }
 
@@ -208,8 +208,8 @@ test "client registration reads text fields leniently from outside clients" {
             ("client_uri", json_str("https://client.example")), ("logo_uri", json_str("https://client.example/logo.png")),
             ("now", json_str(now)),
         ]))?
-        assert oauth_test_ok(null_register.clone()) && oauth_test_str(null_register.clone(), "token_endpoint_auth_method") == "client_secret_basic"
-        assert oauth_test_str(null_register.clone(), "client_name") == "" && oauth_test_str(null_register.clone(), "client_secret").len() > 20
+        assert oauth_test_ok(null_register) && oauth_test_str(null_register, "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_str(null_register, "client_name") == "" && oauth_test_str(null_register, "client_secret").len() > 20
         let null_app = oauth_app(oauth_test_str(null_register, "client_id"))?
         assert null_app is .Some(_)
         let .Some(null_row) = null_app else { assert false; return }
@@ -219,7 +219,7 @@ test "client registration reads text fields leniently from outside clients" {
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
             ("now", json_str(now)),
         ]))?
-        assert oauth_test_ok(number_register.clone()) && oauth_test_str(number_register.clone(), "client_name") == "42"
+        assert oauth_test_ok(number_register) && oauth_test_str(number_register, "client_name") == "42"
         let number_app = oauth_app(oauth_test_str(number_register, "client_id"))?
         assert number_app is .Some(_)
         let .Some(number_row) = number_app else { assert false; return }
@@ -229,72 +229,72 @@ test "client registration reads text fields leniently from outside clients" {
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
             ("now", json_str(now)),
         ]))?
-        assert oauth_test_ok(list_register.clone()) && oauth_test_str(list_register.clone(), "client_name") == ""
+        assert oauth_test_ok(list_register) && oauth_test_str(list_register, "client_name") == ""
         let num_method = dcr_register(o, json_obj([
             ("client_name", json_str("Number method")), ("token_endpoint_auth_method", json_num(123)),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
             ("now", json_str(now)),
         ]))?
-        assert !oauth_test_ok(num_method.clone()) && oauth_test_str(num_method.clone(), "error") == "invalid_client_metadata"
+        assert !oauth_test_ok(num_method) && oauth_test_str(num_method, "error") == "invalid_client_metadata"
         assert oauth_test_str(num_method, "error_description").contains("'123'")
         let list_method = dcr_register(o, json_obj([
             ("client_name", json_str("List method")), ("token_endpoint_auth_method", json_list([json_str("none")])),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
             ("now", json_str(now)),
         ]))?
-        assert oauth_test_ok(list_method.clone()) && oauth_test_str(list_method.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_ok(list_method) && oauth_test_str(list_method, "token_endpoint_auth_method") == "client_secret_basic"
         let list_method_app = oauth_app(oauth_test_str(list_method, "client_id"))?
         assert list_method_app is .Some(_)
         let .Some(list_method_row) = list_method_app else { assert false; return }
         assert list_method_row.client_type == "confidential"
         // The same leniency on update, for client_name and token_endpoint_auth_method.
-        let created = oauth_test_register(o, "Upd".clone(), "none".clone(), now.clone())?
-        let cid = oauth_test_str(created.clone(), "client_id")
+        let created = oauth_test_register(o, "Upd", "none", now)?
+        let cid = oauth_test_str(created, "client_id")
         let reg1 = oauth_test_str(created, "registration_access_token")
         let null_update = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg1.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg1)), ("now", json_str(now)),
             ("client_name", json_null()), ("token_endpoint_auth_method", json_null()),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
             ("client_uri", json_str("https://client.example")), ("logo_uri", json_str("https://client.example/logo.png")),
         ]))?
-        assert oauth_test_ok(null_update.clone()) && oauth_test_str(null_update.clone(), "client_name") == ""
-        assert oauth_test_str(null_update.clone(), "token_endpoint_auth_method") == "client_secret_basic"
-        let reg2 = oauth_test_str(null_update.clone(), "registration_access_token")
-        let null_updated = oauth_app(cid.clone())?
+        assert oauth_test_ok(null_update) && oauth_test_str(null_update, "client_name") == ""
+        assert oauth_test_str(null_update, "token_endpoint_auth_method") == "client_secret_basic"
+        let reg2 = oauth_test_str(null_update, "registration_access_token")
+        let null_updated = oauth_app(cid)?
         assert null_updated is .Some(_)
         let .Some(null_updated_row) = null_updated else { assert false; return }
         assert null_updated_row.name == "" && null_updated_row.client_type == "confidential"
         let number_update = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg2)), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg2)), ("now", json_str(now)),
             ("client_name", json_num(42)), ("token_endpoint_auth_method", json_str("none")),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
         ]))?
-        assert oauth_test_ok(number_update.clone()) && oauth_test_str(number_update.clone(), "client_name") == "42"
-        let reg3 = oauth_test_str(number_update.clone(), "registration_access_token")
-        let number_updated = oauth_app(cid.clone())?
+        assert oauth_test_ok(number_update) && oauth_test_str(number_update, "client_name") == "42"
+        let reg3 = oauth_test_str(number_update, "registration_access_token")
+        let number_updated = oauth_app(cid)?
         assert number_updated is .Some(_)
         let .Some(number_updated_row) = number_updated else { assert false; return }
         assert number_updated_row.name == "42" && number_updated_row.client_type == "public"
         let list_update = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg3)), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg3)), ("now", json_str(now)),
             ("client_name", json_list([json_str("x")])), ("token_endpoint_auth_method", json_str("none")),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
         ]))?
-        assert oauth_test_ok(list_update.clone()) && oauth_test_str(list_update.clone(), "client_name") == ""
-        let reg4 = oauth_test_str(list_update.clone(), "registration_access_token")
+        assert oauth_test_ok(list_update) && oauth_test_str(list_update, "client_name") == ""
+        let reg4 = oauth_test_str(list_update, "registration_access_token")
         let num_update_method = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg4.clone())), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg4)), ("now", json_str(now)),
             ("client_name", json_str("Bad")), ("token_endpoint_auth_method", json_num(123)),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
         ]))?
-        assert !oauth_test_ok(num_update_method.clone()) && oauth_test_str(num_update_method.clone(), "error") == "invalid_client_metadata"
+        assert !oauth_test_ok(num_update_method) && oauth_test_str(num_update_method, "error") == "invalid_client_metadata"
         assert oauth_test_str(num_update_method, "error_description").contains("'123'")
         let list_update_method = dcr_update(o, json_obj([
-            ("path_client_id", json_str(cid.clone())), ("registration_access_token", json_str(reg4)), ("now", json_str(now)),
+            ("path_client_id", json_str(cid)), ("registration_access_token", json_str(reg4)), ("now", json_str(now)),
             ("client_name", json_str("List method")), ("token_endpoint_auth_method", json_list([json_str("none")])),
             ("grant_types", json_list([json_str("authorization_code")])), ("redirect_uris", json_list([json_str(redirect)])),
         ]))?
-        assert oauth_test_ok(list_update_method.clone()) && oauth_test_str(list_update_method.clone(), "token_endpoint_auth_method") == "client_secret_basic"
+        assert oauth_test_ok(list_update_method) && oauth_test_str(list_update_method, "token_endpoint_auth_method") == "client_secret_basic"
         let list_updated = oauth_app(cid)?
         assert list_updated is .Some(_)
         let .Some(list_updated_row) = list_updated else { assert false; return }
@@ -307,10 +307,10 @@ test "client registration reads text fields leniently from outside clients" {
             ("logo_uri", json_str("https://client.example/logo.png")), ("client_name", json_null()),
         ])) else { assert false; return }
         let kept = parse_json(json_obj(dcr_metadata_pairs(body))) ?? std.json.Value.Null
-        assert json_find(kept.clone(), "path_client_id") is .None && json_find(kept.clone(), "registration_access_token") is .None
-        assert json_find(kept.clone(), "read_only") is .None && json_find(kept.clone(), "delete_application") is .None
-        assert json_find(kept.clone(), "now") is .None && json_find(kept.clone(), "_request_id") is .None
-        assert json_find(kept.clone(), "client_uri") is .Some(_) && json_find(kept.clone(), "logo_uri") is .Some(_)
+        assert json_find(kept, "path_client_id") is .None && json_find(kept, "registration_access_token") is .None
+        assert json_find(kept, "read_only") is .None && json_find(kept, "delete_application") is .None
+        assert json_find(kept, "now") is .None && json_find(kept, "_request_id") is .None
+        assert json_find(kept, "client_uri") is .Some(_) && json_find(kept, "logo_uri") is .Some(_)
         assert json_find(kept, "client_name") is .Some(.Null)
     }
 }

@@ -188,7 +188,7 @@ try {
 	eq(nullPut.status, 200, "DCR PUT accepts null text fields and ignores our argument names");
 	eq(nullPut.json?.client_id, nullDcr.json.client_id, "DCR PUT keeps our client id");
 	ok(!!nullPut.json?.registration_access_token && nullPut.json.registration_access_token !== "hijack" && nullPut.json.registration_access_token !== nullDcr.json.registration_access_token, "DCR PUT rotates our registration token");
-	eq(nullPut.json?.delete, false, "DCR PUT ignores a client-supplied delete_application");
+	ok(!("delete" in (nullPut.json ?? {})), "DCR PUT ignores a client-supplied delete_application");
 	eq(JSON.stringify(nullPut.json?.redirect_uris), JSON.stringify(["https://client.example/null2"]), "DCR PUT still updates metadata beside nulls");
 	eq(nullPut.json?.token_endpoint_auth_method, "client_secret_basic", "DCR PUT null auth method takes the default");
 	const verifier = "verifier-" + "x".repeat(50);
