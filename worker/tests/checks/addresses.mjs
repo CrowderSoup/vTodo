@@ -62,11 +62,11 @@ try {
 		const r = await request(mf, `${OLD}${p}`);
 		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `no host redirect old ${p}`);
 	}
-	// HTMX/partial GET at old host stays (no host redirect); a signed-out page redirects to login.
+	// Old host pages redirect to the new host for htmx requests too: there is no longer a "stay" answer.
 	for (const p of ["/board/", "/settings/"]) {
 		const r = await request(mf, `${OLD}${p}`, { headers: { "hx-request": "true" } });
-		ok(r.res.status === 302 || r.res.status === 404 || r.res.status === 200, `old hx answered locally ${p}`);
-		ok(r.res.headers.get("location")?.startsWith(NEW) !== true, `old hx no host redirect ${p}`);
+		eq(r.res.status, 302, `old hx 302 ${p}`);
+		eq(r.res.headers.get("location"), `${NEW}${p}`, `old hx location ${p}`);
 	}
 	// Mutations at old host never host-redirect.
 	const post = await request(mf, `${OLD}/waitlist/`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "email=x%40example.com" });

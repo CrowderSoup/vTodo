@@ -24,7 +24,6 @@
   apply();
   new MutationObserver(apply).observe(root, { attributeFilter: ["data-theme-choice"] });
   system.addEventListener("change", apply);
-  // The switch is drawn later than this runs, and again on each page that a click in the sidebar brings.
+  // The switch is drawn later than this runs.
   document.addEventListener("DOMContentLoaded", apply);
-  document.addEventListener("htmx:afterSettle", apply);
 })();

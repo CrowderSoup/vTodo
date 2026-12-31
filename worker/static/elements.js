@@ -253,4 +253,89 @@
       }
     }
   });
+
+  // A click on [data-panel] opens that address in the task panel (packages/islands/panel). data-panel-workspace names
+  // the workspace of a task that isn't in the one on the page: My work and the Calendar have them all. A link stays a
+  // real link, so a ctrl/cmd/middle click still opens the task's project in a new tab.
+  document.addEventListener("click", function (event) {
+    var opener = event.target.closest && event.target.closest("[data-panel]");
+    if (!opener || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    event.preventDefault();
+    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
+    var panel = document.getElementById("open-panel");
+    if (!panel) {
+      return;
+    }
+    panel.value = JSON.stringify({ url: opener.dataset.panel, workspace: opener.dataset.panelWorkspace || "" });
+    panel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+
+  // Settings controls that save as soon as they change: the workspace picker, a member's role and a status color.
+  document.addEventListener("change", function (event) {
+    var target = event.target;
+    if (target.matches && target.matches("select[data-submit-on-change], input[data-submit-on-change]") && target.form) {
+      target.form.submit();
+    }
+  });
+
+  // A group that remembers being folded, per browser, in localStorage as a JSON list of ids.
+  function readCollapsed(group) {
+    try {
+      var list = JSON.parse(localStorage.getItem("vtodo-collapsed-" + group) || "[]");
+      return Array.isArray(list) ? list : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function writeCollapsed(group, ids) {
+    try {
+      localStorage.setItem("vtodo-collapsed-" + group, JSON.stringify(ids));
+    } catch (_) {
+      // Private mode: it just won't be remembered.
+    }
+  }
+
+  document.querySelectorAll("details[data-remember-id]").forEach(function (details) {
+    var id = details.getAttribute("data-remember-id");
+    var group = details.getAttribute("data-remember-group") || "groups";
+    var collapsed = readCollapsed(group);
+    if (collapsed.indexOf(id) !== -1 && !details.hasAttribute("data-remember-keep-open")) {
+      details.open = false;
+    }
+    details.addEventListener("toggle", function () {
+      var now = readCollapsed(group).filter(function (other) { return other !== id; });
+      if (!details.open) {
+        now.push(id);
+      }
+      writeCollapsed(group, now);
+    });
+  });
+
+  document.querySelectorAll("details[data-focus-on-open]").forEach(function (details) {
+    details.addEventListener("toggle", function () {
+      if (!details.open) {
+        return;
+      }
+      var input = details.querySelector('input[name="name"]');
+      if (input) {
+        input.focus();
+      }
+    });
+  });
+
+  // Search in the phone's bar opens the sidebar sheet (by its command) at the search box.
+  document.addEventListener("click", function (event) {
+    if (!event.target.closest || !event.target.closest("[data-sidebar-search-open]")) {
+      return;
+    }
+    window.requestAnimationFrame(function () {
+      var search = document.querySelector("[data-sidebar-search]");
+      if (search) {
+        search.focus({ preventScroll: true });
+      }
+    });
+  });
 })();

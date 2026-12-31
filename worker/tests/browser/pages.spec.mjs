@@ -2,15 +2,15 @@
 // updates, the sidebar's remembered groups and phone sheet, tokens, and old-style questions.
 import { PANEL, confirm, editTask, expect, go, openTask, save, settle, task, test } from "./app.mjs";
 
-const openDialog = page => page.locator("dialog[open]");
+const openDialog = page => page.locator("dialog.confirm-modal[open]");
 
 /** Answers a question whether it is the old confirm modal, a browser confirm, or a server-drawn dialog. */
 async function answerQuestion(page, name = null) {
-	const dialog = page.locator("dialog[open]");
+	const dialog = page.locator("dialog.confirm-modal[open]");
 	if (await dialog.count()) {
 		const inside = name
 			? dialog.getByRole("button", { name })
-			: page.locator('#confirm-modal-confirm:visible, dialog[open] button[type="submit"]');
+			: page.locator('#confirm-modal-confirm:visible, dialog.confirm-modal[open] button[type="submit"]');
 		await inside.first().click();
 	}
 	await settle(page);
@@ -252,4 +252,33 @@ test("Settings: changing a member's role submits on change and stays on Workspac
 	await settle(page);
 	await expect(page).toHaveURL(/\/settings\/board\/$/);
 	await expect(page.locator(".frame-settings-row").filter({ hasText: "Māra" }).locator('select[name="role"]')).toHaveValue("viewer");
+});
+
+test("static files are hashed and cached for long, and islands.wasm is cached between pages", async ({ as }) => {
+	const page = await as("owner");
+	const cdp = await page.context().newCDPSession(page);
+	await cdp.send("Network.enable");
+	const wasm = [];
+	const headers = new Map();
+	page.on("response", (response) => {
+		const url = new URL(response.url());
+		if (url.pathname.startsWith("/static/")) headers.set(url.pathname, response.headers());
+	});
+	cdp.on("Network.responseReceived", (event) => {
+		const url = new URL(event.response.url);
+		if (url.pathname.includes("islands.")) {
+			wasm.push({ path: url.pathname, cache: event.response.fromDiskCache || event.response.fromPrefetchCache });
+		}
+	});
+	for (const path of ["/list/", "/settings/", "/my-work/"]) await go(page, path);
+	expect(headers.size).toBeGreaterThan(0);
+	for (const [path, h] of headers) {
+		expect(h["cache-control"], path).toContain("max-age=315360000");
+		expect(path, path).toMatch(/\.[0-9a-f]{12}\.[a-z0-9]+$/);
+	}
+	expect(wasm.length).toBeGreaterThanOrEqual(2);
+	expect(new Set(wasm.map((one) => one.path)).size).toBe(1);
+	expect(wasm.filter((one) => !one.cache).length).toBe(1);
+	expect(wasm.slice(1).every((one) => one.cache)).toBe(true);
+	expect([...headers.keys()].some((path) => path.includes("blood-net.min."))).toBe(true);
 });

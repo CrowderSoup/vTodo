@@ -126,22 +126,6 @@
     });
   }
 
-  // An element with data-panel opens that address in the task panel (packages/islands/panel). data-panel-workspace names
-  // the workspace of a task that isn't in the one on the page: My work has them all. A link stays a real link, so a
-  // ctrl/cmd/middle click still opens the task's project in a new tab.
-  document.addEventListener("click", function (event) {
-    var opener = event.target.closest("[data-panel]");
-    if (!opener || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
-      return;
-    }
-    event.preventDefault();
-    // A task from the calendar's "+2 more": that list lies above the panel.
-    document.querySelectorAll(":popover-open").forEach(function (list) { list.hidePopover(); });
-    var panel = document.getElementById("open-panel");
-    panel.value = JSON.stringify({ url: opener.dataset.panel, workspace: opener.dataset.panelWorkspace || "" });
-    panel.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-
   function isPanelOpen() {
     return !!document.querySelector(".task-panel.open");
   }
@@ -234,55 +218,10 @@
   document.addEventListener("htmx:oobAfterSwap", restoreGroupStates);
   document.addEventListener("htmx:afterRequest", restoreGroupStates);
 
-  // The sidebar's workspace groups remember being collapsed, per browser.
-  var COLLAPSED_KEY = "vtodo-collapsed-workspaces";
-
-  function readCollapsed() {
-    try {
-      return JSON.parse(localStorage.getItem(COLLAPSED_KEY) || "[]");
-    } catch (e) {
-      return [];
-    }
-  }
-
-  function initProjectGroups() {
-    var collapsed = readCollapsed();
-    document.querySelectorAll("[data-project-group]").forEach(function (group) {
-      var id = group.getAttribute("data-project-group");
-      // The workspace you're in stays open.
-      if (collapsed.indexOf(id) !== -1 && !group.querySelector(".is-active")) {
-        group.open = false;
-      }
-      group.addEventListener("toggle", function () {
-        var now = readCollapsed().filter(function (other) { return other !== id; });
-        if (!group.open) {
-          now.push(id);
-        }
-        try {
-          localStorage.setItem(COLLAPSED_KEY, JSON.stringify(now));
-        } catch (e) {
-          // Private mode: it just won't be remembered.
-        }
-      });
-    });
-    document.querySelectorAll(".new-project").forEach(function (adder) {
-      adder.addEventListener("toggle", function () {
-        if (adder.open) {
-          var input = adder.querySelector("input[name=name]");
-          if (input) {
-            input.focus();
-          }
-        }
-      });
-    });
-  }
-
   // What a page needs once its body is in place: on first load, and again
   // after each sidebar click (hx-boost swaps the whole body, so anything
   // bound to an element inside it is bound again).
   function initPage() {
-    initProjectGroups();
-
     var confirmElements = getConfirmModalElements();
     if (confirmElements.cancelButton) {
       confirmElements.cancelButton.addEventListener("click", function () {
@@ -386,42 +325,13 @@
     }
   });
 
-  document.addEventListener("htmx:afterSwap", function (event) {
-    if (!isBoostedPage(event)) {
-      return;
-    }
-    setSidebarOpen(false);
-  });
-
   document.addEventListener("htmx:afterSettle", function (event) {
     if (isBoostedPage(event)) {
       initPage();
     }
   });
 
-  // Below 900px the sidebar is the Browse sheet (see .sidebar in app.css),
-  // opened from the bar's Browse; its Search opens it at the search box.
-  function setSidebarOpen(open) {
-    document.documentElement.classList.toggle("sidebar-open", open);
-  }
-
   document.addEventListener("click", function (event) {
-    if (event.target.closest("[data-sidebar-toggle]")) {
-      setSidebarOpen(!document.documentElement.classList.contains("sidebar-open"));
-      return;
-    }
-    if (event.target.closest("[data-sidebar-search-open]")) {
-      setSidebarOpen(true);
-      var search = document.querySelector("[data-sidebar-search]");
-      if (search) {
-        search.focus({ preventScroll: true });
-      }
-      return;
-    }
-    if (event.target.closest("[data-sidebar-close]")) {
-      setSidebarOpen(false);
-    }
-
     var modalOpenTrigger = event.target.closest("[data-open-modal]");
     if (modalOpenTrigger) {
       var modal = document.getElementById(modalOpenTrigger.getAttribute("data-open-modal"));
@@ -451,15 +361,6 @@
       return;
     }
   });
-
-  document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape") {
-      if (isConfirmModalOpen()) {
-        return;
-      }
-      setSidebarOpen(false);
-    }
-  }, true);
 
   // blood-web starts the islands that a page comes with. These start the ones that htmx brings, and stop the ones it took away.
   document.addEventListener("htmx:load", function (event) {
@@ -605,15 +506,6 @@
       event.stopImmediatePropagation();
     }
   }, true);
-
-  document.addEventListener("change", function (event) {
-    var target = event.target;
-    if (target.matches("select[data-submit-on-change], input[data-submit-on-change]") && target.form) {
-      target.form.submit();
-    } else if (target.matches("select[data-load-saved-view]") && target.value && window.htmx) {
-      window.htmx.ajax("POST", target.value, { target: "#task-list-content", swap: "innerHTML" });
-    }
-  });
 
   document.addEventListener("htmx:afterRequest", function (event) {
     if (event.detail.elt.matches("form[data-reset-after]")) {
