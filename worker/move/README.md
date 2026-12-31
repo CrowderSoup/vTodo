@@ -18,8 +18,8 @@ The tools use `vSuite-blood/common/backup`, which has to be next to this reposit
 
 vTodo is closed from step 3 to step 4. Merging to `main` deploys, so that comes last.
 
-1. Make the database and its tables: `cf d1 create vtodo --location wnam`, then `cf d1 migrations apply ID`. Put `VTODO_D1_ID` in the
-   Forgejo secret `PRODUCTION_EXTRA`. Look where the database is, and set `VTODO_PLACEMENT` if that isn't near Los Angeles.
+1. Make the database and its tables: `cf d1 create vtodo --location wnam`, then `cf d1 migrations apply ID`. Put its id in
+   `production.json`. Look where the database is, and set `VTODO_PLACEMENT` if that isn't near Los Angeles.
 2. Check out this version, with all settings for `ci/deploy.sh` in the environment, so that it can go out at once.
 3. `LOADER_TOKEN=... python3 move/to_d1.py --url https://todo.crowder.cloud --d1 ID`. When it finds a difference, `--reopen` and stop.
 4. `ci/deploy.sh`. Sign in, and look at the List, a task with a file, and the calendar.

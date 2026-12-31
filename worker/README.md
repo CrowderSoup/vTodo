@@ -154,7 +154,7 @@ What differs is in `build/browser/report/index.html`; CI keeps it with the run a
 
 `ci/deploy.sh` runs on every merge to `main` that touches `worker/`. Settings that aren't secret are in
 `production.json`; the Forgejo secret `PRODUCTION_EXTRA` adds the private ones (`ADMIN_EMAILS`,
-`HEARTBEAT_URL`, `VTODO_D1_ID`). The app's own secrets are kept on Cloudflare: `SECRET_KEY`, `ANTIGEN_CLIENT_SECRET`,
+`HEARTBEAT_URL`). The app's own secrets are kept on Cloudflare: `SECRET_KEY`, `ANTIGEN_CLIENT_SECRET`,
 `GOOGLE_CLIENT_SECRET`, `INTEGRATIONS_ENCRYPTION_KEY`, `VUPLOAD_APP_KEY` and `RESEND_KEY`. `cloudflare.config.ts` lists them all.
 
 ## Errors
