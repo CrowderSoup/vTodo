@@ -5,9 +5,6 @@ namespace vtodo
 struct AccountEmailRow { pub email: str }
 
 @derive(sql.Row)
-struct AccountProviderRow { pub provider: str }
-
-@derive(sql.Row)
 struct AccountDeviceRow {
     pub id: i64
     pub name: str
@@ -24,24 +21,15 @@ struct AccountAppRow {
     pub updated: str
 }
 
-fn provider_label(provider: str) -> str {
-    if provider == "google" { "Google" }
-    else if provider == "oidc" { "SSO" }
-    else { provider.clone() }
-}
-
 fn account_queries(uid: sql.Query, now_iso: str) -> Vec<sql.Query> {
     let e = EmailIdentityRow.c()
     let d = DeviceKeyRow.c()
     let app = OauthAppRow.c()
     let rt = RefreshTokenRow.c()
     let tok = AccessTokenRow.c()
-    let s = SocialAccountRow.c()
     let verified = true
-    let google = "google"
     [
         sql"SELECT ${e.email} AS email FROM ${EmailIdentityRow.table()} WHERE ${e.user_id} = (${uid.clone()}) AND ${e.verified} = $verified ORDER BY ${e.created_at}, ${e.id} LIMIT 1",
-        sql"SELECT ${s.provider} AS provider FROM ${SocialAccountRow.table()} WHERE ${s.user_id} = (${uid.clone()}) GROUP BY ${s.provider} ORDER BY ${s.provider} <> $google, ${s.provider}",
         sql"SELECT ${d.id} AS id, ${d.name} AS name, ${d.created_at} AS created_at, ${d.last_used_at} AS last_used_at FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = (${uid.clone()}) ORDER BY ${d.created_at} DESC, ${d.id} DESC",
         sql"SELECT ${app.id.of("app")} AS id, ${app.name.of("app")} AS name, ${app.client_id.of("app")} AS client_id, MIN(${rt.created.of("rt")}) AS created, MAX(${rt.updated.of("rt")}) AS updated FROM ${RefreshTokenRow.table()} rt JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${rt.application_id.of("rt")} JOIN ${AccessTokenRow.table()} tok ON ${tok.id.of("tok")} = ${rt.access_token_id.of("rt")} WHERE ${rt.user_id.of("rt")} = (${uid}) AND ${rt.revoked.of("rt")} IS NULL AND ${rt.application_id.of("rt")} IS NOT NULL AND ${rt.access_token_id.of("rt")} IS NOT NULL AND COALESCE(unixepoch(${tok.expires.of("tok")}), 0) > COALESCE(unixepoch($now_iso), 0) - 2592000 GROUP BY ${rt.application_id.of("rt")}, ${app.name.of("app")}, ${app.client_id.of("app")} ORDER BY MAX(${rt.updated.of("rt")}) DESC",
     ]
@@ -57,19 +45,9 @@ pub fn account_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.V
         workspace: WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() },
     }
     let email = a.first<AccountEmailRow>()? ?? AccountEmailRow { email: "" }
-    let providers = a.rows<AccountProviderRow>()?
     let devices = a.rows<AccountDeviceRow>()?
     let apps = a.rows<AccountAppRow>()?
     of.signed_in_email = email.email
-    let first = ""
-    let has_google = false
-    for p in providers {
-        let label = provider_label(p.provider)
-        if first.len() == 0 { first = label.clone() }
-        if p.provider == "google" { has_google = true }
-        of.social_accounts.push(LinkedAccount { label: label })
-    }
-    of.signed_in_provider = if !has_google && first.len() > 0 { first } else { "Google" }
     for d in devices {
         of.devices.push(connected_entry(d.id, d.name, d.created_at, d.last_used_at ?? "", v.visitor.timezone, v.today, now_iso))
     }
