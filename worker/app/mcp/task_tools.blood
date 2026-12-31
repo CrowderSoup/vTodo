@@ -1,0 +1,166 @@
+/// MCP tools that read or move tasks, and the shared link changes.
+namespace vtodo
+
+fn tasks_query(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value, ws: i64, act_as: i64) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let project_id: i64 = -1
+    match json_find(args, "project") {
+        .Some(.Null) | .None => {},
+        .Some(v) => {
+            let pid = match mcp_resolve_project(mut b, mut trip, v, ws, act_as)? { .Ok(p) => p, .Err(e) => return .Err(e) }
+            project_id = if pid == 0 { -2 } else { pid }
+        },
+    }
+    let pairs: Vec<(str, str)> = []
+    match json_find(args, "custom_fields") {
+        .Some(.Object { keys, values }) => {
+            if keys.len() > 0 {
+                for i in 0..keys.len() {
+                    let val_str = match values[i].clone() {
+                        .Null => "",
+                        .Str { value } => value,
+                        .Bool { value } => if value { "True" } else { "False" },
+                        .Number { value } => value.text.clone(),
+                        other => python_repr_long(other),
+                    }
+                    pairs.push(("field", "${keys[i]}=${val_str}"))
+                }
+            }
+        },
+        _ => {},
+    }
+    if project_id != -1 {
+        if project_id == -2 { pairs.push(("project", "inbox")) }
+        else { pairs.push(("project", "${project_id}")) }
+    }
+    if arg_str(args, "status") is .Some(st) { if st.len() > 0 { pairs.push(("status", st)) } }
+    let tags = arg_str_list(args, "tags")
+    if tags.len() > 0 { for t in tags { pairs.push(("tags", t.clone())) } }
+    let ex = arg_str_list(args, "exclude_tags")
+    if ex.len() > 0 { for t in ex { pairs.push(("exclude_tags", t.clone())) } }
+    if arg_str(args, "assignee") is .Some(a) { if a.len() > 0 { pairs.push(("assignee", a)) } }
+    if arg_bool(args, "claimable", false) { pairs.push(("claimable", "true")) }
+    let q = query_string(pairs)
+    if q.len() > 0 { .Ok("/api/v1/tasks/?${q}") } else { .Ok("/api/v1/tasks/") }
+}
+
+fn tasks_kept(data: std.json.Value, statuses: std.json.Value, args: std.json.Value) -> str {
+    let include_archived = arg_bool(args, "include_archived", false)
+    let include_done = arg_bool(args, "include_done", false)
+    let status_arg = arg_str(args, "status").unwrap_or("")
+    let done_slugs: Vec<str> = []
+    if status_arg.len() == 0 && !include_done {
+        if statuses is .List { items } {
+            for i in 0..items.len() {
+                if value_bool(json_at(items[i], "is_done")) ?? false {
+                    done_slugs.push(str_arg(items[i], "slug", ""))
+                }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if !include_archived && (value_bool(json_at(it, "is_archived")) ?? false) { continue }
+            if status_arg.len() == 0 && !include_done {
+                let st = str_arg(it, "status", "")
+                if done_slugs.contains(st) { continue }
+            }
+            kept.push(json_encode_value(it, false))
+        }
+    }
+    python_pretty(json_list(kept))
+}
+
+pub fn tool_list_tasks(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let path = match tasks_query(mut b, mut trip, args.clone(), ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let data = match b.json(mut trip, "GET", path, "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let status_arg = arg_str(args.clone(), "status").unwrap_or("")
+    let need_statuses = status_arg.len() == 0 && !arg_bool(args.clone(), "include_done", false)
+    let statuses: std.json.Value = if need_statuses {
+        match b.json(mut trip, "GET", "/api/v1/statuses/", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else { .Null }
+    .Ok(tasks_kept(data, statuses, args))
+}
+
+pub fn tool_get_task(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    b.ok(mut trip, "GET", "/api/v1/tasks/${id}/", "", mcp_target(ws, act_as))?
+}
+
+pub fn tool_delete_task(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    let r = b.answer(mut trip, "DELETE", "/api/v1/tasks/${id}/", "", mcp_target(ws, act_as))?
+    if r.status >= 400 { return .Err(mcp_api_error(r)) }
+    .Ok("Task ${id} deleted.")
+}
+
+pub fn tool_move_task(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let id = arg_int(args, "id").unwrap_or(0)
+    let st = arg_str(args, "new_status").unwrap_or("")
+    b.ok(mut trip, "POST", "/api/v1/tasks/${id}/move/", json_obj([("new_status", json_str(st))]), mcp_target(ws, act_as))?
+}
+
+pub fn tool_move_to_workspace(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let (ws, act_as) = match mcp_client_ids(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let to_v = json_at(args, "to")
+    let wargs = parse_json(json_obj([("workspace", json_encode_value(to_v, false))])) ?? std.json.Value.Null
+    let target0 = match mcp_resolve_workspace(mut b, mut trip, wargs, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let target = if target0 == 0 {
+        match first_personal_workspace(mut b, mut trip, ws, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else { target0 }
+    let project_id: i64 = -1
+    if !arg_is_null(args, "project") {
+        let pv = json_at(args, "project")
+        match mcp_resolve_project(mut b, mut trip, pv, target, act_as)? { .Ok(p) => project_id = p, .Err(e) => return .Err(e) }
+    }
+    let ids = arg_int_list(args, "ids")
+    let pairs: Vec<(str, str)> = [("ids", int_list_json(ids)), ("workspace", json_num(target))]
+    if project_id != -1 { pairs.push(("project", json_num(project_id))) }
+    b.ok(mut trip, "POST", "/api/v1/tasks/move-workspace/", json_pairs_to_obj(pairs), mcp_target(ws, act_as))?
+}
+
+pub struct LinkChanges {
+    pub add_blocked_by: Vec<i64> = [],
+    pub remove_blocked_by: Vec<i64> = [],
+    pub add_blocks: Vec<i64> = [],
+    pub remove_blocks: Vec<i64> = [],
+}
+
+pub fn with_links(mut b: McpBridge, mut trip: cf.Trip, target: McpTarget, task_id: i64, changes: LinkChanges) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let errors: Vec<str> = []
+    // remove blocked-by, remove blocks, add blocked-by, add blocks (server order)
+    let steps: Vec<(str, str, str, Vec<i64>)> = [
+        ("DELETE", "blocked-by", "remove blocked by", changes.remove_blocked_by.clone()),
+        ("DELETE", "blocks", "remove blocks", changes.remove_blocks.clone()),
+        ("POST", "blocked-by", "blocked by", changes.add_blocked_by.clone()),
+        ("POST", "blocks", "blocks", changes.add_blocks.clone()),
+    ]
+    for step in steps {
+        let method = step.0
+        let dir = step.1
+        let what = step.2
+        let ids = step.3
+        for other in ids {
+            let res = if method == "DELETE" {
+                b.answer(mut trip, "DELETE", "/api/v1/tasks/${task_id}/${dir}/${other}/", "", target)?
+            } else {
+                b.answer(mut trip, "POST", "/api/v1/tasks/${task_id}/${dir}/", "{\"task\":${other}}", target)?
+            }
+            if res.status >= 400 {
+                let e = mcp_api_error(res)
+                errors.push("${what} #${other}: ${mcp_err_text(e)}")
+            }
+        }
+    }
+    let task = match b.json(mut trip, "GET", "/api/v1/tasks/${task_id}/", "", target)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if errors.len() == 0 { return .Ok(python_pretty(json_encode_value(task, false))) }
+    let err_parts: Vec<str> = []
+    for e in errors { err_parts.push(json_str(e)) }
+    let combined = "{\"task\":${json_encode_value(task, false)},\"errors\":${json_list(err_parts)}}"
+    .Ok(python_pretty(combined))
+}

@@ -1,0 +1,172 @@
+/// Turning an MCP argument (an id or a name) into the id the API takes.
+namespace vtodo
+
+pub fn mcp_resolve_agent(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let v = json_find(args, "act_as").unwrap_or(.Null)
+    match v.clone() {
+        .Null => .Ok(0),
+        .Bool { .. } => .Ok(0),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            mcp_resolve_agent_text(mut b, mut trip, t)?
+        },
+        .Str { value } => mcp_resolve_agent_text(mut b, mut trip, value)?,
+        _ => .Ok(0),
+    }
+}
+
+fn mcp_resolve_agent_text(mut b: McpBridge, mut trip: cf.Trip, raw: str) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let text = vsuite.trim(raw)
+    if text.len() == 0 { return .Ok(0) }
+    if is_ascii_digits(text) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match b.json(mut trip, "GET", "/api/v1/agents/", "", mcp_target(0, 0))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if same_name(str_arg(items[i], "name", ""), text.clone()) {
+                matches.push(i64_arg(items[i], "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(McpErr { status: 404, detail: "You have no agent named ${repr_str(text)}. Call list_agents to see yours; add one in vtodo under Settings → API." })
+    }
+    .Err(McpErr { status: 400, detail: "More than one of your agents is named ${repr_str(text)}. Pass its id instead." })
+}
+
+pub fn mcp_resolve_workspace(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let v = json_find(args, "workspace").unwrap_or(.Null)
+    match v.clone() {
+        .Null | .Bool { .. } => .Ok(0),
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            mcp_resolve_workspace_text(mut b, mut trip, t, act_as)?
+        },
+        .Str { value } => mcp_resolve_workspace_text(mut b, mut trip, value, act_as)?,
+        _ => .Ok(0),
+    }
+}
+
+fn mcp_resolve_workspace_text(mut b: McpBridge, mut trip: cf.Trip, raw: str, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let text = vsuite.trim(raw)
+    if text.len() == 0 { return .Ok(0) }
+    if is_ascii_digits(text) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match b.json(mut trip, "GET", "/api/v1/workspaces/", "", mcp_target(0, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if same_name(str_arg(items[i], "name", ""), text.clone()) {
+                matches.push(i64_arg(items[i], "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(McpErr { status: 404, detail: "No workspace named ${repr_str(text)}. Call list_workspaces to see yours." })
+    }
+    .Err(McpErr { status: 400, detail: "More than one workspace is named ${repr_str(text)}. Pass its id instead." })
+}
+
+fn mcp_resolve_project_text(mut b: McpBridge, mut trip: cf.Trip, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let text = vsuite.trim(raw)
+    let low = vsuite.lower(text)
+    if low == "inbox" || low == "none" || low.len() == 0 { return .Ok(0) }
+    if is_ascii_digits(text) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match b.json(mut trip, "GET", "/api/v1/projects/", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if same_name(str_arg(items[i], "name", ""), text.clone()) {
+                matches.push(i64_arg(items[i], "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    .Err(McpErr { status: 404, detail: "No project named ${repr_str(text)} here. Call list_projects to see them." })
+}
+
+pub fn mcp_resolve_project(mut b: McpBridge, mut trip: cf.Trip, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    match v.clone() {
+        .Null => .Ok(0),
+        .Bool { value } => mcp_resolve_project_text(mut b, mut trip, if value { "True" } else { "False" }, ws, act_as)?,
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            mcp_resolve_project_text(mut b, mut trip, t, ws, act_as)?
+        },
+        .Str { value } => mcp_resolve_project_text(mut b, mut trip, value, ws, act_as)?,
+        _ => mcp_resolve_project_text(mut b, mut trip, "", ws, act_as)?,
+    }
+}
+
+fn mcp_resolve_assignee_text(mut b: McpBridge, mut trip: cf.Trip, raw: str, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let text = vsuite.trim(raw)
+    if is_ascii_digits(text) {
+        let n: i64 = try { std.num.parse_i64(text)? } catch { _ => 0 }
+        return .Ok(n)
+    }
+    let data = match b.json(mut trip, "GET", "/api/v1/assignees/", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matches: Vec<i64> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if same_name(str_arg(items[i], "name", ""), text.clone()) {
+                matches.push(i64_arg(items[i], "id", 0))
+            }
+        }
+    }
+    if matches.len() == 1 { return .Ok(matches[0]) }
+    if matches.len() == 0 {
+        return .Err(McpErr { status: 404, detail: "No one named ${repr_str(text)} can be assigned here. Call list_assignees." })
+    }
+    .Err(McpErr { status: 400, detail: "More than one assignee is named ${repr_str(text)}. Pass their id instead." })
+}
+
+pub fn mcp_resolve_assignee(mut b: McpBridge, mut trip: cf.Trip, v: std.json.Value, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    match v.clone() {
+        .Null => .Ok(0),
+        .Bool { value } => mcp_resolve_assignee_text(mut b, mut trip, if value { "True" } else { "False" }, ws, act_as)?,
+        .Number { value } => {
+            let t = value.text.clone()
+            if !(t.contains(".") || t.contains("e") || t.contains("E")) {
+                if (try std.num.parse_i64(t)).ok() is .Some(n) { return .Ok(n) }
+            }
+            mcp_resolve_assignee_text(mut b, mut trip, t, ws, act_as)?
+        },
+        .Str { value } => mcp_resolve_assignee_text(mut b, mut trip, value, ws, act_as)?,
+        _ => mcp_resolve_assignee_text(mut b, mut trip, "", ws, act_as)?,
+    }
+}
+
+pub fn mcp_client_ids(mut b: McpBridge, mut trip: cf.Trip, args: std.json.Value) -> Result<(i64, i64), McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let act_as = match mcp_resolve_agent(mut b, mut trip, args)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ws = match mcp_resolve_workspace(mut b, mut trip, args, act_as)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok((ws, act_as))
+}
+
+pub fn first_personal_workspace(mut b: McpBridge, mut trip: cf.Trip, ws: i64, act_as: i64) -> Result<i64, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    let data = match b.json(mut trip, "GET", "/api/v1/workspaces/", "", mcp_target(ws, act_as))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if data is .List { items } {
+        for i in 0..items.len() {
+            if str_arg(items[i], "kind", "") == "personal" { return .Ok(i64_arg(items[i], "id", 0)) }
+        }
+    }
+    .Err(McpErr { status: 500, detail: "No personal workspace found." })
+}

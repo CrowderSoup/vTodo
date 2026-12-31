@@ -1,0 +1,198 @@
+/// Pydantic-style errors for JSON-RPC messages and JSON parse errors.
+namespace vtodo
+
+pub struct MjpErr { pub loc: str = "", pub msg: str = "", pub typ: str = "", pub input: str = "", pub itype: str = "" }
+pub struct McpMessage { pub ok: bool = false, pub kind: str = "", pub id_json: str = "", pub method: str = "", pub params: std.json.Value = .Null }
+
+fn pydantic_url(typ: str) -> str { "https://errors.pydantic.dev/2.12/v/${typ}" }
+
+fn mjp_missing(loc: str, whole: std.json.Value) -> MjpErr {
+    MjpErr { loc: loc.clone(), msg: "Field required", typ: "missing", input: python_repr_short(whole), itype: python_type_name(whole) }
+}
+fn mjp_type(loc: str, msg: str, typ: str, val: std.json.Value) -> MjpErr {
+    MjpErr { loc: loc.clone(), msg: msg.clone(), typ: typ.clone(), input: python_repr_short(val), itype: python_type_name(val) }
+}
+fn mjp_literal(loc: str, val: std.json.Value) -> MjpErr {
+    MjpErr { loc: loc.clone(), msg: "Input should be '2.0'", typ: "literal_error", input: python_repr_short(val), itype: python_type_name(val) }
+}
+
+pub fn mcp_error_text(model: str, errs: Vec<MjpErr>) -> str {
+    let n = errs.len()
+    let plural = if n == 1 { "error" } else { "errors" }
+    let out: str = "${n} validation ${plural} for ${model}\n"
+    for i in 0..errs.len() {
+        if i > 0 { out.push("\n") }
+        let e = errs[i].clone()
+        out.push("${e.loc}\n  ${e.msg} [type=${e.typ}, input_value=${e.input}, input_type=${e.itype}]\n    For further information visit ${pydantic_url(e.typ)}")
+    }
+    out
+}
+
+fn strict_int(v: std.json.Value) -> bool {
+    match v {
+        .Number { value: n_value } => {
+            let t = n_value.text.clone()
+            if t.contains(".") || t.contains("e") || t.contains("E") { return false }
+            (try std.num.parse_i64(t)).ok() is .Some(_)
+        },
+        _ => false,
+    }
+}
+
+fn request_id_valid(v: std.json.Value, nullable: bool) -> bool {
+    if v is .Null { return nullable }
+    if v is .Str { .. } { return true }
+    strict_int(v)
+}
+
+fn request_errors(name: str, kind: str, v: std.json.Value) -> Vec<MjpErr> {
+    let out: Vec<MjpErr> = []
+    let has_m = has_arg(v, "method")
+    let mv = json_at(v, "method")
+    if !has_m { out.push(mjp_missing("${name}.method", v)) }
+    else if !(mv is .Str { .. }) { out.push(mjp_type("${name}.method", "Input should be a valid string", "string_type", mv)) }
+    if json_find(v, "params") is .Some(pv) {
+        if !(pv is .Null) && !(pv is .Object { .. }) {
+            out.push(mjp_type("${name}.params", "Input should be a valid dictionary", "dict_type", pv))
+        }
+    }
+    if !has_arg(v, "jsonrpc") { out.push(mjp_missing("${name}.jsonrpc", v)) }
+    else if !(json_at(v, "jsonrpc") is .Str { .. }) || str_arg(v, "jsonrpc", "") != "2.0" { out.push(mjp_literal("${name}.jsonrpc", json_at(v, "jsonrpc"))) }
+    if kind == "request" {
+        let has_id = has_arg(v, "id")
+        let idv = json_at(v, "id")
+        if !has_id { out.push(mjp_missing("${name}.id", v)) }
+        else if !request_id_valid(idv, false) {
+            out.push(mjp_type("${name}.id", "Input should be a valid integer or a string", "int_type", idv))
+        }
+    }
+    out
+}
+
+fn response_errors(name: str, v: std.json.Value) -> Vec<MjpErr> {
+    let out: Vec<MjpErr> = []
+    if !has_arg(v, "jsonrpc") { out.push(mjp_missing("${name}.jsonrpc", v)) }
+    else if !(json_at(v, "jsonrpc") is .Str { .. }) || str_arg(v, "jsonrpc", "") != "2.0" { out.push(mjp_literal("${name}.jsonrpc", json_at(v, "jsonrpc"))) }
+    let has_id = has_arg(v, "id")
+    let idv = json_at(v, "id")
+    if !has_id { out.push(mjp_missing("${name}.id", v)) }
+    else if !request_id_valid(idv, false) {
+        out.push(mjp_type("${name}.id", "Input should be a valid integer or a string", "int_type", idv))
+    }
+    let has_r = has_arg(v, "result")
+    if !has_r { out.push(mjp_missing("${name}.result", v)) }
+    else {
+        let rv = json_at(v, "result")
+        if !(rv is .Object { .. } || rv is .Null) {
+            out.push(mjp_type("${name}.result", "Input should be a valid dictionary", "dict_type", rv))
+        }
+    }
+    out
+}
+
+fn error_errors(name: str, v: std.json.Value) -> Vec<MjpErr> {
+    let out: Vec<MjpErr> = []
+    if !has_arg(v, "jsonrpc") { out.push(mjp_missing("${name}.jsonrpc", v)) }
+    else if !(json_at(v, "jsonrpc") is .Str { .. }) || str_arg(v, "jsonrpc", "") != "2.0" { out.push(mjp_literal("${name}.jsonrpc", json_at(v, "jsonrpc"))) }
+    let has_id = has_arg(v, "id")
+    let idv = json_at(v, "id")
+    if !has_id { out.push(mjp_missing("${name}.id", v)) }
+    else if !request_id_valid(idv, true) {
+        out.push(mjp_type("${name}.id", "Input should be a valid integer or a string", "int_type", idv))
+    }
+    let has_e = has_arg(v, "error")
+    if !has_e { out.push(mjp_missing("${name}.error", v)) }
+    else {
+        let ev = json_at(v, "error")
+        if !(ev is .Object { .. }) {
+            out.push(mjp_type("${name}.error", "Input should be a valid dictionary or instance of ErrorData", "model_type", ev))
+        } else {
+            if !has_arg(ev, "code") { out.push(mjp_missing("${name}.error.code", ev)) }
+            else if !strict_int(json_at(ev, "code")) {
+                out.push(mjp_type("${name}.error.code", "Input should be a valid integer", "int_type", json_at(ev, "code")))
+            }
+            if !has_arg(ev, "message") { out.push(mjp_missing("${name}.error.message", ev)) }
+            else if !(json_at(ev, "message") is .Str { .. }) {
+                out.push(mjp_type("${name}.error.message", "Input should be a valid string", "string_type", json_at(ev, "message")))
+            }
+        }
+    }
+    out
+}
+
+fn message_errors(name: str, kind: str, v: std.json.Value) -> Vec<MjpErr> {
+    if kind == "request" || kind == "notification" { return request_errors(name, kind, v) }
+    if kind == "response" { return response_errors(name, v) }
+    error_errors(name, v)
+}
+
+pub fn parse_mcp_message(v: std.json.Value) -> McpMessage {
+    if !(v is .Object { .. }) { return McpMessage { ok: false } }
+    let req_errs = message_errors("JSONRPCRequest", "request", v)
+    if req_errs.len() == 0 {
+        let id_json = rpc_id_json(json_at(v, "id")).unwrap_or("null")
+        return McpMessage { ok: true, kind: "request", id_json: id_json, method: str_arg(v, "method", ""), params: json_at(v, "params") }
+    }
+    let notif_errs = message_errors("JSONRPCNotification", "notification", v)
+    if notif_errs.len() == 0 { return McpMessage { ok: true, kind: "notification" } }
+    let resp_errs = message_errors("JSONRPCResponse", "response", v)
+    if resp_errs.len() == 0 { return McpMessage { ok: true, kind: "response" } }
+    let err_errs = message_errors("JSONRPCError", "error", v)
+    if err_errs.len() == 0 { return McpMessage { ok: true, kind: "error" } }
+    McpMessage { ok: false }
+}
+
+pub fn union_error_text(v: std.json.Value) -> str {
+    let errs: Vec<MjpErr> = []
+    if !(v is .Object { .. }) {
+        for (nm, msg) in [
+            ("JSONRPCRequest", "Input should be a valid dictionary or instance of JSONRPCRequest"),
+            ("JSONRPCNotification", "Input should be a valid dictionary or instance of JSONRPCNotification"),
+            ("JSONRPCResponse", "Input should be a valid dictionary or instance of JSONRPCResponse"),
+            ("JSONRPCError", "Input should be a valid dictionary or instance of JSONRPCError"),
+        ] { errs.push(mjp_type(nm, msg, "model_type", v.clone())) }
+    } else {
+        let vv = v.clone()
+        let e1 = message_errors("JSONRPCRequest", "request", vv)
+        for i in 0..e1.len() { errs.push(e1[i].clone()) }
+        let e2 = message_errors("JSONRPCNotification", "notification", vv)
+        for i in 0..e2.len() { errs.push(e2[i].clone()) }
+        let e3 = message_errors("JSONRPCResponse", "response", vv)
+        for i in 0..e3.len() { errs.push(e3[i].clone()) }
+        let e4 = message_errors("JSONRPCError", "error", vv)
+        for i in 0..e4.len() { errs.push(e4[i].clone()) }
+    }
+    mcp_error_text("JSONRPCMessage", errs)
+}
+
+/// The message serde_json gives for a bad body.
+pub fn parse_error_text(raw: str, bad: std.json.Bad) -> str {
+    let at = bad.at
+    let line_num: u64 = 1
+    let line_start: u64 = 0
+    let limit = if at < raw.len() { at } else { raw.len() }
+    for i in 0..limit {
+        if raw.byte(i) == '\n' { line_num += 1; line_start = i + 1 }
+    }
+    let line = line_num
+    let ls = line_start
+    let is_end = match bad.found { .End => true, _ => false }
+    let col: u64 = if is_end { if at > ls { at - ls } else { 0 } } else { at - ls + 1 }
+    if bad.expected == "the end of the input" { return "trailing characters at line ${line} column ${col}" }
+    if is_end { return "EOF while parsing a value at line ${line} column ${col}" }
+    let ch = if at < raw.len() { raw.byte(at) } else { 0 }
+    if bad.expected == "str" {
+        if ch == 125 || ch == 93 {
+            let back = at
+            let prev: u8 = 0
+            while back > ls {
+                back -= 1
+                let c = raw.byte(back)
+                if c != 32 && c != 9 && c != 10 && c != 13 { prev = c; break }
+            }
+            if prev == 44 { return "trailing comma at line ${line} column ${col}" }
+        }
+        return "key must be a string at line ${line} column ${col}"
+    }
+    "expected value at line ${line} column ${col}"
+}

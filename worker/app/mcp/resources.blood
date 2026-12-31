@@ -1,0 +1,44 @@
+/// MCP resources: statuses and the tasks due today or overdue.
+namespace vtodo
+
+@derive(sql.Row)
+struct McpZone { pub timezone: str }
+
+fn today_for(mut trip: cf.Trip, actor_id: i64, now_epoch: i64) -> str needs { cf.Vars } fails { cf.Stop } {
+    if now_epoch <= 0 { return "1970-01-01" }
+    let p = PersonRow.c()
+    let parent = PersonRow.c()
+    let q = sql"SELECT COALESCE(${parent.timezone.of("parent")}, ${p.timezone.of("p")}) AS timezone
+        FROM ${PersonRow.table()} p LEFT JOIN ${PersonRow.table()} parent
+            ON ${parent.id.of("parent")} = ${p.parent_id.of("p")} AND ${p.kind.of("p")} = 'agent'
+        WHERE ${p.id.of("p")} = $actor_id LIMIT 1"
+    let a = trip.ask([q])?
+    let tz0 = match a.first<McpZone>()? { .Some(z) => z.timezone, .None => "UTC" }
+    let tz = if tz0.len() == 0 || !zone_valid(tz0) { "UTC" } else { tz0 }
+    epoch_to_wall(tz, now_epoch)[0..10].clone()
+}
+
+pub fn resource_answer(mut b: McpBridge, mut trip: cf.Trip, actor_id: i64, name: str) -> Result<str, McpErr> needs { cf.Vars } fails { cf.Stop } {
+    if name == "resource_statuses" {
+        return b.ok(mut trip, "GET", "/api/v1/statuses/", "", mcp_target(0, 0))?
+    }
+    let now_epoch = b.now_epoch()
+    let today = today_for(mut trip, actor_id, now_epoch)?
+    trip.settle()
+    let overdue = name == "resource_tasks_overdue"
+    let data = match b.json(mut trip, "GET", "/api/v1/tasks/", "", mcp_target(0, 0))? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let kept: Vec<str> = []
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            let due = str_arg(it, "due_date", "")
+            if overdue {
+                let done = !(json_at(it, "completed_at") is .Null)
+                if due.len() > 0 && due < today && !done { kept.push(json_encode_value(it, false)) }
+            } else {
+                if due == today { kept.push(json_encode_value(it, false)) }
+            }
+        }
+    }
+    .Ok(python_pretty(json_list(kept)))
+}
