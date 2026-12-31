@@ -61,7 +61,8 @@ pub fn my_work_view(work: MyWork, can_write: bool, mut v: web.View<()>) {
   `read_as` (`app/object/object.blood`). What is null or missing gets the struct's default.
 - `app_page` (`frame.blood`) draws a view as a whole page with the sidebar. `web.render_html` draws only a part of one.
 - `v.text` and `v.attr` escape what they are given, and addresses that could run a script are left out.
-  Only `markdown` (`text.blood`) puts in HTML as it is, after cleaning it.
+  Only `web.Html.trusted` puts in HTML as it is: the icons, and Markdown that
+  `md_render` (`markdown/`) has cleaned.
 - Set an element's attributes before drawing inside it: a later one is dropped.
 - `id`, `class`, `title` and `label` can be arguments when the text is fixed or a variable. Text that is put together,
   like `"task-${id}"`, goes in the body: `v.attr("id", "task-${id}")`.
