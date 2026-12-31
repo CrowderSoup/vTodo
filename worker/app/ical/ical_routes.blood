@@ -7,7 +7,7 @@ struct ImportInput {
 }
 
 fn bad_field(field: str, msg: str) -> cf.Response {
-    api_json(400, json_obj([(field.clone(), json_list([json_str(msg.clone())]))]))
+    api_json(400, json_obj([(field.clone(), json_list([json_str(msg)]))]))
 }
 
 fn bad_detail_arr(msg: str) -> cf.Response {
@@ -44,12 +44,12 @@ fn missing_ics() -> cf.Response {
 }
 
 fn parse_form_input(parts: Vec<FormPart>) -> Result<ImportInput, cf.Response> {
-    let text = match form_last_field(parts.clone(), "ics".clone()) {
+    let text = match form_last_field(parts.clone(), "ics") {
         .Some(s) => if s.trim().len() > 0 { s } else { "" },
         .None => "",
     }
     if text.len() == 0 { return .Err(missing_ics()) }
-    let dry = match form_last_field(parts, "dry_run".clone()) {
+    let dry = match form_last_field(parts, "dry_run") {
         .Some(s) => dry_run_str(s),
         .None => false,
     }
@@ -57,20 +57,20 @@ fn parse_form_input(parts: Vec<FormPart>) -> Result<ImportInput, cf.Response> {
 }
 
 fn parse_multipart_import(req: cf.Request, ct_raw: str) -> Result<ImportInput, cf.Response> {
-    let boundary = content_type_param(ct_raw, "boundary".clone())
+    let boundary = content_type_param(ct_raw, "boundary")
     if boundary.len() == 0 { return .Err(bad_field("file", "That file isn't UTF-8 text.")) }
     // A multipart file's bytes must be valid UTF-8; check the whole body first.
     let valid_utf8 = try { let _ = std.text.from_utf8(req.body.clone())?; true } catch { _ => false }
     if !valid_utf8 { return .Err(bad_field("file", "The file isn't UTF-8 text.")) }
     let parts = multipart_parts(req.body.clone(), ct_raw)
-    match form_file(parts.clone(), "file".clone()) {
+    match form_file(parts.clone(), "file") {
         .Some(fpart) => {
             if fpart.data.len().to_i64() > ICAL_MAX_BYTES {
                 return .Err(bad_field("file", "That file is too big."))
             }
             let text = std.text.from_utf8_lossy(fpart.data.view_of())
             let stripped = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text }
-            let dry = match form_last_field(parts, "dry_run".clone()) {
+            let dry = match form_last_field(parts, "dry_run") {
                 .Some(s) => dry_run_str(s),
                 .None => false,
             }
@@ -82,14 +82,14 @@ fn parse_multipart_import(req: cf.Request, ct_raw: str) -> Result<ImportInput, c
 
 fn parse_json_import(req: cf.Request) -> Result<ImportInput, cf.Response> {
     let body = req.text()
-    let .Some(doc) = parse_json(body.clone()) else {
+    let .Some(doc) = parse_json(body) else {
         let msg = json_parse_error_message(body)
         return .Err(api_json(400, json_obj([("detail", json_str(msg))])))
     }
     if !(doc is .Object { .. }) {
         return .Err(api_json(400, json_obj([("detail", json_str("JSON parse error - Expecting a JSON object."))])))
     }
-    let ics = match json_at(doc.clone(), "ics") {
+    let ics = match json_at(doc, "ics") {
         .Str { value } => if value.trim().len() > 0 { value } else { "" },
         _ => "",
     }
@@ -103,7 +103,7 @@ fn parse_import_body(req: cf.Request, ct: str, ct_raw: str) -> Result<ImportInpu
     } else if ct.starts_with("application/json") {
         parse_json_import(req)
     } else if ct.starts_with("application/x-www-form-urlencoded") || ct.len() == 0 {
-        // No content type is treated like a form (DRF accepts form data).
+        // No content type is read as a form.
         parse_form_input(urlencoded_parts(req.text()))
     } else {
         let mt = ct.split(";")[0].trim()
@@ -114,27 +114,27 @@ fn parse_import_body(req: cf.Request, ct: str, ct_raw: str) -> Result<ImportInpu
 pub fn handle_export(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Option<cf.Response> needs { Data, cf.Intl } fails { cf.BindingError } {
     let _ = req
     let args = json_obj([
-        ("viewer_id", json_num(i64_arg(auth.clone(), "id", 0))),
+        ("viewer_id", json_num(i64_arg(auth, "id", 0))),
         ("workspace_id", json_num(ws_hdr)),
     ])
     let out = Data.call("export_calendar_data", args)?
     let (ok, v) = is_ok_result(out)
     if !ok { return .Some(map_domain_error(v, "export")) }
-    let ws_name = str_arg(v.clone(), "workspace_name", "")
+    let ws_name = str_arg(v, "workspace_name", "")
     let tasks = match json_at(v, "tasks") {
         .List { items } => [items[i].clone() for i in 0..items.len()],
         _ => [],
     }
     let raw_tz = str_arg(auth, "timezone", "")
-    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz) { raw_tz } else { "UTC".clone() }
+    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz) { raw_tz } else { "UTC" }
     let now_epoch = now_i64(req)
     let today = if now_epoch > 0 {
         let wall = try { epoch_to_wall(zone, now_epoch)? } catch { _ => return .Some(api_detail(500, "Server error.")) }
-        if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01".clone() }
-    } else { "1970-01-01".clone() }
+        if wall.len() >= 10 { wall[0..10].clone() } else { "1970-01-01" }
+    } else { "1970-01-01" }
     let body = ical_render(tasks, zone, today.clone())
     let raw_slug = slugify(ws_name)
-    let slug = if raw_slug.len() == 0 { "tasks".clone() } else { raw_slug }
+    let slug = if raw_slug.len() == 0 { "tasks" } else { raw_slug }
     let r = cf.Response.text(200, body)
     r.headers.set("content-type", ICAL_CONTENT_TYPE)
     r.headers.set("content-disposition", "attachment; filename=\"vtodo-${slug}-${today}.ics\"")
@@ -142,17 +142,17 @@ pub fn handle_export(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Opti
 }
 
 pub fn handle_import(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Option<cf.Response> needs { Data, cf.Intl } fails { cf.BindingError } {
-    let user_id = i64_arg(auth.clone(), "id", 0)
+    let user_id = i64_arg(auth, "id", 0)
     let wr_args = json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))])
     let wr_out = Data.call("check_can_write", wr_args)?
     let (wok, wv) = is_ok_result(wr_out)
     if !wok { return .Some(map_domain_error(wv, "import")) }
     let active_ws = i64_arg(wv, "workspace_id", 0)
     let raw_tz = str_arg(auth, "timezone", "")
-    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz) { raw_tz } else { "UTC".clone() }
+    let zone = if raw_tz.len() > 0 && zone_valid(raw_tz) { raw_tz } else { "UTC" }
 
     let ct_raw = req.header("content-type") ?? ""
-    let ct = std.text.ascii_lower_str(ct_raw.clone())
+    let ct = std.text.ascii_lower_str(ct_raw)
     let input = match parse_import_body(req.clone(), ct, ct_raw) {
         .Ok(input) => input,
         .Err(response) => return .Some(response),
@@ -162,10 +162,10 @@ pub fn handle_import(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Opti
     }
     let parsed = try { ical_parse(input.text, zone)? } catch { _ => return .Some(api_detail(500, "Server error.")) }
     let .Some(pv) = parse_json(parsed) else { return .Some(api_detail(500, "Server error.")) }
-    if !(value_bool(json_at(pv.clone(), "ok")) ?? false) {
+    if !(value_bool(json_at(pv, "ok")) ?? false) {
         return .Some(bad_detail_arr("That isn't an iCalendar (.ics) file."))
     }
-    let items_json = json_encode_value(json_at(pv.clone(), "items"), false)
+    let items_json = json_encode_value(json_at(pv, "items"), false)
     let warnings_json = json_encode_value(json_at(pv, "warnings"), false)
     let source = source_of(req.clone(), auth)
     let args = json_obj(with_receipt(req.clone(), [
@@ -175,8 +175,8 @@ pub fn handle_import(req: cf.Request, auth: std.json.Value, ws_hdr: i64) -> Opti
         ("warnings_json", json_str(warnings_json)),
     ]))
     let out = Data.call("import_calendar", args)?
-    let .Some(ov) = parse_json(out.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
-    let err = str_arg(ov.clone(), "error", "")
+    let .Some(ov) = parse_json(out) else { return .Some(api_detail(400, "Validation failed.")) }
+    let err = str_arg(ov, "error", "")
     if err.len() > 0 { return .Some(map_domain_error(ov, "import")) }
     .Some(api_json(200, out))
 }
