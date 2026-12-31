@@ -1,0 +1,308 @@
+/// Folding a shared workspace into a project of another workspace, on D1.
+namespace vtodo
+
+@derive(sql.Row)
+struct FoldTaskRow {
+    pub id: i64
+    pub revision: i64
+    pub project_id: Option<i64>
+    pub project_name: Option<str>
+    pub tags: str
+    pub field_values: str
+    pub field_reasons: str
+    pub assignee_id: Option<i64>
+    pub user_id: Option<i64>
+    pub assignee_name: str
+    pub assignee_fits: i64
+}
+
+@derive(sql.Row)
+struct FoldCountRow { pub n: i64 }
+
+@derive(sql.Row)
+struct FoldMaxOrderRow { pub n: i64 }
+
+fn fold_d1_tasks_query(source: i64, target: i64) -> sql.Query {
+    let t = TaskRow.c()
+    let p = ProjectRow.c()
+    let u = PersonRow.c()
+    let m = MembershipRow.c()
+    let au = "au"
+    let am = "am"
+    let fits = sql"CASE WHEN au.id IS NOT NULL AND au.is_active = 1 AND am.id IS NOT NULL AND am.role IN ('owner','member','viewer') THEN 1 ELSE 0 END"
+    let assignee_name = sql"COALESCE(NULLIF(au.display_name, ''), au.username, '')"
+    sql"SELECT ${t.id.of("t")} AS id, revision AS revision, ${t.project_id.of("t")} AS project_id, ${p.name.of("p")} AS project_name, ${t.tags.of("t")} AS tags, ${t.field_values.of("t")} AS field_values, ${t.field_reasons.of("t")} AS field_reasons, ${t.assignee_id.of("t")} AS assignee_id, ${t.user_id.of("t")} AS user_id, ${assignee_name.clone()} AS assignee_name, ${fits.clone()} AS assignee_fits FROM ${TaskRow.table()} t LEFT JOIN ${ProjectRow.table()} p ON ${p.id.of("p")} = ${t.project_id.of("t")} LEFT JOIN ${PersonRow.table()} au ON au.id = ${t.assignee_id.of("t")} LEFT JOIN ${MembershipRow.table()} am ON am.workspace_id = $target AND am.user_id = CASE WHEN au.kind = 'agent' THEN au.parent_id ELSE au.id END WHERE ${t.workspace_id.of("t")} = $source ORDER BY ${t.order.of("t")}, ${t.created_at.of("t")}, ${t.id.of("t")}"
+}
+
+fn fold_d1_max_order_query(target: i64) -> sql.Query {
+    let t = TaskRow.c()
+    sql"SELECT COALESCE(MAX(${t.order}), 0) AS n FROM ${TaskRow.table()} WHERE ${t.workspace_id} = $target"
+}
+
+fn fold_d1_other_members_query(source: i64, actor: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT COUNT(*) AS n FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $source AND ${m.user_id} <> $actor"
+}
+
+fn fold_d1_moved_away_query(source: i64, owner: str) -> sql.Query {
+    let a = AttachmentRow.c()
+    let t = TaskRow.c()
+    let source_part = sql"EXISTS (SELECT 1 FROM ${AttachmentRow.table()} a JOIN ${TaskRow.table()} t ON ${t.id.of("t")} = ${a.task_id.of("a")} WHERE ${t.workspace_id.of("t")} = $source AND ${a.vupload_owner.of("a")} = $owner)"
+    let away_part = sql"EXISTS (SELECT 1 FROM ${AttachmentRow.table()} WHERE ${a.vupload_owner} = $owner AND ${a.workspace_id} <> $source)"
+    sql"SELECT CASE WHEN (${source_part}) OR (${away_part}) THEN 1 ELSE 0 END AS n"
+}
+
+fn fold_d1_no_other_members_sure(source: i64, actor: i64) -> sql.Query {
+    let m = MembershipRow.c()
+    sql"SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM ${MembershipRow.table()} WHERE ${m.workspace_id} = $source AND ${m.user_id} <> $actor) THEN 1 ELSE 0 END"
+}
+
+fn fold_d1_check_writes(checks: Vec<sql.Query>) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = []
+    for q in checks { out.push(sql"INSERT INTO vtodo_sure (ok) SELECT COALESCE((${q.clone()}), 0)") }
+    if out.len() > 0 { out.push(sql"DELETE FROM vtodo_sure") }
+    out
+}
+
+fn fold_d1_carry_fields(source_fields: Vec<TaskFieldRow>, target_fields: Vec<TaskFieldRow>, fv_text: str, fr_text: str) -> (str, str) {
+    let .Some(fv_doc) = parse_json(fv_text) else { return ("{}".clone(), "{}".clone()) }
+    let .Object { keys, values } = fv_doc else { return ("{}".clone(), "{}".clone()) }
+    let .Some(fr_doc) = parse_json(fr_text) else { return ("{}".clone(), "{}".clone()) }
+    let .Object { keys: rkeys, values: rvals } = fr_doc else { return ("{}".clone(), "{}".clone()) }
+    let vparts: Vec<(str, str)> = []
+    let rparts: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !key.starts_with("f") { continue }
+        let id: i64 = try { std.num.parse_i64(key[1..key.len()].clone())? } catch { _ => -1 }
+        if id <= 0 { continue }
+        let old_field: Option<TaskFieldRow> = .None
+        for f in source_fields.clone() { if f.id == id { old_field = .Some(f.clone()) } }
+        let .Some(of) = old_field else { continue }
+        let kind = of.kind.clone()
+        let name_fold = fold_case(of.name.clone())
+        let new_field: Option<TaskFieldRow> = .None
+        for f in target_fields.clone() {
+            if fold_case(f.name) == name_fold && f.kind == kind { new_field = .Some(f.clone()) }
+        }
+        let .Some(nf) = new_field else { continue }
+        let new_key = "f${nf.id}"
+        if kind == "select" {
+            let opt_id = match values[i].clone() { .Str { value } => value, _ => "".clone() }
+            if opt_id.len() == 0 { continue }
+            let label = ""
+            for o in field_parse_options(of.options.clone()) { if o.id == opt_id { label = o.label.clone() } }
+            if label.len() == 0 { continue }
+            let new_opt = ""
+            let want = fold_case(label)
+            for o in field_parse_options(nf.options.clone()) { if fold_case(o.label) == want { new_opt = o.id.clone() } }
+            if new_opt.len() == 0 { continue }
+            vparts.push((new_key.clone(), json_str(new_opt)))
+        } else {
+            vparts.push((new_key.clone(), json_encode_value(values[i].clone(), false)))
+        }
+        for j in 0..rkeys.len() {
+            if rkeys[j] == key { rparts.push((new_key.clone(), json_encode_value(rvals[j].clone(), false))) }
+        }
+    }
+    (json_obj(vparts), json_obj(rparts))
+}
+
+fn fold_d1_project_name(source_name: str, projects: Vec<ProjectRow>) -> str {
+    let taken: Vec<str> = []
+    for p in projects.clone() { if !p.is_archived { taken.push(fold_case(p.name)) } }
+    let project_name = source_name.clone()
+    if taken.contains(fold_case(project_name.clone())) {
+        let suffix: i64 = 2
+        while suffix < 10000 {
+            let cand = "${source_name} ${suffix}"
+            if !taken.contains(fold_case(cand.clone())) { project_name = cand.clone(); break }
+            suffix += 1
+        }
+    }
+    head_chars(project_name, 100)
+}
+
+fn fold_d1_folded_tags(tags_text: str, project_name: str) -> (str, bool) {
+    let slug = slugify(project_name)
+    if slug.len() == 0 { return (tags_text.clone(), true) }
+    let .Some(doc) = parse_json(tags_text) else { return ("".clone(), false) }
+    let .List { items } = doc else { return ("".clone(), false) }
+    let out: Vec<str> = []
+    let present = false
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Str { value } => {
+                if value == slug { present = true }
+                out.push(json_str(value))
+            },
+            _ => {},
+        }
+    }
+    if !present { out.push(json_str(slug)) }
+    (json_list(out), true)
+}
+
+fn fold_d1_task_updates_query(target_ws: i64, project_id: i64, now: str, updates: Vec<str>) -> sql.Query {
+    let t = TaskRow.c()
+    let doc = json_list(updates)
+    let order_of = sql"SELECT CAST(json_extract(j.value, '$.order') AS INTEGER) FROM json_each($doc) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${t.id.of("target")}"
+    let tags_of = sql"SELECT json_extract(j.value, '$.tags') FROM json_each($doc) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${t.id.of("target")}"
+    let fv_of = sql"SELECT json_extract(j.value, '$.fv') FROM json_each($doc) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${t.id.of("target")}"
+    let fr_of = sql"SELECT json_extract(j.value, '$.fr') FROM json_each($doc) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${t.id.of("target")}"
+    let assignee_of = sql"SELECT json_extract(j.value, '$.assignee') FROM json_each($doc) j WHERE CAST(json_extract(j.value, '$.id') AS INTEGER) = ${t.id.of("target")}"
+    sql"UPDATE ${TaskRow.table()} AS target SET ${t.workspace_id} = $target_ws, ${t.project_id} = $project_id, ${t.order} = (${order_of.clone()}), ${t.tags} = (${tags_of.clone()}), ${t.claimed_by_id} = NULL, ${t.claim_expires_at} = NULL, ${t.field_values} = (${fv_of.clone()}), ${t.field_reasons} = (${fr_of.clone()}), ${t.assignee_id} = (${assignee_of.clone()}), ${t.updated_at} = $now WHERE ${t.id.of("target")} IN (SELECT CAST(json_extract(value, '$.id') AS INTEGER) FROM json_each($doc))"
+}
+
+fn fold_d1_activity_insert_query(target_ws: i64, activity_json: str) -> sql.Query {
+    let c = TaskActivityRow.c()
+    sql"INSERT INTO ${TaskActivityRow.table()} (${c.task_pk}, ${c.source}, ${c.action}, ${c.field}, ${c.old_value}, ${c.new_value}, ${c.created_at}, ${c.actor_id}, ${c.task_id}, ${c.workspace_id}, ${c.user_id}) SELECT CAST(json_extract(j.value, '$.task') AS INTEGER), json_extract(j.value, '$.source'), json_extract(j.value, '$.action'), json_extract(j.value, '$.field'), json_extract(j.value, '$.old'), json_extract(j.value, '$.new'), json_extract(j.value, '$.now'), CASE WHEN CAST(json_extract(j.value, '$.actor') AS INTEGER) > 0 THEN CAST(json_extract(j.value, '$.actor') AS INTEGER) ELSE NULL END, CASE WHEN CAST(json_extract(j.value, '$.task') AS INTEGER) > 0 THEN CAST(json_extract(j.value, '$.task') AS INTEGER) ELSE NULL END, $target_ws, CASE WHEN CAST(json_extract(j.value, '$.owner') AS INTEGER) > 0 THEN CAST(json_extract(j.value, '$.owner') AS INTEGER) ELSE NULL END FROM json_each($activity_json) j ORDER BY CAST(j.key AS INTEGER)"
+}
+
+pub fn fold_workspace_d1(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    // Three trips: the visit settles the actor's workspace, the fold is read, then it is written.
+    let bound = v.active.clone()
+    if !bound.can_admin() { return space_status(ctx, v, mut trip, 403)? }
+    let target: i64 = 0
+    let error = ""
+    match python_int(space_param(params.clone(), "target")) {
+        .None => { error = "Pick a workspace to move to.".clone() },
+        .Some(n) => {
+            target = n
+            match v.space(n) {
+                .None => { error = "No such workspace.".clone() },
+                .Some(ts) => match Role.parse(ts.role.clone()) {
+                    .None => { error = "No such workspace.".clone() },
+                    .Some(role) => if !role.can_write() { error = "You can't add tasks to that workspace.".clone() },
+                },
+            }
+        },
+    }
+    if error.len() > 0 {
+        v.say_error(error)
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    if bound.id == target { error = "same_workspace".clone() }
+    else if bound.kind != "shared" { error = "personal_cannot_fold".clone() }
+    if error.len() > 0 {
+        v.say_error(project_route_message(error, ""))
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    let .Some(target_space) = v.space(target) else { return html_page(404, not_found_page(), ctx.origin, true) }
+    let target_name = target_space.name.clone()
+    let actor = v.visitor.id
+    let source = bound.id
+    let owner = "workspace:${source}"
+    let queries: Vec<sql.Query> = [
+        fold_d1_tasks_query(source, target),
+        fold_d1_max_order_query(target),
+        fold_d1_other_members_query(source, actor),
+        fold_d1_moved_away_query(source, owner.clone()),
+        ask_fields_in_workspace(source),
+        ask_fields_in_workspace(target),
+        ask_projects_in_workspace(target),
+        project_next_id(),
+    ]
+    let fa = trip.ask(queries)?
+    let tasks = fa.rows<FoldTaskRow>()?
+    let max_order = (fa.first<FoldMaxOrderRow>()? ?? FoldMaxOrderRow { n: 0 }).n
+    let other_members = (fa.first<FoldCountRow>()? ?? FoldCountRow { n: 0 }).n
+    let moved_away = (fa.first<FoldCountRow>()? ?? FoldCountRow { n: 0 }).n
+    let source_fields = fa.rows<TaskFieldRow>()?
+    let target_fields = fa.rows<TaskFieldRow>()?
+    let target_projects = fa.rows<ProjectRow>()?
+    let next_project = fa.first<NextRowId>()?
+    if other_members > 0 {
+        v.say_error(project_route_message("members_remain", ""))
+        return space_redirect(ctx, v, mut trip, "/settings/board/")?
+    }
+    let project_name = fold_d1_project_name(bound.name.clone(), target_projects.clone())
+    let project_color = project_next_color(target_projects.clone())
+    let .Some(next_project) = next_project else { return html_page(500, error_page(), ctx.origin, true) }
+    let new_project = next_project.id
+    let now_iso = request_time(ctx.req)
+    let task_updates: Vec<str> = []
+    let activity: Vec<str> = []
+    let task_ids: Vec<str> = []
+    let task_ats: Vec<TaskAt> = []
+    for i in 0..tasks.len() {
+        let t = tasks[i].clone()
+        let mut_tags = t.tags.clone()
+        match t.project_id {
+            .Some(_) => {
+                let old_pname = t.project_name ?? ""
+                let (folded, ok) = fold_d1_folded_tags(mut_tags.clone(), old_pname.clone())
+                if !ok { return html_page(500, error_page(), ctx.origin, true) }
+                mut_tags = folded
+            },
+            .None => {},
+        }
+        let (nfv, nfr) = fold_d1_carry_fields(source_fields.clone(), target_fields.clone(), t.field_values.clone(), t.field_reasons.clone())
+        let old_assignee = t.assignee_id ?? 0
+        let new_assignee = if old_assignee > 0 && t.assignee_fits == 0 { 0 } else { old_assignee }
+        let order = max_order + 1 + i.to_i64()
+        let assignee_json = if new_assignee > 0 { json_num(new_assignee) } else { json_null() }
+        task_updates.push(json_obj([
+            ("id", json_num(t.id)), ("order", json_num(order)), ("tags", json_str(mut_tags.clone())),
+            ("fv", json_str(nfv.clone())), ("fr", json_str(nfr.clone())), ("assignee", assignee_json),
+        ]))
+        task_ids.push("${t.id}")
+        task_ats.push(TaskAt { id: t.id, revision: t.revision })
+        let owner_id = t.user_id ?? 0
+        activity.push(json_obj([
+            ("task", json_num(t.id)), ("owner", json_num(owner_id)), ("source", json_str("web")),
+            ("action", json_str("updated")), ("field", json_str("workspace")),
+            ("old", json_str(cut_activity_value(bound.name.clone()))), ("new", json_str(cut_activity_value(target_name.clone()))),
+            ("now", json_str(now_iso.clone())), ("actor", json_num(actor)),
+        ]))
+        let old_project = t.project_id ?? 0
+        if old_project != new_project {
+            activity.push(json_obj([
+                ("task", json_num(t.id)), ("owner", json_num(owner_id)), ("source", json_str("web")),
+                ("action", json_str("updated")), ("field", json_str("project")),
+                ("old", json_str(cut_activity_value(t.project_name ?? ""))), ("new", json_str(cut_activity_value(project_name.clone()))),
+                ("now", json_str(now_iso.clone())), ("actor", json_num(actor)),
+            ]))
+        }
+        if new_assignee != old_assignee {
+            activity.push(json_obj([
+                ("task", json_num(t.id)), ("owner", json_num(owner_id)), ("source", json_str("web")),
+                ("action", json_str("updated")), ("field", json_str("assignee")),
+                ("old", json_str(cut_activity_value(t.assignee_name.clone()))), ("new", json_str("")),
+                ("now", json_str(now_iso.clone())), ("actor", json_num(actor)),
+            ]))
+        }
+    }
+    let ids_json = json_list(task_ids.clone())
+    let p = ProjectRow.c()
+    let arow = AttachmentRow.c()
+    let trow = TaskRow.c()
+    let ta = TaskActivityRow.c()
+    let actual: Vec<sql.Query> = [
+        project_insert_with_id_query(new_project, target, project_name.clone(), project_color.clone(), actor, now_iso.clone()),
+        fold_d1_task_updates_query(target, new_project, now_iso.clone(), task_updates),
+        sql"UPDATE ${AttachmentRow.table()} SET ${arow.workspace_id} = $target WHERE ${arow.task_id} IN (SELECT CAST(value AS INTEGER) FROM json_each($ids_json))",
+        sql"UPDATE ${TaskActivityRow.table()} SET ${ta.workspace_id} = $target WHERE ${ta.workspace_id} = $source AND ${ta.task_pk} IN (SELECT CAST(value AS INTEGER) FROM json_each($ids_json))",
+        fold_d1_activity_insert_query(target, json_list(activity)),
+        sql"DELETE FROM ${WorkspaceRow.table()} WHERE ${WorkspaceRow.c().id} = $source",
+    ]
+    let actual2 = actual.clone()
+    let checks: Vec<sql.Query> = [
+        project_unchanged_sure(target, project_active_set(target_projects.clone()), 0),
+        project_id_free_sure(new_project),
+        fold_d1_no_other_members_sure(source, actor),
+    ]
+    let writes: Vec<sql.Query> = fold_d1_check_writes(checks)
+    for q in actual2 { writes.push(q.clone()) }
+    if moved_away == 0 {
+        let pd = PendingDeletionRow.c()
+        let kind = "owner"
+        let attempts: i64 = 0
+        let last_error = ""
+        writes.push(sql"INSERT INTO ${PendingDeletionRow.table()} (${pd.kind}, ${pd.target}, ${pd.attempts}, ${pd.last_error}, ${pd.created_at}) VALUES ($kind, $owner, $attempts, $last_error, $now_iso)")
+    }
+    v.say("${project_name} is now a project in ${target_name}.")
+    writes.append_move(v.keep_session())
+    let _ = change_tasks(task_ats, mut trip, writes, [])?
+    space_redirect_now(ctx, v, "/projects/${new_project}/")
+}

@@ -1,0 +1,121 @@
+/// What the Worker does by itself. Every minute it takes one job that is due, does it, and says when it is due again.
+namespace vtodo
+
+/// A job that is due.
+@derive(sql.Row)
+struct Due {
+    name: str
+    failures: i64
+}
+
+/// How a job went.
+struct Over {
+    /// When it is due again.
+    next: i64
+    /// Why it failed, or nothing.
+    why: str = ""
+}
+
+/// Whoever takes a job has this long, in seconds. Then somebody else may: the one who had it is gone.
+const JOB_TIME: i64 = 900
+
+pub struct Clock {
+    vars: Vec<(str, str)>
+    now: i64
+    trip: cf.Trip
+    due: Option<Due> = .None
+    /// The export's files that aren't saved yet.
+    files: Vec<ExportFile> = []
+    over: Option<Over> = .None
+}
+
+pub fn Clock.start(event: web.worker.ScheduledEvent) -> Clock {
+    Clock { vars: event.env.clone(), now: event.now_ms / 1000, trip: cf.Trip.new(event.seed) }
+}
+
+pub fn Clock.hear(mut c: Clock, move outcome: web.worker.Outcome) -> web.worker.Step {
+    c.trip.hear(outcome)
+    c.run()
+}
+
+pub fn Clock.run(mut c: Clock) -> web.worker.Step {
+    let vars = c.vars.clone()
+    let done = web.worker.Step.reply(.Done { no_retry: false })
+    let worked = provide { cf.Vars.Given(vars) } { try { c.work()? } }
+    match worked {
+        .Ok(_) => if c.over is .Some(o) && o.why.len() > 0 { done.log(.Error, "job ${c.job_name()}: ${o.why}") } else { done },
+        .Err(.Ask { what }) => web.worker.Step.call(what.clone()),
+        .Err(.Broken { why }) => done.log(.Error, "job ${c.job_name()}: $why"),
+        .Err(_) => done.log(.Error, "job ${c.job_name()}: it stopped"),
+    }
+}
+
+priv fn Clock.job_name(c: Clock) -> str { if c.due is .Some(due) { due.name.clone() } else { "none" } }
+
+/// What is settled is kept in the clock, and its answers are forgotten, so a long job doesn't go through all of them each time.
+priv fn Clock.work(mut c: Clock) needs { cf.Vars } fails { cf.Stop } {
+    if c.due is .None {
+        let taken = c.trip.ask([take_job(c.now)])?
+        let .Some(due) = taken.first<Due>()? else { return }
+        c.due = .Some(due)
+        c.trip.forget()
+    }
+    let .Some(due) = c.due.clone() else { return }
+    if c.over is .None {
+        c.over = .Some(try { Over { next: do_job(due.name, c.now, mut c.trip, mut c.files)? } } catch {
+            cf.Stop.Broken { why } => Over { next: c.now + wait_after(due.failures + 1), why },
+            stop => fail stop,
+        })
+        c.trip.forget()
+    }
+    let .Some(over) = c.over.clone() else { return }
+    let _ = c.trip.ask([job_over(due.name, over, c.now)])?
+    let monitor = cf.Vars.get("HEARTBEAT_URL") ?? ""
+    // The monitor only listens for a sign of life, and alarms when none comes.
+    if over.why.len() == 0 && monitor.len() > 0 { let _ = c.trip.fetch(cf.Request { method: "POST", url: monitor })? }
+}
+
+/// Does it, and gives when it is due again.
+priv fn do_job(name: str, now: i64, mut trip: cf.Trip, mut files: Vec<ExportFile>) -> i64 needs { cf.Vars } fails { cf.Stop } {
+    match name {
+        "google" => sync_calendars(now, mut trip)?,
+        "files" => delete_waiting_files(now, mut trip)?,
+        "clean-up" => clean_up(now, mut trip)?,
+        "export" => export_everything(now, mut trip, mut files)?,
+        _ => fail cf.Stop.Broken { why: "nobody knows this job" },
+    }
+}
+
+priv fn take_job(now: i64) -> sql.Query {
+    let j = JobRow.table()
+    sql"UPDATE $j SET due = ${now + JOB_TIME} WHERE name = (SELECT name FROM $j WHERE due <= $now ORDER BY due, name LIMIT 1) RETURNING name, failures"
+}
+
+priv fn job_over(name: str, over: Over, now: i64) -> sql.Query {
+    let j = JobRow.table()
+    if over.why.len() > 0 { return sql"UPDATE $j SET due = ${over.next}, failures = failures + 1, last_error = ${cut_text(over.why, 500)} WHERE name = $name" }
+    sql"UPDATE $j SET due = ${over.next}, failures = 0, last_error = '', last_success = ${time_text(now)} WHERE name = $name"
+}
+
+/// One minute after the first failure, then twice as long each time, up to an hour.
+priv fn wait_after(failures: i64) -> i64 {
+    let wait: i64 = 60
+    for _ in 1..failures { if wait < 3600 { wait *= 2 } }
+    if wait > 3600 { 3600 } else { wait }
+}
+
+/// What has run out.
+priv fn clean_up(now: i64, mut trip: cf.Trip) -> i64 fails { cf.Stop } {
+    let _ = trip.ask([
+        sql"DELETE FROM ${DeviceGrantRow.table()} WHERE unixepoch(expires) <= $now",
+        sql"DELETE FROM ${TriesRow.table()} WHERE until <= $now",
+        // Whoever repeats a request does so soon.
+        sql"DELETE FROM ${ReceiptRow.table()} WHERE unixepoch(created_at) < ${now - 600}",
+    ])?
+    now + 3600
+}
+
+test "a job that keeps failing waits longer, up to an hour" {
+    let waits = [wait_after(n) for n in [1i64, 2, 3, 6, 7, 500]]
+    assert waits == [60i64, 120, 240, 1920, 3600, 3600]
+}

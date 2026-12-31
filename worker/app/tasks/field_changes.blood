@@ -339,3 +339,33 @@ pub fn field_orders_query(pairs: Vec<(i64, i64)>) -> sql.Query {
     let doc = json_list(rows)
     sql"UPDATE ${TaskFieldRow.table()} AS target SET ${c.order} = CAST(json_extract(j.value, '$[1]') AS INTEGER) FROM json_each($doc) j WHERE ${c.id.of("target")} = CAST(json_extract(j.value, '$[0]') AS INTEGER)"
 }
+
+/// The fields of a workspace as they were read.
+pub fn field_snapshot(fields: Vec<TaskFieldRow>) -> str {
+    let rows: Vec<str> = []
+    for f in fields {
+        rows.push(json_list([
+            json_num(f.id), json_str(f.name), json_str(f.kind), json_str(f.options),
+            json_bool(f.ask_reason), json_num(f.order),
+        ]))
+    }
+    json_list(rows)
+}
+
+/// One when the workspace's fields are still exactly what `snapshot` saw.
+pub fn field_unchanged_sure(ws: i64, snapshot: str) -> sql.Query {
+    let c = TaskFieldRow.c()
+    let count = sql"(SELECT COUNT(*) FROM ${TaskFieldRow.table()} WHERE ${c.workspace_id} = $ws) = (SELECT COUNT(*) FROM json_each($snapshot))"
+    let matching = sql"(SELECT COUNT(*) FROM ${TaskFieldRow.table()} f JOIN json_each($snapshot) j ON CAST(json_extract(j.value, '$[0]') AS INTEGER) = ${c.id.of("f")} AND json_extract(j.value, '$[1]') = ${c.name.of("f")} AND json_extract(j.value, '$[2]') = ${c.kind.of("f")} AND json_extract(j.value, '$[3]') = ${c.options.of("f")} AND CAST(json_extract(j.value, '$[4]') AS INTEGER) = ${c.ask_reason.of("f")} AND CAST(json_extract(j.value, '$[5]') AS INTEGER) = ${c.order.of("f")} WHERE ${c.workspace_id.of("f")} = $ws) = (SELECT COUNT(*) FROM json_each($snapshot))"
+    sql"SELECT CASE WHEN ${count} AND ${matching} THEN 1 ELSE 0 END"
+}
+
+/// Checks `q` before `writes` in a batch where `change_tasks` adds its own task check.
+pub fn field_check_writes(q: sql.Query, writes: Vec<sql.Query>) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = [
+        sql"INSERT INTO vtodo_sure (ok) SELECT COALESCE((${q}), 0)",
+        sql"DELETE FROM vtodo_sure",
+    ]
+    out.append_move(writes.clone())
+    out
+}

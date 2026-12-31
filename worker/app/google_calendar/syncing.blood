@@ -1,0 +1,148 @@
+/// Keeps each connected Google calendar like the tasks with a due date in its owner's personal workspace.
+namespace vtodo
+
+/// How many events one run changes. The next minute goes on with the rest.
+const MOST_EVENTS: i64 = 100
+
+@derive(sql.Row)
+struct SyncedCalendar {
+    id: i64
+    user_id: i64
+    calendar_id: str
+    refresh_token_encrypted: str
+    timezone: str
+}
+
+/// What Google is told about a task. An event keeps it as its `metadata`, so what is the same isn't sent again.
+@derive(sql.Row)
+struct DueTask {
+    id: i64
+    title: str
+    notes: str
+    due_date: str
+    due_time: Option<str>
+    duration_minutes: Option<i64>
+}
+
+/// An event that is in the calendar, for a task.
+@derive(sql.Row)
+struct EventLink {
+    id: i64
+    task_id: i64
+    external_id: str
+    metadata: str
+}
+
+/// Gives when to look again.
+pub fn sync_calendars(now: i64, mut trip: cf.Trip) -> i64 needs { cf.Vars } fails { cf.Stop } {
+    let left = MOST_EVENTS
+    // Whoever waits longest is first.
+    let connected = trip.ask([ask_connected()])?
+    for c in connected.rows<SyncedCalendar>()? {
+        let g = GoogleConnectionRow.table()
+        let end = match sync_calendar(c, now, mut left, mut trip)? {
+            .Ok(_) => sql"UPDATE $g SET last_synced_at = ${time_text(now)}, last_sync_error = '' WHERE id = ${c.id}",
+            .Err(.Revoked { why }) => sql"UPDATE $g SET is_active = 0, last_sync_error = ${cut_text(why, 500)} WHERE id = ${c.id}",
+            .Err(.Failed { why }) => sql"UPDATE $g SET last_sync_error = ${cut_text(why, 500)} WHERE id = ${c.id}",
+        }
+        let _ = trip.ask([end])?
+        if left == 0 { return now + 60 }
+    }
+    now + 600
+}
+
+/// Each change is written down right after Google made it, so that nothing is made twice when the next one fails.
+priv fn sync_calendar(c: SyncedCalendar, now: i64, mut left: i64, mut trip: cf.Trip) -> Result<(), GoogleNo> needs { cf.Vars } fails { cf.Stop } {
+    let kept = decrypt_refresh(c.refresh_token_encrypted) ?? return .Err(.Failed { why: "Couldn't decrypt the refresh token" })
+    let read = trip.ask([ask_due_tasks(c.user_id), ask_event_links(c.user_id)])?
+    let tasks = read.rows<DueTask>()?
+    let links = read.rows<EventLink>()?
+    let access = match google_access(kept, mut trip)? { .Ok(a) => a, .Err(no) => return .Err(no) }
+    let events = "/calendars/${cf.url_encode(c.calendar_id)}/events"
+    let zone = if zone_valid(c.timezone) { c.timezone.clone() } else { "UTC" }
+    let l = ExternalLinkRow.table()
+    for link in links {
+        if left == 0 { return .Ok(()) }
+        let event = "$events/${cf.url_encode(link.external_id)}"
+        let .Some(task) = first_where(tasks, link.task_id) else {
+            left -= 1
+            if google_calendar(access, "DELETE", event, "", mut trip)? is .Err(no) { return .Err(no) }
+            let _ = trip.ask([sql"DELETE FROM $l WHERE id = ${link.id}"])?
+            continue
+        }
+        if task.is_sent(link.metadata, zone) { continue }
+        left -= 1
+        if google_calendar(access, "PUT", event, task.event(zone), mut trip)? is .Err(no) { return .Err(no) }
+        let _ = trip.ask([sql"UPDATE $l SET metadata = ${task.sent(zone)}, synced_at = ${time_text(now)} WHERE id = ${link.id}"])?
+    }
+    let linked = std.Set.new<i64>()
+    for link in links { let _ = linked.insert(link.task_id) }
+    for task in tasks {
+        if linked.contains(task.id) { continue }
+        if left == 0 { return .Ok(()) }
+        left -= 1
+        let made = match google_calendar(access, "POST", events, task.event(zone), mut trip)? { .Ok(said) => parse_json(said), .Err(no) => return .Err(no) }
+        let id = if made is .Some(v) { str_arg(v, "id", "") } else { "" }
+        if id.len() == 0 { return .Err(.Failed { why: "Google created an event without an id" }) }
+        // The task can be gone by now.
+        let _ = trip.ask([sql"INSERT INTO $l (provider, external_id, external_url, synced_at, metadata, task_id) SELECT 'google_calendar', $id, '', ${time_text(now)}, ${task.sent(zone)}, id FROM ${TaskRow.table()} WHERE id = ${task.id}"])?
+    }
+    .Ok(())
+}
+
+priv fn first_where(tasks: Vec<DueTask>, id: i64) -> Option<DueTask> {
+    for t in tasks { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn ask_connected() -> sql.Query {
+    sql"SELECT g.id, g.user_id, g.calendar_id, g.refresh_token_encrypted, u.timezone FROM ${GoogleConnectionRow.table()} g JOIN ${PersonRow.table()} u ON u.id = g.user_id WHERE g.is_active = 1 AND g.calendar_id <> '' ORDER BY g.last_synced_at, g.id"
+}
+
+priv fn ask_due_tasks(user_id: i64) -> sql.Query {
+    sql"SELECT t.id, t.title, t.notes, t.due_date, t.due_time, t.duration_minutes FROM ${TaskRow.table()} t JOIN ${WorkspaceRow.table()} w ON w.id = t.workspace_id WHERE w.owner_id = $user_id AND w.kind = 'personal' AND t.is_archived = 0 AND t.completed_at IS NULL AND t.due_date IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${TaskStatusRow.table()} s WHERE s.workspace_id = t.workspace_id AND s.slug = t.status AND s.is_done = 1) ORDER BY t.id"
+}
+
+priv fn ask_event_links(user_id: i64) -> sql.Query {
+    sql"SELECT l.id, l.task_id, l.external_id, l.metadata FROM ${ExternalLinkRow.table()} l JOIN ${TaskRow.table()} t ON t.id = l.task_id JOIN ${WorkspaceRow.table()} w ON w.id = t.workspace_id WHERE l.provider = 'google_calendar' AND w.owner_id = $user_id AND w.kind = 'personal' ORDER BY l.id"
+}
+
+/// What was sent, to be kept with the event.
+priv fn DueTask.sent(t: DueTask, zone: str) -> str {
+    json_obj([
+        ("title", json_str(t.title)), ("notes", json_str(t.notes)), ("due_date", json_str(t.due_date)),
+        ("due_time", if t.due_time is .Some(at) { json_str(at) } else { "null" }),
+        ("duration_minutes", if t.duration_minutes is .Some(n) { json_num(n) } else { "null" }),
+        ("timezone", json_str(zone)), ("snapshot_version", "2"),
+    ])
+}
+
+/// D1 keeps the text as it was written, so the same text is the same event.
+priv fn DueTask.is_sent(t: DueTask, metadata: str, zone: str) -> bool {
+    if parse_json(metadata) is .Some(was) { json_encode_value(was, false) == t.sent(zone) } else { false }
+}
+
+/// The event as Google wants it: a day, or a time in the owner's time zone. Without a duration it takes half an hour.
+priv fn DueTask.event(t: DueTask, zone: str) -> str {
+    let (start, end) = if t.due_time is .Some(at) {
+        let begins = wall_to_epoch(zone, int_part(t.due_date, 0, 4), int_part(t.due_date, 5, 7), int_part(t.due_date, 8, 10), int_part(at, 0, 2), int_part(at, 3, 5), int_part(at, 6, 8))
+        let minutes = t.duration_minutes ?? 0
+        (google_time(begins, zone), google_time(begins + (if minutes > 0 { minutes } else { 30 }) * 60, zone))
+    } else {
+        let day = json_obj([("date", json_str(t.due_date))])
+        (day.clone(), day)
+    }
+    json_obj([("summary", json_str(t.title)), ("description", json_str(t.notes)), ("start", start), ("end", end)])
+}
+
+priv fn google_time(at: i64, zone: str) -> str {
+    let wall = epoch_to_wall(zone, at)
+    json_obj([("dateTime", json_str("$wall${utc_offset_text(iso_to_epoch("${wall}Z") - at)}")), ("timeZone", json_str(zone))])
+}
+
+test "an event has the owner's time with its offset, on both sides of a change of clocks" {
+    let t = DueTask { id: 1, title: "Call", notes: "", due_date: "2027-03-14", due_time: .Some("01:45:00"), duration_minutes: .None }
+    assert t.event("America/New_York").contains("\"start\":{\"dateTime\":\"2027-03-14T01:45:00-05:00\",\"timeZone\":\"America/New_York\"},\"end\":{\"dateTime\":\"2027-03-14T03:15:00-04:00\"")
+    assert t.is_sent(t.sent("UTC"), "UTC")
+    assert !t.is_sent(t.sent("UTC"), "Europe/Berlin")
+}

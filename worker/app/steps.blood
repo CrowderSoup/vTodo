@@ -7,6 +7,43 @@ const MOST_BODY: u32 = 30_000_000u32
 /// How often a request starts over because somebody else changed what it was working on.
 const MOST_TRIES: i64 = 3
 
+/// What the Worker is working on: somebody's request, or something of its own.
+pub enum Work {
+    Request { running: Running }
+    Clock { clock: Clock }
+    /// It is being worked on right now.
+    Away
+}
+
+pub fn start_request(move event: web.worker.FetchEvent) -> (Work, web.worker.Step) {
+    let (running, step) = Running.start(event)
+    (.Request { running }, step)
+}
+
+pub fn start_scheduled(move event: web.worker.ScheduledEvent) -> (Work, web.worker.Step) {
+    let clock = Clock.start(event)
+    let step = clock.run()
+    (.Clock { clock }, step)
+}
+
+pub fn go_on(mut work: Work, move outcome: web.worker.Outcome) -> web.worker.Step {
+    match std.mem.replace(mut work, .Away) {
+        .Request { running } => {
+            let r = running
+            let step = r.hear(outcome)
+            work = .Request { running: r }
+            step
+        },
+        .Clock { clock } => {
+            let c = clock
+            let step = c.hear(outcome)
+            work = .Clock { clock: c }
+            step
+        },
+        .Away => unavailable("an answer came for nothing").step(),
+    }
+}
+
 pub struct Running {
     /// The Worker's variables and secrets.
     vars: Vec<(str, str)>
@@ -15,7 +52,7 @@ pub struct Running {
     tries: i64 = 1
 }
 
-pub fn start_request(move event: web.worker.FetchEvent) -> (Running, web.worker.Step) {
+priv fn Running.start(move event: web.worker.FetchEvent) -> (Running, web.worker.Step) {
     let req = cf.Request.from_event(event)
     // The time goes along as headers of our own, in place of any that came with these names.
     req.headers.set("x-vtodo-now", "${event.now_ms / 1000}")
@@ -25,7 +62,7 @@ pub fn start_request(move event: web.worker.FetchEvent) -> (Running, web.worker.
     (r, step)
 }
 
-pub fn step_request(mut r: Running, move outcome: web.worker.Outcome) -> web.worker.Step {
+priv fn Running.hear(mut r: Running, move outcome: web.worker.Outcome) -> web.worker.Step {
     match outcome {
         .Body(.Ok(body)) => r.req.body = body.clone(),
         .Body(.Err(why)) => return cf.Response.text(if why is .TooLarge { 413 } else { 400 }, if why is .TooLarge { "That is too large.\n" } else { "Bad Request\n" }).step(),
@@ -37,49 +74,60 @@ pub fn step_request(mut r: Running, move outcome: web.worker.Outcome) -> web.wor
 /// Runs it from its start, up to the first question that has no answer yet.
 priv fn Running.run(mut r: Running) -> web.worker.Step {
     let vars = r.vars.clone()
-    let answered = provide { cf.Vars.Given(vars) } { try { answer_steps(r.req, mut r.trip)? } }
-    match answered {
-        .Ok(response) => response.step(),
-        .Err(.Answer { response }) => response.step(),
-        .Err(.Ask { what }) => web.worker.Step.call(what.clone()),
+    let answered = provide { cf.Vars.Given(vars.clone()) } { try { answer_steps(r.req, mut r.trip)? } }
+    let response = match answered {
+        .Ok(response) => response,
+        .Err(.Answer { response }) => response,
+        .Err(.Ask { what }) => return web.worker.Step.call(what.clone()),
         .Err(.Changed) if r.tries < MOST_TRIES => {
             r.tries += 1
             r.trip.forget()
-            r.run()
+            return r.run()
         },
         .Err(.Changed) => unavailable("${r.req.method} ${r.req.path()}: changed ${MOST_TRIES} times while it was read"),
         .Err(.Broken { why }) => unavailable("${r.req.method} ${r.req.path()}: $why"),
     }
+    provide { cf.Vars.Given(vars) } { security_headers(mut response, if r.req.url.starts_with("https://") { r.req.url } else { "" }, true) }
+    response.step()
 }
 
 /// `why` is for the log.
-priv fn unavailable(why: str) -> web.worker.Step {
+priv fn unavailable(why: str) -> cf.Response {
     let res = cf.Response.text(503, "Service temporarily unavailable\n")
     res.headers.set("retry-after", "30")
     res.headers.set("cache-control", "no-store")
     res.log = why.clone()
-    res.step()
+    res
 }
 
 priv fn answer_steps(req: cf.Request, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    let origin = new_main()
-    let ctx = page_ctx(req, origin, req.path(), req.method)
-    if !from_this_site(req, origin) { return refused_page(origin) }
+    if other_host(req) is .Some(response) { return response }
+    let origin = request_origin(req)
+    let path = req.path()
+    let ctx = page_ctx(req, origin, path, req.method)
+    if !is_for_programs(path) && !from_this_site(req, origin) { return refused_page(origin) }
     let method = if req.method == "HEAD" { "GET" } else { req.method.clone() }
-    match (req.path(), method) {
+    match (path, method) {
         ("/my-work/", "GET") => my_work_page(ctx, mut trip)?,
         ("/my-work/", "POST") => my_work_asked(ctx, mut trip)?,
         ("/my-work/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
-        _ => {
+        ("/calendar/", "GET") => calendar_page(ctx, mut trip)?,
+        ("/calendar/", "POST") => calendar_asked(ctx, mut trip)?,
+        ("/calendar/", _) => other_method(ctx, "GET, HEAD, POST, OPTIONS"),
+        (_, method) => {
             if settings_step(ctx.clone(), mut trip)? is .Some(res) { res }
             else if spaces_step(ctx.clone(), mut trip)? is .Some(res) { res }
-            else { cf.Response.text(501, "Not on D1 yet\n") }
+            else if site_steps(ctx, method, mut trip)? is .Some(res) { res }
+            else { html_page(404, not_found_page(), origin, true) }
         },
     }
 }
 
+/// Programs ask these, and say who they are with a token. All other addresses only take changes from our own pages.
+priv fn is_for_programs(path: str) -> bool { path.starts_with("/api/") || path == "/up" || path == "/up/" }
+
 /// An address that is there, asked in a way that it doesn't answer.
-priv fn other_method(ctx: PageCtx, allowed: str) -> cf.Response needs { cf.Vars } {
+pub fn other_method(ctx: PageCtx, allowed: str) -> cf.Response needs { cf.Vars } {
     let res = html_page(if ctx.method == "OPTIONS" { 200 } else { 405 }, "", ctx.origin, true)
     res.headers.set("allow", allowed)
     res

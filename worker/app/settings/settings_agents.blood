@@ -1,0 +1,103 @@
+/// The API & Agents section's agents: adding, renaming, tokens and deleting.
+namespace vtodo
+
+@derive(sql.Row)
+struct SettingAgentRow {
+    pub id: i64
+    pub username: str
+    pub display_name: str
+    pub date_joined: str
+    pub last_used_at: Option<str>
+}
+
+fn settings_ask_person(uid: i64) -> sql.Query {
+    let c = PersonRow.c()
+    sql"SELECT ${PersonRow.cols()} FROM ${PersonRow.table()} WHERE ${c.id} = $uid"
+}
+
+fn settings_agent_belongs(person: Option<PersonRow>, parent_id: i64) -> bool {
+    let .Some(p) = person else { return false }
+    if p.kind != "agent" { return false }
+    match p.parent_id {
+        .Some(id) => id == parent_id,
+        .None => false,
+    }
+}
+
+pub fn settings_d1_agent_create(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(settings_form_first(form, "name"))
+    if v.visitor.kind == "agent" {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "An agent can't have agents of its own.")?
+    }
+    if name.len() == 0 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "Give the agent a name.")?
+    }
+    if std.text.char_count(name) > 255 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "That name is too long.")?
+    }
+    let now_iso = request_time(ctx.req)
+    let username_hex = std.enc.hex_str(trip.random())
+    let username = username_hex[0..16].clone()
+    let token_hex = std.enc.hex_str(trip.random())
+    let token = "vtd_${token_hex}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let uid = v.visitor.id
+    let p = PersonRow.c()
+    let d = DeviceKeyRow.c()
+    let timezone = v.visitor.timezone.clone()
+    let token_name = "Agent token"
+    let user_query = sql"INSERT INTO ${PersonRow.table()} (${p.password}, ${p.last_login}, ${p.is_superuser}, ${p.username}, ${p.display_name}, ${p.avatar_url}, ${p.is_active}, ${p.is_staff}, ${p.date_joined}, ${p.timezone}, ${p.kind}, ${p.parent_id}) VALUES ('!', NULL, 0, $username, $name, '', 1, 0, $now_iso, $timezone, 'agent', $uid)"
+    let device_query = sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ($token_name, $key_hash, $now_iso, NULL, (SELECT MAX(id) FROM ${PersonRow.table()}))"
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(name.clone()))]))
+    let writes: Vec<sql.Query> = [user_query, device_query]
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+pub fn settings_d1_agent_rename(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    let person = a.first<PersonRow>()?
+    if !settings_agent_belongs(person.clone(), v.visitor.id) { return html_page(404, not_found_page(), ctx.origin, true) }
+    let form = form_text(ctx.req)
+    let name = vsuite.trim(settings_form_first(form, "name"))
+    if name.len() == 0 { return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "Give the agent a name.")? }
+    if std.text.char_count(name) > 255 { return settings_d1_problem(ctx, mut v, mut trip, "/settings/api/", "That name is too long.")? }
+    let p = PersonRow.c()
+    let _ = trip.write([], [sql"UPDATE ${PersonRow.table()} SET ${p.display_name} = $name WHERE ${p.id} = $pk"], [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+pub fn settings_d1_agent_token(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    let found = a.first<PersonRow>()?
+    if !settings_agent_belongs(found.clone(), v.visitor.id) { return html_page(404, not_found_page(), ctx.origin, true) }
+    let .Some(person) = found else { return html_page(404, not_found_page(), ctx.origin, true) }
+    let agent_name = if person.display_name.len() > 0 { person.display_name.clone() } else { person.username.clone() }
+    let now_iso = request_time(ctx.req)
+    let token_hex = std.enc.hex_str(trip.random())
+    let token = "vtd_${token_hex}"
+    let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    let d = DeviceKeyRow.c()
+    let token_name = "Agent token"
+    let writes: Vec<sql.Query> = [
+        sql"DELETE FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = $pk",
+        sql"INSERT INTO ${DeviceKeyRow.table()} (${d.name}, ${d.key_hash}, ${d.created_at}, ${d.last_used_at}, ${d.user_id}) VALUES ($token_name, $key_hash, $now_iso, NULL, $pk)",
+    ]
+    v.put_session("_agent_token", json_obj([("token", json_str(token)), ("agent", json_str(agent_name))]))
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    page_redirect("/settings/api/", ctx.origin)
+}
+
+pub fn settings_d1_agent_delete(ctx: PageCtx, mut trip: cf.Trip, pk: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, a) = visit(ctx.clone(), mut trip, [settings_ask_person(pk)])?
+    let person = a.first<PersonRow>()?
+    if settings_agent_belongs(person, v.visitor.id) {
+        let p = PersonRow.c()
+        let _ = trip.write([], [sql"DELETE FROM ${PersonRow.table()} WHERE ${p.id} = $pk"], [])?
+    }
+    page_redirect("/settings/api/", ctx.origin)
+}

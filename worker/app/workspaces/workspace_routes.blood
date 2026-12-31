@@ -163,30 +163,24 @@ fn space_session_save(ctx: PageCtx, v: Visit, mut trip: cf.Trip) -> bool needs {
     true
 }
 
-fn space_redirect(ctx: PageCtx, v: Visit, mut trip: cf.Trip, location: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn space_redirect(ctx: PageCtx, v: Visit, mut trip: cf.Trip, location: str) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let _ = space_session_save(ctx, v, mut trip)?
     let res = page_redirect(iri_to_uri(location), ctx.origin)
     v.renew_cookie(mut res)
     res
 }
 
-fn space_redirect_now(ctx: PageCtx, v: Visit, location: str) -> cf.Response needs { cf.Vars } {
+pub fn space_redirect_now(ctx: PageCtx, v: Visit, location: str) -> cf.Response needs { cf.Vars } {
     let res = page_redirect(iri_to_uri(location), ctx.origin)
     v.renew_cookie(mut res)
     res
 }
 
-fn space_status(ctx: PageCtx, v: Visit, mut trip: cf.Trip, status: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn space_status(ctx: PageCtx, v: Visit, mut trip: cf.Trip, status: i64) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     let _ = space_session_save(ctx, v, mut trip)?
     let res = if status == 403 { html_page(403, forbidden_page(), ctx.origin, true) }
         else { html_page(404, not_found_page(), ctx.origin, true) }
     v.renew_cookie(mut res)
-    res
-}
-
-fn space_allow_answer(ctx: PageCtx, status: u16, allow: str) -> cf.Response needs { cf.Vars } {
-    let res = html_page(status, "", ctx.origin, true)
-    res.headers.set("allow", allow)
     res
 }
 
@@ -249,26 +243,29 @@ pub fn spaces_step(ctx: PageCtx, mut trip: cf.Trip) -> Option<cf.Response> needs
         }
         return .None
     }
+    if real == "OPTIONS" || !space_allow_has(route.allow.clone(), real.clone()) {
+        return .Some(other_method(ctx, route.allow.clone()))
+    }
     if ctx.session_token.len() == 0 { return .Some(page_login_redirect(ctx)) }
     let params = space_form_pairs(ctx.clone(), real.clone())
     let queries = space_visit_queries(route.clone(), params.clone(), ctx.clone())
     let (v, a) = visit(ctx.clone(), mut trip, queries)?
-    if real == "OPTIONS" || !space_allow_has(route.allow.clone(), real.clone()) {
-        let status: u16 = if real == "OPTIONS" { 200 } else { 405 }
-        return .Some(space_allow_answer(ctx, status, route.allow.clone()))
-    }
     let kind = route.kind.clone()
-    if kind.starts_with("project_") {
-        return .Some(project_d1_action(ctx, mut trip, route, params, mut v, mut a)?)
+    match kind.clone() {
+        k if k.starts_with("project_") => .Some(project_route_action(ctx, mut trip, route, params, mut v, mut a)?),
+        "ws_switch" => .Some(ws_d1_switch(ctx, mut trip, params, mut v, mut a)?),
+        "ws_open" | "ws_inbox" => .Some(ws_d1_open(ctx, mut trip, route, params, mut v, mut a)?),
+        "ws_new_form" | "ws_new" => .Some(ws_d1_new(ctx, mut trip, kind.clone(), params, mut v, mut a)?),
+        "member_add" => .Some(ws_d1_member_add(ctx, mut trip, params, mut v, mut a)?),
+        "member_role" => .Some(ws_d1_member_role(ctx, mut trip, route, params, mut v, mut a)?),
+        "member_remove" => .Some(ws_d1_member_remove(ctx, mut trip, route, mut v, mut a)?),
+        "ws_fold" => {
+            let res = fold_workspace_d1(ctx.clone(), mut trip, params, mut v, mut a)?;
+            let _ = delete_waiting_files(ctx.now_ms, mut trip)?;
+            .Some(res)
+        },
+        _ => .None,
     }
-    if kind == "ws_switch" { return .Some(ws_d1_switch(ctx, mut trip, params, mut v, mut a)?) }
-    if kind == "ws_open" || kind == "ws_inbox" { return .Some(ws_d1_open(ctx, mut trip, route, params, mut v, mut a)?) }
-    if kind == "ws_new_form" || kind == "ws_new" { return .Some(ws_d1_new(ctx, mut trip, kind, params, mut v, mut a)?) }
-    if kind == "member_add" { return .Some(ws_d1_member_add(ctx, mut trip, params, mut v, mut a)?) }
-    if kind == "member_role" { return .Some(ws_d1_member_role(ctx, mut trip, route, params, mut v, mut a)?) }
-    if kind == "member_remove" { return .Some(ws_d1_member_remove(ctx, mut trip, route, mut v, mut a)?) }
-    if kind == "ws_fold" { return .Some(ws_d1_fold(ctx, mut trip, params, mut v, mut a)?) }
-    .None
 }
 
 fn ws_d1_switch(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
@@ -280,10 +277,10 @@ fn ws_d1_switch(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v:
     space_redirect(ctx, v, mut trip, to)?
 }
 
-fn space_open_scope(ctx: PageCtx, mut trip: cf.Trip, mut v: Visit, ws: i64, project: str, board: Option<SpaceIdRow>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+pub fn space_open_scope(ctx: PageCtx, mut trip: cf.Trip, mut v: Visit, ws: i64, project: str, board: Option<SpaceIdRow>) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
     v.switch_to(ws)
     if board is .Some(row) {
-        let doc = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+        let doc = parse_json(v.current_session()) ?? std.json.Value.Null
         let f = filter_with_project(filter_from_session(doc, row.id), project)
         let next = save_filter_to_session(doc, row.id, f)
         let bf = json_at(parse_json(next) ?? std.json.Value.Null, "board_filter")
@@ -292,7 +289,7 @@ fn space_open_scope(ctx: PageCtx, mut trip: cf.Trip, mut v: Visit, ws: i64, proj
     let pairs = query_pairs(ctx.query.clone())
     let view = space_query_param(pairs.clone(), "view")
     let view_now = if view.len() == 0 {
-        let doc = parse_json(v.visitor.session_data) ?? std.json.Value.Null
+        let doc = parse_json(v.current_session()) ?? std.json.Value.Null
         str_arg(doc, "vtodo_last_view", "list")
     } else { view }
     let url = if view_now == "board" { "/board/".clone() } else { "/list/".clone() }
@@ -386,10 +383,12 @@ fn workspace_id_free_sure(ws_id: i64) -> sql.Query {
 }
 
 fn space_member_message(err: str) -> str {
-    if err == "not_shared" { return "People can only be added to a shared workspace." }
-    if err == "bad_role" { return "Pick a role." }
-    if err == "last_owner" { return "A workspace needs an owner." }
-    "No one with that email has signed in yet."
+    match err {
+        "not_shared" => "People can only be added to a shared workspace.",
+        "bad_role" => "Pick a role.",
+        "last_owner" => "A workspace needs an owner.",
+        _ => "No one with that email has signed in yet.",
+    }
 }
 
 fn space_other_owner_exists_sure(ws: i64, user_id: i64) -> sql.Query {
@@ -529,6 +528,3 @@ fn ws_d1_member_remove(ctx: PageCtx, mut trip: cf.Trip, route: SpaceRoute, mut v
     space_redirect_now(ctx, v, "/settings/board/")
 }
 
-fn ws_d1_fold(ctx: PageCtx, mut trip: cf.Trip, params: Vec<(str, str)>, mut v: Visit, mut a: cf.Answers) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
-    html_page(501, "", ctx.origin, true)
-}

@@ -1,0 +1,113 @@
+/// The nightly export: every table as files in the EXPORTS bucket, from where the backup fetches them. Their format is
+/// vSuite's (common/backup/FORMAT.md).
+namespace vtodo
+
+/// About the most that a file has. A longer row gets a file of its own.
+const EXPORT_FILE_BYTES: u64 = 1_048_576
+
+pub struct ExportFile {
+    key: str
+    body: Vec<u8>
+}
+
+@derive(sql.Row)
+struct TableName { name: str }
+
+/// Reads all tables at one moment, and saves them as files. `exports/latest.json` comes last and says which export counts,
+/// so one that stops halfway never does.
+pub fn export_everything(now: i64, mut trip: cf.Trip, mut files: Vec<ExportFile>) -> i64 fails { cf.Stop } {
+    if files.len() == 0 {
+        let found = trip.ask([sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'd1_%' ORDER BY name"])?
+        let tables = [t.name.clone() for t in found.rows<TableName>()?]
+        let queries = [ask_whole_table(t) for t in tables]
+        queries.push(sql"SELECT name, seq FROM sqlite_sequence ORDER BY name")
+        let answers = trip.ask(queries)?
+        let texts = [answers.text()? for _ in queries]
+        let made = time_text(now)
+        let run = "${made.replace("-", "").replace(":", "")}-${std.enc.hex_str(trip.random()[0..4])}"
+        files = export_files(run, made, tables, texts)?
+        trip.forget()
+    }
+    while files.len() > 0 {
+        save_file(files[0], mut trip)?
+        let _ = files.remove(0) catch { std.NotFound { .. } => return next_night(now) }
+        trip.forget()
+    }
+    next_night(now)
+}
+
+/// Kept answers can be large, are gone in ten minutes, and nobody needs them back.
+priv fn ask_whole_table(name: str) -> sql.Query {
+    if name == "request_receipts" { return sql"SELECT * FROM ${ReceiptRow.table()} WHERE 0" }
+    sql"SELECT * FROM ${sql.ident(name)} ORDER BY rowid"
+}
+
+/// Saves a file, and checks that what is there now is the same.
+priv fn save_file(file: ExportFile, mut trip: cf.Trip) fails { cf.Stop } {
+    let put = trip.perform(.R2Put { binding: "EXPORTS", key: file.key.clone(), body: file.body.clone(), options: web.worker.R2PutOptions { content_type: if file.key.ends_with(".ndjson") { "application/x-ndjson" } else { "application/json" } } })?
+    if put is .R2Meta(.Err(why)) { fail cf.Stop.Broken { why: "${file.key} wasn't saved: $why" } }
+    let saved = trip.perform(.R2Sha256 { binding: "EXPORTS", key: file.key.clone() })?
+    if !(saved is .R2Hash(.Ok(.Some(hash))) && hash == sha256_text(file.body)) { fail cf.Stop.Broken { why: "${file.key} isn't what was saved" } }
+}
+
+/// `texts` has the rows of each table as D1 gives them, and at its end the last id of each.
+fn export_files(run: str, made: str, tables: Vec<str>, texts: Vec<str>) -> Vec<ExportFile> fails { cf.Stop } {
+    let files: Vec<ExportFile> = []
+    let listed: Vec<str> = []
+    let total: i64 = 0
+    for i in 0..tables.len() {
+        let rows = [json_encode_value(r, false) for r in export_rows(texts[i])?]
+        total += rows.len().to_i64()
+        listed.push(table_files(run, tables[i], rows, mut files))
+    }
+    let last_ids = [json_obj([("name", json_str(str_arg(s, "name", ""))), ("last_value", json_str("${i64_arg(s, "seq", 0)}")), ("is_called", "true")]) for s in export_rows(texts[tables.len()])?]
+    let manifest = std.bytes.of_str(json_obj([
+        ("version", "2"), ("run", json_str(run)), ("created_at", json_str(made)), ("tables", json_list(listed)), ("rows", json_num(total)), ("sequences", json_list(last_ids)),
+    ]))
+    let key = "exports/$run/manifest.json"
+    let latest = json_obj([
+        ("version", "1"), ("run", json_str(run)), ("manifest", json_str(key)), ("manifest_sha256", json_str(sha256_text(manifest))), ("created_at", json_str(made)),
+    ])
+    files.push(ExportFile { key, body: manifest })
+    files.push(ExportFile { key: "exports/latest.json", body: std.bytes.of_str(latest) })
+    files
+}
+
+priv fn export_rows(text: str) -> Vec<std.json.Value> fails { cf.Stop } {
+    list_items(parse_json(text) ?? fail cf.Stop.Broken { why: "D1 gave rows that can't be read" })
+}
+
+/// Adds the files of one table, and gives what the manifest says about it.
+priv fn table_files(run: str, table: str, rows: Vec<str>, mut files: Vec<ExportFile>) -> str {
+    let listed: Vec<str> = []
+    // Goes over every row: the hash of the one before with this row behind it.
+    let digest = std.crypto.sha256(std.bytes.of_str("")).to_vec()
+    let from: u64 = 0
+    while from < rows.len() {
+        let body: Vec<u8> = []
+        let to = from
+        while to < rows.len() && (to == from || body.len() + rows[to].len() < EXPORT_FILE_BYTES) {
+            let line = std.bytes.of_str("${rows[to]}\n")
+            digest.append_cloned(line)
+            digest = std.crypto.sha256(digest).to_vec()
+            body.append_move(line)
+            to += 1
+        }
+        let key = "exports/$run/$table.${listed.len()}.ndjson"
+        listed.push(json_obj([("key", json_str(key)), ("rows", json_num((to - from).to_i64())), ("bytes", json_num(body.len().to_i64())), ("file_sha256", json_str(sha256_text(body)))]))
+        files.push(ExportFile { key, body })
+        from = to
+    }
+    json_obj([("table", json_str(table)), ("rows", json_num(rows.len().to_i64())), ("row_digest", json_str(std.enc.hex_str(digest))), ("pieces", json_list(listed))])
+}
+
+priv fn sha256_text(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+/// The next 03:00 UTC.
+priv fn next_night(now: i64) -> i64 { (now - 10800) / 86400 * 86400 + 86400 + 10800 }
+
+test "the next night is the next 03:00 UTC" {
+    // 2027-01-15, 02:59:59, 03:00:00 and 08:00:00.
+    let nights = [next_night(n) for n in [1799981999i64, 1799982000, 1800000000]]
+    assert nights == [1799982000i64, 1800068400, 1800068400]
+}

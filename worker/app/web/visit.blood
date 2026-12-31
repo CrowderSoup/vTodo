@@ -15,6 +15,7 @@ pub struct Space {
 }
 
 pub fn Space.can_write(s: Space) -> bool { if Role.parse(s.role) is .Some(role) { role.can_write() } else { false } }
+
 pub fn Space.can_admin(s: Space) -> bool { if Role.parse(s.role) is .Some(role) { role.can_admin() } else { false } }
 
 @derive(sql.Row)
@@ -25,8 +26,8 @@ pub struct Visitor {
     pub avatar_url: str
     pub timezone: str
     pub is_site_admin: bool
-    pub session_data: str
     pub kind: str
+    pub session_data: str
 }
 
 pub struct Visit {
@@ -39,14 +40,20 @@ pub struct Visit {
     pub today: str
     /// The page shows the session's messages, which are gone after that.
     pub shows_messages: bool = false
+    /// The session as it is after this, but for its messages.
+    priv session: str
     priv projects: Vec<SidebarProjectRow>
     priv counts: Vec<SidebarCountRow>
-    priv original_session: str = ""
-    priv switched: bool = false
+}
+
+/// The answer to `visit`: who is asking, or no workspace to be in.
+pub enum Entered {
+    Ready(Visit, cf.Answers)
+    NoWorkspace
 }
 
 /// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
-pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+pub fn visit_enter(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> Entered needs { cf.Vars } fails { cf.Stop } {
     let to_sign_in = page_login_redirect(ctx)
     if ctx.session_token.len() == 0 { fail cf.Stop.Answer { response: to_sign_in } }
     let me = person_of_session(session_key_of(ctx), ctx.now_ms / 1000)
@@ -57,8 +64,8 @@ pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, c
     let answers = trip.ask(questions)?
     let visitor = answers.first<Visitor>()? ?? fail cf.Stop.Answer { response: to_sign_in }
     let rows = answers.rows<Space>()?
-    let of: Vec<Space> = []
     // An agent acts as its owner, at most as a member.
+    let of: Vec<Space> = []
     for s in rows {
         let one = s.clone()
         if visitor.kind == "agent" && one.role == "owner" { one.role = "member" }
@@ -66,19 +73,36 @@ pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, c
     }
     let projects = answers.rows<SidebarProjectRow>()?
     let counts = answers.rows<SidebarCountRow>()?
-    let active = active_space(of.clone(), vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
-    let active = active ?? fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) }
+    let active = active_space(of, vsuite.trim(ctx.workspace_header), stored_space(visitor.session_data))
+    let .Some(active) = active else { return .NoWorkspace }
     let zone = if zone_valid(visitor.timezone) { visitor.timezone.clone() } else { "UTC" }
     let today = epoch_to_wall(zone, ctx.now_ms / 1000)[0..10].clone()
-    let original = visitor.session_data.clone()
-    (Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts, original_session: original }, answers)
+    let session = visitor.session_data.clone()
+    let v = Visit { ctx: ctx.clone(), visitor, spaces: of, active, today, projects, counts, session }
+    // The next page is in the same workspace, unless this one was only asked for by its header.
+    if vsuite.trim(ctx.workspace_header).len() == 0 && stored_space(v.session) != v.active.id { v.switch_to(v.active.id) }
+    .Ready(v, answers)
+}
+
+/// Who asks, and the answers to `more`. Whoever isn't signed in goes to the sign-in page.
+pub fn visit(ctx: PageCtx, mut trip: cf.Trip, more: Vec<sql.Query>) -> (Visit, cf.Answers) needs { cf.Vars } fails { cf.Stop } {
+    match visit_enter(ctx, mut trip, more)? {
+        .Ready(v, a) => (v, a),
+        .NoWorkspace => fail cf.Stop.Answer { response: html_page(404, not_found_page(), ctx.origin, true) },
+    }
+}
+
+/// The id of who is signed in, for pages that need no more. Without anybody there is no row.
+pub fn ask_signed_in(ctx: PageCtx) -> sql.Query {
+    sql"SELECT id FROM ${PersonRow.table()} WHERE id = ${person_of_session(session_key_of(ctx), ctx.now_ms / 1000)} AND is_active = 1"
 }
 
 priv fn session_key_of(ctx: PageCtx) -> str { sha256_hex(ctx.session_token) }
 
 priv fn person_of_session(key: str, now: i64) -> sql.Query {
     let s = SessionRow.c()
-    sql"(SELECT CAST(json_extract(${s.session_data}, '$.user_id') AS INTEGER) FROM ${SessionRow.table()} WHERE ${s.session_key} = $key AND CAST(strftime('%s', ${s.expire_date}) AS INTEGER) > $now)"
+    let uid = sql"CAST(CASE WHEN json_valid(${s.session_data}) THEN json_extract(${s.session_data}, '$.user_id') ELSE 0 END AS INTEGER)"
+    sql"(SELECT ${uid} FROM ${SessionRow.table()} WHERE ${s.session_key} = $key AND CAST(strftime('%s', ${s.expire_date}) AS INTEGER) > $now)"
 }
 
 /// `me` is the id of a person, as a query.
@@ -92,7 +116,7 @@ priv fn ask_visitor(ctx: PageCtx, me: sql.Query) -> sql.Query needs { cf.Vars } 
     let admin_list = std.json.encode<Vec<str>>(admins)
     let is_admin = sql"EXISTS (SELECT 1 FROM ${EmailIdentityRow.table()} e WHERE ${e.user_id.of("e")} = ${p.id.of("p")} AND ${e.verified.of("e")} = 1 AND LOWER(${e.email.of("e")}) IN (SELECT value FROM json_each($admin_list)))"
     let data = sql"(SELECT ${s.session_data} FROM ${SessionRow.table()} WHERE ${s.session_key} = $key)"
-    sql"SELECT ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.avatar_url.of("p")} AS avatar_url, ${p.timezone.of("p")} AS timezone, ${is_admin} AS is_site_admin, ${data} AS session_data, ${p.kind.of("p")} AS kind FROM ${PersonRow.table()} p WHERE ${p.id.of("p")} = ${me} AND ${p.is_active.of("p")} = 1"
+    sql"SELECT ${p.id.of("p")} AS id, ${p.username.of("p")} AS username, ${p.display_name.of("p")} AS display_name, ${p.avatar_url.of("p")} AS avatar_url, ${p.timezone.of("p")} AS timezone, ${is_admin} AS is_site_admin, ${p.kind.of("p")} AS kind, ${data} AS session_data FROM ${PersonRow.table()} p WHERE ${p.id.of("p")} = ${me} AND ${p.is_active.of("p")} = 1"
 }
 
 /// The workspaces of `account`, a query for the person that a person or an agent acts as.
@@ -130,60 +154,49 @@ pub fn Visit.space(v: Visit, id: i64) -> Option<Space> {
     .None
 }
 
-/// A success message, shown on the next page.
-pub fn Visit.say(mut v: Visit, text: str) {
-    let data = v.visitor.session_data.clone()
-    let items: Vec<str> = []
-    for item in list_items(json_at(parse_json(data) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(item, false)) }
-    items.push(json_obj([("message", json_str(text)), ("level", json_num(25)), ("tags", json_str("success"))]))
-    v.visitor.session_data = json_put(data, "_messages", json_list(items))
+/// Shows a message on the next page.
+pub fn Visit.say(mut v: Visit, text: str) { v.add_message(text, 25, "success") }
+pub fn Visit.say_error(mut v: Visit, text: str) { v.add_message(text, 40, "error") }
+
+priv fn Visit.add_message(mut v: Visit, text: str, level: i64, tags: str) {
+    let messages = [json_encode_value(m, false) for m in list_items(json_at(parse_json(v.session) ?? std.json.Value.Null, "_messages"))]
+    messages.push(json_obj([("message", json_str(text)), ("level", json_num(level)), ("tags", json_str(tags))]))
+    v.put_session("_messages", json_list(messages))
 }
 
-/// A problem, shown on the next page.
-pub fn Visit.say_error(mut v: Visit, text: str) {
-    let data = v.visitor.session_data.clone()
-    let items: Vec<str> = []
-    for item in list_items(json_at(parse_json(data) ?? std.json.Value.Null, "_messages")) { items.push(json_encode_value(item, false)) }
-    items.push(json_obj([("message", json_str(text)), ("level", json_num(40)), ("tags", json_str("error"))]))
-    v.visitor.session_data = json_put(data, "_messages", json_list(items))
-}
+/// Makes another workspace the active one, from the next page on.
+pub fn Visit.switch_to(mut v: Visit, id: i64) { v.put_session("active_workspace_id", json_num(id)) }
 
-/// Makes another workspace the active one in the session.
-pub fn Visit.switch_to(mut v: Visit, id: i64) {
-    v.visitor.session_data = json_put(v.visitor.session_data, "active_workspace_id", json_num(id))
-    v.switched = true
-}
+pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) { v.session = json_put(v.session, key, value_json) }
 
-pub fn Visit.put_session(mut v: Visit, key: str, value_json: str) {
-    v.visitor.session_data = json_put(v.visitor.session_data, key, value_json)
-}
+/// The session as it is after what this request did so far.
+pub fn Visit.current_session(v: Visit) -> str { v.session.clone() }
 
+/// Takes a value out of the session.
 pub fn Visit.take_session(mut v: Visit, key: str) -> Option<std.json.Value> {
-    let found = json_find(parse_json(v.visitor.session_data) ?? std.json.Value.Null, key)
-    if found is .Some(_) { v.visitor.session_data = json_without(v.visitor.session_data, key) }
+    let found = json_find(parse_json(v.session) ?? std.json.Value.Null, key)
+    if found is .Some(_) { v.session = json_without(v.session, key) }
     found
 }
 
-/// The session as it is after this, when that is different.
-priv fn Visit.session_after(v: Visit) -> Option<str> {
-    let data = v.visitor.session_data.clone()
-    if !v.switched && vsuite.trim(v.ctx.workspace_header).len() == 0 && stored_space(data) != v.active.id { data = json_put(data, "active_workspace_id", json_num(v.active.id)) }
-    if v.shows_messages && has_arg(parse_json(data) ?? std.json.Value.Null, "_messages") { data = json_without(data, "_messages") }
-    if data == v.original_session { .None } else { .Some(data) }
+/// The session as it is after this.
+priv fn Visit.session_after(v: Visit) -> str {
+    let has_messages = json_find(parse_json(v.session) ?? std.json.Value.Null, "_messages") is .Some(_)
+    if v.shows_messages && has_messages { json_without(v.session, "_messages") } else { v.session.clone() }
 }
 
-/// What to write of the session, and its expiry two weeks on.
+pub fn Visit.session_changed(v: Visit) -> bool { v.session_after() != v.visitor.session_data }
+
+/// What to write of the session. One that changed is good for another two weeks, here and in the browser (`renew_cookie`).
 pub fn Visit.keep_session(v: Visit) -> Vec<sql.Query> {
-    let .Some(data) = v.session_after() else { return [] }
+    if !v.session_changed() { return [] }
     let s = SessionRow.c()
-    let key = session_key_of(v.ctx)
-    let sec = v.ctx.now_ms / 1000
-    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = $data, ${s.expire_date} = strftime('%Y-%m-%dT%H:%M:%S.000000Z', $sec, 'unixepoch', '+14 days') WHERE ${s.session_key} = $key"]
+    let until = time_text(v.ctx.now_ms / 1000 + SESSION_SECONDS)
+    [sql"UPDATE ${SessionRow.table()} SET ${s.session_data} = ${v.session_after()}, ${s.expire_date} = $until WHERE ${s.session_key} = ${session_key_of(v.ctx)}"]
 }
 
-/// The browser keeps a session that changed for another two weeks.
 pub fn Visit.renew_cookie(v: Visit, mut res: cf.Response) {
-    if v.session_after() is .Some(_) { res.headers.add("set-cookie", session_cookie_header(v.ctx.origin, v.ctx.session_token, v.ctx.now_ms)) }
+    if v.session_changed() { res.headers.add("set-cookie", session_cookie_header(v.ctx.origin, v.ctx.session_token, v.ctx.now_ms)) }
 }
 
 pub fn Visit.person(v: Visit) -> Person {

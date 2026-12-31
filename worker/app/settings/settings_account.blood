@@ -1,0 +1,111 @@
+/// The General section of Settings: the profile, and the devices and apps around it.
+namespace vtodo
+
+@derive(sql.Row)
+struct SettingEmailRow { pub email: str }
+
+@derive(sql.Row)
+struct SettingProviderRow { pub provider: str }
+
+@derive(sql.Row)
+struct SettingDeviceRow {
+    pub id: i64
+    pub name: str
+    pub created_at: str
+    pub last_used_at: Option<str>
+}
+
+@derive(sql.Row)
+struct SettingOauthRow {
+    pub id: i64
+    pub name: str
+    pub client_id: str
+    pub created: str
+    pub updated: str
+}
+
+fn settings_social_label(provider: str) -> str {
+    if provider == "google" { return "Google" }
+    if provider == "oidc" { return "SSO" }
+    provider.clone()
+}
+
+fn settings_is_timezone(name: str) -> bool {
+    for z in timezone_choices() { if z == name { return true } }
+    false
+}
+
+fn account_queries(uid: i64, now_iso: str) -> Vec<sql.Query> {
+    let e = EmailIdentityRow.c()
+    let d = DeviceKeyRow.c()
+    let app = OauthAppRow.c()
+    let rt = RefreshTokenRow.c()
+    let tok = AccessTokenRow.c()
+    let s = SocialAccountRow.c()
+    let verified = true
+    let google = "google"
+    [
+        sql"SELECT ${e.email} AS email FROM ${EmailIdentityRow.table()} WHERE ${e.user_id} = $uid AND ${e.verified} = $verified ORDER BY ${e.created_at}, ${e.id} LIMIT 1",
+        sql"SELECT ${s.provider} AS provider FROM ${SocialAccountRow.table()} WHERE ${s.user_id} = $uid GROUP BY ${s.provider} ORDER BY ${s.provider} <> $google, ${s.provider}",
+        sql"SELECT ${d.id} AS id, ${d.name} AS name, ${d.created_at} AS created_at, ${d.last_used_at} AS last_used_at FROM ${DeviceKeyRow.table()} WHERE ${d.user_id} = $uid ORDER BY ${d.created_at} DESC, ${d.id} DESC",
+        sql"SELECT ${app.id.of("app")} AS id, ${app.name.of("app")} AS name, ${app.client_id.of("app")} AS client_id, MIN(${rt.created.of("rt")}) AS created, MAX(${rt.updated.of("rt")}) AS updated FROM ${RefreshTokenRow.table()} rt JOIN ${OauthAppRow.table()} app ON ${app.id.of("app")} = ${rt.application_id.of("rt")} JOIN ${AccessTokenRow.table()} tok ON ${tok.id.of("tok")} = ${rt.access_token_id.of("rt")} WHERE ${rt.user_id.of("rt")} = $uid AND ${rt.revoked.of("rt")} IS NULL AND ${rt.application_id.of("rt")} IS NOT NULL AND ${rt.access_token_id.of("rt")} IS NOT NULL AND CAST(COALESCE(strftime('%s', ${tok.expires.of("tok")}), '0') AS INTEGER) > CAST(COALESCE(strftime('%s', $now_iso), '0') AS INTEGER) - 2592000 GROUP BY ${rt.application_id.of("rt")}, ${app.name.of("app")}, ${app.client_id.of("app")} ORDER BY MAX(${rt.updated.of("rt")}) DESC",
+    ]
+}
+
+/// GET /settings/: the General page.
+pub fn settings_d1_account_page(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    v.shows_messages = true
+    let now_iso = request_time(ctx.req)
+    let a = trip.write([], v.keep_session(), account_queries(v.visitor.id, now_iso.clone()))?
+    let of = Settings {
+        role: settings_role(v.active), can_admin: v.active.can_admin(), can_write: v.active.can_write(),
+        workspace: WorkspaceChoice { id: v.active.id, name: v.active.name.clone(), kind: v.active.kind.clone() },
+    }
+    let email = a.first<SettingEmailRow>()? ?? SettingEmailRow { email: "" }
+    let providers = a.rows<SettingProviderRow>()?
+    let devices = a.rows<SettingDeviceRow>()?
+    let apps = a.rows<SettingOauthRow>()?
+    of.signed_in_email = email.email.clone()
+    let first = ""
+    let has_google = false
+    for p in providers.clone() {
+        let label = settings_social_label(p.provider.clone())
+        if first.len() == 0 { first = label.clone() }
+        if p.provider == "google" { has_google = true }
+        of.social_accounts.push(LinkedAccount { label: label })
+    }
+    of.signed_in_provider = if !has_google && first.len() > 0 { first.clone() } else { "Google".clone() }
+    for d in devices {
+        of.devices.push(settings_connected(d.id, d.name.clone(), d.created_at.clone(), d.last_used_at ?? "", v.visitor.timezone.clone(), v.today.clone(), now_iso.clone()))
+    }
+    for app in apps {
+        let name = if app.name.len() == 0 { app.client_id.clone() } else { app.name.clone() }
+        let last = if app.updated == app.created { "" } else { app.updated.clone() }
+        of.oauth_apps.push(settings_connected(app.id, name, app.created.clone(), last, v.visitor.timezone.clone(), v.today.clone(), now_iso.clone()))
+    }
+    settings_render(ctx, v, "general", "General", of)
+}
+
+pub fn settings_d1_save_profile(ctx: PageCtx, mut trip: cf.Trip) -> cf.Response needs { cf.Vars } fails { cf.Stop } {
+    let (v, _) = visit(ctx.clone(), mut trip, [])?
+    let form = form_text(ctx.req)
+    let display = vsuite.trim(settings_form_first(form, "display_name"))
+    let timezone = vsuite.trim(settings_form_first(form, "timezone"))
+    if timezone.len() > 0 && !settings_is_timezone(timezone) {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/", "That's not a recognized timezone.")?
+    }
+    if std.text.char_count(display) > 255 {
+        return settings_d1_problem(ctx, mut v, mut trip, "/settings/", "Keep the display name under 255 characters.")?
+    }
+    let p = PersonRow.c()
+    let uid = v.visitor.id
+    let writes: Vec<sql.Query> = [sql"UPDATE ${PersonRow.table()} SET ${p.display_name} = $display WHERE ${p.id} = $uid"]
+    if timezone.len() > 0 {
+        writes.push(sql"UPDATE ${PersonRow.table()} SET ${p.timezone} = $timezone WHERE ${p.id} = $uid")
+    }
+    v.say("Settings saved.")
+    writes.append_move(v.keep_session())
+    let _ = trip.write([], writes, [])?
+    settings_d1_go(ctx, v)
+}
