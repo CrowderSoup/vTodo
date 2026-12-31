@@ -1,0 +1,237 @@
+/// What a REST request gives the object, and how its JSON arguments are put together.
+namespace vtodo
+
+fn localize_ts(s: str, tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    if s.len() < 20 || !s.ends_with("Z") || s.byte(10) != 'T' { return s.clone() }
+    let epoch = iso_to_epoch(s)
+    let wall = epoch_to_wall(tz, epoch)?
+    let off = offset_seconds(tz, epoch)?
+    let frac = if s.len() > 20 && s.byte(19) == '.' {
+        let fend = s.len() - 1
+        let raw = s[20..fend].clone()
+        let any_nonzero = [i for i in 0..raw.len() if raw.byte(i) != 48].len() > 0
+        if any_nonzero { ".${raw}" } else { "".clone() }
+    } else { "".clone() }
+    let suffix: str = if off == 0 { "Z".clone() } else {
+        let sign = if off < 0 { "-" } else { "+" }
+        let ab = if off < 0 { -off } else { off }
+        "${sign}${two_digits(ab / 3600)}:${two_digits((ab % 3600) / 60)}"
+    }
+    "${wall}${frac}${suffix}"
+}
+
+fn localize_field(k: str, val: std.json.Value, tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    let is_ts = k == "created_at" || k == "updated_at" || k == "completed_at" || k == "claim_expires_at"
+    let encoded: str = if is_ts {
+        match val {
+            std.json.Value.Str { value } => json_str(localize_ts(value, tz)?),
+            _ => localize_any(val, tz)?,
+        }
+    } else {
+        localize_any(val, tz)?
+    }
+    "${json_quote(k, false)}:${encoded}"
+}
+
+fn localize_any(v: std.json.Value, tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let parts = [localize_field(keys[i].clone(), values[i].clone(), tz.clone())? for i in 0..keys.len()]
+            "{${std.text.join(parts, ",")}}"
+        },
+        std.json.Value.List { items } => {
+            let parts = [localize_any(items[i].clone(), tz.clone())? for i in 0..items.len()]
+            "[${std.text.join(parts, ",")}]"
+        },
+        std.json.Value.Str { value } => json_str(value),
+        _ => json_encode_value(v, false),
+    }
+}
+
+pub fn localize_response(req: cf.Request, origin: str, path: str, move res: cf.Response) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if (req.header("authorization") ?? "").len() > 0 { return res }
+    let raw = call_api_auth(req, origin, path, "")?
+    let .Some(v) = parse_json(raw) else { return res }
+    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return res }
+    if str_arg(v.clone(), "auth_type", "") != "session" { return res }
+    let tz = str_arg(v, "timezone", "").clone()
+    if tz.len() == 0 || tz == "UTC" { return res }
+    let text = std.text.from_utf8_lossy(res.body.view_of())
+    if text.len() == 0 { return res }
+    let .Some(doc) = parse_json(text) else { return res }
+    let out = try { localize_any(doc, tz)? } catch { _ => return res }
+    let b = std.bytes.Bytes.new()
+    b.push_str(out)
+    res.body = b
+    res
+}
+
+pub fn py_iso(s: str) -> str {
+    if s.ends_with("Z") { "${s[0..s.len() - 1]}+00:00" } else { s.clone() }
+}
+
+fn parse_py_int(raw: str) -> Option<i64> {
+    parse_signed_ascii_i64(vsuite.trim(raw))
+}
+
+fn dep_task_id(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => {
+            let t = value.text
+            if t.contains(".") || t.contains("e") || t.contains("E") { return -999999 }
+            try { std.num.parse_i64(t)? } catch { _ => return -999999 }
+        },
+        .Str { value } => {
+            let t = vsuite.trim(value)
+            let start: u64 = 0
+            while start < t.len() && t.byte(start) == 35 { start += 1 }
+            if start >= t.len() { return -999999 }
+            let rest = t[start..t.len()].clone()
+            if !is_ascii_digits(rest) { return -999999 }
+            try { std.num.parse_i64(rest)? } catch { _ => return -999999 }
+        },
+        _ => -999999,
+    }
+}
+
+fn task_allowed_methods(path: str) -> str {
+    let (fp, _fmt) = api_format_path(path)
+    let norm = if fp.ends_with("/") && fp != "/" { fp[0..fp.len() - 1].clone() } else { fp }
+    if norm == "/api/v1" { return "GET, HEAD, OPTIONS" }
+    if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS" }
+    if norm == "/api/v1/workspaces" { return "GET, HEAD, OPTIONS" }
+    if norm == "/api/v1/projects" { return "GET, POST, HEAD, OPTIONS" }
+    if norm.starts_with("/api/v1/projects/") { return "GET, PATCH, DELETE, HEAD, OPTIONS" }
+    if norm == "/api/v1/statuses" { return "GET, HEAD, OPTIONS" }
+    if norm.starts_with("/api/v1/statuses/") { return "GET, PATCH, HEAD, OPTIONS" }
+    if norm == "/api/v1/fields" { return "GET, HEAD, OPTIONS" }
+    if norm == "/api/v1/assignees" { return "GET, HEAD, OPTIONS" }
+    if norm.starts_with("/api/v1/comments/") { return "DELETE, OPTIONS" }
+    if norm.starts_with("/api/v1/attachments/") {
+        if norm.ends_with("/download") { return "GET, HEAD, OPTIONS" }
+        return "GET, DELETE, HEAD, OPTIONS"
+    }
+    if !norm.starts_with("/api/v1/tasks/") { return "" }
+    let rest = norm["/api/v1/tasks/".len()..norm.len()].clone()
+    if rest == "export" { return "GET, HEAD, OPTIONS" }
+    if rest == "import" || rest == "claim-next" || rest == "move-workspace" || rest == "reorder" { return "POST, OPTIONS" }
+    let first = rest.find("/") ?? rest.len()
+    let pk_txt = rest[0..first].clone()
+    let action = if first >= rest.len() { "" } else { rest[first + 1..rest.len()].clone() }
+    if action.len() == 0 {
+        // A non-numeric pk still hits the detail view's method check in Django.
+        return "GET, PATCH, DELETE, HEAD, OPTIONS"
+    }
+    if action == "move" || action == "claim" || action == "release" || action == "claim-next" || action == "move-workspace" {
+        return "POST, OPTIONS"
+    }
+    if action == "activity" { return "GET, HEAD, OPTIONS" }
+    if action == "comments" { return "GET, POST, HEAD, OPTIONS" }
+    if action == "attachments" { return "GET, POST, HEAD, OPTIONS" }
+    if action == "attachments/start" || action == "attachments/finish" { return "POST, OPTIONS" }
+    if action == "blocked-by" || action == "blocks" { return "GET, POST, HEAD, OPTIONS" }
+    if action.starts_with("blocked-by/") || action.starts_with("blocks/") { return "DELETE, OPTIONS" }
+    "GET, PATCH, DELETE, HEAD, OPTIONS"
+}
+
+fn empty_json() -> std.json.Value { parse_json("{}") ?? std.json.Value.Null }
+
+fn request_json(req: cf.Request) -> std.json.Value {
+    let txt = req.text()
+    if vsuite.trim(txt.clone()).len() == 0 { return std.json.Value.Null }
+    parse_json(txt) ?? std.json.Value.Null
+}
+
+fn has_scope(v: std.json.Value) -> bool {
+    if str_arg(v, "auth_type", "") != "oauth" { return true }
+    let scope = str_arg(v, "scope", "")
+    for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
+    false
+}
+
+fn source_of(req: cf.Request, v: std.json.Value) -> str {
+    let at = str_arg(v, "auth_type", "")
+    if at == "session" { return "web".clone() }
+    if at == "oauth" {
+        if str_arg(v, "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" { return "api".clone() }
+        return "mcp".clone()
+    }
+    let client = vsuite.lower(req.header("x-vtodo-client") ?? "")
+    if client == "mcp" { "mcp".clone() } else { "api".clone() }
+}
+
+fn requested_workspace(req: cf.Request) -> (bool, i64) {
+    let raw = req.header("x-workspace-id") ?? ""
+    let t = vsuite.trim(raw)
+    if t.len() == 0 { return (true, 0) }
+    if !is_ascii_digits(t) { return (false, 0) }
+    let n = parse_ascii_i64(t) ?? 0
+    if n <= 0 { return (false, 0) }
+    (true, n)
+}
+
+fn reserved_body_key(key: str) -> bool {
+    let reserved: Vec<str> = ["user_id", "actor_id", "workspace_id", "viewer_id", "task_id", "now", "now_epoch", "local_date", "timezone", "source", "created_by_id", "path", "token", "session"]
+    reserved.contains(key.clone())
+}
+
+fn is_allowed_key(allowed: Vec<str>, key: str) -> bool {
+    allowed.contains(key.clone())
+}
+
+fn merge_body(body: std.json.Value, base: Vec<(str, str)>, map_project: bool, map_assignee: bool, allowed: Vec<str>) -> str {
+    let pairs = base.clone()
+    if body is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "project" && map_project && is_allowed_key(allowed, "project".clone()) {
+                pairs.push(("project_id", json_encode_value(values[i].clone(), false)))
+            } else if k == "assignee" && map_assignee && is_allowed_key(allowed, "assignee".clone()) {
+                pairs.push(("assignee_id", json_encode_value(values[i].clone(), false)))
+            } else if k == "new_status" && is_allowed_key(allowed, "new_status".clone()) {
+                pairs.push(("status", json_encode_value(values[i].clone(), false)))
+            } else if is_allowed_key(allowed, k.clone()) && !reserved_body_key(k.clone()) {
+                pairs.push((k, json_encode_value(values[i].clone(), false)))
+            }
+        }
+    }
+    json_obj(pairs)
+}
+
+fn caller_pairs(req: cf.Request, v: std.json.Value, workspace_id: i64, task_id: i64) -> Vec<(str, str)> {
+    let uid = i64_arg(v, "id", 0)
+    let tz = str_arg(v, "timezone", "UTC")
+    let src = source_of(req, v)
+    [
+        ("user_id", json_num(uid)), ("actor_id", json_num(uid)), ("viewer_id", json_num(uid)),
+        ("workspace_id", json_num(workspace_id)), ("task_id", json_num(task_id)),
+        ("now", json_str(request_time(req))), ("now_epoch", json_num(now_i64(req))),
+        ("timezone", json_str(tz)), ("source", json_str(src)),
+    ]
+}
+
+fn task_action_suffix_500(rest: str, method: str) -> bool {
+    if rest.len() == 0 { return false }
+    if rest == "export" { return true }
+    if rest == "import" || rest == "reorder" || rest == "claim-next" || rest == "move-workspace" {
+        return method == "POST" || method == "HEAD"
+    }
+    let first = rest.find("/") ?? rest.len()
+    if first >= rest.len() { return false }
+    let action = rest[first + 1..rest.len()].clone()
+    if action == "move" || action == "claim" || action == "release" { return method == "POST" || method == "HEAD" }
+    if action == "activity" { return method == "GET" || method == "HEAD" }
+    if action == "comments" { return method == "GET" || method == "POST" || method == "HEAD" }
+    if action == "attachments" { return method == "GET" || method == "POST" || method == "HEAD" }
+    if action == "attachments/start" || action == "attachments/finish" { return method == "POST" || method == "HEAD" }
+    if action == "blocked-by" || action == "blocks" { return method == "GET" || method == "POST" || method == "HEAD" }
+    false
+}
+
+/// Asks the object whether the caller may write in the request's workspace.
+fn checked_write_workspace(user_id: i64, ws_hdr: i64, action: str) -> Result<i64, cf.Response> needs { Data } fails { cf.BindingError } {
+    let wr = Data.call("check_can_write", json_obj([("user_id", json_num(user_id)), ("workspace_id", json_num(ws_hdr))]))?
+    let (ok, v) = is_ok_result(wr)
+    if !ok { return .Err(map_domain_error(v, action)) }
+    .Ok(i64_arg(v, "workspace_id", 0))
+}

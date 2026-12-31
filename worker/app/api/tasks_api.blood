@@ -1,773 +1,123 @@
-/// REST API: tasks, claims, activity, dependencies and moving.
+/// REST API routes: the v1 root, tasks, and what hangs off a task.
 namespace vtodo
 
-fn api_json(status: u16, body: str) -> cf.Response {
-    let r = cf.Response.text(status, body)
-    r.headers.set("content-type", "application/json")
-    r
-}
-
-fn api_detail(status: u16, detail: str) -> cf.Response {
-    api_json(status, json_obj([("detail", json_str(detail))]))
-}
-
-fn method_not_allowed(method: str) -> cf.Response {
-    api_detail(405, "Method \"${method}\" not allowed.")
-}
-
-fn localize_ts(s: str, tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
-    if s.len() < 20 || !s.ends_with("Z") || s.byte(10) != 'T' { return s.clone() }
-    let epoch = iso_to_epoch(s.clone())
-    let wall = epoch_to_wall(tz, epoch)?
-    let off = offset_seconds(tz, epoch)?
-    let mut_frac = ""
-    if s.len() > 20 && s.byte(19) == '.' {
-        let fend = s.len() - 1
-        let frac = s[20..fend].clone()
-        let mut_nonzero: bool = false
-        for i in 0..frac.len() { if frac.byte(i) != 48 { mut_nonzero = true } }
-        if mut_nonzero { mut_frac = ".${frac}" }
-    }
-    let suffix: str = if off == 0 { "Z".clone() } else {
-        let sign = if off < 0 { "-".clone() } else { "+".clone() }
-        let ab = if off < 0 { -off } else { off }
-        let hh = ab / 3600
-        let mm = (ab % 3600) / 60
-        "${sign}${two_digits(hh)}:${two_digits(mm)}"
-    }
-    "${wall}${mut_frac}${suffix}"
-}
-
-fn localize_any(v: std.json.Value, tz: str) -> str needs { cf.Intl } fails { cf.BindingError } {
-    match v {
-        std.json.Value.Object { keys, values } => {
-            let parts: Vec<str> = []
-            for i in 0..keys.len() {
-                let k = keys[i].clone()
-                let val = values[i].clone()
-                let is_ts = k == "created_at" || k == "updated_at" || k == "completed_at" || k == "claim_expires_at"
-                let encoded: str = if is_ts {
-                    match val.clone() {
-                        std.json.Value.Str { value } => json_str(localize_ts(value, tz.clone())?),
-                        _ => localize_any(val, tz.clone())?,
-                    }
-                } else {
-                    localize_any(val, tz.clone())?
-                }
-                parts.push("${json_quote(k, false)}:${encoded}")
-            }
-            "{${std.text.join(parts, ",")}}"
-        },
-        std.json.Value.List { items } => {
-            let parts: Vec<str> = []
-            for i in 0..items.len() { parts.push(localize_any(items[i].clone(), tz.clone())?) }
-            "[${std.text.join(parts, ",")}]"
-        },
-        std.json.Value.Str { value } => json_str(value),
-        _ => json_encode_value(v, false),
-    }
-}
-
-pub fn localize_response(req: cf.Request, origin: str, path: str, move res: cf.Response) -> cf.Response needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    if (req.header("authorization") ?? "").len() > 0 { return res }
-    let raw = call_api_auth(req.clone(), origin.clone(), path.clone(), "")?
-    let .Some(v) = parse_json(raw) else { return res }
-    if !(value_bool(json_at(v.clone(), "ok")) ?? false) { return res }
-    if str_arg(v.clone(), "auth_type", "") != "session" { return res }
-    let tz = str_arg(v, "timezone", "").clone()
-    if tz.len() == 0 || tz == "UTC" { return res }
-    let out_opt: Option<str> = {
-        let text = std.text.from_utf8_lossy(res.body.view_of())
-        if text.len() == 0 { .None } else {
-            match parse_json(text) {
-                .Some(doc) => try { .Some(localize_any(doc, tz)?) } catch { _ => .None },
-                .None => .None,
-            }
-        }
-    }
-    match out_opt {
-        .Some(out) => {
-            let b = std.bytes.Bytes.new()
-            b.push_str(out)
-            res.body = b
-        },
-        .None => {},
-    }
-    res
-}
-
-pub fn py_iso(s: str) -> str {
-    if s.ends_with("Z") { return "${s[0..s.len() - 1]}+00:00" }
-    s.clone()
-}
-
-fn parse_py_int(raw: str) -> Option<i64> {
-    let s = vsuite.trim(raw.clone()).clone()
-    if s.len() == 0 { return .None }
-    let mut_i: u64 = 0
-    if s.byte(0) == 43 || s.byte(0) == 45 { mut_i = 1 }
-    if mut_i >= s.len() { return .None }
-    for i in mut_i..s.len() {
+fn looks_like_task_pk(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
         let c = s.byte(i)
-        if c < 48 || c > 57 { return .None }
+        if !is_ascii_digit(c) && !(i == 0 && c == 45) { return false }
     }
-    try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    true
 }
 
-fn dep_task_id(v: std.json.Value) -> i64 {
-    match v {
-        .Number { value } => {
-            let t = value.text.clone()
-            if t.contains(".") || t.contains("e") || t.contains("E") { return -999999 }
-            try { std.num.parse_i64(t)? } catch { _ => return -999999 }
-        },
-        .Str { value } => {
-            let t = vsuite.trim(value.clone()).clone()
-            let mut_i: u64 = 0
-            while mut_i < t.len() && t.byte(mut_i) == 35 { mut_i += 1 }
-            if mut_i >= t.len() { return -999999 }
-            let rest = t[mut_i..t.len()].clone()
-            for i in 0..rest.len() {
-                let c = rest.byte(i)
-                if c < 48 || c > 57 { return -999999 }
-            }
-            try { std.num.parse_i64(rest)? } catch { _ => return -999999 }
-        },
-        _ => return -999999,
-    }
-}
-
-fn task_allowed_methods(path: str) -> str {
-    let (fp, _fmt) = api_format_path(path.clone())
-    let norm = if fp.ends_with("/") && fp != "/" { fp[0..fp.len() - 1].clone() } else { fp.clone() }
-    if norm == "/api/v1" { return "GET, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/tasks" { return "GET, POST, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/workspaces" { return "GET, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/projects" { return "GET, POST, HEAD, OPTIONS".clone() }
-    if norm.starts_with("/api/v1/projects/") { return "GET, PATCH, DELETE, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/statuses" { return "GET, HEAD, OPTIONS".clone() }
-    if norm.starts_with("/api/v1/statuses/") { return "GET, PATCH, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/fields" { return "GET, HEAD, OPTIONS".clone() }
-    if norm == "/api/v1/assignees" { return "GET, HEAD, OPTIONS".clone() }
-    if norm.starts_with("/api/v1/comments/") { return "DELETE, OPTIONS".clone() }
-    if norm.starts_with("/api/v1/attachments/") {
-        if norm.ends_with("/download") { return "GET, HEAD, OPTIONS".clone() }
-        return "GET, DELETE, HEAD, OPTIONS".clone()
-    }
-    if !norm.starts_with("/api/v1/tasks/") { return "".clone() }
-    let rest = norm["/api/v1/tasks/".len()..norm.len()].clone()
-    if rest == "export" { return "GET, HEAD, OPTIONS".clone() }
-    if rest == "import" || rest == "claim-next" || rest == "move-workspace" || rest == "reorder" { return "POST, OPTIONS".clone() }
-    let first = rest.find("/") ?? rest.len()
-    let pk_txt = rest[0..first].clone()
-    let action = if first >= rest.len() { "".clone() } else { rest[first + 1..rest.len()].clone() }
-    if action.len() == 0 {
-        // A non-numeric pk still hits the detail view's method check in Django.
-        let is_digits: bool = pk_txt.len() > 0
-        for i in 0..pk_txt.len() { let c = pk_txt.byte(i); if c < 48 || c > 57 { return "GET, PATCH, DELETE, HEAD, OPTIONS".clone() } }
-        let _ = is_digits
-        return "GET, PATCH, DELETE, HEAD, OPTIONS".clone()
-    }
-    if action == "move" || action == "claim" || action == "release" || action == "claim-next" || action == "move-workspace" {
-        return "POST, OPTIONS".clone()
-    }
-    if action == "activity" { return "GET, HEAD, OPTIONS".clone() }
-    if action == "comments" { return "GET, POST, HEAD, OPTIONS".clone() }
-    if action == "attachments" { return "GET, POST, HEAD, OPTIONS".clone() }
-    if action == "attachments/start" || action == "attachments/finish" { return "POST, OPTIONS".clone() }
-    if action == "blocked-by" || action == "blocks" { return "GET, POST, HEAD, OPTIONS".clone() }
-    if action.starts_with("blocked-by/") || action.starts_with("blocks/") { return "DELETE, OPTIONS".clone() }
-    "GET, PATCH, DELETE, HEAD, OPTIONS".clone()
-}
-
-fn api_no_content() -> cf.Response {
-    cf.Response { status: 204, headers: cf.Headers.new(), body: std.bytes.Bytes.new(), log: "" }
-}
-
-fn empty_json() -> std.json.Value { parse_json("{}") ?? std.json.Value.Null }
-
-fn request_json(req: cf.Request) -> std.json.Value {
-    let txt = req.text()
-    if vsuite.trim(txt.clone()).len() == 0 { return std.json.Value.Null }
-    parse_json(txt) ?? std.json.Value.Null
-}
-
-fn has_scope(v: std.json.Value) -> bool {
-    if str_arg(v.clone(), "auth_type", "") != "oauth" { return true }
-    let scope = str_arg(v, "scope", "")
-    for x in scope.split(" ") { if vsuite.trim(x) == "tasks" { return true } }
-    false
-}
-
-fn source_of(req: cf.Request, v: std.json.Value) -> str {
-    let at = str_arg(v.clone(), "auth_type", "")
-    if at == "session" { return "web".clone() }
-    if at == "oauth" {
-        if str_arg(v.clone(), "grant_type", "") == "urn:ietf:params:oauth:grant-type:device_code" { return "api".clone() }
-        return "mcp".clone()
-    }
-    let client = vsuite.lower(req.header("x-vtodo-client") ?? "")
-    if client == "mcp" { "mcp".clone() } else { "api".clone() }
-}
-
-fn requested_workspace(req: cf.Request) -> (bool, i64) {
-    let raw = req.header("x-workspace-id") ?? ""
-    let t = vsuite.trim(raw)
-    if t.len() == 0 { return (true, 0) }
-    for i in 0..t.len() {
-        let c = t.byte(i)
-        if c < 48 || c > 57 { return (false, 0) }
-    }
-    let n: i64 = try { std.num.parse_i64(t)? } catch { _ => return (false, 0) }
-    if n <= 0 { return (false, 0) }
-    (true, n)
-}
-
-fn reserved_body_key(key: str) -> bool {
-    let reserved: Vec<str> = ["user_id", "actor_id", "workspace_id", "viewer_id", "task_id", "now", "now_epoch", "local_date", "timezone", "source", "created_by_id", "path", "token", "session"]
-    for r in reserved { if r == key { return true } }
-    false
-}
-
-fn is_allowed_key(allowed: Vec<str>, key: str) -> bool {
-    for a in allowed { if a == key { return true } }
-    false
-}
-
-fn merge_body(body: std.json.Value, base: Vec<(str, str)>, map_project: bool, map_assignee: bool, allowed: Vec<str>) -> str {
-    let pairs: Vec<(str, str)> = []
-    for p in base { pairs.push(p.clone()) }
-    if body is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let k = keys[i].clone()
-            if k == "project" && map_project && is_allowed_key(allowed.clone(), "project".clone()) {
-                pairs.push(("project_id", json_encode_value(values[i].clone(), false)))
-            } else if k == "assignee" && map_assignee && is_allowed_key(allowed.clone(), "assignee".clone()) {
-                pairs.push(("assignee_id", json_encode_value(values[i].clone(), false)))
-            } else if k == "new_status" && is_allowed_key(allowed.clone(), "new_status".clone()) {
-                pairs.push(("status", json_encode_value(values[i].clone(), false)))
-            } else if is_allowed_key(allowed.clone(), k.clone()) && !reserved_body_key(k.clone()) {
-                pairs.push((k, json_encode_value(values[i].clone(), false)))
-            }
-        }
-    }
-    json_obj(pairs)
-}
-
-fn receipt_sha(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
-
-fn receipt_path(req: cf.Request) -> str {
-    let url = req.url.clone()
-    let from = url.find("://") ?? 0
-    let slash = url.find_from("/", from + 3) ?? url.len()
-    if from > 0 && slash < url.len() { url[slash..url.len()].clone() } else { url.clone() }
-}
-
-/// The Worker's random request id is for retries inside one request. A client's key
-/// only counts with the credential, acting agent, path and body hash it was sent with.
-pub fn receipt_id(req: cf.Request) -> str {
-    let rid = req.header("x-vtodo-request-id") ?? ""
-    if rid.len() == 0 { return "" }
-    let ck = req.header("x-vtodo-client-key") ?? ""
-    if ck.len() == 0 { return rid.clone() }
-    let auth = req.header("authorization") ?? ""
-    let cookie = req.header("cookie") ?? ""
-    let act = req.header("x-vtodo-act-as") ?? ""
-    let cred = receipt_sha(std.bytes.of_str("${auth}|${cookie}"))
-    let path = receipt_path(req.clone())
-    let body = receipt_sha(req.body.clone())
-    let scoped = receipt_sha(std.bytes.of_str("${ck}|${cred}|${act}|${path}|${body}"))
-    "client:${scoped}"
-}
-
-pub fn receipt_pairs(req: cf.Request) -> Vec<(str, str)> {
-    let rid = receipt_id(req.clone())
-    if rid.len() == 0 { return [] }
-    let pairs: Vec<(str, str)> = [
-        ("_request_id", json_str(rid)), ("_receipt_now", json_str(request_time(req))),
+fn api_root_links(origin: str, path_fmt: str, req: cf.Request) -> cf.Response {
+    let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "".clone() }
+    let base = "${origin}/api/v1/"
+    let keys = [
+        ("tasks", "tasks"), ("statuses", "statuses"), ("workspaces", "workspaces"),
+        ("projects", "projects"), ("agents", "agents"), ("fields", "fields"), ("assignees", "assignees"),
     ]
-    pairs
+    let qs = cf.Request.query_string(req)
+    let qtail = if qs.len() > 0 { "?${qs}" } else { "".clone() }
+    let pairs = [(kv.0.clone(), json_str("${base}${kv.1}${if suffix.len() > 0 { suffix.clone() } else { "/".clone() }}${qtail}")) for kv in keys]
+    api_json(200, json_obj(pairs))
 }
 
-pub fn with_receipt(req: cf.Request, pairs: Vec<(str, str)>) -> Vec<(str, str)> {
-    let out = pairs.clone()
-    for p in receipt_pairs(req.clone()) { out.push((p.0.clone(), p.1.clone())) }
-    out
-}
-
-pub fn receipt_args(req: cf.Request, args_json: str) -> str {
-    let rid = receipt_id(req.clone())
-    if rid.len() == 0 { return args_json.clone() }
-    let t = args_json.trim()
-    if !t.ends_with("}") { return args_json.clone() }
-    let inner = t[0..t.len() - 1].trim()
-    if inner == "{" {
-        return "{\"_request_id\":${json_str(rid)},\"_receipt_now\":${json_str(request_time(req))}}"
+fn tasks_collection_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method == "GET" || method == "HEAD" {
+        let pairs = caller_pairs(req.clone(), auth, ws_hdr, 0)
+        let args = merge_body(empty_json(), pairs, false, false, [])
+        // The filters are read from the query string.
+        let .Some(doc) = parse_json(args) else { return .Some(api_detail(400, "Validation failed.")) }
+        let .Object { keys, values } = doc else { return .Some(api_detail(400, "Validation failed.")) }
+        let all_pairs = [(keys[i].clone(), json_encode_value(values[i].clone(), false)) for i in 0..keys.len()]
+        all_pairs.push(("query", json_str(cf.Request.query_string(req.clone()))))
+        let out = Data.call("tasks_all", json_obj(all_pairs))?
+        if out.starts_with("[") { return .Some(api_json(200, out)) }
+        let (_, v) = is_ok_result(out)
+        return .Some(map_domain_error(v, "list"))
     }
-    "${inner},\"_request_id\":${json_str(rid)},\"_receipt_now\":${json_str(request_time(req))}}"
-}
-
-fn caller_pairs(req: cf.Request, v: std.json.Value, workspace_id: i64, task_id: i64) -> Vec<(str, str)> {
-    let uid = i64_arg(v.clone(), "id", 0)
-    let tz = str_arg(v.clone(), "timezone", "UTC")
-    let src = source_of(req.clone(), v)
-    let pairs: Vec<(str, str)> = [
-        ("user_id", json_num(uid)), ("actor_id", json_num(uid)), ("viewer_id", json_num(uid)),
-        ("workspace_id", json_num(workspace_id)), ("task_id", json_num(task_id)),
-        ("now", json_str(request_time(req.clone()))), ("now_epoch", json_num(now_i64(req))),
-        ("timezone", json_str(tz)), ("source", json_str(src)),
-    ]
-    pairs
-}
-
-fn is_ok_result(out: str) -> (bool, std.json.Value) {
-    let v = parse_json(out.clone()) ?? std.json.Value.Null
-    (value_bool(json_at(v.clone(), "ok")) ?? false, v)
-}
-
-fn map_domain_error(v: std.json.Value, action: str) -> cf.Response {
-    let err = str_arg(v.clone(), "error", "")
-    if err == "field_error" {
-        let msg = str_arg(v.clone(), "message", "")
-        return api_json(400, json_obj([("custom_fields", json_list([json_str(msg)]))]))
-    }
-    if err == "task_not_found" || err == "not_found" { return api_detail(404, "No Task matches the given query.") }
-    if err == "generic_not_found" { return api_detail(404, "Not found.") }
-    if err == "workspace_not_found" { return api_detail(404, "No such workspace.") }
-    if err == "forbidden" { return api_detail(403, "You can't change this workspace.") }
-    if err == "claimed" { return api_detail(409, str_arg(v.clone(), "detail", "Claimed by someone else.")) }
-    if err == "invalid_status" {
-        if action == "move" { return api_detail(422, "Invalid status slug.") }
-        let msg = str_arg(v.clone(), "message", "Invalid status.")
-        return api_json(400, json_obj([("status", json_list([json_str(msg)]))]))
-    }
-    if err == "bad_reorder" { return api_detail(400, "order must be a list of task IDs.") }
-    if err == "comment_not_found" { return api_detail(404, "No TaskComment matches the given query.") }
-    if err == "project_not_found" { return api_detail(404, "No Project matches the given query.") }
-    if err == "status_not_found" { return api_detail(404, "No TaskStatus matches the given query.") }
-    if err == "comment_forbidden" { return api_detail(403, "Only its author or an owner can delete this comment.") }
-    if err == "attachment_not_found" { return api_detail(404, "No Attachment matches the given query.") }
-    if err == "attachment_forbidden" { return api_detail(403, "Only its uploader or an owner can delete this file.") }
-    if err == "upload_not_found" { return api_detail(404, "That upload wasn't found.") }
-    if err == "comment_not_on_task" { return api_json(400, json_obj([("comment", json_list([json_str("That comment isn't on this task.")]))])) }
-    if err == "bad_filter_project" { return api_json(400, json_obj([("project", json_list([json_str("Use a project id or \"inbox\".")]))])) }
-    if err == "bad_filter_assignee" { return api_json(400, json_obj([("assignee", json_list([json_str("Use a user id, \"me\" or \"none\".")]))])) }
-    if err == "field_filter" {
-        let msg = str_arg(v, "message", "")
-        return api_json(400, json_obj([("field", json_list([json_str(msg)]))]))
-    }
-    if err == "title_required" { return api_json(400, json_obj([("title", json_list([json_str("This field is required.")]))])) }
-    if err == "title_null" { return api_json(400, json_obj([("title", json_list([json_str("This field may not be null.")]))])) }
-    if err == "title_blank" || err == "title_required_blank" { return api_json(400, json_obj([("title", json_list([json_str("This field may not be blank.")]))])) }
-    if err == "title_too_long" { return api_json(400, json_obj([("title", json_list([json_str("Ensure this field has no more than 500 characters.")]))])) }
-    if err == "bad_assignee" { return api_json(400, json_obj([("assignee", json_list([json_str("Assign someone who can change this workspace's tasks, or one of their agents.")]))])) }
-    if err == "bad_project" { return api_json(400, json_obj([("project", json_list([json_str("Pick a project in this task's workspace.")]))])) }
-    if err == "project_archived" { return api_json(400, json_obj([("project", json_list([json_str("That project is archived.")]))])) }
-    if err == "no_project" { return api_detail(404, "No such project.") }
-    if err == "no_workspace" { return api_detail(404, "No such workspace.") }
-    if err == "cannot_add" { return api_detail(403, "You can't add tasks to that workspace.") }
-    if err == "cannot_move_out" { return api_detail(403, "You can't move tasks out of that workspace.") }
-    if err == "project_not_in_target" { return api_detail(400, "That project isn't in the workspace you're moving to.") }
-    if err == "workspace_required" { return api_detail(400, "Pick a workspace to move to.") }
-    if err == "project_missing" { return api_json(400, json_obj([("project", json_list([json_str(str_arg(v.clone(), "message", ""))]))])) }
-    if err == "assignee_missing" { return api_json(400, json_obj([("assignee", json_list([json_str(str_arg(v.clone(), "message", ""))]))])) }
-    if err == "bad_due_date" { return api_json(400, json_obj([("due_date", json_list([json_str("Date has wrong format. Use one of these formats instead: YYYY-MM-DD.")]))])) }
-    if err == "bad_due_time" { return api_json(400, json_obj([("due_time", json_list([json_str("Time has wrong format. Use one of these formats instead: hh:mm[:ss[.uuuuuu]].")]))])) }
-    if err == "bad_duration" { return api_json(400, json_obj([("duration_minutes", json_list([json_str("Ensure this value is less than or equal to 32767.")]))])) }
-    if err == "bad_duration_low" { return api_json(400, json_obj([("duration_minutes", json_list([json_str("Ensure this value is greater than or equal to 0.")]))])) }
-    if err == "bad_duration_type" { return api_json(400, json_obj([("duration_minutes", json_list([json_str("A valid integer is required.")]))])) }
-    if err == "bad_recurrence_days" { return api_json(400, json_obj([("recurrence_days", json_list([json_str("Ensure this value is less than or equal to 32767.")]))])) }
-    if err == "bad_recurrence_days_low" { return api_json(400, json_obj([("recurrence_days", json_list([json_str("Ensure this value is greater than or equal to 0.")]))])) }
-    if err == "bad_recurrence_from" {
-        let msg = str_arg(v.clone(), "message", "Not a valid choice.")
-        return api_json(400, json_obj([("recurrence_from", json_list([json_str(msg)]))]))
-    }
-    if err == "bad_tags" { return api_json(400, json_obj([("tags", json_list([json_str("Expected a list of items.")]))])) }
-    if err == "bad_lease" { return api_json(400, json_obj([("lease_seconds", json_list([json_str("lease_seconds must be a whole number of seconds.")]))])) }
-    if err == "would_cycle" || err == "self_dependency" || err == "already_linked" || err == "different_workspace" {
-        return api_detail(400, str_arg(v.clone(), "detail", err.clone()))
-    }
-    if err == "not_linked" { return api_detail(404, str_arg(v.clone(), "detail", "#0 doesn't block #0.")) }
-    let detail = if err.len() > 0 { "Invalid request." } else { "Validation failed." }
-    api_detail(400, detail)
-}
-
-fn parse_int_seg(s: str) -> i64 {
-    if s.len() == 0 { return -1 }
-    for i in 0..s.len() { let c = s.byte(i); if c < 48 || c > 57 { return -1 } }
-    try { std.num.parse_i64(s)? } catch { _ => -1 }
-}
-
-fn task_action_suffix_500(rest: str, method: str) -> bool {
-    if rest.len() == 0 { return false }
-    if rest == "export" { return true }
-    if rest == "import" || rest == "reorder" || rest == "claim-next" || rest == "move-workspace" {
-        return method == "POST" || method == "HEAD"
-    }
-    let first = rest.find("/") ?? rest.len()
-    if first >= rest.len() { return false }
-    let action = rest[first + 1..rest.len()].clone()
-    if action == "move" || action == "claim" || action == "release" { return method == "POST" || method == "HEAD" }
-    if action == "activity" { return method == "GET" || method == "HEAD" }
-    if action == "comments" { return method == "GET" || method == "POST" || method == "HEAD" }
-    if action == "attachments" { return method == "GET" || method == "POST" || method == "HEAD" }
-    if action == "attachments/start" || action == "attachments/finish" { return method == "POST" || method == "HEAD" }
-    if action == "blocked-by" || action == "blocks" { return method == "GET" || method == "POST" || method == "HEAD" }
-    false
-}
-
-fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
-    let (eff_path, path_fmt) = api_format_path(path.clone());
-    let norm = if eff_path.ends_with("/") && eff_path != "/" { eff_path[0..eff_path.len() - 1].clone() } else { eff_path.clone() }
-    let is_root = norm == "/api/v1";
-    let is_comments = norm == "/api/v1/comments" || norm.starts_with("/api/v1/comments/");
-    let is_catalog = norm == "/api/v1/workspaces" || norm.starts_with("/api/v1/workspaces/")
-        || norm == "/api/v1/projects" || norm.starts_with("/api/v1/projects/")
-        || norm == "/api/v1/statuses" || norm.starts_with("/api/v1/statuses/")
-        || norm == "/api/v1/fields" || norm.starts_with("/api/v1/fields/")
-        || norm == "/api/v1/assignees" || norm.starts_with("/api/v1/assignees/");
-    let is_tasks = norm == "/api/v1/tasks" || norm.starts_with("/api/v1/tasks/");
-    let is_attach = norm == "/api/v1/attachments" || norm.starts_with("/api/v1/attachments/");
-    if !is_root && !is_tasks && !is_comments && !is_catalog && !is_attach { return .None }
-    if path_fmt.len() == 0 && eff_path.contains(".") { return .None }
-    let q_fmt = api_query_format(cf.Request.query_string(req.clone()))
-    let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt.clone() }
-    if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
-        return .Some(api_detail(404, "Not found."))
-    }
-    let raw_auth = call_api_auth(req.clone(), origin.clone(), eff_path.clone(), "")?
-    let .Some(auth) = parse_json(raw_auth.clone()) else { return .Some(auth_fail_default(req.clone(), raw_auth)) }
-    if !(value_bool(json_at(auth.clone(), "ok")) ?? false) { return .Some(auth_fail_default(req.clone(), raw_auth)) }
-    if !has_scope(auth.clone()) { return .Some(api_detail(403, "You do not have permission to perform this action.")) }
-    let (ws_ok, ws_hdr_raw) = requested_workspace(req.clone())
-    if !ws_ok && norm != "/api/v1/workspaces" && !is_root { return .Some(api_detail(404, "No such workspace.")) }
-    let ws_hdr = if !ws_ok { 0 } else if ws_hdr_raw > 0 { ws_hdr_raw } else { i64_arg(auth.clone(), "active_workspace_id", 0) }
-    if is_attach {
-        if norm == "/api/v1/attachments" { return .Some(api_detail(404, "Not found.")) }
-        // custom action download with format suffix hits the same DRF TypeError 500 as other custom actions.
-        if path_fmt.len() > 0 && norm.ends_with("/download") && (method == "GET" || method == "HEAD") {
-            return .Some(cf.Response.html(500, error_page()))
-        }
-        return handle_attachment_vs(req.clone(), auth.clone(), ws_hdr, method.clone(), norm.clone(), origin.clone())?
-    }
-    if is_root {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
-        let suffix = if path_fmt.len() > 0 { ".${path_fmt}" } else { "".clone() }
-        let base = "${origin}/api/v1/"
-        let keys: Vec<(str, str)> = [
-            ("tasks", "tasks".clone()), ("statuses", "statuses".clone()), ("workspaces", "workspaces".clone()),
-            ("projects", "projects".clone()), ("agents", "agents".clone()), ("fields", "fields".clone()),
-            ("assignees", "assignees".clone()),
-        ]
-        let qs = cf.Request.query_string(req.clone())
-        let qtail = if qs.len() > 0 { "?${qs}" } else { "".clone() }
-        let pairs: Vec<(str, str)> = []
-        for k in 0..keys.len() {
-            let kv = keys[k].clone()
-            let base_url = if suffix.len() > 0 { "${base}${kv.1}${suffix}" } else { "${base}${kv.1}/" }
-            let url = "${base_url}${qtail}"
-            pairs.push((kv.0, json_str(url)))
-        }
-        return .Some(api_json(200, json_obj(pairs)))
-    }
-    if is_catalog {
-        return handle_catalog(req.clone(), auth.clone(), ws_hdr, method.clone(), norm.clone())?
-    }
-    if is_comments {
-        if norm == "/api/v1/comments" { return .None }
-        let cre = norm["/api/v1/comments/".len()..norm.len()].clone()
-        if cre.len() == 0 || cre.contains("/") { return .Some(api_detail(404, "Not found.")) }
-        return handle_comment_delete(req.clone(), auth.clone(), ws_hdr, method.clone(), cre)?
-    }
-    let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
-    if is_tasks && path_fmt.len() > 0 && task_action_suffix_500(rest.clone(), method.clone()) {
-        return .Some(cf.Response.html(500, error_page()))
-    }
-    if rest.len() == 0 {
-        if method == "GET" || method == "HEAD" {
-            let pairs = caller_pairs(req.clone(), auth, ws_hdr, 0)
-            let args = merge_body(empty_json(), pairs, false, false, [])
-            // The filters are read from the query string.
-            let .Some(doc) = parse_json(args.clone()) else { return .Some(api_detail(400, "Validation failed.")) }
-            let .Object { keys, values } = doc else { return .Some(api_detail(400, "Validation failed.")) }
-            let all_pairs: Vec<(str, str)> = []
-            for i in 0..keys.len() { all_pairs.push((keys[i].clone(), json_encode_value(values[i].clone(), false))) }
-            all_pairs.push(("query", json_str(req.query_string())))
-            let args = json_obj(all_pairs)
-            let out = Data.call("tasks_all", args)?
-            if out.starts_with("[") { return .Some(api_json(200, out)) }
-            let (_, v) = is_ok_result(out)
-            return .Some(map_domain_error(v, "list"))
-        }
-        if method == "POST" {
-            let body = request_json(req.clone())
-            let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
-            let out = Data.call("task_create", receipt_args(req.clone(), args))?
-            let (ok, v) = is_ok_result(out.clone())
-            if !ok { return .Some(map_domain_error(v, "create")) }
-            let task = json_at(v, "task")
-            return .Some(api_json(201, json_encode_value(task, false)))
-        }
-        return .Some(method_not_allowed(method.clone()))
-    }
-    if rest == "export" {
-        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
-        return handle_export(req.clone(), auth.clone(), ws_hdr)?
-    }
-    if rest == "import" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        return handle_import(req.clone(), auth.clone(), ws_hdr)?
-    }
-    if rest == "reorder" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+    if method == "POST" {
         let body = request_json(req.clone())
-        let order_val = json_at(body, "order")
-        let args = json_obj(with_receipt(req.clone(), [
-            ("user_id", json_num(i64_arg(auth.clone(), "id", 0))),
-            ("workspace_id", json_num(ws_hdr)),
-            ("now", json_str(request_time(req.clone()))),
-            ("order", json_encode_value(order_val, false)),
-        ]))
-        let out = Data.call("reorder_tasks", args)?
+        let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"])
+        let out = Data.call("task_create", receipt_args(req, args))?
         let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "reorder")) }
+        if !ok { return .Some(map_domain_error(v, "create")) }
+        return .Some(api_json(201, json_encode_value(json_at(v, "task"), false)))
+    }
+    .Some(method_not_allowed(method.clone()))
+}
+
+fn task_base_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method == "GET" || method == "HEAD" {
+        let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+        let out = Data.call("task_get", args)?
+        let (ok, v) = is_ok_result(out)
+        if !ok { return .Some(map_domain_error(v, "get")) }
+        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
+    }
+    if method == "PATCH" {
+        let body = request_json(req.clone())
+        let args = prepare_args(merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
+        let out = Data.call("task_update", receipt_args(req, args))?
+        let (ok, v) = is_ok_result(out)
+        if !ok { return .Some(map_domain_error(v, "update")) }
+        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
+    }
+    if method == "DELETE" {
+        let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+        let out = Data.call("task_delete", receipt_args(req, args))?
+        let (ok, v) = is_ok_result(out)
+        if !ok { return .Some(map_domain_error(v, "delete")) }
+        let _ = process_outbox()?
         return .Some(api_no_content())
     }
-    if rest == "claim-next" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let body = request_json(req.clone())
-        let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), false, false, ["lease_seconds"])
-        let out = Data.call("claim_next_task", receipt_args(req.clone(), args))?
-        let (ok, v) = is_ok_result(out.clone())
-        if !ok { return .Some(map_domain_error(v, "claim")) }
-        let task = json_at(v, "task")
-        if task is .Null { return .Some(api_no_content()) }
-        return .Some(api_json(200, json_encode_value(task, false)))
-    }
-    if rest == "move-workspace" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let actor_id = i64_arg(auth.clone(), "id", 0)
-        let wr_args = json_obj([("user_id", json_num(actor_id)), ("workspace_id", json_num(ws_hdr))])
-        let wr_out = Data.call("check_can_write", wr_args)?
-        let (wok, wv) = is_ok_result(wr_out)
-        if !wok { return .Some(map_domain_error(wv, "move")) }
-        let active_ws = i64_arg(wv, "workspace_id", 0)
-        let body = request_json(req.clone())
-        let raw_ids = json_at(body.clone(), "ids")
-        let .List { items: id_items } = raw_ids.clone() else {
-            return .Some(api_json(400, json_obj([("ids", json_list([json_str("A list of task ids.")]))])))
-        }
-        if id_items.len() == 0 { return .Some(api_json(400, json_obj([("ids", json_list([json_str("A list of task ids.")]))]))) }
-        let norm_ids: Vec<i64> = []
-        let disp_ids: Vec<str> = []
-        for i in 0..id_items.len() {
-            let iv = id_items[i].clone()
-            let mut_ok: bool = false
-            let mut_id: i64 = 0
-            let disp = ""
-            match iv {
-                .Number { value } => {
-                    let t = value.text.clone()
-                    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
-                        match parse_py_int(t.clone()) {
-                            .Some(x) => { mut_ok = true; mut_id = x; disp = t.clone() },
-                            .None => {},
-                        }
-                    }
-                },
-                .Bool { value } => {
-                    mut_ok = true
-                    mut_id = if value { 1 } else { 0 }
-                    disp = if value { "True".clone() } else { "False".clone() }
-                },
-                _ => {},
+    .Some(method_not_allowed(method.clone()))
+}
+
+fn task_claim_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+    let body = request_json(req.clone())
+    let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
+    let out = if action == "claim" { Data.call("claim_task", receipt_args(req.clone(), args))? } else { Data.call("release_task", receipt_args(req, args))? }
+    let (ok, v) = is_ok_result(out)
+    if !ok {
+        if str_arg(v.clone(), "error", "") == "claimed" {
+            let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
+            let fresh = Data.call("task_get", get_args)?
+            let (fok, fv) = is_ok_result(fresh)
+            let task = if fok { json_at(fv, "task") } else { std.json.Value.Null }
+            let holder_name = str_arg(task.clone(), "claimed_by_name", "")
+            let exp_s = str_arg(task.clone(), "claim_expires_at", "")
+            let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
+                "Claimed by ${holder_name} until ${py_iso(exp_s)}."
+            } else {
+                str_arg(v, "detail", "Claimed by someone else.")
             }
-            if !mut_ok { return .Some(api_json(400, json_obj([("ids", json_list([json_str("A list of task ids.")]))]))) }
-            let mut_seen: bool = false
-            for k in 0..norm_ids.len() { if norm_ids[k] == mut_id { mut_seen = true } }
-            if !mut_seen { norm_ids.push(mut_id); disp_ids.push(disp) }
-        }
-        // Missing/not-visible tasks are refused before destination validation (Django order).
-        let missing_idx: Vec<i64> = []
-        for k in 0..norm_ids.len() {
-            let tid = norm_ids[k]
-            let targs = json_obj([
-                ("task_id", json_num(tid)),
-                ("workspace_id", json_num(active_ws)),
-                ("viewer_id", json_num(actor_id)),
-                ("now", json_str(request_time(req.clone()))),
+            let body_json = json_obj([
+                ("detail", json_str(detail)),
+                ("claimed_by", json_encode_value(json_at(task.clone(), "claimed_by"), false)),
+                ("claim_expires_at", json_encode_value(json_at(task, "claim_expires_at"), false)),
             ])
-            let tout = Data.call("task_get", targs)?
-            let (tok, _) = is_ok_result(tout)
-            if !tok { missing_idx.push(k.to_i64()) }
+            return .Some(api_json(409, body_json))
         }
-        if missing_idx.len() > 0 {
-            // sort missing ids numerically, keeping the first display string
-            let remaining = missing_idx.clone()
-            let sorted_idx: Vec<i64> = []
-            for _ in 0..remaining.len() {
-                let mut_best: i64 = -1
-                let mut_best_id: i64 = 0
-                for k0 in 0..remaining.len() {
-                    let k = remaining[k0]
-                    let mut_used: bool = false
-                    for s in sorted_idx.clone() { if s == k { mut_used = true } }
-                    if mut_used { continue }
-                    let kid = norm_ids[k.to_u64()]
-                    if mut_best < 0 || kid < mut_best_id { mut_best = k; mut_best_id = kid }
-                }
-                sorted_idx.push(mut_best)
-            }
-            let names: Vec<str> = []
-            for k in sorted_idx { names.push(disp_ids[k.to_u64()].clone()) }
-            return .Some(api_detail(404, "No such task in this workspace: ${std.text.join(names, ", ")}."))
-        }
-        let proj_val = json_at(body.clone(), "project")
-        let mut_project: i64 = -1
-        let mut_target: i64 = 0
-        if !(proj_val is .Null) {
-            match proj_val.clone() {
-                .Number { value } => {
-                    let t = value.text.clone()
-                    if t.contains(".") || t.contains("e") || t.contains("E") {
-                        return .Some(api_json(400, json_obj([("project", json_list([json_str("A project id, or null for the Inbox.")]))])))
-                    }
-                    let pid = parse_py_int(t.clone()) ?? -1
-                    mut_project = if pid > 0 { pid } else { 0 }
-                },
-                .Bool { value: _ } => { mut_project = 0 },
-                _ => {
-                    return .Some(api_json(400, json_obj([("project", json_list([json_str("A project id, or null for the Inbox.")]))])))
-                },
-            }
-        } else {
-            let wsv = json_at(body.clone(), "workspace")
-            if wsv is .Null {
-                return .Some(api_json(400, json_obj([("workspace", json_list([json_str("Send a workspace, or a project.")]))])))
-            }
-            let mut_ws_ok: bool = false
-            let mut_ws_id: i64 = 0
-            match wsv.clone() {
-                .Number { value } => {
-                    let t = value.text.clone()
-                    if !t.contains(".") && !t.contains("e") && !t.contains("E") {
-                        if parse_py_int(t.clone()) is .Some(x) { mut_ws_ok = true; mut_ws_id = x }
-                    }
-                },
-                .Str { value } => {
-                    let s = vsuite.trim(value.clone()).clone()
-                    if s.len() > 0 {
-                        if parse_py_int(s.clone()) is .Some(x) { mut_ws_ok = true; mut_ws_id = x }
-                    }
-                },
-                _ => {},
-            }
-            if !mut_ws_ok { return .Some(api_detail(400, "Pick a workspace to move to.")) }
-            mut_target = mut_ws_id
-        }
-        let ids_json = json_list({ let out: Vec<str> = []; for k in 0..norm_ids.len() { out.push(json_num(norm_ids[k])) }; out })
-        let pairs: Vec<(str, str)> = [
-            ("task_ids", ids_json),
-            ("actor_id", json_num(actor_id)),
-            ("source", json_str(source_of(req.clone(), auth.clone()))),
-            ("now", json_str(request_time(req.clone()))),
-            ("source_workspace_id", json_num(active_ws)),
-        ]
-        let pairs2 = pairs.clone()
-        if mut_project >= 0 { pairs2.push(("project_id", json_num(mut_project))) }
-        if mut_project < 0 { pairs2.push(("target_workspace_id", json_num(mut_target))) }
-        let out = Data.call("move_tasks", json_obj(with_receipt(req.clone(), pairs2)))?
-        let (ok, v) = is_ok_result(out.clone())
-        if !ok { return .Some(map_domain_error(v, "move")) }
-        let moved = json_at(v.clone(), "moved")
-        let actual_ws = i64_arg(v.clone(), "workspace_id", mut_target)
-        let actual_proj = i64_arg(v, "project_id", 0)
-        return .Some(api_json(200, json_obj([
-            ("moved", json_encode_value(moved, false)),
-            ("workspace", json_num(actual_ws)),
-            ("project", if actual_proj > 0 { json_num(actual_proj) } else { json_null() }),
-        ])))
+        return .Some(map_domain_error(v, action))
     }
-    // /<pk>/<action...>
-    let first = rest.find("/") ?? rest.len()
-    let pk_txt = rest[0..first].clone()
-    let pk = parse_int_seg(pk_txt.clone())
-    if pk <= 0 {
-        if norm.ends_with("/activity") || norm.contains("/activity/") { return .Some(api_detail(404, "Not found.")) }
-        let mut_numeric: bool = pk_txt.len() > 0
-        for i in 0..pk_txt.len() {
-            let c = pk_txt.byte(i)
-            if !(c >= 48 && c <= 57) && !(i == 0 && c == 45) { mut_numeric = false }
-        }
-        if mut_numeric { return .Some(api_detail(404, "No Task matches the given query.")) }
-        return .Some(api_detail(404, "Not found."))
-    }
-    let action = if first >= rest.len() { "".clone() } else { rest[first + 1..rest.len()].clone() }
-    if action.len() == 0 {
-        if method == "GET" || method == "HEAD" {
-            let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-            let out = Data.call("task_get", args)?
-            let (ok, v) = is_ok_result(out.clone())
-            if !ok { return .Some(map_domain_error(v, "get")) }
-            return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-        }
-        if method == "PATCH" {
-            let body = request_json(req.clone())
-            let args = prepare_args(merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), true, true, ["title","notes","status","due_date","due_time","duration_minutes","tags","project","assignee","recurrence_days","recurrence_from","is_archived","custom_fields","field_reasons"]))
-            let out = Data.call("task_update", receipt_args(req.clone(), args))?
-            let (ok, v) = is_ok_result(out.clone())
-            if !ok { return .Some(map_domain_error(v, "update")) }
-            return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-        }
-        if method == "DELETE" {
-            let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-            let out = Data.call("task_delete", receipt_args(req.clone(), args))?
-            let (ok, v) = is_ok_result(out.clone())
-            if !ok { return .Some(map_domain_error(v, "delete")) }
-            let _ = process_outbox()?
-            return .Some(api_no_content())
-        }
-        return .Some(method_not_allowed(method.clone()))
-    }
+    .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
+}
+
+fn task_detail_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str, pk: i64, action: str, origin: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if action.len() == 0 { return task_base_route(req, auth, ws_hdr, method, pk)? }
     if action == "move" {
         if method != "POST" { return .Some(method_not_allowed(method.clone())) }
         let body = request_json(req.clone())
         let args = prepare_args(merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["new_status","lease_seconds"]))
-        let out = Data.call("task_move", receipt_args(req.clone(), args))?
-        let (ok, v) = is_ok_result(out.clone())
+        let out = Data.call("task_move", receipt_args(req, args))?
+        let (ok, v) = is_ok_result(out)
         if !ok { return .Some(map_domain_error(v, "move")) }
         return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
     }
-    if action == "claim" || action == "release" {
-        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
-        let body = request_json(req.clone())
-        let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, ["status","new_status","lease_seconds"])
-        let out = if action == "claim" { Data.call("claim_task", receipt_args(req.clone(), args))? } else { Data.call("release_task", receipt_args(req.clone(), args))? }
-        let (ok, v) = is_ok_result(out.clone())
-        if !ok {
-            if str_arg(v.clone(), "error", "") == "claimed" {
-                let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-                let fresh = Data.call("task_get", get_args)?
-                let (fok, fv) = is_ok_result(fresh)
-                let task = if fok { json_at(fv, "task") } else { std.json.Value.Null }
-                let holder_name = str_arg(task.clone(), "claimed_by_name", "")
-                let exp_s = str_arg(task.clone(), "claim_expires_at", "")
-                let detail = if holder_name.len() > 0 && exp_s.len() > 0 {
-                    "Claimed by ${holder_name} until ${py_iso(exp_s.clone())}."
-                } else {
-                    str_arg(v.clone(), "detail", "Claimed by someone else.")
-                }
-                let body_json = json_obj([
-                    ("detail", json_str(detail)),
-                    ("claimed_by", json_encode_value(json_at(task.clone(), "claimed_by"), false)),
-                    ("claim_expires_at", json_encode_value(json_at(task, "claim_expires_at"), false)),
-                ])
-                return .Some(api_json(409, body_json))
-            }
-            return .Some(map_domain_error(v, action))
-        }
-        return .Some(api_json(200, json_encode_value(json_at(v, "task"), false)))
-    }
+    if action == "claim" || action == "release" { return task_claim_route(req, auth, ws_hdr, method, pk, action)? }
     if action == "activity" {
         if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
         let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
@@ -777,90 +127,135 @@ fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf
         return .Some(map_domain_error(v, "activity"))
     }
     if action == "comments" {
-        return handle_comments(req.clone(), auth.clone(), ws_hdr, method.clone(), pk, origin.clone())?
+        return handle_comments(req, auth, ws_hdr, method, pk, origin)?
     }
     if action == "attachments" || action == "attachments/start" || action == "attachments/finish" {
         let sub = if action == "attachments" { "" } else { action["attachments/".len()..action.len()].clone() }
-        return handle_task_attachments(req.clone(), auth.clone(), ws_hdr, method.clone(), pk, sub, origin.clone())?
+        return handle_task_attachments(req, auth, ws_hdr, method, pk, sub, origin)?
     }
     if action == "blocked-by" || action == "blocks" || action.starts_with("blocked-by/") || action.starts_with("blocks/") {
-        let is_blocked_by = action.starts_with("blocked-by")
-        let slash = action.find("/") ?? action.len()
-        let other_txt = if slash < action.len() { action[slash + 1..action.len()].clone() } else { "".clone() }
-        if other_txt.len() == 0 {
-            if method == "GET" || method == "HEAD" {
-                let args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-                let out = Data.call("task_get", args)?
-                let (ok, v) = is_ok_result(out)
-                if !ok { return .Some(map_domain_error(v, "get")) }
-                let task = json_at(v, "task")
-                let links = if is_blocked_by { json_at(task, "blocked_by") } else { json_at(task, "blocks") }
-                return .Some(api_json(200, json_encode_value(links, false)))
-            }
-            if method == "POST" {
-                let wr_args = json_obj([("user_id", json_num(i64_arg(auth.clone(), "id", 0))), ("workspace_id", json_num(ws_hdr))])
-                let wr_out = Data.call("check_can_write", wr_args)?
-                let (wok, wv) = is_ok_result(wr_out)
-                if !wok { return .Some(map_domain_error(wv, "dependency")) }
-                let check_args = merge_body(empty_json(), caller_pairs(req.clone(), auth.clone(), ws_hdr, pk), false, false, [])
-                let chk = Data.call("task_get", check_args)?
-                let (cok, cv) = is_ok_result(chk)
-                if !cok { return .Some(map_domain_error(cv, "get")) }
-                let body = request_json(req.clone())
-                let other = dep_task_id(json_at(body, "task"))
-                if other == -999999 { return .Some(api_json(400, json_obj([("task", json_list([json_str("A task id.")]))]))) }
-                let other_args = merge_body(empty_json(), caller_pairs(req.clone(), auth.clone(), ws_hdr, other), false, false, [])
-                let ochk = Data.call("task_get", other_args)?
-                let (ook, _) = is_ok_result(ochk)
-                if !ook { return .Some(api_json(400, json_obj([("task", json_list([json_str("No task #${other} in this workspace.")]))]))) }
-                let blocker = if is_blocked_by { other } else { pk }
-                let blocked = if is_blocked_by { pk } else { other }
-                let args = json_obj(with_receipt(req.clone(), [
-                    ("blocker_id", json_num(blocker)), ("blocked_id", json_num(blocked)),
-                    ("actor_id", json_num(i64_arg(auth.clone(), "id", 0))),
-                    ("source", json_str(source_of(req.clone(), auth.clone()))),
-                    ("now", json_str(request_time(req.clone()))), ("workspace_id", json_num(ws_hdr)),
-                ]))
-                let out = Data.call("add_dependency", args)?
-                let (ok, v) = is_ok_result(out)
-                if !ok { return .Some(map_domain_error(v, "dependency")) }
-                let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-                let fresh = Data.call("task_get", get_args)?
-                let (_, fv) = is_ok_result(fresh)
-                return .Some(api_json(201, json_encode_value(json_at(fv, "task"), false)))
-            }
-            return .Some(method_not_allowed(method.clone()))
-        }
-        let other = parse_int_seg(other_txt.clone())
-        if other < 0 { return .None }
-        if method != "DELETE" { return .Some(method_not_allowed(method.clone())) }
-        let wr_args = json_obj([("user_id", json_num(i64_arg(auth.clone(), "id", 0))), ("workspace_id", json_num(ws_hdr))])
-        let wr_out = Data.call("check_can_write", wr_args)?
-        let (wok, wv) = is_ok_result(wr_out)
-        if !wok { return .Some(map_domain_error(wv, "dependency")) }
-        let check_args = merge_body(empty_json(), caller_pairs(req.clone(), auth.clone(), ws_hdr, pk), false, false, [])
-        let chk = Data.call("task_get", check_args)?
-        let (cok, cv) = is_ok_result(chk)
-        if !cok { return .Some(map_domain_error(cv, "get")) }
-        let other_args = merge_body(empty_json(), caller_pairs(req.clone(), auth.clone(), ws_hdr, other), false, false, [])
-        let ochk = Data.call("task_get", other_args)?
-        let (ook, _) = is_ok_result(ochk)
-        if !ook { return .Some(api_json(400, json_obj([("task", json_list([json_str("No task #${other} in this workspace.")]))]))) }
-        let blocker = if is_blocked_by { other } else { pk }
-        let blocked = if is_blocked_by { pk } else { other }
-        let args = json_obj(with_receipt(req.clone(), [
-            ("blocker_id", json_num(blocker)), ("blocked_id", json_num(blocked)),
-            ("actor_id", json_num(i64_arg(auth.clone(), "id", 0))),
-            ("source", json_str(source_of(req.clone(), auth.clone()))),
-            ("now", json_str(request_time(req.clone()))), ("workspace_id", json_num(ws_hdr)),
-        ]))
-        let out = Data.call("remove_dependency", args)?
-        let (ok, v) = is_ok_result(out)
-        if !ok { return .Some(map_domain_error(v, "dependency")) }
-        let get_args = merge_body(empty_json(), caller_pairs(req.clone(), auth, ws_hdr, pk), false, false, [])
-        let fresh = Data.call("task_get", get_args)?
-        let (_, fv) = is_ok_result(fresh)
-        return .Some(api_json(200, json_encode_value(json_at(fv, "task"), false)))
+        return task_dependencies_route(req, auth, ws_hdr, method, pk, action)?
     }
     .Some(api_detail(404, "Not found."))
+}
+
+fn tasks_reorder_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+    let body = request_json(req.clone())
+    let order_val = json_at(body, "order")
+    let args = json_obj(with_receipt(req.clone(), [
+        ("user_id", json_num(i64_arg(auth, "id", 0))),
+        ("workspace_id", json_num(ws_hdr)),
+        ("now", json_str(request_time(req.clone()))),
+        ("order", json_encode_value(order_val, false)),
+    ]))
+    let out = Data.call("reorder_tasks", args)?
+    let (ok, v) = is_ok_result(out)
+    if !ok { return .Some(map_domain_error(v, "reorder")) }
+    .Some(api_no_content())
+}
+
+fn tasks_claim_next_route(req: cf.Request, auth: std.json.Value, ws_hdr: i64, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+    let body = request_json(req.clone())
+    let args = merge_body(body, caller_pairs(req.clone(), auth, ws_hdr, 0), false, false, ["lease_seconds"])
+    let out = Data.call("claim_next_task", receipt_args(req, args))?
+    let (ok, v) = is_ok_result(out)
+    if !ok { return .Some(map_domain_error(v, "claim")) }
+    let task = json_at(v, "task")
+    if task is .Null { return .Some(api_no_content()) }
+    .Some(api_json(200, json_encode_value(task, false)))
+}
+
+fn task_route(req: cf.Request, origin: str, path: str, method: str) -> Option<cf.Response> needs { Data, cf.Vars, cf.Crypto, cf.Fetch, cf.Intl } fails { cf.BindingError } {
+    let (eff_path, path_fmt) = api_format_path(path)
+    let norm = if eff_path.ends_with("/") && eff_path != "/" { eff_path[0..eff_path.len() - 1].clone() } else { eff_path.clone() }
+    let is_root = norm == "/api/v1"
+    let is_comments = norm == "/api/v1/comments" || norm.starts_with("/api/v1/comments/")
+    let is_catalog = norm == "/api/v1/workspaces" || norm.starts_with("/api/v1/workspaces/")
+        || norm == "/api/v1/projects" || norm.starts_with("/api/v1/projects/")
+        || norm == "/api/v1/statuses" || norm.starts_with("/api/v1/statuses/")
+        || norm == "/api/v1/fields" || norm.starts_with("/api/v1/fields/")
+        || norm == "/api/v1/assignees" || norm.starts_with("/api/v1/assignees/")
+    let is_tasks = norm == "/api/v1/tasks" || norm.starts_with("/api/v1/tasks/")
+    let is_attach = norm == "/api/v1/attachments" || norm.starts_with("/api/v1/attachments/")
+    if !is_root && !is_tasks && !is_comments && !is_catalog && !is_attach { return .None }
+    if path_fmt.len() == 0 && eff_path.contains(".") { return .None }
+    let q_fmt = api_query_format(cf.Request.query_string(req.clone()))
+    let eff_fmt = if path_fmt.len() > 0 { path_fmt.clone() } else { q_fmt }
+    if eff_fmt.len() > 0 && eff_fmt != "json" && eff_fmt != "api" {
+        return .Some(api_detail(404, "Not found."))
+    }
+    let raw_auth = call_api_auth(req.clone(), origin.clone(), eff_path, "")?
+    let .Some(auth) = parse_json(raw_auth.clone()) else { return .Some(auth_fail_default(req, raw_auth)) }
+    if !(value_bool(json_at(auth, "ok")) ?? false) { return .Some(auth_fail_default(req, raw_auth)) }
+    if !has_scope(auth) { return .Some(api_detail(403, "You do not have permission to perform this action.")) }
+    let (ws_ok, ws_hdr_raw) = requested_workspace(req)
+    if !ws_ok && norm != "/api/v1/workspaces" && !is_root { return .Some(api_detail(404, "No such workspace.")) }
+    let ws_hdr = if !ws_ok { 0 } else if ws_hdr_raw > 0 { ws_hdr_raw } else { i64_arg(auth, "active_workspace_id", 0) }
+    if is_attach {
+        if norm == "/api/v1/attachments" { return .Some(api_detail(404, "Not found.")) }
+        // custom action download with format suffix hits the same DRF TypeError 500 as other custom actions.
+        if path_fmt.len() > 0 && norm.ends_with("/download") && (method == "GET" || method == "HEAD") {
+            return .Some(cf.Response.html(500, error_page()))
+        }
+        return handle_attachment_vs(req, auth, ws_hdr, method, norm, origin)?
+    }
+    if is_root {
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+        return .Some(api_root_links(origin, path_fmt, req))
+    }
+    if is_catalog {
+        return handle_catalog(req, auth, ws_hdr, method, norm)?
+    }
+    if is_comments {
+        if norm == "/api/v1/comments" { return .None }
+        let cre = norm["/api/v1/comments/".len()..norm.len()].clone()
+        if cre.len() == 0 || cre.contains("/") { return .Some(api_detail(404, "Not found.")) }
+        return handle_comment_delete(req, auth, ws_hdr, method, cre)?
+    }
+    let rest = if norm == "/api/v1/tasks" { "" } else { norm["/api/v1/tasks/".len()..norm.len()].clone() }
+    if is_tasks && path_fmt.len() > 0 && task_action_suffix_500(rest.clone(), method.clone()) {
+        return .Some(cf.Response.html(500, error_page()))
+    }
+    if rest.len() == 0 { return tasks_collection_route(req, auth, ws_hdr, method)? }
+    if rest == "export" {
+        if method != "GET" && method != "HEAD" { return .Some(method_not_allowed(method.clone())) }
+        return handle_export(req, auth, ws_hdr)?
+    }
+    if rest == "import" {
+        if method != "POST" { return .Some(method_not_allowed(method.clone())) }
+        return handle_import(req, auth, ws_hdr)?
+    }
+    if rest == "reorder" { return tasks_reorder_route(req, auth, ws_hdr, method)? }
+    if rest == "claim-next" { return tasks_claim_next_route(req, auth, ws_hdr, method)? }
+    if rest == "move-workspace" { return move_workspace_route(req, auth, ws_hdr, method)? }
+    let first = rest.find("/") ?? rest.len()
+    let pk_txt = rest[0..first].clone()
+    let pk = parse_ascii_i64(pk_txt.clone()) ?? -1
+    if pk <= 0 {
+        if norm.ends_with("/activity") || norm.contains("/activity/") { return .Some(api_detail(404, "Not found.")) }
+        if looks_like_task_pk(pk_txt) { return .Some(api_detail(404, "No Task matches the given query.")) }
+        return .Some(api_detail(404, "Not found."))
+    }
+    let action = if first >= rest.len() { "" } else { rest[first + 1..rest.len()].clone() }
+    task_detail_route(req, auth, ws_hdr, method, pk, action, origin)?
+}
+
+test "a task pk with a sign or extra character is answered differently from a missing one" {
+    assert looks_like_task_pk("12")
+    assert looks_like_task_pk("-12")
+    assert looks_like_task_pk("-")
+    assert !looks_like_task_pk("")
+    assert !looks_like_task_pk("12a")
+    assert !looks_like_task_pk("+12")
+}
+
+test "dependency ids accept a hash and plain digits, rejecting fractions and other values" {
+    assert dep_task_id(parse_json("12") ?? std.json.Value.Null) == 12
+    assert dep_task_id(parse_json("\" #42 \"") ?? std.json.Value.Null) == 42
+    assert dep_task_id(parse_json("1.5") ?? std.json.Value.Null) == -999999
+    assert dep_task_id(parse_json("\"#\"") ?? std.json.Value.Null) == -999999
+    assert dep_task_id(parse_json("true") ?? std.json.Value.Null) == -999999
+    assert dep_task_id(parse_json("\"12a\"") ?? std.json.Value.Null) == -999999
 }
