@@ -16,8 +16,15 @@ struct SentTask {
     completed_at: Option<str> = .None
     project: Option<i64> = .None
     is_mine: bool = true
+    assignee: Option<i64> = .None
+    assignee_name: Option<str> = .None
     is_blocked: bool = false
+    blocked_by: Vec<Link> = []
+    blocks: Vec<Link> = []
     recurrence_days: Option<i64> = .None
+    recurrence_from: str = ""
+    custom_fields: std.json.Value = .Null
+    field_reasons: std.json.Value = .Null
 }
 
 /// Whose work it is: the person's own or a group's.
@@ -33,15 +40,66 @@ pub struct Space {
 pub struct Project {
     pub id: i64
     pub name: str = ""
+    /// One of the website's eight names for a color.
     pub color: str = ""
+    pub is_archived: bool = false
 }
 
 @derive(Eq, Show, std.Json)
 pub struct Status {
     pub slug: str
     pub name: str = ""
+    /// Like "#3182ce".
     pub color: str = ""
     pub is_done: bool = false
+}
+
+/// Who a task can be given to: a member or an agent.
+@derive(Eq, Show, std.Json)
+pub struct Person {
+    pub id: i64
+    pub name: str = ""
+    pub kind: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Choice {
+    pub label: str
+    pub color: str = ""
+}
+
+/// A field that a workspace added to its tasks, such as Priority or Waiting on.
+@derive(Eq, Show, std.Json)
+pub struct Field {
+    pub name: str
+    /// "select", "person", "number", "text", "date" or "checkbox".
+    pub kind: str = "text"
+    /// What a select offers, or whom a person field can name.
+    pub options: Vec<Choice> = []
+    /// Whoever sets it has to say why.
+    pub ask_reason: bool = false
+}
+
+/// What a task has for the field with this name: its value, or the reason for that.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub name: str
+    pub text: str
+}
+
+/// The task on the other side of a dependency.
+@derive(Eq, Show, std.Json)
+pub struct Link {
+    pub id: i64
+    pub title: str = ""
+    pub is_done: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Repeat {
+    pub days: i64
+    /// Counted from the day it was due, or else from the day it was done.
+    pub from_due: bool = false
 }
 
 /// An open task. Done and archived ones aren't kept on the phone.
@@ -51,15 +109,21 @@ pub struct Task {
     pub space: i64
     pub title: str
     pub status: str
-    pub notes: str
-    pub due: Due
-    pub order: i64
-    pub tags: Vec<str>
-    pub project: Option<i64>
-    pub is_mine: bool
-    pub is_blocked: bool
-    /// Every so many days, when it repeats.
-    pub repeats: Option<i64>
+    pub notes: str = ""
+    pub due: Due = .Someday
+    pub order: i64 = 0
+    pub tags: Vec<str> = []
+    /// Without one it is in its workspace's Inbox.
+    pub project: Option<i64> = .None
+    pub is_mine: bool = true
+    pub assignee: Option<i64> = .None
+    pub assignee_name: str = ""
+    pub is_blocked: bool = false
+    pub blocked_by: Vec<Link> = []
+    pub blocks: Vec<Link> = []
+    pub repeats: Option<Repeat> = .None
+    pub fields: Vec<Entry> = []
+    pub reasons: Vec<Entry> = []
 }
 
 /// One workspace with everything in it that the phone shows.
@@ -68,26 +132,53 @@ pub struct Shelf {
     pub space: Space
     pub statuses: Vec<Status> = []
     pub projects: Vec<Project> = []
+    pub fields: Vec<Field> = []
+    pub people: Vec<Person> = []
     pub tasks: Vec<Task> = []
 }
 
 /// The open ones of the tasks that the server sent for a workspace.
-fn open_tasks(move sent: Vec<SentTask>, space: i64, statuses: Vec<Status>) -> Vec<Task> {
+fn open_tasks(sent: Vec<SentTask>, space: i64, statuses: Vec<Status>) -> Vec<Task> {
     let tasks: Vec<Task> = []
-    for s in move sent {
-        if s.is_archived || s.completed_at.is_some() || is_done(statuses, s.status) { continue }
-        let due = Due.parse(s.due_date ?? "", s.due_time ?? "")
-        tasks.push(Task {
-            id: s.id, space, title: s.title.clone(), status: s.status.clone(), notes: s.notes.clone(), due, order: s.order,
-            tags: s.tags.clone(), project: s.project, is_mine: s.is_mine, is_blocked: s.is_blocked, repeats: s.recurrence_days,
-        })
-    }
+    for s in sent { if s.is_open(statuses) { tasks.push(s.task(space)) } }
     tasks
 }
 
-priv fn is_done(statuses: Vec<Status>, slug: str) -> bool {
-    for s in statuses { if s.slug == slug { return s.is_done } }
-    false
+fn SentTask.is_open(s: SentTask, statuses: Vec<Status>) -> bool {
+    !s.is_archived && s.completed_at.is_none() && !statuses.any({ one => one.slug == s.status && one.is_done })
+}
+
+fn SentTask.task(s: SentTask, space: i64) -> Task {
+    let days = s.recurrence_days ?? 0
+    Task {
+        id: s.id, space, title: s.title.clone(), status: s.status.clone(), notes: s.notes.clone(),
+        due: Due.parse(s.due_date ?? "", s.due_time ?? ""), order: s.order, tags: s.tags.clone(), project: s.project, is_mine: s.is_mine,
+        assignee: s.assignee, assignee_name: (s.assignee_name ?? "").clone(), is_blocked: s.is_blocked, blocked_by: s.blocked_by.clone(),
+        blocks: s.blocks.clone(), repeats: if days > 0 { .Some(Repeat { days, from_due: s.recurrence_from == "due_date" }) } else { .None },
+        fields: entries(s.custom_fields), reasons: entries(s.field_reasons),
+    }
+}
+
+/// An object's values as text, without the empty ones.
+priv fn entries(sent: std.json.Value) -> Vec<Entry> {
+    let .Object { keys, values } = sent else { return [] }
+    let found: Vec<Entry> = []
+    for i in 0..keys.len() {
+        let text = match values[i] {
+            .Str { value } => value.trim(),
+            .Number { value } => value.text.clone(),
+            .Bool { value } => if value { "Yes" } else { "" },
+            _ => "",
+        }
+        if !text.is_empty() { found.push(Entry { name: keys[i].clone(), text }) }
+    }
+    found
+}
+
+/// Empty when there is none with this name.
+pub fn text_of(entries: Vec<Entry>, name: str) -> str {
+    for e in entries { if e.name == name { return e.text.clone() } }
+    ""
 }
 
 /// The status that a task gets when it is ticked off.
@@ -96,16 +187,20 @@ pub fn Shelf.done_status(shelf: Shelf) -> str {
     "done"
 }
 
-/// Where a task is: its project, or else a shared workspace's name. A task in the person's own Inbox needs no words.
-pub fn Shelf.place(shelf: Shelf, task: Task) -> str {
-    if task.project is .Some(id) {
-        for p in shelf.projects { if p.id == id { return p.name.clone() } }
+/// What the workspace calls a status. One that it doesn't have is shown as it is.
+pub fn Shelf.status(shelf: Shelf, slug: str) -> Status {
+    for s in shelf.statuses {
+        if s.slug == slug { return if s.name.is_empty() { Status { name: slug.clone(), ..s.clone() } } else { s.clone() } }
     }
-    if shelf.space.kind == "personal" { "" } else { shelf.space.name.clone() }
+    Status { slug: slug.clone(), name: slug.clone() }
 }
 
-/// The tasks as the phone keeps them, so that they are there before the first sync and without a connection.
-pub fn kept_text(shelves: Vec<Shelf>) -> str { std.json.encode<Vec<Shelf>>(shelves) }
+pub fn Shelf.project(shelf: Shelf, id: i64) -> Option<Project> { shelf.projects.find({ p => p.id == id }) }
 
-/// What an older version kept and this one can't read is as good as nothing: the next sync brings it all.
-pub fn kept_shelves(text: str) -> Vec<Shelf> { try { std.json.decode<Vec<Shelf>>(text)? } catch { std.json.Bad { .. } => [] } }
+pub fn Shelf.is_personal(shelf: Shelf) -> bool { shelf.space.kind == "personal" }
+
+/// Where a task is: its project, or else a shared workspace's name. A task in the person's own Inbox needs no words.
+pub fn Shelf.place(shelf: Shelf, task: Task) -> str {
+    if task.project is .Some(id) && shelf.project(id) is .Some(p) { return p.name }
+    if shelf.is_personal() { "" } else { shelf.space.name.clone() }
+}

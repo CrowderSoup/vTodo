@@ -2,7 +2,7 @@
 namespace phone
 
 @derive(Copy, Eq, Show)
-pub enum Method { Get, Post }
+pub enum Method { Get, Post, Patch, Delete }
 
 /// A request to the person's server. The phone adds the address and the token, which this package never sees.
 @derive(Eq, Show)
@@ -27,6 +27,7 @@ pub enum Reply {
 pub enum Refusal {
     SignedOut
     Offline
+    Gone
     Because(str)
 }
 
@@ -34,30 +35,39 @@ pub fn Refusal.words(r: Refusal) -> str {
     match r {
         .SignedOut => "Sign in again.",
         .Offline => "Couldn't reach vTodo. Check your connection.",
+        .Gone => "That isn't there any more. It may have been removed on the website.",
         .Because(why) => why.clone(),
     }
 }
 
-@derive(std.Json)
-struct Detail { detail: str = "" }
-
 /// The body of a good answer.
 fn Reply.good(r: Reply) -> str fails { Refusal } {
-    match r {
-        .Silence => fail Refusal.Offline,
-        .Answer { status, body } => {
-            if status >= 200 && status < 300 { return body.clone() }
-            if status == 401 { fail Refusal.SignedOut }
-            fail Refusal.Because(why(status, body))
-        }
+    let .Answer { status, body } = r else { fail Refusal.Offline }
+    match status {
+        401 => fail Refusal.SignedOut,
+        404 => fail Refusal.Gone,
+        // What stands before the server says that it can't be reached.
+        502 | 503 | 504 => fail Refusal.Offline,
+        _ => {},
     }
+    if status < 200 || status >= 300 { fail Refusal.Because(why(status, body)) }
+    body.clone()
 }
 
-/// What the server says about it, or only the number when that isn't ours to read, like a proxy's page.
+/// What the server says about it, as `{"detail": ".."}` or `{"title": [".."]}`. Only the number when it is neither, like a proxy's page.
 priv fn why(status: i64, body: str) -> str {
     let plain = "vTodo answered with an error ($status)."
-    let said = try { std.json.decode<Detail>(body)? } catch { std.json.Bad { .. } => return plain }
-    if said.detail.is_empty() { plain } else { said.detail }
+    let said = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return plain }
+    let .Object { values, .. } = said else { return plain }
+    for i in 0..values.len() {
+        let words = match values[i] {
+            .Str { value } => value.clone(),
+            .List { items } => if items.len() > 0 { items[0].as_str() ?? "" } else { "" },
+            _ => "",
+        }
+        if !words.is_empty() { return words }
+    }
+    plain
 }
 
 fn Reply.read<T: std.Json>(r: Reply) -> T fails { Refusal } {
@@ -70,9 +80,19 @@ fn get(path: str, space: Option<i64>) -> Request { Request { path: path.clone(),
 @derive(std.Json)
 struct Move { new_status: str }
 
-fn finish_request(task: i64, space: i64, status: str, key: str) -> Request {
+fn move_request(task: i64, space: i64, status: str, key: str) -> Request {
     Request {
         method: .Post, path: "/api/v1/tasks/$task/move/", space: .Some(space),
         body: std.json.encode<Move>(Move { new_status: status.clone() }), key: key.clone(),
+    }
+}
+
+@derive(std.Json)
+struct Filing { ids: Vec<i64>, workspace: i64, project: Option<i64> }
+
+fn file_request(task: i64, space: i64, to: Place, key: str) -> Request {
+    Request {
+        method: .Post, path: "/api/v1/tasks/move-workspace/", space: .Some(space),
+        body: std.json.encode<Filing>(Filing { ids: [task], workspace: to.space, project: to.project }), key: key.clone(),
     }
 }

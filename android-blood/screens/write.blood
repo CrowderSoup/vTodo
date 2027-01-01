@@ -1,0 +1,195 @@
+/// Where the person writes a new task or changes one.
+namespace screens
+
+fn draw_write(app: App, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let is_new = app.draft.before.is_none()
+    let is_saving = app.phone.changing.is_some()
+    let words = text_style(l.ink_soft, l.type.title, ui.FACE_SEMIBOLD, mut v)
+    let save = if is_saving || app.draft.title.trim().is_empty() { full_button(l.line_soft, l.ink_subtle, l, mut v) } else { full_button(l.teal, l.on_teal, l, mut v) }
+    v.row("head", ui.Box { align: .Center, gap: 12.0, min_h: 52.0 }) { mut v =>
+        draw_round("back", .Back, "Back", l, mut v, .Back)
+        v.text_box("words", if is_new { "New task" } else { "Edit task" }, .Fill, .Hug, words)
+        v.describe_heading()
+        v.button_box("save", if is_saving { "Saving…" } else if is_new { "Add task" } else { "Save" }, .Fixed(l.type.title * 5.0 + 36.0), .Fixed(46.0), save, .Save)
+    }
+    draw_messages(app, l, mut v)
+    let shelf = app.phone.shelf(app.draft.place.space) ?? phone.Shelf { space: phone.Space { id: app.draft.place.space } }
+    v.scroll("write", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+        v.col("title-box", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            let height = text_height(app.typed(.Title).text, width - 8.0, Input.Title.letters(l.type), mut v) + 16.0
+            draw_input(app, .Title, "", "Title", height, l, mut v)
+        }
+        v.col("card", ui.Box { style: card_style(l, mut v) }) { mut v => draw_choices(app, shelf, width, l, mut v) }
+        draw_write_notes(app, width, l, mut v)
+        v.spacer("end", .Fill, .Fixed(24.0))
+    }
+}
+
+/// How high the text is when it is broken into lines of this width.
+priv fn text_height(text: str, width: f32, font: ui.Font, mut v: ui.View<Msg>) -> f32 {
+    let lines: f32 = 0.0
+    for line in text.split("\n") {
+        let broken = run_lines([line.clone()], width) { part, _ => v.measure_text(part, font) }
+        lines += broken.len().to_f32()
+    }
+    std.num.max<f32>(lines, 1.0) * font.line_height
+}
+
+priv fn draw_choices(app: App, shelf: phone.Shelf, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let d = app.draft
+    let room = facts_width(width)
+    let size = medium_chips(l)
+    if d.before is .Some(task) {
+        // The status is no part of the draft: it changes at once.
+        let now = app.phone.find(task.id)
+        if now is .Some((_, current)) {
+            draw_fact("status", .Status, "Status", l, mut v) { mut v => draw_chips(status_chips(app, shelf, current, l), "chips", room, size, l, mut v) }
+        }
+    } else {
+        let (place, dot) = scope_words(app, match d.place.project { .Some(id) => .Project(id), .None => .Inbox(d.place.space) }, l)
+        draw_fact("project", .Folder, "Project", l, mut v) { mut v =>
+            draw_chips([Chip { text: place.clone(), dot, after: .Some(.Down), msg: .Some(.OpenSheet(.Place)) }], "chip", room, size, l, mut v)
+        }
+    }
+    draw_line("line-person", l, mut v)
+    draw_fact("person", .User, "Assignee", l, mut v) { mut v =>
+        draw_chips([Chip { text: person_words(d, shelf), after: .Some(.Down), msg: .Some(.OpenSheet(.Person)) }], "chip", room, size, l, mut v)
+    }
+    draw_line("line-due", l, mut v)
+    draw_fact("due", .Clock, "Due date", l, mut v) { mut v => draw_chips(day_chips(app), "chips", room, size, l, mut v) }
+    if d.due.day().is_some() {
+        draw_line("line-time", l, mut v)
+        draw_fact("time", .Clock, "Due time", l, mut v) { mut v => draw_chips(time_chips(d), "chips", room, size, l, mut v) }
+    }
+    draw_line("line-repeat", l, mut v)
+    draw_repeat(app, room, l, mut v)
+    draw_line("line-tags", l, mut v)
+    draw_tags(app, room, l, mut v)
+    for field in shelf.fields { draw_write_field(app, field, room, l, mut v) }
+}
+
+/// The field's name is asked for when its person isn't in the list any more.
+priv fn person_words(d: phone.Draft, shelf: phone.Shelf) -> str {
+    let .Some(id) = d.assignee else { return "Unassigned" }
+    if shelf.people.find({ p => p.id == id }) is .Some(p) { return p.name }
+    match d.before { .Some(task) => if task.assignee == .Some(id) && !task.assignee_name.is_empty() { task.assignee_name.clone() } else { "Unassigned" }, .None => "Unassigned" }
+}
+
+priv fn day_chips(app: App) -> Vec<Chip> {
+    let today = app.now.day
+    let day = app.draft.due.day()
+    let chips: Vec<Chip> = []
+    for (words, one) in [("Today", today), ("Tomorrow", today.plus(1))] {
+        let is_it = day == .Some(one)
+        chips.push(Chip { text: words.clone(), tone: if is_it { .Chosen } else { .Plain }, msg: .Some(.SetDay(if is_it { .None } else { .Some(one) })) })
+    }
+    if day is .Some(other) && other != today && other != today.plus(1) {
+        chips.push(Chip { text: other.words(today), tone: .Chosen, after: .Some(.Close), msg: .Some(.SetDay(.None)), says: "Take the due date away" })
+    }
+    chips.push(Chip { text: "Pick a date", icon: .Some(.Calendar), msg: .Some(.PickDay(.Due)) })
+    chips
+}
+
+priv fn time_chips(d: phone.Draft) -> Vec<Chip> {
+    match d.due.time() {
+        .Some(time) => [
+            Chip { text: time.words(), tone: .Chosen, msg: .Some(.PickTime) },
+            Chip { text: "Clear", after: .Some(.Close), msg: .Some(.ClearTime), says: "Clear time" },
+        ],
+        .None => [Chip { text: "Add a time", icon: .Some(.Plus), msg: .Some(.PickTime) }],
+    }
+}
+
+priv fn draw_repeat(app: App, room: f32, l: Look, mut v: ui.View<Msg>) {
+    let words = if app.repeats_custom { "Custom" } else { match app.draft.repeats { .Some(r) => r.words(), .None => "Never" } }
+    draw_fact("repeat", .Repeat, "Repeat", l, mut v) { mut v => draw_chips([Chip { text: words.clone(), after: .Some(.Down), msg: .Some(.OpenSheet(.Repeat)) }], "chip", room, medium_chips(l), l, mut v) }
+    if app.repeats_custom { draw_written(app, .Days, "", "Every how many days", l, mut v) }
+    if app.draft.repeats is .None { return }
+    let from_due = app.repeats_from_due
+    let chips: Vec<Chip> = [
+        Chip { text: "Day it's done", tone: if from_due { .Plain } else { .Chosen }, msg: .Some(.RepeatFromDue(false)) },
+        Chip { text: "Due date", tone: if from_due { .Chosen } else { .Plain }, msg: .Some(.RepeatFromDue(true)) },
+    ]
+    draw_fact("repeat-from", .Refresh, "Repeat from", l, mut v) { mut v => draw_chips(chips, "chips", room, medium_chips(l), l, mut v) }
+}
+
+/// A line of the card to type in, under the line that it belongs to.
+priv fn draw_written(app: App, input: Input, kind: str, label: str, l: Look, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(l.paper), radius: 12.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("${input.key()} room", ui.Box { pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 10.0 } }) { mut v =>
+        v.row("${input.key()} box", ui.Box { style: back }) { mut v => draw_input(app, input, kind, label, 44.0, l, mut v) }
+    }
+}
+
+priv fn draw_tags(app: App, room: f32, l: Look, mut v: ui.View<Msg>) {
+    let typed = app.typed(.Tag).text
+    let chips: Vec<Chip> = [Chip { text: t.clone(), tone: .Chosen, after: .Some(.Close), msg: .Some(.DropTag(t.clone())), says: "Take away $t" } for t in app.draft.tags]
+    let known = phone.suggested_tags(app.phone.shelves, app.draft.tags, typed)
+    known.truncate(6)
+    for t in known { chips.push(Chip { text: t.clone(), icon: .Some(.Plus), msg: .Some(.AddTag(t.clone())), says: "Add $t" }) }
+    draw_fact("tags", .Tag, "Tags", l, mut v) { mut v => draw_chips(chips, "chips", room, medium_chips(l), l, mut v) }
+    draw_written(app, .Tag, "", "Add a tag", l, mut v)
+}
+
+priv fn draw_write_field(app: App, field: phone.Field, room: f32, l: Look, mut v: ui.View<Msg>) {
+    let name = field.name.clone()
+    let now = phone.text_of(app.draft.fields, name)
+    draw_line("line-field $name", l, mut v)
+    let chips: Vec<Chip> = match field.kind {
+        "select" => field_options(field, now, l),
+        "person" => [Chip { text: if now.is_empty() { "Nobody" } else { now.clone() }, icon: .Some(.User), after: .Some(.Down), tone: if now.is_empty() { .Plain } else { .Chosen }, msg: .Some(.OpenSheet(.Named(name.clone()))) }],
+        "checkbox" => [Chip { text: "Yes", tone: if now.is_empty() { .Plain } else { .Chosen }, msg: .Some(.SetField(phone.Entry { name: name.clone(), text: if now.is_empty() { "Yes" } else { "" } })) }],
+        "date" => field_day(app, name, now),
+        _ => [],
+    }
+    draw_fact("field $name", field_icon(field.kind), name, l, mut v) { mut v => draw_chips(chips, "chips", room, medium_chips(l), l, mut v) }
+    if chips.is_empty() { draw_written(app, .Field(name.clone()), field.kind, name, l, mut v) }
+    let asks = app.question(field)
+    if !asks.is_empty() { draw_written(app, .Reason(name.clone()), asks, asks, l, mut v) }
+}
+
+/// What to ask when a field wants to know why. Nothing when it has no value and had none.
+fn App.question(app: App, field: phone.Field) -> str {
+    let now = phone.text_of(app.draft.fields, field.name)
+    let before = app.draft.field_before(field.name)
+    if !field.ask_reason || (now.is_empty() && before.is_empty()) { return "" }
+    if now.is_empty() { "Their answer (optional)" } else if now.lower() == before.lower() { "Something new you need (optional)" } else { "What do you need from $now?" }
+}
+
+/// A touch on the one that is chosen takes it away.
+priv fn field_options(field: phone.Field, now: str, l: Look) -> Vec<Chip> {
+    let chips: Vec<Chip> = []
+    for o in field.options {
+        let is_it = o.label.lower() == now.lower()
+        chips.push(Chip {
+            text: o.label.clone(), tone: if is_it { .Chosen } else { .Plain }, dot: if o.color.is_empty() { .None } else { .Some(named_color(o.color, l)) },
+            msg: .Some(.SetField(phone.Entry { name: field.name.clone(), text: if is_it { "" } else { o.label.clone() } })),
+        })
+    }
+    chips
+}
+
+priv fn field_day(app: App, name: str, now: str) -> Vec<Chip> {
+    let words = match phone.Day.parse(now) { .Some(day) => day.words(app.now.day), .None => now.clone() }
+    let chips: Vec<Chip> = [Chip { text: if now.is_empty() { "Pick a date" } else { words }, icon: .Some(.Calendar), tone: if now.is_empty() { .Plain } else { .Chosen }, msg: .Some(.PickDay(.Field(name.clone()))) }]
+    if !now.is_empty() { chips.push(Chip { text: "Clear", after: .Some(.Close), msg: .Some(.SetField(phone.Entry { name: name.clone(), text: "" })) }) }
+    chips
+}
+
+priv fn draw_write_notes(app: App, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let tabs: Vec<Chip> = [
+        Chip { text: "Write", tone: if app.previews { .Plain } else { .Chosen }, msg: .Some(.Preview(false)) },
+        Chip { text: "Preview", tone: if app.previews { .Chosen } else { .Plain }, msg: .Some(.Preview(true)) },
+    ]
+    v.row("notes-head", ui.Box { align: .Center }) { mut v =>
+        draw_label("Notes", l, mut v)
+        v.space()
+        v.col("tabs", ui.Box { w: .Fixed(180.0), align: .End }) { mut v => draw_chips(tabs, "chips", 180.0, medium_chips(l), l, mut v) }
+    }
+    if app.previews { draw_notes(app.draft.notes, width, l, mut v); return }
+    let card = v.style(ui.Style { bg: .Some(l.card), border: .Some(l.line), border_w: 1.0, radius: 18.0, pad: ui.Insets.xy(14.0, 4.0) })
+    v.col("notes-box", ui.Box { style: card }) { mut v =>
+        let height = std.num.max<f32>(160.0, text_height(app.typed(.Notes).text, width - 30.0, Input.Notes.letters(l.type), mut v) + 40.0)
+        draw_input(app, .Notes, "", "Notes", height, l, mut v)
+    }
+}

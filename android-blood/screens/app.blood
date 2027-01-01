@@ -1,68 +1,452 @@
 /// The app on the screen: what it shows, and what a touch does.
 namespace screens
 
-@derive(Copy, Eq)
 pub enum Msg {
     Refresh
-    Finish(i64)
     HideProblem
+    HideNotice
     SignIn
+    /// Show the field for a token, or hide it.
+    AskToken(bool)
+    SignInWithToken
+    SignOut
+    Show(Tab)
+    Look(phone.Scope)
+    Everyone(bool)
+    Search(bool)
+    Toggle(phone.Filter)
+    ClearSearch
+    Fold(phone.When)
+    Finish(i64)
+    Open(i64)
+    Back
+    OpenSheet(Sheet)
+    CloseSheet
+    New
+    Edit
+    Save
+    Discard
+    SetStatus { task: i64, status: str }
+    File(phone.Place)
+    Remove
+    OpenFile(i64)
+    Follow(str)
+    SetDay(Option<phone.Day>)
+    PickDay(Dated)
+    PickTime
+    ClearTime
+    RepeatEvery(i64)
+    RepeatCustom
+    RepeatFromDue(bool)
+    Assign(Option<i64>)
+    AddTag(str)
+    DropTag(str)
+    SetField(phone.Entry)
+    Preview(bool)
 }
 
 /// Whether the person is signed in.
 @derive(Copy, Eq)
 pub enum Door { Outside, SigningIn, Inside }
 
+@derive(Copy, Eq)
+pub enum Tab { MyWork, AllTasks }
+
+@derive(Copy, Eq)
+pub enum Page { List, Task(i64), Write }
+
+/// What slides over the page to choose from.
+@derive(Eq)
+pub enum Sheet {
+    Menu
+    Scope
+    Status(i64)
+    /// Where to put the task on the page, or the one that is being written.
+    Place
+    Repeat
+    Person
+    /// Whom a person field names.
+    Named(str)
+    Remove
+    Discard
+}
+
+/// What a day is picked for: when the task is due, or a field with this name.
+@derive(Eq)
+pub enum Dated { Due, Field(str) }
+
+/// What the person wants that only the phone can do.
+@derive(Eq)
+pub enum Want {
+    Browser
+    Token(str)
+    Link(str)
+    Day { what: Dated, start: phone.Day }
+    Time(phone.Time)
+}
+
 pub struct App {
     pub phone: phone.Phone
     pub now: phone.Now
     pub door: Door = .Inside
     pub dark: bool = false
-    /// What the system's bars cover.
+    pub type: Type = Type {}
+    /// What the system's bars and the keyboard cover.
     pub edges: ui.Insets = ui.Insets.zero()
     /// What the phone has to do. Whoever runs the app takes them out.
     pub orders: Vec<phone.Order> = []
-    /// The person wants to sign in. Whoever runs the app opens the browser and takes this back.
-    pub opens_browser: bool = false
+    pub wants: Vec<Want> = []
+    /// The field that gets the keyboard next.
+    pub focus: Option<Input> = .None
+    pub inputs: Vec<Typed> = []
+    pub sheet: Option<Sheet> = .None
+    pub query: phone.Query = phone.Query {}
+    pub draft: phone.Draft = phone.Draft { place: phone.Place { space: 0 } }
+    priv tab: Tab = .MyWork
+    /// The pages behind each other, the one that shows last. The list is always the first.
+    priv pages: Vec<Page> = [.List]
+    priv searches: bool = false
+    priv folded: Vec<phone.When> = [.Later]
+    /// The list, arranged anew when something changes and not for every frame.
+    groups: Vec<phone.Group> = []
+    priv asks_token: bool = false
+    /// The task to open as soon as a sync has brought it: a link may be to one that is new.
+    priv awaited: Option<i64> = .None
+    priv previews: bool = false
+    priv repeats_custom: bool = false
+    priv repeats_from_due: bool = false
     /// Makes the keys of this run unlike those of any other.
     priv seed: str
-    priv ticks: u64 = 0
+    priv changes: u64 = 0
+    /// The key of the draft. It stays the same when the person saves again after an error, so that a new task isn't made twice.
+    priv draft_key: str = ""
 }
 
 /// `seed` is random, and new each time the app starts.
-pub fn App.open(move app: phone.Phone, now: phone.Now, seed: str) -> App { App { phone: app, now, seed: seed.clone() } }
+pub fn App.open(move app: phone.Phone, now: phone.Now, seed: str) -> App {
+    let a = App { phone: app, now, seed: seed.clone() }
+    a.arrange()
+    a
+}
 
-pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .Refresh => app.tell(.Refresh),
-        .Finish(task) => {
-            app.ticks += 1
-            let key = "${app.seed}-${app.ticks}"
-            app.tell(.Finish { task, key })
-        },
-        .HideProblem => app.tell(.HideProblem),
-        .SignIn => {
-            app.door = .SigningIn
-            app.opens_browser = true
-            app.tell(.HideProblem)
-        },
+pub fn App.page(app: App) -> Page { app.pages[app.pages.len() - 1] }
+
+priv fn App.new_key(mut app: App) -> str {
+    app.changes += 1
+    "${app.seed}-${app.changes}"
+}
+
+/// Sorts the list again.
+pub fn App.arrange(mut app: App) {
+    let hidden = app.phone.ticked()
+    app.groups = match app.tab {
+        .MyWork => phone.my_work(app.phone.shelves, app.query, app.now.day, hidden),
+        .AllTasks => phone.by_status(app.phone.shelves, app.query, hidden),
     }
-    move cmds
 }
 
 pub fn App.tell(mut app: App, move event: phone.Event) {
-    let orders = app.phone.on(move event)
-    if orders.contains(.SignOut) {
-        app.door = .Outside
-        app.phone.problem = .Some("You were signed out. Sign in again.")
+    app.orders.append_move(app.phone.on(move event))
+    if app.orders.contains(.Forget) || app.orders.contains(.SignOut) { app.leave() }
+    let changed = app.phone.changed.clone()
+    app.phone.changed = .None
+    if changed is .Some(change) { app.show_changed(change) }
+    app.leave_what_is_gone()
+    app.arrange()
+    if app.awaited is .Some(id) && (app.phone.find(id).is_some() || !app.phone.is_syncing()) { app.open_awaited(id) }
+}
+
+priv fn App.open_awaited(mut app: App, id: i64) {
+    app.awaited = .None
+    if app.phone.find(id).is_some() { app.show_task(id) } else if app.phone.problem is .None {
+        app.phone.problem = .Some("Task #$id isn't here. It may be done already.")
     }
-    app.orders.append_move(move orders)
+}
+
+/// The next person starts at the beginning.
+priv fn App.leave(mut app: App) {
+    let was_thrown_out = app.orders.contains(.Forget)
+    app.door = .Outside
+    app.pages = [.List]
+    app.query = phone.Query {}
+    app.searches = false
+    app.awaited = .None
+    app.sheet = .None
+    app.inputs.clear()
+    if was_thrown_out { app.phone.problem = .Some("You were signed out. Sign in again.") }
+}
+
+/// What the person waited for has happened.
+priv fn App.show_changed(mut app: App, change: phone.Change) {
+    match change {
+        .Save(_) => if app.page() == .Write { app.close_page() },
+        .Remove(task) => app.pages.retain({ p => p != .Task(task) && p != .Write }),
+        _ => {},
+    }
+}
+
+/// A project or a task that was removed on the website.
+priv fn App.leave_what_is_gone(mut app: App) {
+    if app.phone.shelves.is_empty() { return }
+    let is_there = match app.query.scope {
+        .Everywhere => true,
+        .Inbox(space) => app.phone.shelf(space).is_some(),
+        .Project(id) => app.phone.shelves.any({ s => s.project(id) is .Some(p) && !p.is_archived }),
+    }
+    if !is_there { app.query.scope = .Everywhere }
+    // While it is written the person keeps their words, and saving says what is wrong.
+    if app.page() is .Task(id) && app.phone.find(id) is .None && !app.phone.is_syncing() { app.close_page() }
+}
+
+priv fn App.close_page(mut app: App) {
+    if app.pages.len() > 1 { app.pages.truncate(app.pages.len() - 1) }
+    app.sheet = .None
+    if app.page() is .Task(id) { app.tell(.LookAt(id)) }
+}
+
+/// Whether Back does something in the app. Otherwise it leaves the app.
+pub fn App.can_go_back(app: App) -> bool {
+    app.sheet.is_some() || app.pages.len() > 1 || app.searches || app.query.is_searching() || app.query.scope != .Everywhere || app.query.everyone
+}
+
+priv fn App.back(mut app: App) {
+    if app.sheet.is_some() { app.sheet = .None; return }
+    if app.page() == .Write && app.draft.is_changed() { app.sheet = .Some(.Discard); return }
+    if app.pages.len() > 1 { app.close_page(); return }
+    if app.searches || app.query.is_searching() { app.clear_search(); return }
+    if app.query.scope != .Everywhere { app.query.scope = .Everywhere } else { app.query.everyone = false }
+    app.arrange()
+}
+
+priv fn App.clear_search(mut app: App) {
+    app.searches = false
+    app.query.filters = []
+    app.query.words = ""
+    app.set_text(.Search, "")
+    app.arrange()
+}
+
+/// Opens a task's page, from the list, a link, the widget or a notification.
+pub fn App.show_task(mut app: App, id: i64) {
+    if app.phone.find(id) is .None {
+        app.awaited = .Some(id)
+        app.tell(.Refresh)
+        return
+    }
+    if app.page() == .Task(id) { return }
+    app.sheet = .None
+    app.pages.push(.Task(id))
+    app.tell(.LookAt(id))
+}
+
+/// Opens the list, as the widget and links to the website do. What is being written stays.
+pub fn App.show_list(mut app: App) {
+    if app.page() == .Write && app.draft.is_changed() { return }
+    app.pages = [.List]
+    app.sheet = .None
+}
+
+pub fn App.write_new(mut app: App) {
+    app.write(phone.Draft { place: phone.place_for(app.phone.shelves, app.query.scope) })
+    app.focus = .Some(.Title)
+}
+
+priv fn App.write(mut app: App, move draft: phone.Draft) {
+    app.inputs.retain({ t => t.input == .Search })
+    app.draft = draft
+    app.draft_key = app.new_key()
+    app.previews = false
+    app.repeats_custom = false
+    app.repeats_from_due = false
+    if app.draft.repeats is .Some(r) {
+        app.repeats_custom = !PRESETS.any({ n => n == r.days })
+        app.repeats_from_due = r.from_due
+        app.set_text(.Days, "${r.days}")
+    }
+    app.set_text(.Title, app.draft.title.clone())
+    app.set_text(.Notes, app.draft.notes.clone())
+    for e in app.draft.fields.clone() { app.set_text(.Field(e.name.clone()), e.text) }
+    app.phone.problem = .None
+    app.pages.push(.Write)
+}
+
+priv fn App.save(mut app: App) {
+    app.add_typed_tag()
+    let .Some(shelf) = app.phone.shelf(app.draft.place.space) else { app.phone.problem = .Some("Refresh first: your workspaces aren't here yet."); return }
+    if app.draft.problem(shelf) is .Some(why) { app.phone.problem = .Some(why); return }
+    if app.draft.before.is_some() && !app.draft.is_changed() { app.close_page(); return }
+    let draft = app.draft.clone()
+    let key = app.draft_key.clone()
+    app.make(.Save(draft), key)
+}
+
+priv fn App.make(mut app: App, move change: phone.Change, key: str) {
+    app.sheet = .None
+    app.tell(.Make { change, key: key.clone() })
+}
+
+/// The task on the page, or the one that is being changed.
+fn App.task(app: App) -> Option<i64> {
+    match app.page() {
+        .Task(id) => .Some(id),
+        .Write => match app.draft.before { .Some(task) => .Some(task.id), .None => .None },
+        .List => .None,
+    }
+}
+
+const PRESETS: [i64; 4] = [1, 7, 14, 30]
+
+/// 0 is never.
+fn App.repeat_every(mut app: App, days: i64) {
+    app.draft.repeats = if days > 0 { .Some(phone.Repeat { days, from_due: app.repeats_from_due }) } else { .None }
+}
+
+fn App.sign_in_with_token(mut app: App) {
+    let token = app.typed(.Token).text.trim()
+    if token.is_empty() { return }
+    app.wants.push(.Token(token))
+    app.set_text(.Token, "")
+    app.door = .SigningIn
+    app.phone.problem = .None
+}
+
+/// The phone says which day the person picked.
+pub fn App.day_picked(mut app: App, what: Dated, day: phone.Day) {
+    match what {
+        .Due => app.draft.set_day(.Some(day)),
+        .Field(name) => app.draft.set_field(name, day.text()),
+    }
+}
+
+impl ui.App<Msg> for App {
+    fn draw(app: App, mut v: ui.View<Msg>) { draw(app, mut v) }
+    fn on(mut app: App, msg: Msg, mut _cmds: ui.Cmds<Msg>) { app.take(msg.clone()) }
+}
+
+pub fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    app.take(move msg)
+    move cmds
+}
+
+pub fn App.take(mut app: App, move msg: Msg) {
+    match move msg {
+        .Refresh => { app.sheet = .None; app.tell(.Refresh) },
+        .HideProblem => app.tell(.HideProblem),
+        .HideNotice => app.tell(.HideNotice),
+        .SignIn => {
+            app.door = .SigningIn
+            app.wants.push(.Browser)
+            app.tell(.HideProblem)
+        },
+        .AskToken(asks) => {
+            app.asks_token = asks
+            if asks { app.focus = .Some(.Token) }
+        },
+        .SignInWithToken => app.sign_in_with_token(),
+        .SignOut => app.tell(.SignOut),
+        .Show(tab) => { app.tab = tab; app.arrange() },
+        .Look(scope) => {
+            app.query.scope = scope
+            app.show_list()
+            app.arrange()
+        },
+        .Everyone(everyone) => { app.query.everyone = everyone; app.arrange() },
+        .Search(on) => if on { app.searches = true; app.focus = .Some(.Search) } else { app.clear_search() },
+        .Toggle(filter) => {
+            app.query.toggle(filter)
+            app.show_list()
+            app.arrange()
+        },
+        .ClearSearch => app.clear_search(),
+        .Fold(when) => if app.folded.contains(when) { app.folded.retain({ w => w != when }) } else { app.folded.push(when) },
+        .Finish(task) => {
+            let key = app.new_key()
+            app.tell(.Finish { task, key })
+            if app.page() == .Task(task) { app.close_page() }
+        },
+        .Open(task) => app.show_task(task),
+        .Back => app.back(),
+        .OpenSheet(sheet) => { app.sheet = .Some(sheet) },
+        .CloseSheet => { app.sheet = .None },
+        .New => app.write_new(),
+        .Edit => if app.task() is .Some(id) && app.phone.find(id) is .Some((_, task)) { app.write(phone.Draft.of(task)) },
+        .Save => app.save(),
+        .Discard => app.close_page(),
+        .SetStatus { task, status } => {
+            let key = app.new_key()
+            app.make(.SetStatus { task, status }, key)
+        },
+        .File(place) => app.file(place),
+        .Remove => if app.task() is .Some(id) {
+            let key = app.new_key()
+            app.make(.Remove(id), key)
+        },
+        .OpenFile(file) => if app.task() is .Some(task) { app.tell(.OpenFile { task, file }) },
+        .Follow(link) => app.wants.push(.Link(link)),
+        other => app.write_with(move other),
+    }
+}
+
+priv fn App.file(mut app: App, place: phone.Place) {
+    app.sheet = .None
+    if app.page() == .Write { app.draft.place = place; return }
+    let .Some(id) = app.task() else { return }
+    if app.phone.find(id) is .Some((shelf, task)) && shelf.space.id == place.space && task.project == place.project { return }
+    let key = app.new_key()
+    app.make(.File { task: id, to: place }, key)
+}
+
+/// What changes the task that is being written.
+priv fn App.write_with(mut app: App, move msg: Msg) {
+    match move msg {
+        .SetDay(day) => app.draft.set_day(day),
+        .PickDay(what) => {
+            let now = match what { .Due => app.draft.due.day(), .Field(name) => phone.Day.parse(phone.text_of(app.draft.fields, name)) }
+            app.wants.push(.Day { what, start: now ?? app.now.day })
+        },
+        .PickTime => app.wants.push(.Time(app.draft.due.time() ?? phone.Time { minute: 540 })),
+        .ClearTime => app.draft.set_time(.None),
+        .RepeatEvery(days) => {
+            app.sheet = .None
+            app.repeats_custom = false
+            app.repeat_every(days)
+        },
+        .RepeatCustom => {
+            app.sheet = .None
+            app.repeats_custom = true
+            app.focus = .Some(.Days)
+            app.set_text(.Days, match app.draft.repeats { .Some(r) => "${r.days}", .None => "" })
+        },
+        .RepeatFromDue(from_due) => {
+            app.repeats_from_due = from_due
+            if app.draft.repeats is .Some(r) { app.draft.repeats = .Some(phone.Repeat { days: r.days, from_due }) }
+        },
+        .Assign(person) => { app.sheet = .None; app.draft.assignee = person },
+        .AddTag(tag) => { app.draft.add_tags(tag); app.set_text(.Tag, "") },
+        .DropTag(tag) => app.draft.tags.retain({ t => t != tag }),
+        .SetField(entry) => { app.sheet = .None; app.draft.set_field(entry.name, entry.text); app.set_text(.Field(entry.name.clone()), entry.text) },
+        .Preview(on) => { app.previews = on },
+        _ => {},
+    }
 }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let pad = ui.Insets { left: 16.0 + app.edges.left, top: 8.0 + app.edges.top, right: 16.0 + app.edges.right, bottom: app.edges.bottom }
-    let page = v.style(ui.Style { bg: .Some(palette(app.dark).paper), pad })
-    v.col("page", ui.Box { h: .Fill, gap: 8.0, style: page }) { mut v =>
-        if app.door == .Inside { draw_my_work(app, mut v) } else { draw_sign_in(app, mut v) }
+    let l = look(app.dark, app.type)
+    let side = 16.0
+    let pad = ui.Insets { left: side + app.edges.left, top: 8.0 + app.edges.top, right: side + app.edges.right, bottom: app.edges.bottom }
+    let page = v.style(ui.Style { bg: .Some(l.paper), pad })
+    let width = v.width() - pad.left - pad.right
+    v.stack("root", ui.Box.fill()) { mut v =>
+        if app.can_go_back() { v.key(.Escape, ui.Mods {}, .Back) }
+        v.col("page", ui.Box { h: .Fill, gap: 8.0, style: page }) { mut v =>
+            if app.door != .Inside { draw_sign_in(app, l, mut v) } else {
+                match app.page() {
+                    .List => draw_list(app, width, l, mut v),
+                    .Task(id) => draw_task(app, id, width, l, mut v),
+                    .Write => draw_write(app, width, l, mut v),
+                }
+            }
+        }
+        if app.sheet is .Some(sheet) { draw_sheet(app, sheet, width, l, mut v) }
     }
 }

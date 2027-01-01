@@ -1,0 +1,202 @@
+/// The lists: My work by when it is due, and all tasks by status.
+namespace screens
+
+fn draw_list(app: App, width: f32, l: Look, mut v: ui.View<Msg>) {
+    draw_head(app, l, mut v)
+    if app.searches || !app.query.words.is_empty() { draw_search(app, l, mut v) }
+    draw_narrowing(app, width, l, mut v)
+    draw_messages(app, l, mut v)
+    if app.groups.is_empty() { draw_nothing(app, l, mut v) } else {
+        v.scroll("list", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+            for group in app.groups { draw_group(app, group, width, l, mut v) }
+            v.spacer("end", .Fill, .Fixed(16.0))
+        }
+    }
+    // The keyboard needs the room.
+    if app.edges.bottom < 120.0 { draw_bar(app.tab, l, mut v) }
+}
+
+priv fn draw_head(app: App, l: Look, mut v: ui.View<Msg>) {
+    let title = text_style(l.ink, l.type.head, ui.FACE_BOLD, mut v)
+    let under = text_style(l.ink_soft, l.type.small, ui.FACE_MEDIUM, mut v)
+    let said = if app.phone.is_syncing() { "Refreshing…" } else { app.now.day.long_words(app.now.day) }
+    v.row("head", ui.Box { align: .Center, gap: 8.0, min_h: 60.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            v.text_box("title", if app.tab == .MyWork { "My work" } else { "All tasks" }, .Fill, .Hug, title)
+            v.describe_heading()
+            v.text("day", said, under)
+        }
+        draw_round("search", .Search, "Search", l, mut v, .Search(true))
+        draw_round("menu", .More, "Menu", l, mut v, .OpenSheet(.Menu))
+    }
+}
+
+priv fn draw_search(app: App, l: Look, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(l.card), border: .Some(l.line), border_w: 1.0, radius: 16.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 2.0, bottom: 2.0 } })
+    v.row("search-box", ui.Box { align: .Center, gap: 10.0, style: box }) { mut v =>
+        draw_icon(mut v, "icon", .Search, 19.0, l.ink_subtle)
+        draw_input(app, .Search, "", "Search", 44.0, l, mut v)
+        draw_cross("clear", "Stop searching", l, mut v, .Search(false))
+    }
+}
+
+/// A cross without a border, at the end of a field.
+fn draw_cross(key: str, says: str, l: Look, mut v: ui.View<Msg>, move msg: Msg) {
+    let shape = v.style(ui.Style { pressed_bg: .Some(l.line_soft), bg: .Some(ui.Color.clear()), corners: .Circle })
+    v.row(key, ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: shape }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(says)
+        draw_icon(mut v, "icon", .Close, 18.0, l.ink_subtle)
+    }
+}
+
+/// Which part of the work is shown, whose, and the filters.
+priv fn draw_narrowing(app: App, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let (name, dot) = scope_words(app, app.query.scope, l)
+    let is_narrow = app.query.scope != .Everywhere
+    let chips: Vec<Chip> = [
+        Chip { text: name, dot, after: .Some(.Down), tone: if is_narrow { .Chosen } else { .Plain }, msg: .Some(.OpenSheet(.Scope)), says: "Choose a project" },
+        Chip { text: "Mine", tone: if app.query.everyone { .Plain } else { .Chosen }, msg: .Some(.Everyone(false)) },
+        Chip { text: "Everyone", tone: if app.query.everyone { .Chosen } else { .Plain }, msg: .Some(.Everyone(true)) },
+    ]
+    for f in app.query.filters { chips.push(Chip { text: f.words(), tone: .Chosen, after: .Some(.Close), msg: .Some(.Toggle(f.clone())) }) }
+    if app.query.filters.len() > 1 { chips.push(Chip { text: "Clear all", msg: .Some(.ClearSearch) }) }
+    draw_chips(chips, "narrowing", width, large_chips(l), l, mut v)
+}
+
+/// "All projects", "Inbox", "Club · Inbox" or the project's name, and its color.
+fn scope_words(app: App, scope: phone.Scope, l: Look) -> (str, Option<ui.Color>) {
+    match scope {
+        .Everywhere => ("All projects", .None),
+        .Inbox(space) => (app.phone.place_words(phone.Place { space }) ?? "Inbox", .None),
+        .Project(id) => {
+            for shelf in app.phone.shelves { if shelf.project(id) is .Some(p) { return (p.name.clone(), .Some(named_color(p.color, l))) } }
+            ("All projects", .None)
+        },
+    }
+}
+
+/// Until the first sync nobody knows whether there is work.
+priv fn draw_nothing(app: App, l: Look, mut v: ui.View<Msg>) {
+    let words = v.style(ui.Style { color: .Some(l.ink_soft), font: ui.Font.aligned(l.type.title, ui.FACE_REGULAR, .Center) })
+    let clear = word_button(l.teal, l, mut v)
+    let said = if app.phone.shelves.is_empty() {
+        if app.phone.is_syncing() { "Getting your tasks…" } else { "Your tasks aren't here yet" }
+    } else if app.query.is_searching() { "No tasks match" } else if app.tab == .MyWork { "Nothing on your plate" } else { "No open tasks" }
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.text("words", said, words)
+        if app.query.is_searching() { v.button_box("clear", "Clear search and filters", .Hug, .Fixed(TOUCH), clear, .ClearSearch) }
+    }
+}
+
+priv fn draw_group(app: App, group: phone.Group, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let is_open = match group.when { .Some(when) => app.query.is_searching() || !app.folded.contains(when), .None => true }
+    let dot = match group.when {
+        .Some(.Overdue) => l.danger,
+        .Some(.Today) => l.marigold,
+        .Some(.Doing) => l.copper,
+        .Some(.Upcoming) => l.teal,
+        .Some(.Later) => l.ink_subtle,
+        .None => hex_color(group.color, l),
+    }
+    v.col("group ${group.name}", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0, min_h: 36.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            if group.when is .Some(when) {
+                v.on_click(.Fold(when))
+                v.describe_label("${group.name}, ${group.rows.len()}, ${if is_open { "open" } else { "closed" }}")
+            }
+            draw_dot(dot, 8.0, mut v)
+            draw_label("${group.name} · ${group.rows.len()}", l, mut v)
+            v.space()
+            if group.when.is_some() { draw_icon(mut v, "fold", if is_open { .Down } else { .Right }, 16.0, l.ink_subtle) }
+        }
+        if is_open {
+            v.col("card", ui.Box { style: card_style(l, mut v) }) { mut v =>
+                for i in 0..group.rows.len() {
+                    if i > 0 { draw_line("line-${group.rows[i].id}", l, mut v) }
+                    draw_row(app, group.rows[i], width - TOUCH - 24.0, l, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_row(app: App, row: phone.Row, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let title = text_style(l.ink, l.type.title, ui.FACE_SEMIBOLD, mut v)
+    let room = v.style(ui.Style { bg: .Some(l.card), pressed_bg: .Some(l.line_soft), pad: ui.Insets { left: 4.0, top: 4.0, right: 16.0, bottom: 10.0 } })
+    v.row("task-${row.id}", ui.Box { min_h: 60.0, style: room }) { mut v =>
+        v.on_click(.Open(row.id))
+        v.describe_label(row.title)
+        if row.can_finish { draw_tick(row.id, row.title, l, mut v) } else { v.spacer("tick", .Fixed(12.0), .Fixed(TOUCH)) }
+        v.col("words", ui.Box { gap: 7.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("title", row.title, .Fill, .Hug, title)
+            draw_chips(row_chips(app, row, l), "chips", width, small_chips(l), l, mut v)
+        }
+    }
+}
+
+/// A touch on a chip shows only the tasks that share it.
+fn row_chips(app: App, row: phone.Row, l: Look) -> Vec<Chip> {
+    let chips: Vec<Chip> = []
+    let today = app.now.day
+    if row.due != .Someday { chips.push(Chip { text: row.due.short_words(today), tone: due_tone(row.due, today) }) }
+    if row.is_blocked { chips.push(Chip { text: "Blocked", tone: .Danger, icon: .Some(.Blocked) }) }
+    if !row.place.is_empty() && row.scope != app.query.scope {
+        let chip = Chip { text: row.place.clone(), msg: .Some(.Look(row.scope)) }
+        if row.scope is .Project(_) { chip.dot = .Some(named_color(row.place_color, l)) } else { chip.icon = .Some(.Inbox) }
+        chips.push(chip)
+    }
+    if !row.whose.is_empty() { chips.push(Chip { text: row.whose.clone(), icon: .Some(.User) }) }
+    if app.tab == .MyWork {
+        let filter = phone.Filter.Status(row.status.name.clone())
+        chips.push(Chip { text: row.status.name.clone(), tone: if app.query.has(filter) { .Chosen } else { .Plain }, msg: .Some(.Toggle(filter)) })
+    }
+    for s in row.fields { chips.push(field_chip(s, app, false, l)) }
+    for tag in row.tags { chips.push(tag_chip(tag, app)) }
+    if row.repeats is .Some(r) { chips.push(Chip { text: r.words(), icon: .Some(.Repeat) }) }
+    chips.push(Chip { text: "#${row.id}", tone: .Bare })
+    chips
+}
+
+fn tag_chip(tag: str, app: App) -> Chip {
+    let filter = phone.Filter.Tag(tag.clone())
+    Chip { text: tag.clone(), tone: if app.query.has(filter) { .Chosen } else { .Plain }, msg: .Some(.Toggle(filter)) }
+}
+
+/// A ring to tick the task off with. What can be touched is larger than the ring.
+fn draw_tick(task: i64, title: str, l: Look, mut v: ui.View<Msg>) {
+    let ring = v.style(ui.Style { border: .Some(l.box_line), border_w: 2.0, corners: .Circle })
+    let touch = v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(l.teal_soft), corners: .Circle })
+    v.row("tick", ui.Box { w: .Fixed(TOUCH), h: .Fixed(TOUCH), align: .Center, justify: .Center, style: touch }) { mut v =>
+        v.on_click(.Finish(task))
+        v.describe_label("Complete “$title”")
+        v.rect("ring", ui.Box { w: .Fixed(23.0), h: .Fixed(23.0), style: ring })
+    }
+}
+
+/// My work, a new task, and all tasks.
+priv fn draw_bar(tab: Tab, l: Look, mut v: ui.View<Msg>) {
+    let new = v.style(ui.Style { bg: .Some(l.teal), pressed_bg: .Some(l.teal_strong), corners: .Circle })
+    v.row("bar", ui.Box { h: .Fixed(68.0), align: .Center }) { mut v =>
+        draw_tab("my-work", "My work", .Sun, tab == .MyWork, l, mut v, .Show(.MyWork))
+        v.row("new", ui.Box { w: .Fixed(54.0), h: .Fixed(54.0), align: .Center, justify: .Center, style: new }) { mut v =>
+            v.on_click(.New)
+            v.describe_label("New task")
+            draw_icon(mut v, "icon", .Plus, 26.0, l.on_teal)
+        }
+        draw_tab("all", "All tasks", .Layers, tab == .AllTasks, l, mut v, .Show(.AllTasks))
+    }
+}
+
+priv fn draw_tab(key: str, text: str, icon: Icon, is_chosen: bool, l: Look, mut v: ui.View<Msg>, move msg: Msg) {
+    let ink = if is_chosen { l.teal } else { l.ink_subtle }
+    let words = text_style(ink, l.type.tiny, ui.FACE_SEMIBOLD, mut v)
+    let shape = v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(l.line_soft), radius: 16.0 })
+    v.col(key, ui.Box { h: .Fixed(60.0), align: .Center, justify: .Center, gap: 3.0, style: shape }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(is_chosen)
+        v.describe_label(text)
+        draw_icon(mut v, "icon", icon, 22.0, ink)
+        v.text("text", text, words)
+    }
+}

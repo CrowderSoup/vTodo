@@ -1,0 +1,212 @@
+/// Notes as they read, drawn from their blocks. The package has no text with more than one look, so this lays out the words.
+namespace screens
+
+/// Part of a line that looks the same throughout.
+@derive(Eq, Show)
+struct Run {
+    span: u64
+    text: str
+    width: f32
+}
+
+fn draw_notes(notes: str, width: f32, l: Look, mut v: ui.View<Msg>) { v.col("blocks", ui.Box { gap: 12.0 }) { mut v => draw_blocks(phone.blocks(notes), width, l, mut v) } }
+
+priv fn draw_blocks(blocks: Vec<phone.Block>, width: f32, l: Look, mut v: ui.View<Msg>) {
+    for i in 0..blocks.len() { v.col_at("block", i, ui.Box {}) { mut v => draw_block(blocks[i], width, l, mut v) } }
+}
+
+priv fn draw_block(block: phone.Block, width: f32, l: Look, mut v: ui.View<Msg>) {
+    match block {
+        .Heading { level, text } => {
+            let size = match level { 1 => l.type.read + 6.0, 2 => l.type.read + 3.5, _ => l.type.read + 1.0 }
+            draw_spans(text, width, size, true, l, mut v)
+        },
+        .Paragraph(text) => draw_spans(text, width, l.type.read, false, l, mut v),
+        .Items(items) => draw_items(items, width, l, mut v),
+        .Quote(inside) => {
+            let bar = v.style(ui.Style { bg: .Some(l.line), radius: 2.0 })
+            v.row("quote", ui.Box { gap: 12.0 }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: bar })
+                v.col("inside", ui.Box { gap: 8.0 }) { mut v => draw_blocks(inside, width - 15.0, l, mut v) }
+            }
+        },
+        .Code(text) => {
+            let back = v.style(ui.Style { bg: .Some(l.line_soft), radius: 12.0, pad: ui.Insets.xy(14.0, 12.0) })
+            let words = text_style(l.ink, l.type.small, ui.FACE_MONO, mut v)
+            v.col("code", ui.Box { style: back }) { mut v => v.text_box("text", text, .Fill, .Hug, words) }
+        },
+        .Rule => draw_line("rule", l, mut v),
+        .Table { head, rows } => draw_table(head, rows, width, l, mut v),
+    }
+}
+
+priv fn draw_items(items: Vec<phone.Item>, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let mark = text_style(l.ink_soft, l.type.read, if l.type.has_literata { READ } else { ui.FACE_REGULAR }, mut v)
+    v.col("items", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..items.len() {
+            let inset = std.num.min<f32>(items[i].depth.to_f32() * 20.0, width / 2.0)
+            v.row_at("item", i, ui.Box { pad: ui.Insets { left: inset, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                match items[i].bullet {
+                    .Dot => v.text_box("mark", "•", .Fixed(26.0), .Hug, mark),
+                    .Number(n) => v.text_box("mark", n, .Fixed(26.0), .Hug, mark),
+                    .Box(is_done) => draw_box(is_done, l, mut v),
+                }
+                v.col("text", ui.Box {}) { mut v => draw_spans(items[i].text, width - inset - 26.0, l.type.read, false, l, mut v) }
+            }
+        }
+    }
+}
+
+/// A checkbox that only shows. Changing it means changing the notes.
+priv fn draw_box(is_done: bool, l: Look, mut v: ui.View<Msg>) {
+    let shape = v.style(ui.Style { bg: .Some(if is_done { l.teal } else { ui.Color.clear() }), border: .Some(if is_done { l.teal } else { l.box_line }), border_w: 1.5, radius: 5.0 })
+    v.row("mark", ui.Box { w: .Fixed(26.0), h: .Fixed(l.type.read * 1.4), align: .Center }) { mut v =>
+        v.row("box", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center, style: shape }) { mut v =>
+            v.describe_label(if is_done { "Done" } else { "Not done" })
+            if is_done { draw_icon(mut v, "check", .Check, 13.0, l.on_teal) }
+        }
+    }
+}
+
+priv fn draw_table(head: Vec<Vec<phone.Span>>, rows: Vec<Vec<Vec<phone.Span>>>, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let column = (width - 2.0) / std.num.max<u64>(head.len(), 1).to_f32()
+    v.col("table", ui.Box { style: card_style(l, mut v) }) { mut v =>
+        v.row("head", ui.Box {}) { mut v => for i in 0..head.len() { draw_cell(head[i], i, column, true, l, mut v) } }
+        for r in 0..rows.len() {
+            draw_line("line-$r", l, mut v)
+            v.row_at("row", r, ui.Box {}) { mut v => for i in 0..rows[r].len() { draw_cell(rows[r][i], i, column, false, l, mut v) } }
+        }
+    }
+}
+
+priv fn draw_cell(text: Vec<phone.Span>, at: u64, width: f32, is_bold: bool, l: Look, mut v: ui.View<Msg>) {
+    v.col_at("cell", at, ui.Box { w: .Fixed(width), pad: ui.Insets.all(8.0) }) { mut v => draw_spans(text, width - 16.0, l.type.text, is_bold, l, mut v) }
+}
+
+priv fn face(s: phone.Span, is_bold: bool, l: Look) -> u8 {
+    if s.code { return ui.FACE_MONO }
+    if l.type.has_literata { if s.bold || is_bold { READ_BOLD } else if s.italic { READ_ITALIC } else { READ } } else {
+        if s.bold || is_bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+    }
+}
+
+priv fn draw_spans(spans: Vec<phone.Span>, width: f32, size: f32, is_bold: bool, l: Look, mut v: ui.View<Msg>) {
+    // Nothing to lay out: the package breaks a plain text itself.
+    if spans.len() == 1 && spans[0].link.is_empty() && !spans[0].struck {
+        v.text_box("text", spans[0].text, .Fill, .Hug, text_style(l.ink, size, face(spans[0], is_bold, l), mut v))
+        if is_bold { v.describe_heading() }
+        return
+    }
+    let fonts = [ui.Font.sized(size, face(s, is_bold, l)) for s in spans]
+    let lines = run_lines([s.text.clone() for s in spans], width) { text, i => v.measure_text(text, fonts[i]) }
+    for at in 0..lines.len() {
+        v.row_at("line", at, ui.Box { align: .Center }) { mut v => for i in 0..lines[at].len() { draw_run(lines[at][i], i, spans[lines[at][i].span], fonts[lines[at][i].span], l, mut v) } }
+    }
+}
+
+priv fn draw_run(run: Run, at: u64, s: phone.Span, font: ui.Font, l: Look, mut v: ui.View<Msg>) {
+    let ink = if !s.link.is_empty() { l.teal } else if s.struck { l.ink_subtle } else { l.ink }
+    let words = v.style(ui.Style { color: .Some(ink), font, bg: if s.code { .Some(l.line_soft) } else { .None }, radius: 4.0 })
+    v.stack_at("run", at, ui.Box { w: .Fixed(run.width), h: .Hug }) { mut v =>
+        if !s.link.is_empty() {
+            v.on_click(.Follow(s.link.clone()))
+            v.describe_label(s.text)
+        }
+        v.text_box("text", run.text, .Fill, .Hug, words)
+        if s.struck {
+            let line = v.style(ui.Style { bg: .Some(ink) })
+            v.col("struck", ui.Box { h: .Fill, justify: .Center }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.2), style: line }) }
+        }
+    }
+}
+
+/// Breaks texts that follow each other into lines. `measure` is given a text and which of `texts` it is from.
+fn run_lines(texts: Vec<str>, width: f32, measure: |str, u64| -> f32) -> Vec<Vec<Run>> {
+    let lines: Vec<Vec<Run>> = [[]]
+    let used: f32 = 0.0
+    for word in words_of(texts) {
+        let parts = [Run { span: i, text: t.clone(), width: measure(t, i) } for (i, t) in word]
+        let whole: f32 = 0.0
+        for p in parts { whole += p.width }
+        // The space after a word may hang over the edge.
+        let last = word[word.len() - 1].clone()
+        let bare = whole - measure(last.1, last.0) + measure(last.1.trim_end(), last.0)
+        if used > 0.0 && used + bare > width {
+            lines.push([])
+            used = 0.0
+        }
+        for p in parts {
+            // A word that is wider than the line, such as a long address, is cut.
+            for cut in cut_run(p, width, measure) {
+                if used > 0.0 && used + measure(cut.text.trim_end(), cut.span) > width + 0.5 {
+                    lines.push([])
+                    used = 0.0
+                }
+                used += cut.width
+                add_run(mut lines[lines.len() - 1], cut)
+            }
+        }
+    }
+    lines
+}
+
+priv fn add_run(mut line: Vec<Run>, run: Run) {
+    if line.len() > 0 && line[line.len() - 1].span == run.span {
+        let last = line.len() - 1
+        line[last].text.push(run.text)
+        line[last].width += run.width
+    } else {
+        line.push(run.clone())
+    }
+}
+
+/// Each word with the space after it. A word may go on in the next text: "a**b**" is one.
+priv fn words_of(texts: Vec<str>) -> Vec<Vec<(u64, str)>> {
+    let words: Vec<Vec<(u64, str)>> = []
+    let goes_on = false
+    for i in 0..texts.len() {
+        let text = texts[i].clone()
+        let from: u64 = 0
+        while from < text.len() {
+            let end = from
+            while end < text.len() && text.byte(end) != 32 { end += 1 }
+            while end < text.len() && text.byte(end) == 32 { end += 1 }
+            let part = (i, text[from..end].clone())
+            if goes_on { words[words.len() - 1].push(part) } else { words.push([part]) }
+            goes_on = text.byte(end - 1) != 32
+            from = end
+        }
+    }
+    words
+}
+
+priv fn cut_run(run: Run, width: f32, measure: |str, u64| -> f32) -> Vec<Run> {
+    if run.width <= width || run.text.len() < 2 || width <= 0.0 { return [run.clone()] }
+    let cuts: Vec<Run> = []
+    let now = ""
+    let from: u64 = 0
+    while from < run.text.len() {
+        let to = from + std.text.scalar_len(run.text.byte(from))
+        let longer = "$now${run.text[from..to]}"
+        if !now.is_empty() && measure(longer, run.span) > width {
+            cuts.push(Run { span: run.span, width: measure(now, run.span), text: now.clone() })
+            now = run.text[from..to].clone()
+        } else { now = longer }
+        from = to
+    }
+    cuts.push(Run { span: run.span, width: measure(now, run.span), text: now.clone() })
+    cuts
+}
+
+fn told(texts: Vec<str>, width: f32) -> Vec<str> {
+    [std.text.join(["${r.span}:${r.text}" for r in line], "/") for line in run_lines(texts, width) { text, _ => text.len().to_f32() }]
+}
+
+test "words go on lines, and what follows without a space stays with its word" {
+    assert told(["one two three"], 8.0) == ["0:one two ", "0:three"]
+    assert told(["see (", "this", "), and"], 10.0) == ["0:see ", "0:(/1:this/2:), ", "2:and"]
+}
+
+test "a word that is wider than the line is cut" {
+    assert told(["a abcdefgh b"], 5.0) == ["0:a ", "0:abcde", "0:fgh b"]
+}

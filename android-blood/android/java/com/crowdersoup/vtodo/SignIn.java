@@ -82,9 +82,19 @@ final class SignIn {
         JSONObject shown = new JSONObject()
                 .put("id_token", tokens.getString("id_token"))
                 .put("nonce", pending.getString("nonce"))
-                .put("device_name", Build.MODEL + " (Blood)");
+                .put("device_name", Build.MODEL);
         JSONObject given = read(new Server("POST", Server.ADDRESS + "/api/v1/auth/antigen/").send(Server.JSON, shown.toString()));
         vault.put(Vault.TOKEN, given.getString("token"));
+    }
+
+    /** Signs in with a token that the person made on the website. */
+    static void check(Vault vault, String token) throws IOException, GeneralSecurityException, Refused {
+        // A header can't have anything else in it, and no token does.
+        if (!token.matches("[!-~]+")) throw new Refused("That doesn't look like an API token.");
+        Server.Answer answer = new Server("GET", Server.ADDRESS + "/api/v1/workspaces/").with("Authorization", "Token " + token).send(null, null);
+        if (answer.status == 401) throw new Refused("vTodo doesn't know that token.");
+        if (!answer.isGood()) throw new Refused("Signing in failed (" + answer.status + "). Try again.");
+        vault.put(Vault.TOKEN, token);
     }
 
     private static JSONObject read(Server.Answer answer) throws JSONException, Refused {

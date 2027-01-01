@@ -1,0 +1,220 @@
+namespace screens
+
+const TODAY: str = "2026-11-17"
+
+fn now() -> phone.Now { phone.Now { day: phone.Day.parse(TODAY) ?? phone.Day { number: 0 }, time: phone.Time { minute: 600 } } }
+
+fn shelf(move tasks: Vec<phone.Task>) -> phone.Shelf {
+    phone.Shelf {
+        space: phone.Space { id: 1, name: "Home", kind: "personal" }
+        statuses: [phone.Status { slug: "todo", name: "To do" }, phone.Status { slug: "done", name: "Done", is_done: true }]
+        projects: [phone.Project { id: 5, name: "Cars" }]
+        fields: [phone.Field { name: "Cost", kind: "number" }, phone.Field { name: "Waiting on", kind: "person", options: [phone.Choice { label: "Dana" }], ask_reason: true }]
+        tasks
+    }
+}
+
+fn with(move shelves: Vec<phone.Shelf>) -> App {
+    let p = phone.Phone.open("")
+    p.shelves = move shelves
+    App.open(p, now(), "s")
+}
+
+fn task(id: i64, title: str, due: str) -> phone.Task { phone.Task { id, space: 1, title: title.clone(), status: "todo", due: phone.Due.parse(due, ""), order: id } }
+
+/// A phone's screen without a phone.
+struct Screen {
+    scene: ui.Scene<Msg>
+    app: App
+}
+
+fn open(move app: App) -> Screen {
+    let scene = ui.Scene.open<Msg>(1024, 412.0, 860.0)
+    scene.prefer(.Instant)
+    let s = Screen { scene: move scene, app }
+    s.show()
+    s
+}
+
+fn Screen.show(mut s: Screen) {
+    let shell = ui.Window.headless(.Light)
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.app, mut shell, ui.OutlineText {}, draw)
+}
+
+/// Touches the middle of it. False when it isn't there.
+fn Screen.touch(mut s: Screen, id: ui.Id) -> bool {
+    let .Some(r) = s.scene.rect_of(id) else { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    s.scene.input_with(mut s.app, .Down { x, y }, draw, on)
+    s.scene.input_with(mut s.app, .Up { x, y }, draw, on)
+    s.show()
+    true
+}
+
+fn page() -> ui.Id { ui.key("root").child("page") }
+
+fn row(group: str, id: i64) -> ui.Id { page().child("list").child("group $group").child("card").child("task-$id") }
+
+/// Answers the last request that the app sent.
+fn answer(mut app: App, status: i64, body: str) {
+    let last: Option<u64> = .None
+    for o in app.orders { if o is .Send { ticket, .. } { last = .Some(ticket) } }
+    app.orders.clear()
+    let .Some(ticket) = last else { return }
+    app.tell(.Answered { ticket, reply: .Answer { status, body: body.clone() } })
+}
+
+test "a touch on the ring ticks that task off, and it goes away" {
+    let s = open(with([shelf([task(1, "One", TODAY), task(2, "Two", TODAY)])]))
+    assert s.touch(row("Today", 2).child("tick"))
+    let .Send { request, .. } = s.app.orders[0].clone() else { assert false; return }
+    assert request.path == "/api/v1/tasks/2/move/" && request.key == "s-1"
+    assert s.scene.rect_of(row("Today", 2)) is .None && s.scene.rect_of(row("Today", 1)) is .Some(_)
+}
+
+test "the ring has room for a finger" {
+    let s = open(with([shelf([task(1, "One", TODAY)])]))
+    let .Some(r) = s.scene.rect_of(row("Today", 1).child("tick")) else { assert false; return }
+    assert r.w >= TOUCH && r.h >= TOUCH
+}
+
+test "the page stays clear of the system's bars" {
+    let app = with([shelf([])])
+    app.edges = ui.Insets { top: 40.0 }
+    let s = open(move app)
+    let .Some(r) = s.scene.rect_of(page().child("head")) else { assert false; return }
+    assert r.y >= 40.0
+}
+
+test "a touch beside a sheet closes it, and doesn't reach what is behind" {
+    let s = open(with([shelf([task(1, "One", TODAY)])]))
+    assert s.touch(page().child("head").child("menu"))
+    assert s.app.sheet == .Some(.Menu)
+    assert s.touch(row("Today", 1))
+    assert s.app.sheet is .None && s.app.page() == .List
+}
+
+test "every input is where the keyboard looks for it" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    app.take(.Search(true))
+    let s = open(app.clone())
+    assert s.scene.rect_of(Input.Search.id()) is .Some(_)
+    app.take(.Open(1))
+    app.take(.Edit)
+    app.take(.RepeatCustom)
+    app.take(.SetField(phone.Entry { name: "Waiting on", text: "Dana" }))
+    s = open(app.clone())
+    for (input, _) in app.inputs_shown() { assert s.scene.rect_of(input.id()) is .Some(_) || input == .Reason("Cost") || input == .Field("Waiting on") }
+    app.door = .Outside
+    app.take(.AskToken(true))
+    s = open(move app)
+    assert s.scene.rect_of(Input.Token.id()) is .Some(_)
+}
+
+test "Back undoes one thing at a time" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    assert !app.can_go_back()
+    app.take(.Look(.Project(5)))
+    app.take(.Everyone(true))
+    app.take(.Search(true))
+    app.take(.Open(1))
+    app.take(.OpenSheet(.Place))
+    let steps: u64 = 0
+    while app.can_go_back() && steps < 20 { app.take(.Back); steps += 1 }
+    assert steps == 5
+}
+
+test "what was written isn't lost without asking" {
+    let app = with([shelf([])])
+    app.take(.New)
+    app.type_in(.Title, "Buy\nmilk", ui.doc.Selection {})
+    assert app.draft.title == "Buy milk" && app.typed(.Title).text == "Buy milk"
+    app.take(.Back)
+    assert app.sheet == .Some(.Discard) && app.page() == .Write
+    app.take(.Discard)
+    assert app.page() == .List && app.sheet is .None
+}
+
+test "saving again after an error sends the same key, and the page closes when it worked" {
+    let app = with([shelf([])])
+    app.take(.New)
+    app.type_in(.Title, "Milk", ui.doc.Selection {})
+    app.type_in(.Tag, "shop", ui.doc.Selection {})
+    app.take(.Save)
+    let .Send { request: first, .. } = app.orders[0].clone() else { assert false; return }
+    assert first.body.contains("\"tags\":[\"shop\"]")
+    answer(mut app, 500, "")
+    assert app.page() == .Write && app.phone.problem.is_some()
+    app.orders.clear()
+    app.take(.Save)
+    let .Send { request: second, .. } = app.orders[0].clone() else { assert false; return }
+    assert first.key == second.key && first.body == second.body
+    answer(mut app, 201, "{\"id\":9,\"title\":\"Milk\",\"status\":\"todo\"}")
+    assert app.page() == .List && app.phone.find(9).is_some()
+}
+
+test "saving without a change sends nothing" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    app.take(.Open(1))
+    app.take(.Edit)
+    app.orders.clear()
+    app.take(.Save)
+    assert app.page() == .Task(1) && !app.orders.any({ o => o is .Send { request, .. } && request.method != .Get })
+}
+
+test "a removed task's page closes" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    app.take(.Open(1))
+    app.take(.Remove)
+    answer(mut app, 204, "")
+    assert app.page() == .List && app.groups.is_empty()
+}
+
+test "a link to a task that isn't here waits for the sync" {
+    let app = with([shelf([])])
+    app.show_task(7)
+    assert app.page() == .List && app.phone.is_syncing()
+    answer(mut app, 200, "[]")
+    assert !app.phone.is_syncing() && app.phone.problem == .Some("Task #7 isn't here. It may be done already.")
+}
+
+test "a custom repeat counts only as a number of days" {
+    let app = with([shelf([])])
+    app.take(.New)
+    app.take(.RepeatCustom)
+    app.type_in(.Days, "3", ui.doc.Selection {})
+    app.take(.RepeatFromDue(true))
+    assert app.draft.repeats == .Some(phone.Repeat { days: 3, from_due: true })
+    app.type_in(.Days, "3x", ui.doc.Selection {})
+    assert app.draft.repeats is .None
+}
+
+test "a token that the server doesn't know leads to the sign-in page" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    app.take(.Open(1))
+    app.orders.clear()
+    app.tell(.Refresh)
+    answer(mut app, 401, "{}")
+    let s = open(move app)
+    assert s.app.door == .Outside && s.app.phone.problem.is_some()
+    assert s.scene.rect_of(page().child("sign-in")) is .Some(_)
+}
+
+test "signing out asks nothing more and shows nothing of the person's" {
+    let app = with([shelf([task(1, "One", TODAY)])])
+    app.take(.SignOut)
+    assert app.door == .Outside && app.phone.problem is .None && app.phone.shelves.is_empty() && app.orders.contains(.SignOut)
+}
+
+test "signing in waits for the browser, and a button that waits can be pressed again" {
+    let app = with([])
+    app.door = .Outside
+    let s = open(move app)
+    for _ in 0..2u64 {
+        assert s.touch(page().child("sign-in").child("button"))
+        assert s.app.door == .SigningIn
+    }
+    assert s.app.wants == [.Browser, .Browser]
+}

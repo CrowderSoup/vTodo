@@ -1,0 +1,171 @@
+/// What slides over the page from below to choose from.
+namespace screens
+
+fn draw_sheet(app: App, sheet: Sheet, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.scrim) })
+    let pad = ui.Insets { left: 12.0 + app.edges.left, top: 16.0, right: 12.0 + app.edges.right, bottom: 12.0 + app.edges.bottom }
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.card), radii: .Some(ui.CornerRadii { tl: 24.0, tr: 24.0, br: 0.0, bl: 0.0 }), pad })
+    let title = text_style(l.ink, l.type.large, ui.FACE_BOLD, mut v)
+    v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("outside", ui.Box.fill())
+        v.on_click(.CloseSheet)
+        v.decorative()
+        v.col("over", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.col("panel", ui.Box { style: panel, gap: 4.0, max_h: v.height() * 0.85 }) { mut v =>
+                v.describe_dialog()
+                v.row("top", ui.Box { min_h: 44.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text_box("title", sheet_title(app, sheet), .Fill, .Hug, title)
+                    v.describe_heading()
+                    draw_cross("close", "Close", l, mut v, .CloseSheet)
+                }
+                draw_sheet_body(app, sheet, width, l, mut v)
+            }
+        }
+    }
+}
+
+priv fn sheet_title(app: App, sheet: Sheet) -> str {
+    match sheet {
+        .Menu => "vTodo",
+        .Scope => "Show",
+        .Status(_) => "Status",
+        .Place => if app.page() == .Write { "Add to" } else { "Move to" },
+        .Repeat => "Repeat",
+        .Person => "Assignee",
+        .Named(name) => name.clone(),
+        .Remove => "Remove this task?",
+        .Discard => "Discard what you wrote?",
+    }
+}
+
+/// A line to choose.
+struct Choice {
+    text: str
+    icon: Option<Icon> = .None
+    dot: Option<ui.Color> = .None
+    /// At the end of the line, such as how many tasks there are.
+    note: str = ""
+    is_chosen: bool = false
+    /// A name over this and the next ones.
+    over: str = ""
+    msg: Msg
+}
+
+priv fn draw_sheet_body(app: App, sheet: Sheet, width: f32, l: Look, mut v: ui.View<Msg>) {
+    match sheet {
+        .Menu => draw_menu(app, l, mut v),
+        .Scope => draw_choices_list(scope_choices(app, l), l, mut v),
+        .Status(id) => if app.phone.find(id) is .Some((shelf, task)) { draw_chips(status_chips(app, shelf, task, l), "chips", width, large_chips(l), l, mut v) },
+        .Place => draw_choices_list(place_choices(app, l), l, mut v),
+        .Repeat => draw_choices_list(repeat_choices(app), l, mut v),
+        .Person => draw_choices_list(person_choices(app), l, mut v),
+        .Named(name) => draw_choices_list(named_choices(app, name), l, mut v),
+        .Remove => draw_sure("This deletes it from the website too. It can't be undone.", "Remove", .Remove, l, mut v),
+        .Discard => draw_sure("Your changes aren't saved.", "Discard", .Discard, l, mut v),
+    }
+}
+
+priv fn draw_menu(app: App, l: Look, mut v: ui.View<Msg>) {
+    draw_choices_list([
+        Choice { text: if app.phone.is_syncing() { "Refreshing…" } else { "Refresh" }, icon: .Some(.Refresh), msg: .Refresh },
+        Choice { text: "Sign out", icon: .Some(.Out), msg: .SignOut },
+    ], l, mut v)
+}
+
+priv fn draw_choices_list(choices: Vec<Choice>, l: Look, mut v: ui.View<Msg>) {
+    let plain = v.style(ui.Style { bg: .Some(l.card), pressed_bg: .Some(l.line_soft), radius: 14.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let chosen = v.style(ui.Style { bg: .Some(l.teal_soft), pressed_bg: .Some(l.line_soft), radius: 14.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let note = text_style(l.ink_subtle, l.type.small, ui.FACE_MEDIUM, mut v)
+    v.scroll("choices", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        for i in 0..choices.len() {
+            let c = choices[i]
+            let ink = if c.is_chosen { l.teal_strong } else { l.ink }
+            if !c.over.is_empty() { v.row_at("over", i, ui.Box { min_h: 34.0, align: .End, pad: ui.Insets.xy(12.0, 4.0) }) { mut v => draw_label(c.over, l, mut v) } }
+            v.row_at("choice", i, ui.Box { min_h: TOUCH, align: .Center, gap: 12.0, style: if c.is_chosen { chosen } else { plain } }) { mut v =>
+                v.on_click(c.msg.clone())
+                v.describe_radio(c.is_chosen)
+                v.describe_label(c.text)
+                if c.icon is .Some(icon) { draw_icon(mut v, "icon", icon, 20.0, if c.is_chosen { ink } else { l.ink_soft }) }
+                if c.dot is .Some(dot) { v.row("dot-room", ui.Box { w: .Fixed(20.0), justify: .Center }) { mut v => draw_dot(dot, 11.0, mut v) } }
+                v.text_box("text", c.text, .Fill, .Hug, text_style(ink, l.type.title, if c.is_chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, mut v))
+                if !c.note.is_empty() { v.text("note", c.note, note) }
+            }
+        }
+    }
+}
+
+priv fn draw_sure(words: str, yes: str, move msg: Msg, l: Look, mut v: ui.View<Msg>) {
+    let text = text_style(l.ink_soft, l.type.text, ui.FACE_REGULAR, mut v)
+    let danger = full_button(l.danger, if l.dark { l.paper } else { ui.Color.from_rgb(0xFFFFFF, 1.0) }, l, mut v)
+    let keep = full_button(l.line_soft, l.ink, l, mut v)
+    v.col("sure", ui.Box { gap: 16.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.text_box("words", words, .Fill, .Hug, text)
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            v.button_box("no", "Cancel", .Fill, .Fixed(50.0), keep, .CloseSheet)
+            v.button_box("yes", yes, .Fill, .Fixed(50.0), danger, move msg)
+        }
+    }
+}
+
+/// Everything, and then each workspace with its Inbox and projects, and how many open tasks there are.
+priv fn scope_choices(app: App, l: Look) -> Vec<Choice> {
+    let choices: Vec<Choice> = [scope_choice(app, .Everywhere, "All projects", .Some(.Layers), .None, "")]
+    for shelf in app.phone.shelves {
+        let over = if app.phone.shelves.len() > 1 { shelf.space.name.clone() } else { "" }
+        choices.push(scope_choice(app, .Inbox(shelf.space.id), "Inbox", .Some(.Inbox), .None, over))
+        for p in shelf.projects { if !p.is_archived { choices.push(scope_choice(app, .Project(p.id), p.name, .None, .Some(named_color(p.color, l)), "")) } }
+    }
+    choices
+}
+
+priv fn scope_choice(app: App, scope: phone.Scope, text: str, icon: Option<Icon>, dot: Option<ui.Color>, over: str) -> Choice {
+    let n = phone.count(app.phone.shelves, scope, app.query.everyone, app.phone.ticked())
+    Choice { text: text.clone(), icon, dot, over: over.clone(), note: if n > 0 { "$n" } else { "" }, is_chosen: app.query.scope == scope, msg: .Look(scope) }
+}
+
+/// Where the person may put a task.
+priv fn place_choices(app: App, l: Look) -> Vec<Choice> {
+    let now: Option<phone.Place> = .Some(app.draft.place)
+    if app.page() is .Task(id) && app.phone.find(id) is .Some((_, t)) { now = .Some(phone.Place { space: t.space, project: t.project }) }
+    let choices: Vec<Choice> = []
+    for shelf in app.phone.shelves {
+        if !shelf.space.can_write { continue }
+        let inbox = phone.Place { space: shelf.space.id }
+        let over = if app.phone.shelves.len() > 1 { shelf.space.name.clone() } else { "" }
+        choices.push(Choice { text: "Inbox", icon: .Some(.Inbox), over, is_chosen: now == .Some(inbox), msg: .File(inbox) })
+        for p in shelf.projects {
+            if p.is_archived { continue }
+            let place = phone.Place { space: shelf.space.id, project: .Some(p.id) }
+            choices.push(Choice { text: p.name.clone(), dot: .Some(named_color(p.color, l)), is_chosen: now == .Some(place), msg: .File(place) })
+        }
+    }
+    choices
+}
+
+priv fn repeat_choices(app: App) -> Vec<Choice> {
+    let days = match app.draft.repeats { .Some(r) => r.days, .None => 0 }
+    let choices: Vec<Choice> = [Choice { text: "Never", is_chosen: days == 0 && !app.repeats_custom, msg: .RepeatEvery(0) }]
+    for n in PRESETS { choices.push(Choice { text: phone.Repeat { days: n }.words(), is_chosen: days == n && !app.repeats_custom, msg: .RepeatEvery(n) }) }
+    choices.push(Choice { text: "Custom", is_chosen: app.repeats_custom, msg: .RepeatCustom })
+    choices
+}
+
+priv fn person_choices(app: App) -> Vec<Choice> {
+    let choices: Vec<Choice> = [Choice { text: "Unassigned", is_chosen: app.draft.assignee is .None, msg: .Assign(.None) }]
+    let .Some(shelf) = app.phone.shelf(app.draft.place.space) else { return choices }
+    for p in shelf.people {
+        choices.push(Choice { text: p.name.clone(), icon: .Some(.User), note: if p.kind == "agent" { "Agent" } else { "" }, is_chosen: app.draft.assignee == .Some(p.id), msg: .Assign(.Some(p.id)) })
+    }
+    choices
+}
+
+priv fn named_choices(app: App, name: str) -> Vec<Choice> {
+    let now = phone.text_of(app.draft.fields, name)
+    let choices: Vec<Choice> = [Choice { text: "Nobody", is_chosen: now.is_empty(), msg: .SetField(phone.Entry { name: name.clone(), text: "" }) }]
+    let .Some(shelf) = app.phone.shelf(app.draft.place.space) else { return choices }
+    for field in shelf.fields {
+        if field.name != name { continue }
+        for o in field.options { choices.push(Choice { text: o.label.clone(), icon: .Some(.User), is_chosen: o.label.lower() == now.lower(), msg: .SetField(phone.Entry { name: name.clone(), text: o.label.clone() }) }) }
+    }
+    choices
+}

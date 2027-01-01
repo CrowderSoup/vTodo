@@ -1,0 +1,211 @@
+/// Which tasks a list shows, and what it says about each.
+namespace phone
+
+/// The part of the person's work they look at.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Everywhere
+    Inbox(i64)
+    Project(i64)
+}
+
+/// Only tasks that share this. By name, so that it finds the same in every workspace.
+@derive(Eq, Show)
+pub enum Filter {
+    Tag(str)
+    Status(str)
+    Field(Entry)
+}
+
+@derive(Eq, Show)
+pub struct Query {
+    pub words: str = ""
+    pub filters: Vec<Filter> = []
+    pub scope: Scope = .Everywhere
+    /// Other people's tasks too.
+    pub everyone: bool = false
+}
+
+/// A field's value as a task shows it.
+@derive(Eq, Show)
+pub struct Shown {
+    pub field: Field
+    pub text: str
+    /// Why it has this value.
+    pub reason: str = ""
+    /// The color of the option that was chosen.
+    pub color: str = ""
+}
+
+/// A task as a list shows it.
+@derive(Eq, Show)
+pub struct Row {
+    pub id: i64
+    pub title: str
+    pub due: Due
+    pub status: Status
+    pub tags: Vec<str>
+    pub fields: Vec<Shown>
+    pub repeats: Option<Repeat>
+    pub is_blocked: bool
+    pub can_finish: bool
+    /// Whose it is when it isn't the person's own.
+    pub whose: str
+    /// Empty for the person's own Inbox.
+    pub place: str
+    pub place_color: str
+    pub scope: Scope
+    priv space: str
+    priv order: i64
+}
+
+@derive(Eq, Show)
+pub struct Group {
+    pub name: str
+    pub when: Option<When>
+    pub color: str
+    pub rows: Vec<Row>
+}
+
+pub fn Filter.words(f: Filter) -> str {
+    match f {
+        .Tag(name) => "Tag: $name",
+        .Status(name) => "Status: $name",
+        .Field(entry) => "${entry.name}: ${entry.text}",
+    }
+}
+
+priv fn same(a: str, b: str) -> bool { a.lower() == b.lower() }
+
+priv fn Filter.is(a: Filter, b: Filter) -> bool {
+    match (a, b) {
+        (.Tag(x), .Tag(y)) => same(x, y),
+        (.Status(x), .Status(y)) => same(x, y),
+        (.Field(x), .Field(y)) => same(x.name, y.name) && same(x.text, y.text),
+        _ => false,
+    }
+}
+
+pub fn Query.has(q: Query, filter: Filter) -> bool { q.filters.any({ f => f.is(filter) }) }
+
+/// Adds the filter, or takes it away when it is there.
+pub fn Query.toggle(mut q: Query, filter: Filter) {
+    if q.has(filter) { q.filters.retain({ f => !f.is(filter) }) } else { q.filters.push(filter.clone()) }
+}
+
+pub fn Query.is_searching(q: Query) -> bool { !q.words.trim().is_empty() || !q.filters.is_empty() }
+
+pub fn Task.scope(task: Task) -> Scope {
+    match task.project {
+        .Some(id) => .Project(id),
+        .None => .Inbox(task.space),
+    }
+}
+
+/// The task's fields that have a value, in the workspace's order.
+pub fn Shelf.shown_fields(shelf: Shelf, task: Task) -> Vec<Shown> {
+    let shown: Vec<Shown> = []
+    for field in shelf.fields {
+        let text = text_of(task.fields, field.name)
+        if text.is_empty() { continue }
+        let chosen = field.options.find({ o => same(o.label, text) })
+        shown.push(Shown {
+            field: field.clone(), reason: text_of(task.reasons, field.name), color: match chosen { .Some(o) => o.color.clone(), .None => "" }, text,
+        })
+    }
+    shown
+}
+
+/// "Critical", "Waiting on Avery", "Rating: 4"
+pub fn Shown.words(s: Shown) -> str {
+    match s.field.kind {
+        "select" => s.text.clone(),
+        "person" => "${s.field.name} ${s.text}",
+        "checkbox" => s.field.name.clone(),
+        _ => "${s.field.name}: ${s.text}",
+    }
+}
+
+fn row_of(shelf: Shelf, task: Task) -> Row {
+    let project: Option<Project> = match task.project { .Some(id) => shelf.project(id), .None => .None }
+    let name = match project { .Some(p) => p.name.clone(), .None => "Inbox" }
+    let whose = if task.assignee_name.is_empty() { "Unassigned" } else { task.assignee_name.clone() }
+    Row {
+        id: task.id, title: task.title.clone(), due: task.due, status: shelf.status(task.status), tags: task.tags.clone(),
+        fields: shelf.shown_fields(task), repeats: task.repeats, is_blocked: task.is_blocked, can_finish: shelf.space.can_write,
+        whose: if task.is_mine { "" } else { whose },
+        place: if !shelf.is_personal() { "${shelf.space.name} · $name" } else if project.is_some() { name } else { "" },
+        place_color: match project { .Some(p) => p.color.clone(), .None => "" },
+        scope: task.scope(), space: shelf.space.name.clone(), order: task.order,
+    }
+}
+
+/// Every filter and every word has to fit. "#12" is task 12 only.
+priv fn Query.fits(q: Query, shelf: Shelf, task: Task) -> bool {
+    if !q.everyone && !task.is_mine { return false }
+    if q.scope != .Everywhere && task.scope() != q.scope { return false }
+    if !q.is_searching() { return true }
+    let status = shelf.status(task.status).name
+    for f in q.filters {
+        let has = match f {
+            .Tag(name) => task.tags.any({ t => same(t, name) }),
+            .Status(name) => same(status, name),
+            .Field(entry) => task.fields.any({ e => same(e.name, entry.name) && same(e.text, entry.text) }),
+        }
+        if !has { return false }
+    }
+    let words = q.words.lower().split_whitespace()
+    if words.is_empty() { return true }
+    let texts: Vec<str> = [task.title.clone(), task.notes.clone(), status, shelf.space.name.clone(), shelf.place(task)]
+    for t in task.tags { texts.push(t.clone()) }
+    for e in task.fields { texts.push(e.text.clone()) }
+    let all = std.text.join(texts, "\n").lower()
+    words.all({ w => if w.starts_with("#") && w.len() > 1 { w == "#${task.id}" } else { w == "${task.id}" || all.contains(w) } })
+}
+
+/// The tasks that fit, without those in `hidden`.
+fn rows(shelves: Vec<Shelf>, query: Query, hidden: Vec<i64>) -> Vec<(Row, Task)> {
+    let found: Vec<(Row, Task)> = []
+    for shelf in shelves {
+        for task in shelf.tasks { if !hidden.contains(task.id) && query.fits(shelf, task) { found.push((row_of(shelf, task), task.clone())) } }
+    }
+    found
+}
+
+/// All open tasks by status, in the order of the first workspace that has that status.
+pub fn by_status(shelves: Vec<Shelf>, query: Query, hidden: Vec<i64>) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    for shelf in shelves {
+        for s in shelf.statuses {
+            if !s.is_done && !groups.any({ g => g.name == s.name }) { groups.push(Group { name: s.name.clone(), when: .None, color: s.color.clone(), rows: [] }) }
+        }
+    }
+    for (row, _) in rows(shelves, query, hidden) {
+        let at = groups.find_index({ g => g.name == row.status.name }) ?? groups.len()
+        if at == groups.len() { groups.push(Group { name: row.status.name.clone(), when: .None, color: row.status.color.clone(), rows: [] }) }
+        groups[at].rows.push(row.clone())
+    }
+    groups.retain({ g => !g.rows.is_empty() })
+    for g in mut groups { g.rows.sort_by { (a: Row, b: Row) -> std.Ordering => by_due(a, b) } }
+    groups
+}
+
+/// By when it is due, and then as on the board.
+fn by_due(a: Row, b: Row) -> std.Ordering {
+    let by_day = a.due.cmp(b.due)
+    if by_day != .Equal { return by_day }
+    let by_order = a.order.cmp(b.order)
+    if by_order != .Equal { by_order } else { a.id.cmp(b.id) }
+}
+
+/// How many open tasks are in a scope.
+pub fn count(shelves: Vec<Shelf>, scope: Scope, everyone: bool, hidden: Vec<i64>) -> u64 {
+    let n: u64 = 0
+    for shelf in shelves {
+        for task in shelf.tasks {
+            let is_there = scope == .Everywhere || task.scope() == scope
+            if is_there && (everyone || task.is_mine) && !hidden.contains(task.id) { n += 1 }
+        }
+    }
+    n
+}

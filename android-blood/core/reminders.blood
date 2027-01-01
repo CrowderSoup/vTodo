@@ -1,54 +1,44 @@
 /// A notification when one of the person's tasks with a time comes due.
 namespace phone
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Reminder {
     pub task: i64
     pub title: str
     pub place: str
     /// Minutes since the start of 1970 on the phone's own clock. The phone knows which moment that is.
     pub at: i64
+    /// Said instead of the time: why the task couldn't be ticked off.
+    pub trouble: str = ""
 }
 
 @derive(Eq, Show)
 pub struct Reminders {
-    /// Alarms to set.
-    pub coming: Vec<Reminder>
-    /// Came due while the phone was off or hadn't heard of the task: to show now.
-    pub late: Vec<Reminder>
+    /// When the next one comes due, in the same minutes. One alarm is enough: when it rings, the phone asks again.
+    pub next: Option<i64> = .None
+    /// Came due just now, or while the phone was off or hadn't heard of the task. The phone shows each of them once.
+    pub due: Vec<Reminder> = []
+    /// Every task that may have a notification. Any other notification can go.
+    pub open: Vec<i64> = []
 }
 
 /// How late a reminder still comes, in minutes. After that the task is only overdue.
 const LATE: i64 = 30
 
-/// Android allows an app 500 alarms. The later ones get theirs after another sync, long before they are due.
-const MOST: u64 = 100
-
-/// `shown` are the reminders that the person has seen.
-pub fn reminders(shelves: Vec<Shelf>, now: Now, shown: Vec<Reminder>) -> Reminders {
-    let coming: Vec<Reminder> = []
-    let late: Vec<Reminder> = []
+/// `hidden` are tasks that the person has ticked off already, and `refused` one that the server didn't let them, with the reason.
+pub fn reminders(shelves: Vec<Shelf>, now: Now, hidden: Vec<i64>, refused: Option<(i64, str)>) -> Reminders {
+    let r = Reminders {}
     for shelf in shelves {
         for task in shelf.tasks {
-            if !task.is_mine { continue }
+            if !task.is_mine || hidden.contains(task.id) { continue }
             let .At { day, time } = task.due else { continue }
-            let r = Reminder { task: task.id, title: task.title.clone(), place: shelf.place(task), at: minutes(day, time) }
-            if r.at > now.minutes() { coming.push(move r) } else if r.at > now.minutes() - LATE && !was_shown(r, shown) { late.push(move r) }
+            let at = minutes(day, time)
+            let trouble = match refused { .Some((id, why)) => if id == task.id { "Couldn't mark it done. $why" } else { "" }, .None => "" }
+            r.open.push(task.id)
+            if at > now.minutes() && at < (r.next ?? std.i64.MAX) { r.next = .Some(at) }
+            let is_due = at <= now.minutes() && at > now.minutes() - LATE
+            if is_due || !trouble.is_empty() { r.due.push(Reminder { task: task.id, title: task.title.clone(), place: shelf.place(task), at, trouble }) }
         }
     }
-    coming.sort_by(soonest)
-    late.sort_by(soonest)
-    if coming.len() > MOST { coming.truncate(MOST) }
-    Reminders { coming, late }
-}
-
-priv fn soonest(a: Reminder, b: Reminder) -> std.Ordering {
-    let by_time = a.at.cmp(b.at)
-    if by_time != .Equal { by_time } else { a.task.cmp(b.task) }
-}
-
-/// The same task at another time is a new reminder: a repeating task comes back.
-priv fn was_shown(r: Reminder, shown: Vec<Reminder>) -> bool {
-    for s in shown { if s.task == r.task && s.at == r.at { return true } }
-    false
+    r
 }

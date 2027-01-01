@@ -1,0 +1,182 @@
+/// The pieces that the pages are made of.
+namespace screens
+
+/// A finger needs this much room.
+const TOUCH: f32 = 48.0
+
+/// Something short with a round border. With a message it can be touched.
+struct Chip {
+    text: str
+    tone: Tone = .Plain
+    icon: Option<Icon> = .None
+    /// An icon after the words, such as the cross that takes a tag away.
+    after: Option<Icon> = .None
+    dot: Option<ui.Color> = .None
+    msg: Option<Msg> = .None
+    /// What a screen reader says instead of the text.
+    says: str = ""
+}
+
+@derive(Copy, Eq)
+enum Tone { Plain, Chosen, Danger, Today, Bare }
+
+/// How large chips are: small ones on a list's rows, large ones to choose with.
+@derive(Copy)
+struct ChipSize { height: f32, side: f32, type: f32, gap: f32 }
+
+fn small_chips(l: Look) -> ChipSize { ChipSize { height: l.type.tiny + 14.0, side: 9.0, type: l.type.tiny, gap: 6.0 } }
+
+/// As high as a finger needs beside the card's own edges.
+fn medium_chips(l: Look) -> ChipSize { ChipSize { height: l.type.small + 23.0, side: 12.0, type: l.type.small, gap: 7.0 } }
+
+fn large_chips(l: Look) -> ChipSize { ChipSize { height: l.type.text + 21.0, side: 14.0, type: l.type.text, gap: 8.0 } }
+
+priv fn chip_width(c: Chip, size: ChipSize, mut v: ui.View<Msg>) -> f32 {
+    let w = v.measure_text(c.text, ui.Font.sized(size.type, ui.FACE_SEMIBOLD))
+    if c.tone != .Bare { w += size.side * 2.0 }
+    if c.icon.is_some() { w += size.type + 5.0 }
+    if c.dot.is_some() { w += size.type * 0.66 + 5.0 }
+    if c.after.is_some() { w += size.type + 5.0 }
+    std.f32.ceil(w) + 1.0
+}
+
+/// Chips beside each other, on as many lines as they need.
+fn draw_chips(chips: Vec<Chip>, key: str, width: f32, size: ChipSize, l: Look, mut v: ui.View<Msg>) {
+    let widths = [std.num.min<f32>(width, chip_width(c, size, mut v)) for c in chips]
+    let lines = lines_of(widths, width, size.gap)
+    v.col(key, ui.Box { gap: size.gap }) { mut v =>
+        for at in 0..lines.len() {
+            v.row_ix(at, ui.Box { gap: size.gap, align: .Center }) { mut v => for i in lines[at].0..lines[at].1 { draw_chip(chips[i], i, widths[i], size, l, mut v) } }
+        }
+    }
+}
+
+/// Which things go on each line: from the first number up to the second.
+fn lines_of(widths: Vec<f32>, width: f32, gap: f32) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        if i > from && used + gap + widths[i] > width {
+            lines.push((from, i))
+            from = i
+            used = widths[i]
+        } else {
+            used += if i > from { gap + widths[i] } else { widths[i] }
+        }
+    }
+    if from < widths.len() { lines.push((from, widths.len())) }
+    lines
+}
+
+priv fn draw_chip(c: Chip, at: u64, width: f32, size: ChipSize, l: Look, mut v: ui.View<Msg>) {
+    let (back, ink) = match c.tone {
+        .Plain => (l.line_soft, l.ink_soft),
+        .Chosen => (l.teal_soft, l.teal_strong),
+        .Danger => (l.danger_soft, l.danger),
+        .Today => (l.marigold_soft, l.marigold_ink),
+        .Bare => (ui.Color.clear(), l.ink_subtle),
+    }
+    let side = if c.tone == .Bare { 0.0 } else { size.side }
+    let shape = v.style(ui.Style { bg: .Some(back), pressed_bg: .Some(ui.Color.over_srgb(back, ink, 0.14)), corners: .Capsule, pad: ui.Insets.xy(side, 0.0) })
+    let words = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size.type, ui.FACE_SEMIBOLD) })
+    v.row_at("chip", at, ui.Box { w: .Fixed(width), h: .Fixed(size.height), gap: 5.0, align: .Center, style: shape }) { mut v =>
+        if c.msg is .Some(msg) {
+            v.on_click(msg.clone())
+            v.describe_label(if c.says.is_empty() { c.text } else { c.says })
+        }
+        if c.icon is .Some(icon) { draw_icon(mut v, "icon", icon, size.type, ink) }
+        if c.dot is .Some(dot) { draw_dot(dot, size.type * 0.66, mut v) }
+        v.text_box("text", c.text, .Fill, .Hug, words)
+        if c.after is .Some(icon) { draw_icon(mut v, "after", icon, size.type, ink) }
+    }
+}
+
+fn draw_dot(ink: ui.Color, size: f32, mut v: ui.View<Msg>) {
+    let dot = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+    v.rect("dot", ui.Box { w: .Fixed(size), h: .Fixed(size), style: dot })
+}
+
+/// A round button with an icon. `says` is for a screen reader.
+fn draw_round(key: str, icon: Icon, says: str, l: Look, mut v: ui.View<Msg>, move msg: Msg) {
+    let shape = v.style(ui.Style { bg: .Some(l.card), pressed_bg: .Some(l.line_soft), border: .Some(l.line), border_w: 1.0, corners: .Circle })
+    v.row(key, ui.Box { w: .Fixed(TOUCH - 4.0), h: .Fixed(TOUCH - 4.0), align: .Center, justify: .Center, style: shape }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(says)
+        draw_icon(mut v, "icon", icon, 21.0, l.ink)
+    }
+}
+
+/// A button that is only a word. Without a background of its own it would get the package's dark one.
+fn word_button(ink: ui.Color, l: Look, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), pressed_bg: .Some(ink.with_alpha(0.12)), color: .Some(ink), radius: 12.0,
+        font: ui.Font.sized(l.type.text, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 14.0),
+    })
+}
+
+fn full_button(back: ui.Color, ink: ui.Color, l: Look, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(back), pressed_bg: .Some(ui.Color.over_srgb(back, ink, 0.18)), color: .Some(ink), corners: .Capsule,
+        font: ui.Font.aligned(l.type.title, ui.FACE_SEMIBOLD, .Center), pad: ui.Insets.xy(18.0, 12.0),
+    })
+}
+
+fn text_style(ink: ui.Color, size: f32, face: u8, mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, face) }) }
+
+fn card_style(l: Look, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(l.card), border: .Some(l.line), border_w: 1.0, radius: 18.0, clip_children: true })
+}
+
+fn draw_line(key: str, l: Look, mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(l.line) })
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: line })
+}
+
+fn draw_label(text: str, l: Look, mut v: ui.View<Msg>) {
+    v.text("label", text, text_style(l.ink_soft, l.type.small, ui.FACE_SEMIBOLD, mut v))
+    v.describe_heading()
+}
+
+/// What went wrong, and what worked. Both stay until the person hides them or does something else.
+fn draw_messages(app: App, l: Look, mut v: ui.View<Msg>) {
+    if app.phone.problem is .Some(why) { draw_strip("problem", why, l.danger_soft, l.danger, .HideProblem, l, mut v) }
+    if app.phone.notice is .Some(words) { draw_strip("notice", words, l.teal_soft, l.teal_strong, .HideNotice, l, mut v) }
+}
+
+priv fn draw_strip(key: str, text: str, back: ui.Color, ink: ui.Color, move hide: Msg, l: Look, mut v: ui.View<Msg>) {
+    let strip = v.style(ui.Style { bg: .Some(back), radius: 14.0, pad: ui.Insets { left: 16.0, top: 2.0, right: 4.0, bottom: 2.0 } })
+    let words = text_style(ink, l.type.text, ui.FACE_MEDIUM, mut v)
+    let button = word_button(ink, l, mut v)
+    v.row(key, ui.Box { align: .Center, gap: 8.0, style: strip }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, words)
+        v.describe_live_polite()
+        v.button_box("hide", "Hide", .Hug, .Fixed(TOUCH), button, move hide)
+    }
+}
+
+/// The chip for a field's value. Beside the field's name it says only the value.
+fn field_chip(s: phone.Shown, app: App, is_named: bool, l: Look) -> Chip {
+    let entry = phone.Entry { name: s.field.name.clone(), text: s.text.clone() }
+    let filter = phone.Filter.Field(entry)
+    Chip {
+        text: if is_named { s.text.clone() } else { s.words() },
+        tone: if app.query.has(filter) { .Chosen } else if s.field.ask_reason { .Today } else { .Plain },
+        dot: if s.color.is_empty() { .None } else { .Some(named_color(s.color, l)) },
+        icon: if s.field.kind == "person" { .Some(.User) } else { .None },
+        msg: .Some(.Toggle(filter)),
+    }
+}
+
+fn due_tone(due: phone.Due, today: phone.Day) -> Tone {
+    match due.day() {
+        .Some(day) => if day.number < today.number { .Danger } else if day == today { .Today } else { .Plain },
+        .None => .Plain,
+    }
+}
+
+test "things that don't fit go on the next line, and one that is too wide has its own" {
+    assert lines_of([40.0, 40.0, 40.0], 100.0, 10.0) == [(0u64, 2u64), (2, 3)]
+    assert lines_of([300.0, 10.0], 100.0, 10.0) == [(0u64, 1u64), (1, 2)]
+    assert lines_of([], 100.0, 10.0).is_empty()
+}

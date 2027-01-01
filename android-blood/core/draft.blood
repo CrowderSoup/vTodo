@@ -1,0 +1,191 @@
+/// A task while the person writes it, and what of it the server has to hear.
+namespace phone
+
+/// Where a task is: in a project, or else in the workspace's Inbox.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub space: i64
+    pub project: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Draft {
+    /// The task as it was when the person began to change it. A new task has none.
+    pub before: Option<Task> = .None
+    pub place: Place
+    pub title: str = ""
+    pub notes: str = ""
+    pub due: Due = .Someday
+    pub tags: Vec<str> = []
+    pub repeats: Option<Repeat> = .None
+    pub assignee: Option<i64> = .None
+    pub fields: Vec<Entry> = []
+    /// What the person wrote just now about why a field has its value.
+    pub reasons: Vec<Entry> = []
+}
+
+pub fn Draft.of(task: Task) -> Draft {
+    Draft {
+        before: .Some(task.clone()), place: Place { space: task.space, project: task.project }, title: task.title.clone(), notes: task.notes.clone(),
+        due: task.due, tags: task.tags.clone(), repeats: task.repeats, assignee: task.assignee, fields: task.fields.clone(),
+    }
+}
+
+/// Where a new task goes: where the person is looking if they may write there, or else to their own Inbox.
+pub fn place_for(shelves: Vec<Shelf>, scope: Scope) -> Place {
+    for shelf in shelves {
+        if !shelf.space.can_write { continue }
+        match scope {
+            .Inbox(space) => if space == shelf.space.id { return Place { space } },
+            .Project(id) => if shelf.project(id) is .Some(_) { return Place { space: shelf.space.id, project: .Some(id) } },
+            .Everywhere => {},
+        }
+    }
+    for shelf in shelves { if shelf.is_personal() { return Place { space: shelf.space.id } } }
+    Place { space: 0 }
+}
+
+/// Empty text takes the entry away.
+priv fn set(mut entries: Vec<Entry>, name: str, text: str) {
+    entries.retain({ e => e.name != name })
+    if !text.trim().is_empty() { entries.push(Entry { name: name.clone(), text: text.clone() }) }
+}
+
+pub fn Draft.set_field(mut d: Draft, name: str, text: str) { set(mut d.fields, name, text) }
+
+pub fn Draft.set_reason(mut d: Draft, name: str, text: str) { set(mut d.reasons, name, text) }
+
+/// A day that is taken away takes the time along.
+pub fn Draft.set_day(mut d: Draft, day: Option<Day>) {
+    d.due = match (day, d.due) {
+        (.None, _) => .Someday,
+        (.Some(day), .At { time, .. }) => .At { day, time },
+        (.Some(day), _) => .On(day),
+    }
+}
+
+pub fn Draft.set_time(mut d: Draft, time: Option<Time>) {
+    let .Some(day) = d.due.day() else { return }
+    d.due = match time { .Some(time) => .At { day, time }, .None => .On(day) }
+}
+
+/// Adds what is between the commas, without what is there already.
+pub fn Draft.add_tags(mut d: Draft, typed: str) {
+    for part in typed.split(",") {
+        let tag = part.trim()
+        if !tag.is_empty() && !d.tags.any({ t => t.lower() == tag.lower() }) { d.tags.push(tag) }
+    }
+}
+
+/// Tags that other tasks have and that go on from what is typed.
+pub fn suggested_tags(shelves: Vec<Shelf>, taken: Vec<str>, typed: str) -> Vec<str> {
+    let start = typed.trim().lower()
+    let found: Vec<str> = []
+    for shelf in shelves {
+        for task in shelf.tasks {
+            for tag in task.tags {
+                let low = tag.lower()
+                if taken.any({ t => t.lower() == low }) || found.any({ t => t.lower() == low }) || !low.contains(start) { continue }
+                found.push(tag.clone())
+            }
+        }
+    }
+    found.sort_by { (a: str, b: str) -> std.Ordering => a.lower().cmp(b.lower()) }
+    found
+}
+
+/// What the task had in this field when the person began.
+pub fn Draft.field_before(d: Draft, name: str) -> str { match d.before { .Some(task) => text_of(task.fields, name), .None => "" } }
+
+/// Why it can't be saved yet.
+pub fn Draft.problem(d: Draft, shelf: Shelf) -> Option<str> {
+    if d.title.trim().is_empty() { return .Some("A task needs a title.") }
+    for field in shelf.fields {
+        let now = text_of(d.fields, field.name)
+        let is_new = !now.is_empty() && now.lower() != d.field_before(field.name).lower()
+        if field.ask_reason && is_new && text_of(d.reasons, field.name).is_empty() {
+            return .Some("Say why you set ${field.name}: what do you need from $now?")
+        }
+    }
+    .None
+}
+
+pub fn Draft.is_changed(d: Draft) -> bool {
+    match d.before {
+        .Some(task) => d != Draft.of(task),
+        .None => !d.title.is_empty() || !d.notes.is_empty(),
+    }
+}
+
+/// Only what the person changed, so that what others changed meanwhile stays.
+fn Draft.body(d: Draft, shelf: Shelf) -> str {
+    let old = match d.before { .Some(task) => Draft.of(task), .None => Draft { place: d.place } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if d.title != old.title { w.key("title"); w.str(d.title.trim()) }
+    if d.notes != old.notes { w.key("notes"); w.str(d.notes) }
+    d.write_due(old, mut w)
+    if d.tags != old.tags {
+        w.key("tags")
+        w.begin_array()
+        for tag in d.tags { w.str(tag) }
+        w.end_array()
+    }
+    if d.before is .None && d.place.project is .Some(id) { w.key("project"); w.i64(id) }
+    d.write_assignee(old, shelf, mut w)
+    d.write_fields(old, shelf, mut w)
+    w.end_object()
+    w.finish()
+}
+
+priv fn Draft.write_due(d: Draft, old: Draft, mut w: std.json.Writer) {
+    if d.due.day() != old.due.day() {
+        w.key("due_date")
+        match d.due.day() { .Some(day) => w.str(day.text()), .None => w.null() }
+    }
+    if d.due.time() != old.due.time() {
+        w.key("due_time")
+        match d.due.time() { .Some(time) => w.str(time.text()), .None => w.null() }
+    }
+    if d.repeats == old.repeats { return }
+    w.key("recurrence_days")
+    match d.repeats {
+        .Some(r) => {
+            w.i64(r.days)
+            w.key("recurrence_from")
+            w.str(if r.from_due { "due_date" } else { "completion" })
+        },
+        .None => w.null(),
+    }
+}
+
+/// A new task may have moved to a workspace where this person isn't.
+priv fn Draft.write_assignee(d: Draft, old: Draft, shelf: Shelf, mut w: std.json.Writer) {
+    if d.assignee == old.assignee { return }
+    match d.assignee {
+        .Some(id) => if shelf.people.any({ p => p.id == id }) { w.key("assignee"); w.i64(id) },
+        .None => { w.key("assignee"); w.null() },
+    }
+}
+
+/// A new task may have moved to a workspace that doesn't have these fields.
+priv fn Draft.write_fields(d: Draft, old: Draft, shelf: Shelf, mut w: std.json.Writer) {
+    let changed = [f.name.clone() for f in shelf.fields if text_of(d.fields, f.name) != text_of(old.fields, f.name)]
+    if !changed.is_empty() {
+        w.key("custom_fields")
+        w.begin_object()
+        for name in changed {
+            w.key(name)
+            let text = text_of(d.fields, name)
+            if text.is_empty() { w.null() } else { w.str(text.trim()) }
+        }
+        w.end_object()
+    }
+    let why = [r.clone() for r in d.reasons if shelf.fields.any({ f => f.name == r.name && f.ask_reason })]
+    if !why.is_empty() {
+        w.key("field_reasons")
+        w.begin_object()
+        for r in why { w.key(r.name); w.str(r.text.trim()) }
+        w.end_object()
+    }
+}

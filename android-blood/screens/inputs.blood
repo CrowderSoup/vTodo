@@ -1,0 +1,182 @@
+/// What the person types. Android's own text field does the typing; these are the texts that it changes.
+namespace screens
+
+@derive(Eq)
+pub enum Input {
+    Search
+    Token
+    Title
+    Notes
+    Tag
+    /// How many days between two times of a repeating task.
+    Days
+    Field(str)
+    /// Why a field has its value.
+    Reason(str)
+}
+
+/// A text with the cursor in it.
+pub struct Typed {
+    pub input: Input
+    pub text: str = ""
+    pub selection: ui.doc.Selection = ui.doc.Selection {}
+    /// Goes up when the app changes the text itself, so that Android knows that its own is old.
+    pub revision: u64 = 0
+}
+
+fn Input.key(i: Input) -> str {
+    match i {
+        .Search => "search",
+        .Token => "token",
+        .Title => "title",
+        .Notes => "notes",
+        .Tag => "tag",
+        .Days => "days",
+        .Field(name) => "field $name",
+        .Reason(name) => "reason $name",
+    }
+}
+
+/// Where the input is on the screen: in a box called "input" with the key of its own.
+pub fn Input.id(i: Input) -> ui.Id {
+    let page = ui.key("root").child("page")
+    match i {
+        .Search => page.child("search-box").child(i.key()),
+        .Token => page.child("sign-in").child("token-box").child(i.key()),
+        .Title => page.child("write").child("title-box").child(i.key()),
+        .Notes => page.child("write").child("notes-box").child(i.key()),
+        _ => page.child("write").child("card").child("${i.key()} room").child("${i.key()} box").child(i.key()),
+    }
+}
+
+/// How Android's keyboard and text field are for it.
+pub fn Input.keyboard(i: Input, kind: str) -> ui.Keyboard {
+    match i {
+        .Search => .Search,
+        .Token => .Password,
+        .Title | .Notes => .Message,
+        .Tag => .Plain,
+        .Days => .Number,
+        .Field(_) => if kind == "number" { .Decimal } else { .Text },
+        .Reason(_) => .Text,
+    }
+}
+
+/// The inputs that the page has, each with the kind of its field or the question it answers.
+pub fn App.inputs_shown(app: App) -> Vec<(Input, str)> {
+    if app.door != .Inside { return [(.Token, "")] }
+    match app.page() {
+        .List => [(.Search, "")],
+        .Task(_) => [],
+        .Write => {
+            let shown: Vec<(Input, str)> = [(.Title, ""), (.Notes, ""), (.Tag, ""), (.Days, "")]
+            let .Some(shelf) = app.phone.shelf(app.draft.place.space) else { return shown }
+            for f in shelf.fields {
+                shown.push((.Field(f.name.clone()), f.kind.clone()))
+                shown.push((.Reason(f.name.clone()), app.question(f)))
+            }
+            shown
+        },
+    }
+}
+
+/// The size and the face of its letters.
+pub fn Input.letters(i: Input, type: Type) -> ui.Font {
+    let (size, face) = match i {
+        .Search | .Token => (type.title, ui.FACE_REGULAR),
+        .Title => (type.large + 2.0, ui.FACE_BOLD),
+        .Notes => (type.read, if type.has_literata { READ } else { ui.FACE_REGULAR }),
+        _ => (type.text, ui.FACE_REGULAR),
+    }
+    ui.Font { line_height: std.f32.ceil(size * 1.4), ..ui.Font.sized(size, face) }
+}
+
+/// What an empty one says.
+pub fn Input.hint(i: Input, kind: str) -> str {
+    match i {
+        .Search => "Words, or #number",
+        .Token => "API token",
+        .Title => "What needs doing?",
+        .Notes => "Markdown works: lists, links, and - [ ] checkboxes",
+        .Tag => "Add a tag",
+        .Days => "Days, such as 3",
+        .Field(_) => if kind == "number" { "A number" } else { "Text" },
+        .Reason(_) => kind.clone(),
+    }
+}
+
+pub fn App.typed(app: App, input: Input) -> Typed {
+    for t in app.inputs { if t.input == input { return t.clone() } }
+    Typed { input: input.clone() }
+}
+
+/// The person typed this.
+pub fn App.type_in(mut app: App, input: Input, text: str, selection: ui.doc.Selection) {
+    let now = app.typed(input)
+    app.inputs.retain({ t => t.input != input })
+    app.inputs.push(Typed { input: input.clone(), text: text.clone(), selection, revision: now.revision })
+    app.take_typed(input, text)
+}
+
+/// A screen reader types the whole text at once.
+pub fn App.dictate(mut app: App, input: Input, text: str) {
+    app.set_text(input, text)
+    app.take_typed(input, text)
+}
+
+/// The app itself changes the text.
+fn App.set_text(mut app: App, input: Input, text: str) {
+    let now = app.typed(input)
+    app.inputs.retain({ t => t.input != input })
+    let end = ui.doc.Selection { anchor: text.len(), caret: text.len() }
+    app.inputs.push(Typed { input: input.clone(), text: text.clone(), selection: end, revision: now.revision + 1 })
+}
+
+priv fn App.take_typed(mut app: App, input: Input, text: str) {
+    match input {
+        .Search => {
+            app.query.words = text.clone()
+            app.arrange()
+        },
+        .Title => {
+            app.draft.title = text.replace("\n", " ")
+            if text.contains("\n") { app.set_text(.Title, app.draft.title.clone()) }
+        },
+        .Notes => { app.draft.notes = text.clone() },
+        .Tag => if text.ends_with(",") || text.ends_with("\n") { app.add_typed_tag() },
+        .Days => app.repeat_every(days_in(text)),
+        .Field(name) => app.draft.set_field(name, text),
+        .Reason(name) => app.draft.set_reason(name, text),
+        .Token => {},
+    }
+}
+
+/// A number of days that the server takes, or 0.
+priv fn days_in(text: str) -> i64 {
+    let days = try { std.num.parse_i64(text.trim())? } catch { std.Malformed | std.Overflow => 0 }
+    if days >= 1 && days <= 32767 { days } else { 0 }
+}
+
+/// A tag that is typed but not yet added.
+fn App.add_typed_tag(mut app: App) {
+    app.draft.add_tags(app.typed(.Tag).text)
+    app.set_text(.Tag, "")
+}
+
+/// Return on the keyboard.
+pub fn App.submit(mut app: App, input: Input) {
+    match input {
+        .Tag => app.add_typed_tag(),
+        .Token => app.sign_in_with_token(),
+        _ => {},
+    }
+}
+
+fn draw_input(app: App, input: Input, kind: str, label: str, height: f32, l: Look, mut v: ui.View<Msg>) {
+    let t = app.typed(input)
+    let shown = if input == .Token { "•".repeat(t.text.len()) } else { t.text.clone() }
+    let font = input.letters(l.type)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(if t.text.is_empty() { l.ink_subtle } else { l.ink }), pad: ui.Insets.xy(0.0, 8.0), font })
+    let spec = ui.FieldSpec { h: .Fixed(height), font: .Some(font), style }
+    v.platform_field_with_hint(input.key(), label, input.hint(kind), shown, t.selection, t.revision, input == .Notes || input == .Title, spec)
+}
