@@ -63,73 +63,9 @@ Connected apps with live refresh tokens are listed under **Settings → General 
 
 ## Android
 
-`android/` is a Kotlin app for a home-screen widget. The website stays the source of truth. Sign in with Antigen, or paste the API token from Settings → API token. Either way the app stores its API token in the Android Keystore and syncs open tasks (`GET /api/v1/tasks/?open=true`: not archived, not completed, not in a done status) into a local database. If the server rejects the token (it was revoked or regenerated), the app signs itself out and clears that database. The Today screen and the Today widget list open tasks that are overdue or due today. Open lists every task that is not done. Each row shows the status, tags, and, when one is set, how often the task repeats. Open a task to read its notes, change its status, or edit the title, notes, due date, due time, repeat, and tags. Remove deletes the task on the website. Notes use the same Markdown as the website, including lists, links, and checkboxes. Checking one off, or moving it to a completed status, calls `POST /api/v1/tasks/{id}/move/` so recurrence still runs on the server.
+`android/` is the app for Android 9 and newer, with a Today widget and reminders. Sign in with Antigen, or paste an API token from Settings → API. The app keeps its token in the Android Keystore and a copy of your open tasks on the phone. My work lists what is overdue, due today and coming up, and All tasks the rest. You can add, change, move, finish and remove tasks. What you tick off without a connection is sent later. If the server rejects the token, the app signs itself out and removes its copy.
 
-The launcher icon is `worker/static/logo.png`. Colors come from `worker/static/vendor/vsuite-theme/tokens.css`. The Android build copies both, so the app does not keep a second copy. The widget list scrolls on Android 12 and newer.
-
-A debug build needs a JDK, the Android SDK, and a device or emulator:
-
-```bash
-cd android
-./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-Open the app once, enter the server URL, and sign in with Antigen. Pasting an API token still works. Then long-press the home screen and add the vtodo Today widget. The widget refreshes when you open the app, when you check a task off, and about every 30 minutes. `http://` server URLs only work for a machine on your local network (a private or Tailscale address, `localhost`, a name without a dot, or a `.local`, `.lan`, `.home.arpa`, or `.internal` name), because the API token goes in every request. A server on the internet needs `https://`. A self-signed HTTPS certificate is not.
-
-`android/app/debug.keystore` (alias `androiddebugkey`, password `android`) is committed so local debug builds are reproducible. Its password is public, so anyone can sign an APK with it. Do not hand out debug builds.
-
-Release builds use a key that is never committed. Create one once and keep a backup, because an installed app only accepts updates signed with the same key:
-
-```bash
-keytool -genkeypair -v -keystore vtodo-release.jks -alias vtodo \
-  -keyalg RSA -keysize 4096 -validity 10000
-keytool -list -v -keystore vtodo-release.jks -alias vtodo
-```
-
-To build a release locally, put the key in `~/.gradle/gradle.properties`:
-
-```properties
-VTODO_RELEASE_KEYSTORE=/path/to/vtodo-release.jks
-VTODO_RELEASE_KEYSTORE_PASSWORD=...
-VTODO_RELEASE_KEY_ALIAS=vtodo
-VTODO_RELEASE_KEY_PASSWORD=...
-```
-
-Pushing a change under `android/` runs the Android workflow. It always runs the unit tests and a debug build. With the repository secrets `VTODO_RELEASE_KEYSTORE_BASE64` (the output of `base64 -w0 vtodo-release.jks`), `VTODO_RELEASE_KEYSTORE_PASSWORD`, `VTODO_RELEASE_KEY_ALIAS`, and `VTODO_RELEASE_KEY_PASSWORD` set, it also builds a signed `vtodo.apk` and attaches it to the run:
-
-```bash
-adb install -r vtodo.apk
-```
-
-A phone that has the old debug-signed build has to uninstall it first, because the signature changed. The phone only holds a copy of the website's data, so sign in again afterwards.
-
-### Reminders at a task's due time
-
-When one of your open tasks has a due date and a due time, the phone notifies you at that time, by the phone's clock. Tap the notification to open the task. **Done** completes it the same way checking it off does, so a repeating task comes back with its next due date and its next reminder. If that fails (no connection, say), the notification comes back with the reason.
-
-The phone sets the alarms itself from the tasks it last synced (`notify/`). Nothing is pushed from the server, so a time added or changed on the website only counts once the phone syncs: when you open the app, or within about 30 minutes in the background. A reminder that came due in the last 30 minutes before a sync, or while the phone was off, shows right away, marked "Was due". Older ones are just overdue on Today. Alarms are set again after a reboot, an app update, and a clock or time zone change.
-
-Only tasks that are yours (My work) remind you. Android 13 and newer ask for permission to notify after the first sign-in; turn them on later under the phone's settings for vTodo. Exact timing uses `USE_EXACT_ALARM`, which is fine for an APK you install yourself but needs a policy review on Google Play.
-
-### Links open the app (App Links)
-
-A `https://vtodo.crowdersoup.com` link to My work, the board, the list, the calendar, a project or a workspace opens the app instead of the browser, and a link with `?task=<id>` opens that task. Sign-in, OAuth (`/o/`), the API and Settings stay in the browser. A task opens only when the phone is signed in to the server the link points at, and only if it's synced to the phone (open tasks); otherwise the app opens on its task list.
-
-Android checks this when the app is installed, against `/.well-known/assetlinks.json`. `ANDROID_APP_LINK_FINGERPRINTS` in `worker/production.json` is the SHA-256 fingerprint of the release key, comma-separated if there's more than one:
-
-```bash
-keytool -list -v -keystore vtodo-release.jks -alias vtodo | grep SHA256
-```
-
-Never add the committed debug key's fingerprint. Unset, the file is a 404 and links stay in the browser. To check a phone, reinstall the release APK, then:
-
-```bash
-adb shell pm get-app-links com.crowdersoup.vtodo     # vtodo.crowdersoup.com: verified
-adb shell pm verify-app-links --re-verify com.crowdersoup.vtodo   # after changing the fingerprint
-```
-
-The host is in `AndroidManifest.xml`. A self-hosted server on another host needs its own build with that host, so its links stay in the browser.
+Each push that changes `android/` builds a signed `vtodo.apk`, attached to the run. [android/README.md](android/README.md) has how it is put together, how to build it, and the secrets that the build needs.
 
 ## License
 
