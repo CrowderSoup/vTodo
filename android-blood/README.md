@@ -14,6 +14,9 @@ Written anew from what the app should do, not translated from `android/`. That a
 `./build.sh` makes `build/vtodo-blood.apk`, and says what it needs. It has to run on x86 Linux. The app is called
 `com.crowdersoup.vtodo.blood` for now, so it can be on a phone next to the one in `android/`.
 
+Every push that changes something here builds it on Forgejo too (`.forgejo/workflows/android-blood.yml`), which attaches the APK
+to the run as `vtodo-blood-apk`. It is signed with the public debug key: for trying it out, not for a release.
+
 Look at a picture after changing a screen: the tests know where things are, not whether anyone can read them.
 
     blood check && blood lint && blood test phone screens
