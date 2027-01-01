@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 
 /** One request over HTTPS, and its answer. */
 final class Server {
-    static final String ADDRESS = "https://todo.crowder.cloud";
+    static final String ADDRESS = Made.SERVER;
 
     static final class Answer {
         final int status;

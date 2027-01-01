@@ -4,13 +4,16 @@
 # With VTODO_RELEASE_KEYSTORE (a file), VTODO_RELEASE_KEYSTORE_PASSWORD, VTODO_RELEASE_KEY_ALIAS and VTODO_RELEASE_KEY_PASSWORD it is the
 # real app, com.crowdersoup.vtodo. Without them it is signed with the public debug key and has another ID, so both can be on one phone.
 # VTODO_SENTRY_DSN is where crashes and timings are sent. Without it nothing is.
+# VTODO_SERVER is another server than the real one, to try the app with: http://127.0.0.1:8787 after `adb reverse tcp:8787 tcp:8787`.
 set -euo pipefail
 cd "$(dirname "$0")"
 version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
 blood=${BLOOD:-$HOME/.blood/toolchains/v$version/blood}
 tools=$ANDROID_HOME/build-tools/37.0.0
 platform=$ANDROID_HOME/platforms/android-37.0/android.jar
-number=${BUILD_NUMBER:-1}
+number=${BUILD_NUMBER:-1} name=1.0
+server=${VTODO_SERVER:-https://todo.crowder.cloud}
+id=com.crowdersoup.vtodo; [ -n "${VTODO_RELEASE_KEYSTORE:-}" ] || id=$id.blood
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}
 export PATH=$JAVA_HOME/bin:$PATH
 out=build; rm -rf $out; mkdir -p $out/{classes,apk/lib/arm64-v8a,res/drawable-nodpi,res/values,libs,java}
@@ -44,13 +47,24 @@ libraries=$(echo $out/libs/*.jar | tr ' ' :)
 "$blood" build vtodo_android --emit cdylib --target android-arm64 --release -o $out/apk/lib/arm64-v8a/libvtodo.so
 
 cp ../worker/static/logo.png $out/res/drawable-nodpi/logo.png
-echo "<resources><string name=\"reports\" translatable=\"false\">${VTODO_SENTRY_DSN:-}</string></resources>" > $out/res/values/reports.xml
+# Only a server on this machine may be asked without encryption.
+echo "<resources><bool name=\"is_local\">$([[ $server == http://127.0.0.1:* ]] && echo true || echo false)</bool></resources>" > $out/res/values/made.xml
+cat > $out/java/Made.java <<END
+package com.crowdersoup.vtodo;
+
+/** What build.sh was told. */
+final class Made {
+    static final String SERVER = "$server";
+    static final String REPORTS = "${VTODO_SENTRY_DSN:-}";
+    static final String VERSION = "$name";
+    static final boolean IS_TRIAL = $([[ $id == *.blood ]] && echo true || echo false);
+}
+END
 "$tools"/aapt2 compile --dir android/res -o $out/res.zip
 "$tools"/aapt2 compile --dir $out/res -o $out/made.zip
-id=com.crowdersoup.vtodo; [ -n "${VTODO_RELEASE_KEYSTORE:-}" ] || id=$id.blood
 # Letters are read where they lie in the APK, so they can't be packed.
 "$tools"/aapt2 link -o $out/plain.apk -I "$platform" --manifest android/AndroidManifest.xml $out/res.zip $out/made.zip -A android/assets -0 ttf \
-  --java $out/java --min-sdk-version 28 --target-sdk-version 36 --version-code "$number" --version-name "1.0 ($number)" --rename-manifest-package $id
+  --java $out/java --min-sdk-version 28 --target-sdk-version 36 --version-code "$number" --version-name "$name ($number)" --rename-manifest-package $id
 
 find android/java "$host"/java $out/java -name '*.java' > $out/sources
 javac --release 17 -Xlint:-options -cp "$platform:$libraries" -d $out/classes @$out/sources

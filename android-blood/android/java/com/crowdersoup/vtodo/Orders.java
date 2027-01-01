@@ -31,6 +31,7 @@ final class Orders {
     static final int PICKED_TIME = 8;
     static final int FINISH = 9;
     static final int REFRESH = 10;
+    static final int CARET = 11;
 
     /** The screen that is there now, if any. */
     interface Screen {

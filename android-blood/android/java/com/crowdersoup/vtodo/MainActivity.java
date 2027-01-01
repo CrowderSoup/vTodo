@@ -13,8 +13,11 @@ import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Layout;
 import android.text.format.DateFormat;
 import android.view.View;
+import android.view.WindowInsets;
+import android.widget.EditText;
 
 import org.bloodlang.ui.BloodView;
 import org.json.JSONObject;
@@ -26,6 +29,8 @@ import java.time.LocalDate;
 public final class MainActivity extends Activity implements Orders.Screen {
     private BloodView view;
     private boolean hasBegun;
+    /** What decided where the caret was when Blood was last told. */
+    private String caret;
 
     /** Opens a task, or the list with 0. */
     static Intent opening(Context context, long task) {
@@ -53,6 +58,10 @@ public final class MainActivity extends Activity implements Orders.Screen {
         // From Android 15 on, apps always draw behind the system's bars.
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         setContentView(view);
+        view.getViewTreeObserver().addOnPreDrawListener(() -> {
+            tellCaret();
+            return true;
+        });
     }
 
     /** Before the first frame, because it is sent before there is a surface to draw on. */
@@ -101,6 +110,30 @@ public final class MainActivity extends Activity implements Orders.Screen {
         JSONObject clock = Orders.clock();
         Orders.put(clock, "is_dark", isDark());
         tell(Orders.CLOCK, clock);
+    }
+
+    /** The page is Blood's, but only Android's text field knows which line is being written. Scrolling by hand isn't undone: it changes none of these. */
+    private void tellCaret() {
+        if (!(view.findFocus() instanceof EditText) || ((EditText) view.findFocus()).getLayout() == null) {
+            caret = null;
+            return;
+        }
+        EditText field = (EditText) view.findFocus();
+        Layout lines = field.getLayout();
+        int line = lines.getLineForOffset(Math.max(0, field.getSelectionEnd()));
+        WindowInsets covered = view.getRootWindowInsets();
+        String now = field.getId() + " " + field.getSelectionEnd() + " " + field.length() + " " + line + " " + field.getHeight()
+                + " " + (covered == null ? 0 : covered.getSystemWindowInsetBottom());
+        if (now.equals(caret)) return;
+        caret = now;
+        int[] page = new int[2], at = new int[2];
+        view.getLocationInWindow(page);
+        field.getLocationInWindow(at);
+        float zero = at[1] - page[1] + field.getTotalPaddingTop() - field.getScrollY();
+        float density = getResources().getDisplayMetrics().density;
+        JSONObject seen = Orders.object("top", (zero + lines.getLineTop(line)) / density);
+        Orders.put(seen, "bottom", (zero + lines.getLineBottom(line)) / density);
+        tell(Orders.CARET, seen);
     }
 
     private boolean isDark() {

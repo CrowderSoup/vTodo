@@ -1,9 +1,6 @@
 package com.crowdersoup.vtodo;
 
 import android.content.Context;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
-import android.os.Bundle;
 import android.util.Log;
 
 import java.io.IOException;
@@ -29,22 +26,11 @@ final class Telemetry {
     }
 
     static void start(Context context) {
-        String address;
-        String version;
-        try {
-            PackageManager packages = context.getPackageManager();
-            Bundle data = packages.getApplicationInfo(context.getPackageName(), PackageManager.GET_META_DATA).metaData;
-            address = data == null ? null : data.getString("vtodo.reports");
-            version = packages.getPackageInfo(context.getPackageName(), 0).versionName;
-        } catch (PackageManager.NameNotFoundException e) {
-            throw new IllegalStateException(e);
-        }
-        if (address == null || address.isEmpty()) return;
-        boolean isTrial = (context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (Made.REPORTS.isEmpty()) return;
         SentryAndroid.init(context, options -> {
-            options.setDsn(address);
-            options.setRelease("vtodo-android@" + version.split(" ")[0]);
-            options.setEnvironment(isTrial ? "debug" : "production");
+            options.setDsn(Made.REPORTS);
+            options.setRelease("vtodo-android@" + Made.VERSION);
+            options.setEnvironment(Made.IS_TRIAL ? "debug" : "production");
             options.setTag("component", "android");
             options.setSendDefaultPii(false);
             options.setTracesSampleRate(1.0);
