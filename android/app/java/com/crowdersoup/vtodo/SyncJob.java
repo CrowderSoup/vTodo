@@ -6,6 +6,7 @@ import android.app.job.JobScheduler;
 import android.app.job.JobService;
 import android.content.ComponentName;
 import android.content.Context;
+import android.os.Build;
 
 /** Brings the tasks up to date every half an hour, and sends what was ticked off without a connection as soon as there is one. */
 public final class SyncJob extends JobService {
@@ -30,7 +31,8 @@ public final class SyncJob extends JobService {
     }
 
     static void stop(Context context) {
-        jobs(context).cancelAll();
+        // The Kotlin app's job is in a namespace of WorkManager's, which cancelAll leaves alone.
+        if (Build.VERSION.SDK_INT >= 34) jobs(context).cancelInAllNamespaces(); else jobs(context).cancelAll();
     }
 
     private static JobInfo.Builder job(Context context, int id) {
