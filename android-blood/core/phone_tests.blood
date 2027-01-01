@@ -1,0 +1,174 @@
+namespace phone
+
+/// A server with one workspace. Requests wait until a test answers them.
+struct Trial {
+    app: Phone = Phone {}
+    waiting: Vec<(u64, Request)> = []
+    kept: u64 = 0
+    signed_out: bool = false
+    tasks: str
+}
+
+const ONE: str = r#"[{"id":7,"title":"Water the plants","status":"todo","order":1,"due_date":"2026-11-17","due_time":null,"tags":["home"],"project":null,"is_mine":true,"recurrence_days":7,"custom_fields":{"Size":"S"},"assignee":null}]"#
+
+fn Trial.tell(mut t: Trial, move event: Event) {
+    for order in t.app.on(move event) {
+        match order {
+            .Send { ticket, request } => t.waiting.push((ticket, request.clone())),
+            .Keep => { t.kept += 1 },
+            .SignOut => { t.signed_out = true },
+        }
+    }
+}
+
+fn Trial.take(mut t: Trial, path: str) -> (u64, Request) {
+    for w in t.waiting.clone() {
+        if w.1.path.starts_with(path) {
+            t.waiting.retain({ o => o.0 != w.0 })
+            return w.clone()
+        }
+    }
+    (0, Request { path: "nobody asked for $path" })
+}
+
+fn Trial.answer(mut t: Trial, path: str, status: i64, body: str) {
+    let (ticket, _) = t.take(path)
+    assert ticket > 0
+    t.tell(.Answered { ticket, reply: .Answer { status, body: body.clone() } })
+}
+
+/// Answers all that a sync asks.
+fn Trial.sync(mut t: Trial) {
+    t.answer("/api/v1/workspaces/", 200, r#"[{"id":1,"name":"Home","kind":"personal","role":"owner","can_write":true,"can_admin":true}]"#)
+    t.answer("/api/v1/statuses/", 200, r#"[{"id":1,"name":"To Do","slug":"todo","order":1,"color":"","is_done":false},{"id":2,"name":"Done","slug":"finished","order":3,"color":"","is_done":true}]"#)
+    t.answer("/api/v1/projects/", 200, "[]")
+    let tasks = t.tasks.clone()
+    t.answer("/api/v1/tasks/", 200, tasks)
+}
+
+fn Trial.shown(t: Trial) -> Vec<str> { told(t.app.my_work(day(TODAY))) }
+
+fn synced() -> Trial {
+    let t = Trial { tasks: ONE }
+    t.tell(.Refresh)
+    t.sync()
+    t
+}
+
+test "a sync brings the tasks, and keeps them once" {
+    let t = synced()
+    assert t.shown() == ["Today: 7"]
+    assert t.kept == 1
+    assert t.waiting.len() == 0 && !t.app.is_syncing()
+}
+
+test "refreshing twice asks once" {
+    let t = Trial { tasks: ONE }
+    t.tell(.Refresh)
+    t.tell(.Refresh)
+    assert t.waiting.len() == 1
+}
+
+test "half a sync changes nothing" {
+    let t = synced()
+    t.tasks = "[]"
+    t.tell(.Refresh)
+    t.answer("/api/v1/workspaces/", 200, r#"[{"id":1}]"#)
+    t.answer("/api/v1/tasks/", 200, "[]")
+    t.answer("/api/v1/statuses/", 500, "<html>")
+    assert t.shown() == ["Today: 7"]
+    assert t.app.problem == .Some("vTodo answered with an error (500).")
+    // What is still on its way belongs to a sync that is over.
+    t.answer("/api/v1/projects/", 200, "[]")
+    assert t.kept == 1 && !t.app.is_syncing()
+}
+
+test "a task is gone as soon as it is ticked off, and the server gets this workspace's own done" {
+    let t = synced()
+    t.tell(.Finish { task: 7, key: "k1" })
+    assert t.shown().len() == 0
+    let (_, request) = t.take("/api/v1/tasks/7/move/")
+    assert request == Request { method: .Post, path: "/api/v1/tasks/7/move/", space: .Some(1), body: r#"{"new_status":"finished"}"#, key: "k1" }
+}
+
+test "a repeating task comes back with its next day" {
+    let t = synced()
+    t.tell(.Finish { task: 7, key: "k1" })
+    t.answer("/api/v1/tasks/7/move/", 200, "{}")
+    assert t.shown().len() == 0
+    t.tasks = ONE.replace("2026-11-17", "2026-11-24")
+    t.sync()
+    assert t.shown() == ["Next 7 days: 7"]
+}
+
+test "ticking twice sends once" {
+    let t = synced()
+    t.tell(.Finish { task: 7, key: "k1" })
+    t.tell(.Finish { task: 7, key: "k2" })
+    assert t.waiting.len() == 1
+}
+
+test "a tick without an answer is sent again with the same key, and then comes back with the reason" {
+    let t = synced()
+    t.tell(.Finish { task: 7, key: "k1" })
+    for _ in 0..3u64 {
+        let (ticket, request) = t.take("/api/v1/tasks/7/move/")
+        assert request.key == "k1"
+        t.tell(.Answered { ticket, reply: .Silence })
+    }
+    assert t.waiting.len() == 0
+    assert t.shown() == ["Today: 7"]
+    assert t.app.problem == .Some("Couldn't reach vTodo. Check your connection.")
+}
+
+test "a tick that is refused comes back with what the server said" {
+    let t = synced()
+    t.tell(.Finish { task: 7, key: "k1" })
+    t.answer("/api/v1/tasks/7/move/", 403, r#"{"detail":"You can't change this workspace."}"#)
+    assert t.shown() == ["Today: 7"]
+    assert t.app.problem == .Some("You can't change this workspace.")
+}
+
+test "a sync from before a tick doesn't bring the task back" {
+    let t = synced()
+    t.tell(.Refresh)
+    t.tell(.Finish { task: 7, key: "k1" })
+    t.answer("/api/v1/tasks/7/move/", 200, "{}")
+    t.sync()
+    assert t.shown().len() == 0
+    assert t.app.is_syncing()
+    t.tasks = "[]"
+    t.sync()
+    assert t.shown().len() == 0 && !t.app.is_syncing()
+}
+
+test "someone who may only read can't tick off" {
+    let t = Trial { tasks: ONE }
+    t.tell(.Refresh)
+    t.answer("/api/v1/workspaces/", 200, r#"[{"id":1,"name":"Club","kind":"shared","can_write":false}]"#)
+    t.answer("/api/v1/statuses/", 200, "[]")
+    t.answer("/api/v1/projects/", 200, "[]")
+    t.answer("/api/v1/tasks/", 200, ONE)
+    assert !t.app.my_work(day(TODAY))[0].rows[0].can_finish
+    t.tell(.Finish { task: 7, key: "k1" })
+    assert t.waiting.len() == 0
+}
+
+test "a token that the server doesn't know signs out and leaves nothing behind" {
+    let t = synced()
+    t.tell(.Refresh)
+    t.tell(.Finish { task: 7, key: "k1" })
+    t.answer("/api/v1/workspaces/", 401, r#"{"detail":"Invalid token."}"#)
+    assert t.signed_out && t.app.shelves.len() == 0
+    // The tick's answer comes after that.
+    t.answer("/api/v1/tasks/7/move/", 200, "{}")
+    assert t.waiting.len() == 0 && t.kept == 1
+}
+
+test "done and archived tasks aren't kept" {
+    let sent = r#"[{"id":1,"title":"a","status":"finished"},{"id":2,"title":"b","status":"todo","is_archived":true},{"id":3,"title":"c","status":"todo","completed_at":"2026-11-17T10:00:00Z"},{"id":4,"title":"d","status":"todo"}]"#
+    let t = Trial { tasks: sent }
+    t.tell(.Refresh)
+    t.sync()
+    assert t.shown() == ["Later: 4"]
+}

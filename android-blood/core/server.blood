@@ -1,0 +1,78 @@
+/// What the app asks the server, and how it is answered.
+namespace phone
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post }
+
+/// A request to the person's server. The phone adds the address and the token, which this package never sees.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: Method = .Get
+    pub path: str
+    /// The workspace it is about.
+    pub space: Option<i64> = .None
+    pub body: str = ""
+    /// The same change always has the same key, so the server makes it once however often it is sent.
+    pub key: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    Answer { status: i64, body: str }
+    /// Nobody answered, so nobody knows whether the server heard it.
+    Silence
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    SignedOut
+    Offline
+    Because(str)
+}
+
+pub fn Refusal.words(r: Refusal) -> str {
+    match r {
+        .SignedOut => "Sign in again.",
+        .Offline => "Couldn't reach vTodo. Check your connection.",
+        .Because(why) => why.clone(),
+    }
+}
+
+@derive(std.Json)
+struct Detail { detail: str = "" }
+
+/// The body of a good answer.
+fn Reply.good(r: Reply) -> str fails { Refusal } {
+    match r {
+        .Silence => fail Refusal.Offline,
+        .Answer { status, body } => {
+            if status >= 200 && status < 300 { return body.clone() }
+            if status == 401 { fail Refusal.SignedOut }
+            fail Refusal.Because(why(status, body))
+        }
+    }
+}
+
+/// What the server says about it, or only the number when that isn't ours to read, like a proxy's page.
+priv fn why(status: i64, body: str) -> str {
+    let plain = "vTodo answered with an error ($status)."
+    let said = try { std.json.decode<Detail>(body)? } catch { std.json.Bad { .. } => return plain }
+    if said.detail.is_empty() { plain } else { said.detail }
+}
+
+fn Reply.read<T: std.Json>(r: Reply) -> T fails { Refusal } {
+    let body = r.good()?
+    try { std.json.decode<T>(body)? } catch { std.json.Bad { .. } => fail Refusal.Because("vTodo sent something this app doesn't understand.") }
+}
+
+fn get(path: str, space: Option<i64>) -> Request { Request { path: path.clone(), space } }
+
+@derive(std.Json)
+struct Move { new_status: str }
+
+fn finish_request(task: i64, space: i64, status: str, key: str) -> Request {
+    Request {
+        method: .Post, path: "/api/v1/tasks/$task/move/", space: .Some(space),
+        body: std.json.encode<Move>(Move { new_status: status.clone() }), key: key.clone(),
+    }
+}
