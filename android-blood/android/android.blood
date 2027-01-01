@@ -1,0 +1,114 @@
+/// The functions that Android's side calls. One `Live` lasts as long as its View.
+namespace vtodo_android
+
+extern service Java {
+    fn register(vm: u64) -> i32 = "vtodo_register"
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view"
+    fn tell(text: [u8]) = "vtodo_tell"
+}
+
+struct Live {
+    app: screens.App
+    run: str = ""
+    surface: ui.android.Surface<screens.Msg>
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, _reserved: u64) -> i32 needs { Java } {
+    let version = Java.register(vm)
+    if version < 0 { version } else { Java.register_view(vm) }
+}
+
+/// Android's own saved state isn't used: what there is to keep comes with BEGIN.
+@export("blood_android_open")
+pub fn open(_saved: [u8]) -> u64 {
+    let app = screens.App.open(phone.Phone.open([]), now_at(0, 0), "")
+    std.hot.box_new<Live>(Live { app, surface: ui.android.Surface.new<screens.Msg>(1024, ui.tokens.Theme.Light) })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Live>(handle) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, data: [u8]) -> u32 {
+    provide { ui.WindowHost, ui.AndroidViewHost, Java } {
+        let .Some(live) = std.hot.try_box_take<Live>(handle) else { return 0 }
+        live.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+        live.happen(handle, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, data)
+        live.tell_java()
+        let wanted = live.surface.view_requests(handle, 0, false)
+        let _ = std.hot.try_box_put<Live>(handle, move live)
+        wanted
+    }
+}
+
+fn Live.happen(mut l: Live, handle: u64, ev: ui.engine.HostEvent, data: [u8]) needs { ui.WindowHost } {
+    if ev.kind == ui.android.EV_EXTERNAL {
+        // Java is ours, so what can't be read is a mistake in one of the two, and nothing to act on.
+        try { l.hear(ev.a, data)? } catch { std.json.Bad { .. } => return }
+        l.surface.inner.window.invalidate()
+        return
+    }
+    if ev.kind == ui.android.EV_EDGES {
+        let .Some(edges) = ui.android.Edges.decode(data) else { return }
+        let e = edges.combined()
+        l.app.edges = ui.Insets { left: e.left, top: e.top, right: e.right, bottom: e.bottom }
+        l.surface.inner.window.invalidate()
+        return
+    }
+    ui.android.route_with(mut l.surface.inner.window, mut l.app, ev, screens.draw, screens.on)
+    if ev.kind == ui.engine.EV_TICK { l.surface.frame_with(l.app, handle, screens.draw) }
+}
+
+/// What Java tells.
+fn Live.hear(mut l: Live, what: i32, data: [u8]) fails { std.json.Bad } {
+    match what {
+        BEGIN => {
+            let begin = std.json.decode_bytes<Begin>(data)?
+            let edges = l.app.edges
+            l.run = begin.run.clone()
+            l.app = screens.App.open(phone.Phone.open(phone.kept_shelves(begin.kept)), now_at(begin.day, begin.minute), begin.run)
+            l.app.edges = edges
+            l.app.dark = begin.is_dark
+            l.app.door = if begin.is_signed_in { .Inside } else { .Outside }
+            l.refresh()
+        },
+        CLOCK => {
+            let clock = std.json.decode_bytes<Clock>(data)?
+            l.app.now = now_at(clock.day, clock.minute)
+            l.app.dark = clock.is_dark
+            l.refresh()
+        },
+        REPLY => {
+            let heard = std.json.decode_bytes<Heard>(data)?
+            if heard.run != l.run { return }
+            let reply = if heard.status == 0 { phone.Reply.Silence } else { phone.Reply.Answer { status: heard.status, body: heard.body.clone() } }
+            l.app.tell(.Answered { ticket: heard.ticket, reply })
+        },
+        SIGNED_IN => {
+            l.app.door = .Inside
+            l.app.tell(.HideProblem)
+            l.refresh()
+        },
+        NOT_SIGNED_IN => {
+            let trouble = std.json.decode_bytes<Trouble>(data)?
+            l.app.door = .Outside
+            l.app.phone.problem = .Some(trouble.why.clone())
+        },
+        _ => {},
+    }
+}
+
+fn Live.refresh(mut l: Live) { if l.app.door == .Inside { l.app.tell(.Refresh) } }
+
+fn Live.tell_java(mut l: Live) needs { Java } {
+    for order in l.app.orders { Java.tell(std.json.encode<Wish>(wish_of(order, l.app, l.run))) }
+    l.app.orders.clear()
+    if l.app.opens_browser {
+        l.app.opens_browser = false
+        Java.tell(std.json.encode<Wish>(Wish { what: "browser" }))
+    }
+}

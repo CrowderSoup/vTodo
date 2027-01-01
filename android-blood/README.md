@@ -8,6 +8,12 @@ Written anew from what the app should do, not translated from `android/`. That a
 - `desk/` shows the screens on a computer with made-up tasks: `blood run desk.main`, and `desk.dark.main`. On Linux that
   needs wgpu-native v29 (see `ui`'s README). `--headless-render out.png --frames 2` makes a picture instead of a window.
 
+- `android/` is the app itself: the library that Java loads, the Java classes, the manifest. `wire.blood` has all that the
+  two tell each other.
+
+`./build.sh` makes `build/vtodo-blood.apk`, and says what it needs. It has to run on x86 Linux. The app is called
+`com.crowdersoup.vtodo.blood` for now, so it can be on a phone next to the one in `android/`.
+
 Look at a picture after changing a screen: the tests know where things are, not whether anyone can read them.
 
     blood check && blood lint && blood test phone screens
@@ -22,8 +28,9 @@ The app needs Android 9 and a 64-bit ARM processor, because Blood does.
 ## To do before it replaces `android/`
 
 - [x] My work, ticking off, reminders (what to remind of, not yet the alarms), syncing
-- [ ] The Android app around it: the activity, requests, keeping tasks on the phone
-- [ ] Signing in with Antigen or a token, signing out
+- [x] The Android app around it: the activity, requests, keeping tasks on the phone
+- [ ] Signing in with Antigen: written, opens the browser, not yet finished by anyone
+- [ ] Signing in with a token, signing out
 - [ ] A task's page: notes in Markdown, files, dependencies, fields
 - [ ] Making, changing, moving and removing a task
 - [ ] All tasks: projects, search, filters
