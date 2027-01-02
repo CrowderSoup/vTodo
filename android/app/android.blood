@@ -1,0 +1,308 @@
+/// The functions that Android's side calls. One `Live` lasts as long as its View.
+namespace vtodo_android
+
+extern service Java {
+    fn register(vm: u64) -> i32 = "vtodo_register"
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view"
+    fn tell(text: [u8]) = "vtodo_tell"
+}
+
+struct Live {
+    app: screens.App
+    run: str = ""
+    surface: ui.android.Surface<screens.Msg>
+    has_fonts: bool = false
+    /// What the phone's date picker is open for.
+    picks: screens.Dated = .Due
+    /// Whether Android's own text field lies over the page.
+    writes: bool = false
+    /// The line that is being written, from the top of what scrolls.
+    caret: Option<Caret> = .None
+    /// Whether the page still has to scroll to that line.
+    seeks: bool = false
+    /// The page as a screen reader gets it. Android asks how long it is and then for the same again.
+    told: Vec<u8> = []
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, _reserved: u64) -> i32 needs { Java } {
+    let version = Java.register(vm)
+    if version < 0 { version } else { Java.register_view(vm) }
+}
+
+/// Android's own saved state isn't used: what there is to keep comes with BEGIN.
+@export("blood_android_open")
+pub fn open(_saved: [u8]) -> u64 {
+    let app = screens.App.open(phone.Phone.open(""), now_at(0, 0), "")
+    std.hot.box_new<Live>(Live { app, surface: ui.android.Surface.new<screens.Msg>(4096, ui.tokens.Theme.Light) })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Live>(handle) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, data: [u8]) -> u32 {
+    provide { ui.WindowHost, ui.AndroidViewHost, Java } {
+        let .Some(live) = std.hot.try_box_take<Live>(handle) else { return 0 }
+        if !live.has_fonts { live.load_fonts(handle) }
+        live.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+        live.happen(handle, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, data)
+        live.tell_java()
+        let wanted = live.surface.view_requests(handle, if live.writes { 1 } else { 0 }, false)
+        if live.app.can_go_back() { wanted = wanted | ui.android.REQ_BACK }
+        let _ = std.hot.try_box_put<Live>(handle, move live)
+        wanted
+    }
+}
+
+/// The text field that Android lays over the page, or nothing when none has the keyboard.
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(live) = std.hot.try_box_take<Live>(handle) else { return 0 }
+    let size: u64 = 0
+    if live.focused() is .Some((input, kind)) { size = live.editor(input, kind).write(live.surface, input.id(), mut out) }
+    let _ = std.hot.try_box_put<Live>(handle, move live)
+    size
+}
+
+/// The page for a screen reader.
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(live) = std.hot.try_box_take<Live>(handle) else { return 0 }
+    if out.len() == 0 {
+        let none: Vec<ui.android.ReaderAction> = []
+        live.told = live.surface.project_reader(none)
+    }
+    let size = live.told.len()
+    if out.len() >= size { for i in 0..size { out[i] = live.told[i] } }
+    let _ = std.hot.try_box_put<Live>(handle, move live)
+    size
+}
+
+/// vSuite's letters. Android draws with its own when one can't be opened.
+fn Live.load_fonts(mut l: Live, handle: u64) needs { ui.WindowHost } {
+    l.has_fonts = true
+    for (face, weight) in [(ui.FACE_REGULAR, 400u16), (ui.FACE_MEDIUM, 500), (ui.FACE_SEMIBOLD, 600), (ui.FACE_BOLD, 700)] {
+        let _ = ui.android.font(handle, face, "fonts/plus_jakarta_sans.ttf", weight, false)
+    }
+    for (face, weight, is_italic) in [(screens.READ, 400u16, false), (screens.READ_BOLD, 700, false), (screens.READ_ITALIC, 400, true)] {
+        let _ = ui.android.font(handle, face, "fonts/literata.ttf", weight, is_italic)
+    }
+    l.app.type.has_literata = true
+}
+
+fn Live.happen(mut l: Live, handle: u64, ev: ui.engine.HostEvent, data: [u8]) needs { ui.WindowHost } {
+    match ev.kind {
+        ui.android.EV_EXTERNAL => {
+            // Java is ours, so what can't be read is a mistake in one of the two, and nothing to act on.
+            try { l.hear(ev.a, data)? } catch { std.json.Bad { .. } => return }
+        },
+        ui.android.EV_EDGES => {
+            let .Some(edges) = ui.android.Edges.decode(data) else { return }
+            let e = edges.combined()
+            // The keyboard comes up in steps, after the field is told of it.
+            if l.writes && e.bottom > l.app.edges.bottom { l.seeks = true }
+            l.app.edges = ui.Insets { left: e.left, top: e.top, right: e.right, bottom: e.bottom }
+        },
+        ui.android.EV_TEXT_SCALE => {
+            l.app.type = screens.Type { has_literata: l.app.type.has_literata }.scaled { sp => ui.android.scaled_size(data, sp) }
+        },
+        ui.android.EV_EDIT => if !l.edit(ev, data) { return },
+        ui.android.EV_SUBMIT => if data.len() >= 8 {
+            for (input, _) in l.app.inputs_shown() { if input.id().bits == std.bytes.load_u64_le(data, 0) { l.app.submit(input) } }
+        },
+        ui.android.EV_ACCESS => {
+            let _ = l.surface.reader_enabled(ev)
+            return
+        },
+        ui.android.EV_ACCESS_ACTION => if !l.act(ev, data) { return },
+        _ => {
+            ui.android.route(mut l.surface.inner.window, mut l.app, ev)
+            if ev.kind == ui.engine.EV_TICK { l.frame(handle) }
+            return
+        },
+    }
+    l.surface.inner.window.invalidate()
+}
+
+fn Live.frame(mut l: Live, handle: u64) needs { ui.WindowHost } {
+    l.surface.step(l.app, handle)
+    // The field has to be on the page before it can have the keyboard.
+    if l.app.focus.clone() is .Some(input) && l.surface.inner.window.rect_of(input.id()).is_some() {
+        l.app.focus = .None
+        l.surface.inner.window.input(mut l.app, .Focus { id: input.id() })
+        l.surface.inner.window.invalidate()
+    }
+    // After the step, because the keyboard has just made the page smaller or the words have made it longer.
+    if l.seeks && l.caret is .Some(caret) && l.surface.inner.window.rect_of(screens.writing_page()) is .Some(page) {
+        let gone = l.surface.inner.window.scroll_of(screens.writing_page())
+        let by = screens.scroll_to_show(page, caret.top - gone, caret.bottom - gone)
+        if by != 0.0 {
+            l.surface.inner.window.input(mut l.app, .Wheel { x: page.x + page.w / 2.0, y: page.y + page.h / 2.0, dy: by, precise: true })
+            l.surface.inner.window.invalidate()
+        }
+    }
+    l.seeks = false
+    l.writes = match l.focused() { .Some((input, _)) => l.surface.overlay(input.id()), .None => false }
+    l.surface.show(handle)
+}
+
+/// The input that has the keyboard.
+fn Live.focused(l: Live) -> Option<(screens.Input, str)> {
+    let id = l.surface.inner.window.focused()
+    if id.is_none() { return .None }
+    for (input, kind) in l.app.inputs_shown() { if input.id() == id { return .Some((input.clone(), kind.clone())) } }
+    .None
+}
+
+fn Live.editor(l: Live, input: screens.Input, kind: str) -> ui.android.Editor {
+    let typed = l.app.typed(input)
+    let font = input.letters(l.app.type)
+    let (ink, hint, caret) = screens.writing_colors(l.app.dark)
+    ui.android.Editor {
+        value: typed.text, selection: typed.selection, placeholder: input.hint(kind), hint_rgb: hint, keyboard: input.keyboard(kind),
+        action: if input == .Search { .Search } else if input == .Notes { .Newline } else if input == .Token { .Go } else { .Done },
+        line_height: font.line_height, size: font.size_pt, face: font.face, rgb: ink, caret_rgb: .Some(caret), follow_caret: true,
+        no_cap_sentences: false, revision: typed.revision,
+    }
+}
+
+/// The person typed. What was typed before the app changed the text itself is too old to count.
+fn Live.edit(mut l: Live, ev: ui.engine.HostEvent, data: [u8]) -> bool {
+    for (input, kind) in l.app.inputs_shown() {
+        let e = l.editor(input, kind)
+        if e.receive_checked(input.id(), ev, data) is .Applied {
+            l.app.type_in(input, e.value, e.selection)
+            return true
+        }
+    }
+    false
+}
+
+/// What a screen reader does besides touching.
+fn Live.act(mut l: Live, ev: ui.engine.HostEvent, data: [u8]) -> bool {
+    if ev.mods != ui.android.SET_TEXT { return l.surface.scroll_page(ev) }
+    let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed => return false }
+    for (input, _) in l.app.inputs_shown() { if input.id() == ui.engine.a11y_event_id(ev) { l.app.dictate(input, text); return true } }
+    false
+}
+
+/// What Java tells.
+fn Live.hear(mut l: Live, what: i32, data: [u8]) needs { ui.WindowHost } fails { std.json.Bad } {
+    match what {
+        BEGIN => {
+            let begin = std.json.decode_bytes<Begin>(data)?
+            let old = (l.app.edges, l.app.type)
+            l.run = begin.run.clone()
+            l.app = screens.App.open(phone.Phone.open(begin.kept), now_at(begin.day, begin.minute), begin.run)
+            l.app.edges = old.0
+            l.app.type = old.1
+            l.app.dark = begin.is_dark
+            l.app.door = if begin.is_signed_in { .Inside } else { .Outside }
+            l.tell(.Refresh)
+        },
+        CLOCK => {
+            let clock = std.json.decode_bytes<Clock>(data)?
+            l.app.now = now_at(clock.day, clock.minute)
+            l.app.dark = clock.is_dark
+            l.tell(.Refresh)
+        },
+        REPLY => if std.json.decode_bytes<Heard>(data)?.event(l.run) is .Some(event) { l.app.tell(event) },
+        SIGNED_IN => {
+            l.app.door = .Inside
+            l.app.take(.HideProblem)
+            l.app.take(.AskToken(false))
+            l.tell(.Refresh)
+        },
+        NOT_SIGNED_IN => {
+            let trouble = std.json.decode_bytes<Trouble>(data)?
+            if l.app.door != .Inside { l.app.door = .Outside }
+            l.app.phone.problem = .Some(trouble.why.clone())
+        },
+        OPEN => {
+            let about = std.json.decode_bytes<About>(data)?
+            if l.app.door != .Inside { return }
+            if about.task > 0 { l.app.show_task(about.task) } else { l.app.show_list() }
+        },
+        CARET => {
+            let seen = std.json.decode_bytes<Caret>(data)?
+            let gone = l.surface.inner.window.scroll_of(screens.writing_page())
+            l.caret = .Some(Caret { top: seen.top + gone, bottom: seen.bottom + gone })
+            l.seeks = true
+        },
+        PICKED_DAY => l.app.day_picked(l.picks, phone.Day { number: std.json.decode_bytes<Picked>(data)?.number }),
+        PICKED_TIME => l.app.draft.set_time(.Some(phone.Time { minute: std.json.decode_bytes<Picked>(data)?.number })),
+        FINISH => {
+            let about = std.json.decode_bytes<About>(data)?
+            l.tell(.Finish { task: about.task, key: about.key.clone() })
+        },
+        _ => {},
+    }
+}
+
+/// Only for someone who is signed in.
+fn Live.tell(mut l: Live, move event: phone.Event) {
+    if l.app.door != .Inside { return }
+    l.app.tell(move event)
+    // The clock has moved, and with it what the widget and the reminders say.
+    l.app.orders.push(.Keep)
+}
+
+fn Live.tell_java(mut l: Live) needs { Java } {
+    carry_out(l.app.orders, l.app.phone, l.app.now, l.run)
+    l.app.orders.clear()
+    for want in l.app.wants {
+        if want is .Day { what, .. } { l.picks = what.clone() }
+        Java.tell(std.json.encode<Wish>(wish_of_want(want)))
+    }
+    l.app.wants.clear()
+}
+
+fn carry_out(orders: Vec<phone.Order>, p: phone.Phone, now: phone.Now, run: str) needs { Java } {
+    // Keeping is for what is there after all of them, so once is enough, and before Android may end the app.
+    if orders.contains(.Keep) && !orders.contains(.Forget) && !orders.contains(.SignOut) { Java.tell(std.json.encode<Wish>(keep_wish(p, now, run))) }
+    for order in orders { if order != .Keep { Java.tell(std.json.encode<Wish>(wish_of(order, run))) } }
+}
+
+/// The app without a screen, for a tick on the widget or on a reminder, and for what it does in the background.
+struct Quiet {
+    phone: phone.Phone
+    now: phone.Now
+    run: str
+}
+
+@export("vtodo_quiet_open")
+pub fn quiet_open() -> u64 { std.hot.box_new<Quiet>(Quiet { phone: phone.Phone.open(""), now: now_at(0, 0), run: "" }) }
+
+@export("vtodo_quiet_close")
+pub fn quiet_close(handle: u64) -> bool { std.hot.try_box_drop<Quiet>(handle) }
+
+@export("vtodo_quiet_hear")
+pub fn quiet_hear(handle: u64, what: i32, data: [u8]) needs { Java } {
+    let .Some(q) = std.hot.try_box_take<Quiet>(handle) else { return }
+    // As with the screen: what can't be read is a mistake in Java or here, and nothing to act on.
+    let _was_read = try { q.hear(what, data)?; true } catch { std.json.Bad { .. } => false }
+    let _ = std.hot.try_box_put<Quiet>(handle, move q)
+}
+
+fn Quiet.hear(mut q: Quiet, what: i32, data: [u8]) needs { Java } fails { std.json.Bad } {
+    let orders: Vec<phone.Order> = []
+    match what {
+        BEGIN => {
+            let begin = std.json.decode_bytes<Begin>(data)?
+            q = Quiet { phone: phone.Phone.open(begin.kept), now: now_at(begin.day, begin.minute), run: begin.run.clone() }
+            orders.push(.Keep)
+        },
+        REPLY => if std.json.decode_bytes<Heard>(data)?.event(q.run) is .Some(event) { orders = q.phone.on(event) },
+        FINISH => {
+            let about = std.json.decode_bytes<About>(data)?
+            orders = q.phone.on(.Finish { task: about.task, key: about.key.clone() })
+        },
+        REFRESH => { orders = q.phone.on(.Refresh) },
+        _ => {},
+    }
+    carry_out(orders, q.phone, q.now, q.run)
+}

@@ -1,0 +1,207 @@
+/// A task's page: everything about it, its notes and its files.
+namespace screens
+
+/// The names beside the values are this wide.
+const NAMES: f32 = 116.0
+
+fn draw_task(app: App, id: i64, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let found = app.phone.find(id)
+    let can_write = match found { .Some((shelf, _)) => shelf.space.can_write, .None => false }
+    v.row("head", ui.Box { align: .Center, gap: 8.0, min_h: 52.0 }) { mut v =>
+        draw_round("back", .Back, "Back", l, mut v, .Back)
+        v.space()
+        if can_write { draw_round("edit", .Edit, "Edit task", l, mut v, .Edit) }
+    }
+    draw_messages(app, l, mut v)
+    let .Some((shelf, task)) = found else { return }
+    v.scroll("task", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+        draw_title(task, width, l, mut v)
+        draw_facts(app, shelf, task, width, l, mut v)
+        draw_statuses(app, shelf, task, width, l, mut v)
+        draw_notes_part(task, width, l, mut v)
+        draw_files(app, l, mut v)
+        if can_write { draw_finish(app, task, l, mut v) }
+        v.spacer("end", .Fill, .Fixed(24.0))
+    }
+}
+
+priv fn draw_title(task: phone.Task, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let number = text_style(l.ink_subtle, l.type.small, ui.FACE_SEMIBOLD, mut v)
+    let title = text_style(l.ink, l.type.large + 4.0, ui.FACE_BOLD, mut v)
+    v.col("title", ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text("number", "#${task.id}", number)
+        v.text_box("words", task.title, .Fill, .Hug, title)
+        v.describe_heading()
+    }
+}
+
+/// A line of the card: an icon and a name, and beside them the value.
+fn draw_fact(key: str, icon: Icon, name: str, l: Look, mut v: ui.View<Msg>, value: |mut ui.View<Msg>| -> ()) {
+    let words = text_style(l.ink_subtle, l.type.small, ui.FACE_MEDIUM, mut v)
+    v.row(key, ui.Box { min_h: 52.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0), gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(NAMES), align: .Center, gap: 8.0 }) { mut v =>
+            draw_icon(mut v, "icon", icon, 17.0, l.ink_subtle)
+            v.text_box("text", name, .Fill, .Hug, words)
+        }
+        v.col("value", ui.Box { gap: 6.0 }) { mut v => value(mut v) }
+    }
+}
+
+/// The room for the values in a card.
+fn facts_width(width: f32) -> f32 { width - NAMES - 36.0 }
+
+priv fn draw_facts(app: App, shelf: phone.Shelf, task: phone.Task, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let room = facts_width(width)
+    let words = text_style(l.ink, l.type.text, ui.FACE_REGULAR, mut v)
+    let none = text_style(l.ink_subtle, l.type.text, ui.FACE_REGULAR, mut v)
+    let can_write = shelf.space.can_write
+    v.col("card", ui.Box { style: card_style(l, mut v) }) { mut v =>
+        let (place, dot) = scope_words(app, task.scope(), l)
+        let chip = Chip { text: place, dot, after: if can_write { .Some(.Down) } else { .None }, msg: if can_write { .Some(.OpenSheet(.Place)) } else { .None } }
+        draw_fact("project", .Folder, "Project", l, mut v) { mut v => draw_chips([chip.clone()], "chip", room, medium_chips(l), l, mut v) }
+        draw_line("line-person", l, mut v)
+        draw_fact("person", .User, "Assignee", l, mut v) { mut v =>
+            if task.assignee_name.is_empty() { v.text("text", "Unassigned", none) } else { v.text_box("text", task.assignee_name, .Fill, .Hug, words) }
+        }
+        draw_line("line-due", l, mut v)
+        draw_fact("due", .Clock, "Due date", l, mut v) { mut v =>
+            if task.due == .Someday { v.text("text", "No date", none) } else {
+                let due = Chip { text: task.due.short_words(app.now.day), tone: due_tone(task.due, app.now.day) }
+                draw_chips([due], "chip", room, medium_chips(l), l, mut v)
+            }
+        }
+        if task.repeats is .Some(r) {
+            draw_line("line-repeat", l, mut v)
+            draw_fact("repeat", .Repeat, "Repeat", l, mut v) { mut v =>
+                v.text_box("text", "${r.words()}, from the ${if r.from_due { "due date" } else { "day it's done" }}", .Fill, .Hug, words)
+            }
+        }
+        for s in shelf.shown_fields(task) {
+            draw_line("line-field ${s.field.name}", l, mut v)
+            draw_fact("field ${s.field.name}", field_icon(s.field.kind), s.field.name, l, mut v) { mut v =>
+                draw_chips([field_chip(s, app, true, l)], "chip", room, medium_chips(l), l, mut v)
+                if !s.reason.is_empty() { v.text_box("reason", s.reason, .Fill, .Hug, none) }
+            }
+        }
+        draw_links("blocked-by", .Blocked, "Blocked by", task.blocked_by, l, mut v)
+        draw_links("blocks", .Layers, "Blocks", task.blocks, l, mut v)
+        if !task.tags.is_empty() {
+            draw_line("line-tags", l, mut v)
+            draw_fact("tags", .Tag, "Tags", l, mut v) { mut v => draw_chips([tag_chip(t, app) for t in task.tags], "chips", room, medium_chips(l), l, mut v) }
+        }
+    }
+}
+
+fn field_icon(kind: str) -> Icon {
+    match kind {
+        "person" => .User,
+        "date" => .Calendar,
+        "checkbox" => .Status,
+        _ => .Tag,
+    }
+}
+
+/// The tasks on the other side of a dependency. Only open ones are on the phone, so a done one leads nowhere.
+priv fn draw_links(key: str, icon: Icon, name: str, links: Vec<phone.Link>, l: Look, mut v: ui.View<Msg>) {
+    if links.is_empty() { return }
+    draw_line("line-$key", l, mut v)
+    let open = text_style(l.teal_strong, l.type.text, ui.FACE_MEDIUM, mut v)
+    let done = text_style(l.ink_subtle, l.type.text, ui.FACE_REGULAR, mut v)
+    draw_fact(key, icon, name, l, mut v) { mut v =>
+        for link in links {
+            v.row("link-${link.id}", ui.Box { min_h: if link.is_done { 24.0 } else { 40.0 }, align: .Center }) { mut v =>
+                if !link.is_done { v.on_click(.Open(link.id)) }
+                v.text_box("text", "#${link.id} ${link.title}${if link.is_done { " (done)" } else { "" }}", .Fill, .Hug, if link.is_done { done } else { open })
+            }
+        }
+    }
+}
+
+priv fn draw_statuses(app: App, shelf: phone.Shelf, task: phone.Task, width: f32, l: Look, mut v: ui.View<Msg>) {
+    v.col("status", ui.Box { gap: 10.0 }) { mut v =>
+        draw_label("Status", l, mut v)
+        draw_chips(status_chips(app, shelf, task, l), "chips", width, large_chips(l), l, mut v)
+    }
+}
+
+/// The workspace's statuses, the task's own marked.
+fn status_chips(app: App, shelf: phone.Shelf, task: phone.Task, l: Look) -> Vec<Chip> {
+    let now = match app.phone.changing { .Some(.SetStatus { task: id, status }) => if id == task.id { status.clone() } else { task.status.clone() }, _ => task.status.clone() }
+    let chips: Vec<Chip> = []
+    for s in shelf.statuses {
+        let is_now = s.slug == now
+        let can_set = shelf.space.can_write && !is_now && app.phone.changing.is_none()
+        chips.push(Chip {
+            text: shelf.status(s.slug).name, tone: if is_now { .Chosen } else { .Plain }, dot: .Some(hex_color(s.color, l)),
+            msg: if can_set { .Some(.SetStatus { task: task.id, status: s.slug.clone() }) } else { .None },
+        })
+    }
+    chips
+}
+
+priv fn draw_notes_part(task: phone.Task, width: f32, l: Look, mut v: ui.View<Msg>) {
+    let none = text_style(l.ink_subtle, l.type.text, ui.FACE_REGULAR, mut v)
+    v.col("notes", ui.Box { gap: 10.0 }) { mut v =>
+        draw_label("Notes", l, mut v)
+        if task.notes.trim().is_empty() { v.text("none", "No notes yet.", none) } else { draw_notes(task.notes, width, l, mut v) }
+    }
+}
+
+/// Files can only be looked at here. The website adds them.
+priv fn draw_files(app: App, l: Look, mut v: ui.View<Msg>) {
+    let quiet = text_style(l.ink_subtle, l.type.small, ui.FACE_REGULAR, mut v)
+    let wrong = text_style(l.danger, l.type.small, ui.FACE_REGULAR, mut v)
+    match app.phone.files {
+        .Coming => {},
+        .Failed(why) => v.col("files", ui.Box { gap: 10.0 }) { mut v =>
+            draw_label("Files", l, mut v)
+            v.text_box("why", why, .Fill, .Hug, wrong)
+        },
+        .Here(files) => if !files.is_empty() {
+            v.col("files", ui.Box { gap: 10.0 }) { mut v =>
+                draw_label("Files · ${files.len()}", l, mut v)
+                v.col("card", ui.Box { style: card_style(l, mut v) }) { mut v =>
+                    for i in 0..files.len() {
+                        if i > 0 { draw_line("line-$i", l, mut v) }
+                        draw_file(files[i], quiet, l, mut v)
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn draw_file(file: phone.File, quiet: ui.StyleId, l: Look, mut v: ui.View<Msg>) {
+    let name = text_style(l.ink, l.type.text, ui.FACE_SEMIBOLD, mut v)
+    let touch = v.style(ui.Style { bg: .Some(l.card), pressed_bg: .Some(l.line_soft), pad: ui.Insets.xy(14.0, 10.0) })
+    v.row("file-${file.id}", ui.Box { min_h: 56.0, align: .Center, gap: 12.0, style: touch }) { mut v =>
+        v.on_click(.OpenFile(file.id))
+        v.describe_label("Open ${file.filename}")
+        draw_icon(mut v, "icon", if file.is_image { .Picture } else { .File }, 20.0, l.ink_soft)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text_box("name", file.filename, .Fill, .Hug, name)
+            v.text("size", "${size_words(file.size)}${if file.comment.is_some() { " · in a comment" } else { "" }}", quiet)
+        }
+    }
+}
+
+/// "12 KB", "3.4 MB"
+fn size_words(size: i64) -> str {
+    if size < 1024 { return "$size B" }
+    if size < 1024 * 1024 { return "${(size + 512) / 1024} KB" }
+    let tenths = (size * 10 + 512 * 1024) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+priv fn draw_finish(app: App, task: phone.Task, l: Look, mut v: ui.View<Msg>) {
+    let finish = full_button(l.teal, l.on_teal, l, mut v)
+    let remove = word_button(l.danger, l, mut v)
+    v.col("end-buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.button_box("finish", "Mark as done", .Fill, .Fixed(52.0), finish, .Finish(task.id))
+        if app.phone.changing.is_none() { v.button_box("remove", "Remove task", .Hug, .Fixed(TOUCH), remove, .OpenSheet(.Remove)) }
+    }
+}
+
+test "a file's size has the unit that fits" {
+    assert [size_words(s) for s in [0i64, 1023, 1024, 1536, 1048576, 3565158]] == ["0 B", "1023 B", "1 KB", "2 KB", "1.0 MB", "3.4 MB"]
+}

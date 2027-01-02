@@ -1,0 +1,77 @@
+namespace phone
+
+/// A span with its look written around it, to compare.
+fn told_span(s: Span) -> str {
+    let text = s.text.clone()
+    if s.code { text = "<c ${text}>" }
+    if s.struck { text = "<s ${text}>" }
+    if s.italic { text = "<i ${text}>" }
+    if s.bold { text = "<b ${text}>" }
+    if s.link.is_empty() { text } else { "<$text -> ${s.link}>" }
+}
+
+fn line(spans: Vec<Span>) -> str { std.text.join([told_span(s) for s in spans], "") }
+
+fn inline(text: str) -> str { line(spans(text)) }
+
+fn told_block(b: Block) -> str {
+    match b {
+        .Heading { level, text } => "h$level ${line(text)}",
+        .Paragraph(text) => "p ${line(text)}",
+        .Items(items) => std.text.join([told_item(i) for i in items], "; "),
+        .Quote(inside) => "q(${std.text.join([told_block(i) for i in inside], "; ")})",
+        .Code(text) => "code $text",
+        .Rule => "rule",
+        .Table { head, rows } => "table ${head.len()}x${rows.len()}",
+    }
+}
+
+fn told_item(i: Item) -> str {
+    let mark = match i.bullet { .Dot => "-", .Number(n) => n.clone(), .Box(on) => if on { "[x]" } else { "[ ]" } }
+    "${" ".repeat(i.depth)}$mark ${line(i.text)}"
+}
+
+fn read(notes: str) -> Vec<str> { [told_block(b) for b in blocks(notes)] }
+
+test "headings, paragraphs and rules" {
+    assert read("# One ##\nsome\nwords\n\nmore\n***\n#no") == ["h1 One", "p some words", "p more", "rule", "p #no"]
+}
+
+test "lists keep their bullets, boxes and depth" {
+    assert read("- a\n  - b\n    goes on\n- [ ] c\n- [X] d") == ["- a;  - b goes on; [ ] c; [x] d"]
+    assert read("1. a\n\n2) b") == ["1. a; 2) b"]
+    assert read("-5 degrees") == ["p -5 degrees"]
+}
+
+test "code is left as it is, also when nothing closes it" {
+    assert read("```js\n*a*\n\n  b\n```\nc") == ["code *a*\n\n  b", "p c"]
+    assert read("~~~\na") == ["code a"]
+}
+
+test "quotes have blocks inside" {
+    assert read("> # a\n> b\nc") == ["q(h1 a; p b)", "p c"]
+}
+
+test "a table's rows are as wide as its head" {
+    assert blocks("| a | b |\n|---|:-:|\n| 1 |\n| 1 | 2 | 3 |") == [
+        Block.Table { head: [spans("a"), spans("b")], rows: [[spans("1"), []], [spans("1"), spans("2")]] },
+    ]
+    assert read("a | b") == ["p a | b"]
+}
+
+test "marks in a text" {
+    assert inline("a **b *c*** ~~d~~ `*e*`") == "a <b b ><b <i c>> <s d> <c *e*>"
+    assert inline("*a **b** c*") == "<i a ><b <i b>><i  c>"
+    assert inline("snake_case_name and 2 * 3 * 4") == "snake_case_name and 2 * 3 * 4"
+    assert inline("\\*a\\* é\\") == "*a* é\\"
+}
+
+test "links lead only to addresses for a browser or for mail" {
+    assert inline("[a *b*](https://x.y/z) [c](javascript:d)") == "<a  -> https://x.y/z><<i b> -> https://x.y/z> c"
+    assert inline("see https://x.y/a_b_c.") == "see <https://x.y/a_b_c -> https://x.y/a_b_c>."
+    assert inline("![cat](https://x.y/c.png)") == "<cat -> https://x.y/c.png>"
+}
+
+test "marks that nothing closes are text" {
+    for text in ["**a", "[a](b", "`a", "~~", "*", "_", "[", "!", "h"] { assert inline(text) == text }
+}

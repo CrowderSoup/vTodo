@@ -1,0 +1,84 @@
+namespace phone
+
+fn task(id: i64, due: str, time: str) -> Task { Task { id, space: 1, title: "Task $id", status: "todo", due: Due.parse(due, time), order: id } }
+
+fn home(move tasks: Vec<Task>) -> Shelf { Shelf { space: Space { id: 1, name: "Home", kind: "personal" }, tasks } }
+
+fn told(groups: Vec<Group>) -> Vec<str> { [std.text.join([g.name.clone(), std.text.join(["${r.id}" for r in g.rows], " ")], ": ") for g in groups] }
+
+fn work(shelves: Vec<Shelf>) -> Vec<str> { told(my_work(shelves, Query {}, day(TODAY), [])) }
+
+const TODAY: str = "2026-11-17"
+
+test "tasks are grouped by how pressing they are" {
+    let doing = task(5, "", "")
+    doing.status = "in_progress"
+    let doing_today = task(6, TODAY, "")
+    doing_today.status = "in_progress"
+    let shelf = home([
+        task(1, "2026-11-16", ""), task(2, TODAY, ""), task(3, "2026-11-24", ""), task(4, "2026-11-25", ""), doing, doing_today, task(7, "", ""),
+    ])
+    assert work([shelf]) == ["Overdue: 1", "Today: 2 6", "In progress: 5", "Next 7 days: 3", "Later: 4 7"]
+}
+
+test "in a day, what has a time comes first" {
+    assert work([home([task(1, TODAY, ""), task(2, TODAY, "15:00"), task(3, TODAY, "09:00")])]) == ["Today: 3 2 1"]
+}
+
+test "other people's tasks and hidden ones stay out, and a group without tasks isn't there" {
+    let theirs = task(1, TODAY, "")
+    theirs.is_mine = false
+    let shelves: Vec<Shelf> = [home([theirs, task(2, "", "")])]
+    assert my_work(shelves, Query {}, day(TODAY), [2]).is_empty()
+    assert told(my_work(shelves, Query { everyone: true }, day(TODAY), [2])) == ["Today: 1"]
+}
+
+fn places(shelf: Shelf) -> Vec<str> { [row_of(shelf, t).place.clone() for t in shelf.tasks] }
+
+test "a task says its project, or its workspace when that is shared" {
+    let filed = task(1, "", "")
+    filed.project = .Some(9)
+    let shelf = home([filed.clone(), task(2, "", "")])
+    shelf.projects = [Project { id: 9, name: "Cars" }]
+    assert places(shelf) == ["Cars", ""]
+    shelf.space.kind = "shared"
+    assert places(shelf) == ["Home · Cars", "Home · Inbox"]
+    assert shelf.place(shelf.tasks[1]) == "Home"
+}
+
+fn at(time: str) -> Now { Now { day: day(TODAY), time: Time.parse(time) ?? Time { minute: 0 } } }
+
+test "only the person's own open tasks with a time remind" {
+    let theirs = task(1, TODAY, "15:00")
+    theirs.is_mine = false
+    let r = reminders([home([theirs, task(2, TODAY, ""), task(3, TODAY, "15:00"), task(4, TODAY, "15:00")])], at("14:00"), [4], .None)
+    assert r.next == .Some(minutes(day(TODAY), Time { minute: 900 }))
+    assert r.due.is_empty() && r.open == [3]
+}
+
+test "a reminder comes up to half an hour late" {
+    let shelves: Vec<Shelf> = [home([task(1, TODAY, "13:30"), task(2, TODAY, "13:31"), task(3, TODAY, "14:00")])]
+    assert [l.task for l in reminders(shelves, at("14:00"), [], .None).due] == [2i64, 3]
+}
+
+test "the alarm is for the soonest" {
+    let r = reminders([home([task(1, "2026-12-01", "09:00"), task(2, "2026-12-01", "08:00"), task(3, TODAY, "13:00")])], at("14:00"), [], .None)
+    assert r.next == .Some(minutes(day("2026-12-01"), Time { minute: 480 }))
+}
+
+test "a refused tick is told however late the task is" {
+    let r = reminders([home([task(1, "2026-11-10", "09:00")])], at("14:00"), [], .Some((1, "No.")))
+    assert r.due.len() == 1 && r.due[0].trouble == "Couldn't mark it done. No."
+}
+
+test "the widget has what is overdue or due today" {
+    let garden = task(2, TODAY, "15:00")
+    garden.tags = ["garden", "home"]
+    garden.repeats = .Some(Repeat { days: 7 })
+    let shelf = home([task(1, "2026-11-16", ""), garden, task(3, "2026-11-18", ""), task(4, TODAY, "")])
+    shelf.statuses = [Status { slug: "todo", name: "To Do" }]
+    let rows = widget_rows([shelf], day(TODAY), [4])
+    assert [r.task for r in rows] == [1i64, 2]
+    assert rows[0].is_late && rows[0].due == "Nov 16"
+    assert rows[1].due == "Today · 3:00 PM" && rows[1].about == "To Do · garden, home · Every week"
+}

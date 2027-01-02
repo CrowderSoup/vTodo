@@ -1,0 +1,64 @@
+namespace phone
+
+fn shelves() -> Vec<Shelf> {
+    let plants = Task { tags: ["Garden"], notes: "The fern too", fields: [Entry { name: "Size", text: "S" }], ..task(1, "", "") }
+    let tires = Task { project: .Some(9), status: "doing", ..task(12, "", "") }
+    let club = Task { space: 2, is_mine: false, assignee_name: "Avery", ..task(3, TODAY, "") }
+    let statuses: Vec<Status> = [Status { slug: "todo", name: "To Do" }, Status { slug: "doing", name: "Doing" }, Status { slug: "done", name: "Done", is_done: true }]
+    [
+        Shelf {
+            statuses: statuses.clone(), projects: [Project { id: 9, name: "Cars", color: "copper" }],
+            fields: [Field { name: "Size", kind: "select", options: [Choice { label: "S", color: "sky" }] }], ..home([plants, tires])
+        },
+        Shelf { space: Space { id: 2, name: "Club", kind: "shared", can_write: false }, statuses, tasks: [club] },
+    ]
+}
+
+fn found(query: Query) -> Vec<str> { told(by_status(shelves(), query, [])) }
+
+test "all tasks are by status, and other people's only when asked for" {
+    assert found(Query {}) == ["To Do: 1", "Doing: 12"]
+    assert found(Query { everyone: true }) == ["To Do: 3 1", "Doing: 12"]
+}
+
+test "a project or an Inbox has only its own tasks" {
+    assert found(Query { scope: .Project(9) }) == ["Doing: 12"]
+    assert found(Query { scope: .Inbox(1) }) == ["To Do: 1"]
+    assert [count(shelves(), s, true, []) for s in [Scope.Everywhere, .Inbox(2), .Project(9)]] == [3u64, 1, 1]
+}
+
+test "every word has to be somewhere in the task, and case doesn't matter" {
+    for words in ["fern TASK", "garden", "to do", " fern "] { assert found(Query { words: words.clone() }) == ["To Do: 1"] }
+    assert found(Query { words: "cars" }) == ["Doing: 12"]
+    assert found(Query { words: "fern cars" }).is_empty()
+}
+
+test "a number finds that task" {
+    assert found(Query { words: "#12" }) == ["Doing: 12"]
+    assert found(Query { words: "12" }) == ["Doing: 12"]
+    assert found(Query { words: "#2" }).is_empty()
+}
+
+test "the same filter again takes it away" {
+    let q = Query {}
+    q.toggle(.Tag("garden"))
+    assert q.has(.Tag("Garden")) && found(q) == ["To Do: 1"]
+    q.toggle(.Status("Doing"))
+    assert found(q).is_empty()
+    q.toggle(.Tag("GARDEN"))
+    assert found(q) == ["Doing: 12"]
+    assert found(Query { filters: [.Field(Entry { name: "size", text: "s" })] }) == ["To Do: 1"]
+}
+
+test "a row says whose it is, where, and its fields" {
+    let all = shelves()
+    let plants = row_of(all[0], all[0].tasks[0])
+    assert plants.whose == "" && plants.can_finish && plants.fields[0].color == "sky" && plants.fields[0].words() == "S"
+    let club = row_of(all[1], all[1].tasks[0])
+    assert club.whose == "Avery" && !club.can_finish && club.place == "Club · Inbox" && club.scope == .Inbox(2)
+}
+
+test "a field is said with its name when its value says too little" {
+    let said = [Shown { field: Field { name: "Waiting on", kind: kind.clone() }, text: "Yes" }.words() for kind in ["select", "person", "checkbox", "number"]]
+    assert said == ["Yes", "Waiting on Yes", "Waiting on", "Waiting on: Yes"]
+}

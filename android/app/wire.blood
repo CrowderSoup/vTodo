@@ -1,0 +1,122 @@
+/// What Java and the app tell each other, as JSON. Java's half is in Orders.java.
+namespace vtodo_android
+
+/// The numbers of what Java tells.
+const BEGIN: i32 = 1
+const CLOCK: i32 = 2
+const REPLY: i32 = 3
+const SIGNED_IN: i32 = 4
+const NOT_SIGNED_IN: i32 = 5
+/// A link, the widget or a notification was touched.
+const OPEN: i32 = 6
+const PICKED_DAY: i32 = 7
+const PICKED_TIME: i32 = 8
+const FINISH: i32 = 9
+/// Only for the app without a screen: the one with a screen asks for news whenever it hears CLOCK.
+const REFRESH: i32 = 10
+/// Where on the page the person is typing. It is told when that moves by typing, or when the keyboard opens.
+const CARET: i32 = 11
+
+@derive(std.Json)
+struct Begin {
+    /// Random, for the keys of this run's requests. An answer to an earlier run is known by it too.
+    run: str
+    day: i64
+    minute: i64
+    is_dark: bool = false
+    is_signed_in: bool = true
+    kept: str
+}
+
+@derive(Copy, std.Json)
+struct Clock {
+    day: i64
+    minute: i64
+    is_dark: bool
+}
+
+@derive(std.Json)
+struct Heard {
+    run: str
+    ticket: u64
+    /// 0 when nobody answered.
+    status: i64
+    body: str
+}
+
+/// Nothing when it answers an earlier run.
+fn Heard.event(h: Heard, run: str) -> Option<phone.Event> {
+    if h.run != run { return .None }
+    .Some(.Answered { ticket: h.ticket, reply: if h.status == 0 { .Silence } else { .Answer { status: h.status, body: h.body.clone() } } })
+}
+
+@derive(std.Json)
+struct Trouble { why: str }
+
+/// A task, or 0 for the list. `key` is random, for finishing it.
+@derive(std.Json)
+struct About { task: i64, key: str = "" }
+
+/// A day since 1970, or a minute of the day.
+@derive(Copy, std.Json)
+struct Picked { number: i64 }
+
+/// From the top of the window, in the page's points.
+@derive(Copy, std.Json)
+struct Caret { top: f32, bottom: f32 }
+
+/// What the app wants of Java. Which of the others count depends on `what`.
+@derive(std.Json)
+struct Wish {
+    what: str
+    run: str = ""
+    ticket: u64 = 0
+    method: str = ""
+    path: str = ""
+    space: Option<i64> = .None
+    /// A request's body, the tasks to keep, an address to open, or a token to sign in with.
+    body: str = ""
+    key: str = ""
+    /// For a picker to begin with: a day since 1970 or a minute of the day.
+    number: i64 = 0
+    widget: Vec<phone.WidgetRow> = []
+    due: Vec<phone.Reminder> = []
+    open: Vec<i64> = []
+    /// When to ask again because a reminder comes due, in minutes since 1970 on the phone's clock.
+    next: Option<i64> = .None
+    /// Something that the person ticked off still has to reach the server.
+    is_waiting: bool = false
+}
+
+fn wish_of(order: phone.Order, run: str) -> Wish {
+    match order {
+        .Send { ticket, request } => Wish {
+            what: "send", run: run.clone(), ticket, path: request.path.clone(), space: request.space, body: request.body.clone(), key: request.key.clone(),
+            method: match request.method { .Get => "GET", .Post => "POST", .Patch => "PATCH", .Delete => "DELETE" },
+        },
+        .Browse(address) => Wish { what: "browse", body: address.clone() },
+        .Forget => Wish { what: "forget", run: run.clone() },
+        .SignOut => Wish { what: "sign-out", run: run.clone() },
+        .Keep | .Rest => Wish { what: "rest", run: run.clone() },
+    }
+}
+
+fn keep_wish(p: phone.Phone, now: phone.Now, run: str) -> Wish {
+    let r = p.reminders(now)
+    Wish {
+        what: "keep", run: run.clone(), body: p.kept(), widget: phone.widget_rows(p.shelves, now.day, p.ticked()), due: r.due, open: r.open,
+        next: r.next, is_waiting: !p.ticked().is_empty(),
+    }
+}
+
+fn wish_of_want(want: screens.Want) -> Wish {
+    match want {
+        .Browser => Wish { what: "sign-in" },
+        .Token(token) => Wish { what: "token", body: token.clone() },
+        .Link(address) => Wish { what: "browse", body: address.clone() },
+        .Day { start, .. } => Wish { what: "pick-day", number: start.number },
+        .Time(start) => Wish { what: "pick-time", number: start.minute },
+    }
+}
+
+fn now_at(day: i64, minute: i64) -> phone.Now { phone.Now { day: phone.Day { number: day }, time: phone.Time { minute } } }

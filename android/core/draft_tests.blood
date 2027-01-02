@@ -1,0 +1,81 @@
+namespace phone
+
+fn garden() -> Shelf {
+    Shelf {
+        fields: [
+            Field { name: "Size", kind: "select" },
+            Field { name: "Waiting on", kind: "person", ask_reason: true },
+        ],
+        people: [Person { id: 4, name: "Avery" }], ..home([])
+    }
+}
+
+fn writing() -> Draft { Draft.of(Task { tags: ["a"], fields: [Entry { name: "Size", text: "S" }], ..task(7, TODAY, "15:00") }) }
+
+test "an untouched task has nothing to send" {
+    assert writing().body(garden()) == "{}"
+    assert !writing().is_changed()
+}
+
+test "only what changed is sent" {
+    let d = writing()
+    d.title = " New title "
+    d.set_day(.Some(day("2026-11-18")))
+    d.add_tags("b, A,, c")
+    assert d.body(garden()) == r#"{"title":"New title","due_date":"2026-11-18","tags":["a","b","c"]}"#
+}
+
+test "what is taken away is sent as nothing" {
+    let d = writing()
+    d.set_day(.None)
+    d.set_field("Size", "")
+    assert d.body(garden()) == r#"{"due_date":null,"due_time":null,"custom_fields":{"Size":null}}"#
+}
+
+test "a new task goes into its project, with everything that it has" {
+    let d = Draft { place: Place { space: 1, project: .Some(9) }, title: "Tires", assignee: .Some(4) }
+    d.set_day(.Some(day(TODAY)))
+    d.set_time(Time.parse("09:30"))
+    d.repeats = .Some(Repeat { days: 7, from_due: true })
+    assert d.body(garden()) == r#"{"title":"Tires","due_date":"2026-11-17","due_time":"09:30","recurrence_days":7,"recurrence_from":"due_date","project":9,"assignee":4}"#
+}
+
+test "someone and fields that the chosen workspace doesn't have aren't sent" {
+    let d = Draft { place: Place { space: 1 }, title: "Tires", assignee: .Some(5) }
+    d.set_field("Priority", "High")
+    assert d.body(garden()) == r#"{"title":"Tires"}"#
+}
+
+test "a field that asks why can't be set without a reason, but it can be cleared" {
+    let d = writing()
+    d.set_field("Waiting on", "Avery")
+    assert d.problem(garden()) == .Some("Say why you set Waiting on: what do you need from Avery?")
+    d.set_reason("Waiting on", "The key")
+    assert d.problem(garden()) is .None
+    assert d.body(garden()) == r#"{"custom_fields":{"Waiting on":"Avery"},"field_reasons":{"Waiting on":"The key"}}"#
+    let waiting = Draft.of(Task { fields: [Entry { name: "Waiting on", text: "Avery" }], ..task(7, "", "") })
+    waiting.set_field("Waiting on", "")
+    assert waiting.problem(garden()) is .None
+}
+
+test "a task needs a title" {
+    assert Draft { place: Place { space: 1 }, title: "  " }.problem(garden()) is .Some(_)
+}
+
+test "a time needs a day" {
+    let d = Draft { place: Place { space: 1 } }
+    d.set_time(Time.parse("09:30"))
+    assert d.due == .Someday
+}
+
+test "tags of other tasks are suggested, and those that are there already aren't" {
+    let shelf = home([Task { tags: ["garden", "Car"], ..task(1, "", "") }, Task { tags: ["GARDEN", "calls"], ..task(2, "", "") }])
+    assert suggested_tags([shelf.clone()], ["car"], "") == ["calls", "garden"]
+    assert suggested_tags([shelf], [], "ca") == ["calls", "Car"]
+}
+
+test "a new task goes where the person looks, if they may write there" {
+    let all = shelves()
+    assert place_for(all, .Project(9)) == Place { space: 1, project: .Some(9) }
+    for scope in [Scope.Everywhere, .Inbox(2), .Project(404)] { assert place_for(all, scope) == Place { space: 1 } }
+}

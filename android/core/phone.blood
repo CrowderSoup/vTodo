@@ -1,0 +1,445 @@
+/// The app itself: it is told what happened, and says what the phone should do.
+namespace phone
+
+/// A change that the person makes and waits for.
+@derive(Eq, Show)
+pub enum Change {
+    Save(Draft)
+    SetStatus { task: i64, status: str }
+    File { task: i64, to: Place }
+    Remove(i64)
+}
+
+/// A `key` is random and new for every change, but the same when the person tries the same change again.
+pub enum Event {
+    /// The app came to the front, the person asked, or it was time.
+    Refresh
+    /// The person ticked a task off.
+    Finish { task: i64, key: str }
+    Make { change: Change, key: str }
+    /// The person opened a task's page, which shows its files.
+    LookAt(i64)
+    OpenFile { task: i64, file: i64 }
+    /// The answer to the request with this ticket.
+    Answered { ticket: u64, reply: Reply }
+    HideProblem
+    HideNotice
+    SignOut
+}
+
+@derive(Eq, Show)
+pub enum Order {
+    Send { ticket: u64, request: Request }
+    /// The tasks are new: keep them, draw the widget and set the alarms.
+    Keep
+    /// Show this address in the browser.
+    Browse(str)
+    /// The server doesn't know the token any more: forget it and everything else.
+    Forget
+    /// The person signs out: tell the server, and forget everything.
+    SignOut
+    /// Nothing is on its way any more, so Android may end the app.
+    Rest
+}
+
+@derive(Copy)
+priv enum Ask {
+    Spaces
+    Statuses(i64)
+    Projects(i64)
+    Fields(i64)
+    People(i64)
+    Tasks(i64)
+    Finish(i64)
+    Change
+    Files(i64)
+    FileLink
+}
+
+@derive(Copy)
+priv struct Asked {
+    ticket: u64
+    ask: Ask
+}
+
+/// A task that was ticked off, until the server has said so.
+@derive(Eq, Show, std.Json)
+struct Tick {
+    task: i64
+    space: i64
+    status: str
+    key: str
+    due: Due
+}
+
+/// Everything a sync has brought so far. It replaces the old tasks only when it is complete.
+priv struct Sync {
+    spaces: Vec<Space> = []
+    statuses: Vec<(i64, Vec<Status>)> = []
+    projects: Vec<(i64, Vec<Project>)> = []
+    fields: Vec<(i64, Vec<Field>)> = []
+    people: Vec<(i64, Vec<Person>)> = []
+    tasks: Vec<(i64, Vec<SentTask>)> = []
+    /// A task changed meanwhile, so some of it may be from before that.
+    is_old: bool = false
+}
+
+/// A file on a task or on one of its comments.
+@derive(Eq, Show, std.Json)
+pub struct File {
+    pub id: i64
+    pub filename: str = ""
+    pub size: i64 = 0
+    pub is_image: bool = false
+    pub comment: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub enum Files {
+    Coming
+    Here(Vec<File>)
+    Failed(str)
+}
+
+pub struct Phone {
+    pub shelves: Vec<Shelf> = []
+    pub problem: Option<str> = .None
+    /// Something that worked and is worth saying.
+    pub notice: Option<str> = .None
+    /// The change that the server hasn't answered yet.
+    pub changing: Option<Change> = .None
+    /// The change that the server has just made. Whoever shows the app takes it out.
+    pub changed: Option<Change> = .None
+    /// The files of the task that the person looks at.
+    pub files: Files = .Coming
+    priv ticks: Vec<Tick> = []
+    /// The task that the server didn't let the person tick off, and why.
+    priv refused: Option<(i64, str)> = .None
+    priv sync: Option<Sync> = .None
+    priv asked: Vec<Asked> = []
+    priv next: u64 = 1
+}
+
+@derive(std.Json)
+struct Kept { shelves: Vec<Shelf>, ticks: Vec<Tick> }
+
+@derive(std.Json)
+struct FileAddress { url: str = "" }
+
+/// What the phone keeps, so that tasks are there before the first sync and without a connection.
+pub fn Phone.kept(p: Phone) -> str { std.json.encode<Kept>(Kept { shelves: p.shelves.clone(), ticks: p.ticks.clone() }) }
+
+/// The app as it starts. What an older version kept and this one can't read is as good as nothing: the next sync brings it all.
+pub fn Phone.open(kept: str) -> Phone {
+    let k = try { std.json.decode<Kept>(kept)? } catch { std.json.Bad { .. } => return Phone {} }
+    Phone { shelves: k.shelves, ticks: k.ticks }
+}
+
+pub fn Phone.is_syncing(p: Phone) -> bool { p.sync.is_some() }
+
+/// The tasks that the person has ticked off and the server may not have heard of.
+pub fn Phone.ticked(p: Phone) -> Vec<i64> { [t.task for t in p.ticks] }
+
+pub fn Phone.find(p: Phone, task: i64) -> Option<(Shelf, Task)> {
+    for shelf in p.shelves { if shelf.tasks.find({ t => t.id == task }) is .Some(t) { return .Some((shelf.clone(), t)) } }
+    .None
+}
+
+pub fn Phone.shelf(p: Phone, space: i64) -> Option<Shelf> { p.shelves.find({ s => s.space.id == space }) }
+
+pub fn Phone.reminders(p: Phone, now: Now) -> Reminders { reminders(p.shelves, now, p.ticked(), p.refused) }
+
+pub fn Phone.on(mut p: Phone, move event: Event) -> Vec<Order> {
+    let orders: Vec<Order> = []
+    match move event {
+        .Refresh => p.refresh(mut orders),
+        .Finish { task, key } => p.finish(task, key, mut orders),
+        .Make { change, key } => p.make(change, key, mut orders),
+        .LookAt(task) => p.look_at(task, mut orders),
+        .OpenFile { task, file } => if p.find(task) is .Some((shelf, _)) {
+            p.send(.FileLink, get("/api/v1/attachments/$file/download/?redirect=false", .Some(shelf.space.id)), mut orders)
+        },
+        .Answered { ticket, reply } => p.hear(ticket, reply, mut orders),
+        .HideProblem => { p.problem = .None },
+        .HideNotice => { p.notice = .None },
+        .SignOut => {
+            p.forget()
+            orders.push(.SignOut)
+        },
+    }
+    if p.asked.is_empty() { orders.push(.Rest) }
+    orders
+}
+
+/// Answers to what was asked before are not for whoever signs in next.
+priv fn Phone.forget(mut p: Phone) { p = Phone { next: p.next } }
+
+priv fn Phone.send(mut p: Phone, ask: Ask, request: Request, mut orders: Vec<Order>) {
+    let ticket = p.next
+    p.next += 1
+    p.asked.push(Asked { ticket, ask })
+    orders.push(.Send { ticket, request: request.clone() })
+}
+
+priv fn Phone.refresh(mut p: Phone, mut orders: Vec<Order>) {
+    if p.sync.is_some() { return }
+    p.sync = .Some(Sync {})
+    p.send(.Spaces, get("/api/v1/workspaces/", .None), mut orders)
+}
+
+/// The list is without the task at once, connection or not.
+priv fn Phone.finish(mut p: Phone, task: i64, key: str, mut orders: Vec<Order>) {
+    if p.ticked().contains(task) { return }
+    let .Some((shelf, t)) = p.find(task) else { return }
+    if !shelf.space.can_write { return }
+    p.problem = .None
+    p.refused = .None
+    p.tasks_changed()
+    let tick = Tick { task, space: shelf.space.id, status: shelf.done_status(), key: key.clone(), due: t.due }
+    p.ticks.push(tick.clone())
+    p.send_tick(tick, mut orders)
+    orders.push(.Keep)
+}
+
+priv fn Phone.send_tick(mut p: Phone, tick: Tick, mut orders: Vec<Order>) {
+    p.send(.Finish(tick.task), move_request(tick.task, tick.space, tick.status, tick.key), mut orders)
+}
+
+priv fn Phone.make(mut p: Phone, change: Change, key: str, mut orders: Vec<Order>) {
+    if p.changing.is_some() { return }
+    let .Some(request) = p.change_request(change, key) else { return }
+    p.problem = .None
+    p.notice = .None
+    p.changing = .Some(change.clone())
+    p.tasks_changed()
+    p.send(.Change, request, mut orders)
+}
+
+/// Nothing when what it is about isn't here any more.
+priv fn Phone.change_request(p: Phone, change: Change, key: str) -> Option<Request> {
+    match change {
+        .Save(draft) => {
+            let shelf = p.shelf(draft.place.space)?
+            let body = draft.body(shelf)
+            match draft.before {
+                .Some(task) => .Some(Request { method: .Patch, path: "/api/v1/tasks/${task.id}/", space: .Some(shelf.space.id), body, key: key.clone() }),
+                .None => .Some(Request { method: .Post, path: "/api/v1/tasks/", space: .Some(shelf.space.id), body, key: key.clone() }),
+            }
+        },
+        .SetStatus { task, status } => .Some(move_request(task, p.find(task)?.0.space.id, status, key)),
+        .File { task, to } => .Some(file_request(task, p.find(task)?.0.space.id, to, key)),
+        .Remove(task) => .Some(Request { method: .Delete, path: "/api/v1/tasks/$task/", space: .Some(p.find(task)?.0.space.id), key: key.clone() }),
+    }
+}
+
+priv fn Phone.look_at(mut p: Phone, task: i64, mut orders: Vec<Order>) {
+    p.files = .Coming
+    let .Some((shelf, _)) = p.find(task) else { return }
+    p.send(.Files(task), get("/api/v1/tasks/$task/attachments/", .Some(shelf.space.id)), mut orders)
+}
+
+priv fn Phone.tasks_changed(mut p: Phone) {
+    if p.sync is .Some(sync) {
+        let old = sync.clone()
+        old.is_old = true
+        p.sync = .Some(old)
+    }
+}
+
+priv fn Phone.hear(mut p: Phone, ticket: u64, reply: Reply, mut orders: Vec<Order>) {
+    // An answer nobody waits for any more, such as one from before signing out.
+    let .Some(at) = p.asked.find_index({ a => a.ticket == ticket }) else { return }
+    let ask = p.asked[at].ask
+    p.asked.retain({ a => a.ticket != ticket })
+    let heard = match ask {
+        .Finish(task) => try { p.hear_finished(task, reply, mut orders)? },
+        .Change => try { p.hear_changed(reply, mut orders)? },
+        // The person may look at another task by now.
+        .Files(task) => if p.asked.any({ a => a.ask is .Files(_) }) { Result<(), Refusal>.Ok(()) } else { try { p.files = .Here(reply.read<Vec<File>>()?) } },
+        .FileLink => try { p.hear_link(reply, mut orders)? },
+        _ => try { p.hear_sync(ask, reply, mut orders)? },
+    }
+    if heard is .Err(why) { p.refuse(ask, why, mut orders) }
+}
+
+priv fn Phone.refuse(mut p: Phone, ask: Ask, why: Refusal, mut orders: Vec<Order>) {
+    if why == .SignedOut {
+        p.forget()
+        orders.push(.Forget)
+        return
+    }
+    match ask {
+        .Finish(task) => {
+            p.ticks.retain({ t => t.task != task })
+            p.problem = .Some(why.words())
+            p.refused = .Some((task, why.words()))
+            orders.push(.Keep)
+        },
+        .Change => {
+            p.changing = .None
+            p.problem = .Some(why.words())
+        },
+        .Files(_) => { p.files = .Failed(why.words()) },
+        .FileLink => { p.problem = .Some(why.words()) },
+        _ => {
+            p.problem = .Some(why.words())
+            p.stop_sync()
+        },
+    }
+}
+
+/// The other answers of this sync aren't waited for.
+priv fn Phone.stop_sync(mut p: Phone) {
+    p.sync = .None
+    p.asked.retain({ a => !a.ask.is_sync() })
+}
+
+priv fn Ask.is_sync(a: Ask) -> bool {
+    match a {
+        .Finish(_) | .Change | .Files(_) | .FileLink => false,
+        _ => true,
+    }
+}
+
+priv fn Phone.hear_finished(mut p: Phone, task: i64, reply: Reply, mut orders: Vec<Order>) fails { Refusal } {
+    let heard = try { reply.good()? }
+    if heard is .Err(.Offline) {
+        // It stays ticked off. The next sync that gets through sends it.
+        p.problem = .Some("No connection. What you ticked off is sent later.")
+        return
+    }
+    // A task that is gone needs no ticking off.
+    if !(heard is .Err(.Gone)) { let _ = heard? }
+    p.ticks.retain({ t => t.task != task })
+    p.drop_task(task)
+    orders.push(.Keep)
+    // A repeating task comes back with its next day, which only the server knows.
+    p.tasks_changed()
+    p.refresh(mut orders)
+}
+
+priv fn Phone.drop_task(mut p: Phone, task: i64) { for shelf in mut p.shelves { shelf.tasks.retain({ t => t.id != task }) } }
+
+priv fn Phone.hear_changed(mut p: Phone, reply: Reply, mut orders: Vec<Order>) fails { Refusal } {
+    let .Some(change) = p.changing.clone() else { return }
+    match change {
+        .Save(draft) => {
+            p.put(reply.read<SentTask>()?, draft.place.space)
+            if draft.before is .None && p.place_words(draft.place) is .Some(place) { p.notice = .Some("Added to $place.") }
+        },
+        .SetStatus { task, .. } => {
+            let .Some((shelf, _)) = p.find(task) else { return }
+            p.put(reply.read<SentTask>()?, shelf.space.id)
+        },
+        .File { task, to } => {
+            let _ = reply.good()?
+            if p.find(task) is .Some((_, moved)) {
+                p.drop_task(task)
+                moved.space = to.space
+                moved.project = to.project
+                for shelf in mut p.shelves { if shelf.space.id == to.space { shelf.tasks.push(moved.clone()) } }
+            }
+            p.notice = .Some("Moved to ${p.place_words(to) ?? "your Inbox"}.")
+        },
+        .Remove(task) => {
+            let heard = try { reply.good()? }
+            if !(heard is .Err(.Gone)) { let _ = heard? }
+            p.drop_task(task)
+        },
+    }
+    p.changing = .None
+    p.changed = .Some(change)
+    orders.push(.Keep)
+    p.tasks_changed()
+    p.refresh(mut orders)
+}
+
+/// The task as the server has it now, or nothing of it when it is done.
+priv fn Phone.put(mut p: Phone, sent: SentTask, space: i64) {
+    for shelf in mut p.shelves {
+        if shelf.space.id != space { continue }
+        shelf.tasks.retain({ t => t.id != sent.id })
+        if sent.is_open(shelf.statuses) { shelf.tasks.push(sent.task(space)) }
+    }
+}
+
+/// "Cars", "Club · Inbox", or nothing for the person's own Inbox, which goes without saying.
+pub fn Phone.place_words(p: Phone, place: Place) -> Option<str> {
+    let shelf = p.shelf(place.space)?
+    let project: Option<Project> = match place.project { .Some(id) => shelf.project(id), .None => .None }
+    let name = match project { .Some(one) => one.name.clone(), .None => "Inbox" }
+    if !shelf.is_personal() { .Some("${shelf.space.name} · $name") } else if project.is_some() { .Some(name) } else { .None }
+}
+
+/// The address works for five minutes and has no token in it.
+priv fn Phone.hear_link(mut p: Phone, reply: Reply, mut orders: Vec<Order>) fails { Refusal } {
+    let link = reply.read<FileAddress>()?
+    if !link.url.starts_with("https://") { fail Refusal.Because("That file couldn't be opened.") }
+    orders.push(.Browse(link.url))
+}
+
+priv fn Phone.hear_sync(mut p: Phone, ask: Ask, reply: Reply, mut orders: Vec<Order>) fails { Refusal } {
+    let .Some(before) = p.sync else { return }
+    let sync = before.clone()
+    match ask {
+        .Spaces => {
+            sync.spaces = reply.read<Vec<Space>>()?
+            for space in sync.spaces {
+                let at: Option<i64> = .Some(space.id)
+                p.send(.Statuses(space.id), get("/api/v1/statuses/", at), mut orders)
+                p.send(.Projects(space.id), get("/api/v1/projects/?archived=true", at), mut orders)
+                p.send(.Fields(space.id), get("/api/v1/fields/", at), mut orders)
+                p.send(.People(space.id), get("/api/v1/assignees/", at), mut orders)
+                p.send(.Tasks(space.id), get("/api/v1/tasks/?open=true", at), mut orders)
+            }
+        },
+        .Statuses(space) => sync.statuses.push((space, reply.read<Vec<Status>>()?)),
+        .Projects(space) => sync.projects.push((space, reply.read<Vec<Project>>()?)),
+        .Fields(space) => sync.fields.push((space, reply.read<Vec<Field>>()?)),
+        .People(space) => sync.people.push((space, reply.read<Vec<Person>>()?)),
+        .Tasks(space) => sync.tasks.push((space, reply.read<Vec<SentTask>>()?)),
+        _ => {},
+    }
+    p.sync = .Some(sync)
+    if !p.asked.any({ a => a.ask.is_sync() }) { p.end_sync(mut orders) }
+}
+
+priv fn Phone.end_sync(mut p: Phone, mut orders: Vec<Order>) {
+    let .Some(sync) = p.sync.clone() else { return }
+    p.sync = .None
+    if sync.is_old {
+        p.refresh(mut orders)
+        return
+    }
+    p.shelves = [shelf_of(space, sync) for space in sync.spaces]
+    p.problem = .None
+    p.send_late_ticks(mut orders)
+    orders.push(.Keep)
+}
+
+/// The server remembers a change's key for ten minutes only. After that a repeating task would be ticked off twice, so a tick is
+/// sent again only when the sync shows the task as it was. Otherwise the server has heard of it, or someone else was faster.
+priv fn Phone.send_late_ticks(mut p: Phone, mut orders: Vec<Order>) {
+    let waiting = [t.clone() for t in p.ticks if !p.asked.any({ a => a.ask is .Finish(task) && task == t.task })]
+    for tick in waiting {
+        if p.find(tick.task) is .Some((_, task)) && task.due == tick.due {
+            p.send_tick(tick, mut orders)
+        } else {
+            p.ticks.retain({ t => t.task != tick.task })
+        }
+    }
+}
+
+priv fn shelf_of(space: Space, sync: Sync) -> Shelf {
+    let statuses = brought<Status>(sync.statuses, space.id)
+    let tasks = open_tasks(brought<SentTask>(sync.tasks, space.id), space.id, statuses)
+    Shelf {
+        space: space.clone(), statuses, projects: brought<Project>(sync.projects, space.id), fields: brought<Field>(sync.fields, space.id),
+        people: brought<Person>(sync.people, space.id), tasks,
+    }
+}
+
+priv fn brought<T: std.Clone>(all: Vec<(i64, Vec<T>)>, space: i64) -> Vec<T> {
+    for one in all { if one.0 == space { return one.1.clone() } }
+    []
+}

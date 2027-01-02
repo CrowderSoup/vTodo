@@ -1,14 +1,12 @@
 name: android
 
-# Unit tests and a debug build on every change under android/. With the
-# VTODO_RELEASE_* secrets set (see README, Android), also a signed release
-# APK, attached to the run as `vtodo-apk`.
+# The Android app (android/): checks and tests it, and builds an APK signed with the release key, attached to the run as `vtodo-apk`.
+# Without the VTODO_RELEASE_* secrets (android/README.md) the build is only a check, and nothing is attached.
 on:
   push:
     paths:
       - "android/**"
-      # The app's palette and launcher icon come from these (syncBrand).
-      - "worker/static/vendor/vsuite-theme/**"
+      # The launcher icon.
       - "worker/static/logo.png"
       - ".forgejo/workflows/android.yml"
   workflow_dispatch:
@@ -22,7 +20,7 @@ jobs:
     # The NUC only: Google ships the Android build tools for x86 Linux only.
     runs-on: docker-amd64
     container:
-      image: node:24-bookworm
+      image: node:24-trixie
     timeout-minutes: 60
     env:
       ANDROID_HOME: /opt/android-sdk
@@ -31,52 +29,54 @@ jobs:
       JDK_URL: https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
     steps:
       - uses: actions/checkout@v4
+      - name: Install Blood
+        run: android/ci/install-blood.sh
+      - name: Check and test
+        working-directory: android
+        run: |
+          blood check --all-errors
+          blood lint
+          blood test phone screens
       - name: Install the JDK
         run: |
           mkdir -p /opt/jdk
-          curl -fsSL "$JDK_URL" | tar xz -C /opt/jdk --strip-components=1
+          curl -fsSL --retry 3 "$JDK_URL" | tar xz -C /opt/jdk --strip-components=1
           echo "JAVA_HOME=/opt/jdk" >> "$GITHUB_ENV"
           echo "/opt/jdk/bin" >> "$GITHUB_PATH"
       - name: Install the Android SDK
         run: |
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends unzip
-          curl -fsSLo /tmp/tools.zip "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
+          curl -fsSL --retry 3 -o /tmp/tools.zip "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
           echo "$CMDLINE_TOOLS_SHA256  /tmp/tools.zip" | sha256sum -c -
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           unzip -q /tmp/tools.zip -d "$ANDROID_HOME/cmdline-tools"
           mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
           { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platform-tools" "platforms;android-37.0" "build-tools;35.0.0" "build-tools;36.0.0" > /dev/null
-      - name: Test and build
-        working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
-      # The debug APK is signed with the public key in android/app/debug.keystore,
-      # so it is only a build check and is not uploaded.
-      - name: Build signed release APK
-        id: release
-        working-directory: android
+            "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006" > /dev/null
+      - name: Build the APK
+        id: build
         env:
+          BUILD_NUMBER: ${{ github.run_number }}
           VTODO_RELEASE_KEYSTORE_BASE64: ${{ secrets.VTODO_RELEASE_KEYSTORE_BASE64 }}
           VTODO_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.VTODO_RELEASE_KEYSTORE_PASSWORD }}
           VTODO_RELEASE_KEY_ALIAS: ${{ secrets.VTODO_RELEASE_KEY_ALIAS }}
           VTODO_RELEASE_KEY_PASSWORD: ${{ secrets.VTODO_RELEASE_KEY_PASSWORD }}
-          # GlitchTip DSN for vtodo-android; empty builds an APK that reports nothing.
+          # GlitchTip's address for vtodo-android. Without it the app reports nothing.
           VTODO_SENTRY_DSN: ${{ secrets.VTODO_SENTRY_DSN }}
         run: |
+          export BLOOD=$(command -v blood)
           if [ -z "$VTODO_RELEASE_KEYSTORE_BASE64" ]; then
-            echo "No VTODO_RELEASE_KEYSTORE_BASE64 secret: skipping the release build."
-            exit 0
+            echo "No VTODO_RELEASE_KEYSTORE_BASE64 secret: only checking that it builds."
+            exec android/build.sh
           fi
+          trap 'rm -f /tmp/release.jks' EXIT
           echo "$VTODO_RELEASE_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
-          VTODO_RELEASE_KEYSTORE=/tmp/release.jks ./gradlew --no-daemon :app:assembleRelease
-          rm -f /tmp/release.jks
-          mkdir -p ../dist
-          cp app/build/outputs/apk/release/app-release.apk ../dist/vtodo.apk
-          echo "built=true" >> "$GITHUB_OUTPUT"
+          VTODO_RELEASE_KEYSTORE=/tmp/release.jks android/build.sh
+          echo "release=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v3
-        if: steps.release.outputs.built == 'true'
+        if: steps.build.outputs.release == 'true'
         with:
           name: vtodo-apk
-          path: dist/vtodo.apk
+          path: android/build/vtodo.apk
