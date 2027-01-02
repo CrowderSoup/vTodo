@@ -1,9 +1,12 @@
 name: android
 
 # The Android app (android/): checks and tests it, and builds an APK signed with the release key, attached to the run as `vtodo-apk`.
+# A tag like v0.2.0 also makes a release on Forgejo with the APK, and the tag's message as its notes. crowdersoup.com shows it from there.
 # Without the VTODO_RELEASE_* secrets (android/README.md) the build is only a check, and nothing is attached.
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
     paths:
       - "android/**"
       # The launcher icon.
@@ -80,3 +83,19 @@ jobs:
         with:
           name: vtodo-apk
           path: android/build/vtodo.apk
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.release == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+        run: |
+          # The checkout has the commit, but not the tag's message.
+          git config --global --add safe.directory "$PWD"
+          git fetch -q --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents)' "$TAG" > /tmp/notes.md
+          node -e 'console.log(JSON.stringify({ tag_name: process.env.TAG, name: process.env.TAG, body: require("fs").readFileSync("/tmp/notes.md", "utf8"), draft: true }))' > /tmp/release.json
+          id=$(curl -fsS -H "Authorization: token $TOKEN" -H "Content-Type: application/json" --data @/tmp/release.json "$REPOSITORY/releases" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).id')
+          curl -fsS -H "Authorization: token $TOKEN" -F "attachment=@android/build/vtodo.apk" "$REPOSITORY/releases/$id/assets?name=vtodo.apk" > /dev/null
+          # Only now, so that nobody sees it without the APK.
+          curl -fsS -X PATCH -H "Authorization: token $TOKEN" -H "Content-Type: application/json" --data '{"draft": false}' "$REPOSITORY/releases/$id" > /dev/null

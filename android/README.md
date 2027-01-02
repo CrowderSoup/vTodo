@@ -24,7 +24,8 @@ and not for handing out. To try it with made-up tasks, run the website on this c
 `VTODO_SERVER=http://127.0.0.1:8787`, after `adb reverse tcp:8787 tcp:8787`.
 
 Every push that changes something here builds it on Forgejo (`.forgejo/workflows/android.yml`) with the release key and attaches `vtodo-apk`
-to the run. `adb install -r vtodo.apk` updates the app on a phone. That needs these secrets in the repository:
+to the run. `adb install -r vtodo.apk` updates the app on a phone. A tag like `v0.2.0` also makes a release with
+the APK, and the tag's message as its notes: `git tag -a v0.2.0 -F notes.md --cleanup=verbatim`, then push the tag. That needs these secrets in the repository:
 
 - `VTODO_RELEASE_KEYSTORE_BASE64` (`base64 -w0 vtodo-release.jks`), `VTODO_RELEASE_KEYSTORE_PASSWORD`, `VTODO_RELEASE_KEY_ALIAS` and
   `VTODO_RELEASE_KEY_PASSWORD`. Keep a backup of the key: a phone only accepts updates signed with the same one. The website names it in
